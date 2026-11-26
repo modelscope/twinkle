@@ -10,6 +10,11 @@ from .liger_fused_linear_cross_entropy import LigerFusedLinearCrossEntropyLoss
 from .mse import MSELoss
 from .value import PPOValueLoss
 
+
+from .opsd import OPSDLoss
+from .gold import GOLDLoss
+from .cross_token import CrossTokenLoss
+
 torch_loss_mapping = {
     'mse': MSELoss,
     'chunked_cross_entropy': ChunkedCrossEntropyLoss,

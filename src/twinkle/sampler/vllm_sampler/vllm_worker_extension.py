@@ -479,8 +479,44 @@ class TwinkleWorkerExtension:
             if not converted:
                 return
 
+
+            # Normalize PEFT base_layer names before vLLM weight loading.
+
+            def _normalize_weight_name(name):
+
+                name = name.replace(".base_layer.", ".")
+
+                if name.startswith("base_layer."):
+
+                    name = name[len("base_layer."):]
+
+                return name
+
+
+            if isinstance(converted, dict):
+
+                converted = {
+
+                    _normalize_weight_name(name): tensor
+
+                    for name, tensor in converted.items()
+
+                }
+
+            else:
+
+                converted = (
+
+                    (_normalize_weight_name(name), tensor)
+
+                    for name, tensor in converted
+
+                )
+
+
             self.model_runner.model.load_weights(converted)
-            logger.info(f'Loaded {len(converted)} base weights')
+
+            logger.info('Loaded base weights successfully')
 
     def get_state_keys(self):
         return list(self.model_runner.model.state_dict().keys())
