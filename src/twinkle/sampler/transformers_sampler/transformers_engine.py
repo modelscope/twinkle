@@ -9,7 +9,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from twinkle import get_logger, requires
 from twinkle.data_format import SampledSequence, SampleResponse, SamplingParams
 from twinkle.sampler.base_engine import BaseSamplerEngine
-from twinkle.utils import torch_util
+from twinkle.utils import Platform, torch_util
 
 logger = get_logger()
 
@@ -104,8 +104,18 @@ class TransformersEngine(BaseSamplerEngine):
 
             model_dir = HubOperation.download_model(model_id, revision=model_kwargs.get('revision'))
             loader = _resolve_model_cls(model_loader).from_model_dir(model_dir)
-            config = loader.process_config(loader.build_config(model_dir, trust_remote_code=trust_remote_code))
-            processor = loader.process_tokenizer(loader.build_processor(model_dir, config))
+            # `prepare` is the loader's one config -> processor sequence (the training builder uses the
+            # same seam), so dtype / attention-implementation reach the config here too. An engine
+            # default of trust_remote_code=False is NOT forced on the family: None lets a family that
+            # declared itself remote-code turn it on, and the rest pass nothing.
+            config_dtype = getattr(torch, dtype, None) if isinstance(dtype, str) else dtype
+            config, processor = loader.prepare(
+                model_dir,
+                trust_remote_code=trust_remote_code or None,
+                revision=model_kwargs.get('revision'),
+                torch_dtype=config_dtype,
+                attn_implementation=attn_implementation,
+            )
             loader.model_info.config = config
             if tokenizer is None:
                 tokenizer = getattr(processor, 'tokenizer', processor)
@@ -315,14 +325,17 @@ class TransformersEngine(BaseSamplerEngine):
                 seeded = params.seed is not None
                 if seeded:
                     cpu_rng_state = torch.get_rng_state()
-                    cuda_rng_states = torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
+                    device_rng_state = Platform.get_device_rng_state()
                 streamer = TextIteratorStreamer(self.tokenizer, skip_prompt=True, skip_special_tokens=True,
                                                 clean_up_tokenization_spaces=False if params.stop else None)
                 gen_kwargs = self._build_gen_kwargs(params, num_samples=1, logprobs=False)
                 gen_kwargs['streamer'] = streamer
-                # Cooperative stop for an abandoned stream: checked between decoding steps. Appended, not
-                # assigned: ``to_transformers`` already installs a ``StopStringCriteria`` when ``params.stop``
-                # is a string list.
+                # Cooperative stop for an abandoned stream: a consumer that closes the stream early
+                # cancels the loop-side drain (Sampler._iter_in_loop), which reaches this coroutine at
+                # its await and runs the finally below while model.generate is still decoding -- the
+                # criteria ends it at the next step instead of letting it run out of tokens. Appended,
+                # not assigned: ``to_transformers`` already installs a ``StopStringCriteria`` when
+                # ``params.stop`` is a string list.
                 aborted = threading.Event()
                 criteria = gen_kwargs.get('stopping_criteria')
                 if criteria is None:
@@ -369,16 +382,17 @@ class TransformersEngine(BaseSamplerEngine):
                     if pending:
                         yield pending, None
                 finally:
-                    # Whatever ends the stream -- completion, a consumer that closed it early, an error --
-                    # ``model.generate`` must have stopped before the lock is released, or the next
-                    # generate / weight sync runs concurrently with this one on the same nn.Module.
-                    # On completion the criteria is already satisfied and the join is immediate.
+                    # Whatever ends the stream -- completion, a consumer that closed it early (a
+                    # CancelledError at the await above), an error -- ``model.generate`` must have
+                    # stopped before the lock is released, or the next generate / weight sync runs
+                    # concurrently with this one on the same nn.Module. On completion the criteria is
+                    # already satisfied and the join is immediate; on an early close the abort above
+                    # ends it at the next decoding step.
                     aborted.set()
                     thread.join()
                     if seeded:
                         torch.set_rng_state(cpu_rng_state)
-                        if cuda_rng_states is not None:
-                            torch.cuda.set_rng_state_all(cuda_rng_states)
+                        Platform.set_device_rng_state(device_rng_state)
                 max_new = gen_kwargs.get('max_new_tokens')
                 yield (
                     '',
@@ -557,7 +571,7 @@ class TransformersEngine(BaseSamplerEngine):
         seeded = params.seed is not None
         if seeded:
             cpu_rng_state = torch.get_rng_state()
-            cuda_rng_states = torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
+            device_rng_state = Platform.get_device_rng_state()
         try:
             gen_kwargs = self._build_gen_kwargs(params, num_samples=num_samples, logprobs=want_logprobs)
             gen_kwargs.update(passthrough)
@@ -568,8 +582,7 @@ class TransformersEngine(BaseSamplerEngine):
         finally:
             if seeded:
                 torch.set_rng_state(cpu_rng_state)
-                if cuda_rng_states is not None:
-                    torch.cuda.set_rng_state_all(cuda_rng_states)
+                Platform.set_device_rng_state(device_rng_state)
         sequences = output.sequences if hasattr(output, 'sequences') else output
         # generate() returns prompt+completion; only the tail is new. With num_return_sequences=k the
         # batch dim is len(prompts)*k, ordered prompt-major.

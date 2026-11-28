@@ -319,7 +319,18 @@ def render_delta(
     gen_prompt_before: bool,
     gen_prompt_after: bool,
     render: Callable[[List[Dict[str, Any]], bool], Sequence[int]],
+    render_text: Optional[Callable[[List[Dict[str, Any]], bool], str]] = None,
+    encode: Optional[Callable[[str], Sequence[int]]] = None,
 ) -> List[int]:
+    """Tokens the appended turns add after ``messages_before`` as it was rendered before.
+
+    ``render_text``/``encode`` let the caller re-tokenize around the seam: a chat template may
+    open the assistant turn with ``<think>\n`` while the closed turn renders ``<think>\n\n``,
+    and a BPE vocabulary tokenizes the two newlines as one token -- the SAME text, a different
+    token boundary. The served prefix ends on ``\n``; the bridge is then tokenized from the
+    served text onward, so the appended ids are what a decoder continuing the served prefix
+    produces rather than the canonical re-rendering of it.
+    """
     if any(_has_media(message) for message in appended):
         raise NotImplementedError("render_delta does not render media in appended turns.")
     history = [_without_media(message) for message in messages_before]
@@ -327,13 +338,36 @@ def render_delta(
     after = list(render(history + list(appended), gen_prompt_after))
     if after[: len(before)] == before:
         return after[len(before) :]
+    if render_text is not None and encode is not None:
+        before_text = render_text(history, gen_prompt_before)
+        after_text = render_text(history + list(appended), gen_prompt_after)
+        if after_text.startswith(before_text):
+            # Same text up to the seam: the divergence is a token boundary, not a render change.
+            # Tokenize the bridge TEXT from the boundary the served prefix ends on -- not the
+            # canonical ids after the common token prefix, which would merge across the seam and
+            # re-count the served tail (``<think>\n`` + ``\n</think>`` -> ``\n\n`` + ``</think>``).
+            return list(encode(after_text[len(before_text) :]))
     anchors = [_ANCHOR if gen_prompt_before else _ANCHOR + [{"role": "assistant", "content": "x"}]]
     if not gen_prompt_before:
         anchors.append(_ANCHOR)
+    # A template may render the appended turns relative to the last assistant turn of the
+    # history (a tool block that depends on the ``tool_calls`` it answers, a thinking block
+    # that only the final turn carries). Keep that turn in the anchor so the bridge is
+    # computed under the same condition the real render imposes on it.
+    last_assistant = [message for message in history if message.get("role") == "assistant"]
+    if last_assistant:
+        anchors.append([_ANCHOR[0], last_assistant[-1]])
+    rejected = []
     for anchor in anchors:
-        anchor_before = list(render(anchor, gen_prompt_before))
-        anchor_after = list(render(anchor + list(appended), gen_prompt_after))
+        try:
+            anchor_before = list(render(anchor, gen_prompt_before))
+            anchor_after = list(render(anchor + list(appended), gen_prompt_after))
+        except Exception as error:  # the template refuses this stand-in (e.g. a prompt opened on a
+            # tool_calls turn); it is a probe, not the user's conversation
+            rejected.append(f'{len(anchor)}-message anchor: {type(error).__name__}: {error}')
+            continue
         if anchor_after[: len(anchor_before)] != anchor_before:
+            rejected.append(f'{len(anchor)}-message anchor: not a prefix extension')
             continue
         bridge = anchor_after[len(anchor_before) :]
         # The anchor stands in for a history whose own render is not monotonic, so the bridge it
@@ -343,7 +377,9 @@ def render_delta(
         # would silently splice the wrong tokens into a training sequence.
         if bridge and after[-len(bridge) :] == bridge:
             return bridge
-    raise RuntimeError("non-monotonic render: appended turns are not a prefix-extension of the history or anchor.")
+        rejected.append(f'{len(anchor)}-message anchor: bridge differs from the history render')
+    raise RuntimeError("non-monotonic render: appended turns are not a prefix-extension of the history "
+                       "or anchor. " + "; ".join(rejected))
 
 
 def _batched_token_fields_as_arrays(row):

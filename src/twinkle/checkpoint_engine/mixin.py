@@ -345,6 +345,29 @@ class CheckpointEngineMixin:
         if result_container['error'] is not None:
             raise result_container['error']
 
+    @staticmethod
+    def blend_ema(target, tensor, alpha: float) -> None:
+        """Blend ``tensor`` into the live parameter ``target``: ``target = a*target + (1-a)*tensor``.
+
+        A DTensor target keeps its placements: a full tensor (the paired-EMA stream) is wrapped
+        Replicate on the target's mesh and redistributed to the target's own placements, so the
+        slice geometry comes from the parameter itself; a source sharded like the target (the
+        in-process EMA) is used as is. The tensor is staged onto the target's device first: it
+        rode the transport the pair negotiated, which may be another device.
+        """
+        if hasattr(target, 'to_local'):  # DTensor
+            if hasattr(tensor, 'to_local'):
+                recv_local = tensor.to(target.to_local().device).to_local()
+            else:
+                from torch.distributed.tensor import DTensor, Replicate
+                recv = tensor.to(target.to_local().device)
+                recv_dt = DTensor.from_local(recv, target.device_mesh, [Replicate()] * len(target.placements),
+                                             run_check=False)
+                recv_local = recv_dt.redistribute(target.device_mesh, target.placements).to_local()
+            target.to_local().mul_(alpha).add_(recv_local, alpha=1.0 - alpha)
+        else:
+            target.mul_(alpha).add_(tensor.to(target.device), alpha=1.0 - alpha)
+
     @remote_function(dispatch='all', collect='none', lazy_collect=False)
     def prepare_ema_sender(self):
         """Prepare this rank's engine as master for a paired 2-rank EMA group.
@@ -362,35 +385,16 @@ class CheckpointEngineMixin:
         """Receive policy weights via checkpoint-engine and apply EMA to local params.
 
         Streaming: processes one bucket at a time, so peak memory is one bucket
-        (not the full model).  Each received (name, tensor) is matched to the
-        local state dict by name; a mismatch raises KeyError immediately.
-
-        The local state comes from the live ``model.state_dict()`` (shared-storage views of the
-        actual parameters). A DTensor target is blended into its LIVE local shard: the received
-        bucket is a full tensor, wrapped Replicate on the target's mesh and redistributed to the
-        target's own placements so the slice geometry comes from the parameter itself. Blending
-        into ``_get_local_state_dict`` instead would mutate gathered throwaway copies
-        (``Torch.to_local_tensor`` calls ``full_tensor()``), leaving a sharded reference untouched.
+        (not the full model).  Each received (name, tensor) is matched to the entries of
+        ``_get_local_state_dict`` -- the receiver's LIVE local parameters -- by name and blended
+        in place, so the update reaches the model; a mismatch raises KeyError immediately.
         """
         engine = self._get_or_create_checkpoint_engine()
-        from torch.distributed.tensor import DTensor, Replicate
-        model = self.strategy.unwrap_model(self.model)
-        local_state = model.state_dict()
+        local_state = self._get_local_state_dict()
 
         async def _receive_and_ema():
             async for name, tensor in engine.receive_weights():
-                target = local_state[name]
-                # A received bucket rides the transport the pair negotiated -- device-to-device on a
-                # shared NCCL channel, the ray object store (CPU tensors) across disjoint device
-                # groups. Stage it onto the target's device before the EMA math.
-                if isinstance(target, DTensor):
-                    recv = tensor.to(target.to_local().device)
-                    recv_dt = DTensor.from_local(recv, target.device_mesh,
-                                                 [Replicate()] * len(target.placements), run_check=False)
-                    recv_local = recv_dt.redistribute(target.device_mesh, target.placements).to_local()
-                    target.to_local().mul_(alpha).add_(recv_local, alpha=1.0 - alpha)
-                else:
-                    target.mul_(alpha).add_(tensor.to(target.device), alpha=1.0 - alpha)
+                self.blend_ema(local_state[name], tensor, alpha)
 
         result_container = {'error': None}
 

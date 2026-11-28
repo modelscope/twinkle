@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import hmac
+import pickle
 
 import pytest
 import torch
@@ -10,6 +13,7 @@ import torch
 from twinkle.checkpoint_engine.delta.transport.nccl_engine import DeltaShardedCheckpointEngine
 from twinkle.checkpoint_engine.delta.transport.pipeline import DeltaSyncMixin
 from twinkle.checkpoint_engine.nccl_checkpoint_engine import NCCLCheckpointEngine
+from twinkle.checkpoint_engine.zmq_auth import _HMAC_SIZE
 
 METRIC_KEYS = {
     'checkpoint_engine/changed_ratio',
@@ -20,17 +24,22 @@ METRIC_KEYS = {
 
 
 class _Socket:
+    """PUB socket stand-in: decodes what the transport signs and sends (``send_auth_pyobj``)."""
 
-    def __init__(self, log):
+    def __init__(self, log, auth_key=''):
         self.log = log
+        self.auth_key = auth_key
         self.metas = []
 
     def send_string(self, s, flags=0):
         self.log.append('manifest_topic')
 
-    def send_pyobj(self, meta):
+    def send(self, payload, flags=0):
+        assert self.auth_key, 'every manifest must be signed'
+        assert hmac.compare_digest(payload[:_HMAC_SIZE],
+                                   hmac.new(self.auth_key.encode(), payload[_HMAC_SIZE:], hashlib.sha256).digest())
         self.log.append('manifest')
-        self.metas.append(meta)
+        self.metas.append(pickle.loads(payload[_HMAC_SIZE:]))
 
 
 class _Base:
@@ -42,7 +51,8 @@ class _Base:
         self.rank = rank
         self.topic = 'topic'
         self.log = []
-        self.socket = _Socket(self.log)
+        self.auth_key = 'pipeline-test-key'  # as the engines do: generated on the master
+        self.socket = _Socket(self.log, self.auth_key)
 
 
 class FakeTransport(DeltaSyncMixin, _Base):

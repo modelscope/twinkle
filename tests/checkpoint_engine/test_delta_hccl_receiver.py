@@ -2,7 +2,10 @@
 """Worker-side HCCL delta receiver: decode, pump, vLLM engine, worker extension (CPU, fakes)."""
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
+import pickle
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -57,13 +60,17 @@ class FakeSub:
         self.closed = False
         self.close_kwargs = None
         self.context = Mock()
+        self.auth_key = 'key'  # signs every queued manifest, like a trainer that generated a key
+
+    def recv(self, copy=True):
+        # recv_auth_pyobj reads the whole frame itself: HMAC-SHA256(key) || pickle (send_auth_pyobj).
+        topic, meta = self.items.pop(0)
+        payload = pickle.dumps(meta)
+        return hmac.new(self.auth_key.encode(), payload, hashlib.sha256).digest() + payload
 
     def recv_string(self):
         self.recv_count += 1
         return self.items[0][0]
-
-    def recv_pyobj(self):
-        return self.items.pop(0)[1]
 
     def close(self, **kwargs):
         self.closed = True
@@ -110,7 +117,7 @@ def _run_pump(flushes, sync_mock=None, extra_metas=()):
             payloads.append(pos)
         payloads.append(val)
     sub, comm = FakeSub(metas + list(extra_metas)), FakeComm(payloads)
-    enc = hccl_receiver.pump_hccl_delta_session(sub, comm, torch.device('cpu'),
+    enc = hccl_receiver.pump_hccl_delta_session(sub, comm, torch.device('cpu'), auth_key=sub.auth_key,
                                                 on_flush=lambda n: applied.append(
                                                     [(k, v.clone()) for k, v in n]))
     return enc, sub, comm, applied
@@ -232,7 +239,7 @@ def test_pump_terminal_after_flushes(sync):
 def test_pump_malformed_manifest_raises_value_error(sync, meta):
     sub, comm = FakeSub([meta]), FakeComm()
     with pytest.raises(ValueError, match='Malformed delta manifest'):
-        hccl_receiver.pump_hccl_delta_session(sub, comm, torch.device('cpu'), on_flush=Mock())
+        hccl_receiver.pump_hccl_delta_session(sub, comm, torch.device('cpu'), auth_key='key', on_flush=Mock())
     assert comm.calls == []
 
 
@@ -245,7 +252,7 @@ def test_pump_synchronizes_device_type(monkeypatch):
     real_empty = torch.empty
     monkeypatch.setattr(torch, 'empty', lambda *a, **k: real_empty(*a, **{**k, 'device': 'cpu'}))
     monkeypatch.setattr(torch.Tensor, 'to', lambda self, *a, **k: self)
-    hccl_receiver.pump_hccl_delta_session(FakeSub([meta]), FakeComm([val]), dev, on_flush=lambda n: None)
+    hccl_receiver.pump_hccl_delta_session(FakeSub([meta]), FakeComm([val]), dev, auth_key='key', on_flush=lambda n: None)
     npu.synchronize.assert_called()
 
 
@@ -302,7 +309,7 @@ def hccl_engine(adapter, device='cpu'):
 
 def init_info(adapter, world_size=3):
     return adapter.TwinkleDeltaHCCLInitInfo(dist_ip='10.0.0.1', dist_port=5000, zmq_ip='10.0.0.2', zmq_port=6000,
-                                            world_size=world_size)
+                                            world_size=world_size, auth_key='key')
 
 
 def feed(hccl_ns, flushes):
@@ -337,7 +344,8 @@ def test_ensure_channel_forwards_hccl_env(hccl):
     engine = hccl_engine(hccl.adapter)
     env = {'HCCL_IF_BASE_PORT': '30000'}
     engine.init_transfer_engine(hccl.adapter.TwinkleDeltaHCCLInitInfo(
-        dist_ip='10.0.0.1', dist_port=5000, zmq_ip='10.0.0.2', zmq_port=6000, world_size=3, hccl_env=env))
+        dist_ip='10.0.0.1', dist_port=5000, zmq_ip='10.0.0.2', zmq_port=6000, world_size=3, hccl_env=env,
+        auth_key='key'))
     engine._ensure_channel(1)
     assert hccl.hccl_envs == [env]
 
@@ -580,7 +588,7 @@ def test_init_transfer_engine_after_shutdown_rebuilds_against_new_rendezvous(hcc
     engine._ensure_channel(1)
     engine.shutdown()
     new = hccl.adapter.TwinkleDeltaHCCLInitInfo(dist_ip='10.0.0.9', dist_port=5001, zmq_ip='10.0.0.8',
-                                                zmq_port=6001, world_size=5)
+                                                zmq_port=6001, world_size=5, auth_key='key')
     engine.init_transfer_engine(new)
     engine._ensure_channel(3)
     assert hccl.order[-2:] == [('connect', '10.0.0.8', 6001, 'bucket_metadata'), ('build', '10.0.0.9', 5001, 3, 5)]
@@ -593,7 +601,7 @@ def test_init_transfer_engine_with_live_channel_releases_it_first(hccl, identica
     engine.init_transfer_engine(init_info(hccl.adapter))
     engine._ensure_channel(1)
     new = init_info(hccl.adapter) if identical else hccl.adapter.TwinkleDeltaHCCLInitInfo(
-        dist_ip='10.0.0.9', dist_port=5001, zmq_ip='10.0.0.8', zmq_port=6001, world_size=4)
+        dist_ip='10.0.0.9', dist_port=5001, zmq_ip='10.0.0.8', zmq_port=6001, world_size=4, auth_key='key')
     engine.init_transfer_engine(new)
     # the old communicator and SUB were released, nothing is live until the next receive
     assert hccl.comm.destroyed == [hccl.comm.comm] and hccl.sub.closed

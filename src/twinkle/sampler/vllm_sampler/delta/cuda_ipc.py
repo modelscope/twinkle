@@ -1,5 +1,16 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Bucketed weight transfer based on verl."""
+"""Bucketed weight transfer based on verl.
+
+TODO(code review 16-D-1 follow-up): every ``send_pyobj`` / ``recv_pyobj`` on this channel is an
+unauthenticated pickle round trip (bucket metadata, the reduced CUDA IPC handle, the shared-memory
+name). The trainer -> ``CudaDeltaReceiver`` leg is HMAC-protected; this last hop
+(``CudaDeltaReceiver`` -> same-host vLLM worker) is not, so any local process that reaches the
+``ipc://`` socket can feed the worker a crafted object. Thread ``auth_key`` from
+``CudaDeltaReceiver.send_flush`` into ``BucketedWeightSender`` / ``BucketedWeightReceiver`` and
+wrap the payloads with ``checkpoint_engine.zmq_auth`` (``send_auth_pyobj`` / ``recv_auth_pyobj``,
+the keyed HMAC helpers the checkpoint engines use). Needs a single-host run to validate;
+deliberately not changed here.
+"""
 
 import logging
 import os

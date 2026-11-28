@@ -2,6 +2,7 @@
 """New replicas on lent trainer devices must not join the standalone HCCL/NCCL group."""
 
 import threading
+from contextlib import nullcontext
 from types import SimpleNamespace as NS
 
 import pytest
@@ -13,6 +14,7 @@ def _manager(monkeypatch, *, shared=True, prefix="npu", fail=False):
     events = []
     manager = CheckpointEngineManager.__new__(CheckpointEngineManager)
     manager.mode = "standalone"
+    manager.rpc_timeout = None
     manager.backend = "hccl" if prefix == "npu" else "nccl"
     manager.backend_cls = NS(backend_name=manager.backend)
     manager.sync_backend = "full"
@@ -189,7 +191,7 @@ def test_warm_publishes_learned_lora_weights(monkeypatch):
         model.base_model.model.linear.lora_B["default"].weight.fill_(2)
     wrapper = NS(
         model=model,
-        strategy=NS(unwrap_model=lambda module: module),
+        strategy=NS(unwrap_model=lambda module: module, params_for_read=lambda *_: nullcontext()),
         hf_config=NS(tie_word_embeddings=False),
         _get_default_group=lambda: "default",
     )

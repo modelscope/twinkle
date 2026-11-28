@@ -4,8 +4,9 @@
 A task differs from its siblings by data, not by type: whether the forward output carries
 vocab log-softmax logps (``requires_logps``), whether labels and outputs are token/sequence
 aligned (``token_level_labels``; False means the forward already reduced each sample, so
-packing/unpacking and sequence-shaped merging do not apply), and the optional
-``InputProcessor`` reduction method that must run after the forward (``postprocess``).
+packing/unpacking and sequence-shaped merging do not apply), the optional
+``InputProcessor`` reduction method that must run after the forward (``postprocess``), and
+whether a dataloader unit may be split into micro-batches at all (``micro_batchable``).
 
 The former per-task string sets scattered across ``_NON_LOGPS_TASKS``,
 ``InputProcessor.token_level_labels``, ``unpack_packed_sequences`` and
@@ -39,6 +40,13 @@ class TaskSpec:
     #: custom execution that replaced the module forward. Which one a MODEL carries is a
     #: model (family) property -- the row lists the kinds the task allows. Empty = legacy path.
     readout: Tuple[str, ...] = ()
+    #: False when one dataloader unit must reach the forward WHOLE, so the forward-only micro-batch
+    #: planner must not split it: the inputs are encoded inside forward (embedding's
+    #: InputProcessor produces input_ids there, not in collate, so the planner would read input_ids
+    #: before encoding exists), or the labels are organized per RECORD (decision readout) and a
+    #: sample-level split desynchronizes them. A recipe reads this instead of keeping its own list
+    #: of task names; the training-side counterpart of whole-batch eval.
+    micro_batchable: bool = True
 
 
 TASKS = {
@@ -53,7 +61,8 @@ TASKS = {
     # runs the forward-layer readout. Which one a model takes is decided at forward time
     # by whether it carries the head (TaskSpec.carries_task_head).
     'value': TaskSpec(requires_logps=False, readout=('task_head',)),
-    'embedding': TaskSpec(requires_logps=False, token_level_labels=False, postprocess='_postprocess_embedding'),
+    'embedding': TaskSpec(
+        requires_logps=False, token_level_labels=False, postprocess='_postprocess_embedding', micro_batchable=False),
     'seq_cls': TaskSpec(
         requires_logps=False, token_level_labels=False, postprocess='_postprocess_seq_cls', readout=('task_head',)),
     'reranker': TaskSpec(
@@ -65,7 +74,8 @@ TASKS = {
     # StartLux / generic / Laya) or a load-time custom forward ('task_forward': the
     # branch-isolation families OmniJev / Kev, plus Thx02 which reads the backbone directly).
     # Both are dispatched by the backends via this row's readout kinds, never by task name.
-    'decision': TaskSpec(requires_logps=False, token_level_labels=False, readout=('task_head', 'task_forward')),
+    'decision': TaskSpec(
+        requires_logps=False, token_level_labels=False, readout=('task_head', 'task_forward'), micro_batchable=False),
 }
 
 

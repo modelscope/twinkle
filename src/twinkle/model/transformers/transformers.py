@@ -93,8 +93,16 @@ def _no_sync_context(model, should_sync):
         if hasattr(model, "no_sync"):
             return model.no_sync()
         from torch.distributed.fsdp import FSDPModule
-        if isinstance(model, FSDPModule):
-            return _fsdp2_no_sync_context(model)
+        # The top-level object may be a wrapper around the FSDP-managed module (a PeftModel fitted
+        # after ``prepare``), so descend to the outermost FSDPModule, as ``_init_fsdp_dtype_bookkeeping``
+        # does. ``modules()`` yields a parent before its children, so the first hit is the FSDP root
+        # and the one ``set_requires_gradient_sync`` accepts.
+        fsdp_root = None
+        if isinstance(model, torch.nn.Module):
+            fsdp_root = model if isinstance(model, FSDPModule) else next(
+                (m for m in model.modules() if isinstance(m, FSDPModule)), None)
+        if fsdp_root is not None:
+            return _fsdp2_no_sync_context(fsdp_root)
     return contextlib.nullcontext()
 
 
@@ -3307,6 +3315,10 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         num_labels = kwargs.pop('num_labels', None)
         if task_head_loader is not None or task is not None:
             self._add_task_head(adapter_name, task or 'decision', task_head_loader, num_labels)
+            if isinstance(config_or_dir, str):
+                # A checkpoint directory may carry the trained head beside its LoRA weights: restore
+                # it now, so adding the adapter from a directory is complete without a second load.
+                self._load_task_head_checkpoint(config_or_dir, adapter_name)
         # A task readout head is not a LoRA target, so peft's mark-only-adapters sweep just
         # froze one attached before the wrap; re-activation rules live on the task's spec
         # (a no-op for models without that task's component).
@@ -3331,10 +3343,14 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         """Persist the attached decision scoring head beside a checkpoint, worker-side.
 
         The decision_checkpoint callback binds the driver's Ray proxy, which has no
-        ``_modules`` tree (the head lives on the workers), so head discovery and
-        ``head.save_pretrained`` must run here rather than on the stub. Only the master
-        rank writes the sidecar, matching the checkpoint save's ``Platform.is_master``
-        guard; the single-head decision readout is replicated, not a LoRA target.
+        ``_modules`` tree (the head lives on the workers), so head discovery,
+        ``head.save_pretrained`` AND the write lease run here rather than on the stub:
+        the lease stages on the machine that writes and uploads from there. Taken on the
+        driver, its staging path is a driver-local directory the worker writes into
+        instead -- on another node the upload finds nothing and the head is lost while the
+        log says it was saved. Only the master rank writes the sidecar, matching the
+        checkpoint save's ``Platform.is_master`` guard; the single-head decision readout
+        is replicated, not a LoRA target. Returns whether this rank found a head to write.
         """
         if not self._task_head_is_master():
             return False
@@ -3346,7 +3362,10 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                 break
         if head is None:
             return False
-        head.save_pretrained(checkpoint_dir, save_weights=save_weights)
+        from twinkle.utils.storage import write_dir
+
+        with write_dir(checkpoint_dir) as local:
+            head.save_pretrained(local, save_weights=save_weights)
         return True
 
     def _add_task_head(self, adapter_name: str, task, task_head_loader=None, num_labels=None) -> None:
@@ -3634,110 +3653,97 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
 
         # ZeRO-3 partitions parameters, so every branch below would otherwise read an empty local
         # shard: the base sync walks state_dict(), the LoRA-only sync walks the adapter state dict,
-        # and merge_adapter reads the LoRA matrices to fold them in. Gather once here so all three
-        # see full tensors. This is not the gather_parameters context manager: its __exit__ would
-        # re-partition mid-stream, and the generators below yield lazily across the whole sync.
-        # Pass the PREPARED model -- the strategy resolves the DeepSpeedEngine by walking .module,
-        # and unwrap_model peels the engine off, so handing it the PeftModel finds no engine. The
-        # parameter objects are the same either way; unwrapping does not copy them.
-        gather = getattr(self.strategy, 'gather_params_for_read', None)
-        if gather is not None:
-            gather(self.model, list(model.parameters()))
+        # and merge_adapter reads the LoRA matrices to fold them in. ``params_for_read`` gathers them
+        # for the whole read and puts them back afterwards. Pass the PREPARED model -- the strategy
+        # resolves the DeepSpeedEngine by walking .module, and unwrap_model peels the engine off, so
+        # handing it the PeftModel finds no engine. The parameter objects are the same either way;
+        # unwrapping does not copy them. The loan lives inside the generator because the engines
+        # pull one bucket at a time across the whole sync: it is taken on the first pull and
+        # returned when the stream ends or is closed, after merge/unmerge and after every bucket
+        # has been copied out, never in the middle. Closing the stream (GeneratorExit) and a raise
+        # inside it both leave through the ``with``, so the parameters never stay gathered behind
+        # a read, and a stream that is never pulled never gathers anything.
+        def weight_generator():
+            with self.strategy.params_for_read(self.model, list(model.parameters())):
+                _tied_duplicates = _local_tied_names()
 
-        _tied_duplicates = _local_tied_names()
+                if base_sync_done and adapter_name:
+                    if merge_and_sync:
+                        # LoRA Training and sync full model(merge_adapter)
+                        # merge and skip lora weigts(already merged)
+                        # trim prefix(base_model.model.) and suffix(.base_layer)
+                        def buckets():
+                            merge_here = isinstance(model, PeftModel) and getattr(self, '_lent_merged_model', None) is not model
+                            try:
+                                if merge_here:
+                                    model.merge_adapter()
+                                names = []
+                                for name, tensor in model.state_dict().items():
+                                    if is_lora_key(name) or name in _tied_duplicates:
+                                        continue
+                                    tensor = _checkpoint_tensor(tensor)
+                                    name = normalize_param_name(name, keep_base_layer=False)
+                                    names.append(name)
+                                    yield name, tensor
+                                print_weight_example(names)
+                            finally:
+                                # A borrowed-device publication stays merged on CPU until reclaim.
+                                # Ordinary exports still own their temporary merge/unmerge pair.
+                                if merge_here:
+                                    model.unmerge_adapter()
+                        yield from buckets()
+                    else:
+                        # LoRA-only mode: send only adapter weights.
+                        # Use PEFT's get_peft_model_state_dict for clean LoRA extraction
+                        from peft.utils import get_peft_model_state_dict
+                        lora_state_dict = get_peft_model_state_dict(model, adapter_name=adapter_name)
 
-        if base_sync_done and adapter_name:
-            if merge_and_sync:
-                # LoRA Training and sync full model(merge_adapter)
-                # merge and skip lora weigts(already merged)
-                # trim prefix(base_model.model.) and suffix(.base_layer)
-                def weight_generator():
-                    merge_here = isinstance(model, PeftModel) and getattr(self, '_lent_merged_model', None) is not model
-                    try:
-                        if merge_here:
-                            model.merge_adapter()
+                        def buckets():
+                            names = []
+                            for name, tensor in lora_state_dict.items():
+                                tensor = _checkpoint_tensor(tensor)
+                                name = normalize_param_name(name, keep_base_layer=True)
+                                names.append(name)
+                                yield name, tensor
+                            print_weight_example(names)
+                        yield from buckets()
+
+                else:
+                    # First full base-model sync.  When the sampler runs with
+                    # ``enable_lora`` (``merge_and_sync=False``), rename base weights to
+                    # the ``.base_layer.`` form for every module vLLM has LoRA-wrapped
+                    # (detected via ``model_keys``); otherwise send canonical names.
+                    from twinkle.checkpoint_engine.delta.trainer.backends.fsdp import convert_weight_keys
+
+                    add_base_layer = not merge_and_sync
+                    state_dict = convert_weight_keys(model.state_dict(), model)
+
+                    def buckets():
                         names = []
-                        for name, tensor in model.state_dict().items():
+                        for name, tensor in state_dict.items():
                             if is_lora_key(name) or name in _tied_duplicates:
                                 continue
                             tensor = _checkpoint_tensor(tensor)
                             name = normalize_param_name(name, keep_base_layer=False)
+                            if add_base_layer:
+                                name = add_base_layer_suffix(name, model_keys)
                             names.append(name)
                             yield name, tensor
                         print_weight_example(names)
-                    finally:
-                        # A borrowed-device publication stays merged on CPU until reclaim.
-                        # Ordinary exports still own their temporary merge/unmerge pair.
-                        if merge_here:
-                            model.unmerge_adapter()
-            else:
-                # LoRA-only mode: send only adapter weights.
-                # Use PEFT's get_peft_model_state_dict for clean LoRA extraction
-                from peft.utils import get_peft_model_state_dict
-                lora_state_dict = get_peft_model_state_dict(model, adapter_name=adapter_name)
+                    yield from buckets()
 
-                def weight_generator():
-                    names = []
-                    for name, tensor in lora_state_dict.items():
-                        tensor = _checkpoint_tensor(tensor)
-                        name = normalize_param_name(name, keep_base_layer=True)
-                        names.append(name)
-                        yield name, tensor
-                    print_weight_example(names)
-
-        else:
-            # First full base-model sync.  When the sampler runs with
-            # ``enable_lora`` (``merge_and_sync=False``), rename base weights to
-            # the ``.base_layer.`` form for every module vLLM has LoRA-wrapped
-            # (detected via ``model_keys``); otherwise send canonical names.
-            from twinkle.checkpoint_engine.delta.trainer.backends.fsdp import convert_weight_keys
-
-            add_base_layer = not merge_and_sync
-            state_dict = convert_weight_keys(model.state_dict(), model)
-
-            def weight_generator():
-                names = []
-                for name, tensor in state_dict.items():
-                    if is_lora_key(name) or name in _tied_duplicates:
-                        continue
-                    tensor = _checkpoint_tensor(tensor)
-                    name = normalize_param_name(name, keep_base_layer=False)
-                    if add_base_layer:
-                        name = add_base_layer_suffix(name, model_keys)
-                    names.append(name)
-                    yield name, tensor
-                print_weight_example(names)
-
-        # The gather above is a loan, not a gift: ZeRO-3's parameter coordinator drives the next
-        # forward from a recorded fetch trace, and parameters left AVAILABLE behind its back make
-        # that trace's prefetch queue pop the wrong entries ("tracing error ... expected the next
-        # N parameters in the parameter fetch queue"). Between steps the coordinator has already
-        # been reset, so putting the parameters back to the partitioned state restores exactly the
-        # state the gather found. The restore runs when the generator is exhausted or closed --
-        # after merge/unmerge and after every bucket has been copied out, never mid-stream.
-        restore = getattr(self.strategy, 'restore_params_after_read', None)
-        if restore is None:
-            return weight_generator()
-
-        def _restoring_generator():
-            try:
-                yield from weight_generator()
-            finally:
-                restore(self.model, list(model.parameters()))
-
-        return _restoring_generator()
+        return weight_generator()
 
     # ── Paired EMA support (policy→reference via checkpoint-engine) ─────────
     # send_weights / prepare_ema_sender / receive_weights_ema are inherited from
     # CheckpointEngineMixin (transport protocol); the weight-source hooks below feed them.
 
     def _get_local_weight_generator(self):
-        """Yield (name, local_tensor) for this rank's shard — no cross-rank gathering.
+        """Yield (name, full_tensor) for the paired-EMA stream, without HF conversion.
 
-        Used by paired EMA: the receiver holds the SAME shard layout (identical
-        parallel_spec), so names and shapes match one-to-one without HF conversion.
+        Used by paired EMA: the receiver slices each tensor to its own placement
+        (``blend_ema``), so the same names and shapes serve every shard layout.
         """
-        from twinkle.utils.framework import Torch
         model = self.strategy.unwrap_model(self.model)
         if isinstance(model, PeftModel):
             yield from self._local_lora_merged_generator(model)
@@ -3750,30 +3756,31 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
 
         The reference's state dict carries canonical names and no adapter tensors, so yielding
         PEFT-prefixed names (or lora_A/lora_B) KeyErrors on the receiver's first lookup. Fold the
-        adapter into the base weight and yield canonical names. The merge runs in the transport's
-        tensor space: ``Torch.to_local_tensor`` gathers a DTensor to its full tensor (the same call
-        the receiver's ``_get_local_state_dict`` makes), so W, A and B are gathered consistently and
-        ``W + (B @ A) * scaling`` is the ordinary full-model merge. Out-of-place: the live policy
-        parameters must stay unmerged for continued training.
+        adapter into the base weight and yield canonical names. The merge runs in the parameter's
+        own tensor space: a sharded (DTensor) base weight keeps its sharding -- ``B @ A``
+        all-gathers only ``lora_A`` and each rank folds its own rows, so no rank materializes
+        the full base weight or repeats the whole product -- and the merged weight is gathered
+        once for the stream, which carries full tensors. A plain tensor (DDP, or ZeRO-3
+        gathered for the read) merges in full. Out-of-place: the live policy parameters must
+        stay unmerged for continued training.
         """
-        from twinkle.utils.framework import Torch
+        import torch
         tied = _tied_duplicate_names(getattr(self, 'hf_config', None), model)
-        for name, tensor in model.state_dict().items():
-            if is_lora_key(name) or name in tied:
-                continue
-            if name.endswith('.base_layer.weight'):
-                module = model.get_submodule(name[:-len('.base_layer.weight')])
-                merged = Torch.to_local_tensor(tensor)
-                for adapter in module.lora_A:
-                    a = Torch.to_local_tensor(module.lora_A[adapter].weight)
-                    b = Torch.to_local_tensor(module.lora_B[adapter].weight)
-                    merged = merged + (b @ a) * module.scaling[adapter]
-            else:
-                merged = Torch.to_local_tensor(tensor)
-            yield normalize_param_name(name, keep_base_layer=False), merged
+        with torch.no_grad():
+            for name, tensor in model.state_dict().items():
+                if is_lora_key(name) or name in tied:
+                    continue
+                if name.endswith('.base_layer.weight'):
+                    module = model.get_submodule(name[:-len('.base_layer.weight')])
+                    for adapter in module.lora_A:
+                        tensor = tensor + (module.lora_B[adapter].weight @ module.lora_A[adapter].weight) * module.scaling[adapter]
+                yield normalize_param_name(name, keep_base_layer=False), Torch.to_local_tensor(tensor)
 
     def _get_local_state_dict(self):
-        """Return {name: param} for this rank's local shard (used by EMA receiver and naive sync)."""
-        from twinkle.utils.framework import Torch
+        """Return {name: tensor} of this rank's LIVE local state (EMA receiver and naive sync).
+
+        The values are ``state_dict()`` views of the parameters themselves: blending into them
+        updates the model, whereas a gathered copy would leave a sharded reference untouched.
+        """
         model = self.strategy.unwrap_model(self.model)
-        return {name: Torch.to_local_tensor(tensor) for name, tensor in model.state_dict().items()}
+        return dict(model.state_dict())

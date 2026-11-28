@@ -9,6 +9,22 @@ from twinkle import Platform, find_free_port, find_node_ip, get_logger, requires
 from .. import _torch_setup
 from .resource_manager import ResourceManager, _allocation_address
 
+# What a dataclass field's accessor raises when it has no answer to give, and the ref scans
+# therefore leave the field untouched: undefined (AttributeError), not defined for this instance
+# (TypeError, NotImplementedError), or -- transformers >= 5.x heterogeneous models such as gemma4 --
+# a per-layer attribute (head_dim) read off the global config, which the heterogeneity
+# ``__getattribute__`` hook refuses with AmbiguousGlobalPerLayerAttributeError (a RuntimeError
+# subclass, named here so a plain RuntimeError still propagates). Any other exception is a defect
+# in the accessor: hiding the field would turn it into a silent default.
+try:
+    from transformers.integrations.heterogeneity.configuration_utils import (
+        AmbiguousGlobalPerLayerAttributeError as _AmbiguousPerLayer,
+    )
+except ImportError:  # transformers without the heterogeneity integration never raises it
+    _AmbiguousPerLayer = None
+_FIELD_UNAVAILABLE = ((AttributeError, TypeError, NotImplementedError, _AmbiguousPerLayer) if _AmbiguousPerLayer
+                      else (AttributeError, TypeError, NotImplementedError))
+
 
 def worker_setup_hook() -> None:
     """Publish this worker's initialization address before loading startup plugins or child processes."""
@@ -144,6 +160,24 @@ class LazyCollect:
     def __getitem__(self, key):
         return self._project('getitem', key)
 
+    def split(self, parts):
+        """Slice the collected value along its first axis in ONE remote projection.
+
+        :meth:`__getitem__` per part would collect the whole value on a remote worker once per
+        slice (``len(parts)`` full collects). Here one task collects once, emits every slice as its
+        own object, and returns the refs; each comes back as the handle a per-slice ``__getitem__``
+        would have produced. ``parts`` is a sequence of ``slice`` objects (or int indices).
+        """
+        import ray
+
+        remote = RayHelper._get_remote_component(_split_collected)
+        refs = ray.get(remote.options(num_cpus=0).remote(
+            self._futures, self._method, self._collect_func, self.device_mesh, list(parts), self._timeout))
+        # The returned list holds the slice refs themselves: ``ray.get`` of the outer ref opens the
+        # list only, and an inner ObjectRef is passed through as a reference, not dereferenced.
+        return [LazyCollect([ref], 'none', self._collect_func, self.device_mesh, timeout=self._timeout)
+                for ref in refs]
+
     def get(self, key, default=None):
         return self._project('get', key, default)
 
@@ -156,6 +190,16 @@ def _completion_token(refs):
     import ray
     if refs:
         ray.wait(refs, num_returns=len(refs), fetch_local=False)
+
+
+def _split_collected(futures, method, collect_func, device_mesh, parts, timeout):
+    """Collect once and put each first-axis slice as its own object; returns the refs in ``parts`` order."""
+    import ray
+
+    value = LazyCollect(futures, method, collect_func, device_mesh, timeout=timeout).result()
+    while RayHelper._is_handle(value):
+        value = value.result() if isinstance(value, LazyCollect) else ray.get(value, timeout=timeout)
+    return [ray.put(value[part]) for part in parts]
 
 
 def _project_collected(futures, method, collect_func, device_mesh, operation, arguments, timeout):
@@ -290,11 +334,12 @@ class RayHelper:
         assert RayHelper._registry is not None
 
     @staticmethod
-    def initialize(nproc_per_node: int, ncpu_proc_per_node: int, device_groups):
+    def initialize(nproc_per_node: Optional[int], ncpu_proc_per_node: int, device_groups):
         """Initialize RayHelper.
 
         Args:
-            nproc_per_node: How many processes in one node.
+            nproc_per_node: How many processes in one node; ``None`` reads it from the cluster
+                (:meth:`ResourceManager.infer_nproc_per_node`).
             ncpu_proc_per_node: How many cpu processes in one node.
             device_groups: The device groups to initialize.
         """
@@ -581,6 +626,36 @@ class RayHelper:
         return isinstance(value, LazyCollect) or (ray is not None and isinstance(value, ray.ObjectRef))
 
     @staticmethod
+    def reown(values):
+        """Materialise ``values`` in THIS process and re-put them, so this process owns the objects.
+
+        A handle handed over by another actor (a rollout's ``stash``, a borrowing driver) keeps
+        that actor as the owner: when it exits, Ray's distributed reference counting can erase the
+        object before a later consumer's borrow reaches it (``ReferenceCountingAssertionError``
+        on a ``ray.get`` of a ref this process still holds). Fetching the kept values here and
+        putting them back removes the cross-actor borrow chain -- the consumer fetches objects
+        whose owner (this process) outlives its own work. All plain ``ObjectRef`` handles are
+        fetched in ONE ``ray.get``; a ``LazyCollect`` materialises through its own ``result()``.
+        Outside ray, or inside a ray worker (whose owner already is the driver), ``values`` come
+        back as is.
+        """
+        if not RayHelper.ray_inited() or RayHelper.is_worker():
+            return values
+        import ray
+
+        values = list(values)
+        plain = [value for value in values if isinstance(value, ray.ObjectRef)]
+        fetched = dict(zip(plain, ray.get(plain))) if plain else {}
+        owned = []
+        for value in values:
+            if isinstance(value, ray.ObjectRef):
+                value = fetched[value]
+            elif isinstance(value, LazyCollect):
+                value = value.result()
+            owned.append(ray.put(value))
+        return owned
+
+    @staticmethod
     def _resolve_arg_refs(value: Any, resolved: Dict[Any, Any]) -> Any:
         """Materialise remote handles (ObjectRef / LazyCollect) anywhere inside an argument value.
 
@@ -609,9 +684,7 @@ class RayHelper:
             for field in fields(value):
                 try:
                     fv = getattr(value, field.name)
-                except Exception:
-                    # A field whose access raises (e.g. transformers heterogeneous per-layer
-                    # config attributes) cannot carry a usable handle; keep it untouched.
+                except _FIELD_UNAVAILABLE:
                     continue
                 object.__setattr__(result, field.name,
                                    RayHelper._resolve_arg_refs(fv, resolved))
@@ -638,8 +711,7 @@ class RayHelper:
             for field in fields(value):
                 try:
                     fv = getattr(value, field.name)
-                except Exception:
-                    # A field whose access raises cannot carry a usable handle; skip it.
+                except _FIELD_UNAVAILABLE:
                     continue
                 RayHelper._collect_arg_refs(fv, refs)
 
@@ -707,10 +779,7 @@ class RayHelper:
                 for field in fields(value):
                     try:
                         fv = getattr(value, field.name)
-                    except Exception:
-                        # A field whose access raises (e.g. transformers heterogeneous per-layer
-                        # config attributes such as gemma4 head_dim) cannot carry a usable
-                        # handle; the ref scan must not trigger such getters.
+                    except _FIELD_UNAVAILABLE:
                         continue
                     if _carries_ref(fv):
                         return True

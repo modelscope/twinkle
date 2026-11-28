@@ -182,11 +182,11 @@ def _make(script, token_face=False, segment_policy='drop', max_length=None, merg
         template.max_length = max_length
     engine = _Engine(script, token_face=token_face, tokenizer=tokenizer)
     rollout = MultiTurnRollout(response_callback=engine, template=template, segment_policy=segment_policy)
-    # 58b2b979 gated the strip-recurrence fold on harness.merge_strips (ms_agent declares it).
-    # A test that feeds ms-agent-style stripped merged echoes must declare the harness, else the
-    # rollout folds raw concatenation and reads the continuation as a rewrite. noise_reply=None
-    # keeps every request a generation, exactly as harness=None did.
-    rollout.harness = SimpleNamespace(merge_strips=True, noise_reply=lambda *a, **k: None) if merge_strips else None
+    # A test that feeds ms-agent-style stripped merged echoes must declare the harness whose
+    # echo_fold strips, else the rollout folds raw concatenation and reads the continuation as
+    # a rewrite. noise_reply=None keeps every request a generation, exactly as harness=None did.
+    rollout.harness = (SimpleNamespace(echo_fold=str.strip, noise_reply=lambda *a, **k: None)
+                       if merge_strips else None)
     return rollout, engine, template, tokenizer
 
 

@@ -9,6 +9,7 @@ from twinkle import remote_function
 from twinkle.data_format import Trajectory
 from twinkle.data_format.message import Tool as ToolInfo
 from twinkle.utils import get_logger
+from twinkle_agentic.utils.probe import append_probe
 from .snapshot import list_workspace
 
 logger = get_logger()
@@ -27,11 +28,9 @@ def _record_tool_exec(episode_id: str, n: int) -> None:
     root = os.environ.get('TWINKLE_ROLLOUT_TRAJ_DUMP')
     if not root:
         return
-    import json
-    os.makedirs(root, exist_ok=True)
     rank = int(os.environ.get('RANK') or os.environ.get('LOCAL_RANK') or 0)
-    with open(os.path.join(root, f'tool_counts.rank{rank}.jsonl'), 'a', encoding='utf-8') as handle:
-        handle.write(json.dumps({'episode_id': episode_id, 'executed': int(n)}) + '\n')
+    append_probe('TWINKLE_ROLLOUT_TRAJ_DUMP', f'tool_counts.rank{rank}.jsonl',
+                 {'episode_id': episode_id, 'executed': int(n)})
 
 
 # What :meth:`Env.run_script` returns when it had to kill the script. 124 is

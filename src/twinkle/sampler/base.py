@@ -219,12 +219,18 @@ class Sampler(ABC):
         Items travel over a thread-safe queue and the generator's exceptions surface at the consumer.
         Ending the iteration -- normally or by closing it early -- does not return until the loop-side
         task has really exited, generator finalisation included: no engine work may outlive the caller
-        (the weight-sync paths release weights right after a stream ends).
+        (the weight-sync paths release weights right after a stream ends). An early close cancels the
+        loop-side drain, so the cancellation reaches the generator where it is suspended and its
+        ``finally`` runs at once: an engine's abort and lock release no longer wait for the generation
+        to run out of tokens. The cancellation is delivered once, so awaited cleanup inside that
+        ``finally`` still completes before the close returns.
         """
         q = queue.Queue()
         sentinel = object()
+        started = queue.Queue()
 
         async def _drain():
+            started.put(asyncio.current_task())
             try:
                 async for item in async_gen:
                     q.put(item)
@@ -236,7 +242,7 @@ class Sampler(ABC):
                 finally:
                     q.put(sentinel)
 
-        drained = asyncio.run_coroutine_threadsafe(_drain(), self._async_loop)
+        asyncio.run_coroutine_threadsafe(_drain(), self._async_loop)
         try:
             while True:
                 item = q.get()
@@ -246,7 +252,18 @@ class Sampler(ABC):
                     raise item
                 yield item
         finally:
-            drained.result()
+            # The loop runs for the sampler's lifetime, so the drain always starts and hands over its task.
+            task = started.get()
+            if not task.done():
+                self._async_loop.call_soon_threadsafe(task.cancel)
+
+            async def _join():
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass  # the early close above: the drain exited through the cancellation it asked for
+
+            asyncio.run_coroutine_threadsafe(_join(), self._async_loop).result()
 
     @staticmethod
     async def _gather_generation_tasks(coroutines):

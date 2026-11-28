@@ -9,6 +9,7 @@ from collections import deque
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
+from twinkle import Platform
 from twinkle.utils import get_logger
 
 logger = get_logger()
@@ -27,23 +28,12 @@ _SWITCH_COST_WINDOW = 3
 _SWITCH_COST_FALLBACK_S = 10.0
 
 
-def _is_cuda_oom(exc: BaseException) -> bool:
-    """True if ``exc`` or its ray-wrapped cause chain is a CUDA out-of-memory error.
-
-    ray flattens the worker's ``torch.OutOfMemoryError`` into a ``RayTaskError`` whose message carries
-    the original text; detect by class name or message so this module need not import torch.
-    """
-    seen: set = set()
-    cur: BaseException | None = exc
-    while cur is not None and id(cur) not in seen:
-        seen.add(id(cur))
-        if type(cur).__name__ == 'OutOfMemoryError':
-            return True
-        text = str(cur)
-        if 'CUDA out of memory' in text or 'OutOfMemoryError' in text:
-            return True
-        cur = cur.__cause__ or cur.__context__
-    return False
+def engine_memory_fraction(rollout_config: Any) -> Optional[float]:
+    """The fraction of a card the rollout engine reserves: vLLM's ``gpu_memory_utilization``, or
+    SGLang's ``mem_fraction_static``; ``None`` when the config names neither."""
+    if getattr(rollout_config, 'rollout_sampler', None) == 'vllm':
+        return rollout_config.vllm_gpu_memory_utilization
+    return getattr(rollout_config, 'sglang_mem_fraction_static', None)
 
 
 @dataclass(frozen=True)
@@ -139,10 +129,7 @@ class RLResourceEstimator:
         memory = getattr(rollout_config, 'resource_gpu_memory_gib', None)
         if memory is None:
             raise ValueError('resource_gpu_memory_gib is required for resource estimation.')
-        utilization = (rollout_config.vllm_gpu_memory_utilization
-                       if rollout_config.rollout_sampler == 'vllm'
-                       else (getattr(rollout_config, 'sglang_mem_fraction_static', None) or 0.9))
-        return cls(gpu_memory_gib=memory, utilization=utilization)
+        return cls(gpu_memory_gib=memory, utilization=engine_memory_fraction(rollout_config) or 0.9)
 
     @staticmethod
     def prompt_length_summary(lengths: Iterable[int]) -> Dict[str, int]:
@@ -508,6 +495,12 @@ class ClusterAdapter:
     * :meth:`reclaim` before the batch is handed out retires the replicas on ``lend_ranks`` (their
       requests are resubmitted to the other replicas) and reloads ``model``.
 
+    A lend is planned against the measured headroom when ``engine_memory_fraction`` is given: once
+    the trainer is offloaded, the adapter asks it how much of each card a reserve of that fraction
+    would leave free, and skips the lend (trainer reloaded, the tightest margin logged) instead of
+    growing an engine that cannot fit. The out-of-memory error on the grown replica stays as the
+    last-resort guard, classified through ``Platform.is_out_of_memory``.
+
     A new replica is passed to ``warmups[role]`` before it takes requests (the sampler's
     ``checkpoint_manager.warm`` loads the current weights into it). ``widths[role]`` is the device
     count of one replica of that role (default 1). Paired ``before_lend`` / ``after_reclaim``
@@ -541,9 +534,12 @@ class ClusterAdapter:
                  ratio_up: float = 1.5,
                  ratio_down: float = 1.2,
                  cooldown: int = 5,
-                 lend_idle_ratio: float = 0.3):
+                 lend_idle_ratio: float = 0.3,
+                 engine_memory_fraction: float | None = None):
         if not roles:
             raise ValueError('ClusterAdapter needs at least one role.')
+        if engine_memory_fraction is not None and not 0 < engine_memory_fraction <= 1:
+            raise ValueError(f'engine_memory_fraction must be in (0, 1], got {engine_memory_fraction}.')
         if window < 1 or cooldown < 0:
             raise ValueError(f'window must be >= 1 and cooldown >= 0, got {window} / {cooldown}.')
         if not 1.0 <= ratio_down <= ratio_up:
@@ -569,6 +565,8 @@ class ClusterAdapter:
         self.ratio_down = ratio_down
         self.cooldown = cooldown
         self.lend_idle_ratio = lend_idle_ratio
+        #: the fraction of a card the grown engine reserves (``None``: no budget, the OOM guard alone)
+        self.engine_memory_fraction = engine_memory_fraction
         self._spare = sorted(spare_ranks)
         self._history = {name: deque(maxlen=window) for name in self.roles}
         self._engaged = False
@@ -641,16 +639,29 @@ class ClusterAdapter:
                 if name in self.before_lend:
                     self.before_lend[name]()
                 self.model.offload_to_cpu()
+                # Budget first: the trainer's residual footprint (staging buffers, NCCL groups,
+                # context) stays on its ranks after the offload, so an engine's reserve (fraction x
+                # the whole card) can exceed what is left. Measured before anything is grown, the
+                # skip costs one trainer reload; caught as an OOM it would also cost a half-built
+                # replica and its teardown.
+                headroom = self._lend_headroom()
+                if headroom is not None and headroom < 0:
+                    self._restore_trainer()
+                    logger.warning(
+                        f'ClusterAdapter: lend to {name} skipped on ranks {lend_targets}: after the '
+                        f'trainer offload a reserve of {self.engine_memory_fraction:.0%} of the card '
+                        f'leaves {headroom:.1%} at the tightest rank; lower the engine memory '
+                        'utilization to enable lending.')
+                    return
                 self.roles[name].add_workers(count, warmup=self.warmups.get(name), ranks=lend_targets)
             except BaseException as exc:
-                if not _is_cuda_oom(exc):
+                if not Platform.is_out_of_memory(exc):
                     self._restore_trainer()
                     raise
-                # defect117: the trainer process's residual CUDA footprint (staging buffers, NCCL
-                # groups, context) stays on its ranks after offload_to_cpu, so a grown engine's
-                # warm reserve (util x the whole card) can exceed the remaining free memory.
+                # The reserve fit at plan time but the engine still ran out (the trainer's own
+                # allocations between plan and grow, engine overheads outside its reserve).
                 # Retire the half-built replica, reload the trainer, and skip the lend (training
-                # continues) instead of crashing; lowering util enables it.
+                # continues) instead of crashing; lowering the utilization enables it.
                 try:
                     self.roles[name].remove_workers(ranks=lend_targets)
                 except BaseException:
@@ -679,6 +690,16 @@ class ClusterAdapter:
                 self._restore_trainer()
             self._switch_overheads.append(self._lend_duration + (time.monotonic() - started))
             self._lend_duration = 0.0
+
+    def _lend_headroom(self) -> float | None:
+        """The card fraction left at the tightest trainer rank once the grown engine has taken
+        ``engine_memory_fraction`` of it. ``None`` means there is no budget to plan with -- no
+        fraction was given, or this trainer / platform cannot measure free memory -- and the
+        out-of-memory guard on the grow stays the only check."""
+        if self.engine_memory_fraction is None:
+            return None
+        probe = getattr(self.model, 'lend_headroom', None)
+        return None if probe is None else probe(self.engine_memory_fraction)
 
     def _restore_trainer(self) -> None:
         self.model.reload_to_gpu()

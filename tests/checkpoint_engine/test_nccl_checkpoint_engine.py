@@ -156,28 +156,49 @@ def test_failed_init_destroys_the_half_built_group(monkeypatch):
     assert comm.destroyed and engine._comm is None and not engine._group_initialized
 
 
-def test_delta_receiver_skips_stale_wire_probes():
+def test_rendezvous_receiver_drains_every_queued_probe():
+    """A receiver holding several re-sent probes consumes all of them before it reports ready.
+
+    The rendezvous must return with an empty queue: the first manifest is read without any
+    stale-probe skip (the drain loops are gone), so a leftover probe would be unpickled as one.
+    """
+    from twinkle.checkpoint_engine.nccl_checkpoint_engine import NCCLCheckpointEngine
+
+    wire = SimpleNamespace(sent=[], send=lambda msg: wire.sent.append(msg))
+    for round_no in (0, 1):
+        send_auth_pyobj(wire, {'wire_probe': True, 'round': round_no}, 'k')
+    engine = NCCLCheckpointEngine(bucket_size=16)
+    engine.rank, engine.world_size, engine.auth_key = 1, 3, 'k'
+    topics, payloads = [engine.topic + '__wire_probe__'] * 2, list(wire.sent)
+    engine.socket = SimpleNamespace(poll=lambda ms: bool(topics), recv_string=lambda: topics.pop(0),
+                                    recv=lambda copy=True: payloads.pop(0))
+    # The peer receiver reports ready too, so the one collective ends the rendezvous.
+    engine._comm = _FakeComm(peers=[1, 0, 0])
+    engine._rendezvous_subscribers()
+    assert not topics and not payloads and engine._comm.reduces == 1
+
+
+def test_delta_receiver_verifies_the_manifest_signature():
     from twinkle.checkpoint_engine.delta.transport.nccl_engine import DeltaShardedCheckpointEngine
     engine = DeltaShardedCheckpointEngine(bucket_size=16)
     engine.rank = 1
     engine.auth_key = 'k'
     wire = SimpleNamespace(sent=[], send=lambda msg: wire.sent.append(msg))
-    send_auth_pyobj(wire, {'wire_probe': True}, engine.auth_key)
-    topics = [engine.topic + '__wire_probe__', engine.topic + '__wire_probe__', engine.topic]
-    dropped = []
+    send_auth_pyobj(wire, {'terminal_empty': True}, engine.auth_key)
+    topics = [engine.topic]
     engine.socket = SimpleNamespace(recv_string=lambda: topics.pop(0),
-                                    recv=lambda copy=True: dropped.append(1) or wire.sent[0],
-                                    recv_pyobj=lambda: {'terminal_empty': True})
+                                    recv=lambda copy=True: wire.sent[0],
+                                    recv_pyobj=lambda: pytest.fail('the manifest must not be read as plain pickle'))
     assert list(engine.receive_weights()) == []
-    assert not topics and len(dropped) == 2
+    assert not topics
 
 
-def test_delta_receiver_rejects_unsigned_wire_probe():
+def test_delta_receiver_rejects_unsigned_manifest():
     from twinkle.checkpoint_engine.delta.transport.nccl_engine import DeltaShardedCheckpointEngine
     engine = DeltaShardedCheckpointEngine(bucket_size=16)
     engine.rank = 1
     engine.auth_key = 'k'
-    engine.socket = SimpleNamespace(recv_string=lambda: engine.topic + '__wire_probe__',
+    engine.socket = SimpleNamespace(recv_string=lambda: engine.topic,
                                     recv=lambda copy=True: b'\x00' * 40,
                                     recv_pyobj=lambda: {'terminal_empty': True})
     with pytest.raises(RuntimeError, match='HMAC verification failed'):

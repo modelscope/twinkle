@@ -28,6 +28,7 @@ from twinkle_agentic.envs.base import NoSlot
 from twinkle_agentic.envs.env_tool import EnvTool
 from twinkle_agentic.protocol.api_sampler import APIGenerationError
 from twinkle_agentic.tools.tool_manager import ToolManager
+from twinkle_agentic.utils.probe import append_probe
 from twinkle_agentic.verifier.result_check import CheckContext, checks_from_dicts, run_checks
 from .endpoint import ENDPOINTS, EndpointRequest, PolicyEndpoint, assistant_message
 from .ledger import MessageLedger, TurnLedger
@@ -65,9 +66,7 @@ def _dump_rollout_rows(episode_id: str, rows: list) -> None:
     root = os.environ.get('TWINKLE_ROLLOUT_TRAJ_DUMP')
     if not root:
         return
-    os.makedirs(root, exist_ok=True)
     rank = int(os.environ.get('RANK') or os.environ.get('LOCAL_RANK') or 0)
-    path = os.path.join(root, f'rows.rank{rank}.jsonl')
 
     def _grid(value: Any) -> Any:
         # image_grid_thw / video_grid_thw arrive as a tensor (one row per media item);
@@ -81,30 +80,30 @@ def _dump_rollout_rows(episode_id: str, rows: list) -> None:
     def _media_count(value: Any) -> Optional[int]:
         return len(value) if isinstance(value, (list, tuple)) else None
 
-    with open(path, 'a', encoding='utf-8') as handle:
-        for seg, row in enumerate(rows):
-            messages = row.get('messages') or []
-            rec = {
-                'episode_id': episode_id,
-                'segment_index': row.get('segment_index', seg),
-                'rank': rank,
-                'input_ids': row.get('input_ids') or [],
-                'labels': row.get('labels') or [],
-                'completion_mask': row.get('completion_mask'),
-                'response_token_ids': row.get('response_token_ids') or [],
-                'response_positions': row.get('response_positions') or [],
-                'rollout_logps': row.get('rollout_logps'),
-                'messages': messages,
-                'stop_reason': row.get('stop_reason'),
-                # D6 media frame: raw media counts + the processor grid. The judge checks
-                # image-count consistency and the placeholder-token expansion against the grid.
-                'images_count': _media_count(row.get('images')),
-                'videos_count': _media_count(row.get('videos')),
-                'audios_count': _media_count(row.get('audios')),
-                'image_grid_thw': _grid(row.get('image_grid_thw')),
-                'video_grid_thw': _grid(row.get('video_grid_thw')),
-            }
-            handle.write(json.dumps(rec, default=str) + '\n')
+    filename = f'rows.rank{rank}.jsonl'
+    for seg, row in enumerate(rows):
+        messages = row.get('messages') or []
+        rec = {
+            'episode_id': episode_id,
+            'segment_index': row.get('segment_index', seg),
+            'rank': rank,
+            'input_ids': row.get('input_ids') or [],
+            'labels': row.get('labels') or [],
+            'completion_mask': row.get('completion_mask'),
+            'response_token_ids': row.get('response_token_ids') or [],
+            'response_positions': row.get('response_positions') or [],
+            'rollout_logps': row.get('rollout_logps'),
+            'messages': messages,
+            'stop_reason': row.get('stop_reason'),
+            # D6 media frame: raw media counts + the processor grid. The judge checks
+            # image-count consistency and the placeholder-token expansion against the grid.
+            'images_count': _media_count(row.get('images')),
+            'videos_count': _media_count(row.get('videos')),
+            'audios_count': _media_count(row.get('audios')),
+            'image_grid_thw': _grid(row.get('image_grid_thw')),
+            'video_grid_thw': _grid(row.get('video_grid_thw')),
+        }
+        append_probe('TWINKLE_ROLLOUT_TRAJ_DUMP', filename, rec)
 
 
 # Termination reasons surfaced via ``trajectory['stop_reason']``. The sampler
@@ -131,17 +130,9 @@ def _record_dispatch_probe(event: str, episode_id: str, **fields: Any) -> None:
     order that got it there, so this records each step entry, each session open, and each harness
     wait/item/serve per episode. Env-gated: unset, it does nothing.
     """
-    import json
     import os
-
-    root = os.environ.get('TWINKLE_DISPATCH_PROBE')
-    if not root:
-        return
-    os.makedirs(root, exist_ok=True)
-    path = os.path.join(root, f'dispatch.{os.getpid()}.jsonl')
-    with open(path, 'a', encoding='utf-8') as handle:
-        handle.write(json.dumps({'t': time.monotonic(), 'event': event, 'episode_id': episode_id,
-                                 **fields}, default=str) + '\n')
+    append_probe('TWINKLE_DISPATCH_PROBE', f'dispatch.{os.getpid()}.jsonl',
+                 {'t': time.monotonic(), 'event': event, 'episode_id': episode_id, **fields})
 
 
 #: Put on an episode's request queue when its agent program exits.
@@ -159,8 +150,8 @@ class EpisodeError(RuntimeError):
 
     Raised for a prompt that leaves no room for one generated token, an agent that timed out,
     exited non-zero or never called the endpoint, tool markup still malformed after the retries,
-    a failed API generation before any turn, and a step for an episode this rollout no longer
-    holds. Any other exception is a bug and stops the run.
+    a failed API generation before any turn, an env session that could not be opened, and a step
+    for an episode this rollout no longer holds. Any other exception is a bug and stops the run.
     """
 
 
@@ -748,12 +739,14 @@ class MultiTurnRollout:
             _record_dispatch_probe('reset_start', ep.episode_id)
             try:
                 result = self.env.reset(ep.episode_id, ep.trajectory, wait=session_wait)
-            except TimeoutError as exc:
-                # A waiting reset that exhausts its slot deadline raises a bare TimeoutError. The batch
-                # driver's __call__ catches only EpisodeError, so without this wrap a full pool crashes
-                # the whole batch instead of recording one generation_error row. Discard the registration
-                # (no session opened) and surface it as an episode failure, preserving the real cause.
-                self._discard(ep.episode_id)
+            except Exception as exc:
+                # A reset that cannot open a session is this episode's failure, not the batch's: a waiting
+                # reset that exhausts its slot deadline raises a bare TimeoutError, an env whose sandbox
+                # cannot start raises whatever its backend reports. The batch __call__ catches only
+                # EpisodeError, so without this wrap one bad episode crashes the whole batch instead of
+                # recording one generation_error row. _step discards the registration (no session opened)
+                # on the way out; the real cause is preserved on the wrap.
+                logger.warning(f'episode {ep.episode_id!r} could not open an env session.', exc_info=True)
                 raise EpisodeError(f'episode {ep.episode_id!r} could not open an env session: {exc}') from exc
             _record_dispatch_probe('reset_returned', ep.episode_id, discarded=ep.discarded)
             if isinstance(result, NoSlot):
@@ -1323,7 +1316,7 @@ class MultiTurnRollout:
             # The incoming ``canonical`` is built by _canonical, which ALWAYS strips content
             # boundary whitespace, so the merged view must be canonicalised the same way or a
             # whitespace-bearing merge reads as a rewrite (58b2b979 dropped this strip; the
-            # harness-gated _fold_merged only models how pieces accumulate, not the wire form).
+            # harness-gated echo_fold only models how pieces accumulate, not the wire form).
             merged_view = ep.sent[:ep.split_start] + [
                 ('assistant', ep.merged_content.strip(), ep.sent[-1][2], '')]
             if (ep.last_reply is not None and ep.last_reply.get('finish_reason') == 'length'
@@ -1426,13 +1419,12 @@ class MultiTurnRollout:
         return self._continue(ep)
 
     def _fold_merged(self, text: str) -> str:
-        """Fold one piece of a split turn the way the episode's client folds its merged view.
+        """Fold one piece of a split turn the way the episode's agent folds its merged view.
 
-        Raw concatenation is the protocol default; a harness whose agent strips each stored
-        message's boundary whitespace declares ``merge_strips``, and this fold strips. The
-        accumulation and the recognition in ``_serve`` share this ONE rule.
+        The rule is the harness's (:meth:`CliAgent.echo_fold`; raw concatenation without a
+        harness). The accumulation and the recognition in ``_serve`` share this ONE rule.
         """
-        return text.strip() if self.harness is not None and self.harness.merge_strips else text
+        return self.harness.echo_fold(text) if self.harness is not None else text
 
     def _continue_generation(self, ep: _Episode, request: EndpointRequest, canonical: list,
                              tools_key: str) -> tuple[list, RolloutStatus]:
@@ -1472,11 +1464,9 @@ class MultiTurnRollout:
         if ep.merged_content is None:
             ep.split_start = len(ep.sent) - 1
             ep.merged_content = self._fold_merged(prev_wire.get('content') or '')
-        # The agent's merged view of a continued turn is the raw concatenation by protocol;
-        # a harness whose agent strips each stored message at send time declares
-        # ``merge_strips``, and the fold below applies the SAME rule the recognition in
-        # ``_serve`` reads -- one rule on both sides, no protocol-layer bet on a specific
-        # agent's private behaviour (the attempt4 crash, defect110 follow-up).
+        # The fold applies the agent's own rule the recognition in ``_serve`` reads -- one
+        # rule on both sides, no protocol-layer bet on a specific agent's private
+        # behaviour (the attempt4 crash, defect110 follow-up).
         ep.merged_content = self._fold_merged(ep.merged_content + (message.get('content') or ''))
         ep.sent = canonical + [_canonical(message)]
         ep.tools_key = tools_key
