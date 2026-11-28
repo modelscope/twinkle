@@ -1102,6 +1102,10 @@ class Template:
             if response.tool_calls:
                 message['tool_calls'] = list(response.tool_calls)
             feature['reasoning_started'] = bool(response.reasoning_started)
+        else:
+            # The flag describes the whole sequence: the decoded message may have closed the block
+            # the prompt had open, and the appended feature still carries the prompt's value.
+            feature['reasoning_started'] = self._reasoning_started(feature['input_ids'])
         feature['messages'] = list(prefix.get('messages') or ()) + [message]
         feature['tools'] = list(prefix.get('tools') or ())
         if 'engine_input_ids' in prefix:

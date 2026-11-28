@@ -81,6 +81,24 @@ def test_render_delta_retokenizes_the_bridge_text_across_a_token_boundary():
     assert bridge[:2] == [ord('\n'), ord('<')]
 
 
+def test_render_delta_falls_back_to_the_anchors_when_the_template_renders_no_text():
+    """``render_text`` answering None (a template whose render is already partly token ids) hands
+    the decision to the anchors instead of failing on the None; the anchors refuse this seam."""
+    from twinkle.template.contract.encoding import render_delta
+
+    tok = _NewlineMergingTokenizer()
+    history = [{'role': 'user', 'content': 'hi'}]
+    reply = [{'role': 'assistant', 'content': '<think>done'}]
+    render = lambda messages, gen_prompt: tok.encode(tok.apply_chat_template(messages, add_generation_prompt=gen_prompt))
+    text = lambda messages, gen_prompt: tok.apply_chat_template(messages, add_generation_prompt=gen_prompt)
+    bridge = render_delta(history, reply, gen_prompt_before=True, gen_prompt_after=False, render=render,
+                          render_text=text, encode=tok.encode)
+    assert bridge[:2] == [ord('\n'), ord('<')]
+    with pytest.raises(RuntimeError, match='non-monotonic render'):
+        render_delta(history, reply, gen_prompt_before=True, gen_prompt_after=False, render=render,
+                     render_text=lambda messages, gen_prompt: None, encode=tok.encode)
+
+
 def _history_dependent_render(messages, gen_prompt):
     """Non-monotonic AND history-dependent: the LAST assistant turn is rendered bare while it is
     last, and decorated once a turn follows it; a following user turn quotes the decoration."""
@@ -194,6 +212,21 @@ def test_append_completion_with_a_decoded_message_skips_the_decoder_and_keeps_th
     assert feature['engine_input_ids'] == [1, 2, 3, 4]
     assert feature['input_ids'] == [1, 2, 3, 4]
     assert 'reasoning_started' in feature
+
+
+def test_append_completion_with_a_decoded_message_recomputes_reasoning_started():
+    """The flag describes the whole sequence: a decoded turn that closes the reasoning block the
+    prompt had open must flip it, not carry the prompt's value over."""
+    template = _template(_CharProcessor())
+    template.max_length = None
+    template.truncation_strategy = 'raise'
+    template.task_type = 'causal_lm'
+    template._reasoning_started = lambda ids: ids[-1] != 4  # the appended turn closes the block
+    prompt = {'messages': [{'role': 'user', 'content': 'hi'}], 'input_ids': [1, 2], 'labels': [2, -100],
+              'reasoning_started': True}
+    reply = {'role': 'assistant', 'content': 'yo', 'reasoning_content': 'thought'}
+    feature = template.append_completion(prompt, [3, 4], message=reply)
+    assert feature['reasoning_started'] is False
 
 
 def test_append_completion_rejects_a_non_assistant_decoded_message():

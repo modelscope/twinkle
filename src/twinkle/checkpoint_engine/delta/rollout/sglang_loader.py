@@ -56,19 +56,28 @@ def apply_delta(model: torch.nn.Module, named_tensors: Iterable[tuple[str, torch
             chunk_bytes += nbytes
         if chunk:
             model.load_weights(chunk)
-    _assert_no_nan(model)
+    _assert_no_nan(model, [patch.name for patch in patches])
 
 
-def _assert_no_nan(model: torch.nn.Module) -> None:
-    """Fail loud when a NaN reached a parameter: either the masked write let its sentinel
-    through (a loader writing through a path ``_masked_copy`` does not cover) or the trainer
-    sent NaN weights. A silent NaN weight surfaces much later as ``loss=nan`` on the trainer
-    (defect71), far from the write that caused it."""
-    spoiled = [name for name, param in model.named_parameters()
-               if param.is_floating_point() and bool(torch.isnan(param).any())]
-    if spoiled:
-        raise RuntimeError(f'delta apply left NaN in {len(spoiled)} parameter(s), e.g. {spoiled[:5]}; '
-                           'the sparse update was not applied correctly')
+def _assert_no_nan(model: torch.nn.Module, names: Iterable[str]) -> None:
+    """Fail loud when a NaN reached a parameter this flush wrote: either the masked write let its
+    sentinel through (a loader writing through a path ``_masked_copy`` does not cover) or the
+    trainer sent NaN weights. A silent NaN weight surfaces much later as ``loss=nan`` on the
+    trainer (defect71), far from the write that caused it.
+
+    Only the written parameters (``names``) are read, so the cost follows the flush and not the
+    model size, and the per-parameter results are OR'ed on the device: one sync decides."""
+    params = dict(model.named_parameters())
+    written = [(name, params[name]) for name in dict.fromkeys(names)
+               if name in params and params[name].is_floating_point()]
+    hit = False
+    for _, param in written:
+        hit = hit | torch.isnan(param).any()
+    if not bool(hit):
+        return
+    spoiled = [name for name, param in written if bool(torch.isnan(param).any())]
+    raise RuntimeError(f'delta apply left NaN in {len(spoiled)} parameter(s), e.g. {spoiled[:5]}; '
+                       'the sparse update was not applied correctly')
 
 
 def _densify(encoding: str, patch: DeltaPatch) -> torch.Tensor:

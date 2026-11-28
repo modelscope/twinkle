@@ -28,7 +28,7 @@ from twinkle_agentic.envs.base import NoSlot
 from twinkle_agentic.envs.env_tool import EnvTool
 from twinkle_agentic.protocol.api_sampler import APIGenerationError
 from twinkle_agentic.tools.tool_manager import ToolManager
-from twinkle_agentic.utils.probe import append_probe
+from twinkle.utils.probe import append_probe
 from twinkle_agentic.verifier.result_check import CheckContext, checks_from_dicts, run_checks
 from .endpoint import ENDPOINTS, EndpointRequest, PolicyEndpoint, assistant_message
 from .ledger import MessageLedger, TurnLedger

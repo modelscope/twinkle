@@ -12,6 +12,7 @@ from twinkle.patch import apply_context, apply_patch
 from twinkle.patch.deepspeed_patches import DeepSpeedLeafModulesPatch  # noqa: F401
 from twinkle.patch.deepspeed_patches import (DeepSpeedHookReorderPatch, DeepSpeedModulesToSavePatch,
                                              DeepSpeedParamWrapperPatch)
+from twinkle.utils.framework import Torch
 from .base import TransformerStrategyBase
 
 _OFFLOAD_BUFFER = '_offload_buffer'
@@ -606,8 +607,7 @@ class DeepSpeedStrategy(TransformerStrategyBase):
         # changed between the two reads. Synchronizing first lands every copy already issued, so one digest
         # describes one instant. Same guard, same reason as ``_digest_parameters``. This method only runs
         # when the step-delta probe is on, so training that is not being measured pays nothing.
-        if torch.cuda.is_available():
-            torch.cuda.synchronize()
+        Torch.synchronize()
 
         # The default stride samples 2.6% of a multi-billion element partition. That is enough to say a
         # difference exists and roughly where, but not enough to say it is confined there: a post-update
@@ -813,8 +813,7 @@ class DeepSpeedStrategy(TransformerStrategyBase):
         get_logger().info(
             'DeepSpeed colocate offload model=%s optimizer=%s via=%s manual_optim=%s',
             moved_model, moved_optim, names or 'parameter-storage', manual)
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        Torch.empty_cache()
 
     def reload_to_gpu(self, model, optimizer=None) -> None:
         """Bring back the pieces :meth:`offload_to_cpu` moved. A no-op when nothing moved."""
@@ -842,8 +841,7 @@ class DeepSpeedStrategy(TransformerStrategyBase):
             _reload_parameters(module, device)
         self._ds_manual_params = False
         clear_offload_record(self)
-        if torch.cuda.is_available():
-            torch.cuda.synchronize()
+        Torch.synchronize()
 
     def load_peft_weights(
         self,

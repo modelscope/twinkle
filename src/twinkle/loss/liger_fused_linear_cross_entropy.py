@@ -9,8 +9,8 @@ Contract with the model forward
 --------------------------------
 This loss sets ``require_logits = True`` / ``require_logps = False`` so
 ``TransformersModel.forward`` keeps ``outputs['logits']`` and skips the
-``selective_log_softmax`` pass. Under ``TransformersFusedCEPatch``
-(applied via ``task='fused_lm_ce'``) the lm_head is replaced by identity, so
+``selective_log_softmax`` pass, and ``fused_lm_head = True`` so the forward runs
+under ``TransformersFusedCEPatch``: the lm_head is replaced by identity, so
 ``outputs['logits']`` is actually the last hidden state ``[B, T, H]``, and the
 patch stashes the lm_head module under ``outputs['lm_head']``. This loss then
 reads both and calls Liger's fused kernel:
@@ -19,11 +19,11 @@ reads both and calls Liger's fused kernel:
                                  _input=hidden.view(-1, H),
                                  target=labels.view(-1))
 
-If ``outputs['lm_head']`` is absent (e.g. an eval forward that did not pass
-``task='fused_lm_ce'``), the loss transparently falls back to the standard CE
-computed from materialised logits — same value, just without the fusion. This
-makes the loss safe to register once and use across mixed train/eval task
-contexts.
+If ``outputs['lm_head']`` is absent (a forward that must return real logits:
+``return_logits``, sampling replay), the loss transparently falls back to the
+standard CE computed from materialised logits — same value, just without the
+fusion. This makes the loss safe to register once and use across mixed
+train/eval forwards.
 
 No token shift here
 -------------------
@@ -130,9 +130,11 @@ class LigerFusedLinearCrossEntropyLoss(Loss):
     exception-based.
     """
 
-    # Keep outputs['logits'] (hidden states under the patch); skip logps.
+    # Keep outputs['logits'] (hidden states under the patch); skip logps; ask the forward to
+    # skip the lm_head GEMM (Loss.fused_lm_head).
     require_logits = True
     require_logps = False
+    fused_lm_head = True
 
     def __init__(self,
                  ignore_index: int = -100,
@@ -235,10 +237,9 @@ class LigerFusedLinearCrossEntropyLoss(Loss):
             # fused path broken on a previous call -> materialise via the stashed weight
             return self._materialise_ce(inputs, outputs, lm_head, outputs['logits'], **kwargs)
 
-        # ── Fallback: standard CE from materialised logits (eval w/o patch) ──
-        # No `lm_head` in outputs means the forward did not run under
-        # TransformersFusedCEPatch (e.g. an eval pass); outputs['logits'] then
-        # already holds real logits. label_smoothing is a fused-kernel-only knob
-        # here; the eval fallback uses hard labels (the common eval case).
+        # ── Fallback: standard CE from materialised logits (forward without the patch) ──
+        # No `lm_head` in outputs means the forward ran unpatched (it had to return real
+        # logits); outputs['logits'] then already holds them. label_smoothing is a
+        # fused-kernel-only knob here; the fallback uses hard labels.
         from .cross_entropy import CrossEntropyLoss
         return CrossEntropyLoss(ignore_index=self.ignore_index, reduction=self.reduction)(inputs, outputs, **kwargs)

@@ -6,11 +6,12 @@ group statistics stay computed over the scored members only -- and the run's pri
 ``zero_adv=`` are batch aggregates that a polluted group mean can still reproduce. Pairing each row's
 landed target against its own score row is what distinguishes those two cases.
 """
-import json
 import os
 from typing import TYPE_CHECKING, Any, Dict, List
 
 import torch
+
+from twinkle.utils.probe import ProbeFile
 
 if TYPE_CHECKING:
     from twinkle.data_format import Trajectory
@@ -50,39 +51,35 @@ def record_probe(estimator: 'Advantage', global_step: int, trajs: List['Trajecto
     ADDED are recorded, so the probe reports the training targets rather than echoing the whole
     trajectory; the estimator's own inputs come from its ``_probe_inputs`` hook.
     """
-    root = os.environ.get(ENV_VAR)
-    if not root:
-        return
-    from twinkle.data_format import ground_truth
+    suffix = f'{os.getpid()}.jsonl'
+    with ProbeFile(ENV_VAR, f'advantage.{suffix}') as summary:
+        if not summary.opened:
+            return
+        from twinkle.data_format import ground_truth
 
-    os.makedirs(root, exist_ok=True)
-    token_root = os.environ.get(TOKEN_ENV_VAR)
-    if token_root:
-        os.makedirs(token_root, exist_ok=True)
-    with open(os.path.join(root, f'advantage.{os.getpid()}.jsonl'), 'a', encoding='utf-8') as handle:
-        for index, (before, after) in enumerate(zip(trajs, new_trajs)):
-            rewards = scores[index].get('rewards') or {}
-            src_idx = ground_truth(before, 'src_idx')
-            if src_idx is None:
-                src_idx = before.get('src_idx')
-            handle.write(json.dumps({
-                'global_step': global_step,
-                'row': index,
-                'episode_id': before.get('episode_id'),
-                'src_idx': src_idx,
-                'orm': rewards.get('orm') or {},
-                **estimator._probe_inputs(before, scores[index]),
-                # Only what the estimator wrote: a column the row already carried is not a target.
-                'targets': {field: _summarize(value) for field, value in after.items() if field not in before},
-            }, default=str) + '\n')
-            if token_root:
-                tokens = {key: list(after[key]) for key in _TOKEN_TARGETS if isinstance(after.get(key), (list, tuple))}
-                if tokens:
-                    with open(os.path.join(token_root, f'tokens.{os.getpid()}.jsonl'), 'a', encoding='utf-8') as th:
-                        th.write(json.dumps({
-                            'global_step': global_step, 'row': index,
-                            'episode_id': before.get('episode_id'),
-                            'orm': rewards.get('orm') or {},
-                            'response_length': len(before.get('response_token_ids') or []),
-                            'tokens': tokens,
-                        }, default=str) + '\n')
+        # The token file is a second view of the same rows, so it opens only under a writable summary.
+        with ProbeFile(TOKEN_ENV_VAR, f'tokens.{suffix}') as tokens:
+            for index, (before, after) in enumerate(zip(trajs, new_trajs)):
+                rewards = scores[index].get('rewards') or {}
+                src_idx = ground_truth(before, 'src_idx')
+                if src_idx is None:
+                    src_idx = before.get('src_idx')
+                summary.write({
+                    'global_step': global_step,
+                    'row': index,
+                    'episode_id': before.get('episode_id'),
+                    'src_idx': src_idx,
+                    'orm': rewards.get('orm') or {},
+                    **estimator._probe_inputs(before, scores[index]),
+                    # Only what the estimator wrote: a column the row already carried is not a target.
+                    'targets': {field: _summarize(value) for field, value in after.items() if field not in before},
+                })
+                raw = {key: list(after[key]) for key in _TOKEN_TARGETS if isinstance(after.get(key), (list, tuple))}
+                if raw:
+                    tokens.write({
+                        'global_step': global_step, 'row': index,
+                        'episode_id': before.get('episode_id'),
+                        'orm': rewards.get('orm') or {},
+                        'response_length': len(before.get('response_token_ids') or []),
+                        'tokens': raw,
+                    })

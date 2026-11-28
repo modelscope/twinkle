@@ -22,12 +22,14 @@ the fused-CE kernel is handled by Liger's own ``infer_device`` /
 Liger per-layer impls under ``twinkle.kernel.ops`` are emitted bare (no
 device-conditional wrapping).
 
-The patch is applied per-forward via ``apply_context`` (see
-``_resolve_task_context`` with ``task='fused_lm_ce'`` or ``'fused_lm_rl'``), so it composes with
-Twinkle's SP / routing-replay / FSDP2 / processor-postprocess orchestration
-without touching the forward body. Under FSDP2 the lm_head params are unsharded
-by FSDP's pre-forward hook before the (identity) forward runs, so
-``lm_head.weight`` read by the loss is the full weight.
+The patch is applied per-forward via ``apply_context`` by
+``TransformersModel._fused_lm_head_context`` -- whenever the active loss declares
+``fused_lm_head`` (Liger fused-linear CE / GRPO) and the call has no other consumer of
+real logits -- so it composes with Twinkle's SP / routing-replay / FSDP2 /
+processor-postprocess orchestration without touching the forward body, and it is
+never keyed on a task name (such a forward is ``causal_lm`` data-wise). Under FSDP2 the
+lm_head params are unsharded by FSDP's pre-forward hook before the (identity)
+forward runs, so ``lm_head.weight`` read by the loss is the full weight.
 
 FSDP2 collective ordering: under accelerate-FSDP2 the first fused-CE forward
 lazily runs ``fully_shard`` init (collectives), and the loss's ad-hoc
@@ -35,8 +37,8 @@ lazily runs ``fully_shard`` init (collectives), and the loss's ad-hoc
 race with them if ranks enter the first fused-CE step slightly desynchronised
 (asymmetric setup work) — the two collective streams enqueue in different orders
 across ranks and the first backward deadlocks (rank A in autograd backward,
-rank B already in the optimizer's DTensor redistribution). Cookbooks using
-``task='fused_lm_ce'`` under accelerate-FSDP2 should issue a one-time
+rank B already in the optimizer's DTensor redistribution). Cookbooks using a
+``fused_lm_head`` loss under accelerate-FSDP2 should issue a one-time
 ``dist.barrier()`` + device ``synchronize()`` before the first fused-CE training
 step (see ``liger_fused_linear_cross_entropy.py`` and
 ``cookbook/transformers/fsdp2.py``; ``liger_bench.py`` already does a per-step
@@ -46,8 +48,8 @@ step (see ``liger_fused_linear_cross_entropy.py`` and
 Composing with ``LigerFusedLinearCrossEntropyLoss`` (see ``twinkle.loss``):
 the loss dispatches on the presence of ``outputs['lm_head']`` — present =>
 fused path (hidden_states + lm_head.weight); absent => standard CE from
-materialised logits. So eval forwards that omit ``task='fused_lm_ce'`` still
-work with the same loss instance.
+materialised logits. So a forward that ran unpatched (``return_logits``,
+sampling replay) still works with the same loss instance.
 """
 from types import MethodType
 from typing import TYPE_CHECKING, Optional

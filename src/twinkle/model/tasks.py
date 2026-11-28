@@ -217,6 +217,8 @@ _no_patch = staticmethod(_nullcontext)
 
 
 class CausalLM(TaskSpec):
+    # Skipping the lm_head GEMM for Liger fused-linear losses is not a task: it is a per-forward
+    # decision keyed on the active loss (TransformersModel._fused_lm_head_context).
     task_name = 'causal_lm'
     transformers_context = _no_patch
     megatron_context = _no_patch
@@ -312,30 +314,6 @@ class GenerativeReranker(TaskSpec):
     megatron_context = _no_patch  # mcore-bridge already builds the head; pooling in forward_step
 
 
-class FusedCE(TaskSpec):
-    task_name = 'fused_lm_ce'
-
-    def transformers_context(self, model, template=None):
-        # Skip the lm_head GEMM so a fused-linear-CE loss can take over (Liger).
-        # Device-agnostic: Liger self-dispatches the fused kernel across CUDA/NPU.
-        from twinkle.patch import apply_context
-        from twinkle.patch.transformers_fused_ce import TransformersFusedCEPatch
-        return apply_context(model, TransformersFusedCEPatch())
-
-    # megatron_context stays the base raise: this task is transformers-only.
-
-
-class FusedRL(TaskSpec):
-    """The RL twin of fused_lm_ce: the forward returns hidden states plus the lm_head module, and
-    ``TransformersModel`` derives logps (optionally entropies) with
-    ``fused_linear_selective_log_softmax`` instead of materialising the logits."""
-
-    task_name = 'fused_lm_rl'
-    transformers_context = FusedCE.transformers_context
-
-    # megatron_context stays the base raise: this task is transformers-only.
-
-
 class Value(SeqCls):
     """PPO critic: a num_labels=1 head whose PER-TOKEN output rides the logits channel
     ([b, s]; PPOValueLoss masks to response tokens)."""
@@ -384,7 +362,7 @@ def _resolve_generative_reranker_token_ids(template):
 
 
 TASK_SPECS = {cls.task_name: cls() for cls in (
-    CausalLM, SeqCls, Reranker, Embedding, GenerativeReranker, FusedCE, FusedRL, Value, Decision)}
+    CausalLM, SeqCls, Reranker, Embedding, GenerativeReranker, Value, Decision)}
 
 
 def get_task_spec_obj(task: Optional[str]) -> TaskSpec:

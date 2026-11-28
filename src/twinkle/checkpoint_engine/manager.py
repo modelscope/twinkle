@@ -20,6 +20,10 @@ logger = get_logger()
 CheckpointEngineMode = Literal['auto', 'naive', 'colocate', 'standalone']
 _VALID_MODES = {'auto', 'naive', 'colocate', 'standalone'}
 
+#: Default ``rpc_timeout`` of the ``full`` backend: one hour covers a multi-terabyte weight set
+#: over a slow link, while a peer stuck inside the sync collective still fails the driver's call.
+FULL_SYNC_RPC_TIMEOUT = 3600.0
+
 
 def _wait(result: Any) -> Any:
     """The value of a lazily collected call (its handle is called), or the value itself."""
@@ -126,9 +130,10 @@ class CheckpointEngineManager:
             offload_kwargs: Colocate only: keyword arguments of ``model.offload_to_cpu`` after a sync.
             rpc_timeout: Bound in seconds on every RPC of a sync entry (:meth:`sync_weights`,
                 :meth:`warm`, :meth:`sync_ema`, :meth:`close`), so a peer stuck inside a collective
-                raises here instead of blocking the driver forever. ``None`` keeps the delta
-                backend on ``delta_config.timeout_seconds`` and leaves the full backend unbounded
-                (a full transfer scales with the model size, so no default fits every model).
+                raises here instead of blocking the driver forever. ``None`` takes the backend's own
+                default: ``delta_config.timeout_seconds`` for ``delta_sharded`` and
+                :data:`FULL_SYNC_RPC_TIMEOUT` for ``full``. A full transfer scales with the model
+                size, so a multi-terabyte weight set on a slow link may need a larger bound.
         """
         self.model = model
         self.sampler = sampler
@@ -155,8 +160,11 @@ class CheckpointEngineManager:
         self.sync_backend = sync_backend
         self.delta_config = delta_config or DeltaSyncConfig()
         self.rpc_timeout = rpc_timeout
-        if self.rpc_timeout is None and sync_backend == 'delta_sharded':
-            self.rpc_timeout = self.delta_config.timeout_seconds
+        if self.rpc_timeout is None:
+            # Every backend gets a bound: an unbounded full sync turns a peer stuck in a collective
+            # into a driver that never returns from the sync entry.
+            self.rpc_timeout = (self.delta_config.timeout_seconds
+                                if sync_backend == 'delta_sharded' else FULL_SYNC_RPC_TIMEOUT)
         self.delta_engine_cls = None
         self._delta_platform = None
         if sync_backend == 'delta_sharded':

@@ -168,50 +168,21 @@ def _prepare_sampling_replay(
     return loss_mask, masked_labels, metadata
 
 
-def _validate_fused_rl_task(task, labels, loss_instance, return_logits, enable_sampling_replay, parallel_enabled):
-    """task='fused_lm_rl' reads logps from hidden states, so every consumer of the skipped logits
-    (returned logits, value outputs, sampling replay) and every layout that splits the token axis
-    (sequence / context parallel) is rejected before the forward."""
-    if task != 'fused_lm_rl':
-        return
-    supported = (
-        labels is not None and getattr(loss_instance, 'require_logps', True)
-        and not getattr(loss_instance, 'require_logits', False) and not getattr(loss_instance, 'require_values', False)
-        and not return_logits and not enable_sampling_replay and not parallel_enabled)
-    if not supported:
-        raise ValueError("task='fused_lm_rl' requires labels and a logp-only loss; sampling replay, "
-                         'return_logits, value outputs and sequence/context parallelism are not supported')
+def _fused_lm_head_context(model, loss_instance, labels, wants_logits):
+    """``TransformersFusedCEPatch`` for a forward whose only logits consumer is a fused-linear loss.
 
-
-def _check_fused_rl_task(self, task, labels, loss_instance, return_logits, enable_sampling_replay):
-    parallel_enabled = getattr(self, '_enable_sp', False) or (
-        getattr(self, 'device_mesh', None) is not None and self.device_mesh.cp_world_size > 1)
-    _validate_fused_rl_task(task, labels, loss_instance, return_logits, enable_sampling_replay, parallel_enabled)
-
-
-def _fused_rl_logps(outputs, labels, temperature, return_entropy):
-    """Replace the stashed hidden states (``outputs['logits']`` under the fused-CE patch) with the
-    selected log-probabilities, without materialising the full-vocab logits."""
-    from twinkle.kernel.ops.fused_linear_selective_log_softmax import fused_linear_selective_log_softmax
-
-    hidden = outputs['logits']
-    lm_head = outputs.pop('lm_head', None)
-    if lm_head is None:
-        raise RuntimeError("task='fused_lm_rl' requires the lm_head-preserving forward patch")
-    weight = lm_head.weight
-    if getattr(lm_head, 'bias', None) is not None or hasattr(weight, 'full_tensor'):
-        raise NotImplementedError('fused_lm_rl supports only unsharded, bias-free lm_head weights')
-    result = fused_linear_selective_log_softmax(
-        hidden.reshape(-1, hidden.shape[-1]),
-        weight,
-        labels.reshape(-1),
-        temperature=temperature,
-        return_entropy=return_entropy,
-    )
-    if return_entropy:
-        outputs['logps'], outputs['entropies'] = (value.reshape(labels.shape) for value in result)
-    else:
-        outputs['logps'] = result.reshape(labels.shape)
+    The patch (lm_head.forward -> identity, lm_head module stashed under ``outputs['lm_head']``)
+    is keyed on the active loss declaring ``fused_lm_head`` (Liger fused-linear CE / GRPO), never
+    on a task name: the data contract of such a forward is ``causal_lm``. A forward that must hand
+    real logits to someone else -- the caller (``return_logits``, ``output_fields``), sampling
+    replay -- runs unpatched and the loss falls back to materialised logits, so the caller never
+    receives hidden states under the name ``logits``.
+    """
+    if not getattr(loss_instance, 'fused_lm_head', False) or labels is None or wants_logits:
+        return contextlib.nullcontext()
+    from twinkle.patch import apply_context
+    from twinkle.patch.transformers_fused_ce import TransformersFusedCEPatch
+    return apply_context(model, TransformersFusedCEPatch())
 
 
 def _resolve_mm_graph_context(model, template):
@@ -568,7 +539,8 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         Returning None rather than a copy of the default matters: ``kernelize`` logs
         family-skips at DEBUG on the default path but raises them to WARNING for any explicit
         mapping. 'fused_linear_cross_entropy' is not a kernelize op, so it matches no
-        DEFAULT_KERNEL_CONFIG entry and is ignored here (the loss side consumes it instead).
+        DEFAULT_KERNEL_CONFIG entry and is ignored here; the recipe maps that switch to the
+        fused-linear loss, whose ``fused_lm_head`` flag is what makes the forward skip the GEMM.
         """
         if not liger_kernel_config:
             return None
@@ -1002,21 +974,18 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             else:
                 loss_mask = (labels != -100).bool()
                 masked_labels = labels.masked_fill(~loss_mask, 0)
-                if task == 'fused_lm_rl':
-                    _fused_rl_logps(outputs, masked_labels, temperature, loss_require_entropy)
+                logits = outputs['logits']
+                if temperature != 1.0:
+                    logits.div_(temperature)
+                if loss_require_entropy:
+                    outputs['logps'], outputs['entropies'] = selective_log_softmax(
+                        logits, masked_labels, return_entropy=True, vocab_parallel=False)
                 else:
-                    logits = outputs['logits']
-                    if temperature != 1.0:
-                        logits.div_(temperature)
-                    if loss_require_entropy:
-                        outputs['logps'], outputs['entropies'] = selective_log_softmax(
-                            logits, masked_labels, return_entropy=True, vocab_parallel=False)
-                    else:
-                        # HF logits are always FULL vocab (DTensor TP replicates, never
-                        # Megatron-vocab-shards); never let a co-resident Megatron TP>1
-                        # student's global mpu state route them into vocab-parallel CE.
-                        outputs['logps'] = selective_log_softmax(logits, masked_labels, vocab_parallel=False)
-                    del logits
+                    # HF logits are always FULL vocab (DTensor TP replicates, never
+                    # Megatron-vocab-shards); never let a co-resident Megatron TP>1
+                    # student's global mpu state route them into vocab-parallel CE.
+                    outputs['logps'] = selective_log_softmax(logits, masked_labels, vocab_parallel=False)
+                del logits
         if loss_require_values:
             values = outputs['logits']
             outputs['values'] = values.squeeze(-1) if values.dim() == 3 and values.shape[-1] == 1 else values
@@ -1247,7 +1216,6 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         channel = inputs.pop('channel', None)
         # Not a model argument; the loss reads it back off `inputs` further down.
         completion_mask = inputs.pop('completion_mask', None)
-        _check_fused_rl_task(self, task, labels, loss_instance, return_logits, enable_sampling_replay)
         replay_metadata = replay_loss_mask = replay_masked_labels = None
         if enable_sampling_replay:
             replay_loss_mask, replay_masked_labels, replay_metadata = _prepare_sampling_replay(
@@ -1277,13 +1245,16 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         # Per-forward task patches probe module attributes (score/classifier heads,
         # get_image_features) that DDP-wrapped models do not forward -- resolve them on the
         # unwrapped module. Hooks registered there still fire: the wrapper's forward calls
-        # the inner module's __call__.
+        # the inner module's __call__. The lm_head GEMM skip for a fused-linear loss is the
+        # same kind of per-forward patch, keyed on the loss instead of the task.
         unwrapped_model = self.strategy.unwrap_model(self.model)
         # The multimodal pre-forward hook registered per optimizer group fires on every group's
         # forward and serves only the one this call selected; the context is what tells it which.
         # Without it the hook falls back to the default group, so a model with several groups
         # processes every forward with the wrong template.
         with get_task_spec_obj(task).transformers_context(unwrapped_model, template=optimizer_config.template), \
+                _fused_lm_head_context(unwrapped_model, loss_instance, labels,
+                                       return_logits or 'logits' in output_fields or enable_sampling_replay), \
                 _resolve_mm_graph_context(unwrapped_model, optimizer_config.template), \
                 self._mm_forward_context(optimizer_config), self._compute_precision_autocast():
             with self.sp_strategy.context() if self.sp_strategy is not None else contextlib.nullcontext():
@@ -1479,7 +1450,6 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             channel = inputs.pop('channel', None)
             # Not a model argument; the loss reads it back off `inputs` further down.
             completion_mask = inputs.pop('completion_mask', None)
-            _check_fused_rl_task(self, task, labels, loss_instance, return_logits, enable_sampling_replay)
             replay_metadata = replay_loss_mask = replay_masked_labels = None
             if enable_sampling_replay:
                 packed_position_ids = processor._is_packed_position_ids(inputs.get('position_ids'))
@@ -1514,6 +1484,8 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             # See ``forward``: the per-group multimodal hook needs to know which group this call
             # selected, and the forward-only path resolves it from ``adapter_name`` just the same.
             with get_task_spec_obj(task).transformers_context(unwrapped_model, template=optimizer_config.template), \
+                    _fused_lm_head_context(unwrapped_model, loss_instance, labels,
+                                           return_logits or 'logits' in output_fields or enable_sampling_replay), \
                     lora_ctx, self._mm_forward_context(optimizer_config), self._compute_precision_autocast():
                 with self.sp_strategy.context() if self.sp_strategy is not None else contextlib.nullcontext():
                     # In eval mode use_cache defaults to True, and Transformers skips detecting
@@ -2170,8 +2142,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         # element can make") that a partially landed copy was the only possible cause. That bound took
         # the ulp at the absmax magnitude as if every element had it; the intra-arm control above is
         # what actually explains the number.
-        if torch.cuda.is_available():
-            torch.cuda.synchronize()
+        Torch.synchronize()
         from twinkle.utils.torch_utils import bits_fingerprint
         out = {}
         for name, param in self.model.named_parameters():

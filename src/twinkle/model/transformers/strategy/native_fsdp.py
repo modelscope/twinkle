@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Literal, Mapping, Optional, S
 
 from twinkle.model.state_dict_utils import collect_local_state, is_lora_state_key, is_saveable_adapter_key
 from twinkle.utils import DeviceMesh, Platform, get_logger, torch_util
+from twinkle.utils.framework import Torch
 from twinkle.utils.torch_utils import clone_state_dict_to_cpu
 from .base import TransformerStrategyBase
 from .base import fsdp_pretrained_load_context
@@ -435,8 +436,7 @@ class NativeFSDPStrategy(TransformerStrategyBase):
             move_grads(module, device)
         if moved_optimizer and optimizer is not None:
             move_optimizer_state(optimizer, device)
-        if torch.cuda.is_available():
-            torch.cuda.synchronize()
+        Torch.synchronize()
         clear_offload_record(self)
 
     def _ep_gather_context(self):

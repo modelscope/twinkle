@@ -8,6 +8,7 @@ from torch import nn
 
 from twinkle.checkpoint_engine import CheckpointEngineManager
 from twinkle.checkpoint_engine.delta import DeltaSyncConfig
+from twinkle.checkpoint_engine.manager import FULL_SYNC_RPC_TIMEOUT
 from twinkle.checkpoint_engine.delta.rollout.mixin import VLLMDeltaSamplerMixin
 
 
@@ -84,10 +85,11 @@ def test_rpc_timeout_leaves_proxies_alone_without_a_bound(driver_proxy_manager, 
     assert '_ray_get_timeout' not in vars(driver_proxy_manager.sampler)
 
 
-def test_delta_backend_defaults_to_its_own_timeout():
+def test_each_backend_defaults_to_its_own_timeout():
     manager, _, _ = manager_pair()
     assert manager.rpc_timeout == DeltaSyncConfig().timeout_seconds
-    assert manager_pair(sync_backend='full')[0].rpc_timeout is None  # a full transfer scales with the model
+    # The full backend is bounded too: a peer stuck in a collective must fail the sync entry.
+    assert manager_pair(sync_backend='full')[0].rpc_timeout == FULL_SYNC_RPC_TIMEOUT
     assert manager_pair(rpc_timeout=7)[0].rpc_timeout == 7
     assert manager_pair(sync_backend='full', rpc_timeout=7)[0].rpc_timeout == 7
 

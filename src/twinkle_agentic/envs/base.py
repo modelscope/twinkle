@@ -9,7 +9,7 @@ from twinkle import remote_function
 from twinkle.data_format import Trajectory
 from twinkle.data_format.message import Tool as ToolInfo
 from twinkle.utils import get_logger
-from twinkle_agentic.utils.probe import append_probe
+from twinkle.utils.probe import append_probe
 from .snapshot import list_workspace
 
 logger = get_logger()

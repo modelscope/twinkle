@@ -158,19 +158,23 @@ class NCCLCheckpointEngine(CheckpointEngine):
         # ZMQ PUB/SUB drops messages published before a subscriber's subscription reaches the
         # publisher (the slow-joiner race): the first manifest after init would vanish for a late
         # subscriber and hang the first weight sync. Each round rank 0 publishes a numbered wire
-        # probe on a topic the SUB prefix already matches, every receiver consumes its whole queue
-        # and reports the highest probe number it got, and the ranks all-reduce how many receivers
-        # hold the latest probe. The loop ends on the collective of a round in which every receiver
-        # consumed the probe rank 0 sent before it, so no probe is ever sent after the last one
-        # consumed: a receiver's queue is empty when this returns, and the first manifest is read
-        # without any stale-probe skip. Rank 0 alone owns the deadline and signals the abort through
-        # the same collective, so all ranks leave the loop together instead of stranding peers in it.
+        # probe on a topic the SUB prefix already matches, every receiver consumes its whole queue,
+        # and the ranks all-reduce the highest probe number each receiver consumed together with the
+        # number rank 0 just sent. The loop ends on the collective of a round in which every receiver
+        # consumed that probe: nothing is published between it and the collective, so a receiver's
+        # queue is empty when this returns and the first manifest is read without any stale-probe
+        # skip. The receivers only learn the sent number from the collective, so the ready test
+        # compares the summed consumed numbers against it: no receiver can hold a probe newer than
+        # the one sent before the collective. Rank 0 alone owns the deadline and signals the abort
+        # through the same collective, so all ranks leave the loop together instead of stranding
+        # peers in it.
         probe_topic = self.topic + '__wire_probe__'
         deadline = time.monotonic() + timeout
-        probes_sent = 0  # rank 0: probes published so far; the receivers' target is this count - 1
+        probes_sent = 0  # rank 0: probes published so far
         consumed = -1  # receivers: highest probe number consumed so far
-        # [receivers holding the latest probe, rank-0 timeout flag, ranks that hit an error]
-        state = torch.zeros(3, dtype=torch.int32, device=self._comm.device)
+        # [summed over the receivers: highest probe consumed; rank 0: the probe it just sent;
+        #  rank-0 timeout flag; ranks that hit an error]
+        state = torch.zeros(4, dtype=torch.int32, device=self._comm.device)
         while True:
             # A local failure must still reach the collective below, else the peers block in it
             # until the communicator timeout instead of aborting together.
@@ -193,22 +197,25 @@ class NCCLCheckpointEngine(CheckpointEngine):
                         consumed = max(consumed, int(probe['round']))
             except Exception as e:  # noqa: BLE001 - re-raised after the peers are told
                 failure = e
-            state[0] = int(consumed >= probes_sent - 1) if self.rank > 0 else 0
-            state[1] = int(self.rank == 0 and time.monotonic() > deadline)
-            state[2] = int(failure is not None)
+            state.zero_()
+            state[0] = consumed if self.rank > 0 else 0
+            state[1] = probes_sent - 1 if self.rank == 0 else 0
+            state[2] = int(self.rank == 0 and time.monotonic() > deadline)
+            state[3] = int(failure is not None)
             self._comm.all_reduce(state)
-            ready, timed_out, failed = state.tolist()
+            sum_consumed, sent, timed_out, failed = state.tolist()
             if failure is not None:
                 raise failure
             if failed:
                 raise RuntimeError(f'checkpoint rendezvous aborted: {failed} peer rank(s) failed while '
                                    f'subscribing to the weight-sync PUB socket (world_size={self.world_size}).')
-            if ready == self.world_size - 1:
+            receivers = self.world_size - 1
+            if sum_consumed == sent * receivers:
                 return
             if timed_out:
                 raise TimeoutError(
-                    f'checkpoint rendezvous: {self.world_size - 1 - ready} receiver(s) never subscribed to '
-                    f'the weight-sync PUB socket within {timeout:.0f}s (world_size={self.world_size}).')
+                    f'checkpoint rendezvous: not every receiver consumed wire probe {sent} within {timeout:.0f}s '
+                    f'(world_size={self.world_size}); the slow receiver(s) would miss the first manifest.')
 
     def prepare(self) -> MasterMetadata | None:
         """Allocate double buffers and start ZMQ server (master only).

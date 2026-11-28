@@ -9,7 +9,7 @@ from peft.tuners.lora import Embedding, Linear, LoraLayer
 from types import MethodType
 from typing import Any, Callable, Dict, List, Optional, Union
 
-from twinkle import torch_util
+from twinkle import Platform, torch_util
 from twinkle.data_format import InputFeature
 from twinkle.utils import get_logger
 from .multi_lora_target_parameters import TargetParameterLoraManager, TargetParameterLoraWrapper
@@ -589,7 +589,12 @@ class MultiLora:
                         result, bias = self.base_layer(x, *args, **kwargs)
                     else:
                         self.base_layer.return_layernorm_output = True
-                        if torch_util.is_torch_npu_available():
+                        # On NPU the Megatron adaptor stack (imported and patched under
+                        # ``_mindspeed_runtime._is_npu``) makes TELayerNormColumnParallelLinear
+                        # return ``(result, bias)`` instead of ``((result, x), bias)``. Test the
+                        # platform, not whether torch_npu is installed: a CUDA box with the
+                        # package present must take the standard branch.
+                        if Platform.device_prefix() == 'npu':
                             result, bias = self.base_layer(x, *args, **kwargs)
                         else:
                             (result, x), bias = self.base_layer(x, *args, **kwargs)

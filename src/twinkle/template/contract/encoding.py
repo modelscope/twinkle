@@ -319,17 +319,18 @@ def render_delta(
     gen_prompt_before: bool,
     gen_prompt_after: bool,
     render: Callable[[List[Dict[str, Any]], bool], Sequence[int]],
-    render_text: Optional[Callable[[List[Dict[str, Any]], bool], str]] = None,
+    render_text: Optional[Callable[[List[Dict[str, Any]], bool], Optional[str]]] = None,
     encode: Optional[Callable[[str], Sequence[int]]] = None,
 ) -> List[int]:
     """Tokens the appended turns add after ``messages_before`` as it was rendered before.
 
     ``render_text``/``encode`` let the caller re-tokenize around the seam: a chat template may
-    open the assistant turn with ``<think>\n`` while the closed turn renders ``<think>\n\n``,
+    open the assistant turn with ``<think>\\n`` while the closed turn renders ``<think>\\n\\n``,
     and a BPE vocabulary tokenizes the two newlines as one token -- the SAME text, a different
-    token boundary. The served prefix ends on ``\n``; the bridge is then tokenized from the
+    token boundary. The served prefix ends on ``\\n``; the bridge is then tokenized from the
     served text onward, so the appended ids are what a decoder continuing the served prefix
-    produces rather than the canonical re-rendering of it.
+    produces rather than the canonical re-rendering of it. ``render_text`` answers ``None`` when
+    the template cannot render the conversation as text; the anchors below then decide.
     """
     if any(_has_media(message) for message in appended):
         raise NotImplementedError("render_delta does not render media in appended turns.")
@@ -340,8 +341,8 @@ def render_delta(
         return after[len(before) :]
     if render_text is not None and encode is not None:
         before_text = render_text(history, gen_prompt_before)
-        after_text = render_text(history + list(appended), gen_prompt_after)
-        if after_text.startswith(before_text):
+        after_text = None if before_text is None else render_text(history + list(appended), gen_prompt_after)
+        if before_text is not None and after_text is not None and after_text.startswith(before_text):
             # Same text up to the seam: the divergence is a token boundary, not a render change.
             # Tokenize the bridge TEXT from the boundary the served prefix ends on -- not the
             # canonical ids after the common token prefix, which would merge across the seam and

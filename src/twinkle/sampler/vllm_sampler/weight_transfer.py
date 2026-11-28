@@ -144,9 +144,9 @@ class VLLMWeightSender:
         # A direct receiver always maps a device bucket; stage host tensors into
         # that bucket rather than silently switching its wire format to SHM.
         transfer_device = first_tensor.device if device is None else torch.device(device)
-        use_device_ipc = transfer_device.type == "cuda"
-        if transfer_device.type == "npu":
-            use_device_ipc = Platform.get_platform().supports_device_ipc()
+        # Device IPC only on this platform's own accelerator, and only when the platform supports it.
+        use_device_ipc = (transfer_device.type == Platform.device_prefix()
+                          and Platform.get_platform().supports_device_ipc())
         use_shm = not use_device_ipc
 
         # Use a per-sync unique IPC endpoint to avoid cross-actor collisions
