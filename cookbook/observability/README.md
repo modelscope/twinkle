@@ -41,6 +41,10 @@ ingestion and retention settings.
    The entrypoint supervises Runtime independently of the monitoring stack.
    Confirm all three signals arrive.
 
+In **Runtime task traces**, click the operation name or duration to open the
+trace on the dashboard. In `task_queue.execute`, use `twinkle.compute_node`
+and `twinkle.compute_gpus` to match the task to the **Node resources** charts.
+
 To show **Serve ingress wait p95** and **Serve ingress waits over 1 s**, enable the optional Ray metrics scrape.
 Set `OBS_RAY_METRICS_TARGET` to the private `host:port` of the Ray metrics
 endpoint on the HTTP proxy node, then start the stack with both Compose files:

@@ -19,6 +19,7 @@ import time
 import uuid
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Iterator
+from contextlib import ExitStack
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Protocol
@@ -360,14 +361,14 @@ class BaseCheckpointManager(BaseFileManager, ABC):
         Return its result unchanged for the Twinkle save response.
         """
         checkpoint_name = self.get_ckpt_name(name)
-        save_dir = self.get_save_dir(model_id)
+        save_dir = await asyncio.to_thread(self.get_save_dir, model_id)
         perf = os.environ.get('TWINKLE_PERF') == '1'
         t0 = time.perf_counter() if perf else 0.0
         checkpoint_dir = await save_weights(name=checkpoint_name, output_dir=save_dir)
         if perf:
             logger.info('[server][perf] weight-save disk write %.3fs model=%s ckpt=%s',
                         time.perf_counter() - t0, model_id, checkpoint_name)
-        uri = self.save(model_id, checkpoint_name)
+        uri = await asyncio.to_thread(self.save, model_id, checkpoint_name)
         return uri, checkpoint_dir
 
     async def save_sampler(self, model_id: str, name: str | None,
@@ -393,36 +394,64 @@ class BaseCheckpointManager(BaseFileManager, ABC):
         while not acquire_lock(lock, blocking=False):
             await asyncio.sleep(0.05)
         try:
-            with tempfile.TemporaryDirectory(prefix='.pending-', dir=save_dir, ignore_cleanup_errors=True) as staging:
+            with ExitStack() as staging_scope:
+                staging = staging_scope.enter_context(
+                    tempfile.TemporaryDirectory(prefix='.pending-', dir=save_dir, ignore_cleanup_errors=True))
                 files = _SamplerCheckpointFiles(
                     save_dir=save_dir,
                     staging_dir=Path(staging),
                     name=checkpoint_name,
                     version_id=version_id,
                     live_alias_name=live_alias_name)
+                perf = os.environ.get('TWINKLE_PERF') == '1'
+                t0 = time.perf_counter() if perf else 0.0
+                await save_weights(name=checkpoint_name, output_dir=staging)
+                if perf:
+                    logger.info('[server][perf] weight-save disk write %.3fs model=%s ckpt=%s sampler=true',
+                                time.perf_counter() - t0, model_id, checkpoint_name)
+
+                # The filesystem transaction owns staging until it finishes,
+                # even if the request awaiting it is cancelled.
+                commit_scope = staging_scope.pop_all()
                 try:
-                    perf = os.environ.get('TWINKLE_PERF') == '1'
-                    t0 = time.perf_counter() if perf else 0.0
-                    await save_weights(name=checkpoint_name, output_dir=staging)
-                    if perf:
-                        logger.info('[server][perf] weight-save disk write %.3fs model=%s ckpt=%s sampler=true',
-                                    time.perf_counter() - t0, model_id, checkpoint_name)
-                    if not files.staged_checkpoint.is_dir():
-                        raise RuntimeError('Backend did not materialize the sampler checkpoint.')
-                    metadata = self._build_checkpoint_metadata(
-                        model_id=model_id, name=uri_name, checkpoint_path=files.staged_checkpoint, is_sampler=True)
-                    files.publish(metadata)
-                    # Commit point: backups must survive until this atomic write succeeds.
-                    self.training_run_manager.update(model_id, {'last_sampler_checkpoint': metadata})
-                except BaseException:
-                    # Cancellation must restore the previous version too.
-                    files.rollback()
+                    pending = asyncio.get_running_loop().run_in_executor(
+                        None, self._commit_sampler, commit_scope, files, model_id, uri_name)
+                except RuntimeError:
+                    commit_scope.close()
                     raise
-            files.cleanup_obsolete()
-        finally:
+        except BaseException:
             release_lock(lock)
+            raise
+
+        # FileLock is thread-local. Release on the loop that acquired it,
+        # once publication, rollback and staging cleanup have finished.
+        pending.add_done_callback(lambda _: release_lock(lock))
+        try:
+            await asyncio.shield(pending)
+        except asyncio.CancelledError:
+            def report_failure(done):
+                if not done.cancelled() and (error := done.exception()) is not None:
+                    logger.warning('Sampler checkpoint commit failed after caller cancellation (%s)',
+                                   type(error).__name__)
+            pending.add_done_callback(report_failure)
+            raise
         uri = f'{self.path_prefix}{model_id}/sampler_weights/{uri_name}'
         return uri, files.checkpoint_path.as_posix()
+
+    def _commit_sampler(self, staging: ExitStack, files: _SamplerCheckpointFiles, model_id: str, uri_name: str) -> None:
+        with staging:
+            try:
+                if not files.staged_checkpoint.is_dir():
+                    raise RuntimeError('Backend did not materialize the sampler checkpoint.')
+                metadata = self._build_checkpoint_metadata(
+                    model_id=model_id, name=uri_name, checkpoint_path=files.staged_checkpoint, is_sampler=True)
+                files.publish(metadata)
+                # Commit point: backups must survive until this atomic write succeeds.
+                self.training_run_manager.update(model_id, {'last_sampler_checkpoint': metadata})
+            except BaseException:
+                files.rollback()
+                raise
+        files.cleanup_obsolete()
 
     def get(self, model_id: str, checkpoint_id: str) -> Any | None:
         """

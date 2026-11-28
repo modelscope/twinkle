@@ -108,6 +108,26 @@ async def test_heartbeat_keeps_healthy_peer_alive_while_probe_and_close_block():
 
 
 @pytest.mark.asyncio
+async def test_healthy_training_is_not_stopped_when_redis_heartbeat_fails():
+    cls = TrainingControllerActor.__ray_metadata__.modified_class
+    now = 0.0
+    instance = SimpleNamespace(instance_id='healthy')
+    check = AsyncMock(return_value={'unhealthy': False})
+    touch = AsyncMock(side_effect=TimeoutError('state backend is slow'))
+    actor = SimpleNamespace(
+        core=SimpleNamespace(lifecycle=InstanceLifecycle('Training', clock=lambda: now)),
+        driver=SimpleNamespace(health=check),
+        store=SimpleNamespace(models=SimpleNamespace(touch_replica_last_seen=touch)),
+        _fail_unhealthy=Mock(),
+    )
+    await cls._check_instance_health(actor, instance)
+    now = 31.0
+    await cls._check_instance_health(actor, instance)
+    assert touch.await_count == 2
+    actor._fail_unhealthy.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_shutdown_cancels_and_joins_initialization_before_closing_core():
     cls = TrainingControllerActor.__ray_metadata__.modified_class
     started, exited = asyncio.Event(), asyncio.Event()

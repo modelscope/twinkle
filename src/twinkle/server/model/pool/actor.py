@@ -76,15 +76,15 @@ class TrainingControllerActor:
             await asyncio.sleep(5)
 
     async def _check_instance_health(self, instance):
-        async def probe():
-            identity = await self.driver.health(instance)
-            if not identity["unhealthy"]:
-                await self.store.models.touch_replica_last_seen(instance.instance_id)
-            return identity
-
-        healthy = await self.core.lifecycle.health(instance.instance_id, probe)
+        healthy = await self.core.lifecycle.health(instance.instance_id, lambda: self.driver.health(instance))
         if healthy is False:
             self._fail_unhealthy(instance, "Training runtime became unavailable or reported a failed worker")
+        elif healthy is True:
+            try:
+                await self.store.models.touch_replica_last_seen(instance.instance_id)
+            except Exception as error:
+                logger.warning("Could not persist heartbeat for training runtime %s (%s)",
+                               instance.instance_id, type(error).__name__)
 
     def _fail_unhealthy(self, instance, message):
         self.core.lifecycle.spawn_once(

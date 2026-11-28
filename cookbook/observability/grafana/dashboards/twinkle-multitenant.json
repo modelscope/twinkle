@@ -58,6 +58,13 @@
         "current": {"text": "", "value": ""}
       },
       {
+        "name": "trace_id",
+        "type": "textbox",
+        "hide": 2,
+        "query": "",
+        "current": {"text": "", "value": ""}
+      },
+      {
         "name": "node",
         "label": "Resource node",
         "type": "query",
@@ -321,10 +328,20 @@
       "id": 16,
       "type": "table",
       "title": "Runtime task traces",
-      "description": "Filter by Token fingerprint or training ID. Open a Trace ID to see training compute or the rollout sample path from forwarding to execution. On task_queue.execute, use Logs for this span to see the task’s Runtime logs.",
+      "description": "Filter by Token fingerprint or training ID. Click the name or duration to open the trace on this dashboard. Inspect task_queue.execute for the assigned compute node and GPUs.",
       "datasource": {"type": "tempo", "uid": "twinkle-tempo"},
       "gridPos": {"x": 0, "y": 28, "w": 24, "h": 9},
-      "fieldConfig": {"defaults": {}, "overrides": []},
+      "fieldConfig": {
+        "defaults": {
+          "links": [
+            {
+              "title": "Open trace details",
+              "url": "/d/${__dashboard.uid}?from=${__from}&to=${__to}&${training_id:queryparam}&${tenant_fingerprint:queryparam}&${base_model:queryparam}&var-trace_id=${__data.fields.traceID}&viewPanel=44"
+            }
+          ]
+        },
+        "overrides": []
+      },
       "targets": [
         {
           "refId": "A",
@@ -877,6 +894,27 @@
           "refId": "A",
           "expr": "sum by (operation) (rate(twinkle_http_requests_total{operation=~\"session_heartbeat|retrieve_future\",status!=\"429\"}[5m]))",
           "legendFormat": "{{operation}}"
+        }
+      ]
+    },
+    {
+      "id": 43,
+      "type": "row",
+      "title": "Selected trace",
+      "collapsed": true,
+      "gridPos": {"x": 0, "y": 133, "w": 24, "h": 1},
+      "panels": [
+        {
+          "id": 44,
+          "type": "traces",
+          "title": "Trace details",
+          "description": "Select a trace in Runtime task traces. Expand task_queue.execute to see twinkle.compute_node and twinkle.compute_gpus.",
+          "datasource": {"type": "tempo", "uid": "twinkle-tempo"},
+          "gridPos": {"x": 0, "y": 134, "w": 24, "h": 16},
+          "fieldConfig": {"defaults": {}, "overrides": []},
+          "targets": [
+            {"refId": "A", "queryType": "traceql", "query": "${trace_id}"}
+          ]
         }
       ]
     }

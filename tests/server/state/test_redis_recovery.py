@@ -112,3 +112,18 @@ async def test_connection_loss_before_exec_is_safe_to_retry():
         assert pipe.watch.await_count == 2 and pipe.execute.await_count == 1
     finally:
         await backend.close()
+
+
+@pytest.mark.asyncio
+async def test_wrapped_transport_failure_before_exec_uses_transport_retry_budget():
+    backend = RedisBackend('redis://127.0.0.1:1/0')
+    pipe = PipelineStub()
+    pipe.get.side_effect = redis.exceptions.WatchError('A TimeoutError occurred while watching one or more keys')
+    backend._client.pipeline = lambda: pipe
+    try:
+        with pytest.raises(ConnectionError, match='Redis connection unavailable'):
+            await backend.update_atomic('counter', lambda value: value + 1)
+        assert pipe.get.await_count == 3
+        pipe.execute.assert_not_awaited()
+    finally:
+        await backend.close()
