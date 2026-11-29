@@ -103,11 +103,14 @@ def warning_if(self, msg, cond, *args, **kwargs):
 
 
 def info_once(self, msg, *args, **kwargs):
+    # ``args`` are the printf-style substitutions for ``msg``; dropping them here (as an earlier
+    # version did by calling ``self.info(msg)``) left the raw ``%s`` in the output. The hash id
+    # stays the unformatted template so every call site logs exactly once regardless of its args.
     hash_id = kwargs.get('hash_id') or msg
     if hash_id in info_set:
         return
     info_set.add(hash_id)
-    self.info(msg)
+    self.info(msg, *args)
 
 
 def warning_once(self, msg, *args, **kwargs):
@@ -115,7 +118,7 @@ def warning_once(self, msg, *args, **kwargs):
     if hash_id in warning_set:
         return
     warning_set.add(hash_id)
-    self.warning(msg)
+    self.warning(msg, *args)
 
 
 def get_logger(log_file: Optional[str] = None,
