@@ -555,7 +555,19 @@ class SequenceParallel:
             inputs.get('position_ids'), inputs.get('attention_mask'), None,
             real_position_ids=self.real_position_ids, cache_position=inputs.get('cache_position'))
         self.extra_kwargs['attention_mask'] = inputs.get('attention_mask')
-        inputs.update(input_ids=ids, inputs_embeds=embeds, position_ids=positions, attention_mask=mask)
+        # Only carry the key that is actually present. Writing ``inputs_embeds=None`` back as a
+        # present key made PEFT's causal-LM forward bind it and drop ``input_ids`` on the way to the
+        # base model (the text-only SP path then reached Qwen3_5Model with neither input, raising
+        # "You must specify exactly one of input_ids or inputs_embeds"). A missing key keeps the
+        # text input path exactly as the non-SP forward sees it.
+        inputs.pop('inputs_embeds', None)
+        if embeds is not None:
+            inputs['inputs_embeds'] = embeds
+        if ids is not None:
+            inputs['input_ids'] = ids
+        else:
+            inputs.pop('input_ids', None)
+        inputs.update(position_ids=positions, attention_mask=mask)
         return inputs
 
 
