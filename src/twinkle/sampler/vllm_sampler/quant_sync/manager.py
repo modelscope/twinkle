@@ -239,7 +239,28 @@ def get_module_from_param_name(model, name: str):
 _FP8_CANDIDATE_LEAVES = frozenset({'gate_up_proj', 'down_proj'})
 
 
-def is_fp8_weight(name: str, model) -> bool:
+def _owning_module(name: str, model, drafter):
+    """The module whose parameter ``name`` is: on ``model``, else on the drafter.
+
+    vLLM keeps the speculative drafter (MTP / EAGLE) as a separate module tree with its
+    own mapper, and its draft weights resolve only there -- walking them on the target
+    raised ``KeyError`` and aborted every quantized sync of an MTP model. A name the
+    target cannot walk, or that the target's own mapper drops, is retried on
+    ``drafter``; the drafter's own ``KeyError`` propagates when it cannot walk it either
+    (the same refusing-to-guess contract as on the target).
+    """
+    try:
+        module = get_module_from_param_name(model, name)
+    except KeyError:
+        if drafter is None:
+            raise
+        return get_module_from_param_name(drafter, name)
+    if module is None and drafter is not None:
+        return get_module_from_param_name(drafter, name)
+    return module
+
+
+def is_fp8_weight(name: str, model, drafter=None) -> bool:
     """Whether the weight called ``name`` must be quantized before loading.
 
     Decided from the owning module's type and its *actual* parameter dtype rather
@@ -248,6 +269,9 @@ def is_fp8_weight(name: str, model) -> bool:
     silently mis-handle whatever it missed. The leaf-name pre-screen below is only a
     cheap filter before the module walk; the dtype check is what actually decides, so
     widening the pre-screen cannot mis-quantize a non-FP8 weight.
+
+    ``drafter`` is the speculative-decoding draft model, when the engine has one: the
+    draft weights are looked up on it (see :func:`_owning_module`).
     """
     if name in _quant_state.fp8_param_names:
         return True
@@ -263,7 +287,7 @@ def is_fp8_weight(name: str, model) -> bool:
 
     from vllm.model_executor.layers.linear import LinearBase
 
-    module = get_module_from_param_name(model, name)
+    module = _owning_module(name, model, drafter)
     if module is None:
         # vLLM's own mapper drops this weight, so the engine never loads it.
         return False
@@ -472,11 +496,13 @@ def quant_weights(weights: Iterable[Tuple[str, torch.Tensor]],
                   quant_config,
                   dtype: torch.dtype = torch.bfloat16,
                   model_dir: Optional[str] = None,
-                  experts_staged: bool = False) -> Iterator[Tuple[str, torch.Tensor]]:
+                  experts_staged: bool = False,
+                  drafter=None) -> Iterator[Tuple[str, torch.Tensor]]:
     """Quantize an outgoing weight stream to what the engine's layers expect.
 
     Yields ``(name, tensor)`` lazily, each weight is dropped as soon as it has been handed
-    downstream.
+    downstream. ``drafter`` (the speculative draft model, if any) is only consulted to find
+    the module a weight belongs to; the stream itself is unchanged.
     """
     if is_deepseek_v4_model(model):
         yield from _quant_deepseek_v4_weights(weights, model, quant_config, dtype, model_dir,
@@ -488,7 +514,7 @@ def quant_weights(weights: Iterable[Tuple[str, torch.Tensor]],
     weight_block_size = _get_weight_block_size(quant_config)
 
     for name, weight in weights:
-        if not is_fp8_weight(name, model):
+        if not is_fp8_weight(name, model, drafter=drafter):
             yield (name, weight)
             continue
 
@@ -549,8 +575,14 @@ def load_quanted_weights(weights: Iterable[Tuple[str, torch.Tensor]],
                          quant_config,
                          dtype: torch.dtype = torch.bfloat16,
                          model_dir: Optional[str] = None,
-                         reload_state: Optional[Dict[str, Any]] = None):
-    """Quantize ``weights`` and load them into a quantized vLLM model."""
+                         reload_state: Optional[Dict[str, Any]] = None,
+                         drafter=None):
+    """Quantize ``weights`` and load them into a quantized vLLM model.
+
+    With a speculative ``drafter`` the same quantized stream is handed to it too: the
+    drafter's ``load_weights`` keeps only what it owns (the draft layers and the shared
+    embedding), exactly as the unquantized loader does.
+    """
     experts_staged = (reload_state or {}).get('experts_staged', False)
     weights_quantized = quant_weights(
         weights,
@@ -558,7 +590,11 @@ def load_quanted_weights(weights: Iterable[Tuple[str, torch.Tensor]],
         quant_config,
         dtype=dtype,
         model_dir=model_dir,
-        experts_staged=experts_staged)
+        experts_staged=experts_staged,
+        drafter=drafter)
+    if drafter is not None:
+        # Consumed twice (target, then drafter): materialised for that span only.
+        weights_quantized = list(weights_quantized)
 
     # Temporarily restore each parameter's vLLM subclass: some models dispatch on
     # the parameter type to pick the right weight loader, and the post-load hooks
@@ -571,6 +607,10 @@ def load_quanted_weights(weights: Iterable[Tuple[str, torch.Tensor]],
             param.__class__ = subclass_type
     try:
         loaded_params = model.load_weights(weights_quantized)
+        if drafter is not None:
+            from ..vllm_worker_extension import TwinkleWorkerExtension
+
+            TwinkleWorkerExtension.feed_drafter(drafter, weights_quantized)
     finally:
         for param, orig_type in restored:
             param.__class__ = orig_type

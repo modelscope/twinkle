@@ -123,8 +123,9 @@ class WriteLease:
 
         if not (dist.is_available() and dist.is_initialized()):
             return error
-        failures: list = [None]
-        dist.all_gather_object(failures, error is not None)
+        from twinkle.utils.framework import Framework
+
+        failures = Framework.all_gather_object(error is not None)
         if not any(failures):
             return None
         return error or RuntimeError(

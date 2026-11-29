@@ -279,6 +279,9 @@ def test_megatron_weight_sync(
         log('  FAIL: Outputs are identical — weight sync may have failed.')
 
     sampler.shutdown()
+    assert outputs_differ, 'weight sync did not change the output — sync likely failed'
+    assert '4' in text_after.lower() or 'four' in text_after.lower(), \
+        f"after syncing the trained LoRA the model should answer 2+2, got {text_after!r}"
     return outputs_differ
 
 

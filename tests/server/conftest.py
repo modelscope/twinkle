@@ -26,10 +26,39 @@ from __future__ import annotations
 
 import pytest
 
+#: Same text the root conftest uses for ``@pytest.mark.requires_tinker``.
+TINKER_MISSING = 'needs tinker, which is not installed'
+
+
 # ``twinkle_server`` speaks the tinker wire format all the way down -- ``server/common/datum.py`` and
-# the model backends import ``tinker.types`` at module scope -- so without it every test under here
-# fails to import. Skip the subtree instead of breaking collection for the whole repo.
-pytest.importorskip('tinker')
+# the model backends import ``tinker.types`` at module scope -- so without the SDK most modules here
+# fail to import. A module-level ``importorskip`` used to take the whole subtree down with it, the AST
+# checks under ``static/`` included; those import no tinker and must keep running. A module that
+# does need tinker skips at collection with the ``requires_tinker`` reason instead of erroring.
+class TinkerGatedModule(pytest.Module):
+
+    def _getobj(self):
+        try:
+            return super()._getobj()
+        except pytest.Collector.CollectError as exc:
+            if not _missing_tinker(exc):
+                raise
+            pytest.skip(TINKER_MISSING, allow_module_level=True)
+
+
+def _missing_tinker(exc: BaseException) -> bool:
+    """Whether the collection error chains to ``No module named 'tinker...'``."""
+    seen = set()
+    while exc is not None and id(exc) not in seen:
+        seen.add(id(exc))
+        if isinstance(exc, ModuleNotFoundError) and (exc.name or '').partition('.')[0] == 'tinker':
+            return True
+        exc = exc.__cause__ or exc.__context__
+    return False
+
+
+def pytest_pycollect_makemodule(module_path, parent):
+    return TinkerGatedModule.from_parent(parent, path=module_path)
 
 
 @pytest.fixture(scope='session', autouse=True)

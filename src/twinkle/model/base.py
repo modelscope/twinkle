@@ -8,6 +8,7 @@ from itertools import chain
 from typing import TYPE_CHECKING, Any, Callable, Dict, Optional, Protocol, Tuple, Type, Union
 
 from twinkle import Platform, remote_function, torch_util
+from twinkle.utils.framework import Framework
 from twinkle.data_format import InputFeature, ModelOutput
 from twinkle.hub import HubOperation
 from twinkle.loss.base import Loss
@@ -607,17 +608,12 @@ class TrainableModel(ABC):
         here. This gives head-less PP stages the same return dict as the head-owning stage
         and checks every rank's validation before any buffer is changed.
         """
-        import torch.distributed as dist
-
         error, values, writes = None, None, []
         try:
             values, writes = self._prepare_task_head_temperatures(adapter_name, update)
         except Exception as exc:
             error = str(exc)
-        states = [(error, values)]
-        if dist.is_available() and dist.is_initialized():
-            states = [None] * dist.get_world_size()
-            dist.all_gather_object(states, (error, values))
+        states = Framework.all_gather_object((error, values), self.device_mesh)
         errors = [message for message, _ in states if message is not None]
         if errors:
             raise ValueError(f'Task-head temperature validation failed: {errors[0]}')
@@ -969,8 +965,8 @@ class TrainableModel(ABC):
         memory = Platform.mem_get_info()
         headroom = None if memory is None else memory[0] / memory[1] - float(engine_memory_fraction)
         if dist.is_available() and dist.is_initialized():
-            states = [None] * dist.get_world_size()
-            dist.all_gather_object(states, headroom)
+            # The platform's object-collective group, as in task_head_temperatures.
+            states = Framework.all_gather_object(headroom, self.device_mesh)
             known = [state for state in states if state is not None]
             if len(known) != len(states):
                 return None

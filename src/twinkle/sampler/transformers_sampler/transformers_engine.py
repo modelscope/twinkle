@@ -325,7 +325,9 @@ class TransformersEngine(BaseSamplerEngine):
                 seeded = params.seed is not None
                 if seeded:
                     cpu_rng_state = torch.get_rng_state()
-                    device_rng_state = Platform.get_device_rng_state()
+                    # manual_seed reseeds EVERY visible device, so the snapshot/restore must
+                    # cover all of them (the per-device helper is checkpoint-only semantics).
+                    device_rng_states = Platform.get_device_rng_state_all()
                 streamer = TextIteratorStreamer(self.tokenizer, skip_prompt=True, skip_special_tokens=True,
                                                 clean_up_tokenization_spaces=False if params.stop else None)
                 gen_kwargs = self._build_gen_kwargs(params, num_samples=1, logprobs=False)
@@ -337,6 +339,10 @@ class TransformersEngine(BaseSamplerEngine):
                 # not assigned: ``to_transformers`` already installs a ``StopStringCriteria`` when
                 # ``params.stop`` is a string list.
                 aborted = threading.Event()
+                # A generate() failure in the thread below cannot be raised there (nothing joins the
+                # thread for its exception): it is parked here and re-raised to the consumer once the
+                # stream has drained, instead of ending the stream as if generation had completed.
+                failure: List[BaseException] = []
                 criteria = gen_kwargs.get('stopping_criteria')
                 if criteria is None:
                     criteria = gen_kwargs['stopping_criteria'] = StoppingCriteriaList()
@@ -353,9 +359,9 @@ class TransformersEngine(BaseSamplerEngine):
                             out = self.model.generate(**inputs, **gen_kwargs)
                         sequences = out.sequences if hasattr(out, 'sequences') else out
                         produced.extend(_strip_padding(sequences[0, inputs['input_ids'].shape[-1]:], eos_ids))
-                    except Exception as exc:  # surfaced to the consumer via the queue below
+                    except Exception as exc:
+                        failure.append(exc)
                         streamer.on_finalized_text('', stream_end=True)
-                        raise exc
 
                 thread = threading.Thread(target=_run, daemon=True, name='TransformersEngine-stream')
                 thread.start()
@@ -392,7 +398,9 @@ class TransformersEngine(BaseSamplerEngine):
                     thread.join()
                     if seeded:
                         torch.set_rng_state(cpu_rng_state)
-                        Platform.set_device_rng_state(device_rng_state)
+                        Platform.set_device_rng_state_all(device_rng_states)
+                if failure:
+                    raise failure[0]
                 max_new = gen_kwargs.get('max_new_tokens')
                 yield (
                     '',
@@ -571,7 +579,8 @@ class TransformersEngine(BaseSamplerEngine):
         seeded = params.seed is not None
         if seeded:
             cpu_rng_state = torch.get_rng_state()
-            device_rng_state = Platform.get_device_rng_state()
+            # All devices: the process-global manual_seed reseeds every visible device.
+            device_rng_states = Platform.get_device_rng_state_all()
         try:
             gen_kwargs = self._build_gen_kwargs(params, num_samples=num_samples, logprobs=want_logprobs)
             gen_kwargs.update(passthrough)
@@ -582,7 +591,7 @@ class TransformersEngine(BaseSamplerEngine):
         finally:
             if seeded:
                 torch.set_rng_state(cpu_rng_state)
-                Platform.set_device_rng_state(device_rng_state)
+                Platform.set_device_rng_state_all(device_rng_states)
         sequences = output.sequences if hasattr(output, 'sequences') else output
         # generate() returns prompt+completion; only the tail is new. With num_return_sequences=k the
         # batch dim is len(prompts)*k, ordered prompt-major.

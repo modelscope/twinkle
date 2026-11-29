@@ -441,41 +441,43 @@ class vLLMSampler(Sampler, CheckpointEngineMixin, VLLMDeltaSamplerMixin):
         elif isinstance(pooling_params, dict):
             pooling_params = PoolingParams.from_dict(pooling_params)
 
-        raw_inputs = self._normalize_inputs(inputs)
-        inputs_list = [copy_trajectory(item) for item in raw_inputs]
-        generation.check_adapter_arguments(adapter_paths, adapter_path, len(inputs_list))
+        with self._gate().read():
+            # Same gate contract as sample(): a pause waits for in-flight work and holds new calls.
+            raw_inputs = self._normalize_inputs(inputs)
+            inputs_list = [copy_trajectory(item) for item in raw_inputs]
+            generation.check_adapter_arguments(adapter_paths, adapter_path, len(inputs_list))
 
-        if not inputs_list:
-            return []
-        is_trajectory = 'input_ids' not in inputs_list[0]
+            if not inputs_list:
+                return []
+            is_trajectory = 'input_ids' not in inputs_list[0]
 
-        if is_trajectory:
-            if self.template is None:
-                raise ValueError('Pass template= to the sampler to input an unencoded Trajectory')
-            encoded_inputs = [self.template.encode_prompt(
-                traj, backend='vllm', add_generation_prompt=False) for traj in inputs_list]
-        else:
-            encoded_inputs = inputs_list
-        multi_modal_data_list = [self._extract_multi_modal_data(feat) for feat in encoded_inputs]
+            if is_trajectory:
+                if self.template is None:
+                    raise ValueError('Pass template= to the sampler to input an unencoded Trajectory')
+                encoded_inputs = [self.template.encode_prompt(
+                    traj, backend='vllm', add_generation_prompt=False) for traj in inputs_list]
+            else:
+                encoded_inputs = inputs_list
+            multi_modal_data_list = [self._extract_multi_modal_data(feat) for feat in encoded_inputs]
 
-        if adapter_paths is not None:
-            lora_requests = [self._load_lora(path) for path in adapter_paths]
-        else:
-            lora_requests = [self._load_lora(adapter_path)] * len(encoded_inputs)
+            if adapter_paths is not None:
+                lora_requests = [self._load_lora(path) for path in adapter_paths]
+            else:
+                lora_requests = [self._load_lora(adapter_path)] * len(encoded_inputs)
 
-        async def _encode_all():
-            tasks = [
-                self._encode_single(
-                    feat,
-                    pooling_params,
-                    lora_request=lora_request,
-                    multi_modal_data=multi_modal_data,
-                    ) for feat, multi_modal_data, lora_request in zip(encoded_inputs, multi_modal_data_list,
-                                                                         lora_requests)
-            ]
-            return await self._gather_samples(tasks)
+            async def _encode_all():
+                tasks = [
+                    self._encode_single(
+                        feat,
+                        pooling_params,
+                        lora_request=lora_request,
+                        multi_modal_data=multi_modal_data,
+                        ) for feat, multi_modal_data, lora_request in zip(encoded_inputs, multi_modal_data_list,
+                                                                             lora_requests)
+                ]
+                return await self._gather_samples(tasks)
 
-        return self._run_in_loop(_encode_all())
+            return self._run_in_loop(_encode_all())
 
     async def _aload_lora(self, adapter_path: Optional[str]):
         """Async :meth:`_load_lora`: resolve an adapter path to a vLLM ``LoRARequest`` on the event loop.
@@ -520,21 +522,22 @@ class vLLMSampler(Sampler, CheckpointEngineMixin, VLLMDeltaSamplerMixin):
                 raise ValueError('Template not set; pass template= to the sampler')
             feat = self.template.encode_prompt(feat, backend='vllm')
 
-        lora_request = self._load_lora(adapter_path)
+        with self._gate().read():
+            lora_request = self._load_lora(adapter_path)
 
-        prompt = engine_input_ids(feat)
-        # Mirrors the batched sample() seam: the media bundle travels alongside the
-        # token ids, or the placeholders never expand and the model answers blind.
-        multi_modal_data = self._extract_multi_modal_data(feat)
+            prompt = engine_input_ids(feat)
+            # Mirrors the batched sample() seam: the media bundle travels alongside the
+            # token ids, or the placeholders never expand and the model answers blind.
+            multi_modal_data = self._extract_multi_modal_data(feat)
 
-        yield from self._iter_in_loop(
-            self.engine.generate_stream(
-                prompt=prompt,
-                sampling_params=sampling_params,
-                lora_request=lora_request,
-                multi_modal_data=multi_modal_data,
-                mm_processor_kwargs=feat.get('mm_processor_kwargs') if isinstance(feat, dict) else None,
-            ))
+            yield from self._iter_in_loop(
+                self.engine.generate_stream(
+                    prompt=prompt,
+                    sampling_params=sampling_params,
+                    lora_request=lora_request,
+                    multi_modal_data=multi_modal_data,
+                    mm_processor_kwargs=feat.get('mm_processor_kwargs') if isinstance(feat, dict) else None,
+                ))
 
     def sample_stream_to_queue(self, queue, inputs, sampling_params=None, adapter_name='', adapter_path=None):
         """Push streaming deltas to a cross-process Ray queue."""

@@ -858,15 +858,20 @@ class TwinkleWorkerExtension:
         The full stream is passed rather than a filtered subset because the key -> draft-parameter
         mapping is the drafter's business, not ours: ``Qwen3NextMTP.load_weights`` rewrites ``mtp.``
         to ``model.``, ``DeepSeekMTP.load_weights`` filters by spec-layer index, and both also need
+    @classmethod
+    def feed_drafter(cls, drafter_model, weights: list[tuple[str, torch.Tensor]]) -> None:
+        """The drafter handoff, shared by the plain and the quantized loader: the drafter keeps only what
+        it owns from ``weights``, then gets the same post-load hooks as the main model."""
+        if drafter_model is None:
+            return
+        drafter_model.load_weights(weights)
+        cls._repack_derived_weights(drafter_model)
+
         the shared embedding / lm_head that live under main-model names. This mirrors sglang, whose
         ``EAGLEWorkerV2.update_weights_from_tensor`` hands one ``named_tensors`` to the draft runner
         and then to the target runner.
         """
-        drafter_model = self._drafter_model()
-        if drafter_model is None:
-            return
-        drafter_model.load_weights(weights)
-        self._repack_derived_weights(drafter_model)
+        self.feed_drafter(self._drafter_model(), weights)
 
     def get_state_keys(self):
         """Return internal parameter names; each loader adapts its own input names."""

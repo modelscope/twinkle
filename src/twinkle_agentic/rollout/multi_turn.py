@@ -971,14 +971,20 @@ class MultiTurnRollout:
         return params
 
     def _derive_seed(self, traj: Trajectory) -> int | None:
-        """A per-(group, sample) seed: crc32 of the identity disperses without linear collisions."""
+        """A per-(group, sample, attempt) seed: crc32 of the identity disperses without linear collisions.
+
+        ``group_attempt`` is part of the identity: a regenerated group is asked for samples
+        DIFFERENT from the ones it already produced, so under the default seed it must not
+        draw the same per-sample seeds again (that made ``dynamic_sample`` regenerate the very
+        trajectories it had just rejected). The attempt is 0 when the driver did not stamp one.
+        """
         import zlib
         group_key = traj.get('group_key')
         sample_index = traj.get('sample_index')
         if group_key is None or sample_index is None:
             return None
         try:
-            identity = f'{int(group_key)}:{int(sample_index)}'.encode()
+            identity = f'{int(group_key)}:{int(sample_index)}:{int(traj.get("group_attempt") or 0)}'.encode()
         except (TypeError, ValueError):
             return None
         return (self._base_seed + zlib.crc32(identity)) & 0x7FFFFFFF

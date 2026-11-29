@@ -159,13 +159,19 @@ class QuantSyncWorkerExtension(TwinkleWorkerExtension):
             return super()._load_weights(weights, peft_config=peft_config, base_sync_done=base_sync_done)
 
         vllm_config = self.model_runner.vllm_config
+        drafter = self._drafter_model()
         load_quanted_weights(
             base,
             self.model_runner.model,
             vllm_config.quant_config,
             dtype=vllm_config.model_config.dtype,
             model_dir=vllm_config.model_config.model,
-            reload_state=self._quant_reload_state)
+            reload_state=self._quant_reload_state,
+            drafter=drafter)
+        # The same post-load hooks as the unquantized loader: parameters a backend derives
+        # from a source weight at load time must follow the synced source (the drafter's own
+        # repack rides the handoff inside load_quanted_weights).
+        self._repack_derived_weights(self.model_runner.model)
 
 
 __all__ = ['QuantSyncWorkerExtension']

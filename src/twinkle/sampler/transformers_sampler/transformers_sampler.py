@@ -273,12 +273,12 @@ class TransformersSampler(Sampler):
     def get_state_keys(self):
         return self._run_in_loop(self._own_engine().get_state_keys())
 
-    @remote_function(dispatch="all", collect="first")
+    @remote_function(dispatch="all", collect="first", lazy_collect=False)
     @timed
     def sleep(self, level: int = 1) -> None:
         self._run_in_loop(self._own_engine().sleep(level=level))
 
-    @remote_function(dispatch="all", collect="first")
+    @remote_function(dispatch="all", collect="first", lazy_collect=False)
     @timed
     def wake_up(self, tags: list[str] = None) -> None:
         self._run_in_loop(self._own_engine().wake_up(tags=tags))

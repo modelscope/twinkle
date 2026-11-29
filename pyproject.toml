@@ -63,6 +63,7 @@ addopts = "--strict-markers -ra"
 markers = [
   "accel(n): needs n accelerators (CUDA or NPU); defaults to 1",
   "slow: downloads real weights or runs a real training loop; daily CI only",
+  "requires_tinker: needs the tinker SDK installed (skip when absent)",
 ]
 
 
