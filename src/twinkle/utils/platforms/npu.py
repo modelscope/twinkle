@@ -227,8 +227,15 @@ class NPU(Platform):
 
     @staticmethod
     def get_vllm_device_uuid(device_id: int = 0) -> str:
-        from vllm.platforms import current_platform
         try:
+            from vllm.platforms import current_platform
+        except ImportError:
+            # A SGLang-only deployment has no vllm; treat it like a vllm that does not
+            # implement get_device_uuid so the Bus-Id fallback chain below still runs.
+            current_platform = None
+        try:
+            if current_platform is None:
+                raise NotImplementedError
             # torch_npu can return a native _CUuuid, which RPC queues cannot pickle.
             return str(current_platform.get_device_uuid(device_id))
         except NotImplementedError:
@@ -263,6 +270,36 @@ class NPU(Platform):
             return
         if hasattr(torch, 'npu') and torch.npu.is_available():
             torch.npu.set_rng_state(state)
+
+    @staticmethod
+    def get_device_rng_state_all():
+        import torch
+        try:
+            import torch_npu  # noqa: F401
+        except ImportError:
+            return None
+        if hasattr(torch, 'npu') and torch.npu.is_available():
+            if hasattr(torch.npu, 'get_rng_state_all'):
+                return torch.npu.get_rng_state_all()
+            # Older torch_npu builds without the all-devices API can only cover the current
+            # device; degrade to that (single-device pods are the common NPU layout) and keep
+            # the list shape so set_device_rng_state_all restores the same structure.
+            return [torch.npu.get_rng_state()]
+        return None
+
+    @staticmethod
+    def set_device_rng_state_all(states) -> None:
+        import torch
+        try:
+            import torch_npu  # noqa: F401
+        except ImportError:
+            return
+        if hasattr(torch, 'npu') and torch.npu.is_available():
+            if hasattr(torch.npu, 'set_rng_state_all'):
+                torch.npu.set_rng_state_all(states)
+            else:
+                # Mirrors the get-side degradation above: current device only.
+                torch.npu.set_rng_state(states[0])
 
     @staticmethod
     def requires_unbound_default_pg() -> bool:

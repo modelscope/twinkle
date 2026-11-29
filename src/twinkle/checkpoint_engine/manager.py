@@ -862,4 +862,4 @@ class CheckpointEngineManager:
         ref_state = dict(self.sampler._get_local_state_dict())
         with torch.no_grad():
             for name, policy_param in policy_state.items():
-                self.blend_ema(ref_state[name], policy_param.data, alpha)
+                CheckpointEngineMixin.blend_ema(ref_state[name], policy_param.data, alpha)

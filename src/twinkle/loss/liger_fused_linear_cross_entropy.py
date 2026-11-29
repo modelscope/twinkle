@@ -61,6 +61,7 @@ drain itself (no ``torch.cuda`` / ``Platform.is_npu`` probes); the cookbook owns
 it.
 """
 from __future__ import annotations
+import contextlib
 from typing import Optional
 
 import torch
@@ -96,6 +97,27 @@ def _align_hidden_dtype(hidden, weight):
     fallback both require matching dtypes, so re-apply that skipped cast here.
     """
     return hidden if hidden.dtype == weight.dtype else hidden.to(weight.dtype)
+
+
+@contextlib.contextmanager
+def _readable_weight(param):
+    """Yield ``param`` fully readable, gathering whichever sharding owns it.
+
+    The identity lm_head forward skips the normal forward that would unshard, so the
+    reader has to gather itself. FSDP2/EP shards are DTensors, but ZeRO-3 shards are
+    plain tensors carrying ``ds_id`` with numel 0 -- a DTensor-only check waves those
+    through empty and the kernel divides by a zero vocab. Gather is read-only here:
+    the lm_head is frozen under LoRA, so re-partitioning on exit leaves the
+    optimizer's shard untouched and grad still flows through hidden.
+    """
+    if hasattr(param, 'full_tensor'):
+        yield param.full_tensor()
+    elif hasattr(param, 'ds_id'):
+        from deepspeed.runtime.zero import GatheredParameters
+        with GatheredParameters([param]):
+            yield param
+    else:
+        yield param
 
 
 class LigerFusedLinearCrossEntropyLoss(Loss):
@@ -176,19 +198,18 @@ class LigerFusedLinearCrossEntropyLoss(Loss):
         """Materialise logits from the stashed lm_head weight (NOT its forward,
         which is identity under the patch) and run standard cross-entropy."""
         from .cross_entropy import CrossEntropyLoss
-        weight = lm_head.weight
-        if hasattr(weight, 'full_tensor'):
-            weight = weight.full_tensor()
-        bias = getattr(lm_head, 'bias', None)
-        if bias is not None and hasattr(bias, 'full_tensor'):
-            bias = bias.full_tensor()
-        hidden_flat = _align_hidden_dtype(hidden.reshape(-1, hidden.shape[-1]), weight)
-        logits = F.linear(hidden_flat, weight, bias=bias)
-        if self.softcap is not None:
-            logits = self.softcap * torch.tanh(logits / self.softcap)
-        out = dict(outputs)
-        out['logits'] = logits.view(*hidden.shape[:-1], -1)
-        return CrossEntropyLoss(ignore_index=self.ignore_index, reduction=self.reduction)(inputs, out, **kwargs)
+        with contextlib.ExitStack() as stack:
+            weight = stack.enter_context(_readable_weight(lm_head.weight))
+            bias = getattr(lm_head, 'bias', None)
+            if bias is not None:
+                bias = stack.enter_context(_readable_weight(bias))
+            hidden_flat = _align_hidden_dtype(hidden.reshape(-1, hidden.shape[-1]), weight)
+            logits = F.linear(hidden_flat, weight, bias=bias)
+            if self.softcap is not None:
+                logits = self.softcap * torch.tanh(logits / self.softcap)
+            out = dict(outputs)
+            out['logits'] = logits.view(*hidden.shape[:-1], -1)
+            return CrossEntropyLoss(ignore_index=self.ignore_index, reduction=self.reduction)(inputs, out, **kwargs)
 
     def __call__(self, inputs, outputs: ModelOutput, **kwargs):
         labels = inputs['labels']
@@ -201,20 +222,15 @@ class LigerFusedLinearCrossEntropyLoss(Loss):
             hidden_size = hidden.shape[-1]
             hidden_flat = hidden.reshape(-1, hidden_size)
             labels_flat = labels.reshape(-1).to(hidden_flat.device)
-            # Under EP/FSDP2 the lm_head weight may be a sharded DTensor: the
-            # identity-forward patch (TransformersFusedCEPatch) skips the normal
-            # lm_head forward that would auto-unshard it, so materialise the
-            # full weight here. ``full_tensor()`` is a collective gather; under
-            # LoRA the lm_head is frozen so only the forward gather is needed
-            # (grad flows to hidden, connecting back to the LoRA backbone). The
-            # duck-typed ``hasattr`` check keeps this device/strategy-agnostic —
-            # regular tensors (no EP/FSDP) pass through unchanged.
-            weight = lm_head.weight
-            if hasattr(weight, 'full_tensor'):
-                weight = weight.full_tensor()
-            hidden_flat = _align_hidden_dtype(hidden_flat, weight)
+            # The identity-forward patch (TransformersFusedCEPatch) skips the normal
+            # lm_head forward that would auto-unshard the weight, so gather it here.
+            # Under LoRA the lm_head is frozen, so only the forward gather is needed
+            # (grad flows to hidden, connecting back to the LoRA backbone). The gather
+            # is released before the fallback runs, which gathers again on its own.
             try:
-                loss = self._ensure_liger()(weight, hidden_flat, labels_flat)
+                with _readable_weight(lm_head.weight) as weight:
+                    hidden_flat = _align_hidden_dtype(hidden_flat, weight)
+                    loss = self._ensure_liger()(weight, hidden_flat, labels_flat)
             except Exception as e:  # defensive, device-agnostic
                 if not self._warned:
                     self._warned = True

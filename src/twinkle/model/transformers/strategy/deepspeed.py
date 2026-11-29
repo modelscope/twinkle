@@ -6,7 +6,7 @@ from typing import Any, Dict, Literal, Mapping, Optional
 
 import torch.nn as nn
 
-from twinkle.model.state_dict_utils import collect_local_state, is_saveable_adapter_key
+from twinkle.model.state_dict_utils import collect_local_state, key_belongs_to_adapter
 from twinkle.patch import apply_context, apply_patch
 # Re-export for convenience
 from twinkle.patch.deepspeed_patches import DeepSpeedLeafModulesPatch  # noqa: F401
@@ -1191,9 +1191,8 @@ class DeepSpeedStrategy(TransformerStrategyBase):
     def get_adapter_state_dict(self, model, adapter_name: str) -> dict:
         """Collect LoRA parameters, trained modules_to_save copies and their buffers, gathering under ZeRO-3."""
         unwrapped = self.unwrap_model(model)
-        adapter_suffix = f'.{adapter_name}.'
         state = collect_local_state(unwrapped, include_buffers=True)
-        selected = {n: t for n, t in state.items() if is_saveable_adapter_key(n) and adapter_suffix in n}
+        selected = {n: t for n, t in state.items() if key_belongs_to_adapter(n, adapter_name)}
         # ZeRO-3 partitions parameters only; buffers are plain tensors and pass through it.
         with self.params_for_read(model, list(selected.values())):
             return {n: t.cpu() for n, t in selected.items()}

@@ -650,9 +650,17 @@ class Template:
             blocks: list[dict[str, Any]] = []
             for c in contents:
                 if isinstance(c, str):
-                    blocks.append({"type": "text", "text": c})
+                    new = [{"type": "text", "text": c}] if c else []
                 elif isinstance(c, list):
-                    blocks.extend(b for b in c if isinstance(b, dict))
+                    new = [b for b in c if isinstance(b, dict)]
+                else:
+                    new = []
+                # Blank-line-join the system messages, mirroring the string path above:
+                # without the separator the folded instructions render as one run-on
+                # sentence and diverge from the swift encoder's "\n\n" join (17-F-1).
+                if blocks and new:
+                    blocks.append({"type": "text", "text": "\n\n"})
+                blocks.extend(new)
             merged_content = blocks
         merged = dict(system_msgs[0])
         merged["content"] = merged_content
@@ -749,7 +757,7 @@ class Template:
             # channel left, so use it rather than dropping the knobs.
             kwargs = {**processor_kwargs, **kwargs}
         return self.processor.apply_chat_template(
-            messages, tools=tools, add_generation_prompt=add_generation_prompt, **kwargs)
+            messages, tools=tools or None, add_generation_prompt=add_generation_prompt, **kwargs)
 
     @staticmethod
     def _get_train_indices(trajectory: Trajectory) -> set[int] | None:

@@ -251,7 +251,7 @@ class ModelLoaderProtocol(Protocol):
         ...
 
 
-def _collect_lend_headroom(results):
+def _collect_lend_headroom(results, device_mesh=None):
     """The least headroom over the workers; ``None`` when any of them could not measure."""
     values = [value for value in results if value is not None]
     if not results or len(values) != len(results):

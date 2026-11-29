@@ -2582,7 +2582,11 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         # Previously the pattern did not match nn.Parameter() weights, causing EP LoRA
         # parameters to be missed by the optimizer. The trailing boundary keeps lora_2 from
         # also selecting lora_20..lora_29 when many adapter slots are resident.
-        pattern = re.compile(rf'\.(?:lora_\w+|modules_to_save)\.{re.escape(adapter_name)}(?:\.|$)')
+        # trainable_tokens stores its delta in a ParameterDict named trainable_tokens_delta, not
+        # lora_*: without it a named (non-sentinel) adapter collects zero parameters, so the
+        # optimizer is empty and training silently no-ops with grad_norm 0 and an empty checkpoint.
+        pattern = re.compile(
+            rf'\.(?:lora_\w+|modules_to_save|trainable_tokens_\w+)\.{re.escape(adapter_name)}(?:\.|$)')
         params = {}
         model = self.strategy.unwrap_model(self.model)
         for name, param in model.named_parameters():

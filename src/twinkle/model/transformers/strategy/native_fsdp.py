@@ -8,7 +8,7 @@ from torch.distributed.device_mesh import DeviceMesh as TorchDeviceMesh
 from torch.distributed.fsdp import FSDPModule, fully_shard
 from typing import TYPE_CHECKING, Any, Dict, List, Literal, Mapping, Optional, Set
 
-from twinkle.model.state_dict_utils import collect_local_state, is_lora_state_key, is_saveable_adapter_key
+from twinkle.model.state_dict_utils import collect_local_state, is_lora_state_key, key_belongs_to_adapter
 from twinkle.utils import DeviceMesh, Platform, get_logger, torch_util
 from twinkle.utils.framework import Torch
 from twinkle.utils.torch_utils import clone_state_dict_to_cpu
@@ -513,10 +513,9 @@ class NativeFSDPStrategy(TransformerStrategyBase):
 
         ep_group, ep_world_size = self._ep_gather_context()
         ep_expert_names = _detect_ep_expert_names(unwrapped) if ep_world_size > 1 else set()
-        adapter_suffix = f'.{adapter_name}.'
 
         for name, tensor in collect_local_state(unwrapped, include_buffers=True).items():
-            if not is_saveable_adapter_key(name) or adapter_suffix not in name:
+            if not key_belongs_to_adapter(name, adapter_name):
                 continue
 
             local_full = torch_util.to_local_tensor(tensor)

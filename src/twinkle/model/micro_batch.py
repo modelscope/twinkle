@@ -511,6 +511,16 @@ class _MicroBatchOutputMerger:
             if any(value != first for value in values):
                 self._invalid(path, 'constant output values must agree across micro-batches')
             return first
+        if isinstance(first, torch.nn.Module):
+            # A fused-linear forward stashes the lm_head MODULE under outputs['lm_head']
+            # (TransformersFusedCEPatch) so the loss reads its weight without a second GEMM.
+            # That is a per-forward handle on the one shared model, not a per-sample channel:
+            # every micro-batch must carry the SAME module object and the merge passes it
+            # through untouched, so a micro-batched forward_only (eval) keeps the fused
+            # contract end-to-end instead of raising "unsupported micro-batch output type".
+            if any(value is not first for value in values):
+                self._invalid(path, 'module handles must be the same object across micro-batches')
+            return first
         if isinstance(first, list):
             return self._merge_sample_lists(values, path)
         self._invalid(path, f"unsupported micro-batch output type: {type(first).__name__}")

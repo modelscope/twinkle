@@ -154,7 +154,8 @@ def test_rendezvous_master_waits_until_every_receiver_holds_the_last_probe():
     receivers cannot know how many probes rank 0 sent, so the test must use the number carried by
     the collective), which lets a slow joiner miss the first manifest.
     """
-    socket = SimpleNamespace(send_string=lambda *a, **k: None, send=lambda *a, **k: None)
+    socket = SimpleNamespace(sent=[], send_string=lambda *a, **k: None)
+    socket.send = lambda msg: socket.sent.append(msg)
     # Round 1, probe 0 sent: both receivers still hold nothing (-1 each). Round 2, probe 1 sent:
     # both consumed it.
     comm = _FakeComm(peers=[[-2, 0, 0, 0], [2, 0, 0, 0]])
@@ -180,6 +181,7 @@ def test_rendezvous_receiver_with_an_empty_queue_is_not_ready():
     first collective whatever the receiver's queue holds.
     """
     topics = []
+    from twinkle.checkpoint_engine.nccl_checkpoint_engine import NCCLCheckpointEngine
     engine = NCCLCheckpointEngine(bucket_size=16)
     engine.rank, engine.world_size, engine.auth_key = 1, 3, 'k'
     engine.socket = SimpleNamespace(poll=lambda ms: bool(topics), recv_string=lambda: topics.pop(0))
@@ -220,8 +222,10 @@ def test_rendezvous_receiver_drains_every_queued_probe():
     engine.socket = SimpleNamespace(poll=lambda ms: bool(topics), recv_string=lambda: topics.pop(0),
                                     recv=lambda copy=True: payloads.pop(0))
     # Rank 0 sent probes 0 and 1 and the peer receiver holds probe 1 too, so the one collective
-    # ends the rendezvous.
-    engine._comm = _FakeComm(peers=[[1, 0, 0, 0]])
+    # ends the rendezvous. state[1] carries rank 0's LAST sent round index, so the peers must
+    # contribute sent=1: readiness is sum_consumed == sent * receivers (2 == 1 * 2). Contributing
+    # sent=0 makes that equality unreachable and the rendezvous spins forever.
+    engine._comm = _FakeComm(peers=[[1, 1, 0, 0]])
     engine._rendezvous_subscribers()
     assert not topics and not payloads and engine._comm.reduces == 1
 

@@ -334,6 +334,28 @@ class Platform(ABC):
         Platform.get_platform(platform).set_device_rng_state(state)
 
     @staticmethod
+    def get_device_rng_state_all(platform: str = None):
+        """Return the RNG state of EVERY visible device (e.g. ``torch.cuda.get_rng_state_all()``).
+
+        ``torch.manual_seed`` is process-global and reseeds every device, so a caller that
+        reseeds temporarily (a seeded generate) must snapshot/restore all devices -- not just
+        the current one. Distinct from ``get_device_rng_state`` (current device only), which
+        is the correct per-rank semantics for Megatron checkpoint save/restore. Returns
+        ``None`` when no accelerator is available.
+        """
+        return Platform.get_platform(platform).get_device_rng_state_all()
+
+    @staticmethod
+    def set_device_rng_state_all(states, *, platform: str = None) -> None:
+        """Restore every visible device's RNG state.
+
+        No-op when ``states`` is ``None`` (no accelerator was available at snapshot time).
+        """
+        if states is None:
+            return
+        Platform.get_platform(platform).set_device_rng_state_all(states)
+
+    @staticmethod
     def mem_get_info(platform: str = None) -> Optional[Tuple[int, int]]:
         """``(free_bytes, total_bytes)`` of this process's current device.
 
