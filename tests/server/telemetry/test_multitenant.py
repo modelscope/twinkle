@@ -33,7 +33,8 @@ TOKEN = 'synthetic-credential-测试'
 
 
 @pytest.mark.asyncio
-async def test_slow_future_count_does_not_block_training_snapshot(monkeypatch):
+@pytest.mark.parametrize('slow_view', ['sessions', 'sampling', 'futures'])
+async def test_slow_resource_does_not_block_training_snapshot(monkeypatch, slow_view):
     backend = FakeBackend()
     original_set = backend.set
     refreshing = asyncio.Event()
@@ -48,7 +49,7 @@ async def test_slow_future_count_does_not_block_training_snapshot(monkeypatch):
             if writes == 2:
                 refreshing.set()
 
-    async def count_futures():
+    async def slow_read():
         counting.set()
         await asyncio.Event().wait()
 
@@ -56,8 +57,11 @@ async def test_slow_future_count_does_not_block_training_snapshot(monkeypatch):
     empty = SimpleNamespace(keys=AsyncMock(return_value=[]), get_all=AsyncMock(return_value={}),
                             get_training_records=AsyncMock(return_value=[]),
                             get_last_heartbeats=AsyncMock(return_value={}))
+    sessions = empty if slow_view != 'sessions' else SimpleNamespace(keys=slow_read)
+    sampling = empty if slow_view != 'sampling' else SimpleNamespace(keys=slow_read)
+    futures = SimpleNamespace(count=slow_read if slow_view == 'futures' else AsyncMock(return_value=0))
     publisher = ResourceSnapshotPublisher(
-        backend, empty, empty, empty, SimpleNamespace(count=count_futures),
+        backend, sessions, empty, sampling, futures,
         expiration_timeout=300, publish_details=True, interval=0.02)
     await publisher.start()
     try:
