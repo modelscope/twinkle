@@ -212,6 +212,16 @@ class CheckpointEngineMixin:
             f'{type(self).__name__} does not hold local weight shards: implement _get_local_state_dict '
             'on the class that receives EMA updates (see TransformersModel / MegatronModel).')
 
+    def _get_local_ema_source_state(self):
+        """Return {name: tensor} this rank's POLICY blends into the reference on the in-process EMA path.
+
+        The names must be the bare reference's. The default is the raw local state, which holds
+        for a plain policy; a policy that spells its tensors differently from a bare model (a PEFT
+        model: ``base_model.model.`` prefix, adapter tensors) overrides this and yields the merged
+        state instead, so blending cannot KeyError on the reference's first weight.
+        """
+        return self._get_local_state_dict()
+
     @remote_function(dispatch='all', collect='none', lazy_collect=False)
     def direct_weight_sync_device(self):
         """Physical identity used to pair a colocated sender with a vLLM receiver."""

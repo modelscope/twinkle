@@ -37,7 +37,7 @@ from twinkle.loss import CrossEntropyLoss, Loss
 from twinkle.metric import Accuracy, LossMetric, Metric, TrainMetric
 from twinkle.model.base import (ModelLoaderProtocol, TrainableModel, rotate_checkpoints, stage_checkpoint_args,
                                 write_task_head_checkpoint)
-from twinkle.model.state_dict_utils import normalize_adapter_keys
+from twinkle.model.state_dict_utils import is_trainable_tokens_key, normalize_adapter_keys
 from twinkle.model.micro_batch import (
     MicroBatchConfig,
     agree_micro_batch_count,
@@ -3721,34 +3721,51 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         """
         model = self.strategy.unwrap_model(self.model)
         if isinstance(model, PeftModel):
-            yield from self._local_lora_merged_generator(model)
+            yield from self._local_adapter_merged_generator(model)
             return
         for name, tensor in model.state_dict().items():
             yield name, Torch.to_local_tensor(tensor)
 
-    def _local_lora_merged_generator(self, model):
-        """LoRA merge for paired EMA onto a bare (non-PEFT) reference.
+    def _local_adapter_merged_generator(self, model):
+        """The PEFT policy's local state in the REFERENCE's key space, adapters folded into the base weights.
 
-        The reference's state dict carries canonical names and no adapter tensors, so yielding
-        PEFT-prefixed names (or lora_A/lora_B) KeyErrors on the receiver's first lookup. Fold the
-        adapter into the base weight and yield canonical names. The merge runs in the parameter's
-        own tensor space: a sharded (DTensor) base weight keeps its sharding -- ``B @ A``
-        all-gathers only ``lora_A`` and each rank folds its own rows, so no rank materializes
-        the full base weight or repeats the whole product -- and the merged weight is gathered
-        once for the stream, which carries full tensors. A plain tensor (DDP, or ZeRO-3
-        gathered for the read) merges in full. Out-of-place: the live policy parameters must
-        stay unmerged for continued training.
+        The reference is a bare model: its state dict carries canonical names and no adapter tensors, so
+        yielding PEFT-prefixed names (or lora_A/lora_B) KeyErrors on the receiver's first lookup. Fold
+        every adapter into the base weight and yield canonical names. Both EMA paths read this -- the
+        paired stream (full tensors) and the in-process naive sync (``_get_local_ema_source_state``) --
+        so the two cannot disagree about what the reference should hold. Two adapter kinds are folded:
+        LoRA (``base + scaling * B @ A``) and trainable_tokens (the ``token_indices`` rows replaced by
+        the delta, which is what PEFT's own ``get_merged_weights`` does -- it is NOT additive).
+
+        The LoRA merge runs in the parameter's own tensor space: a sharded (DTensor) base weight keeps
+        its sharding -- ``B @ A`` all-gathers only ``lora_A`` and each rank folds its own rows, so no
+        rank materializes the full base weight or repeats the whole product. The trainable_tokens
+        replacement gathers the base weight first (a row of it can live on any rank); the stream
+        carries full tensors anyway and ``blend_ema`` re-slices one to the receiver's own placement.
+        A plain tensor (DDP, or ZeRO-3 gathered for the read) merges in full. Out-of-place: the live
+        policy parameters must stay unmerged for continued training.
         """
         import torch
         tied = _tied_duplicate_names(getattr(self, 'hf_config', None), model)
         with torch.no_grad():
             for name, tensor in model.state_dict().items():
-                if is_lora_key(name) or name in tied:
+                if is_lora_key(name) or is_trainable_tokens_key(name) or name in tied:
                     continue
                 if name.endswith('.base_layer.weight'):
                     module = model.get_submodule(name[:-len('.base_layer.weight')])
-                    for adapter in module.lora_A:
-                        tensor = tensor + (module.lora_B[adapter].weight @ module.lora_A[adapter].weight) * module.scaling[adapter]
+                    # A tuner layer owns ONE of the two adapters: TrainableTokensLayer has no lora_A, a
+                    # LoraLayer has no trainable_tokens_delta.
+                    lora_a = getattr(module, 'lora_A', None)
+                    if lora_a:
+                        for adapter in lora_a:
+                            tensor = tensor + (module.lora_B[adapter].weight @ module.lora_A[adapter].weight) * module.scaling[adapter]
+                    deltas = getattr(module, 'trainable_tokens_delta', None)
+                    if deltas is not None and len(deltas):
+                        if hasattr(tensor, 'full_tensor'):
+                            tensor = tensor.full_tensor()
+                        for adapter, delta in deltas.items():
+                            tensor = tensor.index_copy(0, module.token_indices[adapter].to(tensor.device),
+                                                       delta.to(tensor.device))
                 yield normalize_param_name(name, keep_base_layer=False), Torch.to_local_tensor(tensor)
 
     def _get_local_state_dict(self):
@@ -3759,3 +3776,16 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         """
         model = self.strategy.unwrap_model(self.model)
         return dict(model.state_dict())
+
+    def _get_local_ema_source_state(self):
+        """The in-process EMA source: a PEFT policy read in the reference's key space.
+
+        ``_get_local_state_dict`` spells the tensors the way the POLICY does (``base_model.model.``
+        prefix, ``lora_A``/``lora_B``, ``trainable_tokens_delta``); the bare reference blends by its
+        own canonical names, so blending the raw policy state KeyErrors on the first weight. A PEFT
+        policy is read through the merged generator instead; a plain policy has nothing to fold.
+        """
+        model = self.strategy.unwrap_model(self.model)
+        if isinstance(model, PeftModel):
+            return dict(self._local_adapter_merged_generator(model))
+        return self._get_local_state_dict()

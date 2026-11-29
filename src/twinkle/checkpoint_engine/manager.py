@@ -856,9 +856,13 @@ class CheckpointEngineManager:
             self.sampler.finalize_checkpoint_engine()
 
     def _sync_ema_naive(self, alpha: float):
-        """In-process EMA: blend policy's live local parameters into the reference's live ones."""
+        """In-process EMA: blend policy's live local parameters into the reference's live ones.
+
+        The policy is read in the reference's key space (``_get_local_ema_source_state``): a PEFT policy
+        arrives with its adapters folded and canonical names, so ``ref_state[name]`` is always found.
+        """
         import torch
-        policy_state = dict(self.model._get_local_state_dict())
+        policy_state = dict(self.model._get_local_ema_source_state())
         ref_state = dict(self.sampler._get_local_state_dict())
         with torch.no_grad():
             for name, policy_param in policy_state.items():

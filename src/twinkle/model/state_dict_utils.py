@@ -33,10 +33,23 @@ MODULES_TO_SAVE_SEGMENT = '.modules_to_save.'
 #: trainable_tokens keeps its delta in a ParameterDict, so the adapter segment is the LAST
 #: component (``<parent>.trainable_tokens_delta.<adapter>``) rather than an infix.
 TRAINABLE_TOKENS_SEGMENT = '.trainable_tokens_delta'
+#: The two trainable_tokens bookkeeping buffers that ride next to the delta (per adapter).
+TRAINABLE_TOKENS_BUFFER_SEGMENTS = ('.token_indices.', '.trainable_tokens_original.')
 
 
 def is_lora_state_key(name: str) -> bool:
     return any(marker in name for marker in LORA_STATE_KEY_MARKERS)
+
+
+def is_trainable_tokens_key(name: str) -> bool:
+    """The trainable_tokens delta or one of its bookkeeping buffers.
+
+    All three are adapter-side entries with no counterpart on a bare model: the effective weight is
+    the base weight with the ``token_indices`` rows replaced by the delta (PEFT's
+    ``TrainableTokensLayer.get_merged_weights``), so a reader that needs the bare model's state folds
+    them into ``*.base_layer.weight`` and skips these keys.
+    """
+    return TRAINABLE_TOKENS_SEGMENT in name or any(segment in name for segment in TRAINABLE_TOKENS_BUFFER_SEGMENTS)
 
 
 def is_saveable_adapter_key(name: str) -> bool:

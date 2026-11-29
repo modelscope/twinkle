@@ -142,3 +142,45 @@ def test_trainable_tokens_selection_is_scoped_to_the_requested_adapter():
     model.add_adapter('other', TrainableTokensConfig(target_modules=['embed_tokens'], token_indices=[5, 6]))
     raw = strategy.get_adapter_state_dict(model, 'default')
     assert set(raw) == {'base_model.model.model.embed_tokens.trainable_tokens_delta.default'}
+
+
+def test_ema_source_folds_trainable_tokens_into_the_bare_reference_key_space():
+    """EMA source of a trainable_tokens policy: the bare model's key set, the delta rows replaced.
+
+    The EMA reference is a bare model (``model.embed_tokens.weight``, no adapter tensors). The raw
+    PEFT state spells it ``base_model.model.model.embed_tokens.base_layer.weight`` plus a
+    ``trainable_tokens_delta`` the reference does not hold (the naive path KeyErrors), and the paired
+    sender used to read ``module.lora_A`` off a TrainableTokensLayer, which has none (AttributeError).
+
+    PLAN (case | input | expected | failure it kills):
+    fold      | real PEFT trainable_tokens model, delta randomized away from the base rows |
+    ``model.embed_tokens.weight`` == PEFT's own ``get_merged_weights``; exactly the bare model's key
+    set | the raw-state KeyError / the lora_A AttributeError; a merge that ADDS the delta instead of
+    replacing the rows (PEFT's effective weight is an index_copy)
+ untouched | every other weight | bit-equal to the bare model | over-normalizing the non-adapter tensors
+    """
+    config = LlamaConfig(vocab_size=32, hidden_size=8, intermediate_size=16,
+                         num_hidden_layers=1, num_attention_heads=2, num_key_value_heads=1)
+    base = LlamaForCausalLM(config)
+    bare = {name: tensor.detach().clone() for name, tensor in base.state_dict().items()}
+    model = get_peft_model(base, TrainableTokensConfig(target_modules=['embed_tokens'], token_indices=[3, 4]),
+                           adapter_name='default')
+    layer = model.base_model.model.model.embed_tokens
+    with torch.no_grad():
+        layer.trainable_tokens_delta['default'].normal_()  # away from the base rows init copies
+    assert not torch.equal(layer.get_merged_weights(['default'])[3], bare['model.embed_tokens.weight'][3])
+
+    shell = TransformersModel.__new__(TransformersModel)  # only the attributes the source reader uses
+    shell.strategy = SimpleNamespace(unwrap_model=lambda m: m)
+    shell.model = model
+    shell.hf_config = model.base_model.model.config
+    state = dict(TransformersModel._get_local_ema_source_state(shell))
+
+    assert set(state) == set(bare) - {'lm_head.weight'}  # tied to the embedding: sent once
+    assert not any('base_model.' in k or 'trainable_tokens' in k or 'token_indices' in k for k in state)
+    torch.testing.assert_close(state['model.embed_tokens.weight'], layer.get_merged_weights(['default']))
+    for name, tensor in state.items():
+        if name != 'model.embed_tokens.weight':
+            assert torch.equal(tensor, bare[name])
+    # The raw state really is spelled the other way: the fix is what makes the blend findable.
+    assert 'model.embed_tokens.weight' not in dict(model.state_dict())

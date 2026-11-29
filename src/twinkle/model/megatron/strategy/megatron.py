@@ -214,11 +214,10 @@ class MegatronStrategy:
             raise ValueError('Megatron-FSDP requires use_distributed_optimizer=True: it shards the '
                              'parameters, and only the distributed optimizer maintains the matching '
                              'master-weight shards. Drop use_megatron_fsdp, or enable the distributed optimizer.')
-        if self.device_mesh is not None and getattr(self.device_mesh, 'cp_world_size', 1) > 1:
-            # megatron asserts the same pairing on its own CLI; checked here so it fails at
-            # config-build time rather than part-way through wrapping on every rank.
-            raise ValueError('Megatron-FSDP does not support context parallelism '
-                             f'(cp_world_size={self.device_mesh.cp_world_size}). Use DDP for a CP run.')
+        # Megatron-FSDP with context parallelism is NOT refused: megatron asserts that pairing only
+        # for hybrid CP (training/arguments.py), and mcore's param/grad buffers reduce over the
+        # combined dp+cp group. Until the e2e gate (gap_20261129/QUEUE.md N1) signs it off, treat a
+        # failure under cp > 1 as a bug to fix, not as a refusal to restore.
         if self.device_mesh is not None:
             tp = getattr(self.device_mesh, 'tp_world_size', 1) or 1
             pp = getattr(self.device_mesh, 'pp_world_size', 1) or 1
