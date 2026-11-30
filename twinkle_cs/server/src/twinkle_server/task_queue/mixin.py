@@ -154,7 +154,8 @@ class TaskQueueMixin:
     def sequence_retention_s(self) -> float:
         return self.state.expiration_timeout + self._future_absolute_ttl
 
-    async def call_backend(self, fn: Callable[..., Any], /, *args: Any, admit: bool = True, **kwargs: Any) -> Any:
+    async def call_backend(self, fn: Callable[..., Any], /, *args: Any, admit: bool = True,
+                           wait_on_cancel: bool = False, **kwargs: Any) -> Any:
         """Run one backend call outside the event loop.
 
         Single delegation to :class:`BackendGate`. The name and call shape are
@@ -162,7 +163,7 @@ class TaskQueueMixin:
         call sites, so keeping it here means the check's predicate and its exemption
         table need no change.
         """
-        return await self._backend_gate.call(fn, *args, admit=admit, **kwargs)
+        return await self._backend_gate.call(fn, *args, admit=admit, wait_on_cancel=wait_on_cancel, **kwargs)
 
     def _future_deadline(self) -> float:
         ttl = getattr(self, '_future_absolute_ttl', self._task_queue_config.absolute_future_ttl(1))

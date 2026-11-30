@@ -777,8 +777,11 @@ async def test_backend_cancellation_is_an_explicit_server_failure(make_concurren
 
 @pytest.mark.asyncio
 async def test_tracked_sampler_failure_remains_unsettled_until_execution_exits(make_concurrent_queue):
+    from threading import Event
+
     from tests.server.state.fake_backend import FakeBackend
     from twinkle_server.state.future_manager import FutureManager
+    from twinkle_server.task_queue.backend_gate import BackendGate
 
     class State(FutureManager):
 
@@ -794,26 +797,29 @@ async def test_tracked_sampler_failure_remains_unsettled_until_execution_exits(m
     queue = make_concurrent_queue(TaskQueueConfig(execution_timeout=0.05, inline_fast_path_timeout=0.2))
     queue.state = State(FakeBackend(), expiration_timeout=300)
     queue._compute_worker._state = queue.state
-    cancelled = asyncio.Event()
-    release = asyncio.Event()
+    queue._backend_gate = BackendGate()
+    started = Event()
+    release = Event()
+
+    def backend():
+        started.set()
+        assert release.wait(5)
 
     async def work():
-        try:
-            await asyncio.Future()
-        except asyncio.CancelledError:
-            cancelled.set()
-            await release.wait()
-            raise
+        return await queue.call_backend(backend, wait_on_cancel=True)
 
     try:
         reply = await queue.submit_concurrent_and_peek(
             work, token='token1', task_type='sample', request_id='req_sample_known',
             submission_fingerprint='sample', track_execution=True)
         assert reply.status == 'failed' and reply.execution_finished is False
-        await asyncio.wait_for(cancelled.wait(), 1)
+        assert started.is_set()
+        # Give the event loop time to deliver cancellation while the thread is still blocked.
+        await asyncio.sleep(0.05)
         assert (await queue.state.get('req_sample_known')).execution_finished is False
     finally:
         release.set()
+        queue._backend_gate.shutdown()
     for _ in range(100):
         if (await queue.state.get('req_sample_known')).execution_finished is True:
             break

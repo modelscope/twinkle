@@ -348,6 +348,7 @@ def _register_twinkle_sampler_routes(app: FastAPI, self_fn: Callable[[], Sampler
                     params,
                     adapter_name=adapter_name,
                     adapter_path=adapter_path,
+                    wait_on_cancel=request_id is not None,
                     **extra,
                 )
 
