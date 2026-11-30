@@ -13,7 +13,7 @@ import os
 import secrets
 import time
 import uuid
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AbstractAsyncContextManager, AsyncExitStack
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -71,14 +71,14 @@ def _route_wait_timeout() -> float:
     return float(os.environ.get(_OPENAI_ROUTE_WAIT_ENV, str(_DEFAULT_OPENAI_ROUTE_WAIT_TIMEOUT)))
 
 
-def _can_wait_for_sampler(gateway: GatewayServer, base_model: str, response: Response) -> bool:
+def _can_wait_for_sampler(gateway: GatewayServer, base_model: str, body: bytes) -> bool:
     """A missing route can still mount while its pool controller exists."""
     import ray
 
     if not ray.is_initialized():
         return False
     try:
-        error = json.loads(response.body)
+        error = json.loads(body)
     except ValueError:
         error = None
     if isinstance(error, dict) and 'error_code' in error:
@@ -93,6 +93,17 @@ def _can_wait_for_sampler(gateway: GatewayServer, base_model: str, response: Res
     except ValueError:
         return False
     return True
+
+
+async def _sampler_mount_pending(gateway: GatewayServer, request: Request, base_model: str,
+                                 status_code: int, body: bytes, deadline: float) -> bool:
+    """Whether a sampler 404 is worth retrying: its pool is still loading, the route wait has time
+    left, and the client is still connected. Any other status, or any of these gone, ends the wait."""
+    if status_code != 404 or time.monotonic() >= deadline:
+        return False
+    if await request.is_disconnected():
+        return False
+    return await asyncio.to_thread(_can_wait_for_sampler, gateway, base_model, body)
 
 
 class SamplerWaitTimeoutError(TimeoutError):
@@ -335,6 +346,20 @@ async def _resolve_model_route(
     return None
 
 
+async def _resolve_sampler_route(
+    gateway: GatewayServer, request: Request, model: str, sample_request: dict[str, Any],
+) -> tuple[_ModelRoute, dict[str, str]] | JSONResponse:
+    """Resolve the sampler behind ``model`` and build the headers its request carries.
+
+    The first step of every OpenAI endpoint, streaming and non-streaming alike, so both answer an
+    unknown model with the same 404: the caller returns the response as is and goes on with the pair.
+    """
+    route = await _resolve_model_route(gateway, model, sample_request)
+    if route is None:
+        return _model_not_found(model)
+    return route, _sampler_headers(request)
+
+
 def _sampler_body(sample_request: dict[str, Any], route: _ModelRoute) -> bytes:
     body = {**sample_request, 'adapter_name': ''}
     if route.deployed_adapter or sample_request.get('adapter_uri'):
@@ -427,11 +452,11 @@ async def _proxy_sample(
     of realistic length still completes within one HTTP call instead of coming back as a pending
     envelope that would translate into an empty-but-200 response.
     """
-    route = await _resolve_model_route(gateway, model, sample_request)
-    if route is None:
-        return _model_not_found(model)
+    resolved = await _resolve_sampler_route(gateway, request, model, sample_request)
+    if isinstance(resolved, JSONResponse):
+        return resolved
+    route, sampler_headers = resolved
 
-    sampler_headers = _sampler_headers(request)
     body_bytes = _sampler_body(sample_request, route)
     # The catalog can advertise a model while its pool is still loading. Only
     # retry a missing route with a live pool, and re-attempt template setup then.
@@ -446,11 +471,8 @@ async def _proxy_sample(
             body_override=body_bytes,
             extra_headers=sampler_headers,
         )
-        if response.status_code != 404 or time.monotonic() >= route_deadline:
-            break
-        if await request.is_disconnected():
-            break
-        if not await asyncio.to_thread(_can_wait_for_sampler, gateway, route.base_model, response):
+        if not await _sampler_mount_pending(gateway, request, route.base_model, response.status_code,
+                                            response.body, route_deadline):
             break
         await asyncio.sleep(_ROUTE_MOUNT_POLL_INTERVAL)
     if response.status_code != 200:
@@ -495,20 +517,25 @@ async def _streaming_response(
     model: str,
     chunk_translator: Callable[[str, str | None, str], dict[str, Any]],
 ) -> Response:
-    route = await _resolve_model_route(gateway, model, sample_request)
-    if route is None:
-        return _model_not_found(model)
-    sampler_headers = _sampler_headers(request)
-    await _ensure_template(gateway, route.base_model, sampler_headers, request)
-    upstream = gateway.proxy.proxy_request_stream(
-        request,
-        endpoint='twinkle/sample_stream',
-        base_model=route.base_model,
-        service_type='sampler',
-        body_override=_sampler_body(sample_request, route),
-        extra_headers=sampler_headers,
-    )
-    return _SamplerStreamingResponse(upstream, route.response_model, chunk_translator)
+    resolved = await _resolve_sampler_route(gateway, request, model, sample_request)
+    if isinstance(resolved, JSONResponse):
+        return resolved
+    route, sampler_headers = resolved
+    body_bytes = _sampler_body(sample_request, route)
+
+    async def connect() -> AbstractAsyncContextManager[httpx.Response]:
+        """One upstream attempt; the template setup is re-attempted with it on a mount wait."""
+        await _ensure_template(gateway, route.base_model, sampler_headers, request)
+        return gateway.proxy.proxy_request_stream(
+            request,
+            endpoint='twinkle/sample_stream',
+            base_model=route.base_model,
+            service_type='sampler',
+            body_override=body_bytes,
+            extra_headers=sampler_headers,
+        )
+
+    return _SamplerStreamingResponse(connect, gateway, request, route.base_model, route.response_model, chunk_translator)
 
 
 class _SamplerStreamingResponse(Response):
@@ -516,20 +543,42 @@ class _SamplerStreamingResponse(Response):
 
     def __init__(
         self,
-        upstream: AbstractAsyncContextManager[httpx.Response],
+        connect: Callable[[], Awaitable[AbstractAsyncContextManager[httpx.Response]]],
+        gateway: GatewayServer,
+        request: Request,
+        base_model: str,
         model: str,
         translate: Callable[[str, str | None, str], dict[str, Any]],
     ):
         super().__init__(media_type='text/event-stream')
-        self.upstream = upstream
+        self.connect = connect
+        self.gateway = gateway
+        self.request = request
+        self.base_model = base_model
         self.model = model
         self.translate = translate
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         async with AsyncExitStack() as stack:
-            # Check the upstream status before committing HTTP 200 to the client.
+            # Check the upstream status before committing HTTP 200 to the client. A 404 from a pool
+            # that is still loading is waited out exactly like the non-streaming endpoints do.
+            route_deadline = time.monotonic() + _route_wait_timeout()
             try:
-                upstream = await stack.enter_async_context(self.upstream)
+                while True:
+                    attempt = await self.connect()
+                    upstream = await attempt.__aenter__()
+                    # Ownership of an attempt passes to the stack when it is kept; a retried one is
+                    # closed here, after its body was read for the mount check.
+                    if upstream.status_code != 404:
+                        stack.push_async_exit(attempt)
+                        break
+                    await upstream.aread()
+                    if not await _sampler_mount_pending(self.gateway, self.request, self.base_model,
+                                                        upstream.status_code, upstream.content, route_deadline):
+                        stack.push_async_exit(attempt)
+                        break
+                    await attempt.__aexit__(None, None, None)
+                    await asyncio.sleep(_ROUTE_MOUNT_POLL_INTERVAL)
                 if upstream.status_code >= 400:
                     await upstream.aread()
                     response = _sampler_http_error(

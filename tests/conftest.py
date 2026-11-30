@@ -11,6 +11,9 @@ import os
 
 import pytest
 
+#: Optional SDKs a test declares with ``@pytest.mark.requires_<name>`` (registered in pyproject.toml).
+REQUIREMENTS = {'requires_tinker': ('tinker', )}
+
 
 def _preload_pip_cudnn():
     """Pin cuDNN symbol resolution to the pip wheel before Transformer Engine loads.
@@ -97,3 +100,16 @@ def pytest_collection_modifyitems(config, items):
         needed = marker.args[0] if marker.args else 1
         if available < needed:
             item.add_marker(pytest.mark.skip(reason=f'needs {needed} accelerator(s), found {available}'))
+        for marker_name, modules in REQUIREMENTS.items():
+            if item.get_closest_marker(marker_name) is None:
+                continue
+            missing = [module for module in modules if not _importable(module)]
+            if missing:
+                item.add_marker(pytest.mark.skip(reason=f'needs {"/".join(missing)}, which is not installed'))
+
+
+def _importable(module: str) -> bool:
+    try:
+        return importlib.util.find_spec(module) is not None
+    except (ImportError, ValueError):  # a broken install also counts as absent
+        return False

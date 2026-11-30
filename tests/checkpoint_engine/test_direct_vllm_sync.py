@@ -28,6 +28,7 @@ def manager(devices=None, targets=None, failure=False):
 
     state = CheckpointEngineManager.__new__(CheckpointEngineManager)
     state.mode = 'colocate'
+    state.rpc_timeout = None
     state.channel = 'test'
     state._auth_key = 'authenticated'
     state._model_keys = ['weight']

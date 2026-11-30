@@ -560,6 +560,34 @@ def test_merge_micro_batch_outputs_handles_nested_results():
     assert result['hidden_states'][0][:, 0].tolist() == [0., 1., 2.]
 
 
+def test_merge_micro_batch_outputs_passes_module_handle_through():
+    # A fused-linear forward stashes the lm_head MODULE under outputs['lm_head']
+    # (TransformersFusedCEPatch). The merger must pass the same module object through
+    # so a micro-batched forward_only (eval) keeps the fused contract end-to-end
+    # instead of raising "unsupported micro-batch output type: Linear" (G63 arm b).
+    import torch
+    from twinkle.model.micro_batch import merge_micro_batch_outputs
+
+    head = torch.nn.Linear(4, 4)
+    result = merge_micro_batch_outputs([
+        {'logits': torch.zeros(2, 3, 4), 'lm_head': head},
+        {'logits': torch.zeros(1, 3, 4), 'lm_head': head},
+    ], [[0, 1], [2]])
+    assert result['lm_head'] is head
+    assert result['logits'].shape[0] == 3
+
+
+def test_merge_micro_batch_outputs_rejects_distinct_module_handles():
+    import torch
+    from twinkle.model.micro_batch import merge_micro_batch_outputs
+
+    with pytest.raises(ValueError, match='same object'):
+        merge_micro_batch_outputs([
+            {'lm_head': torch.nn.Linear(4, 4)},
+            {'lm_head': torch.nn.Linear(4, 4)},
+        ], [[0], [1]])
+
+
 @pytest.mark.parametrize('padding_free', [False, True])
 @pytest.mark.parametrize('algorithm', [None, 'ffd', 'kk'])
 def test_forward_only_tiny_model_matches_unsplit_outputs(padding_free, algorithm):

@@ -35,6 +35,7 @@ from twinkle.metric import LossMetric, Metric, TrainMetric
 from twinkle.model.base import (ModelLoaderProtocol, TrainableModel, rotate_checkpoints,
                                  stage_checkpoint_args)
 from twinkle.model.micro_batch import (MicroBatchConfig, agree_micro_batch_count,
+                                       equalize_packed_micro_batch_plan,
                                        plan_micro_batches_contiguous, sequence_length)
 from twinkle.model.optimizer_group import BaseOptimizerGroup, TrainStatus
 from twinkle.model.tasks import _generative_reranker_score, get_task_spec_obj
@@ -48,7 +49,7 @@ from twinkle.utils import construct_class, get_logger, pad_and_stack_tensors, se
 from twinkle.utils.storage import Storage, is_remote_url, to_local
 from .moe.router_replay import RouterReplay
 from .mtp.mtp import MtpTrainingState
-from .utils._mindspeed_runtime import ensure_mindspeed_adaptor_patched
+from .utils._mindspeed_runtime import ensure_mindspeed_adaptor_patched, finalize_megatron_npu_patches
 from .utils.utils import _find_embedding, _find_layers
 from .strategy import MegatronStrategy
 
@@ -230,6 +231,8 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         # mcore_bridge pulls in megatron.core/TE too early on NPU.
         ensure_mindspeed_adaptor_patched()
         requires('mcore_bridge')
+        import mcore_bridge  # noqa: F401
+        finalize_megatron_npu_patches()
         # Route batched pipeline P2P through the WORLD group to avoid subgroup-P2P PP hangs.
         from twinkle.patch.megatron_p2p import MegatronBatchedP2PGroupPatch
         apply_patch(None, MegatronBatchedP2PGroupPatch())
@@ -755,6 +758,7 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
             if key in kwargs
         }
         micro_batch_plan = None
+        plan_batch_size = local_batch_size
         if mb_options.get('dynamic_batching'):
             if 'packing_algorithm' in mb_options:
                 logger.warning(
@@ -767,6 +771,28 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
                 max_tokens_per_micro_batch=mb_options.get('max_tokens_per_micro_batch'),
             )
             micro_batch_plan = self._build_micro_batch_plan(inputs, micro_batch_config, processor, mpu)
+        elif micro_batch_size is not None and get_task_spec(task).token_level_labels:
+            # Packing flattens a content-dependent number of rows per DP rank, so the fixed-stride
+            # micro-batch split can disagree across ranks and the per-micro-batch MoE token dispatch
+            # / grad all-reduce deadlocks. Agree on one count here -- every DP rank enters this
+            # collective (the gate is config-only, never content-dependent) -- and ride the same
+            # micro_batch_plan seam as dynamic batching. Equal counts return None and keep the
+            # fixed-stride split below byte-identical.
+            dp_group = mpu.get_data_parallel_group(with_context_parallel=True)
+            if dist.get_world_size(dp_group) > 1:
+                flat_rows = [
+                    row for item in inputs for row in (item if isinstance(item, (list, tuple)) else [item])
+                ]
+                packed = (processor.padding_free
+                          or any(isinstance(item, (list, tuple)) for item in inputs)
+                          or processor._any_packing(flat_rows))
+                micro_batch_plan = equalize_packed_micro_batch_plan(
+                    len(flat_rows), micro_batch_size, dp_group=dp_group, packed=packed,
+                    variable_length_ok=processor.padding_free or self.variable_seq_lengths)
+                if micro_batch_plan is not None:
+                    # The plan indexes the FLATTENED rows the processor's collate sees, not the
+                    # packed groups `inputs` still holds here.
+                    plan_batch_size = len(flat_rows)
         inputs = processor(
             inputs,
             micro_batch_size=micro_batch_size,
@@ -819,7 +845,7 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
             # kwargs by each plan group (contiguous, input-ordered), mirroring the fixed
             # stride split below.
             loss_extra_kwargs_per_mb = [
-                loss_instance.micro_batch_kwargs(kwargs, indices, local_batch_size)
+                loss_instance.micro_batch_kwargs(kwargs, indices, plan_batch_size)
                 for indices in micro_batch_plan
             ]
         elif num_microbatches <= 1:
@@ -1106,7 +1132,8 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
                     if unpacked_logits is not None:
                         _outputs['logits'] = unpacked_logits
                     elif getattr(_loss_instance, 'require_logits', False) or 'logits' in output_fields:
-                        _outputs['logits'] = output_tensor
+                        # Logit readers (score centering, SDAR) need the full sequence, like logps above.
+                        _outputs['logits'] = processor.postprocess_tensor_cp(output_tensor, cu_seqlens=cu_seqlens_q)
                     batch, _outputs = processor.unpack_packed_sequences(batch, _outputs, task=task)
                     logps = _outputs['logps']
                     entropies = _outputs.get('entropies')

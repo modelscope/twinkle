@@ -70,9 +70,10 @@ def _record_collated(inputs, padding_side: str) -> None:
     for key, value in row.items():
         if torch.is_tensor(value):
             tensors[key] = value.detach().to('cpu').contiguous()
-        elif key in ('attention_mask', 'completion_mask', 'labels', 'loss_scale', 'position_ids', 'input_ids'):
-            # A sequence column that reached the collator as a list/ndarray is still a real column;
-            # dropping it here would read as "the batch has no attention_mask" when it has one.
+        else:
+            # Any column that reached the collator as a list/ndarray is a real column, whatever
+            # its name: record every one that converts, so the probe shows the batch as the
+            # model sees it rather than a hand-picked subset of it.
             try:
                 tensors[key] = torch.as_tensor(value).detach().to('cpu').contiguous()
             except Exception:  # noqa # not numeric after all; the key list below still records it

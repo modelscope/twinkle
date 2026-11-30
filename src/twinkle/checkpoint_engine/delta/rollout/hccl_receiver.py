@@ -16,6 +16,7 @@ import torch
 from collections.abc import Callable
 
 from twinkle.utils import stateless_init_process_group
+from twinkle.checkpoint_engine.zmq_auth import recv_auth_pyobj
 
 _REQUIRED_KEYS = ('is_last', )
 _REQUIRED_FLUSH_KEYS = ('encoding', 'val_numel', 'val_dtype', 'spec')
@@ -65,18 +66,20 @@ def pump_hccl_delta_session(
     comm,
     device,
     on_flush: Callable[[list[tuple[str, torch.Tensor]]], None],
+    auth_key: str = '',
 ) -> str:
     """Pull one delta session (manifests + broadcasts) and hand each flush to ``on_flush``.
 
     Returns the session encoding (``'dense'`` | ``'indices'``); a terminal-only session returns
     ``'indices'`` with zero ``on_flush`` calls. Broadcast order mirrors the trainer: positions
-    (non-dense only) then values.
+    (non-dense only) then values. ``auth_key`` is the trainer's HMAC secret: a manifest whose
+    signature fails is rejected before its pickle is loaded.
     """
     synchronize = getattr(torch, device.type).synchronize
     encoding = 'indices'
     while True:
         sub.recv_string()
-        meta = sub.recv_pyobj()
+        meta = recv_auth_pyobj(sub, auth_key, where='delta.recv.manifest')
         _validate_manifest(meta)
         if meta.get('terminal_empty'):
             break

@@ -14,9 +14,11 @@ SHARED_WORKER_ENV_KEYS: tuple[str, ...] = (
     # Must reach every backend worker (RayRuntime.deployment_options), not just the
     # deployment replica: run_worker_setup_hook reads it to register startup plugins.
     "TWINKLE_WORKER_SETUP_HOOK",
-    # Server-side perf instruments (checkpoint_manager save_training/save_sampler disk-write
-    # latency) gate on this in the BACKEND worker's os.environ, so it must propagate there too;
-    # without it the instruments stay silent even when the client sets TWINKLE_PERF=1.
+    # Read by the server-side perf instruments (checkpoint_manager's save timings) inside the Serve
+    # replica, and by twinkle's timing gate (perf/control.py) inside the training workers: it has to
+    # reach both runtime envs -- the Serve applications' (ServerLauncher._deployment_options) and the
+    # workers' -- so a Serve application seeded from build_propagated_env_vars() alone would silence
+    # the save timings even when the client sets TWINKLE_PERF=1.
     "TWINKLE_PERF",
 )
 

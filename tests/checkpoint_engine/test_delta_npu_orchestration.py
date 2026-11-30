@@ -277,7 +277,7 @@ def test_npu_round_rpc_sequence_and_kwargs(monkeypatch):
     assert rpc_calls(sampler) == [
         ('init_weight_transfer_engine', {'init_info': dict(
             dist_ip='10.0.0.1', dist_port=5000, zmq_ip='10.0.0.1', zmq_port=6000,
-            topic='bucket_metadata', world_size=3)}),
+            topic='bucket_metadata', world_size=3, auth_key='')}),
         ('start_weight_update', None),
         ('update_twinkle_delta_weights', {'update_info': [{'group_rank': 1}, {'group_rank': 2}]}),
         ('finish_weight_update', None),

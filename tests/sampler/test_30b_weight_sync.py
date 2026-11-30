@@ -215,6 +215,7 @@ def test_weight_sync(model_gpus: int = 2, sampler_gpus: int = 1, vllm_tp: int = 
     log('\n--- PASS: Weight sync completed without OOM or hang ---')
     log(f'  Base sync: {base_time:.2f}s, LoRA sync: {lora_time:.2f}s')
     sampler.shutdown()
+    assert base_time > 0, base_time  # a real sync was timed; reaching here IS the rest of the check
     return True
 
 

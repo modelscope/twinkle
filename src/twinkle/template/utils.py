@@ -429,15 +429,24 @@ def _assistant_content_cut(original, render_kwargs, messages, index, start, end)
         probe[index]['content'] = blocks
     else:
         probe[index]['content'] = sentinel
-    sentinels = [sentinel]
+    reasoning_sentinel = None
     if isinstance(message.get('reasoning_content'), str) and message['reasoning_content'].strip():
         reasoning_sentinel = f'ASSISTANTREASONING{uuid.uuid4().hex}'
         probe[index]['reasoning_content'] = reasoning_sentinel
-        sentinels.append(reasoning_sentinel)
     rendered = original.render(**{**render_kwargs, 'messages': probe})
-    offsets = [rendered.find(item) for item in sentinels]
-    if any(offset < 0 for offset in offsets):
+    content_offset = rendered.find(sentinel)
+    if content_offset < 0:
         raise ValueError('Jinja assistant content cannot be located inside its rendered span')
+    offsets = [content_offset]
+    if reasoning_sentinel is not None:
+        reasoning_offset = rendered.find(reasoning_sentinel)
+        if reasoning_offset >= 0:
+            offsets.append(reasoning_offset)
+        # else: the template renders this turn WITHOUT its reasoning (e.g. Qwen3.5
+        # strips reasoning_content from every history assistant turn before the last
+        # user query). The ownership span then carries content only, so the cut is the
+        # content sentinel; requiring the reasoning sentinel here would reject every
+        # multi-turn thinking conversation whose history carries reasoning_content.
     cut = min(offsets) - start
     if cut < 0 or start + cut > end:
         raise ValueError('Jinja assistant content offset falls outside its ownership span')
@@ -494,7 +503,10 @@ class TokenizeByRound:
 
         spans = None
         if getattr(tokenizer, 'is_fast', False) and getattr(tokenizer, 'chat_template', None):
-            options = {**kwargs, 'tools': list(trajectory.get('tools') or []),
+            # Empty tools must be None here exactly as in ``_apply_chat_template``: a []/None
+            # mismatch makes this marker render differ from the real one, abandoning the fast
+            # path onto the round-by-round encoder, which a prefix-unstable jinja cannot survive.
+            options = {**kwargs, 'tools': list(trajectory.get('tools') or []) or None,
                        'tokenize': False, 'return_dict': False, 'return_tensors': None,
                        'return_assistant_tokens_mask': False, 'add_generation_prompt': False}
             from jinja2 import TemplateError

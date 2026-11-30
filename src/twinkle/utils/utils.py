@@ -165,3 +165,24 @@ def seed_from_env(default: int = 42) -> int:
     raw = os.environ.get(EXTRA_TORCH_KWARGS_ENV)
     seed = json.loads(raw).get('seed') if raw else None
     return default if seed is None else int(seed)
+
+
+def collect(value: Any) -> Any:
+    """Resolve a maybe-lazy remote result to its value, through lists / tuples / dicts.
+
+    A method declared ``lazy_collect=True`` returns a pending handle under ray (``.result()``
+    materialises it, raising the worker's exception here) and the plain value when it ran in this
+    process. Judged by the ``result`` attribute rather than an infra type, so this stays
+    importable without ray. Containers are rebuilt with their elements resolved, so a handle
+    nested inside a batch payload is caught too; anything else comes back as is. Callers that
+    consume the VALUE, or need a worker-side failure to fail THIS step, route through here.
+    """
+    if hasattr(value, 'result'):
+        return value.result()
+    if isinstance(value, list):
+        return [collect(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(collect(item) for item in value)
+    if isinstance(value, dict):
+        return {key: collect(item) for key, item in value.items()}
+    return value

@@ -8,6 +8,13 @@ class Loss:
     require_entropy = False
     require_logps = True
     require_values = False
+    #: True when the loss consumes the last hidden states plus the lm_head module instead of
+    #: materialised logits (Liger fused-linear losses). The transformers backend then skips the
+    #: lm_head GEMM for a forward whose only logits consumer is this loss (see
+    #: ``TransformersModel._fused_lm_head_context``). A forward that must return real logits
+    #: (``return_logits``, sampling replay) runs unpatched, so the loss MUST fall back to
+    #: materialised logits when ``outputs`` carries no ``lm_head``.
+    fused_lm_head = False
 
     def __call__(self, inputs: InputFeature, outputs: ModelOutput, **kwargs) -> LossOutput:
         ...

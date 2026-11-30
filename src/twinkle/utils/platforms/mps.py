@@ -63,3 +63,13 @@ class MPS(Platform):
                 torch.mps.set_rng_state(state)
             except Exception:
                 pass
+
+    @staticmethod
+    def get_device_rng_state_all():
+        # MPS exposes a single device: the current-device state IS the all-devices state.
+        state = MPS.get_device_rng_state()
+        return None if state is None else [state]
+
+    @staticmethod
+    def set_device_rng_state_all(states) -> None:
+        MPS.set_device_rng_state(states[0])

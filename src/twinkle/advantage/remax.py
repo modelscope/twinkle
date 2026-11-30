@@ -27,6 +27,10 @@ class ReMaxAdvantage(Advantage):
         """Trajectories and forward lanes in, training-target columns out -- see :class:`Advantage`."""
         return self._call(trajs, **kwargs)
 
+    def _probe_inputs(self, traj, score) -> dict:
+        """ReMax subtracts a per-sample greedy baseline: record the raw one beside the score row."""
+        return {**super()._probe_inputs(traj, score), 'baseline_raw': (score.get('rewards') or {}).get('baseline') or {}}
+
     def _per_sequence(self,
                       rewards: Union['torch.Tensor', List[float]],
                       num_generations: int = 1,

@@ -9,7 +9,8 @@ from collections.abc import Iterator
 
 import torch
 
-from ...nccl_checkpoint_engine import MasterMetadata, NCCLCheckpointEngine, recv_delta_manifest
+from ...nccl_checkpoint_engine import MasterMetadata, NCCLCheckpointEngine
+from ...zmq_auth import recv_auth_pyobj
 from twinkle.utils.network import find_free_port
 # Re-exported for callers that import the pipeline internals from this module.
 from .pipeline import (  # noqa: F401
@@ -94,7 +95,10 @@ class DeltaShardedCheckpointEngine(DeltaSyncMixin, NCCLCheckpointEngine):
         applied = 0
         fp_recv_seq = 0
         while True:
-            meta = recv_delta_manifest(self.socket, self.topic, self.auth_key, where='delta.recv.manifest')
+            # The subscription rendezvous leaves this socket's queue empty, so the next message
+            # is always the manifest; its HMAC is verified before the pickle is loaded.
+            self.socket.recv_string()
+            meta = recv_auth_pyobj(self.socket, self.auth_key, where='delta.recv.manifest')
             if meta.get("terminal_empty"):
                 break
 

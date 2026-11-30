@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import os
+import pickle
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -14,6 +16,7 @@ import torch
 from twinkle.checkpoint_engine.delta.transport import hccl_engine as mod
 from twinkle.checkpoint_engine.delta.transport.hccl_engine import DeltaHCCLCheckpointEngine
 from twinkle.checkpoint_engine.hccl_checkpoint_engine import MasterMetadata
+from twinkle.checkpoint_engine.zmq_auth import _HMAC_SIZE
 
 from .test_delta_pipeline import FakeTrainingEngine
 
@@ -35,9 +38,10 @@ class FakeSocket:
     def send_string(self, s, flags=0):
         pass
 
-    def send_pyobj(self, meta):
+    def send(self, msg):
+        # send_auth_pyobj: HMAC-SHA256 (32 bytes) || pickle; the engine always signs
         self.log.append('manifest')
-        self.metas.append(meta)
+        self.metas.append(pickle.loads(msg[_HMAC_SIZE:]))
 
     def close(self, linger=None):
         self.closed = True
@@ -129,8 +133,8 @@ def test_prepare_master_idempotent(env):
     e = make()
     first = e.prepare()
     sock = e.socket
-    assert first == META
-    assert e.prepare() == META and e.socket is sock
+    assert first == dataclasses.replace(META, auth_key=e.auth_key) and e.auth_key
+    assert e.prepare() == first and e.socket is sock
 
 
 def test_prepare_non_master(env):

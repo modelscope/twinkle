@@ -49,7 +49,7 @@ class MsAgent(CliAgent):
     """Run ``ms-agent run`` against the training policy.
 
     ms-agent strips each stored message's content at send time, so its merged view of a
-    continued turn is the strip-recurrence, declared through :attr:`merge_strips`.
+    continued turn is the strip-recurrence (:meth:`echo_fold`).
 
     Endpoint and key go in as ``OPENAI_BASE_URL`` / ``OPENAI_API_KEY``. ms-agent's
     ``Config._update_config`` replaces config LEAVES from same-named env vars
@@ -79,7 +79,9 @@ class MsAgent(CliAgent):
     # ms-agent strips each stored message's content at send time, so its merged view of a
     # continued turn is the strip-recurrence; declaring it lets the multi-turn fold and the
     # harness-side recognition apply the SAME rule (harness/base.py default is False).
-    merge_strips = True
+    def echo_fold(self, text):
+        # ``_format_input_message`` mutates ``content.strip()`` on every stored message.
+        return text.strip()
 
     def __init__(
         self,

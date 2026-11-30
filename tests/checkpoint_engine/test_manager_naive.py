@@ -491,6 +491,106 @@ def test_auto_ray_actor_sync_keeps_standalone_checkpoint_engine_lifecycle(monkey
     assert manager.base_sync_done is True
 
 
+def test_naive_sync_ema_blends_live_reference_parameters():
+    # A6: _sync_ema_naive called self.blend_ema(...), but blend_ema is a staticmethod on
+    # CheckpointEngineMixin and the manager does not inherit that mixin -> AttributeError on
+    # every naive-mode EMA sync. The fix routes through CheckpointEngineMixin.blend_ema; pin
+    # the numeric contract too: ref = alpha*ref + (1-alpha)*policy, elementwise, in place.
+    import torch
+
+    class _EmaModel(_Model):
+
+        def __init__(self, state):
+            super().__init__([])
+            self._state = state
+
+        def _get_local_state_dict(self):
+            return self._state
+
+    class _EmaSampler(_Sampler):
+
+        def __init__(self, state):
+            super().__init__()
+            self._state = state
+
+        def _get_local_state_dict(self):
+            return self._state
+
+    torch.manual_seed(0)
+    policy_state = {
+        'q_proj.weight': torch.nn.Parameter(torch.randn(3, 4)),
+        'q_proj.bias': torch.nn.Parameter(torch.randn(3)),
+    }
+    ref_state = {
+        'q_proj.weight': torch.nn.Parameter(torch.randn(3, 4)),
+        'q_proj.bias': torch.nn.Parameter(torch.randn(3)),
+    }
+    alpha = 0.75
+    policy_before = {name: param.detach().clone() for name, param in policy_state.items()}
+    expected = {
+        name: alpha * param.detach() + (1 - alpha) * policy_before[name]
+        for name, param in ref_state.items()
+    }
+
+    manager = CheckpointEngineManager(_EmaModel(policy_state), _EmaSampler(ref_state), platform='CPU', mode='naive')
+    manager.sync_ema(alpha)
+
+    for name, param in ref_state.items():
+        # The blend must reach the LIVE parameter object (in place), not a copy.
+        torch.testing.assert_close(param.detach(), expected[name])
+    for name, param in policy_state.items():
+        # The policy side is the EMA source and must not be touched.
+        assert torch.equal(param.detach(), policy_before[name])
+
+
+def test_naive_sync_ema_reads_the_policy_in_the_reference_key_space():
+    """The in-process EMA reads the policy through ``_get_local_ema_source_state``.
+
+    A PEFT policy's raw state is spelled ``base_model.model.*`` and carries adapter tensors; the bare
+    reference blends by canonical names, so reading the raw state KeyErrors on the first weight (the
+    naive path never supported an adapter policy). The policy-side hook is the ONE seam: it answers in
+    the reference's key space, the manager must not reach for the raw state beside it.
+
+    PLAN (case | input | expected | failure it kills):
+    peft_spelled | policy whose raw state (PEFT names, adapter tensors) is UNREADABLE on purpose, source
+    state = canonical names | every reference weight is blended from the SAME-NAMED source tensor |
+    the manager blending the raw state (KeyError / wrong pairing)
+    """
+    import torch
+
+    class _PeftSpelledPolicy(_Model):
+
+        def __init__(self, source):
+            super().__init__([])
+            self._source = source
+
+        def _get_local_state_dict(self):
+            raise AssertionError('the raw policy state was read: it is spelled in the POLICY\'s key space')
+
+        def _get_local_ema_source_state(self):
+            return self._source
+
+    class _BareReference(_Sampler):
+
+        def __init__(self, state):
+            super().__init__()
+            self._state = state
+
+        def _get_local_state_dict(self):
+            return self._state
+
+    torch.manual_seed(0)
+    merged = torch.randn(3, 4)
+    source = {'model.embed_tokens.weight': merged}
+    ref_state = {'model.embed_tokens.weight': torch.nn.Parameter(torch.zeros(3, 4))}
+
+    manager = CheckpointEngineManager(_PeftSpelledPolicy(source), _BareReference(ref_state),
+                                       platform='CPU', mode='naive')
+    manager.sync_ema(0.5)
+
+    torch.testing.assert_close(ref_state['model.embed_tokens.weight'].detach(), 0.5 * merged)
+
+
 def test_colocate_mode_configures_actor_backends(monkeypatch):
     configured = []
     # A class rather than a bare sentinel: the manager reads ``backend_cls.backend_name`` to record

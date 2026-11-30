@@ -362,7 +362,7 @@ class BaseCheckpointManager(BaseFileManager, ABC):
         t0 = time.perf_counter() if perf else 0.0
         checkpoint_dir = await save_weights(name=checkpoint_name, output_dir=save_dir)
         if perf:
-            logger.info('[server][perf] weight-save disk write %.3fs model=%s ckpt=%s',
+            logger.info('[server][perf] weight-save total %.3fs model=%s ckpt=%s',
                         time.perf_counter() - t0, model_id, checkpoint_name)
         uri = self.save(model_id, checkpoint_name)
         return uri, checkpoint_dir
@@ -402,7 +402,7 @@ class BaseCheckpointManager(BaseFileManager, ABC):
                     t0 = time.perf_counter() if perf else 0.0
                     await save_weights(name=checkpoint_name, output_dir=staging)
                     if perf:
-                        logger.info('[server][perf] weight-save disk write %.3fs model=%s ckpt=%s sampler=true',
+                        logger.info('[server][perf] weight-save total %.3fs model=%s ckpt=%s sampler=true',
                                     time.perf_counter() - t0, model_id, checkpoint_name)
                     if not files.staged_checkpoint.is_dir():
                         raise RuntimeError('Backend did not materialize the sampler checkpoint.')

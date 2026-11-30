@@ -38,6 +38,7 @@ from twinkle.data_format import user_data_get
 from twinkle.utils import get_logger
 from twinkle_agentic.async_rl.component_state_codec import decode_component_state, encode_component_state
 from twinkle_agentic.rollout.multi_turn import EpisodeError, RolloutStatus
+from twinkle.utils.probe import append_probe
 
 logger = get_logger()
 
@@ -81,16 +82,8 @@ def _record_driver_probe(event: str, episode_id: str = '', **fields: Any) -> Non
     monotonic clock.
     """
     import os
-
-    import json
-    root = os.environ.get('TWINKLE_DRIVER_PROBE')
-    if not root:
-        return
-    os.makedirs(root, exist_ok=True)
-    path = os.path.join(root, f'driver.{os.getpid()}.jsonl')
-    with open(path, 'a', encoding='utf-8') as handle:
-        handle.write(json.dumps({'t': time.monotonic(), 'event': event, 'episode_id': episode_id,
-                                 **fields}, default=str) + '\n')
+    append_probe('TWINKLE_DRIVER_PROBE', f'driver.{os.getpid()}.jsonl',
+                 {'t': time.monotonic(), 'event': event, 'episode_id': episode_id, **fields})
 
 
 def _is_episode_error(exc: BaseException) -> bool:

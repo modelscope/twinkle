@@ -77,8 +77,9 @@ def create_muon_param_groups(param_groups: List[Dict[str, Any]],
     """Split the given param groups by how :class:`MuonClip` should treat each parameter.
 
     Each incoming group can yield up to three: the Q/K weights (`apply_muon=True, is_qk=True`), the other
-    matrices (`apply_muon=True`), and everything Muon does not apply to (`apply_muon=False`) -- vectors,
-    parameters inside an ``nn.Embedding``, plus whatever `config.exclude_keys` matches. Splitting rather
+    matrices (`apply_muon=True`), and everything Muon does not apply to (`apply_muon=False`) -- every
+    non-2D parameter (vectors, conv kernels: Muon orthogonalizes matrices only, the same test the step
+    applies), parameters inside an ``nn.Embedding``, plus whatever `config.exclude_keys` matches. Splitting rather
     than rebuilding keeps each group's own `lr` and `weight_decay`, which a caller may have set per group
     and which a flat regrouping would drop.
 
@@ -111,7 +112,9 @@ def create_muon_param_groups(param_groups: List[Dict[str, Any]],
         buckets = {'qk': [], 'muon': [], 'rest': []}
         for index, name in enumerate(names):
             param = group['params'][index]
-            if (param.ndim < 2 or id(param) in embedding_param_ids
+            # The same test the step applies (``p.ndim == 2`` in MuonClip.step): a conv kernel is not
+            # a matrix, so it is an AdamW parameter here and not a muon count that never gets Muon.
+            if (param.ndim != 2 or id(param) in embedding_param_ids
                     or any(key in name for key in config.exclude_keys)):
                 kind = 'rest'
                 if id(param) in embedding_param_ids and len(embedding_examples) < 3:

@@ -4,7 +4,6 @@
 from typing import Any, Literal, Optional, Union
 
 from twinkle.data_format import Trajectory, copy_trajectory, last_assistant_text
-from twinkle.template.contract import append_and_finalize, engine_input_ids
 from twinkle.data_format.sampling import SampledSequence, SampleResponse, SamplingParams, StopReason
 from twinkle.template import Template
 from twinkle_agentic.utils.token_utils import encode_appended_turn
@@ -122,16 +121,11 @@ class APISampler:
         if "input_ids" not in feature:
             feature = self.template.encode_prompt(feature, backend="transformers")
         new_tokens = encode_appended_turn(messages, reply, self.template, tools)
-        new_input_feature = append_and_finalize(
-            feature, new_tokens, scored=self.appended_as == 'demonstration', sampled=False,
-            finalize=self.template.finalize_appended_features)
-        if new_input_feature is None:
-            raise ValueError('appended API turn exceeds max_length under delete truncation strategy')
-        new_input_feature['messages'] = copy_trajectory({'messages': messages + [reply]})['messages']
-        serving_ids = engine_input_ids(feature)
-        if 'engine_input_ids' in feature:
-            new_input_feature['engine_input_ids'] = serving_ids + new_tokens
-        new_input_feature['reasoning_started'] = self.template._reasoning_started(new_input_feature['input_ids'])
+        # The reply is already a decoded message: append it through the template's single
+        # "append one turn" entry, which owns the messages / engine ids / reasoning_started
+        # bookkeeping, instead of re-deriving that tail here.
+        new_input_feature = self.template.append_completion(
+            feature, new_tokens, appended_as=self.appended_as, message=reply)
 
         return SampledSequence(
             stop_reason=_FINISH_TO_STOP.get(reply.get("finish_reason"), "stop"),

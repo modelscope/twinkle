@@ -208,6 +208,15 @@ class TransformerStrategyBase(ABC):
         """Context manager active while ``from_pretrained`` loads weights."""
         return nullcontext()
 
+    def params_for_read(self, model, params):
+        """Hold ``params`` fully readable for the reads made inside the block.
+
+        A strategy that partitions parameters gathers them on entry and puts them back on
+        exit, also when the block raises; every full read of ``params`` (a save, a weight
+        sync) is wrapped in it. The default leaves the parameters as they are.
+        """
+        return nullcontext()
+
     # ── layer 3: optional capabilities ─────────────────────────────────────
 
     def offload_to_cpu(self, model, optimizer=None, *, offload_model: bool = True) -> None:
