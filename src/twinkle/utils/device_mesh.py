@@ -673,11 +673,8 @@ def data_parallel_width(mesh) -> int:
     leave its worker out of the collective. A caller that cannot guarantee it repeats the last
     element up to the width and trims the collected results.
     """
-    for name in ('data_world_size', 'dp_world_size'):
-        value = getattr(mesh, name, None)
-        if isinstance(value, int) and value > 0:
-            return value
-    return 1
+    value = getattr(mesh, "data_world_size", None)
+    return value if isinstance(value, int) and value > 0 else 1
 
 
 def is_last_rank():
