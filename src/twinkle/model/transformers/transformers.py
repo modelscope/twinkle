@@ -76,13 +76,31 @@ def _tied_duplicate_names(config, model) -> set:
     mid-run (an optimizer step or an FSDP all-gather may materialise the head as its own tensor).
     The flag can sit on a nested ``text_config`` for multimodal shells, so check both. Drop the
     head, keep the embedding: the receiver's traversal reaches the nested embedding first.
+
+    A tuner wrapper spells the head ``lm_head.base_layer.weight`` (LoRA / trainable_tokens) or
+    ``lm_head.modules_to_save.<adapter>.weight``, so the direct-parent check alone lets the tied
+    duplicate escape and the shared storage gets EMA-blended twice. Walk back over the wrapper
+    segments to find the owning module; an UNTIED head is untouched (the config gate above).
     """
     tied = getattr(config, 'tie_word_embeddings', None)
     if tied is None:
         tied = getattr(getattr(config, 'text_config', None), 'tie_word_embeddings', None)
     if not tied:
         return set()
-    return {name for name in model.state_dict() if name.split('.')[-2:-1] == ['lm_head']}
+    names = set()
+    for name in model.state_dict():
+        parts = name.split('.')
+        i = len(parts) - 2  # owning module of the leaf parameter/buffer
+        while i >= 0:
+            if parts[i] in ('base_layer', 'original_module'):
+                i -= 1
+            elif i >= 1 and parts[i - 1] == 'modules_to_save':
+                i -= 2  # skip the adapter-name segment together with 'modules_to_save'
+            else:
+                break
+        if i >= 0 and parts[i] == 'lm_head':
+            names.add(name)
+    return names
 
 
 def _no_sync_context(model, should_sync):
@@ -2644,7 +2662,13 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         torch_util.empty_cache()
 
     def __del__(self):
-        HubOperation.wait_for()
+        # At interpreter shutdown the hub module's globals are torn down (``_futures`` becomes
+        # None) while models are still being collected, and ``wait_for``'s ``list(_futures)``
+        # raises TypeError. Wait only while the hub state is still alive; during normal
+        # operation this is the unchanged wait, and genuine errors still propagate.
+        wait_for = getattr(HubOperation, 'wait_for', None)
+        if wait_for is not None and wait_for.__globals__.get('_futures') is not None:
+            wait_for()
         # Chain to TrainableModel.__del__: an unjoined in-flight async write at teardown
         # would silently lose the checkpoint.
         super().__del__()
@@ -3723,8 +3747,19 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         if isinstance(model, PeftModel):
             yield from self._local_adapter_merged_generator(model)
             return
-        for name, tensor in model.state_dict().items():
+        for name, tensor in self._local_bare_generator(model):
             yield name, Torch.to_local_tensor(tensor)
+
+    def _local_bare_generator(self, model):
+        """A plain policy's local state in the reference's key space: everything but the tied head.
+
+        A bare model stores a tied ``lm_head`` and the embedding in one tensor; yielding both
+        blends that storage twice on the receiver (its traversal reaches the embedding first).
+        """
+        tied = _tied_duplicate_names(getattr(self, 'hf_config', None), model)
+        for name, tensor in model.state_dict().items():
+            if name not in tied:
+                yield name, tensor
 
     def _local_adapter_merged_generator(self, model):
         """The PEFT policy's local state in the REFERENCE's key space, adapters folded into the base weights.
@@ -3764,8 +3799,20 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                         if hasattr(tensor, 'full_tensor'):
                             tensor = tensor.full_tensor()
                         for adapter, delta in deltas.items():
-                            tensor = tensor.index_copy(0, module.token_indices[adapter].to(tensor.device),
-                                                       delta.to(tensor.device))
+                            # PEFT 0.20 stores token_indices as a plain list[int]
+                            # (trainable_tokens/config.py), so ``.to`` AttributeErrors on the
+                            # standard CLI spelling. Mirror PEFT's own merge
+                            # (trainable_tokens/layer.py: ``torch.tensor(...).to(device)``);
+                            # a tensor-valued spelling keeps its exact former behaviour.
+                            index = module.token_indices[adapter]
+                            if not isinstance(index, torch.Tensor):
+                                index = torch.tensor(index)
+                            # ``index_copy`` is dtype-strict and the delta can be fp32 while the
+                            # base weight is bf16 (PEFT keeps trainable_tokens deltas in fp32).
+                            # Cast the DELTA to the base weight's dtype+device, exactly what
+                            # PEFT's own merge does (``get_merged_weights``: ``delta.to(W)``);
+                            # upcasting the base would change the wire dtype of the merged key.
+                            tensor = tensor.index_copy(0, index.to(tensor.device), delta.to(tensor))
                 yield normalize_param_name(name, keep_base_layer=False), Torch.to_local_tensor(tensor)
 
     def _get_local_state_dict(self):
@@ -3788,4 +3835,4 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         model = self.strategy.unwrap_model(self.model)
         if isinstance(model, PeftModel):
             return dict(self._local_adapter_merged_generator(model))
-        return self._get_local_state_dict()
+        return dict(self._local_bare_generator(model))

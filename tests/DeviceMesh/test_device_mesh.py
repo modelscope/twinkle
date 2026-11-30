@@ -2,10 +2,12 @@
 import numpy as np
 import os
 import pytest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import twinkle
 from twinkle import DeviceMesh, Platform
+from twinkle.utils.device_mesh import data_parallel_width
 
 twinkle.initialize(mode='local')
 
@@ -252,3 +254,27 @@ class TestFromSizesTileGuard:
     def test_auto_expansion_unchanged(self):
         mesh = DeviceMesh.from_sizes(fsdp_size=2)
         assert mesh.world_size == 2
+
+
+class TestDataParallelWidth:
+    """``data_parallel_width``: the least batch a ``slice_dp`` dispatch may receive.
+
+    PLAN (case | input | expected | failure it kills):
+    dp2 x fsdp2 | a real mesh | 4 = dp * fsdp (the data ranks) | padding to the dp axis only
+    dp1        | a mesh without fsdp | 1 | reading a missing attribute as the width
+    fallback   | an object exposing only ``dp_world_size`` | that value | a non-DeviceMesh mesh object
+    none       | no mesh at all | 1 | a TypeError on the un-meshed (single-process) build
+    Reverse-verify: returning ``dp_world_size`` first turns case 1 into 2.
+    """
+
+    @pytest.mark.parametrize(
+        'mesh, expected',
+        [
+            (DeviceMesh.from_sizes(world_size=4, dp_size=2, fsdp_size=2), 4),
+            (DeviceMesh.from_sizes(world_size=2, tp_size=2), 1),
+            (SimpleNamespace(dp_world_size=3), 3),
+            (None, 1),
+        ],
+    )
+    def test_width(self, mesh, expected):
+        assert data_parallel_width(mesh) == expected

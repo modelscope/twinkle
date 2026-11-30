@@ -37,6 +37,7 @@ from twinkle.perf import timed
 from twinkle.sampler import generation
 from twinkle.sampler.base import Sampler
 from twinkle.data_format import copy_trajectory
+from twinkle.utils.device_mesh import data_parallel_width
 
 logger = get_logger()
 
@@ -182,8 +183,20 @@ class TransformersSampler(Sampler):
                 # slices by data rank at its own decorator boundary: a bare ``Trajectory`` dict would be
                 # recursed into and its ``messages`` split across ranks, whereas a list is sliced as the
                 # batch it is.
-                return self.model.generate(
-                    self._normalize_inputs(inputs),
+                inputs_list = self._normalize_inputs(inputs)
+                # ``generate`` dispatches ``slice_dp``: every data rank must receive an element (the
+                # dispatch guard refuses an empty shard -- a collective on the workers would hang).
+                # EvalScope submits per-sample, so a batch smaller than the model's DP width is a
+                # normal call here, not a caller error. Replicate the last input up to that width and
+                # trim the collected responses back -- the same replicate-and-trim the evaluator's
+                # ``SamplerBatcher._complete_batch`` applies for meshed samplers. ``dp_flatten``
+                # collects in input order, so the first ``len(inputs_list)`` responses are the
+                # caller's; generation is per-input, the replicated rows cannot change their results.
+                width = data_parallel_width(getattr(self.model, 'device_mesh', None))
+                padded = inputs_list + [inputs_list[-1]] * (width - len(inputs_list)) if 0 < len(inputs_list) < width \
+                    else inputs_list
+                responses = self.model.generate(
+                    padded,
                     sampling_params=sampling_params,
                     adapter_name=adapter_name,
                     adapter_path=adapter_path,
@@ -192,6 +205,8 @@ class TransformersSampler(Sampler):
                     adapter_paths=adapter_paths,
                     strict=strict,
                 )
+                # ``dp_flatten`` collects in input order, so the caller's responses are the first ones.
+                return list(responses)[:len(inputs_list)] if len(padded) != len(inputs_list) else responses
             params = self._coerce_params(sampling_params)
             inputs_list = self._normalize_inputs(inputs)
             if not inputs_list:
