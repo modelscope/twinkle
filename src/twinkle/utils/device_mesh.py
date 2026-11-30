@@ -666,6 +666,17 @@ class DeviceGroup:
     _device_mesh: Dict[str, DeviceMesh] = field(default_factory=dict)
 
 
+def data_parallel_width(mesh) -> int:
+    """How many data-parallel shards a ``slice_dp`` dispatch splits a batch into (1 without a mesh).
+
+    A batch handed to such a call must hold at least this many elements: an empty shard would
+    leave its worker out of the collective. A caller that cannot guarantee it repeats the last
+    element up to the width and trims the collected results.
+    """
+    value = getattr(mesh, "data_world_size", None)
+    return value if isinstance(value, int) and value > 0 else 1
+
+
 def is_last_rank():
     import torch.distributed as dist
     if not dist.is_initialized():

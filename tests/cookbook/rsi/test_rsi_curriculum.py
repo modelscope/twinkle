@@ -47,35 +47,43 @@ def generation_is_supplied_by_the_test(monkeypatch):
 
 
 def test_api_authored_turns_are_context_instead_of_training_targets(tmp_path, monkeypatch):
+    from twinkle_agentic.protocol.api_sampler import APISampler
     from twinkle_agentic.rollout.multi_turn import MultiTurnRollout
     monkeypatch.setattr('twinkle_agentic.challenger.agentic.MultiTurnRollout', MultiTurnRollout)
+    # The appended check/statement turns ride an APISampler in the session
+    # contract; RsiChallenger defaults how they enter training to 'context'.
+    api = APISampler(api=lambda *args, **kwargs: None, template=SimpleNamespace(truncation_strategy='raise'))
     challenger = RsiChallenger(
         None,
-        envs=[LocalEnv(workspace=str(tmp_path))],
+        envs=[LocalEnv(root=str(tmp_path))],
         template=SimpleNamespace(truncation_strategy='raise'),
-        api=lambda *args, **kwargs: None)
+        num_solver_rollouts=0,
+        api=api)
     try:
-        assert challenger._rollout.api.appended_as == 'context'
+        assert challenger._api.appended_as == 'context'
     finally:
         challenger.close()
 
 
 def test_generated_verifier_rejects_empty_and_mutated_states_and_restores_author(tmp_path):
-    env = LocalEnv(workspace=str(tmp_path))
-    output = tmp_path / 'answer.json'
+    env = LocalEnv(root=str(tmp_path / 'envs'))
+    env.reset('ep')
+    output = Path(env.workspace('ep')) / 'answer.json'
     output.write_text('{"count": 42}')
     check = "DERIVED_OUTPUTS = ['answer.json']\nimport json\nassert json.load(open('answer.json'))['count'] == 42"
     before = output.read_bytes()
-    result, error = verify_check(env, check)
+    result, error = verify_check(env, check, 'ep')
     assert not error
     assert result['author_state_passed'] and result['empty_workspace_failed']
     assert result['mutation_sensitive_path'] == 'answer.json'
     assert output.read_bytes() == before
     # Existence alone survives a content mutation and must be rejected.
     result, error = verify_check(env,
-                                 "DERIVED_OUTPUTS = ['answer.json']\nimport os\nassert os.path.isfile('answer.json')")
+                                 "DERIVED_OUTPUTS = ['answer.json']\nimport os\nassert os.path.isfile('answer.json')",
+                                 'ep')
     assert error and not result['passed']
     assert output.read_bytes() == before
+    env.close('ep')
 
 
 @pytest.mark.parametrize('declaration', ["['../escape']", "['/tmp/result']", "['a', 'a']", '[]', "['.']"])
@@ -94,9 +102,12 @@ def test_switching_database_profile_updates_backing_world_tools(tmp_path):
         env.switch_profile('sql-analytics@1')
         assert not env.world.db_enabled
         assert 'db_query' not in {tool['function']['name'] for tool in env.tools()}
-        assert Path(env.workspace, 'shop.db').is_file()
+        # The fixture is seeded per episode, when the workspace exists.
+        env.reset('ep')
+        assert Path(env.workspace('ep'), 'shop.db').is_file()
+        env.close('ep')
     finally:
-        env.close()
+        env.shutdown()
 
 
 def test_matched_knowledge_control_routes_keep_the_same_profile_without_disclosing_card(tmp_path, monkeypatch):
@@ -129,7 +140,9 @@ def test_matched_knowledge_control_routes_keep_the_same_profile_without_disclosi
         assert user_data_get(knowledge['user_data'], 'profile_id') == 'sql-analytics@1'
         challenger._prepare_profile(control, envs[0])
         assert envs[0].profile_id == 'sql-analytics@1'
-        assert Path(envs[0].workspace, 'shop.db').is_file()
+        envs[0].reset('ep', control)
+        assert Path(envs[0].workspace('ep'), 'shop.db').is_file()
+        envs[0].close('ep')
         challenger.topic_profiles.by_card[card.card_id] = []
         fallback_control = challenger._build_challenge_prompt()
         fallback_knowledge = challenger._build_challenge_prompt()
@@ -140,62 +153,89 @@ def test_matched_knowledge_control_routes_keep_the_same_profile_without_disclosi
 
 
 class _ActingRollout:
-    """Replace model generation only; keep the production followup/verifier path."""
+    """Replace model generation only; keep the production followup/verifier path.
+
+    Session contract: the rollout callable takes ``[trajectory]`` and returns
+    ``[trajectory]``; it opens the episode's env session, acts, drives the
+    challenger's own followup hook (which runs the real verifier), then closes.
+    """
 
     def __init__(self):
         self.counter = 0
         self.lock = threading.Lock()
         self.followups = []
+        self.challenger = None
 
-    def __call__(self, prompts, *, tool_manager, followup_fn):
+    def __call__(self, prompts):
         with self.lock:
             index = self.counter
             self.counter += 1
-        env = next(iter(tool_manager._tools.values()))._env
-        assert env.profile_id == 'sql-analytics@1'
-        assert env.run_script(BUILD)[0] == 0
+        challenger = self.challenger
+        env = challenger.env
         trajectory = dict(prompts[0])
         trajectory['messages'] = list(trajectory['messages'])
-        trajectory.update(labels=[1, 2], input_ids=[1, 2])
-        if index == 0:
-            trajectory['messages'].append({'role': 'assistant', 'content': 'truncated'})
+        episode_id = user_data_get(trajectory.get('user_data'), 'episode_id')
+        assert user_data_get(trajectory.get('user_data'), 'profile_id') == 'sql-analytics@1'
+        env.reset(episode_id, trajectory)
+        try:
+            assert env.run_script(episode_id, BUILD)[0] == 0
+            trajectory.update(labels=[1, 2], input_ids=[1, 2])
+            if index == 0:
+                trajectory['messages'].append({'role': 'assistant', 'content': 'truncated'})
+                return [trajectory]
+            check_prompt = challenger._followup(trajectory, 0)[0]
+            assert 'DERIVED_OUTPUTS' in check_prompt
+            trajectory['messages'].append({'role': 'assistant', 'content': '```python\n' + CHECK + '\n```'})
+            statement_prompt = challenger._followup(trajectory, 1)[0]
+            assert P.START_SEEDED in statement_prompt
+            self.followups.append(statement_prompt)
+            trajectory['messages'].append({
+                'role':
+                'assistant',
+                'content':
+                'Read customers from shop.db. Write answer.json with the count of customers.'
+            })
             return [trajectory]
-        check_prompt = followup_fn(trajectory, 0)[0]
-        assert 'DERIVED_OUTPUTS' in check_prompt
-        trajectory['messages'].append({'role': 'assistant', 'content': '```python\n' + CHECK + '\n```'})
-        statement_prompt = followup_fn(trajectory, 1)[0]
-        assert P.START_SEEDED in statement_prompt
-        self.followups.append(statement_prompt)
-        trajectory['messages'].append({
-            'role':
-            'assistant',
-            'content':
-            'Read customers from shop.db. Write answer.json with the count of customers.'
-        })
-        return [trajectory]
+        finally:
+            env.close(episode_id)
 
     def close(self):
         pass
 
 
 class _SolvingRollout:
+    """One attempt, graded in its own session by the task's check script.
+
+    Mirrors ``check_script_judge``: the verdict rides back as ``episode_end``.
+    """
 
     def __init__(self):
         self.counter = 0
         self.lock = threading.Lock()
         self.profiles = []
+        self.challenger = None
 
-    def __call__(self, prompts, *, env, **kwargs):
-        assert env.profile_id == 'sql-analytics@1'
-        assert not Path(env.workspace, 'answer.json').exists()
-        with self.lock:
-            index = self.counter
-            self.counter += 1
-            self.profiles.append(env.profile_id)
-        assert env.run_script(BUILD)[0] == 0
-        if index % 2:
-            Path(env.workspace, 'answer.json').write_text('{"count": -1}')
-        return [dict(prompts[0], labels=[3, 4], input_ids=[3, 4])]
+    def __call__(self, prompts):
+        env = self.challenger.env
+        prompt = prompts[0]
+        episode_id = user_data_get(prompt.get('user_data'), 'episode_id')
+        profile_id = user_data_get(prompt.get('user_data'), 'profile_id')
+        assert profile_id == 'sql-analytics@1'
+        env.reset(episode_id, prompt)
+        try:
+            assert not Path(env.workspace(episode_id), 'answer.json').exists()
+            with self.lock:
+                index = self.counter
+                self.counter += 1
+                self.profiles.append(profile_id)
+            assert env.run_script(episode_id, BUILD)[0] == 0
+            if index % 2:
+                Path(env.workspace(episode_id), 'answer.json').write_text('{"count": -1}')
+            check_script = user_data_get(prompt.get('user_data'), 'check_script', '')
+            passed = env.run_script(episode_id, check_script)[0] == 0
+            return [dict(prompt, labels=[3, 4], input_ids=[3, 4], episode_end={'passed': passed})]
+        finally:
+            env.close(episode_id)
 
     def close(self):
         pass
@@ -220,6 +260,8 @@ def test_curriculum_runs_propose_verify_solve_reward_record_and_history(tmp_path
         novelty_floor=0.5,
         save_dir=str(save_dir))
     actor = _ActingRollout()
+    solver.challenger = challenger
+    actor.challenger = challenger
     challenger._rollout = actor
     try:
         assert challenger._launch()
@@ -272,7 +314,7 @@ def test_computed_novelty_changes_rewards_and_task_selection(tmp_path, monkeypat
     bank.add('earlier historical task')
     challenger = RsiChallenger(
         None,
-        envs=[LocalEnv(workspace=str(tmp_path / 'env'))],
+        envs=[LocalEnv(root=str(tmp_path / 'env'))],
         num_solver_rollouts=2,
         pass_band=(1, 1),
         task_bank=bank,
@@ -303,7 +345,7 @@ def test_judge_receives_history_and_siblings_and_drops_unscored_groups(tmp_path,
 
     challenger = RsiChallenger(
         None,
-        envs=[LocalEnv(workspace=str(tmp_path / 'env'))],
+        envs=[LocalEnv(root=str(tmp_path / 'env'))],
         num_solver_rollouts=2,
         pass_band=(1, 1),
         task_bank=bank,

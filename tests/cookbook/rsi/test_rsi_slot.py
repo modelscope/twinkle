@@ -136,7 +136,9 @@ def tool_names(env):
 
 def close_all(envs):
     for env in envs:
-        env.close()
+        # Instance teardown in the session contract is shutdown(); close() is
+        # per-episode and takes an episode id.
+        env.shutdown()
 
 
 # --------------------------------------------------------------- configuration
@@ -207,7 +209,8 @@ def test_a_constructor_failure_closes_previously_built_slots(slot, clean_env, mo
             if type(self).count == 2:
                 raise RuntimeError('cannot construct slot')
 
-        def close(self):
+        def shutdown(self):
+            # Teardown entry in the session contract (close() is per-episode).
             closed.append(self)
 
     monkeypatch.setattr(slot, 'LocalEnv', FailingEnv)
@@ -260,9 +263,11 @@ def test_a_profile_decides_which_world_tools_a_slot_gets(slot, clean_env, tmp_pa
         # shared one is not offered to it at all.
         assert not set(tool_names(envs[2])) & {'world_sql', 'web_search'}
 
-        queried = envs[0].step('world_sql', {'query': 'SELECT service FROM incidents'})
+        envs[0].reset('e0')
+        queried = envs[0].step('e0', 'world_sql', {'query': 'SELECT service FROM incidents'})
         assert 'auth' in queried.observation
-        refused = envs[2].step('world_sql', {'query': 'SELECT 1'})
+        envs[2].reset('e2')
+        refused = envs[2].step('e2', 'world_sql', {'query': 'SELECT 1'})
         assert 'not available in this environment' in refused.observation
     finally:
         close_all(envs)
@@ -273,9 +278,12 @@ def test_a_seeded_profile_builds_its_fixture_before_the_first_job(slot, clean_en
                                 workspace_root=str(tmp_path / 'slots'),
                                 profile_ids=['sql-analytics@1'])
     try:
+        # Session contract: the fixture is seeded when the episode opens, before
+        # its first tool call -- the guarantee a graded task needs.
+        envs[0].reset('ep')
         assert 'seed-sql-analytics' in [name for name, _, _ in envs[0].manifest_results]
         assert all(code == 0 for _, code, _ in envs[0].manifest_results)
-        assert 'shop.db' in envs[0].step('run_command', {'command': 'ls'}).observation
+        assert 'shop.db' in envs[0].step('ep', 'run_command', {'command': 'ls'}).observation
     finally:
         close_all(envs)
 
@@ -335,10 +343,13 @@ def test_receipts_do_not_leak_between_slots_or_episodes(slot, clean_env, tmp_pat
     clean_env.setenv('TWINKLE_WORLD_SEARCH_ROOT', str(search_root))
     envs = slot.build_slot_envs(num_envs=2, workspace_root=str(tmp_path / 'slots'), world=slot.configured_world())
     try:
-        envs[0].step('fetch_page', {'url': 'https://example.com/a'})
+        envs[0].reset('e0')
+        envs[0].step('e0', 'fetch_page', {'url': 'https://example.com/a'})
         assert envs[0].world.receipts[0]['urls']
         assert envs[1].world.receipts == []
-        envs[0].clear()
+        # Closing the episode discards the owned world's receipts, so the next
+        # episode on this slot starts clean.
+        envs[0].close('e0')
         assert envs[0].world.receipts == []
     finally:
         close_all(envs)

@@ -68,6 +68,11 @@ class ServerConfig(BaseModel):
             raw = {}
         if not isinstance(raw, dict):
             raise ConfigParseError(f'Top-level YAML in {p} must be a mapping, got {type(raw).__name__}', )
+        if 'training_config' in raw:
+            raise ConfigParseError(
+                "top-level 'training_config' is a derived read-only view, not an input: declare model "
+                "applications (import_path: 'model') under 'applications' instead — training_config "
+                "is built from those entries at load time.")
         return cls.model_validate(raw)
 
     # ---- cross-field validation ------------------------------------------ #

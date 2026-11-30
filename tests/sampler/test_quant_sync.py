@@ -87,6 +87,29 @@ class TestFP8Kernel:
         assert torch.equal(q_t, q_p)
         assert torch.allclose(s_t, s_p)
 
+    def test_per_tensor_scale_is_one_per_logical_width(self):
+        """P19: a per-tensor FP8 engine holds one scale per logical matrix. PLAN (case | input |
+        expected | failure it kills): fused | widths [3, 1] over bands of different magnitudes |
+        the max of EACH band rides at FP8_MAX, two scales | one scale for the fused weight, which
+        loses the small band's resolution; zero | an all-zero band | unit scale, zero bytes | NaN;
+        widths | widths not tiling the rows | RuntimeError | a silently mis-sharded scale vector.
+        Reverse: quantize the whole matrix at once -> the small band's max no longer rides at FP8_MAX.
+        """
+        weight = torch.zeros(4, 8, dtype=torch.bfloat16)
+        weight[:3] = torch.randn(3, 8) * 0.01
+        weight[3:] = 1000.0
+        q, s = FK.scaled_fp8_per_tensor(weight, [3, 1])
+        assert q.dtype == torch.float8_e4m3fn and q.shape == weight.shape and s.shape == (2,)
+        assert float(s[1]) == pytest.approx(1000.0 / FK.FP8_MAX, rel=1e-5)
+        assert float(q[:3].float().abs().max()) == pytest.approx(FK.FP8_MAX, rel=1e-2)
+        whole, _ = FK.scaled_fp8_per_tensor(weight)
+        assert float(whole[:3].float().abs().max()) < 8.0  # 0.01 / (1000/448): the small band is lost
+
+        zeros, unit = FK.scaled_fp8_per_tensor(torch.zeros(2, 2, dtype=torch.bfloat16))
+        assert float(unit[0]) == 1.0 and not zeros.float().isnan().any()
+        with pytest.raises(RuntimeError, match='do not tile'):
+            FK.scaled_fp8_per_tensor(weight, [3, 2])
+
     def test_ceil_div(self):
         """S19-02: block-count ceiling for non-multiple sizes."""
         assert FK.ceil_div(7, 3) == 3
@@ -431,6 +454,28 @@ class TestIsFp8Weight:
         model = self._model_with(torch.float8_e4m3fn)
         assert M.is_fp8_weight('fc.weight', model) is True
         assert 'fc.weight' in M._quant_state.fp8_param_names
+
+    def test_quant_stream_follows_the_engine_scale_layout(self):
+        """P19: a per-tensor engine (``Fp8Config`` without ``weight_block_size``) was handed BLOCKWISE
+        weights -- the first weight failed vLLM's shape assert. PLAN (case | input | expected |
+        failure it kills): per-tensor | ``weight_block_size=None`` | ``weight`` + ``weight_scale``
+        (one entry per logical width) | blockwise emission; block | (2, 2) | ``weight`` +
+        ``weight_scale_inv`` of block-grid shape | the block path regressing.
+        Reverse: defaulting the block size instead of reading None -> the first case fails on the suffix.
+        """
+        from types import SimpleNamespace
+
+        from twinkle.sampler.vllm_sampler.quant_sync import manager as M
+
+        model = self._model_with(torch.float8_e4m3fn)
+        model.fc.logical_widths = [2, 1]
+        weight = torch.randn(3, 4)
+        stream = dict(M.quant_weights([('fc.weight', weight)], model, SimpleNamespace(weight_block_size=None)))
+        assert set(stream) == {'fc.weight', 'fc.weight_scale'}
+        assert stream['fc.weight'].shape == (3, 4) and stream['fc.weight_scale'].shape == (2,)
+        block = dict(M.quant_weights([('fc.weight', weight)], model, SimpleNamespace(weight_block_size=(2, 2))))
+        assert set(block) == {'fc.weight', 'fc.weight_scale_inv'}
+        assert block['fc.weight_scale_inv'].shape == (2, 2)
 
     def test_bf16_linear_is_not(self):
         from twinkle.sampler.vllm_sampler.quant_sync.manager import is_fp8_weight

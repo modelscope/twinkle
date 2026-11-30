@@ -97,7 +97,7 @@ def workspace_guard(workspace: str = '/workspace'):
 from cookbook.rsi.agentic import prompts as rsi_prompts  # noqa: E402
 from cookbook.rsi.agentic.challenger import RsiChallenger  # noqa: E402
 from cookbook.rsi.agentic.knowledge import KnowledgeCardSeeder, KnowledgeStore, TaskSeedSeeder  # noqa: E402
-from cookbook.rsi.agentic.slot import build_slot_envs, configured_profiles, configured_world  # noqa: E402
+from cookbook.rsi.agentic.slot import SlotPool, build_slot_envs, configured_profiles, configured_world  # noqa: E402
 from cookbook.rsi.agentic.task_bank import TaskBank  # noqa: E402
 from cookbook.rsi.agentic.topic_profile import TopicProfiles  # noqa: E402
 from cookbook.rsi.check import brittle_check_reason  # noqa: E402
@@ -648,8 +648,8 @@ def main():
 
     # The task factory: act, verify, describe, then keep only what lands in band.
     # One workspace per concurrent job either way, and how many there are is how
-    # many jobs run at once; the sandboxed ones boot on first use, from the clear()
-    # the pool does before handing one over.
+    # many jobs run at once; each episode's workspace is seeded by its profile's
+    # setup manifest when the episode opens, before its first tool call.
     envs = build_slot_envs(num_envs=NUM_ENVS,
                            sandbox_template=SANDBOX_TEMPLATE,
                            sandbox_api_url=SANDBOX_API_URL,
@@ -693,9 +693,13 @@ def main():
                if key in curriculum},
         )
     challenger_class = RsiChallenger if curriculum else AgenticChallenger
+    # The session-based challenger holds one Env. RsiChallenger accepts the slot
+    # pool (envs=) and routes episodes across it; the plain AgenticChallenger
+    # takes a single env, so the pool is presented through the same router.
+    env_kwarg = dict(envs=envs) if curriculum else dict(env=envs[0] if len(envs) == 1 else SlotPool(envs))
     challenger = challenger_class(
         sampler,
-        envs=envs,
+        **env_kwarg,
         seed_fn=create_seeder(sampler, rollout_template, sampling_params, knowledge_seeder=knowledge_seeder),
         solver_rollout=solver_rollout,
         num_challenger_rollouts=CHALLENGER_ROLLOUTS,
@@ -715,7 +719,7 @@ def main():
         template=rollout_template,
         sampling_params=sampling_params,
         max_turns=MAX_TURNS,
-        api_kwargs=api_kwargs,
+        **({'api_kwargs': api_kwargs} if curriculum else {}),
         **curriculum,
     )
     metrics = CompletionRewardMetric()

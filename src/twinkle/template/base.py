@@ -12,7 +12,7 @@ from .contract.output import _reasoning_is_open, decode_output
 from twinkle.data_format import copy_trajectory
 
 from twinkle import remote_class
-from twinkle.data_format import InputFeature, Message, Trajectory, user_data_get
+from twinkle.data_format import InputFeature, Message, Trajectory
 from twinkle.hub import HubOperation
 from twinkle.utils import get_logger, load_image, to_device, trust_remote_code
 from .contract import EncodeIntent, EngineBackend, MaxLengthError, check_backend, resolve_intent
@@ -759,14 +759,6 @@ class Template:
         return self.processor.apply_chat_template(
             messages, tools=tools or None, add_generation_prompt=add_generation_prompt, **kwargs)
 
-    @staticmethod
-    def _get_train_indices(trajectory: Trajectory) -> set[int] | None:
-        """You can pick any round for training, only set key_rounds in `user_data`"""
-        kr = user_data_get(trajectory.get("user_data"), "key_rounds")
-        if isinstance(kr, list) and kr:
-            return set(kr)
-        return None
-
     def _encode_messages(self, trajectory: Trajectory, add_generation_prompt: bool = False,
                          *, with_labels: bool = True, **kwargs) -> InputFeature:
         """Encode a single trajectory's messages into InputFeature."""
@@ -775,16 +767,14 @@ class Template:
         # full encode merges a trailing system into the head while the prefix slices do
         # not contain it, every boundary shifts and labels silently mark system tokens
         # trainable. Collapsing here (idempotent) keeps full and prefix encodes on the
-        # same message sequence; key_rounds indices count the normalized rounds. The
-        # render entries collapse again for direct inference callers -- idempotent.
+        # same message sequence. The render entries collapse again for direct inference
+        # callers -- idempotent.
         if self.use_chat_template:
             trajectory['messages'], kwargs = self._prepare_chat_template(trajectory, **kwargs)
         else:
             trajectory['messages'] = self._collapse_system_messages(trajectory['messages'])
         labels = None
         input_ids = None
-        # key-round selective training
-        train_indices = self._get_train_indices(trajectory) if with_labels and not add_generation_prompt else None
         if self.use_chat_template:
             if add_generation_prompt or not with_labels:
                 encoded = self._apply_chat_template(trajectory, add_generation_prompt=add_generation_prompt, **kwargs)
@@ -793,14 +783,6 @@ class Template:
                     if hasattr(input_ids, "squeeze"):
                         input_ids = input_ids.squeeze(0)
                     labels = None
-            elif train_indices is not None:
-                # key-round-only: always use TokenizeByRound with filtered indices
-                if kwargs.get("tokenize", True):
-                    input_ids, labels, encoded = TokenizeByRound.tokenize_with_assistant_labels(
-                        self.tokenizer, self._apply_chat_template, trajectory, train_indices=train_indices, **kwargs
-                    )
-                else:
-                    encoded = self._apply_chat_template(trajectory, **kwargs)
             elif self._template_support_assistant_tokens_mask:
                 encoded = self._apply_chat_template(
                     trajectory, return_assistant_tokens_mask=kwargs.get("tokenize", True), **kwargs

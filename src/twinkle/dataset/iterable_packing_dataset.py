@@ -14,6 +14,33 @@ from .packing_dataset import PackingDataset
 _T = TypeVar('_T')
 
 
+def stop_queue_workers(workers, in_queue, out_queue, new_queue) -> tuple:
+    """Signal, join and reap children that block on ``in_queue.get()``; return fresh queues.
+
+    Without this the children outlive their owner as orphaned daemons (and unreaped zombies) for
+    as long as the parent process lives. One sentinel per worker lets it finish the rows already
+    queued and exit; a worker that does not exit in time is terminated, then killed, and always
+    joined so it is reaped. ``new_queue`` builds the replacement ``(in_queue, out_queue)``: a
+    terminated worker may leave sentinels/rows behind that would poison the next pass.
+    """
+    for _ in workers:
+        in_queue.put((None, None))
+    for worker in workers:
+        worker.join(timeout=5)
+        if worker.is_alive():
+            worker.terminate()
+            worker.join(timeout=5)
+        if worker.is_alive():
+            worker.kill()
+            worker.join()
+    for q in (in_queue, out_queue):
+        # cancel first: a feeder still flushing into a pipe nobody reads must never be
+        # joined at interpreter exit (it would hang the whole process).
+        q.cancel_join_thread()
+        q.close()
+    return new_queue(), new_queue()
+
+
 @remote_class(execute='first')
 class IterablePackingDataset(IterableDataset):
     """An iterable packing dataset wrapper, this will use binpacking to pack the iterable dataset
@@ -57,14 +84,36 @@ class IterablePackingDataset(IterableDataset):
     def pack_dataset(self):
         """Call to start packing dataset"""
         self._packed_called = True
+        self._start_workers()
+
+    def _start_workers(self):
         for _ in range(self.packing_num_proc):
             worker = mp.Process(target=self._processor, daemon=True)
             worker.start()
             self.workers.append(worker)
 
+    def _stop_workers(self):
+        """Signal, join and reap the packing children (see ``stop_queue_workers``)."""
+        workers, self.workers = self.workers, []
+        if workers:
+            self._in_queue, self._out_queue = stop_queue_workers(workers, self._in_queue, self._out_queue, mp.Queue)
+
+    def close(self):
+        """Stop and reap the packing workers; iterating afterwards starts a fresh set."""
+        self._stop_workers()
+
+    def __del__(self):
+        # Best-effort backstop for a dataset that was packed but never iterated to the end.
+        try:
+            self._stop_workers()
+        except Exception:
+            pass
+
     def _processor(self):
         while True:
             i, data = self._in_queue.get()
+            if i is None:  # sentinel from _stop_workers: finish, don't block on the queue forever
+                return
             try:
                 encoded = self.template.batch_encode([data])
                 data = encoded[0] if encoded else None
@@ -126,26 +175,37 @@ class IterablePackingDataset(IterableDataset):
         try:
             next(iter(self.dataset))
         except StopIteration:
+            self._stop_workers()
             return
 
-        iterator = self._write_through_iter(self.dataset)
-        data = []
-        max_length = self.template.max_length or 2048
-        while True:
-            num_samples = self._put_data_in_queue(iterator)
-            finished = num_samples != self.packing_interval
-            data = self._fetch_data_out_queue(data, num_samples)
-            sequences, data = PackingDataset._calculate_matched_group(data, max_length, is_finished=finished)
-            res = []
-            for rows in sequences:
-                output = {}
-                # rows: [({'input_ids': [0,1,2,...]}, length), ({'input_ids': [0,1,2,...]}, length)]
-                for key in rows[0][0]:
-                    output[key] = [r[0][key] for r in rows]
-                    if isinstance(rows[0][0][key],
-                                  (list, np.ndarray)) and isinstance(rows[0][0][key][0], (int, float, np.number)):
-                        output[key] = [v for lst in output[key] for v in lst]
-                res.append(output)
-            yield from res
-            if finished:
-                break
+        # A previous pass reaped its workers at exhaustion (or close()); start a fresh set so
+        # the dataset stays re-iterable (e.g. several epochs over the same streaming source).
+        if not any(worker.is_alive() for worker in self.workers):
+            self.workers = []
+            self._start_workers()
+        try:
+            iterator = self._write_through_iter(self.dataset)
+            data = []
+            max_length = self.template.max_length or 2048
+            while True:
+                num_samples = self._put_data_in_queue(iterator)
+                finished = num_samples != self.packing_interval
+                data = self._fetch_data_out_queue(data, num_samples)
+                sequences, data = PackingDataset._calculate_matched_group(data, max_length, is_finished=finished)
+                res = []
+                for rows in sequences:
+                    output = {}
+                    # rows: [({'input_ids': [0,1,2,...]}, length), ({'input_ids': [0,1,2,...]}, length)]
+                    for key in rows[0][0]:
+                        output[key] = [r[0][key] for r in rows]
+                        if isinstance(rows[0][0][key],
+                                      (list, np.ndarray)) and isinstance(rows[0][0][key][0], (int, float, np.number)):
+                            output[key] = [v for lst in output[key] for v in lst]
+                    res.append(output)
+                yield from res
+                if finished:
+                    break
+        finally:
+            # Exhaustion, an early break (generator close) or a worker failure must all reap the
+            # children -- they block on queue.get() and would otherwise leak for the whole session.
+            self._stop_workers()

@@ -19,6 +19,17 @@ MESH = object()
 GROUP = object()
 
 
+class _BareTrainableModel(TrainableModel):
+    """``TrainableModel`` is an ABC, so ``TrainableModel.__new__(TrainableModel)`` raises
+    ``TypeError`` (it did already when this file was added). The two methods under test are
+    concrete; a test-local subclass with the abstract surface cleared runs their real bodies
+    without a backend. Nothing about the code under test is stubbed here."""
+
+
+# ABCMeta recomputes __abstractmethods__ at class creation, so it is cleared afterwards.
+_BareTrainableModel.__abstractmethods__ = frozenset()
+
+
 @pytest.fixture
 def one_rank(monkeypatch):
     """A initialised process group of one rank whose object collectives are recorded, never run."""
@@ -57,7 +68,7 @@ def test_task_head_temperatures_uses_platform_group(one_rank, monkeypatch):
     collectives, platforms = one_rank
     monkeypatch.setattr(TrainableModel, '_prepare_task_head_temperatures',
                         lambda self, adapter_name, update: ({'default': 1.0}, []))
-    model = TrainableModel.__new__(TrainableModel)
+    model = _BareTrainableModel()
     model.device_mesh = MESH
     assert model.task_head_temperatures() == {'default': 1.0}
     assert platforms == [MESH]
@@ -69,7 +80,7 @@ def test_lend_headroom_uses_platform_group(one_rank, monkeypatch):
     collectives, platforms = one_rank
     monkeypatch.setattr('twinkle.model.offload.release_caching_allocator', lambda *args, **kwargs: None)
     monkeypatch.setattr(Platform, 'mem_get_info', staticmethod(lambda *args, **kwargs: (50, 100)))
-    model = TrainableModel.__new__(TrainableModel)
+    model = _BareTrainableModel()
     model.device_mesh = MESH
     assert model.lend_headroom(0.2) == pytest.approx(0.3)
     assert platforms == [MESH]
