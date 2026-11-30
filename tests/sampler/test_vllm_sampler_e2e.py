@@ -146,13 +146,13 @@ def test_remote_multimodal_prompt_keeps_preprocessed_image(template_name, model_
 
     from PIL import Image
 
-    from swift.dev.builders import build_template
+    from swift.dev.builder import build_template
     from swift.dev.config import TemplateConfig
     from swift.model import get_model_processor
     from twinkle.protocol.types.sampler import SampleRequest
     from twinkle.sampler.vllm_sampler.vllm_sampler import vLLMSampler
-    from twinkle.server.lifecycle.submit import to_backend_inputs
-    from twinkle.server.sampler.twinkle_handlers import _to_sample_response_models
+    from twinkle_server.lifecycle.submit import to_backend_inputs
+    from twinkle_server.sampler.twinkle_handlers import _to_sample_response_models
     from twinkle_client._request_builder import build_request
     from twinkle_client.rollout import HTTPSampler
 

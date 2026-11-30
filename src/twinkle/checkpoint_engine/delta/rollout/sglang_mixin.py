@@ -44,7 +44,7 @@ class SGLangDeltaSamplerMixin:
             )
         return {"tp": self.engine.tensor_parallel_size, "device": "cuda"}
 
-    @remote_function(dispatch="all", lazy_collect=False)
+    @remote_function(dispatch="all", lazy_collect=False, offload_blocking=True)
     def begin_delta_sync(self) -> None:
         # SGLang serializes ``update_weights_from_tensor`` against generation inside the engine,
         # but NOT ``release_memory_occupation`` (what ``sleep(level=1)`` calls): the scheduler
@@ -62,7 +62,7 @@ class SGLangDeltaSamplerMixin:
 
         self._run_in_loop(begin())
 
-    @remote_function(dispatch="all", lazy_collect=False)
+    @remote_function(dispatch="all", lazy_collect=False, offload_blocking=True)
     def publish_delta_sampler(self) -> None:
         async def publish():
             if self._delta_config.free_cache_engine:
@@ -72,7 +72,7 @@ class SGLangDeltaSamplerMixin:
         self._run_in_loop(publish())
         self.resume_generation()
 
-    @remote_function(dispatch="all", lazy_collect=False)
+    @remote_function(dispatch="all", lazy_collect=False, offload_blocking=True)
     def fail_delta_sampler(self) -> None:
         # The weights may be half updated: refuse every later delta round. ``begin_delta_sync``
         # drained generation before the update, so nothing of ours is in flight here; reopen the

@@ -8,11 +8,17 @@ from torch import nn
 
 from twinkle.checkpoint_engine import CheckpointEngineManager
 from twinkle.checkpoint_engine.delta import DeltaSyncConfig
+from twinkle.checkpoint_engine.manager import FULL_SYNC_RPC_TIMEOUT
+from twinkle.checkpoint_engine.delta.rollout.mixin import VLLMDeltaSamplerMixin
 
 
-def manager_pair():
+def manager_pair(sync_backend='delta_sharded', **kwargs):
     model = Mock(_actors=[1, 2], device_mesh=SimpleNamespace(world_size=2))
     sampler = Mock(_actors=[3], device_mesh=SimpleNamespace(data_world_size=1))
+    # Capability contract (58b2b979): actor handlers answer with a pending handle (callable), whose
+    # non-dict shape resolves auto -> standalone. device_type drives the transport platform.
+    model.checkpoint_transfer_capabilities.return_value = lambda: {'direct_stream': True, 'device_type': 'GPU'}
+    sampler.checkpoint_transfer_capabilities.return_value = lambda: {'direct_stream': True, 'device_type': 'GPU'}
     model.prepare_delta_sync.return_value = dict(device='cuda', master_metadata=object())
     sampler.validate_delta_sampler.return_value = dict(device='cuda', tp=2)
     sampler.delta_sampler_metadata.return_value = [
@@ -20,7 +26,7 @@ def manager_pair():
         for rank in range(2)]
     model.send_delta_weights.return_value = lambda: {'payload_bytes': 6}
     sampler.receive_delta_weights.return_value = lambda: {'changed': True}
-    manager = CheckpointEngineManager(model, sampler, sync_backend='delta_sharded')
+    manager = CheckpointEngineManager(model, sampler, sync_backend=sync_backend, **kwargs)
     return manager, model, sampler
 
 
@@ -29,7 +35,8 @@ def driver_proxy_manager():
     manager = CheckpointEngineManager.__new__(CheckpointEngineManager)
     manager.model = nn.Module.__new__(nn.Module)
     manager.sampler = SimpleNamespace()
-    manager.delta_config = SimpleNamespace(timeout_seconds=30)
+    manager.mode = 'standalone'
+    manager.rpc_timeout = 30
     return manager
 
 
@@ -45,28 +52,61 @@ def test_timeout_is_finite_positive(timeout):
         DeltaSyncConfig(timeout_seconds=timeout)
 
 
-def test_delta_timeout_is_applied_to_driver_proxy(driver_proxy_manager):
-    with driver_proxy_manager._delta_rpc_timeouts():
+def test_rpc_timeout_is_applied_to_driver_proxies_and_extra_handles(driver_proxy_manager):
+    sub = SimpleNamespace()
+    with driver_proxy_manager._rpc_timeouts(sub):
         assert driver_proxy_manager.model._ray_get_timeout == 30
+        assert driver_proxy_manager.sampler._ray_get_timeout == 30
+        assert sub._ray_get_timeout == 30
+    assert '_ray_get_timeout' not in vars(driver_proxy_manager.model)
+    assert '_ray_get_timeout' not in vars(sub)
 
 
-def test_delta_timeout_cleanup_supports_uninitialized_module_proxy(driver_proxy_manager):
-    with driver_proxy_manager._delta_rpc_timeouts():
+def test_rpc_timeout_cleanup_supports_uninitialized_module_proxy(driver_proxy_manager):
+    with driver_proxy_manager._rpc_timeouts():
         pass
     assert '_ray_get_timeout' not in vars(driver_proxy_manager.model)
 
 
 @pytest.mark.parametrize('previous_timeout', [None, 10])
-def test_delta_timeout_restores_existing_proxy_value(driver_proxy_manager, previous_timeout):
+def test_rpc_timeout_restores_existing_proxy_value(driver_proxy_manager, previous_timeout):
     driver_proxy_manager.model._ray_get_timeout = previous_timeout
-    with driver_proxy_manager._delta_rpc_timeouts():
+    with driver_proxy_manager._rpc_timeouts():
         pass
     assert driver_proxy_manager.model._ray_get_timeout == previous_timeout
 
 
+@pytest.mark.parametrize('mode, timeout', [('naive', 30), ('standalone', None)])
+def test_rpc_timeout_leaves_proxies_alone_without_a_bound(driver_proxy_manager, mode, timeout):
+    driver_proxy_manager.mode, driver_proxy_manager.rpc_timeout = mode, timeout
+    with driver_proxy_manager._rpc_timeouts():
+        pass
+    assert '_ray_get_timeout' not in vars(driver_proxy_manager.model)
+    assert '_ray_get_timeout' not in vars(driver_proxy_manager.sampler)
+
+
+def test_each_backend_defaults_to_its_own_timeout():
+    manager, _, _ = manager_pair()
+    assert manager.rpc_timeout == DeltaSyncConfig().timeout_seconds
+    # The full backend is bounded too: a peer stuck in a collective must fail the sync entry.
+    assert manager_pair(sync_backend='full')[0].rpc_timeout == FULL_SYNC_RPC_TIMEOUT
+    assert manager_pair(rpc_timeout=7)[0].rpc_timeout == 7
+    assert manager_pair(sync_backend='full', rpc_timeout=7)[0].rpc_timeout == 7
+
+
+@pytest.mark.parametrize('timeout', [0, -1, float('inf')])
+def test_rpc_timeout_must_be_finite_positive(timeout):
+    with pytest.raises(ValueError, match='rpc_timeout'):
+        manager_pair(rpc_timeout=timeout)
+
+
 def test_delta_rejects_local_deployment():
+    # Local objects declare a plain direct-stream dict -> auto resolves naive; delta_sharded still
+    # requires standalone, so the rejection fires (capability contract, 58b2b979).
+    local = lambda: SimpleNamespace(
+        checkpoint_transfer_capabilities=lambda: {'direct_stream': True, 'device_type': 'GPU'})
     with pytest.raises(ValueError, match='standalone'):
-        CheckpointEngineManager(SimpleNamespace(), SimpleNamespace(), sync_backend='delta_sharded')
+        CheckpointEngineManager(local(), local(), sync_backend='delta_sharded')
 
 
 def test_seed_then_sparse_reuses_transport():
@@ -199,6 +239,8 @@ def test_manager_begin_pauses_before_receivers_or_sender_run():
     events = []
     model = Mock(_actors=[1])
     sampler = Mock(_actors=[2])
+    model.checkpoint_transfer_capabilities.return_value = lambda: {'direct_stream': True, 'device_type': 'GPU'}
+    sampler.checkpoint_transfer_capabilities.return_value = lambda: {'direct_stream': True, 'device_type': 'GPU'}
     model.prepare_delta_sync.return_value = dict(device='cuda')
     sampler.validate_delta_sampler.return_value = {'tp': 2}
     sampler.delta_sampler_metadata.return_value = [
@@ -212,3 +254,17 @@ def test_manager_begin_pauses_before_receivers_or_sender_run():
     manager = CheckpointEngineManager(model, sampler, sync_backend='delta_sharded')
     manager.sync_weights()
     assert events == ['pause-release', 'init', 'send', 'restore-resume']
+
+
+def test_delta_session_blocking_methods_run_off_the_actor_loop():
+    """Every remote method of the sampler-side delta session that blocks (gate wait, engine loop,
+    transport barrier) declares ``offload_blocking``; only the instant probes stay on the loop
+    (16-S-2: ``begin_delta_sync`` used to hold the loop while ``pause_generation`` waited)."""
+    from twinkle.checkpoint_engine.delta.rollout.sglang_mixin import SGLangDeltaSamplerMixin
+
+    quick = {'validate_delta_sampler', 'delta_sampler_metadata', 'close_delta_sampler'}  # sglang close is a no-op
+    for mixin in (VLLMDeltaSamplerMixin, SGLangDeltaSamplerMixin):
+        remote = {name: fn for name, fn in vars(mixin).items() if hasattr(fn, '_execute')}
+        on_loop = {name for name, fn in remote.items() if getattr(fn, '_worker_async_companion', None) is None}
+        assert on_loop <= quick, (mixin.__name__, on_loop - quick)
+        assert {'begin_delta_sync', 'publish_delta_sampler', 'fail_delta_sampler'} <= remote.keys() - on_loop

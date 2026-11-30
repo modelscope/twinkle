@@ -63,7 +63,7 @@ def _maybe_load_worker_notifier() -> None:
 
 
 def initialize(mode: Literal['local', 'ray'] = 'local',
-               nproc_per_node: int = 8,
+               nproc_per_node: Optional[int] = None,
                ncpu_proc_per_node: int = 8,
                extra_torch_kwargs: Optional[Dict[str, Any]] = None,
                groups: Optional[List[DeviceGroup]] = None,
@@ -77,7 +77,10 @@ def initialize(mode: Literal['local', 'ray'] = 'local',
         mode: The mode of twinkle works in.
             'local': Run with a single GPU, or torchrun.
             'ray': Run in ray cluster.
-        nproc_per_node: The GPU count(number of processes) per node.
+        nproc_per_node: The device stride of one node under ``'ray'``: ranks map to (node, device)
+            by ``rank // stride`` / ``rank % stride``. ``None`` (default) reads it from the Ray
+            cluster -- the smaller of the plan's rank span and the largest per-node device count an
+            alive node reports (``ResourceManager.infer_nproc_per_node``). Unused under ``'local'``.
         ncpu_proc_per_node: The CPU processes count per node.
         extra_torch_kwargs: Per-process PyTorch init knobs, bundled so a new one needs no new argument
             (see ``_torch_setup``): ``seed`` (seed everything with this), ``full_determinism`` (freeze

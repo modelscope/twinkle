@@ -111,6 +111,26 @@ def _flash_cross_entropy():
     return cross_entropy_loss
 
 
+def _npu_cross_entropy_log_probs(logits, index):
+    """Return ``log_softmax(logits) -> gather(index)`` with the Ascend CE op, or ``None`` when the
+    installed ``torch_npu`` does not provide the op (the portable path then applies)."""
+    try:
+        import torch_npu
+    except ImportError:
+        return None
+
+    cross_entropy = getattr(torch_npu, 'npu_cross_entropy_loss', None)
+    if cross_entropy is None:
+        return None
+
+    try:
+        losses, _, _, _ = cross_entropy(logits, index, None, 'none', -100, 0.0)
+    except (RuntimeError, TypeError):
+        # Older torch_npu releases expose a different signature.
+        return None
+    return -losses
+
+
 def _chunked_selective_log_softmax_function():
     """Lazily build the autograd function used by :func:`selective_log_softmax`.
 
@@ -217,7 +237,18 @@ def bits_fingerprint(tensor: 'torch.Tensor', block: int = 1 << 24) -> List[int]:
     return [total & mask, squared & mask]
 
 
-def selective_log_softmax(logits, index, return_entropy: bool = False):
+def vocab_parallel_group():
+    """The Megatron TP group sharding vocab logits, or None when they are full-vocab."""
+    try:
+        from megatron.core import parallel_state as mpu
+        if mpu.get_tensor_model_parallel_world_size() > 1:
+            return mpu.get_tensor_model_parallel_group()
+    except (ImportError, AssertionError, OSError):
+        pass
+    return None
+
+
+def selective_log_softmax(logits, index, return_entropy: bool = False, vocab_parallel: bool | None = None):
     """
     refer: trl/trainer/utils
 
@@ -237,6 +268,15 @@ def selective_log_softmax(logits, index, return_entropy: bool = False):
             If True, also compute per-token entropy ``H = -sum_v p_v * log p_v`` in the
             same pass (logits are only resident here, so computing entropy at this call
             site avoids materializing a second full-vocab tensor later).
+        vocab_parallel (`bool`, *optional*):
+            Provenance of ``logits``: True iff they are Megatron vocab-parallel shards
+            (one contiguous vocab slice per TP rank). None auto-detects from the GLOBAL
+            Megatron TP state, which is only correct when that state belongs to the model
+            that produced these logits (e.g. a Megatron student in its own process).
+            Callers holding FULL-vocab logits (e.g. TransformersModel, whose DTensor TP
+            replicates logits) MUST pass False: a co-resident TP>1 Megatron student would
+            otherwise make the auto-detection all-gather full logits into a duplicated
+            vocab, shifting every logp by -ln(TP size).
 
     Returns:
         Gathered log probabilities with the same shape as ``index``. The dtype is
@@ -247,18 +287,19 @@ def selective_log_softmax(logits, index, return_entropy: bool = False):
     """
     import torch
 
-    try:
-        from megatron.core import parallel_state as mpu
-        if mpu.get_tensor_model_parallel_world_size() > 1:
-            if return_entropy:
-                # Under vocab TP, entropy needs extra all-reduces over softmax*logits;
-                # not implemented yet — caller should disable entropy_coef under TP>1.
-                raise NotImplementedError('selective_log_softmax(return_entropy=True) is not supported '
-                                          'under vocab tensor parallelism (TP>1).')
+    if vocab_parallel is None:
+        vocab_parallel = vocab_parallel_group() is not None
+    if vocab_parallel:
+        if return_entropy:
+            # Under vocab TP, entropy needs extra all-reduces over softmax*logits;
+            # not implemented yet — caller should disable entropy_coef under TP>1.
+            raise NotImplementedError('selective_log_softmax(return_entropy=True) is not supported '
+                                      'under vocab tensor parallelism (TP>1).')
+        try:
             # clone to avoid modifying the original logits
             return _vocab_parallel_selective_log_softmax(logits.clone(), index)
-    except (ImportError, AssertionError, OSError):
-        pass
+        except (ImportError, AssertionError, OSError):
+            pass
 
     vocab_size = logits.shape[-1]
     # The FlashAttention CE reduction accumulates in FP32 and returns FP32 logps,
@@ -277,6 +318,12 @@ def selective_log_softmax(logits, index, return_entropy: bool = False):
             return -losses.reshape(index.shape)
     flat_logits = logits.reshape(-1, vocab_size)
     flat_index = index.reshape(-1)
+    if (not return_entropy and flat_logits.device.type == 'npu' and flat_logits.dtype == torch.float32
+            and flat_logits.numel() <= 2_147_483_647):
+        # Ascend's fused CE op replaces the log-softmax + gather round trip for FP32 logps.
+        fused_logps = _npu_cross_entropy_log_probs(flat_logits, flat_index.long())
+        if fused_logps is not None:
+            return fused_logps.reshape(index.shape)
     compute_dtype = torch.float64 if logits.dtype == torch.float64 else torch.float32
     element_size = torch.empty((), dtype=compute_dtype).element_size()
     temporary_bytes = 32 << 20 if return_entropy else 64 << 20

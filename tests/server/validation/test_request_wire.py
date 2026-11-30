@@ -15,7 +15,7 @@ from pydantic import ValidationError
 
 from fastapi.exceptions import RequestValidationError
 
-from twinkle.server.deployment import validation_error_handler
+from twinkle_server.deployment import validation_error_handler
 from twinkle.protocol.types import model as model_types
 from twinkle.protocol.types import SampleRequest
 from twinkle.protocol.types.base import StrictRequest
@@ -68,7 +68,7 @@ def test_a_valid_body_reaches_the_handler(client):
 @pytest.mark.parametrize('images', [['data:image/png;base64,AAA='], [[0.25, 0.5]]])
 def test_encoded_images_keep_wire_references_or_restore_training_tensors(images):
     from twinkle.protocol.types.data import WireInputFeature
-    from twinkle.server.lifecycle.submit import to_backend_inputs
+    from twinkle_server.lifecycle.submit import to_backend_inputs
 
     entry = WireInputFeature.model_validate({'input_ids': [1], 'images': images})
     backend_entry, = to_backend_inputs([entry])

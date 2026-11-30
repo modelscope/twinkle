@@ -57,25 +57,6 @@ def construct_template(template_cls, *, _default_model_id=None, **kwargs):
     return template_cls(**kwargs)
 
 
-def template_request(template_cls, kwargs):
-    options = dict(kwargs)
-    if isinstance(template_cls, str):
-        return template_cls, options
-    from twinkle.template.base import Template
-    if isinstance(template_cls, Template):
-        if options:
-            template_cls = template_cls.replace(**options)
-        options = template_cls._constructor_config()
-        template_cls = type(template_cls)
-    if isinstance(template_cls, type):
-        if not issubclass(template_cls, Template):
-            raise TypeError('template_cls must be a Template subclass')
-        template_cls = getattr(template_cls, '_server_template_name', None) or template_cls.__name__
-    if not isinstance(template_cls, str):
-        raise TypeError('template_cls must be a Template instance, subclass or registered name')
-    return template_cls, options
-
-
 def _coerce_ids_to_list(ids: Any) -> List[int]:
     import torch
     if isinstance(ids, torch.Tensor):
@@ -409,14 +390,67 @@ def jinja_assistant_ranges(tokenizer, messages, selected, expected_text, **kwarg
             chat_options = {**options, 'enable_thinking': False, 'thinking': False}
             chat_before = original.render(**chat_options)
             chat_after = original.render(**{**chat_options, 'add_generation_prompt': True})
-            if chat_before != before or not chat_after.startswith(before):
-                raise ValueError('Jinja history opener cannot be isolated without changing its prefix rendering')
-            chat_opener = chat_after[len(before) :]
-            if not content.startswith(chat_opener):
-                raise ValueError('Jinja assistant opener does not match its generation prefix')
-            cut = len(chat_opener)
+            chat_opener = (chat_after[len(before):]
+                           if chat_before == before and chat_after.startswith(before) else None)
+            if chat_opener is not None and content.startswith(chat_opener):
+                cut = len(chat_opener)
+            else:
+                # Generation-prompt openers are position-independent, but e.g. the Qwen3.5
+                # family inserts (empty) think blocks by turn position relative to the last
+                # user query, so a history turn's opener can match neither thinking mode.
+                # Measure the content offset against the template itself instead.
+                cut = _assistant_content_cut(original, render_kwargs, messages, message_indices[owner], start, end)
         result.append((start + cut, end))
     return result
+
+
+def _assistant_content_cut(original, render_kwargs, messages, index, start, end):
+    """Locate where an assistant message's own content begins inside its rendered span.
+
+    Replaces the owner's content (and reasoning_content, when present) with unique sentinels
+    and re-renders the FULL message list: roles and positions are unchanged, so any
+    position-dependent scaffolding (think blocks, headers) renders identically and the
+    sentinel offset is exactly the content start. Fails loud when the sentinel cannot be
+    located inside the ownership span.
+    """
+    import uuid
+    message = messages[index]
+    sentinel = f'ASSISTANTCONTENT{uuid.uuid4().hex}'
+    probe = [dict(m) for m in messages]
+    content = message.get('content')
+    if isinstance(content, list):
+        blocks = [dict(b) if isinstance(b, dict) else b for b in content]
+        for block in blocks:
+            if isinstance(block, dict) and block.get('type') == 'text':
+                block['text'] = sentinel
+                break
+        else:
+            blocks.append({'type': 'text', 'text': sentinel})
+        probe[index]['content'] = blocks
+    else:
+        probe[index]['content'] = sentinel
+    reasoning_sentinel = None
+    if isinstance(message.get('reasoning_content'), str) and message['reasoning_content'].strip():
+        reasoning_sentinel = f'ASSISTANTREASONING{uuid.uuid4().hex}'
+        probe[index]['reasoning_content'] = reasoning_sentinel
+    rendered = original.render(**{**render_kwargs, 'messages': probe})
+    content_offset = rendered.find(sentinel)
+    if content_offset < 0:
+        raise ValueError('Jinja assistant content cannot be located inside its rendered span')
+    offsets = [content_offset]
+    if reasoning_sentinel is not None:
+        reasoning_offset = rendered.find(reasoning_sentinel)
+        if reasoning_offset >= 0:
+            offsets.append(reasoning_offset)
+        # else: the template renders this turn WITHOUT its reasoning (e.g. Qwen3.5
+        # strips reasoning_content from every history assistant turn before the last
+        # user query). The ownership span then carries content only, so the cut is the
+        # content sentinel; requiring the reasoning sentinel here would reject every
+        # multi-turn thinking conversation whose history carries reasoning_content.
+    cut = min(offsets) - start
+    if cut < 0 or start + cut > end:
+        raise ValueError('Jinja assistant content offset falls outside its ownership span')
+    return cut
 
 
 class TokenizeByRound:
@@ -469,7 +503,10 @@ class TokenizeByRound:
 
         spans = None
         if getattr(tokenizer, 'is_fast', False) and getattr(tokenizer, 'chat_template', None):
-            options = {**kwargs, 'tools': list(trajectory.get('tools') or []),
+            # Empty tools must be None here exactly as in ``_apply_chat_template``: a []/None
+            # mismatch makes this marker render differ from the real one, abandoning the fast
+            # path onto the round-by-round encoder, which a prefix-unstable jinja cannot survive.
+            options = {**kwargs, 'tools': list(trajectory.get('tools') or []) or None,
                        'tokenize': False, 'return_dict': False, 'return_tensors': None,
                        'return_assistant_tokens_mask': False, 'add_generation_prompt': False}
             from jinja2 import TemplateError

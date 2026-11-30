@@ -149,7 +149,7 @@ class CheckpointWriterRankTest(unittest.TestCase):
             model.save_pretrained.assert_not_called()
             lease.seal.assert_not_called()
             wrapper.wait_async_saves()
-            lease.seal.assert_called_once_with()
+            lease.seal.assert_called_once_with(None)
 
 
 if __name__ == '__main__':

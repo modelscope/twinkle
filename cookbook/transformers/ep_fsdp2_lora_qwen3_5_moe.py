@@ -105,7 +105,6 @@ def train():
     if not _torch_baseline:
         model = kernelize(model)
     _use_fused_ce = args.model.enable_liger and not _torch_baseline and args.model.enable_fused_ce
-    _task = 'fused_lm_ce' if _use_fused_ce else 'causal_lm'
     lora_cfg = _build_lora_config()
     model.add_adapter_to_model(args.lora.adapter_name, lora_cfg,
                                gradient_accumulation_steps=args.training.gradient_accumulation_steps)
@@ -149,7 +148,7 @@ def train():
     for batch in dataloader:
         if callable(batch):
             batch = batch()
-        model.forward_backward(inputs=batch, task=_task)
+        model.forward_backward(inputs=batch)
         model.clip_grad_and_step(max_grad_norm=args.optimizer.max_grad_norm,
                                 gradient_accumulation_steps=args.training.gradient_accumulation_steps)
         cur_step = optimizer_group.cur_step

@@ -6,12 +6,13 @@ from typing import Any, Dict, Literal, Mapping, Optional
 
 import torch.nn as nn
 
-from twinkle.model.state_dict_utils import collect_local_state, is_saveable_adapter_key
+from twinkle.model.state_dict_utils import collect_local_state, key_belongs_to_adapter
 from twinkle.patch import apply_context, apply_patch
 # Re-export for convenience
 from twinkle.patch.deepspeed_patches import DeepSpeedLeafModulesPatch  # noqa: F401
 from twinkle.patch.deepspeed_patches import (DeepSpeedHookReorderPatch, DeepSpeedModulesToSavePatch,
                                              DeepSpeedParamWrapperPatch)
+from twinkle.utils.framework import Torch
 from .base import TransformerStrategyBase
 
 _OFFLOAD_BUFFER = '_offload_buffer'
@@ -606,8 +607,7 @@ class DeepSpeedStrategy(TransformerStrategyBase):
         # changed between the two reads. Synchronizing first lands every copy already issued, so one digest
         # describes one instant. Same guard, same reason as ``_digest_parameters``. This method only runs
         # when the step-delta probe is on, so training that is not being measured pays nothing.
-        if torch.cuda.is_available():
-            torch.cuda.synchronize()
+        Torch.synchronize()
 
         # The default stride samples 2.6% of a multi-billion element partition. That is enough to say a
         # difference exists and roughly where, but not enough to say it is confined there: a post-update
@@ -813,8 +813,7 @@ class DeepSpeedStrategy(TransformerStrategyBase):
         get_logger().info(
             'DeepSpeed colocate offload model=%s optimizer=%s via=%s manual_optim=%s',
             moved_model, moved_optim, names or 'parameter-storage', manual)
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        Torch.empty_cache()
 
     def reload_to_gpu(self, model, optimizer=None) -> None:
         """Bring back the pieces :meth:`offload_to_cpu` moved. A no-op when nothing moved."""
@@ -842,8 +841,7 @@ class DeepSpeedStrategy(TransformerStrategyBase):
             _reload_parameters(module, device)
         self._ds_manual_params = False
         clear_offload_record(self)
-        if torch.cuda.is_available():
-            torch.cuda.synchronize()
+        Torch.synchronize()
 
     def load_peft_weights(
         self,
@@ -1095,10 +1093,8 @@ class DeepSpeedStrategy(TransformerStrategyBase):
         """Collect full state dict (with persistent buffers), gathering ZeRO-3 partitioned params."""
         unwrapped = self.unwrap_model(model)
         state = collect_local_state(unwrapped, include_buffers=True)
-        if self.is_zero_stage(3):
-            params = [t for t in state.values() if isinstance(t, nn.Parameter)]
-            self.gather_params_for_read(model, params)
-        return {name: tensor.cpu() for name, tensor in state.items()}
+        with self.params_for_read(model, list(state.values())):
+            return {name: tensor.cpu() for name, tensor in state.items()}
 
     def load_full_state_dict(self, model, state_dict) -> None:
         """Load a full state dict into the (possibly partitioned) model."""
@@ -1112,39 +1108,44 @@ class DeepSpeedStrategy(TransformerStrategyBase):
         else:
             unwrapped.load_state_dict(state_dict, strict=False)
 
-    def gather_params_for_read(self, model, params) -> None:
-        """Drain in-flight gathers, then bring ZeRO-3 params to a full readable state and KEEP them there.
+    @contextmanager
+    def params_for_read(self, model, params):
+        """Hold the ZeRO-3 parameters among ``params`` fully readable for the block, then re-partition them.
 
-        A no-op below stage 3, where parameters are never partitioned. Unlike
-        :meth:`gather_parameters` this is not a context manager: the caller reads the weights over
-        a span it controls (a snapshot, or a generator that yields them bucket by bucket), and a
-        ``__exit__`` re-partitioning in the middle of that span would pull the buffers out from
-        under the reader.
+        A no-op below stage 3 and for parameters ZeRO-3 does not own. The reader takes the
+        block for the whole span it reads over (a snapshot, or a generator that yields the
+        weights bucket by bucket across a sync): the gather is done on entry, the release on
+        exit, so nothing is re-partitioned under a reader and nothing is left gathered
+        behind one. Writes made to the gathered buffers do not reach the optimizer's shard:
+        ``Init._partition_param`` with ``has_been_updated=False`` frees ``param.data`` and
+        returns without copying it back into ``ds_tensor``, which is what makes a
+        merge/unmerge round trip over these buffers safe for training.
+        """
+        zero_params = [p for p in params if hasattr(p, 'ds_id')]
+        if not (self.is_zero_stage(3) and zero_params):
+            yield
+            return
+        self._gather_for_read(model, zero_params)
+        try:
+            yield
+        finally:
+            self._release_after_read(model, zero_params)
 
-        ``GatheredParameters``' ``__exit__`` partitions everything it gathered, which breaks the
-        adapter/full save in two observed ways: a persist-flagged parameter (under the stage-3
-        persistence threshold, e.g. every LoRA matrix) is still referenced by live submodules, so
-        freeing it raises ``Cannot free a ZeRO-3 parameter while it is still active in
-        submodules``; and parameters an async pre-forward gather left in-flight (the recompute
-        leg of reentrant checkpointing left 51 of them after the last backward) trip the
-        partition assert. The official drain is the parameter offloader's
+    def _gather_for_read(self, model, zero_params) -> None:
+        """Drain in-flight gathers, then bring ``zero_params`` to the full gathered state.
+
+        ``GatheredParameters``' ``__exit__`` partitions everything it gathered, which breaks
+        the adapter/full save in two observed ways: a persist-flagged parameter (under the
+        stage-3 persistence threshold, e.g. every LoRA matrix) is still referenced by live
+        submodules, so freeing it raises ``Cannot free a ZeRO-3 parameter while it is still
+        active in submodules``; and parameters an async pre-forward gather left in-flight
+        (the recompute leg of reentrant checkpointing left 51 of them after the last
+        backward) trip the partition assert. The official drain is the parameter offloader's
         ``partition_all_parameters`` -- its ``release_and_reset_all`` waits every in-flight
         handle, clears the active-module references and releases all parameters to the
         partitioned state. A plain synchronous ``all_gather`` then brings the caller's own
-        parameters back gathered, and they stay gathered: the reader only takes copies, and
-        DeepSpeed re-partitions them on the next forward/backward cycle.
-
-        Writes made to the gathered buffers do not reach the optimizer's shard:
-        ``Init._partition_param`` with ``has_been_updated=False`` frees ``param.data`` and returns
-        without copying it back into ``ds_tensor`` ("param.data does not store anything
-        meaningful in partitioned state"). That is what makes a merge/unmerge round trip over
-        these buffers safe for training.
+        parameters back gathered.
         """
-        if not self.is_zero_stage(3):
-            return
-        zero_params = [p for p in params if hasattr(p, 'ds_id')]
-        if not zero_params:
-            return
         try:
             engine = _resolve_engine(model)
         except ValueError:
@@ -1155,33 +1156,21 @@ class DeepSpeedStrategy(TransformerStrategyBase):
             # parameters directly instead of refusing to read them.
             zero_params[0].all_gather(param_list=zero_params)
             return
-        optimizer = getattr(engine, 'optimizer', None)
-        parameter_offload = getattr(optimizer, 'parameter_offload', None)
-        if parameter_offload is None:
-            # An engine shape we have not met: fall back to a synchronous gather with no
-            # re-partition (the old behavior) rather than guessing at internals.
-            zero_params[0].all_gather(param_list=zero_params)
-            return
-        parameter_offload.partition_all_parameters()
+        parameter_offload = getattr(getattr(engine, 'optimizer', None), 'parameter_offload', None)
+        if parameter_offload is not None:
+            parameter_offload.partition_all_parameters()
         zero_params[0].all_gather(param_list=zero_params)
 
-    def restore_params_after_read(self, model, params) -> None:
-        """Put ZeRO-3 parameters back to the partitioned state after a read gather.
+    def _release_after_read(self, model, zero_params) -> None:
+        """Put ``zero_params`` back to the partitioned state :meth:`_gather_for_read` found them in.
 
-        :meth:`gather_params_for_read` leaves parameters AVAILABLE so a reader can span them. The
-        parameter coordinator does not know about that gather: it drives the next forward from a
-        recorded fetch trace, and a parameter that is already AVAILABLE is skipped by the fetch yet
-        still sits in the prefetch queue, so the queue pops the wrong entries and the forward raises
-        a tracing error. Re-partitioning restores the state the gather found -- between steps the
-        coordinator has already been reset, so nothing else needs undoing.
-
-        Below stage 3, and for parameters ZeRO-3 does not own, this is a no-op.
+        The parameter coordinator does not know about that gather: it drives the next forward
+        from a recorded fetch trace, and a parameter that is already AVAILABLE is skipped by
+        the fetch yet still sits in the prefetch queue, so the queue pops the wrong entries
+        and the forward raises a tracing error. Re-partitioning restores the state the gather
+        found -- between steps the coordinator has already been reset, so nothing else needs
+        undoing.
         """
-        if not self.is_zero_stage(3):
-            return
-        zero_params = [p for p in params if hasattr(p, 'ds_id')]
-        if not zero_params:
-            return
         try:
             engine = _resolve_engine(model)
         except ValueError:
@@ -1202,15 +1191,11 @@ class DeepSpeedStrategy(TransformerStrategyBase):
     def get_adapter_state_dict(self, model, adapter_name: str) -> dict:
         """Collect LoRA parameters, trained modules_to_save copies and their buffers, gathering under ZeRO-3."""
         unwrapped = self.unwrap_model(model)
-        adapter_suffix = f'.{adapter_name}.'
         state = collect_local_state(unwrapped, include_buffers=True)
-        selected = {n: t for n, t in state.items() if is_saveable_adapter_key(n) and adapter_suffix in n}
-
-        if self.is_zero_stage(3):
-            # ZeRO-3 partitions parameters only; buffers are plain tensors and pass through.
-            params = [t for t in selected.values() if isinstance(t, nn.Parameter)]
-            self.gather_params_for_read(model, params)
-        return {n: t.cpu() for n, t in selected.items()}
+        selected = {n: t for n, t in state.items() if key_belongs_to_adapter(n, adapter_name)}
+        # ZeRO-3 partitions parameters only; buffers are plain tensors and pass through it.
+        with self.params_for_read(model, list(selected.values())):
+            return {n: t.cpu() for n, t in selected.items()}
 
     # -- DeepSpeed-specific -------------------------------------------------
 

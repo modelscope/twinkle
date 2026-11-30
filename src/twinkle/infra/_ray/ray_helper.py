@@ -9,6 +9,22 @@ from twinkle import Platform, find_free_port, find_node_ip, get_logger, requires
 from .. import _torch_setup
 from .resource_manager import ResourceManager, _allocation_address
 
+# What a dataclass field's accessor raises when it has no answer to give, and the ref scans
+# therefore leave the field untouched: undefined (AttributeError), not defined for this instance
+# (TypeError, NotImplementedError), or -- transformers >= 5.x heterogeneous models such as gemma4 --
+# a per-layer attribute (head_dim) read off the global config, which the heterogeneity
+# ``__getattribute__`` hook refuses with AmbiguousGlobalPerLayerAttributeError (a RuntimeError
+# subclass, named here so a plain RuntimeError still propagates). Any other exception is a defect
+# in the accessor: hiding the field would turn it into a silent default.
+try:
+    from transformers.integrations.heterogeneity.configuration_utils import (
+        AmbiguousGlobalPerLayerAttributeError as _AmbiguousPerLayer,
+    )
+except ImportError:  # transformers without the heterogeneity integration never raises it
+    _AmbiguousPerLayer = None
+_FIELD_UNAVAILABLE = ((AttributeError, TypeError, NotImplementedError, _AmbiguousPerLayer) if _AmbiguousPerLayer
+                      else (AttributeError, TypeError, NotImplementedError))
+
 
 def worker_setup_hook() -> None:
     """Publish this worker's initialization address before loading startup plugins or child processes."""
@@ -144,6 +160,24 @@ class LazyCollect:
     def __getitem__(self, key):
         return self._project('getitem', key)
 
+    def split(self, parts):
+        """Slice the collected value along its first axis in ONE remote projection.
+
+        :meth:`__getitem__` per part would collect the whole value on a remote worker once per
+        slice (``len(parts)`` full collects). Here one task collects once, emits every slice as its
+        own object, and returns the refs; each comes back as the handle a per-slice ``__getitem__``
+        would have produced. ``parts`` is a sequence of ``slice`` objects (or int indices).
+        """
+        import ray
+
+        remote = RayHelper._get_remote_component(_split_collected)
+        refs = ray.get(remote.options(num_cpus=0).remote(
+            self._futures, self._method, self._collect_func, self.device_mesh, list(parts), self._timeout))
+        # The returned list holds the slice refs themselves: ``ray.get`` of the outer ref opens the
+        # list only, and an inner ObjectRef is passed through as a reference, not dereferenced.
+        return [LazyCollect([ref], 'none', self._collect_func, self.device_mesh, timeout=self._timeout)
+                for ref in refs]
+
     def get(self, key, default=None):
         return self._project('get', key, default)
 
@@ -156,6 +190,16 @@ def _completion_token(refs):
     import ray
     if refs:
         ray.wait(refs, num_returns=len(refs), fetch_local=False)
+
+
+def _split_collected(futures, method, collect_func, device_mesh, parts, timeout):
+    """Collect once and put each first-axis slice as its own object; returns the refs in ``parts`` order."""
+    import ray
+
+    value = LazyCollect(futures, method, collect_func, device_mesh, timeout=timeout).result()
+    while RayHelper._is_handle(value):
+        value = value.result() if isinstance(value, LazyCollect) else ray.get(value, timeout=timeout)
+    return [ray.put(value[part]) for part in parts]
 
 
 def _project_collected(futures, method, collect_func, device_mesh, operation, arguments, timeout):
@@ -195,6 +239,52 @@ class RayHelper:
     _created_actors: List[Any] = []
     _actor_lifecycle_lock = threading.RLock()
     _released_worker_ids: set[str] = set()
+
+    #: The Ray session (``ray.get_runtime_context().get_session_name()``) the class-level state
+    #: above belongs to. ``ray.shutdown()`` is a public Ray API anyone may call (a test tearing
+    #: its session down, an embedding app restarting Ray); the registry handle, created-actors
+    #: log and resource manager do NOT survive it. Without this stamp the next ``initialize``
+    #: submits configs to the dead session's registry ("Can't find actor ... from a different
+    #: cluster") and every later ``shutdown`` fails on cross-session handles it can never kill.
+    _session_name: str | None = None
+
+    @staticmethod
+    def _sync_session() -> None:
+        """Drop session-scoped state when the Ray session changed underneath this process.
+
+        Called at the ``initialize`` / ``shutdown`` entries, before any registry or actor use.
+        A different session name means a different cluster instance: the old handles are
+        unreachable by construction (Ray refuses cross-session calls), so they are dropped
+        with a warning rather than retained -- retaining them poisons every later cleanup
+        with ``ActorHandleNotFoundError``. Reconnecting to the SAME running cluster keeps
+        the session name, so live state is correctly preserved.
+        """
+        import ray
+        if not ray.is_initialized():
+            return
+        name = ray.get_runtime_context().get_session_name()
+        if RayHelper._session_name == name:
+            return
+        previous = RayHelper._session_name
+        if previous is None:
+            # First sync in this process: there is no earlier session whose state could be stale.
+            # Dropping here would discard a resource manager the caller already installed from an
+            # owned allocation (server/sampler/app.py, server/model/runtime.py), and initialize
+            # would then build a second one -- a duplicate GPU placement group that deadlocks.
+            RayHelper._session_name = name
+            return
+        with RayHelper._actor_lifecycle_lock:
+            stale = len(RayHelper._created_actors)
+            RayHelper._created_actors.clear()
+            RayHelper._released_worker_ids.clear()
+        RayHelper._registry = None
+        RayHelper._remote_components.clear()
+        RayHelper.resource_manager = None
+        RayHelper._session_name = name
+        get_logger().warning(
+            'Ray session changed (%s -> %s): dropped %d stale actor handle(s), the registry '
+            'handle and the resource manager; they belong to the previous session and cannot '
+            'be used or killed from this one.', previous, name, stale)
 
     @staticmethod
     def _get_ray_custom_resources(device_groups) -> Dict[str, float]:
@@ -290,11 +380,12 @@ class RayHelper:
         assert RayHelper._registry is not None
 
     @staticmethod
-    def initialize(nproc_per_node: int, ncpu_proc_per_node: int, device_groups):
+    def initialize(nproc_per_node: Optional[int], ncpu_proc_per_node: int, device_groups):
         """Initialize RayHelper.
 
         Args:
-            nproc_per_node: How many processes in one node.
+            nproc_per_node: How many processes in one node; ``None`` reads it from the cluster
+                (:meth:`ResourceManager.infer_nproc_per_node`).
             ncpu_proc_per_node: How many cpu processes in one node.
             device_groups: The device groups to initialize.
         """
@@ -325,6 +416,9 @@ class RayHelper:
                      num_gpus=num_gpus,
                      runtime_env={'worker_process_setup_hook': 'twinkle.infra._ray.ray_helper.worker_setup_hook'})
 
+        # The session may have been restarted outside RayHelper (a raw ray.shutdown() + ray.init()):
+        # invalidate the previous session's registry/actors/resource manager BEFORE reusing them.
+        RayHelper._sync_session()
         if RayHelper.resource_manager is None:
             # Resource manager initializes only once in the pipeline process.
             RayHelper.resource_manager = ResourceManager(nproc_per_node, ncpu_proc_per_node, device_groups)
@@ -355,6 +449,18 @@ class RayHelper:
                     continue
                 try:
                     ray.kill(actor, no_restart=True)
+                except ray.exceptions.ActorHandleNotFoundError:
+                    # Ray cannot resolve this handle in the current session (it was created in a
+                    # previous one, or its creation task never registered). The actor is unreachable
+                    # from here by construction -- kill is impossible, so drop the handle instead of
+                    # retaining it: a retained stale handle fails every later cleanup attempt with
+                    # the same cross-session error. Real cleanup failures still aggregate below.
+                    get_logger().warning(
+                        'Dropping actor handle %s: not resolvable in the current Ray session.',
+                        worker_id_of(actor))
+                    if actor in actors:
+                        actors.remove(actor)
+                    RayHelper._created_actors.remove(actor)
                 except BaseException as error:
                     failures.append(error)
                     get_logger().warning('Failed to release owned worker %s.', worker_id_of(actor), exc_info=True)
@@ -385,6 +491,9 @@ class RayHelper:
         import ray
         if not RayHelper.ray_inited():
             return
+        # Drop handles left by a previous session before releasing: a cross-session handle can
+        # never be killed from here, and retaining it would fail this (and every later) shutdown.
+        RayHelper._sync_session()
         failures = []
         try:
             RayHelper.release_workers(list(RayHelper._created_actors))
@@ -581,6 +690,36 @@ class RayHelper:
         return isinstance(value, LazyCollect) or (ray is not None and isinstance(value, ray.ObjectRef))
 
     @staticmethod
+    def reown(values):
+        """Materialise ``values`` in THIS process and re-put them, so this process owns the objects.
+
+        A handle handed over by another actor (a rollout's ``stash``, a borrowing driver) keeps
+        that actor as the owner: when it exits, Ray's distributed reference counting can erase the
+        object before a later consumer's borrow reaches it (``ReferenceCountingAssertionError``
+        on a ``ray.get`` of a ref this process still holds). Fetching the kept values here and
+        putting them back removes the cross-actor borrow chain -- the consumer fetches objects
+        whose owner (this process) outlives its own work. All plain ``ObjectRef`` handles are
+        fetched in ONE ``ray.get``; a ``LazyCollect`` materialises through its own ``result()``.
+        Outside ray, or inside a ray worker (whose owner already is the driver), ``values`` come
+        back as is.
+        """
+        if not RayHelper.ray_inited() or RayHelper.is_worker():
+            return values
+        import ray
+
+        values = list(values)
+        plain = [value for value in values if isinstance(value, ray.ObjectRef)]
+        fetched = dict(zip(plain, ray.get(plain))) if plain else {}
+        owned = []
+        for value in values:
+            if isinstance(value, ray.ObjectRef):
+                value = fetched[value]
+            elif isinstance(value, LazyCollect):
+                value = value.result()
+            owned.append(ray.put(value))
+        return owned
+
+    @staticmethod
     def _resolve_arg_refs(value: Any, resolved: Dict[Any, Any]) -> Any:
         """Materialise remote handles (ObjectRef / LazyCollect) anywhere inside an argument value.
 
@@ -607,8 +746,12 @@ class RayHelper:
         if is_dataclass(value) and not isinstance(value, type):
             result = copy(value)
             for field in fields(value):
+                try:
+                    fv = getattr(value, field.name)
+                except _FIELD_UNAVAILABLE:
+                    continue
                 object.__setattr__(result, field.name,
-                                   RayHelper._resolve_arg_refs(getattr(value, field.name), resolved))
+                                   RayHelper._resolve_arg_refs(fv, resolved))
             return result
         return value
 
@@ -630,7 +773,11 @@ class RayHelper:
                 RayHelper._collect_arg_refs(item, refs)
         elif is_dataclass(value) and not isinstance(value, type):
             for field in fields(value):
-                RayHelper._collect_arg_refs(getattr(value, field.name), refs)
+                try:
+                    fv = getattr(value, field.name)
+                except _FIELD_UNAVAILABLE:
+                    continue
+                RayHelper._collect_arg_refs(fv, refs)
 
     @staticmethod
     def anchor_refs(value: Any):
@@ -693,7 +840,14 @@ class RayHelper:
             if isinstance(value, dict):
                 return any(_carries_ref(item) for item in value.values())
             if is_dataclass(value) and not isinstance(value, type):
-                return any(_carries_ref(getattr(value, field.name)) for field in fields(value))
+                for field in fields(value):
+                    try:
+                        fv = getattr(value, field.name)
+                    except _FIELD_UNAVAILABLE:
+                        continue
+                    if _carries_ref(fv):
+                        return True
+                return False
             return False
 
         return any(_carries_ref(arg) for arg in args) or any(_carries_ref(value) for value in kwargs.values())

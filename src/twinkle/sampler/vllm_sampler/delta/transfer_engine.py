@@ -326,6 +326,8 @@ class TwinkleDeltaHCCLInitInfo(WeightTransferInitInfo):
     world_size: int = 1
     # Trainer rank 0's HCCL socket env (HCCL_IF_BASE_PORT etc.); applied before joining the group.
     hccl_env: dict[str, str] = field(default_factory=dict)
+    # Trainer rank 0's HMAC secret; every manifest's signature is verified against it.
+    auth_key: str = ""
 
 
 @dataclass
@@ -373,6 +375,8 @@ class TwinkleDeltaHCCLWeightTransferEngine(TwinkleDeltaIPCWeightTransferEngine):
             if self._rendezvous is None:
                 raise RuntimeError("init_transfer_engine must run before receive_weights")
             rv = self._rendezvous
+            if not rv.auth_key:
+                raise ValueError("Twinkle delta HCCL updates require the trainer's manifest auth_key")
             self._manifest_sub = connect_subscriber(rv.zmq_ip, rv.zmq_port, rv.topic)
             try:
                 self._comm = build_delta_hccl_communicator(
@@ -393,7 +397,8 @@ class TwinkleDeltaHCCLWeightTransferEngine(TwinkleDeltaIPCWeightTransferEngine):
 
         try:
             sub, comm = self._ensure_channel(update_info.group_rank)
-            pump_hccl_delta_session(sub, comm, self.device, on_flush=self._decode_and_apply)
+            pump_hccl_delta_session(sub, comm, self.device, on_flush=self._decode_and_apply,
+                                    auth_key=self._rendezvous.auth_key)
         except BaseException:
             self._update_failed = True
             raise

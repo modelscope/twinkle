@@ -94,7 +94,6 @@ class Template:
     # Class-level defaults keep ``object.__new__``-built templates (tests, fingerprints) readable.
     _explicit_enable_thinking = False
     preserve_thinking = None
-    _server_template_name = None
 
     def __init__(
         self,
@@ -109,15 +108,16 @@ class Template:
     ):
         self.model_id = model_id or getattr(processor, 'name_or_path', None)
         self._processor_kwargs = dict(kwargs)
+        # Custom-code checkpoints (auto_map) without trust_remote_code send transformers into
+        # its interactive trust prompt, which installs signal.SIGALRM -- a ValueError on any
+        # non-main thread (e.g. the Ray actor worker thread running set_template). Follow the
+        # model loaders' trust convention, gated by twinkle's own policy
+        # (TWINKLE_TRUST_REMOTE_CODE); an explicit caller kwarg still wins. Applies to the
+        # AutoConfig built beside a given processor too, not only to the processor path.
+        kwargs.setdefault('trust_remote_code', trust_remote_code())
         if processor is None:
             if model_id is None:
                 raise ValueError('model_id or processor is required to construct a template')
-            # Custom-code checkpoints (auto_map) without trust_remote_code send transformers into
-            # its interactive trust prompt, which installs signal.SIGALRM -- a ValueError on any
-            # non-main thread (e.g. the Ray actor worker thread running set_template). Follow the
-            # model loaders' trust convention, gated by twinkle's own policy
-            # (TWINKLE_TRUST_REMOTE_CODE); an explicit caller kwarg still wins.
-            kwargs.setdefault('trust_remote_code', trust_remote_code())
             model_dir = HubOperation.download_model(model_id, ignore_model=True)
             from transformers import AutoConfig, AutoProcessor, AutoTokenizer
             cls = AutoProcessor if any(os.path.exists(os.path.join(model_dir, name)) for name in
@@ -165,13 +165,6 @@ class Template:
         self.padding_side = padding_side
         self.media_types = frozenset(media_types) if media_types is not None else self._infer_media_types()
 
-    def _constructor_config(self):
-        return {**getattr(self, '_processor_kwargs', {}), 'model_id': self.model_id,
-                'max_length': self.max_length, 'truncation_strategy': self.truncation_strategy,
-                'use_chat_template': self.use_chat_template, 'default_system': self.default_system,
-                'enable_thinking': self.enable_thinking if self._explicit_enable_thinking else None,
-                'preserve_thinking': self.preserve_thinking, 'padding_side': self.padding_side,
-                'media_types': sorted(self.media_types)}
 
     def parse_tool_call(self, decoded: str) -> list[dict[str, Any]]:
         """Parse tool calls from the assistant's decoded output.
@@ -657,9 +650,17 @@ class Template:
             blocks: list[dict[str, Any]] = []
             for c in contents:
                 if isinstance(c, str):
-                    blocks.append({"type": "text", "text": c})
+                    new = [{"type": "text", "text": c}] if c else []
                 elif isinstance(c, list):
-                    blocks.extend(b for b in c if isinstance(b, dict))
+                    new = [b for b in c if isinstance(b, dict)]
+                else:
+                    new = []
+                # Blank-line-join the system messages, mirroring the string path above:
+                # without the separator the folded instructions render as one run-on
+                # sentence and diverge from the swift encoder's "\n\n" join (17-F-1).
+                if blocks and new:
+                    blocks.append({"type": "text", "text": "\n\n"})
+                blocks.extend(new)
             merged_content = blocks
         merged = dict(system_msgs[0])
         merged["content"] = merged_content
@@ -680,10 +681,16 @@ class Template:
         check_backend(backend)
         messages_before = [self.decode_tool_calls(message) for message in messages_before]
         appended = [self.decode_tool_calls(message) for message in appended]
+        if messages_before and any(message.get('role') == 'system' for message in appended):
+            # The collapse moves it into the head, so the whole history re-renders: not a
+            # prefix extension by construction. Refuse with the reason, not the symptom.
+            raise ValueError('render_delta cannot append a system message after the first turn: '
+                             'the conversation would re-render from its head. Put the instruction '
+                             'in a user message, or start a new conversation.')
 
-        def render(messages: list[dict[str, Any]], add_generation_prompt: bool) -> list[int]:
+        def render_text(messages: list[dict[str, Any]], add_generation_prompt: bool) -> str:
             messages = self._collapse_system_messages(messages)
-            text = self.tokenizer.apply_chat_template(
+            return self.tokenizer.apply_chat_template(
                 messages,
                 tools=tools or None,
                 tokenize=False,
@@ -691,6 +698,8 @@ class Template:
                 preserve_thinking=True,
                 **({'enable_thinking': self.enable_thinking} if self._explicit_enable_thinking else {}),
             )
+
+        def encode(text: str) -> list[int]:
             return self.tokenizer.encode(text, add_special_tokens=False)
 
         delta = render_delta_tokens(
@@ -698,7 +707,9 @@ class Template:
             appended,
             gen_prompt_before=gen_prompt_before,
             gen_prompt_after=gen_prompt_after,
-            render=render,
+            render=lambda messages, add_generation_prompt: encode(render_text(messages, add_generation_prompt)),
+            render_text=render_text,
+            encode=encode,
         )
         return self._engine_input_ids(delta) if engine else delta
 
@@ -727,18 +738,26 @@ class Template:
         # :mod:`twinkle.data_format.message`); pass them through verbatim.
         tools = list(trajectory.get("tools") or [])
 
+        # Every processor knob goes through ``processor_kwargs``: transformers < 5.23 REPLACES
+        # the processor's kwargs with whatever non-template kwargs reach ``apply_chat_template``
+        # at top level, so a top-level ``padding`` silently dropped the user's
+        # ``mm_processor_kwargs`` (image resolution etc.) on those versions and warned once per
+        # sample. ``tokenize``/``return_dict``/``return_tensors`` are chat-template variables
+        # with their own parameters and stay top level.
         processor_kwargs = {**(trajectory.get('mm_processor_kwargs') or {}),
                             **(kwargs.pop('processor_kwargs', None) or {})}
+        processor_kwargs.setdefault('padding', False)
         kwargs.setdefault('tokenize', True)
         kwargs.setdefault('return_dict', True)
         kwargs.setdefault('return_tensors', 'pt')
-        kwargs.setdefault('padding', False)
         if 'processor_kwargs' in inspect.signature(self.processor.apply_chat_template).parameters:
             kwargs['processor_kwargs'] = processor_kwargs
         else:
+            # A processor without the parameter forwards top-level kwargs verbatim: the only
+            # channel left, so use it rather than dropping the knobs.
             kwargs = {**processor_kwargs, **kwargs}
         return self.processor.apply_chat_template(
-            messages, tools=tools, add_generation_prompt=add_generation_prompt, **kwargs)
+            messages, tools=tools or None, add_generation_prompt=add_generation_prompt, **kwargs)
 
     @staticmethod
     def _get_train_indices(trajectory: Trajectory) -> set[int] | None:
@@ -922,8 +941,12 @@ class Template:
                             renderer = self.replace(max_length=None)
                             row = renderer._invoke_pre_pipeline([row])[0]
                             return renderer._encode_messages(row, add_generation_prompt=False, **options)['input_ids']
+                        # Project onto the COLLAPSED messages: ``original_ids`` and every
+                        # ``render_prefix`` row are renders of the collapsed sequence, so spans
+                        # recovered against the raw message list would miss or mis-place a
+                        # system message that the collapse moved into the head (17-F-1).
                         result['messages'] = project_sliced_messages(
-                            source.get('messages') or [], original_ids, kept, render_prefix=render_prefix,
+                            rendered['messages'], original_ids, kept, render_prefix=render_prefix,
                             span_cache=span_cache,
                             decode=lambda values: self.tokenizer.decode(values, skip_special_tokens=True))
                     engine_ids = list(self._engine_ids_tuple(self._engine_input_ids(ids)))
@@ -1055,34 +1078,50 @@ class Template:
 
     def append_completion(
         self, prompt: Trajectory, tokens: list[int], *, appended_as: str = 'completion',
-        tool_calls: list[dict[str, Any]] | None = None,
+        tool_calls: list[dict[str, Any]] | None = None, message: Message | None = None,
     ) -> Trajectory:
+        """Grow ``prompt`` by one assistant turn of ``tokens``.
+
+        ``message`` is the already-decoded form of ``tokens``; pass it when the turn was not
+        produced by decoding (an external API answered with its own text), and the decoder is
+        skipped. Everything else -- the feature append, ``messages``/``tools`` bookkeeping and
+        ``engine_input_ids`` -- runs once, here, for both callers.
+        """
         prefix = copy_trajectory(prompt)
         ids = engine_input_ids(prefix)
         media = MediaBundle.from_sources(prefix)
         if feature_has_media(prefix) and not media:
             raise ValueError('multimodal continuation requires original media')
+        if message is not None and message.get('role') != 'assistant':
+            raise ValueError(f'an appended turn is an assistant message, got role {message.get("role")!r}')
         feature = self._append_feature(prefix, tokens, appended_as=appended_as, tool_calls=tool_calls)
         if feature is None:
             raise MaxLengthError('appended completion exceeds max_length under delete truncation strategy')
-        response = self.decode_message(
-            tokens, parse_tool_calls=tool_calls is None,
-            reasoning_started=(prefix['reasoning_started'] if 'reasoning_started' in prefix
-                               else self._reasoning_started(prefix['input_ids'])),
-            tools=list(prefix.get('tools') or ()), structured_calls=tool_calls,
-        )
-        message = Message(role='assistant', content=response.content)
-        if response.reasoning_content is not None:
-            message['reasoning_content'] = response.reasoning_content
-        if response.tool_calls:
-            message['tool_calls'] = list(response.tool_calls)
+        if message is None:
+            response = self.decode_message(
+                tokens, parse_tool_calls=tool_calls is None,
+                reasoning_started=(prefix['reasoning_started'] if 'reasoning_started' in prefix
+                                   else self._reasoning_started(prefix['input_ids'])),
+                tools=list(prefix.get('tools') or ()), structured_calls=tool_calls,
+            )
+            message = Message(role='assistant', content=response.content)
+            if response.reasoning_content is not None:
+                message['reasoning_content'] = response.reasoning_content
+            if response.tool_calls:
+                message['tool_calls'] = list(response.tool_calls)
+            feature['reasoning_started'] = bool(response.reasoning_started)
+        else:
+            # The flag describes the whole sequence: the decoded message may have closed the block
+            # the prompt had open, and the appended feature still carries the prompt's value.
+            feature['reasoning_started'] = self._reasoning_started(feature['input_ids'])
         feature['messages'] = list(prefix.get('messages') or ()) + [message]
         feature['tools'] = list(prefix.get('tools') or ())
         if 'engine_input_ids' in prefix:
             feature['engine_input_ids'] = ids + list(tokens)
         else:
             feature.pop('engine_input_ids', None)
-        feature['reasoning_started'] = bool(response.reasoning_started)
+        if 'reasoning_started' not in feature:
+            feature['reasoning_started'] = self._reasoning_started(feature['input_ids'])
         return feature
 
     def _reasoning_started(self, input_ids) -> bool:

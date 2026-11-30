@@ -153,10 +153,18 @@ def test_grpo_twinkle():
     # Training loop
     current_adapter_uri = None
     step = 0
+    # A batch with no learning signal trains nothing, so it must not count toward GRPO_TRAIN_STEPS.
+    # Budget the retries separately so an all-degenerate dataloader fails instead of "passing".
+    attempts = 0
+    max_attempts = GRPO_TRAIN_STEPS * 4
 
     for batch in dataloader:
         if step >= GRPO_TRAIN_STEPS:
             break
+        attempts += 1
+        assert attempts <= max_attempts, (
+            f'grpo_twinkle: exhausted {max_attempts} batches with only {step} trained steps '
+            f'(need {GRPO_TRAIN_STEPS}) -- no learning signal')
 
         prompts = batch if isinstance(batch, list) else [batch]
 
@@ -203,8 +211,7 @@ def test_grpo_twinkle():
 
         # Skip if all advantages are zero (no learning signal)
         if all(abs(a) < 1e-8 for a in advantages):
-            log(f'[step {step + 1}] All advantages zero, skipping (still counts as success)')
-            step += 1
+            log(f'[step {step + 1}] All advantages zero, skipping (does NOT count as a trained step)')
             continue
 
         # Step 4: forward_backward with GRPO loss
@@ -230,7 +237,8 @@ def test_grpo_twinkle():
         step += 1
         log(f'[step {step}] Complete. accuracy_rewards={accuracy_rewards[:4]}')
 
-    assert step >= GRPO_TRAIN_STEPS, f'Expected {GRPO_TRAIN_STEPS} steps, completed {step}'
+    assert step >= GRPO_TRAIN_STEPS, (
+        f'Expected {GRPO_TRAIN_STEPS} TRAINED steps (optimizer actually stepped), completed {step}')
     log(f'test_grpo_twinkle PASSED (backend={backend})')
 
 
@@ -283,10 +291,16 @@ def test_grpo_tinker():
     # Training loop
     sampling_client = None
     step = 0
+    attempts = 0
+    max_attempts = GRPO_TRAIN_STEPS * 4
 
     for batch in dataloader:
         if step >= GRPO_TRAIN_STEPS:
             break
+        attempts += 1
+        assert attempts <= max_attempts, (
+            f'grpo_tinker: exhausted {max_attempts} batches with only {step} trained steps '
+            f'(need {GRPO_TRAIN_STEPS}) -- no learning signal')
 
         prompts = batch if isinstance(batch, list) else [batch]
 
@@ -349,8 +363,7 @@ def test_grpo_tinker():
         ).tolist()
 
         if all(abs(a) < 1e-8 for a in advantages):
-            log(f'[step {step + 1}] All advantages zero, skipping')
-            step += 1
+            log(f'[step {step + 1}] All advantages zero, skipping (does NOT count as a trained step)')
             continue
 
         # Step 5: Build training Datums
@@ -384,8 +397,7 @@ def test_grpo_tinker():
             training_data.append(datum)
 
         if not training_data:
-            log(f'[step {step + 1}] No training data, skipping')
-            step += 1
+            log(f'[step {step + 1}] No training data, skipping (does NOT count as a trained step)')
             continue
 
         # Step 6: forward_backward with importance_sampling
@@ -404,7 +416,8 @@ def test_grpo_tinker():
         step += 1
         log(f'[step {step}] Complete. accuracy_rewards={accuracy_rewards[:4]}')
 
-    assert step >= GRPO_TRAIN_STEPS, f'Expected {GRPO_TRAIN_STEPS} steps, completed {step}'
+    assert step >= GRPO_TRAIN_STEPS, (
+        f'Expected {GRPO_TRAIN_STEPS} TRAINED steps (optimizer actually stepped), completed {step}')
     log(f'test_grpo_tinker PASSED (backend={backend})')
 
 

@@ -5,10 +5,10 @@ The strategies own *collection* (how sharded tensors reach host memory), this mo
 *key semantics* (which names belong to an adapter, how they normalize for checkpoints, and
 how identifiers remap when a checkpoint crosses name conventions):
 
-- ``is_lora_state_key`` / ``is_saveable_adapter_key`` -- the single source of truth for
-  adapter-key filtering. The strategies previously each carried a private copy, and the
-  deepspeed copy forgot the ``modules_to_save`` segment, silently dropping fully trained
-  modules from adapter checkpoints.
+- ``is_lora_state_key`` / ``is_saveable_adapter_key`` / ``key_belongs_to_adapter`` -- the
+  single source of truth for adapter-key filtering. The strategies previously each carried
+  a private copy, and the deepspeed copy forgot the ``modules_to_save`` segment, silently
+  dropping fully trained modules from adapter checkpoints.
 - ``collect_local_state`` -- the single collection primitive. It enumerates parameters and,
   on request, persistent buffers. PEFT ``modules_to_save`` trains a full copy of a module,
   whose persistent buffers (calibration statistics, temperature, ...) must ride along in
@@ -30,15 +30,51 @@ import torch
 LORA_STATE_KEY_MARKERS = ('lora_A', 'lora_B', 'lora_embedding')
 #: PEFT wraps a fully-trained module copy as ``<parent>.modules_to_save.<adapter>.<module>``.
 MODULES_TO_SAVE_SEGMENT = '.modules_to_save.'
+#: trainable_tokens keeps its delta in a ParameterDict, so the adapter segment is the LAST
+#: component (``<parent>.trainable_tokens_delta.<adapter>``) rather than an infix.
+TRAINABLE_TOKENS_SEGMENT = '.trainable_tokens_delta'
+#: The two trainable_tokens bookkeeping buffers that ride next to the delta (per adapter).
+TRAINABLE_TOKENS_BUFFER_SEGMENTS = ('.token_indices.', '.trainable_tokens_original.')
 
 
 def is_lora_state_key(name: str) -> bool:
     return any(marker in name for marker in LORA_STATE_KEY_MARKERS)
 
 
+def is_trainable_tokens_key(name: str) -> bool:
+    """The trainable_tokens delta or one of its bookkeeping buffers.
+
+    All three are adapter-side entries with no counterpart on a bare model: the effective weight is
+    the base weight with the ``token_indices`` rows replaced by the delta (PEFT's
+    ``TrainableTokensLayer.get_merged_weights``), so a reader that needs the bare model's state folds
+    them into ``*.base_layer.weight`` and skips these keys.
+    """
+    return TRAINABLE_TOKENS_SEGMENT in name or any(segment in name for segment in TRAINABLE_TOKENS_BUFFER_SEGMENTS)
+
+
 def is_saveable_adapter_key(name: str) -> bool:
-    """LoRA deltas plus the full trainable copies under ``modules_to_save``."""
-    return is_lora_state_key(name) or MODULES_TO_SAVE_SEGMENT in name
+    """LoRA deltas, the full trainable copies under ``modules_to_save``, and trainable_tokens deltas."""
+    return (is_lora_state_key(name) or MODULES_TO_SAVE_SEGMENT in name
+            or TRAINABLE_TOKENS_SEGMENT in name)
+
+
+def key_belongs_to_adapter(name: str, adapter_name: str) -> bool:
+    """Whether a saveable adapter key belongs to ``adapter_name``.
+
+    Covers the three PEFT key shapes:
+
+    - ``...lora_X.<adapter>.`` -- adapter name as an infix segment;
+    - ``...modules_to_save.<adapter>.`` -- adapter name as an infix segment;
+    - ``...trainable_tokens_delta.<adapter>`` -- adapter name as the LAST component
+      (no trailing dot), because the delta lives in a ``ParameterDict``.
+
+    Every strategy's adapter save path must use this single predicate; an infix-only
+    test silently drops the trainable_tokens suffix shape and saves an empty adapter.
+    """
+    if not is_saveable_adapter_key(name):
+        return False
+    adapter_segment = f'.{adapter_name}'
+    return f'{adapter_segment}.' in name or name.endswith(adapter_segment)
 
 
 def collect_local_state(module: torch.nn.Module, *, include_buffers: bool = False) -> Dict[str, torch.Tensor]:
@@ -51,7 +87,12 @@ def collect_local_state(module: torch.nn.Module, *, include_buffers: bool = Fals
     for name, param in module.named_parameters():
         state[name] = param
     if include_buffers:
+        from .host_embedding import HostEmbedding
+
         for module_name, submodule in module.named_modules():
+            if isinstance(submodule, HostEmbedding):
+                key = f'{module_name}.weight' if module_name else 'weight'
+                state[key] = submodule.weight
             for buffer_name, buffer in submodule.named_buffers(recurse=False):
                 if buffer_name in submodule._non_persistent_buffers_set:
                     continue
@@ -68,10 +109,13 @@ def normalize_adapter_keys(state: Dict[str, Any], adapter_name: str) -> Dict[str
     """
     modules_to_save_infix = f'{MODULES_TO_SAVE_SEGMENT}{adapter_name}.'
     adapter_suffix = f'.{adapter_name}.'
+    adapter_tail = f'.{adapter_name}'
     processed = {}
     for key, value in state.items():
         if modules_to_save_infix in key:
             normalized = key.replace(modules_to_save_infix, '.')
+        elif key.endswith(adapter_tail):
+            normalized = key[:-len(adapter_tail)]
         else:
             normalized = key.replace(adapter_suffix, '.')
         processed[normalized] = value

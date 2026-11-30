@@ -112,7 +112,12 @@ def megatron_model(monkeypatch):
     monkeypatch.setattr(Platform, 'get_local_device', lambda *args, **kwargs: torch.device('cpu'))
     # MCore is optional on CPU; stop after input batching and before scheduler setup.
     core = ModuleType('megatron.core')
-    core.parallel_state = SimpleNamespace()
+    # 03ad7e56: forward_backward now reads the DP group before checking its size for every
+    # token-level task (packed micro-batch counts are equalized across DP ranks). A faithful
+    # single-rank group answers dist.get_world_size(group) == 1, keeping the fixed-stride split.
+    core.parallel_state = SimpleNamespace(
+        get_data_parallel_group=lambda with_context_parallel=False: SimpleNamespace(size=lambda: 1),
+    )
     pipeline = ModuleType('megatron.core.pipeline_parallel')
     pipeline.get_forward_backward_func = Mock(side_effect=AssertionError('scheduler must not run'))
     monkeypatch.setitem(sys.modules, 'megatron.core', core)
