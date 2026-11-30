@@ -285,16 +285,6 @@ class TestTokenizeByRoundLabels:
         prefix_positions = [i for i, token in enumerate(full_ids) if token in (13, 14)]
         assert all(labels[i] == -100 for i in prefix_positions)
 
-    def test_train_indices_limit_labelled_turns(self):
-        trajectory = self._trajectory(['AB', 'XY', 'CD', 'EF'])
-        _, labels, _ = TokenizeByRound.tokenize_with_assistant_labels(
-            None, _round_encode_func, trajectory, train_indices={3})
-        trained = [i for i, label in enumerate(labels) if label != -100]
-        # Only the second assistant turn is labelled: prefix [13, 14] at positions
-        # 23-24 stays masked, then 'E', 'F' and the tail marker are trained.
-        assert trained == [25, 26, 27]
-        assert [labels[i] for i in trained] == _char_ids('EF') + [12]
-
     def test_empty_trajectory_labels_nothing(self):
         full_ids, labels, encoded = TokenizeByRound.tokenize_with_assistant_labels(
             None, _round_encode_func, {'messages': []})

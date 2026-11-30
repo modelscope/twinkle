@@ -482,7 +482,6 @@ class TokenizeByRound:
     def tokenize_with_assistant_labels(tokenizer: 'PreTrainedTokenizer',
                                        encode_func: Callable,
                                        trajectory: Trajectory,
-                                       train_indices: Optional[set] = None,
                                        **kwargs) -> Tuple[List[int], List[int], Dict[str, Any]]:
         """Tokenize trajectory and generate labels for assistant turns.
 
@@ -490,8 +489,6 @@ class TokenizeByRound:
             tokenizer: Fast tokenizer for full-render offsets, or None for verified round encoders.
             encode_func: Function to encode a trajectory. Must support add_generation_prompt.
             trajectory: The trajectory containing messages.
-            train_indices: If provided, only label assistant messages whose
-                message index is in this set.  ``None`` means label all.
 
         Returns:
             Tuple of (input_ids, labels, extra_encoded_fields).
@@ -527,8 +524,7 @@ class TokenizeByRound:
                 text = tokenizer.apply_chat_template(messages, **options)
                 tokenized = tokenizer(text, add_special_tokens=False, return_offsets_mapping=True)
                 if tokenized['input_ids'] == full_ids:
-                    selected = {index for index, message in enumerate(messages)
-                                if message['role'] == 'assistant' and (train_indices is None or index in train_indices)}
+                    selected = {index for index, message in enumerate(messages) if message['role'] == 'assistant'}
                     spans = jinja_assistant_ranges(tokenizer, messages, selected, text, **options)
             except (TemplateError, TypeError, ValueError):
                 pass
@@ -548,7 +544,7 @@ class TokenizeByRound:
             return len(partial_ids)
 
         for i, msg in enumerate(messages):
-            if msg['role'] != 'assistant' or train_indices is not None and i not in train_indices:
+            if msg['role'] != 'assistant':
                 continue
             # start: after the assistant prefix, which the add_generation_prompt encode includes
             start_pos = render_length(messages[:i], add_generation_prompt=True)

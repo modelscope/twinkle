@@ -350,20 +350,19 @@ class UserDissatisfactionDetector(_RegexDetector):
 
 
 class IntentClassifier(Preprocessor):
-    """Annotate each trajectory with its primary intent and key-round indices.
+    """Annotate each trajectory with its primary intent.
 
     Pure-heuristic, no LLM. Each intent is a pluggable :class:`IntentDetector`;
     pass ``detectors=[...]`` to extend or override.
 
     This is an *annotator*: by default it never drops rows
-    (``drop_no_key_rounds=False``), and rows with no detected key round are simply
+    (``drop_no_key_rounds=False``), and rows with no detected round are simply
     tagged ``INTENT_OTHER``. Set ``drop_no_key_rounds=True`` to also filter.
 
     Annotates per row::
 
         row['intent']                            # primary intent string
-        row['user_data'] += [('key_rounds', list[int]),  # assistant indices
-                             ('intents', dict[str, str])] # per-round intent
+        row['user_data'] += [('intents', dict[str, str])] # per-round intent
     """
 
     # Default to detectors with a live downstream consumer. The heavier
@@ -416,8 +415,7 @@ class IntentClassifier(Preprocessor):
                 primary = Counter(round_intents.values()).most_common(1)[0][0]
                 # Stored entries are (key, json.dumps(value)) for Arrow stability across shards.
                 existing = list(row.get('user_data') or [])
-                user_data = [(k, v) for (k, v) in existing if k not in ('key_rounds', 'intents')]
-                user_data.append(('key_rounds', pack_value(sorted(round_intents))))
+                user_data = [(k, v) for (k, v) in existing if k != 'intents']
                 user_data.append(('intents', pack_value({str(k): v for k, v in round_intents.items()})))
                 row['user_data'] = user_data
             else:
