@@ -9,6 +9,9 @@ producing a duplicate GPU placement group that deadlocks every ``swift deploy`` 
 """
 import pytest
 
+# Starts a real local Ray cluster: the daily tier, not the PR tier.
+pytestmark = pytest.mark.slow
+
 ray = pytest.importorskip('ray')
 
 from twinkle.infra._ray.ray_helper import RayHelper  # noqa: E402

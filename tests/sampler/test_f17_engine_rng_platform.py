@@ -22,8 +22,8 @@ def test_engine_source_has_no_hardcoded_cuda_rng_calls():
 
 
 def test_platform_rng_is_a_safe_noop_without_an_accelerator():
-    # CUDA_VISIBLE_DEVICES='' in the PR tier: no accelerator -> None, and restoring None
-    # must not raise (the engine calls this unconditionally around seeded generate).
+    # Without an accelerator get returns None; with one it returns the states. Either way the
+    # engine calls set unconditionally around a seeded generate: restoring what get returned must
+    # not raise.
     states = Platform.get_device_rng_state_all()
-    assert states is None
     Platform.set_device_rng_state_all(states)

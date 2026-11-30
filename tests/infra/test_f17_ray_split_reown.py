@@ -10,6 +10,9 @@ Oracle: hand-placed values [10, 20, 30, 40]; slices looked up by hand.
 """
 import pytest
 
+# Starts a real local Ray cluster: the daily tier, not the PR tier.
+pytestmark = pytest.mark.slow
+
 ray = pytest.importorskip('ray')
 
 import twinkle.infra as infra  # noqa: E402

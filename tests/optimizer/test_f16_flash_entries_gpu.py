@@ -80,7 +80,7 @@ def test_flash_attn_forward_records_hand_computed_bound():
 @pytest.mark.accel(1)
 @pytest.mark.xfail(reason='product gap: FA2 varlen entries (flash_attn_varlen_func / '
                    '_flash_attn_varlen_forward) are not in MaxLogitsTracker._FLASH_ENTRIES; '
-                   'the wrapped _flash_attn_varlen_func is an FA3-only name', strict=False)
+                   'the wrapped _flash_attn_varlen_func is an FA3-only name', strict=True)
 def test_fa2_public_varlen_records_bound():
     device = torch.device('cuda', 0)
     q = torch.full((16, 2, 8), 3.0, device=device, dtype=torch.float16)
@@ -98,7 +98,7 @@ def test_fa2_public_varlen_records_bound():
 @pytest.mark.xfail(reason='product gap: a shared re-export is wrapped in only ONE namespace '
                    '(the original is marked _max_logits_wrapped, so the second module is skipped); '
                    'a caller holding flash_attn.flash_attn_interface.flash_attn_func records nothing',
-                   strict=False)
+                   strict=True)
 def test_shared_reexport_wrapped_in_both_namespaces():
     q, k, v = _qkv(torch.device('cuda', 0))
     MaxLogitsTracker.consume()

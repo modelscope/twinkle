@@ -83,7 +83,7 @@ def _cp_forward(rank, world_size, init_file, record):
 @requires_nccl
 @pytest.mark.accel(2)
 @pytest.mark.xfail(reason='product gap: the FA2 CP/zigzag entry _flash_attn_varlen_forward is not '
-                   'wrapped by MaxLogitsTracker, so the CP path records no max-logit', strict=False)
+                   'wrapped by MaxLogitsTracker, so the CP path records no max-logit', strict=True)
 def test_cp_paths_record_max_logits(tmp_path):
     if torch.cuda.device_count() < 2:
         pytest.skip('requires 2 CUDA devices')

@@ -19,6 +19,9 @@ import tempfile
 from types import SimpleNamespace
 
 import pytest
+
+# Starts a real local Ray cluster: the daily tier, not the PR tier.
+pytestmark = pytest.mark.slow
 import ray
 
 import twinkle.infra as infra
