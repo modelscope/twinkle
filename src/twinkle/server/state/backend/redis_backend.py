@@ -104,7 +104,9 @@ class RedisBackend(StateBackend):
         """
         real_pattern = self._make_key(pattern)
         out: list[str] = []
-        async for key in self._client.scan_iter(match=real_pattern, count=500):
+        # Cursor pages are sequential round trips even when MATCH yields no keys.
+        # Keep pages bounded while reducing round trips for large task histories.
+        async for key in self._client.scan_iter(match=real_pattern, count=2000):
             out.append(self._strip_prefix(key))
         return out
 

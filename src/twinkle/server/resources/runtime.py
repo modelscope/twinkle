@@ -4,9 +4,11 @@
 from __future__ import annotations
 import asyncio
 import logging
+import os
 import time
 from copy import deepcopy
 
+from twinkle.infra import _torch_setup
 from twinkle.server.config.env_propagation import build_worker_env_vars
 from twinkle.server.exceptions import ResourceReleaseError
 from .allocation import DevicePool
@@ -34,6 +36,9 @@ class RayRuntime:
         env = build_worker_env_vars()
         env.update(runtime_env.get("env_vars", {}))
         env.update(env_vars or {})
+        # Install bootstrap values before Ray starts native threads in the replica.
+        env.setdefault("TWINKLE_SESSION_ID", os.environ.get("TWINKLE_SESSION_ID") or name)
+        env[_torch_setup.EXTRA_TORCH_KWARGS_ENV] = _torch_setup.to_env_value(None)
         env.update(TWINKLE_RAY_NAMESPACE=self.namespace, TWINKLE_RAY_REGISTRY_NAME=name + "-registry")
         runtime_env["env_vars"] = env
         return options

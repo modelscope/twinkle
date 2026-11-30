@@ -25,7 +25,7 @@ from twinkle.server.exceptions import RequestRejectedError
 from twinkle.server.lifecycle.sampling_target import resolve_tinker_sampling_target
 from twinkle.server.sampler.submission import existing_sample, sample_submission
 from twinkle.server.sampler.weights import sample_with_weights
-from .runtime import request_execution_scope
+from .runtime import request_execution_scope, validate_prompt_lengths
 
 
 def _sampled_sequence(*, stop_reason, tokens, logprobs):
@@ -78,13 +78,15 @@ def _register_tinker_sampler_routes(app: FastAPI, self_fn: Callable[[], SamplerM
         if submission and await existing_sample(self.state, submission, token) is not None:
             return {'request_id': submission.request_id, 'model_id': None}
 
+        prompt_tokens = body.prompt.to_ints()
+        validate_prompt_lengths(self, (len(prompt_tokens),))
         training_id = None
         if model_path:
             checkpoint_manager = create_checkpoint_manager(token, client_type='tinker')
             training_id = await asyncio.to_thread(checkpoint_manager.sampling_training_id, model_path)
 
         async def _do_sample():
-            prompt_inputs = {'input_ids': body.prompt.to_ints()}
+            prompt_inputs = {'input_ids': prompt_tokens}
 
             # Parse and resolve adapter URI from model_path
             adapter_uri = None
@@ -152,12 +154,11 @@ def _register_tinker_sampler_routes(app: FastAPI, self_fn: Callable[[], SamplerM
                 topk_prompt_logprobs=responses[0].topk_prompt_logprobs,
             )
 
-        input_tokens = len(body.prompt.to_ints())
         # Not the serial compute queue: vLLM batches concurrent requests itself.
         return await self.schedule_concurrent_task(
             _do_sample,
             token=token,
-            input_tokens=input_tokens,
+            input_tokens=len(prompt_tokens),
             task_type='sample',
             execution_scope=request_execution_scope(request),
             training_id=training_id,

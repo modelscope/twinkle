@@ -52,6 +52,29 @@ async def sampler_queue():
 
 
 @pytest.mark.asyncio
+async def test_tokenized_prompt_at_context_limit_is_rejected_before_admission(sampler_queue):
+    queue, calls = sampler_queue
+    queue.max_model_len = 8
+    app = build_deployment_app('Sampler', lambda app, _: _register_twinkle_sampler_routes(app, lambda: queue))
+    headers = {'x-request-id': 'context-limit', 'Authorization': 'Bearer owner'}
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url='http://sampler', headers=headers,
+    ) as client:
+        for endpoint in ('sample', 'sample_stream'):
+            response = await client.post(f'/twinkle/{endpoint}', json={'inputs': [{'input_ids': [1] * 8}]})
+            assert response.status_code == 422, response.text
+            assert response.json()['category'] == 'user'
+        assert calls == []
+        assert await queue.state.futures.count() == 0
+
+        # A batch may contain more tokens than the context of a single prompt.
+        accepted = await client.post('/twinkle/sample', json={'inputs': [{'input_ids': [1] * 7}, {'input_ids': [2] * 7}]})
+        assert accepted.status_code == 200
+        assert accepted.json()['status'] == 'completed'
+        assert calls == [[1] * 7, [2] * 7]
+
+
+@pytest.mark.asyncio
 async def test_concurrent_sample_key_conflict_checks_the_winning_receipt(sampler_queue, monkeypatch):
     queue, calls = sampler_queue
     first_reads = 0

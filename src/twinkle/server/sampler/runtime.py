@@ -6,7 +6,7 @@ import asyncio
 from dataclasses import dataclass
 
 from twinkle.server.deployment import build_deployment_app
-from twinkle.server.exceptions import ResourceNotFoundError
+from twinkle.server.exceptions import InputTokensExceededError, ResourceNotFoundError
 from twinkle.server.lifecycle.proxy import ForwardedReply, ForwardedRequest
 from twinkle.server.task_queue.types import ExecutionScope
 
@@ -14,6 +14,15 @@ from twinkle.server.task_queue.types import ExecutionScope
 def request_execution_scope(request) -> ExecutionScope | None:
     """Internal ASGI metadata, absent for direct standalone endpoint calls."""
     return request.scope.get("state", {}).get("execution_scope")
+
+
+def validate_prompt_lengths(owner, lengths) -> None:
+    limit = getattr(owner, 'max_model_len', None)
+    if limit is not None:
+        longest = max(lengths, default=0)
+        if longest >= limit:
+            raise InputTokensExceededError(
+                f'Prompt has {longest} tokens. The model context of {limit} tokens must leave room for generation.')
 
 
 @dataclass

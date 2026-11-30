@@ -10,6 +10,9 @@ The worker setup hook (defect88) rides the same path and is guarded here against
 """
 from __future__ import annotations
 
+import os
+from unittest.mock import Mock
+
 import pytest
 
 from twinkle.server.config.env_propagation import (
@@ -48,6 +51,32 @@ def test_ray_runtime_env_seeds_workers_with_perf(monkeypatch):
     monkeypatch.setenv('TWINKLE_PERF', '1')
     runtime_env = build_ray_runtime_env()
     assert runtime_env.get('env_vars', {}).get('TWINKLE_PERF') == '1'
+
+
+def test_managed_replica_bootstrap_does_not_rewrite_process_environment(monkeypatch):
+    from twinkle import infra
+    from twinkle.infra._ray.ray_helper import RayHelper
+    from twinkle.server.resources.runtime import RayRuntime
+
+    monkeypatch.delenv('TWINKLE_SESSION_ID', raising=False)
+    runtime = RayRuntime('acceptance', allocation_timeout=1, shutdown_timeout=1)
+    env = runtime.deployment_options({}, 'training-a')['ray_actor_options']['runtime_env']['env_vars']
+    assert env['TWINKLE_SESSION_ID'] == 'training-a'
+    assert env['TWINKLE_RAY_NAMESPACE'] == 'acceptance'
+    assert env['TWINKLE_RAY_REGISTRY_NAME'] == 'training-a-registry'
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+
+    for attr in ('_mode', '_device_group', '_extra_torch_kwargs', '_lazy_collect', '_name', '_notifier'):
+        monkeypatch.setattr(infra, attr, getattr(infra, attr))
+    monkeypatch.setattr(RayHelper, 'initialize', Mock())
+    monkeypatch.setattr(infra._torch_setup, 'apply', infra._torch_setup.normalize)
+    putenv = Mock()
+    monkeypatch.setattr(os, 'putenv', putenv)
+
+    infra.initialize(mode='ray', groups=[])
+
+    putenv.assert_not_called()
 
 
 @pytest.mark.parametrize(('yaml_value', 'inherited', 'expected'), [

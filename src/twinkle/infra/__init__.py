@@ -111,7 +111,9 @@ def initialize(mode: Literal['local', 'ray'] = 'local',
     # inherit env, not this process's globals). In local/torchrun mode this process does the compute; in
     # ray mode the driver still runs its own light compute (e.g. collect), so both want it applied here.
     _extra_torch_kwargs = _torch_setup.apply(extra_torch_kwargs)
-    os.environ[_torch_setup.EXTRA_TORCH_KWARGS_ENV] = _torch_setup.to_env_value(_extra_torch_kwargs)
+    encoded = _torch_setup.to_env_value(_extra_torch_kwargs)
+    if os.environ.get(_torch_setup.EXTRA_TORCH_KWARGS_ENV) != encoded:
+        os.environ[_torch_setup.EXTRA_TORCH_KWARGS_ENV] = encoded
     if _mode == 'local':
         if groups is not None:
             _device_group = groups

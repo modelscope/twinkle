@@ -38,7 +38,7 @@ from twinkle.server.sampler.weights import is_full_checkpoint, resolve_sampler_w
 from twinkle.server.task_errors import task_error_payload
 from twinkle.server.telemetry.correlation import MODEL_ID
 from twinkle.server.telemetry.tracing import traced_operation
-from .runtime import request_execution_scope
+from .runtime import request_execution_scope, validate_prompt_lengths
 
 logger = logging.getLogger(__name__)
 
@@ -308,6 +308,8 @@ def _register_twinkle_sampler_routes(app: FastAPI, self_fn: Callable[[], Sampler
         if submission and await existing_sample(self.state, submission, token) is not None:
             return await self._peek_terminal(submission.request_id, fallback_status='pending')
 
+        prompt_lengths = [len(entry.input_ids or ()) for entry in body.inputs]
+        validate_prompt_lengths(self, prompt_lengths)
         training_id = None
         deployed_uri = None
         if body.adapter_uri:
@@ -349,13 +351,10 @@ def _register_twinkle_sampler_routes(app: FastAPI, self_fn: Callable[[], Sampler
                 samples=_to_sample_response_models(responses)
             ).model_dump()
 
-        # Calculate metrics for queue scheduling. The body is wire-validated, so the
-        # entries are models and ``input_ids`` is absent or a list of ints.
-        input_tokens = sum(len(getattr(entry, 'input_ids', None) or ()) for entry in body.inputs)
         return await self.submit_concurrent_and_peek(
             _task,
             token=token,
-            input_tokens=input_tokens,
+            input_tokens=sum(prompt_lengths),
             task_type='sample',
             execution_scope=request_execution_scope(request),
             training_id=training_id,
@@ -577,6 +576,7 @@ def _register_twinkle_sampler_routes(app: FastAPI, self_fn: Callable[[], Sampler
         generated, and this handler yields them to the HTTP response.
         """
         token = await self._on_request_start(request)
+        validate_prompt_lengths(self, (len(entry.input_ids or ()) for entry in body.inputs))
 
         adapter_name = body.adapter_name or ''
         full_adapter_name = resolve_twinkle_adapter_name(request, adapter_name) or ''

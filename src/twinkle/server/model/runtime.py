@@ -59,8 +59,6 @@ class TrainingRuntime:
 
         self._training_controller = ray.get_actor(context.controller_name, namespace=context.namespace)
         await self._training_controller.register_runtime.remote(context.instance_id, context.epoch, uuid.uuid4().hex)
-        os.environ["TWINKLE_RAY_REGISTRY_NAME"] = context.registry_name
-        os.environ["TWINKLE_RAY_NAMESPACE"] = context.namespace
         RayHelper.resource_manager = ResourceManager.from_allocation(self.device_group, placement_group, devices)
 
     async def training_request_start(self, request):
