@@ -18,6 +18,7 @@ from twinkle.protocol.types.training import (
 )
 from twinkle_client.exceptions import TwinkleHTTPError
 from twinkle_client.http import ClientContext, ClientTransport
+from twinkle_client.http.client import DEFAULT_TIMEOUT
 from twinkle_client.http.context import (
     TWINKLE_SERVER_TOKEN,
     TWINKLE_SERVER_URL,
@@ -416,21 +417,24 @@ class TwinkleClient:
         """
         return self.get_checkpoint_path(run_id, checkpoint_id).twinkle_path
 
-    def retrieve_task(self, request_id: str):
+    def retrieve_task(self, request_id: str, *, timeout: float = 2):
         """Retrieve a task envelope with a short, bounded wait for reconciliation."""
         from twinkle.protocol.types.lifecycle import TaskEnvelope
 
         response = self._transport.post(self._get_url('/retrieve_future'), json_data={'request_id': request_id},
-                                        timeout=2)
+                                        timeout=timeout)
         return TaskEnvelope.model_validate(response.json())
 
-    def delete_checkpoint(self, run_id: str, checkpoint_id: str) -> DeleteCheckpointResponse:
+    def delete_checkpoint(self, run_id: str, checkpoint_id: str, *, missing_ok: bool = False,
+                          timeout: float | None | object = DEFAULT_TIMEOUT) -> DeleteCheckpointResponse:
         """
         Delete a checkpoint.
 
         Args:
             run_id: The training run identifier.
             checkpoint_id: The checkpoint identifier.
+            missing_ok: Accept an absent checkpoint after the server verifies run ownership.
+            timeout: Optional HTTP timeout for the delete request.
 
         Returns:
             :class:`~twinkle.protocol.types.server.DeleteCheckpointResponse` indicating success.
@@ -439,9 +443,9 @@ class TwinkleClient:
             TwinkleHTTPError: If checkpoint not found or access denied.
         """
         url = self._get_url(f'/training_runs/{run_id}/checkpoints/{checkpoint_id}')
-        response = self._transport.delete(url)
-        data = response.json()
-        return DeleteCheckpointResponse(**data)
+        params = {'missing_ok': 'true'} if missing_ok else None
+        response = self._transport.delete(url, params=params, timeout=timeout)
+        return DeleteCheckpointResponse.model_validate(response.json())
 
     # ------------------------------------------------------------------
     # Weights Info

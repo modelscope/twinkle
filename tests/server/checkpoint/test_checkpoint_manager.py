@@ -442,3 +442,25 @@ async def test_delete_rejects_non_checkpoint_paths(manager):
     assert snapshot() == before
     assert manager.delete('run', 'weights/step') is True
     assert not (run_dir / 'weights/step').exists()
+
+
+@pytest.mark.asyncio
+async def test_delete_missing_ok_requires_an_owned_run_and_an_absent_path(manager):
+    from twinkle_server.exceptions import ResourceNotFoundError
+    from twinkle_server.gateway.use_cases import delete_checkpoint
+
+    run_id = 'run'
+    manager.training_run_manager.update(run_id, {'training_run_id': run_id, 'model_owner': 'test-token'})
+    await manager.save_sampler(run_id, 'saved', _writer('sample'))
+    key = 'sampler_weights/saved'
+
+    with pytest.raises(ResourceNotFoundError, match='access denied'):
+        delete_checkpoint('other-token', 'twinkle', run_id, key, missing_ok=True)
+    assert manager.get(run_id, key) is not None
+
+    assert delete_checkpoint('test-token', 'twinkle', run_id, key, missing_ok=True)
+    assert delete_checkpoint('test-token', 'twinkle', run_id, key, missing_ok=True)
+    assert not delete_checkpoint('test-token', 'twinkle', run_id, key)
+
+    manager.get_ckpt_dir(run_id, key).mkdir()
+    assert not delete_checkpoint('test-token', 'twinkle', run_id, key, missing_ok=True)
