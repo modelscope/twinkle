@@ -31,10 +31,20 @@ def construct_template(template_cls, *, _default_model_id=None, **kwargs):
         elif template_spec is not None:
             module, separator, name = template_cls.rpartition('.')
             if not separator:
-                raise ValueError(f'Template {template_cls!r} is not registered in this worker')
+                raise ValueError(
+                    f'Template {template_cls!r} is not registered in this worker: worker processes only '
+                    'know templates their setup hook registered. If it comes from an external package '
+                    '(e.g. swift.dev), set the model application env_vars '
+                    'TWINKLE_WORKER_SETUP_HOOK=<module>:<register-fn> and make that package importable '
+                    'on workers (PYTHONPATH is inherited through raylet).')
             template_cls = getattr(importlib.import_module(module), name)
         elif template_cls.isidentifier():
-            raise ValueError(f'Template {template_cls!r} is not registered in this worker')
+            raise ValueError(
+                f'Template {template_cls!r} is not registered in this worker: worker processes only know '
+                'templates their setup hook registered. If it comes from an external package (e.g. '
+                'swift.dev), set the model application env_vars '
+                'TWINKLE_WORKER_SETUP_HOOK=<module>:<register-fn> and make that package importable on '
+                'workers (PYTHONPATH is inherited through raylet).')
         else:
             template_cls = Plugin.load_plugin(template_cls, Template)
     if not isinstance(template_cls, type) or not issubclass(template_cls, Template):
