@@ -7,10 +7,8 @@ SP/CP strategy routes CP attention (``rp_world_size > 1``) through
 backend resolves ``_flash_attn_varlen_forward`` (zigzag_ring_attn.py:154-156) -- an entry NOT in
 ``MaxLogitsTracker._FLASH_ENTRIES``. Measured consequence on the installed FA2 build:
 
-  * the CP forward records NOTHING (``consume() is None``) -> the record oracle is a registered
-    product gap (xfail);
-  * the fail-loud half of the contract holds: ``MuonClip.step`` warns once that QK-Clip has no
-    measurement and does not clip (PASS).
+  * the CP forward records a bound (``_flash_attn_varlen_forward`` is a tracked entry);
+  * with a measurement in hand, ``MuonClip.step`` does not raise the no-measurement warning.
 
 The FA3 CP backend would hit the wrapped ``_flash_attn_forward`` (keyword scale), but FA3 is not
 installed here (find_spec None) -> that variant is BLOCKED, not measured.
@@ -82,8 +80,6 @@ def _cp_forward(rank, world_size, init_file, record):
 @requires_cuda
 @requires_nccl
 @pytest.mark.accel(2)
-@pytest.mark.xfail(reason='product gap: the FA2 CP/zigzag entry _flash_attn_varlen_forward is not '
-                   'wrapped by MaxLogitsTracker, so the CP path records no max-logit', strict=True)
 def test_cp_paths_record_max_logits(tmp_path):
     if torch.cuda.device_count() < 2:
         pytest.skip('requires 2 CUDA devices')
@@ -105,7 +101,10 @@ def _cp_worker_record(rank, world_size, init_file, record):
 @requires_cuda
 @requires_nccl
 @pytest.mark.accel(2)
-def test_muon_clip_warns_when_cp_records_nothing(tmp_path):
+def test_muon_clip_does_not_warn_once_the_cp_path_records(tmp_path):
+    """The other half of the contract: the no-measurement warning belongs to an unrecorded path
+    only. Reverse: drop ``_flash_attn_varlen_forward`` from ``_FLASH_ENTRIES`` -> the warning
+    returns and this fails."""
     if torch.cuda.device_count() < 2:
         pytest.skip('requires 2 CUDA devices')
     world_size = 2
@@ -113,8 +112,8 @@ def test_muon_clip_warns_when_cp_records_nothing(tmp_path):
     record = manager.dict()
     init_file = str(tmp_path / 'f16c-cp2-warn-init')
     mp.spawn(_cp_worker_warn, args=(world_size, init_file, record), nprocs=world_size, join=True)
-    assert record.get('warned') is True
-    assert record.get('warn_msg') is True, 'MuonClip did not emit the no-measurement warning'
+    assert record.get('warned') is not True, 'MuonClip warned of a missing measurement although the CP path recorded'
+    assert record.get('warn_msg') is not True
 
 
 def _cp_worker_warn(rank, world_size, init_file, record):
