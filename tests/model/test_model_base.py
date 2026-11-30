@@ -150,3 +150,28 @@ class TestShouldBindDeviceId:
         stub = types.SimpleNamespace(binds_device_id_to_process_group=lambda: binds)
         monkeypatch.setattr(twinkle.Platform, 'get_platform', lambda: stub)
         assert TrainableModel._should_bind_device_id_for_process_group(None, backend) is binds
+
+
+# ---------------------------------------------------------------------------
+# _collect_lend_headroom
+# ---------------------------------------------------------------------------
+
+class TestCollectLendHeadroom:
+    """A9: dispatch.py's callable-collector branch calls ``method(result, device_mesh=device_mesh)``
+    unconditionally, but ``_collect_lend_headroom(results)`` had no ``device_mesh`` parameter ->
+    TypeError on every ray-mode lend-headroom collection. Pin the keyword contract and the
+    min/None semantics through the real ``_collect_func`` entry point dispatch uses."""
+
+    def test_accepts_the_device_mesh_keyword_dispatch_passes(self):
+        from twinkle.model.base import _collect_lend_headroom
+        assert _collect_lend_headroom([3, 1, 2], device_mesh=None) == 1
+        assert _collect_lend_headroom([None, 1], device_mesh=None) is None
+        assert _collect_lend_headroom([], device_mesh=None) is None
+
+    def test_collects_through_the_dispatch_callable_branch(self):
+        from twinkle.infra.dispatch import _collect_func
+        from twinkle.model.base import _collect_lend_headroom
+        # The exact call shape of dispatch.py's callable branch: method(result, device_mesh=...).
+        assert _collect_func(_collect_lend_headroom, [4, 2, 7], device_mesh=None) == 2
+        assert _collect_func(_collect_lend_headroom, [4, None], device_mesh=None) is None
+        assert _collect_func(_collect_lend_headroom, [], device_mesh=None) is None

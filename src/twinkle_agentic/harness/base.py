@@ -53,6 +53,18 @@ class CliAgent(ABC):
     protocol: Literal['chat', 'responses'] = 'chat'
     timeout: float = 1800.0
 
+    def echo_fold(self, text: str) -> str:
+        """How the agent's echoed copy of a continued turn relates to the pieces we sent.
+
+        A chat-protocol agent concatenates the pieces of a length-continued turn into one
+        assistant message and sends it back. The default is the protocol's raw concatenation.
+        An agent that rewrites each stored message before sending (ms-agent strips its
+        boundary whitespace) overrides this with the same rewrite, so the rollout folds the
+        pieces exactly as the agent does and recognises the continuation instead of reading
+        a different string as a rewritten history.
+        """
+        return text
+
     def task(self, trajectory: Trajectory) -> str:
         """The text handed to the agent; defaults to :func:`default_task_text`."""
         return default_task_text(trajectory)

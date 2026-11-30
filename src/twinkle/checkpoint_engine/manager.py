@@ -20,6 +20,10 @@ logger = get_logger()
 CheckpointEngineMode = Literal['auto', 'naive', 'colocate', 'standalone']
 _VALID_MODES = {'auto', 'naive', 'colocate', 'standalone'}
 
+#: Default ``rpc_timeout`` of the ``full`` backend: one hour covers a multi-terabyte weight set
+#: over a slow link, while a peer stuck inside the sync collective still fails the driver's call.
+FULL_SYNC_RPC_TIMEOUT = 3600.0
+
 
 def _wait(result: Any) -> Any:
     """The value of a lazily collected call (its handle is called), or the value itself."""
@@ -59,8 +63,8 @@ class CheckpointEngineManager:
     * ``colocate`` connects Ray model and sampler actors sharing GPUs through CUDA IPC.
     * ``standalone`` connects disaggregated Ray actors through NCCL/HCCL.
 
-    ``auto`` resolves local objects to ``naive`` and Ray actor handlers to ``standalone``. It never
-    guesses ``colocate`` because actor placement cannot be inferred reliably from the driver.
+    ``auto`` uses ``naive`` only when both endpoints share the caller's direct-stream execution
+    context; otherwise it uses ``standalone``. ``colocate`` remains an explicit allocation choice.
 
     The manager owns the policy version: every completed :meth:`sync_weights` adds one, and
     :meth:`version` reads it without waiting for a sync in progress. Built with a ``remote_group``
@@ -110,6 +114,7 @@ class CheckpointEngineManager:
         channel: str = 'default',
         sleep_level: int = 0,
         offload_kwargs: Optional[Dict[str, Any]] = None,
+        rpc_timeout: Optional[float] = None,
     ) -> None:
         """
         Args:
@@ -123,18 +128,43 @@ class CheckpointEngineManager:
             sleep_level: Colocate only: the level the training loop sleeps the sampler at; 0 means it
                 never sleeps, so the sync wakes nothing.
             offload_kwargs: Colocate only: keyword arguments of ``model.offload_to_cpu`` after a sync.
+            rpc_timeout: Bound in seconds on every RPC of a sync entry (:meth:`sync_weights`,
+                :meth:`warm`, :meth:`sync_ema`, :meth:`close`), so a peer stuck inside a collective
+                raises here instead of blocking the driver forever. ``None`` takes the backend's own
+                default: ``delta_config.timeout_seconds`` for ``delta_sharded`` and
+                :data:`FULL_SYNC_RPC_TIMEOUT` for ``full``. A full transfer scales with the model
+                size, so a multi-terabyte weight set on a slow link may need a larger bound.
         """
         self.model = model
         self.sampler = sampler
         self.requested_mode = mode
-        self.mode = self._resolve_mode(mode, model, sampler)
+        model_capabilities = model.checkpoint_transfer_capabilities()
+        sampler_capabilities = sampler.checkpoint_transfer_capabilities()
+        self.mode = self._resolve_mode(mode, model_capabilities, sampler_capabilities)
+        if platform is None and self.mode != 'naive':
+            endpoints = (model_capabilities, sampler_capabilities)
+            capabilities = [_wait(item)
+                            for endpoint in endpoints
+                            for item in (endpoint if isinstance(endpoint, list) else [endpoint])]
+            devices = {item['device_type'] for item in capabilities}
+            if len(devices) != 1:
+                raise ValueError(f'Checkpoint endpoints require one compatible device platform, got {sorted(devices)}.')
+            platform = devices.pop()
         self.backend_cls = self.decide_backend_engine(platform, self.mode)
         if sync_backend not in ('full', 'delta_sharded'):
             raise ValueError(f'Unknown weight sync backend: {sync_backend}')
+        if rpc_timeout is not None and not 0 < rpc_timeout < float('inf'):
+            raise ValueError(f'checkpoint rpc_timeout must be finite and positive, got {rpc_timeout!r}')
         if sync_backend == 'delta_sharded' and self.mode != 'standalone':
             raise ValueError('delta_sharded requires standalone trainer and rollout actors')
         self.sync_backend = sync_backend
         self.delta_config = delta_config or DeltaSyncConfig()
+        self.rpc_timeout = rpc_timeout
+        if self.rpc_timeout is None:
+            # Every backend gets a bound: an unbounded full sync turns a peer stuck in a collective
+            # into a driver that never returns from the sync entry.
+            self.rpc_timeout = (self.delta_config.timeout_seconds
+                                if sync_backend == 'delta_sharded' else FULL_SYNC_RPC_TIMEOUT)
         self.delta_engine_cls = None
         self._delta_platform = None
         if sync_backend == 'delta_sharded':
@@ -173,7 +203,8 @@ class CheckpointEngineManager:
 
         if self.mode != 'naive':
             try:
-                self._members = self._activate_checkpoint_channel()
+                with self._rpc_timeouts():
+                    self._members = self._activate_checkpoint_channel()
             except BaseException:
                 try:
                     self._close_checkpoint_channel()
@@ -194,26 +225,29 @@ class CheckpointEngineManager:
     @staticmethod
     def _resolve_mode(
         mode: CheckpointEngineMode,
-        model: 'CheckpointEngineMixin',
-        sampler: 'CheckpointEngineMixin',
+        model_capabilities: Any,
+        sampler_capabilities: Any,
     ) -> Literal['naive', 'colocate', 'standalone']:
         if mode not in _VALID_MODES:
             valid = ', '.join(sorted(_VALID_MODES))
             raise ValueError(f'Unknown checkpoint engine mode {mode!r}; expected one of: {valid}.')
 
-        model_has_actors = bool(getattr(model, '_actors', None))
-        sampler_has_actors = bool(getattr(sampler, '_actors', None))
-        if model_has_actors != sampler_has_actors:
-            raise ValueError(
-                'CheckpointEngineManager requires model and sampler to use the same deployment shape: '
-                'both must be local objects or both must be Ray actor handlers.')
-
+        senders = model_capabilities if isinstance(model_capabilities, list) else [model_capabilities]
+        receivers = sampler_capabilities if isinstance(sampler_capabilities, list) else [sampler_capabilities]
+        if not senders or not receivers:
+            raise ValueError('Checkpoint synchronization requires at least one sender and receiver.')
+        # A lazy-collected capability answers with the plain dict ONLY when the call ran in
+        # THIS process; a remote endpoint answers with a pending handle. That shape -- chosen
+        # entirely by the infra transport, never by an identity embedded in the declaration --
+        # is the co-execution test: direct streaming needs both roles as local objects here,
+        # each declaring its half of the capability.
+        direct = (len(senders) == len(receivers) == 1
+                  and isinstance(senders[0], dict) and isinstance(receivers[0], dict)
+                  and bool(senders[0].get('direct_stream')) and bool(receivers[0].get('direct_stream')))
         if mode == 'auto':
-            return 'standalone' if model_has_actors else 'naive'
-        if mode == 'naive' and model_has_actors:
-            raise ValueError("mode='naive' requires local model and sampler objects without Ray actors.")
-        if mode in ('colocate', 'standalone') and not model_has_actors:
-            raise ValueError(f"mode={mode!r} requires model and sampler to be Ray actor handlers.")
+            return 'naive' if direct else 'standalone'
+        if mode == 'naive' and not direct:
+            raise ValueError("mode='naive' requires a shared direct-stream execution context.")
         return mode
 
     @staticmethod
@@ -261,7 +295,7 @@ class CheckpointEngineManager:
     @remote_function(collect='first', lazy_collect=False)
     def close(self) -> None:
         """Tear down this manager's channel; the next sync rebuilds it."""
-        with self._sync_lock:
+        with self._sync_lock, self._rpc_timeouts():
             if self.mode == 'naive' or self._members is None:
                 return
             try:
@@ -292,12 +326,11 @@ class CheckpointEngineManager:
                 synced incrementally.
                 Defaults to True.
         """
-        with self._sync_lock:
+        with self._sync_lock, self._rpc_timeouts():
             self._merge_and_sync = merge_and_sync
             if self.sync_backend == 'delta_sharded':
                 # The delta session holds and releases generation itself (begin/publish).
-                with self._delta_rpc_timeouts():
-                    self._sync_delta_weights(merge_and_sync)
+                self._sync_delta_weights(merge_and_sync)
             elif self.mode == 'colocate':
                 self._sync_colocate(merge_and_sync)
             else:
@@ -454,10 +487,10 @@ class CheckpointEngineManager:
         receiver_devices = [t['device_uuid'] for t in targets]
         if len(set(receiver_devices)) != len(receiver_devices):
             return False
-        return all(devices.count(d) == 1 for d in receiver_devices)
+        return bool(receiver_devices) and all(devices.count(d) == 1 for d in receiver_devices)
 
     def _warm_colocated_ipc(self, sub: Any, channel: str) -> bool:
-        """Warm colocated new replicas via direct IPC; return False to fall through to NCCL.
+        """Warm colocated new replicas via direct IPC; return False to use checkpoint-engine sync.
 
         Lend grows sampler replicas onto the trainer's GPUs while the trainer is offloaded
         (defect118). The NCCL checkpoint PG would assign trainer rank 0 and the new replica
@@ -471,10 +504,26 @@ class CheckpointEngineManager:
         replicas = sub.direct_weight_sync_metadata()
         devices = self.model.direct_weight_sync_device()
         if not self._is_colocated(replicas, devices):
+            # A partly colocated replica set cannot go through NCCL either: the checkpoint group
+            # would place a new worker on the trainer rank's CUDA device ("Duplicate GPU detected")
+            # and kill the actor. Refuse here with the reason, instead of letting it die there.
+            targets = [t for r in (replicas if isinstance(replicas, list) else [])
+                       for t in (r if isinstance(r, list) else [r])]
+            shared = sorted({t['device_uuid'] for t in targets if t is not None and t['device_uuid'] in devices})
+            if shared:
+                raise ValueError(
+                    f'The new sampler replicas mix layouts: {len(shared)} of their GPU(s) are also trainer '
+                    f'GPUs ({shared}), the rest are not. NCCL cannot carry a worker that shares a device with '
+                    'the trainer rank, and direct IPC needs every worker on a trainer GPU. Grow the sampler '
+                    'through colocated (lend) GPUs or through distinct (flex) GPUs in separate steps.')
             return False
         targets = [t for r in replicas for t in (r if isinstance(r, list) else [r])]
         self._ensure_model_keys()
-        steps = (False, True) if (not self._merge_and_sync and self.base_sync_done) else (False,)
+        if not self._merge_and_sync and self.base_sync_done:
+            steps = (False, True)
+        else:
+            # A merged publication after training must include the learned adapters.
+            steps = (self.base_sync_done and self._merge_and_sync,)
         for base_sync_done in steps:
             peft_config = self._adapter_config(base_sync_done, self._merge_and_sync)
             _together(
@@ -488,6 +537,22 @@ class CheckpointEngineManager:
         return True
 
     # ── New replicas ─────────────────────────────────────────────────────────
+
+    @remote_function(collect='first', lazy_collect=False)
+    def prepare_for_lending(self) -> None:
+        """Prepare merged publication while the trainer still owns its devices."""
+        with self._sync_lock, self._rpc_timeouts():
+            prepare = getattr(self.model, 'prepare_for_lending', None)
+            if self._merge_and_sync and prepare is not None:
+                prepare()
+
+    @remote_function(collect='first', lazy_collect=False)
+    def restore_after_lending(self) -> None:
+        """Undo publication preparation after the trainer has reloaded its parameters."""
+        with self._sync_lock, self._rpc_timeouts():
+            restore = getattr(self.model, 'restore_after_lending', None)
+            if restore is not None:
+                restore()
 
     @remote_function(collect='first', lazy_collect=False)
     def warm(self, sub) -> None:
@@ -506,14 +571,16 @@ class CheckpointEngineManager:
                 f'warm needs mode="standalone" with sync_backend="full" (got mode={self.mode!r}, '
                 f'sync_backend={self.sync_backend!r}): colocated replicas share the trainer\'s devices '
                 'and the delta session has a fixed replica set.')
-        with self._sync_lock:
+        with self._sync_lock, self._rpc_timeouts(sub):
             channel = f'{self.channel}-warm-{uuid.uuid4().hex[:8]}'
             if self._warm_colocated_ipc(sub, channel):
                 return
             try:
                 count = len(self._activate_checkpoint_channel(sub, channel))
+                # A merged publication must include learned adapters, not just the initial base.
+                base_sync_done = self.base_sync_done and self._merge_and_sync
+                self._transfer(sub, count, self._merge_and_sync, base_sync_done)
                 # LoRA-only syncs need the base first, then the current adapter on top of it.
-                self._transfer(sub, count, self._merge_and_sync, False)
                 if not self._merge_and_sync and self.base_sync_done:
                     self._transfer(sub, count, self._merge_and_sync, True)
             finally:
@@ -614,18 +681,29 @@ class CheckpointEngineManager:
     @remote_function(collect='first', lazy_collect=False)
     def close_sync_session(self):
         """Release delta snapshots and communicators; keep rollout paused until a new full seed."""
-        with self._sync_lock:
+        with self._sync_lock, self._rpc_timeouts():
             if self.sync_backend == 'delta_sharded':
-                with self._delta_rpc_timeouts():
-                    self._close_delta_session()
+                self._close_delta_session()
 
     @contextmanager
-    def _delta_rpc_timeouts(self):
+    def _rpc_timeouts(self, *others: Any):
+        """Bound every ``ray.get`` of a sync entry on both proxies (and ``others``) for its duration.
+
+        A peer stuck inside a collective (alive, so Ray raises no actor error) otherwise blocks
+        the driver forever inside ``_sync_lock``, and every later sync queues behind it. The
+        bound is written on the proxies' RPC attribute only: the dispatch layer resolves actor
+        creation from its own attribute, so this cannot cut a creation short. The proxies are
+        this manager's own and the entry holds ``_sync_lock``, so no other sync runs under the
+        narrowed bound.
+        """
+        if self.rpc_timeout is None or self.mode == 'naive':
+            yield
+            return
         missing = object()
-        previous = [(actor, getattr(actor, '_ray_get_timeout', missing)) for actor in (self.model, self.sampler)]
+        previous = [(actor, getattr(actor, '_ray_get_timeout', missing)) for actor in (self.model, self.sampler, *others)]
         try:
             for actor, _ in previous:
-                actor._ray_get_timeout = self.delta_config.timeout_seconds
+                actor._ray_get_timeout = self.rpc_timeout
             yield
         finally:
             for actor, timeout in previous:
@@ -742,7 +820,7 @@ class CheckpointEngineManager:
             alpha: EMA decay factor.  ``ref = alpha * ref + (1 - alpha) * policy``.
                    Closer to 1 means slower tracking.
         """
-        with self._sync_lock:
+        with self._sync_lock, self._rpc_timeouts():
             if self.mode == 'naive':
                 self._sync_ema_naive(alpha)
                 return
@@ -778,15 +856,14 @@ class CheckpointEngineManager:
             self.sampler.finalize_checkpoint_engine()
 
     def _sync_ema_naive(self, alpha: float):
-        """In-process EMA: iterate policy's local params and blend into reference's."""
+        """In-process EMA: blend policy's live local parameters into the reference's live ones.
+
+        The policy is read in the reference's key space (``_get_local_ema_source_state``): a PEFT policy
+        arrives with its adapters folded and canonical names, so ``ref_state[name]`` is always found.
+        """
         import torch
-        policy_state = dict(self.model._get_local_state_dict())
+        policy_state = dict(self.model._get_local_ema_source_state())
         ref_state = dict(self.sampler._get_local_state_dict())
         with torch.no_grad():
             for name, policy_param in policy_state.items():
-                ref_param = ref_state[name]
-                # A local pair may straddle devices (a policy on the GPU, a frozen
-                # reference kept on CPU): blend on the reference's device. A
-                # same-device pair pays only a no-op ``to``.
-                policy_data = policy_param.data.to(ref_param.device)
-                ref_param.data.mul_(alpha).add_(policy_data, alpha=1.0 - alpha)
+                CheckpointEngineMixin.blend_ema(ref_state[name], policy_param.data, alpha)

@@ -22,10 +22,14 @@ class OPOAdvantage(Advantage):
     shape ``[N]`` with the number of valid tokens per sample.
     """
 
-    @remote_function(execute='first', collect='first', stash=(0,))
+    @remote_function(execute='first', collect='first', lazy_collect=False, stash=(0,))
     def __call__(self, trajs, **kwargs):
         """Trajectories and forward lanes in, training-target columns out -- see :class:`Advantage`."""
         return self._call(trajs, **kwargs)
+
+    def _probe_inputs(self, traj, score) -> dict:
+        """OPO weights the group baseline by response length: record it beside the score row."""
+        return {**super()._probe_inputs(traj, score), 'response_length': len(traj.get('response_token_ids') or [])}
 
     def _per_sequence(self,
                       rewards: Union['torch.Tensor', List[float]],

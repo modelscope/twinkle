@@ -375,11 +375,16 @@ class XCCLCheckpointEngine(NCCLCheckpointEngine):
         logger.info(f'init_process_group: rank={self.rank}, world_size={self.world_size}')
 
     def finalize(self):
-        """Tear down relay sockets before the base cleanup."""
-        if self._relay is not None:
-            self._relay.close()
-            self._relay = None
+        """Tear down the relay before the base cleanup, under the base's reuse contract.
+
+        ``rebuild_group=False`` keeps the channel alive for the next sync, and in relay mode
+        the channel IS the relay (``_pg``): closing its sockets here left every later sync
+        broadcasting through a closed relay. The relay is torn down only with the group.
+        """
         if self.rebuild_group:
+            if self._relay is not None:
+                self._relay.close()
+                self._relay = None
             self._pg = None
             self._store = None
         super().finalize()

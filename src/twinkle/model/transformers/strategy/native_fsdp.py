@@ -8,8 +8,9 @@ from torch.distributed.device_mesh import DeviceMesh as TorchDeviceMesh
 from torch.distributed.fsdp import FSDPModule, fully_shard
 from typing import TYPE_CHECKING, Any, Dict, List, Literal, Mapping, Optional, Set
 
-from twinkle.model.state_dict_utils import collect_local_state, is_lora_state_key, is_saveable_adapter_key
+from twinkle.model.state_dict_utils import collect_local_state, is_lora_state_key, key_belongs_to_adapter
 from twinkle.utils import DeviceMesh, Platform, get_logger, torch_util
+from twinkle.utils.framework import Torch
 from twinkle.utils.torch_utils import clone_state_dict_to_cpu
 from .base import TransformerStrategyBase
 from .base import fsdp_pretrained_load_context
@@ -370,14 +371,12 @@ class NativeFSDPStrategy(TransformerStrategyBase):
         return ep_clip_kwargs
 
     def adjust_optimizer_kwargs(self, optimizer_cls, kwargs: Dict[str, Any]) -> Dict[str, Any]:
-        """Adjust optimizer kwargs for EP compatibility (e.g. disable foreach for Adam)."""
+        """Disable default foreach updates for mixed FSDP DTensors and local EP tensors."""
         if not self.enable_ep or 'foreach' in kwargs:
             return kwargs
-        from torch.optim import Adam, AdamW
-        is_adam_family = (
-            optimizer_cls in ('AdamW', 'Adam')
-            or (isinstance(optimizer_cls, type) and issubclass(optimizer_cls, (AdamW, Adam))))
-        if is_adam_family:
+        from torch.optim import SGD, Adam, AdamW
+        if (optimizer_cls in ('AdamW', 'Adam', 'SGD')
+                or (isinstance(optimizer_cls, type) and issubclass(optimizer_cls, (AdamW, Adam, SGD)))):
             kwargs['foreach'] = False
         return kwargs
 
@@ -437,8 +436,7 @@ class NativeFSDPStrategy(TransformerStrategyBase):
             move_grads(module, device)
         if moved_optimizer and optimizer is not None:
             move_optimizer_state(optimizer, device)
-        if torch.cuda.is_available():
-            torch.cuda.synchronize()
+        Torch.synchronize()
         clear_offload_record(self)
 
     def _ep_gather_context(self):
@@ -491,8 +489,12 @@ class NativeFSDPStrategy(TransformerStrategyBase):
         if self.device_mesh is not None:
             from torch.distributed.checkpoint.state_dict import StateDictOptions, set_model_state_dict
 
+            from twinkle.model.host_embedding import HostEmbedding
             from twinkle.model.state_dict_utils import with_tied_weight_aliases
-            aligned = with_tied_weight_aliases(self.unwrap_model(model), state_dict)
+
+            unwrapped = self.unwrap_model(model)
+            device_state = HostEmbedding.load_host_state(unwrapped, state_dict)
+            aligned = with_tied_weight_aliases(unwrapped, device_state)
             self._probe_load_precision(model, state_dict, after=False)
             set_model_state_dict(
                 model,
@@ -511,10 +513,9 @@ class NativeFSDPStrategy(TransformerStrategyBase):
 
         ep_group, ep_world_size = self._ep_gather_context()
         ep_expert_names = _detect_ep_expert_names(unwrapped) if ep_world_size > 1 else set()
-        adapter_suffix = f'.{adapter_name}.'
 
         for name, tensor in collect_local_state(unwrapped, include_buffers=True).items():
-            if not is_saveable_adapter_key(name) or adapter_suffix not in name:
+            if not key_belongs_to_adapter(name, adapter_name):
                 continue
 
             local_full = torch_util.to_local_tensor(tensor)

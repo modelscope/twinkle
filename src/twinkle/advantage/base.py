@@ -12,6 +12,7 @@ returns ``(updated_trajs, summary)`` like every trajectory transform. Each CONCR
 carries ``@remote_class`` itself: the worker's class identity is the decorated class, so an
 undecorated base keeps the math constructible and runnable wherever it is called.
 """
+import logging
 import math
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -22,7 +23,12 @@ from twinkle.metric import RolloutCorrection
 from twinkle.reward import RewardShape
 from twinkle.utils import KLEstimator
 
+from .probe import record_probe
 from .teacher_signal import TeacherReweight
+
+# stdlib logger: twinkle's get_logger() is master-only by default, and this module also runs inside
+# the ray reward / advantage actors, where its warnings would be dropped.
+logger = logging.getLogger(__name__)
 
 
 def weighted_score(values: Optional[Sequence[Any]], weights: Optional[Sequence[float]]) -> float:
@@ -159,105 +165,6 @@ def _combine_lanes(signals: Sequence[Any], weights: Optional[Sequence[float]] = 
             row.append(_blend(present, mode) if present else 0.0)
         out.append(row)
     return out
-
-
-def _record_advantage_probe(global_step: int, trajs: List[Trajectory], scores: List[Dict[str, Any]],
-                            new_trajs: List[Trajectory]) -> None:
-    """Append one row per trajectory carrying the scores it was estimated from and the targets it got.
-
-    Set ``TWINKLE_ADVANTAGE_PROBE`` to a directory to enable it. The bad-score contract is per row --
-    an unscored member must land at exactly zero advantage while the group statistics stay computed
-    over the scored members only -- and the run's printed ``adv=``/``zero_adv=`` are batch aggregates
-    that a polluted group mean can still reproduce. Pairing each row's landed target against its own
-    score row is what distinguishes those two cases.
-
-    Only the columns the estimator ADDED are recorded, so the probe reports the training targets
-    rather than echoing the whole trajectory. A token-level target is summarized by its length, sum
-    and largest absolute element: a per-token list would spend the file on one row, and the sum alone
-    cannot prove a row is all zeros (equal positive and negative entries cancel), which is exactly
-    what the unscored-row contract asserts.
-
-    Set ``TWINKLE_ADVANTAGE_TOKEN_PROBE`` to a second directory to ALSO record the raw per-token
-    advantages / returns / old_values there. A numeric oracle for a token-level estimator (rebuilding
-    the GAE recursion) needs every element, which the summaries above deliberately do not carry.
-    """
-    import json
-    import os
-
-    root = os.environ.get('TWINKLE_ADVANTAGE_PROBE')
-    if not root:
-        return
-    token_root = os.environ.get('TWINKLE_ADVANTAGE_TOKEN_PROBE')
-    if token_root:
-        os.makedirs(token_root, exist_ok=True)
-    from twinkle.data_format import ground_truth
-    os.makedirs(root, exist_ok=True)
-    path = os.path.join(root, f'advantage.{os.getpid()}.jsonl')
-    with open(path, 'a', encoding='utf-8') as handle:
-        for index, (before, after) in enumerate(zip(trajs, new_trajs)):
-            added = {}
-            for field, value in after.items():
-                if field in before:
-                    continue
-                if isinstance(value, torch.Tensor):
-                    added[field] = {'len': value.numel(), 'sum': float(value.sum()),
-                                    'absmax': float(value.abs().max()) if value.numel() else 0.0}
-                elif isinstance(value, (list, tuple)):
-                    added[field] = {'len': len(value), 'sum': float(sum(value)),
-                                    'absmax': max((abs(v) for v in value), default=0.0)}
-                else:
-                    added[field] = value
-            src_idx = ground_truth(before, 'src_idx')
-            if src_idx is None:
-                src_idx = before.get('src_idx')
-            handle.write(json.dumps({
-                'global_step': global_step,
-                'row': index,
-                'episode_id': before.get('episode_id'),
-                'src_idx': src_idx,
-                'orm': (scores[index].get('rewards') or {}).get('orm') or {},
-                # The estimator's own inputs, recorded raw so a reader can rebuild its baseline
-                # independently: opo weights the group baseline by response length, remax subtracts
-                # a per-sample greedy baseline. Without these two columns the probe can only assert
-                # that an unscored row landed at zero, not that the SCORED rows beside it were left
-                # unpolluted -- which is the half of the contract those two estimators need checked.
-                'response_length': len(before.get('response_token_ids') or []),
-                'baseline_raw': (scores[index].get('rewards') or {}).get('baseline') or {},
-                # The PRM lane's own inputs: each segment's end turn and every scorer's raw segment
-                # score. Without them a reader can only assert that an unscored row landed at zero,
-                # not rebuild mix*process + (1-mix)*orm for the scored rows beside it.
-                'prm_segments': scores[index].get('prm_segments'),
-                # The turn boundaries the PRM broadcast fills against. Without them a reader can
-                # see each segment's score but cannot check it landed on the turns that segment
-                # closed -- which is the whole multi-segment contract, as opposed to the
-                # single-segment case where every token trivially belongs to the one segment.
-                'turn_spans': [list(span) for span in turn_token_spans(before)],
-                # Which regeneration attempt this row's group was admitted on. dynamic_sample's
-                # contract is that a group whose spread comes only from failed scorers is resampled,
-                # not kept; the attempt index is what tells a resampled-then-exhausted group from one
-                # the admission kept outright, which a reward column alone cannot distinguish.
-                'group_attempt': before.get('group_attempt'),
-                'group_key': before.get('group_key'),
-                'turns': before.get('turns'),
-                'targets': added,
-            }, default=str) + '\n')
-            if token_root:
-                # The summary above cannot support a numeric oracle for a token-level estimator:
-                # rebuilding GAE needs every critic value and every advantage, not their sums. Kept
-                # behind its own gate and in its own directory so the default probe stays small and
-                # the existing summary judges are unaffected.
-                tokens = {key: list(after[key]) for key in ('advantages', 'returns', 'old_values')
-                          if isinstance(after.get(key), (list, tuple))}
-                if tokens:
-                    with open(os.path.join(token_root, f'tokens.{os.getpid()}.jsonl'),
-                              'a', encoding='utf-8') as th:
-                        th.write(json.dumps({
-                            'global_step': global_step, 'row': index,
-                            'episode_id': before.get('episode_id'),
-                            'orm': (scores[index].get('rewards') or {}).get('orm') or {},
-                            'response_length': len(before.get('response_token_ids') or []),
-                            'tokens': tokens,
-                        }, default=str) + '\n')
 
 
 class Advantage:
@@ -422,7 +329,7 @@ class Advantage:
         self._teacher = TeacherReweight()
         self._correction = RolloutCorrection()
 
-    def _call(self, trajs: List[Trajectory], *, scores: List[Dict[str, Any]],
+    def _call(self, trajs: List[Trajectory], *, scores: Optional[List[Dict[str, Any]]] = None,
               ref_out: Optional[ModelOutput] = None,
               teacher_out: Optional[ModelOutput] = None, old_out: Optional[ModelOutput] = None,
               value_out: Optional[ModelOutput] = None,
@@ -443,6 +350,10 @@ class Advantage:
         """
         if not trajs:
             raise ValueError('advantage received an empty batch.')
+        if scores is None:
+            from twinkle.processor.trajectory import TrajectoryUpdate
+
+            scores = TrajectoryUpdate.score_rows(trajs)
         if len(scores) != len(trajs):
             raise ValueError(f'scores carries {len(scores)} rows for {len(trajs)} trajectories; the driver '
                              'hands out exactly one score entry per trajectory.')
@@ -461,8 +372,36 @@ class Advantage:
             rollout_logps.append(lane)
         result = self._estimate(trajs, rollout_logps, scores, ref_out=ref_out, teacher_out=teacher_out,
                                 old_out=old_out, value_out=value_out, global_step=global_step)
-        _record_advantage_probe(global_step, trajs, scores, result[0])
+        record_probe(self, global_step, trajs, scores, result[0])
         return result
+
+    def _probe_inputs(self, traj: Trajectory, score: Dict[str, Any]) -> Dict[str, Any]:
+        """The inputs this estimator read for ``traj``, recorded raw by :func:`twinkle.advantage.probe.record_probe`.
+
+        A reader rebuilds the baseline independently only from what the formula consumed. This base
+        names what its own shared flow reads for the row; a subclass adds what only its formula does
+        (opo the response length, remax the greedy baseline), so a column never describes an input
+        the estimator did not use.
+        """
+        inputs: Dict[str, Any] = {
+            # Which regeneration attempt this row's group was admitted on. dynamic_sample's
+            # contract is that a group whose spread comes only from failed scorers is resampled,
+            # not kept; the attempt index is what tells a resampled-then-exhausted group from one
+            # the admission kept outright, which a reward column alone cannot distinguish.
+            'group_attempt': traj.get('group_attempt'),
+            # An episode delivered as several rows is folded to one unit of estimation; the group and
+            # the turn count identify which rows were folded together.
+            'group_key': traj.get('group_key'),
+            'turns': traj.get('turns'),
+        }
+        if self.use_prm:
+            # Each segment's end turn and every scorer's raw segment score, beside the turn
+            # boundaries the PRM broadcast fills against: without them a reader can see each
+            # segment's score but neither rebuild mix*process + (1-mix)*orm for the scored rows nor
+            # check a score landed on the turns its segment closed.
+            inputs['prm_segments'] = score.get('prm_segments')
+            inputs['turn_spans'] = [list(span) for span in turn_token_spans(traj)]
+        return inputs
 
     def _estimate(self, trajs: List[Trajectory], rollout_logps: List[List[float]],
                   scores: List[Dict[str, Any]], *,
@@ -818,10 +757,12 @@ class Advantage:
         keys = [key for key in ('env', 'check')
                 if any((traj.get('rewards') or {}).get(key) is not None for traj in trajs)]
         if not keys and self.env_reward_weight not in (1.0, 0.0):
-            raise ValueError(
-                f'{type(self).__name__} reads env_reward_weight only when a trajectory carries '
-                "rewards.env (the episode's env session reward) or rewards.check (terminal checks); "
-                'no row of this batch does. Wire an env / checks column or drop the knob.')
+            # The config-level form of this (the weight set with no sandbox env wired) is refused at
+            # startup; what is left is content-dependent -- an env batch whose rows carried no env /
+            # check score -- so it is reported, not raised: a batch must not die over it.
+            logger.warning(
+                '%s reads env_reward_weight only when a trajectory carries rewards.env or '
+                'rewards.check; no row of this batch does, so the weight went unread.', type(self).__name__)
         rows = [[(traj.get('rewards') or {}).get(key) for key in keys] for traj in trajs]
         return keys, rows
 

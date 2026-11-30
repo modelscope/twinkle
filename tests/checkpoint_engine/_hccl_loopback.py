@@ -10,14 +10,19 @@ are stand-ins.
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import hmac
 import multiprocessing as mp
 import os
 import queue as queue_mod
+import pickle
 import random
 import time
 import traceback
 from datetime import timedelta
 from types import SimpleNamespace
+
+from twinkle.checkpoint_engine.zmq_auth import _HMAC_SIZE
 
 import torch
 
@@ -182,7 +187,7 @@ def trainer_main(cfg, ep_qs, res_q, done_evs):
             builds_before = len(build_log)
             for _ in range(cfg['n_recv']):
                 ep_qs[s].put(dict(zmq_ip=md.zmq_ip, zmq_port=md.zmq_port, dist_ip=md.dist_ip,
-                                  dist_port=md.dist_port, world_size=world_size))
+                                  dist_port=md.dist_port, world_size=world_size, auth_key=md.auth_key))
             eng.init_process_group(0, world_size, md)
             assert eng._comm is None  # lazy: nothing built before the first publish
             train = FakeTrainingEngine(init_state, rounds)
@@ -202,18 +207,28 @@ def trainer_main(cfg, ep_qs, res_q, done_evs):
 
 # --------------------------------------------------------------------------- receiver child
 class RecordingSub:
+    """Counts the manifests the session receives without changing the wire (HMAC || pickle)."""
 
-    def __init__(self, sub):
+    def __init__(self, sub, auth_key):
         self.sub = sub
+        self.auth_key = auth_key
         self.metas: list = []
 
     def recv_string(self):
         return self.sub.recv_string()
 
-    def recv_pyobj(self):
-        meta = self.sub.recv_pyobj()
-        self.metas.append(meta)
-        return meta
+    def recv(self, copy=True, track=False):
+        frames = self.sub.recv_multipart(copy=copy, track=track)
+        assert len(frames) == 1, len(frames)
+        frame = frames[0]
+        if self.auth_key:
+            payload = frame[_HMAC_SIZE:]
+            digest = hmac.new(self.auth_key.encode(), payload, hashlib.sha256).digest()
+            assert hmac.compare_digest(frame[:_HMAC_SIZE], digest), 'manifest signature mismatch'
+            self.metas.append(pickle.loads(payload))
+        else:
+            self.metas.append(pickle.loads(frame))
+        return frame
 
 
 def apply_flush(state, named):
@@ -252,13 +267,14 @@ def receiver_main(cfg, ep_q, res_q):
             time.sleep(cfg['sub_after_join'])  # ... the wrong order, made deterministic
             sub = connect_subscriber(ep['zmq_ip'], ep['zmq_port'], 'bucket_metadata')
         sub.setsockopt(zmq.RCVTIMEO, cfg.get('pump_timeout_ms', 20000))
-        rsub = RecordingSub(sub)
+        rsub = RecordingSub(sub, ep['auth_key'])
         state: dict = {}
         for r in range(cfg['n_rounds']):
             del rsub.metas[:]
             err = None
             try:
-                enc = pump_hccl_delta_session(rsub, comm, device, lambda named: apply_flush(state, named))
+                enc = pump_hccl_delta_session(rsub, comm, device, lambda named: apply_flush(state, named),
+                                                auth_key=ep['auth_key'])
             except Exception as e:  # reported, then this receiver stops
                 enc, err = None, (type(e).__name__, str(e))
             res_q.put(('recv_round', s, rank, r, dict(state=state_to_bytes(state), metas=list(rsub.metas),

@@ -171,14 +171,27 @@ class TestQKClip:
         optimizer.step(max_logits=50.0)
         assert torch.allclose(model.q_proj.weight, before)
 
-    def test_no_clip_without_a_measurement(self):
+    def test_no_clip_without_a_measurement_warns_once(self, monkeypatch):
+        """T12-1: QK-Clip on but nothing recorded means the attention implementation is one the tracker does
+        not wrap. Clipping silently never is a dead knob; it now warns once per process.
+
+        Kills: the warning dropped (a configured clip that cannot trigger, with nothing on the console).
+        Reverse: delete the warning in ``MuonClip.step`` -> ``warnings == []``.
+        """
+        import twinkle.module.optimizer.muon.muon_clip as muon_clip
+
+        warnings = []
+        monkeypatch.setattr(muon_clip.logger, 'warning', lambda msg, *a, **k: warnings.append(msg))
         torch.manual_seed(0)
         model = Tiny()
         optimizer = frozen_optimizer(model, MuonConfig(qk_clip_tau=100.0))
         MaxLogitsTracker.consume()
         before = model.q_proj.weight.detach().clone()
         optimizer.step()
-        assert torch.allclose(model.q_proj.weight, before)
+        assert torch.allclose(model.q_proj.weight, before)  # no measurement -> no clip
+        assert len(warnings) == 1 and 'no attention logit was recorded' in warnings[0]
+        optimizer.step()
+        assert len(warnings) == 1  # once per process, not once per step
 
     def test_disabled_clip_leaves_attention_untouched(self, monkeypatch):
         """`install` patches globally and permanently, so assert on the decision, not on the patch state."""
@@ -225,6 +238,30 @@ class TestMaxLogitsTracker:
         MaxLogitsTracker._update(torch.tensor(9.0))
         MaxLogitsTracker._update(torch.tensor(1.0))
         assert float(MaxLogitsTracker.consume()) == 9.0
+
+    def test_eager_records_exact_max_logit(self):
+        """T12-1: eager attention records the score itself, so the value is exact, not a bound.
+
+        q = k = 3 * ones(4), scale 1: every logit is 3 * 3 * 4 = 36.
+        Kills: a wrapped softmax that no longer captures 4-D scores reduced on the last axis.
+        """
+        MaxLogitsTracker.install()
+        MaxLogitsTracker.consume()
+        q = k = 3.0 * torch.ones(1, 1, 1, 4)
+        torch.softmax(q @ k.transpose(-1, -2), dim=-1)
+        assert float(MaxLogitsTracker.consume()) == 36.0
+
+    def test_sdpa_records_hand_computed_bound(self):
+        """T12-1: SDPA keeps its scores internal, so the record is ``max||q|| * max||k|| * scale``:
+        6 * 6 * 1 = 36 for q = k = 3 * ones(4) at scale 1.
+
+        Kills: the bound formula drifting (a per-head norm, a missing scale). Reverse: drop ``scale`` -> 9.0.
+        """
+        MaxLogitsTracker.install()
+        MaxLogitsTracker.consume()
+        q = k = v = 3.0 * torch.ones(1, 1, 1, 4)
+        torch.nn.functional.scaled_dot_product_attention(q, k, v, scale=1.0)
+        assert float(MaxLogitsTracker.consume()) == pytest.approx(36.0)
 
 
 class TestTraining:

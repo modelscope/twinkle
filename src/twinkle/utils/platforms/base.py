@@ -2,7 +2,7 @@
 import os
 import shutil
 from abc import ABC
-from typing import Any, Dict, List, Tuple, Type
+from typing import Any, Dict, List, Optional, Tuple, Type
 
 
 class Platform(ABC):
@@ -332,3 +332,62 @@ class Platform(ABC):
         if state is None:
             return
         Platform.get_platform(platform).set_device_rng_state(state)
+
+    @staticmethod
+    def get_device_rng_state_all(platform: str = None):
+        """Return the RNG state of EVERY visible device (e.g. ``torch.cuda.get_rng_state_all()``).
+
+        ``torch.manual_seed`` is process-global and reseeds every device, so a caller that
+        reseeds temporarily (a seeded generate) must snapshot/restore all devices -- not just
+        the current one. Distinct from ``get_device_rng_state`` (current device only), which
+        is the correct per-rank semantics for Megatron checkpoint save/restore. Returns
+        ``None`` when no accelerator is available.
+        """
+        return Platform.get_platform(platform).get_device_rng_state_all()
+
+    @staticmethod
+    def set_device_rng_state_all(states, *, platform: str = None) -> None:
+        """Restore every visible device's RNG state.
+
+        No-op when ``states`` is ``None`` (no accelerator was available at snapshot time).
+        """
+        if states is None:
+            return
+        Platform.get_platform(platform).set_device_rng_state_all(states)
+
+    @staticmethod
+    def mem_get_info(platform: str = None) -> Optional[Tuple[int, int]]:
+        """``(free_bytes, total_bytes)`` of this process's current device.
+
+        Read after the caching allocator gave its unused blocks back, the free figure is what a
+        process colocated on this device can still allocate. ``None`` when the platform has no
+        accelerator or its device namespace exposes no ``mem_get_info`` -- unknown, never zero,
+        so a caller planning a budget skips it instead of refusing everything.
+        """
+        module = Platform.get_platform(platform).device_module()
+        query = getattr(module, 'mem_get_info', None)
+        if query is None:
+            return None
+        free, total = query()
+        return int(free), int(total)
+
+    @staticmethod
+    def is_out_of_memory(exc: Optional[BaseException]) -> bool:
+        """Whether ``exc``, or anything in its ``__cause__`` / ``__context__`` chain, is this
+        platform's device out-of-memory error.
+
+        Every accelerator reports it as an ``*OutOfMemoryError`` class or an "... out of memory"
+        runtime message (CUDA, NPU HBM, MACA, XPU alike), and ray flattens the worker's exception
+        into a ``RayTaskError`` that keeps only the text -- so this classifies by name and message
+        and imports no device framework.
+        """
+        seen: set = set()
+        cur = exc
+        while cur is not None and id(cur) not in seen:
+            seen.add(id(cur))
+            if 'outofmemoryerror' in type(cur).__name__.lower():
+                return True
+            if 'out of memory' in str(cur).lower():
+                return True
+            cur = cur.__cause__ or cur.__context__
+        return False

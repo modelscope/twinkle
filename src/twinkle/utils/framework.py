@@ -37,19 +37,28 @@ class Framework(ABC):
         Torch.seed_everything(int(seed), full_determinism)
 
     @staticmethod
-    def gather_object(object: Any, device_mesh: DeviceMesh, process_group=None):
+    def all_gather_object(object: Any, device_mesh: Optional[DeviceMesh] = None, process_group=None) -> list:
+        """``object`` from every rank, one entry per rank (a single-process run answers ``[object]``).
+
+        The ONE object collective callers use: it resolves the platform's group (platforms whose device
+        backend cannot carry Python objects, e.g. HCCL, answer with a Gloo group; None keeps the caller's
+        group), so no caller reaches for a bare ``dist.all_gather_object`` and silently loses that.
+        """
         import torch.distributed as dist
-        output_objects = [object]
-        group_size = 1
-        if dist.is_available() and dist.is_initialized():
-            # Platforms whose device backend cannot carry object collectives (e.g.
-            # HCCL) answer with a Gloo group; None keeps the caller's group.
-            process_group = Platform.get_platform().resolve_object_collective_group(
-                device_mesh) or process_group
-            group_size = dist.get_world_size(group=process_group)
-        if group_size > 1:
-            output_objects = [None for _ in range(group_size)]
-            dist.all_gather_object(output_objects, object, group=process_group)
+        if not (dist.is_available() and dist.is_initialized()):
+            return [object]
+        process_group = Platform.get_platform().resolve_object_collective_group(device_mesh) or process_group
+        output_objects = [None for _ in range(dist.get_world_size(group=process_group))]
+        dist.all_gather_object(output_objects, object, group=process_group)
+        return output_objects
+
+    @staticmethod
+    def gather_object(object: Any, device_mesh: DeviceMesh, process_group=None):
+        """Every rank's ``object``, nested lists/tuples flattened into one list; ``None`` entries dropped.
+
+        Built on :meth:`all_gather_object`; callers that need the per-rank shape (an ``(error, value)``
+        pair per rank, a ``None`` that means "unknown") read that one instead."""
+        output_objects = Framework.all_gather_object(object, device_mesh, process_group)
         _x = []
         for y in output_objects:
             if y is None:

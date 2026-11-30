@@ -122,7 +122,8 @@ def test_direct_shm_fallback_transfers_multiple_buckets_and_publications(monkeyp
     from twinkle.sampler.vllm_sampler.weight_transfer import VLLMWeightSender
 
     monkeypatch.setenv('TWINKLE_VLLM_IPC_TIMEOUT_S', '5')
-    monkeypatch.setattr(Platform, 'get_platform', lambda: NS(supports_device_ipc=lambda: False))
+    monkeypatch.setattr(Platform, 'get_platform', lambda platform=None: NS(
+        device_prefix=lambda: 'npu', supports_device_ipc=lambda: False))
     monkeypatch.setattr(Platform, 'get_vllm_device_uuid', lambda *args: 'physical-device')
     monkeypatch.setattr(Torch, 'synchronize', lambda *args: None)
     monkeypatch.setattr(Torch, 'ipc_collect', lambda: None)

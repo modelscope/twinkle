@@ -37,7 +37,7 @@ from twinkle.loss import CrossEntropyLoss, Loss
 from twinkle.metric import Accuracy, LossMetric, Metric, TrainMetric
 from twinkle.model.base import (ModelLoaderProtocol, TrainableModel, rotate_checkpoints, stage_checkpoint_args,
                                 write_task_head_checkpoint)
-from twinkle.model.state_dict_utils import normalize_adapter_keys
+from twinkle.model.state_dict_utils import is_trainable_tokens_key, normalize_adapter_keys
 from twinkle.model.micro_batch import (
     MicroBatchConfig,
     agree_micro_batch_count,
@@ -93,8 +93,16 @@ def _no_sync_context(model, should_sync):
         if hasattr(model, "no_sync"):
             return model.no_sync()
         from torch.distributed.fsdp import FSDPModule
-        if isinstance(model, FSDPModule):
-            return _fsdp2_no_sync_context(model)
+        # The top-level object may be a wrapper around the FSDP-managed module (a PeftModel fitted
+        # after ``prepare``), so descend to the outermost FSDPModule, as ``_init_fsdp_dtype_bookkeeping``
+        # does. ``modules()`` yields a parent before its children, so the first hit is the FSDP root
+        # and the one ``set_requires_gradient_sync`` accepts.
+        fsdp_root = None
+        if isinstance(model, torch.nn.Module):
+            fsdp_root = model if isinstance(model, FSDPModule) else next(
+                (m for m in model.modules() if isinstance(m, FSDPModule)), None)
+        if fsdp_root is not None:
+            return _fsdp2_no_sync_context(fsdp_root)
     return contextlib.nullcontext()
 
 
@@ -158,6 +166,23 @@ def _prepare_sampling_replay(
         allow_packed_masks=allow_packed_masks,
     )
     return loss_mask, masked_labels, metadata
+
+
+def _fused_lm_head_context(model, loss_instance, labels, wants_logits):
+    """``TransformersFusedCEPatch`` for a forward whose only logits consumer is a fused-linear loss.
+
+    The patch (lm_head.forward -> identity, lm_head module stashed under ``outputs['lm_head']``)
+    is keyed on the active loss declaring ``fused_lm_head`` (Liger fused-linear CE / GRPO), never
+    on a task name: the data contract of such a forward is ``causal_lm``. A forward that must hand
+    real logits to someone else -- the caller (``return_logits``, ``output_fields``), sampling
+    replay -- runs unpatched and the loss falls back to materialised logits, so the caller never
+    receives hidden states under the name ``logits``.
+    """
+    if not getattr(loss_instance, 'fused_lm_head', False) or labels is None or wants_logits:
+        return contextlib.nullcontext()
+    from twinkle.patch import apply_context
+    from twinkle.patch.transformers_fused_ce import TransformersFusedCEPatch
+    return apply_context(model, TransformersFusedCEPatch())
 
 
 def _resolve_mm_graph_context(model, template):
@@ -370,6 +395,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         if model_id is not None:
             model_id = HubOperation.download_model(model_id, revision=kwargs.get('revision'))
         self.model_id = model_id
+        self._model_loader = model_loader
         # pop: tokenizer_id is not a from_pretrained argument, so it must not leak into the model
         # construction kwargs below.
         self.tokenizer_id = kwargs.pop('tokenizer_id', self.model_id)
@@ -513,7 +539,8 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         Returning None rather than a copy of the default matters: ``kernelize`` logs
         family-skips at DEBUG on the default path but raises them to WARNING for any explicit
         mapping. 'fused_linear_cross_entropy' is not a kernelize op, so it matches no
-        DEFAULT_KERNEL_CONFIG entry and is ignored here (the loss side consumes it instead).
+        DEFAULT_KERNEL_CONFIG entry and is ignored here; the recipe maps that switch to the
+        fused-linear loss, whose ``fused_lm_head`` flag is what makes the forward skip the GEMM.
         """
         if not liger_kernel_config:
             return None
@@ -720,6 +747,10 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
 
     def _lazy_wrap_model(self):
         if not self._model_wrapped:
+            # Tuning has established requires_grad; placement must finish before EP/FSDP captures state.
+            prepare = getattr(getattr(self, '_model_loader', None), 'prepare_model_for_training', None)
+            if prepare is not None:
+                prepare(self.strategy.unwrap_model(self.model), self.strategy)
             optimizer_groups = [og for og in self.optimizer_group.values() if og.optimizer is not None]
             self.strategy.capture_pre_ep_state_if_needed(self.model, enable_ep=self._enable_expert_parallel)
             self._maybe_apply_expert_parallel()
@@ -731,7 +762,18 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                 from .vision_keepalive import VisionKeepAlive
 
                 base_model = self.model.get_base_model() if isinstance(self.model, PeftModel) else self.model
-                self._vision_keepalive = VisionKeepAlive(base_model, self.model, self.model_arch['aligner'])
+                # Text-only checkpoints (e.g. JEV-9B qwen3_5_text) can carry a multimodal model_arch
+                # declaration yet have no visual tower; only keep alive aligners that actually exist
+                # so the wrap does not raise on get_submodule('visual').
+                aligners = []
+                for path in self.model_arch['aligner']:
+                    try:
+                        base_model.get_submodule(path)
+                    except AttributeError:
+                        continue
+                    aligners.append(path)
+                if aligners:
+                    self._vision_keepalive = VisionKeepAlive(base_model, self.model, aligners)
 
             if optimizer_groups:
                 result = self.strategy.wrap_model(self.model, *(group.optimizer for group in optimizer_groups))
@@ -861,8 +903,12 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         after the forward to gather recorded indices (RECORD) and clear global state.
         """
         from .moe.router_replay import RouterReplay
-        if not getattr(self, '_router_replay_enabled', False) or action is None:
+        if action is None:
             return RouterReplay(action=None)
+        if not getattr(self, '_router_replay_enabled', False):
+            raise ValueError('Routing replay was requested, but the model was built with enable_router_replay=False. '
+                             'Set enable_router_replay=True when constructing the model '
+                             '(in the model application args for a remote deployment).')
         self._maybe_apply_router_replay()
         return RouterReplay(
             action=action,
@@ -933,14 +979,27 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                     logits.div_(temperature)
                 if loss_require_entropy:
                     outputs['logps'], outputs['entropies'] = selective_log_softmax(
-                        logits, masked_labels, return_entropy=True)
+                        logits, masked_labels, return_entropy=True, vocab_parallel=False)
                 else:
-                    outputs['logps'] = selective_log_softmax(logits, masked_labels)
+                    # HF logits are always FULL vocab (DTensor TP replicates, never
+                    # Megatron-vocab-shards); never let a co-resident Megatron TP>1
+                    # student's global mpu state route them into vocab-parallel CE.
+                    outputs['logps'] = selective_log_softmax(logits, masked_labels, vocab_parallel=False)
                 del logits
         if loss_require_values:
             values = outputs['logits']
             outputs['values'] = values.squeeze(-1) if values.dim() == 3 and values.shape[-1] == 1 else values
         outputs['past_key_values'] = None
+        # Raw encoder-tower features (gemma3/4-style HF ``image_hidden_states`` /
+        # ``audio_hidden_states``) are token-axis intermediates, not per-sample channels: dim 0
+        # is the image/audio-token count, so the forward_only micro-batch merger -- which
+        # restores SAMPLE order -- cannot carry them (it raised "expected a sample dimension
+        # matching the plan"). No twinkle consumer reads them (the declared ModelOutput channels
+        # do not include them); reclaim them here like past_key_values. Unconditional so every
+        # micro-batch's output key set agrees even when only some micro-batches contain media
+        # (HF ModelOutput drops None fields).
+        outputs['image_hidden_states'] = None
+        outputs['audio_hidden_states'] = None
         if not (return_logits or loss_require_logits):
             outputs['logits'] = None
 
@@ -1008,6 +1067,32 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             return inputs
         return {k: v for k, v in inputs.items() if k != 'position_ids'}
 
+    def _compute_precision_autocast(self):
+        """Run a full-parameter fp32 actor's forward in the mixed-precision compute dtype.
+
+        RL's trainable actors pin float32 parameter storage (master weights) while compute follows
+        ``mixed_precision``. A LoRA policy (``PeftModel``) already gets bf16 compute from the strategy's
+        autocast / FSDP cast, so it must be left untouched (adding autocast would upcast its softmax /
+        layernorm to fp32 and drift the curve). PPO's FULL-PARAMETER critic, however, reaches the
+        eval/forward_only path (``model.eval()`` + ``no_grad``) without that cast and runs fp32 into
+        flash_attention_2 (fp16/bf16 only), which raises. Gate on full-parameter fp32 storage so only that
+        broken case gets the autocast; LoRA policies and already-bf16 models are untouched.
+        """
+        amp_dtype = {'bf16': torch.bfloat16, 'fp16': torch.float16}.get(self.mixed_precision)
+        if amp_dtype is None:
+            return contextlib.nullcontext()
+        param = next(self.model.parameters(), None)
+        if param is None or param.dtype != torch.float32:
+            return contextlib.nullcontext()
+        base = self.strategy.unwrap_model(self.model)
+        if isinstance(base, PeftModel):
+            return contextlib.nullcontext()
+        if not getattr(self, '_precision_autocast_logged', False):
+            self._precision_autocast_logged = True
+            logger.info('compute_precision_autocast: full-param fp32 storage -> %s compute (strategy=%s, mixed_precision=%s)',
+                        amp_dtype, type(self.strategy).__name__, self.mixed_precision)
+        return torch.autocast(device_type=param.device.type, dtype=amp_dtype)
+
     def _forward_with_task_readout(self, unwrapped_model, task, inputs, adapter_name=None):
         """Model call for tasks whose registry row carries a readout kind (``TaskSpec.readout``).
 
@@ -1073,6 +1158,10 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             inputs: The model inputs. Can be an encoded batch, or a list of `Trajectory`
             **kwargs:
                 adapter_name: Lora adapter name.
+                output_fields: Explicitly request channels (logps/values/entropies/logits/
+                    embeddings/routed_experts), same contract as forward_only: derivation
+                    follows the request instead of the loss's require_* flags, and a field
+                    this forward cannot produce fails loudly.
         Returns:
             The output of the model forward.
         """
@@ -1081,6 +1170,11 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         temperature = float(kwargs.pop('temperature', 1.0))
         sampling_masks = kwargs.pop('sampling_masks', None)
         return_logits = kwargs.pop('return_logits', False)
+        # Explicit channel request on the TRAINING path, same contract as forward_only and
+        # MegatronModel.forward_backward: without popping it here the request was a silent
+        # no-op (postprocess/finalize below never saw it) and the kwarg leaked into
+        # forward_kwargs / metric kwargs.
+        output_fields = frozenset(kwargs.pop('output_fields', None) or ())
         task = kwargs.pop('task', 'causal_lm')
         loss_key = kwargs.pop('loss_key', None)
         optimizer_config = self.optimizer_group[adapter_name]
@@ -1151,15 +1245,18 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         # Per-forward task patches probe module attributes (score/classifier heads,
         # get_image_features) that DDP-wrapped models do not forward -- resolve them on the
         # unwrapped module. Hooks registered there still fire: the wrapper's forward calls
-        # the inner module's __call__.
+        # the inner module's __call__. The lm_head GEMM skip for a fused-linear loss is the
+        # same kind of per-forward patch, keyed on the loss instead of the task.
         unwrapped_model = self.strategy.unwrap_model(self.model)
         # The multimodal pre-forward hook registered per optimizer group fires on every group's
         # forward and serves only the one this call selected; the context is what tells it which.
         # Without it the hook falls back to the default group, so a model with several groups
         # processes every forward with the wrong template.
         with get_task_spec_obj(task).transformers_context(unwrapped_model, template=optimizer_config.template), \
+                _fused_lm_head_context(unwrapped_model, loss_instance, labels,
+                                       return_logits or 'logits' in output_fields or enable_sampling_replay), \
                 _resolve_mm_graph_context(unwrapped_model, optimizer_config.template), \
-                self._mm_forward_context(optimizer_config):
+                self._mm_forward_context(optimizer_config), self._compute_precision_autocast():
             with self.sp_strategy.context() if self.sp_strategy is not None else contextlib.nullcontext():
                 # Without gradient checkpointing use_cache stays True, and Transformers skips
                 # detecting padding-free packed sequences whenever a KV cache exists.
@@ -1179,6 +1276,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             return_logits=return_logits,
             loss_instance=loss_instance,
             replay=(replay_loss_mask, replay_masked_labels, replay_metadata) if enable_sampling_replay else None,
+            output_fields=output_fields,
         )
         return self._finalize_forward_outputs(
             inputs,
@@ -1191,6 +1289,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             loss_instance=loss_instance,
             return_logits=return_logits,
             recorded_routing=recorded_routing,
+            output_fields=output_fields,
         )
 
     # lazy_collect follows the global default (True): a caller that reads the output itself calls
@@ -1269,8 +1368,9 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         own micro-batch scales. Parallel-list kwargs (``ref_logps`` and friends) are sliced by
         ``select_batch`` alongside the inputs, so per-feature alignment survives the split.
         """
-        if get_task_spec(kwargs.get('task', 'causal_lm')).readout:
-            # Readout tasks organize labels / decision meta per RECORD, not per sample: the
+        spec = get_task_spec(kwargs.get('task', 'causal_lm'))
+        if spec.readout and not spec.token_level_labels:
+            # Record-level readouts organize labels / decision meta per RECORD, not per sample: the
             # sample-level split here would desynchronize them from the micro-batch logits.
             # Decision always reads out (its task_forward families included); the seq_cls
             # family only when the model carries an attached head -- its legacy in-model
@@ -1384,7 +1484,9 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             # See ``forward``: the per-group multimodal hook needs to know which group this call
             # selected, and the forward-only path resolves it from ``adapter_name`` just the same.
             with get_task_spec_obj(task).transformers_context(unwrapped_model, template=optimizer_config.template), \
-                    lora_ctx, self._mm_forward_context(optimizer_config):
+                    _fused_lm_head_context(unwrapped_model, loss_instance, labels,
+                                           return_logits or 'logits' in output_fields or enable_sampling_replay), \
+                    lora_ctx, self._mm_forward_context(optimizer_config), self._compute_precision_autocast():
                 with self.sp_strategy.context() if self.sp_strategy is not None else contextlib.nullcontext():
                     # In eval mode use_cache defaults to True, and Transformers skips detecting
                     # padding-free packed sequences whenever a KV cache exists.
@@ -1520,7 +1622,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         generation_target = self.model if hasattr(self.model, 'generate') else unwrapped_model
         engine = TransformersEngine(self.tokenizer_id, model=generation_target, tokenizer=template.tokenizer)
 
-        encoded, states, failures = generation.encode_all(
+        encoded, failures = generation.encode_all(
             template, inputs_list, logprobs_only=logprobs_only, strict=strict)
         results: List[Optional[SampleResponse]] = [None] * len(inputs_list)
         for index, response in failures.items():
@@ -1532,22 +1634,54 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             # responsive and Ray forbids asyncio.run, so there is nothing to gain from batch_sample's
             # loop-and-thread hop (and its lock, which would be bound to the wrong loop).
             return engine.generate_batch(
-                prompts, params, num_samples=params.num_samples, logprobs=params.logprobs is not None,
-                extra_model_inputs=extra or None)
+                prompts,
+                params,
+                num_samples=params.num_samples,
+                logprobs=params.logprobs is not None,
+                include_prompt_logprobs=params.prompt_logprobs is not None,
+                topk_prompt_logprobs=params.prompt_logprobs or 0,
+                extra_model_inputs=extra or None,
+            )
 
         lora_ctx = (unwrapped_model.disable_adapter()
                     if use_base_model and isinstance(unwrapped_model, PeftModel) else contextlib.nullcontext())
-        with lora_ctx:
+        with lora_ctx, self._generate_precision_context(generation_target):
             for chunk in generation.chunks(pending, _GENERATION_MAX_BATCH_SIZE):
                 for index, response in zip(
-                        chunk, generation.run_chunk(chunk, encoded, states, call_batch, strict=strict)):
+                        chunk, generation.run_chunk(chunk, encoded, call_batch, template=template, strict=strict)):
                     results[index] = response
 
-        if not logprobs_only:
-            generation.attach_features(template, results, encoded, states)
+        generation.attach_features(template, results, encoded, logprobs_only=logprobs_only)
         return [
             r if r is not None else generation.error_response(encoded.get(i, {})) for i, r in enumerate(results)
         ]
+
+    @contextlib.contextmanager
+    def _generate_precision_context(self, model):
+        """Run generate/score in the model's STORAGE precision, matching ``forward_only``.
+
+        ``accelerate.prepare`` wraps ``forward`` in compute-dtype autocast + fp32 output conversion
+        for training. For a model already stored in that compute dtype the wrapper is numerically
+        redundant for native families, but NOT for remote-code families: their vision ops change
+        under autocast (PaddleOCR-VL-1.5 measured up to ~10 nats prompt-score drift vs the same-weight
+        plain HF forward, runs/G42), so rollouts would score a different distribution than the
+        plain-precision eval/KL forward. ``_compute_precision_autocast`` already gates autocast on
+        fp32 storage for exactly this reason; generate must agree. When storage == compute dtype,
+        restore the pre-wrap forward for the call (module hooks -- FSDP all-gather etc. -- still run);
+        fp32 master weights keep the wrapper, since flash-attention rejects fp32.
+        """
+        amp_dtype = {'bf16': torch.bfloat16, 'fp16': torch.float16}.get(self.mixed_precision)
+        original = getattr(model, '_original_forward', None)
+        param = next(model.parameters(), None)
+        if amp_dtype is None or original is None or param is None or param.dtype != amp_dtype:
+            yield
+            return
+        current = model.forward
+        model.forward = original
+        try:
+            yield
+        finally:
+            model.forward = current
 
     def generate_stream(self, *args, **kwargs):
         """Refuse streaming in-place generation rather than half-build it.
@@ -1645,8 +1779,9 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
 
         router_replay_mode = kwargs.pop('router_replay_mode', None)
         rr = None
-        if router_replay_mode is not None:
+        if router_replay_mode not in (None, 'disabled'):
             from .moe.router_replay import RouterReplay, RouterReplayAction
+            RouterReplay.resolve_router_replay_mode(router_replay_mode)
             rr = self._router_replay(RouterReplayAction.REPLAY_BACKWARD)
 
         with no_sync_ctx:
@@ -1754,6 +1889,12 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         outputs = {}
         for micro_batch_index, indices in enumerate(plan):
             micro_kwargs = loss_instance.micro_batch_kwargs(kwargs, indices, local_batch_size)
+            # Control scalars/tuples never slice with the samples (same guard as the
+            # forward_only micro-batcher): a field tuple whose length happens to equal
+            # the batch size would otherwise be cut by select_batch.
+            for key in ('output_frame', 'output_fields'):
+                if key in kwargs:
+                    micro_kwargs[key] = kwargs[key]
             micro_loss_scale = loss_instance.micro_batch_scale(inputs, indices)
             is_last_micro_batch = micro_batch_index == len(plan) - 1
             outputs = self._forward_backward_micro_batch(
@@ -1836,6 +1977,10 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         **kwargs,
     ):
         """Run one homogeneous loss RPC and optionally finalize a two-RPC backward transaction."""
+        _, output_fields, _ = self.resolve_output_frame_request(kwargs)
+        if output_fields is not None:
+            # tuple rides dispatch untouched: a list would be sliced as a batch dimension.
+            kwargs['output_fields'] = tuple(output_fields)
         inputs, kwargs = self._rollout_features(inputs, kwargs, lift=True)
         adapter_name = kwargs.get('adapter_name', self._get_default_group())
         optimizer_config = self.optimizer_group[adapter_name]
@@ -1997,8 +2142,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         # element can make") that a partially landed copy was the only possible cause. That bound took
         # the ulp at the absmax magnitude as if every element had it; the intra-arm control above is
         # what actually explains the number.
-        if torch.cuda.is_available():
-            torch.cuda.synchronize()
+        Torch.synchronize()
         from twinkle.utils.torch_utils import bits_fingerprint
         out = {}
         for name, param in self.model.named_parameters():
@@ -2438,7 +2582,11 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         # Previously the pattern did not match nn.Parameter() weights, causing EP LoRA
         # parameters to be missed by the optimizer. The trailing boundary keeps lora_2 from
         # also selecting lora_20..lora_29 when many adapter slots are resident.
-        pattern = re.compile(rf'\.(?:lora_\w+|modules_to_save)\.{re.escape(adapter_name)}(?:\.|$)')
+        # trainable_tokens stores its delta in a ParameterDict named trainable_tokens_delta, not
+        # lora_*: without it a named (non-sentinel) adapter collects zero parameters, so the
+        # optimizer is empty and training silently no-ops with grad_norm 0 and an empty checkpoint.
+        pattern = re.compile(
+            rf'\.(?:lora_\w+|modules_to_save|trainable_tokens_\w+)\.{re.escape(adapter_name)}(?:\.|$)')
         params = {}
         model = self.strategy.unwrap_model(self.model)
         for name, param in model.named_parameters():
@@ -3030,6 +3178,11 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             }
 
         trainer_state = self._restore_training_state(checkpoint_dir, adapter_name=adapter_name)
+        from twinkle.model.base import warn_cumulative_metric_state_not_restored
+        # The full-resume path must resolve its own group: optimizer_config above is bound only in
+        # the resume_only_model branch. Resolve it exactly as _restore_training_state does.
+        optimizer_config = self.optimizer_group[adapter_name or self._get_default_group()]
+        warn_cumulative_metric_state_not_restored(optimizer_config, 'transformers')
         result = {
             'cur_step': trainer_state['cur_step'],
             'consumed_train_samples': trainer_state['consumed_train_samples'],
@@ -3137,6 +3290,10 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         num_labels = kwargs.pop('num_labels', None)
         if task_head_loader is not None or task is not None:
             self._add_task_head(adapter_name, task or 'decision', task_head_loader, num_labels)
+            if isinstance(config_or_dir, str):
+                # A checkpoint directory may carry the trained head beside its LoRA weights: restore
+                # it now, so adding the adapter from a directory is complete without a second load.
+                self._load_task_head_checkpoint(config_or_dir, adapter_name)
         # A task readout head is not a LoRA target, so peft's mark-only-adapters sweep just
         # froze one attached before the wrap; re-activation rules live on the task's spec
         # (a no-op for models without that task's component).
@@ -3155,6 +3312,36 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
 
     def _task_head_is_master(self) -> bool:
         return Platform.is_master()
+
+    @remote_function(dispatch='all', collect='none', lazy_collect=False)
+    def save_scoring_head_sidecar(self, checkpoint_dir: str, save_weights: bool = True) -> bool:
+        """Persist the attached decision scoring head beside a checkpoint, worker-side.
+
+        The decision_checkpoint callback binds the driver's Ray proxy, which has no
+        ``_modules`` tree (the head lives on the workers), so head discovery,
+        ``head.save_pretrained`` AND the write lease run here rather than on the stub:
+        the lease stages on the machine that writes and uploads from there. Taken on the
+        driver, its staging path is a driver-local directory the worker writes into
+        instead -- on another node the upload finds nothing and the head is lost while the
+        log says it was saved. Only the master rank writes the sidecar, matching the
+        checkpoint save's ``Platform.is_master`` guard; the single-head decision readout
+        is replicated, not a LoRA target. Returns whether this rank found a head to write.
+        """
+        if not self._task_head_is_master():
+            return False
+        host = self._task_head_host()
+        head = None
+        for name, module in host.named_modules():
+            if name in ('scoring_head', 'task_head') or name.endswith(('.scoring_head', '.task_head')):
+                head = module
+                break
+        if head is None:
+            return False
+        from twinkle.utils.storage import write_dir
+
+        with write_dir(checkpoint_dir) as local:
+            head.save_pretrained(local, save_weights=save_weights)
+        return True
 
     def _add_task_head(self, adapter_name: str, task, task_head_loader=None, num_labels=None) -> None:
         """Build one task head worker-side and register it per adapter.
@@ -3194,10 +3381,11 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         base_model = model
         while isinstance(base_model, PeftModel):
             base_model = base_model.get_base_model()
+        amp_dtype = {'bf16': torch.bfloat16, 'fp16': torch.float16}.get(self.mixed_precision)
         for prefix in prefixes:
             tower = deep_getattr(base_model, prefix)
             if isinstance(tower, torch.nn.Module) and not any(p.requires_grad for p in tower.parameters()):
-                patch_frozen_module(tower)
+                patch_frozen_module(tower, amp_dtype=amp_dtype)
 
     def _expand_multimodal_lora_target(self, config, model, *, freeze_llm: bool, freeze_vit: bool,
                                        freeze_aligner: bool) -> None:
@@ -3242,9 +3430,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         """
         adapter_name = kwargs.pop('adapter_name', self._get_default_group())
         optimizer_config = self.optimizer_group[adapter_name]
-        if 'template_spec' not in kwargs:
-            kwargs['model_id'] = self.tokenizer_id
-        optimizer_config.template = construct_template(template_cls, **kwargs)
+        optimizer_config.template = construct_template(template_cls, _default_model_id=self.tokenizer_id, **kwargs)
 
     @remote_function()
     @timed
@@ -3391,6 +3577,27 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
     # finalize_checkpoint_engine are inherited from CheckpointEngineMixin.
     # The weight generator is shared by direct and checkpoint-engine sync.
 
+    @remote_function(dispatch='all', collect='none', lazy_collect=False)
+    def prepare_for_lending(self) -> None:
+        """Merge FSDP adapters before their shards leave the accelerator for device lending."""
+        if not isinstance(self.strategy, NativeFSDPStrategy) or getattr(self, '_lent_merged_model', None) is not None:
+            return
+        self._lazy_wrap_model()
+        model = self.strategy.unwrap_model(self.model)
+        if isinstance(model, PeftModel):
+            # Record ownership before merging so a partially failed merge can be undone
+            # on every rank by the lending controller's rollback.
+            self._lent_merged_model = model
+            model.merge_adapter()
+
+    @remote_function(dispatch='all', collect='none', lazy_collect=False)
+    def restore_after_lending(self) -> None:
+        """Unmerge only after the trainer's shards are back on their original device."""
+        model = getattr(self, '_lent_merged_model', None)
+        if model is not None:
+            model.unmerge_adapter()
+            self._lent_merged_model = None
+
     def _get_weight_generator(
         self,
         adapter_name: str = None,
@@ -3421,141 +3628,164 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
 
         # ZeRO-3 partitions parameters, so every branch below would otherwise read an empty local
         # shard: the base sync walks state_dict(), the LoRA-only sync walks the adapter state dict,
-        # and merge_adapter reads the LoRA matrices to fold them in. Gather once here so all three
-        # see full tensors. This is not the gather_parameters context manager: its __exit__ would
-        # re-partition mid-stream, and the generators below yield lazily across the whole sync.
-        # Pass the PREPARED model -- the strategy resolves the DeepSpeedEngine by walking .module,
-        # and unwrap_model peels the engine off, so handing it the PeftModel finds no engine. The
-        # parameter objects are the same either way; unwrapping does not copy them.
-        gather = getattr(self.strategy, 'gather_params_for_read', None)
-        if gather is not None:
-            gather(self.model, list(model.parameters()))
+        # and merge_adapter reads the LoRA matrices to fold them in. ``params_for_read`` gathers them
+        # for the whole read and puts them back afterwards. Pass the PREPARED model -- the strategy
+        # resolves the DeepSpeedEngine by walking .module, and unwrap_model peels the engine off, so
+        # handing it the PeftModel finds no engine. The parameter objects are the same either way;
+        # unwrapping does not copy them. The loan lives inside the generator because the engines
+        # pull one bucket at a time across the whole sync: it is taken on the first pull and
+        # returned when the stream ends or is closed, after merge/unmerge and after every bucket
+        # has been copied out, never in the middle. Closing the stream (GeneratorExit) and a raise
+        # inside it both leave through the ``with``, so the parameters never stay gathered behind
+        # a read, and a stream that is never pulled never gathers anything.
+        def weight_generator():
+            with self.strategy.params_for_read(self.model, list(model.parameters())):
+                _tied_duplicates = _local_tied_names()
 
-        _tied_duplicates = _local_tied_names()
+                if base_sync_done and adapter_name:
+                    if merge_and_sync:
+                        # LoRA Training and sync full model(merge_adapter)
+                        # merge and skip lora weigts(already merged)
+                        # trim prefix(base_model.model.) and suffix(.base_layer)
+                        def buckets():
+                            merge_here = isinstance(model, PeftModel) and getattr(self, '_lent_merged_model', None) is not model
+                            try:
+                                if merge_here:
+                                    model.merge_adapter()
+                                names = []
+                                for name, tensor in model.state_dict().items():
+                                    if is_lora_key(name) or name in _tied_duplicates:
+                                        continue
+                                    tensor = _checkpoint_tensor(tensor)
+                                    name = normalize_param_name(name, keep_base_layer=False)
+                                    names.append(name)
+                                    yield name, tensor
+                                print_weight_example(names)
+                            finally:
+                                # A borrowed-device publication stays merged on CPU until reclaim.
+                                # Ordinary exports still own their temporary merge/unmerge pair.
+                                if merge_here:
+                                    model.unmerge_adapter()
+                        yield from buckets()
+                    else:
+                        # LoRA-only mode: send only adapter weights.
+                        # Use PEFT's get_peft_model_state_dict for clean LoRA extraction
+                        from peft.utils import get_peft_model_state_dict
+                        lora_state_dict = get_peft_model_state_dict(model, adapter_name=adapter_name)
 
-        if base_sync_done and adapter_name:
-            if merge_and_sync:
-                # LoRA Training and sync full model(merge_adapter)
-                # merge and skip lora weigts(already merged)
-                # trim prefix(base_model.model.) and suffix(.base_layer)
-                def weight_generator():
-                    if isinstance(model, PeftModel):
-                        model.merge_adapter()
-                    names = []
-                    for name, tensor in model.state_dict().items():
-                        if is_lora_key(name) or name in _tied_duplicates:
-                            continue
-                        tensor = _checkpoint_tensor(tensor)
-                        name = normalize_param_name(name, keep_base_layer=False)
-                        names.append(name)
-                        yield name, tensor
-                    print_weight_example(names)
-                    if isinstance(model, PeftModel):
-                        model.unmerge_adapter()
-            else:
-                # LoRA-only mode: send only adapter weights.
-                # Use PEFT's get_peft_model_state_dict for clean LoRA extraction
-                from peft.utils import get_peft_model_state_dict
-                lora_state_dict = get_peft_model_state_dict(model, adapter_name=adapter_name)
+                        def buckets():
+                            names = []
+                            for name, tensor in lora_state_dict.items():
+                                tensor = _checkpoint_tensor(tensor)
+                                name = normalize_param_name(name, keep_base_layer=True)
+                                names.append(name)
+                                yield name, tensor
+                            print_weight_example(names)
+                        yield from buckets()
 
-                def weight_generator():
-                    names = []
-                    for name, tensor in lora_state_dict.items():
-                        tensor = _checkpoint_tensor(tensor)
-                        name = normalize_param_name(name, keep_base_layer=True)
-                        names.append(name)
-                        yield name, tensor
-                    print_weight_example(names)
+                else:
+                    # First full base-model sync.  When the sampler runs with
+                    # ``enable_lora`` (``merge_and_sync=False``), rename base weights to
+                    # the ``.base_layer.`` form for every module vLLM has LoRA-wrapped
+                    # (detected via ``model_keys``); otherwise send canonical names.
+                    from twinkle.checkpoint_engine.delta.trainer.backends.fsdp import convert_weight_keys
 
-        else:
-            # First full base-model sync.  When the sampler runs with
-            # ``enable_lora`` (``merge_and_sync=False``), rename base weights to
-            # the ``.base_layer.`` form for every module vLLM has LoRA-wrapped
-            # (detected via ``model_keys``); otherwise send canonical names.
-            from twinkle.checkpoint_engine.delta.trainer.backends.fsdp import convert_weight_keys
+                    add_base_layer = not merge_and_sync
+                    state_dict = convert_weight_keys(model.state_dict(), model)
 
-            add_base_layer = not merge_and_sync
-            state_dict = convert_weight_keys(model.state_dict(), model)
+                    def buckets():
+                        names = []
+                        for name, tensor in state_dict.items():
+                            if is_lora_key(name) or name in _tied_duplicates:
+                                continue
+                            tensor = _checkpoint_tensor(tensor)
+                            name = normalize_param_name(name, keep_base_layer=False)
+                            if add_base_layer:
+                                name = add_base_layer_suffix(name, model_keys)
+                            names.append(name)
+                            yield name, tensor
+                        print_weight_example(names)
+                    yield from buckets()
 
-            def weight_generator():
-                names = []
-                for name, tensor in state_dict.items():
-                    if is_lora_key(name) or name in _tied_duplicates:
-                        continue
-                    tensor = _checkpoint_tensor(tensor)
-                    name = normalize_param_name(name, keep_base_layer=False)
-                    if add_base_layer:
-                        name = add_base_layer_suffix(name, model_keys)
-                    names.append(name)
-                    yield name, tensor
-                print_weight_example(names)
-
-        # The gather above is a loan, not a gift: ZeRO-3's parameter coordinator drives the next
-        # forward from a recorded fetch trace, and parameters left AVAILABLE behind its back make
-        # that trace's prefetch queue pop the wrong entries ("tracing error ... expected the next
-        # N parameters in the parameter fetch queue"). Between steps the coordinator has already
-        # been reset, so putting the parameters back to the partitioned state restores exactly the
-        # state the gather found. The restore runs when the generator is exhausted or closed --
-        # after merge/unmerge and after every bucket has been copied out, never mid-stream.
-        restore = getattr(self.strategy, 'restore_params_after_read', None)
-        if restore is None:
-            return weight_generator()
-
-        def _restoring_generator():
-            try:
-                yield from weight_generator()
-            finally:
-                restore(self.model, list(model.parameters()))
-
-        return _restoring_generator()
+        return weight_generator()
 
     # ── Paired EMA support (policy→reference via checkpoint-engine) ─────────
     # send_weights / prepare_ema_sender / receive_weights_ema are inherited from
     # CheckpointEngineMixin (transport protocol); the weight-source hooks below feed them.
 
     def _get_local_weight_generator(self):
-        """Yield (name, local_tensor) for this rank's shard — no cross-rank gathering.
+        """Yield (name, full_tensor) for the paired-EMA stream, without HF conversion.
 
-        Used by paired EMA: the receiver holds the SAME shard layout (identical
-        parallel_spec), so names and shapes match one-to-one without HF conversion.
+        Used by paired EMA: the receiver slices each tensor to its own placement
+        (``blend_ema``), so the same names and shapes serve every shard layout.
         """
-        from twinkle.utils.framework import Torch
         model = self.strategy.unwrap_model(self.model)
         if isinstance(model, PeftModel):
-            yield from self._local_lora_merged_generator(model)
+            yield from self._local_adapter_merged_generator(model)
             return
         for name, tensor in model.state_dict().items():
             yield name, Torch.to_local_tensor(tensor)
 
-    def _local_lora_merged_generator(self, model):
-        """LoRA merge for paired EMA onto a bare (non-PEFT) reference.
+    def _local_adapter_merged_generator(self, model):
+        """The PEFT policy's local state in the REFERENCE's key space, adapters folded into the base weights.
 
-        The reference's state dict carries canonical names and no adapter tensors, so yielding
-        PEFT-prefixed names (or lora_A/lora_B) KeyErrors on the receiver's first lookup. Fold the
-        adapter into the base weight and yield canonical names. The merge runs in the transport's
-        tensor space: ``Torch.to_local_tensor`` gathers a DTensor to its full tensor (the same call
-        the receiver's ``_get_local_state_dict`` makes), so W, A and B are gathered consistently and
-        ``W + (B @ A) * scaling`` is the ordinary full-model merge. Out-of-place: the live policy
-        parameters must stay unmerged for continued training.
+        The reference is a bare model: its state dict carries canonical names and no adapter tensors, so
+        yielding PEFT-prefixed names (or lora_A/lora_B) KeyErrors on the receiver's first lookup. Fold
+        every adapter into the base weight and yield canonical names. Both EMA paths read this -- the
+        paired stream (full tensors) and the in-process naive sync (``_get_local_ema_source_state``) --
+        so the two cannot disagree about what the reference should hold. Two adapter kinds are folded:
+        LoRA (``base + scaling * B @ A``) and trainable_tokens (the ``token_indices`` rows replaced by
+        the delta, which is what PEFT's own ``get_merged_weights`` does -- it is NOT additive).
+
+        The LoRA merge runs in the parameter's own tensor space: a sharded (DTensor) base weight keeps
+        its sharding -- ``B @ A`` all-gathers only ``lora_A`` and each rank folds its own rows, so no
+        rank materializes the full base weight or repeats the whole product. The trainable_tokens
+        replacement gathers the base weight first (a row of it can live on any rank); the stream
+        carries full tensors anyway and ``blend_ema`` re-slices one to the receiver's own placement.
+        A plain tensor (DDP, or ZeRO-3 gathered for the read) merges in full. Out-of-place: the live
+        policy parameters must stay unmerged for continued training.
         """
-        from twinkle.utils.framework import Torch
+        import torch
         tied = _tied_duplicate_names(getattr(self, 'hf_config', None), model)
-        for name, tensor in model.state_dict().items():
-            if is_lora_key(name) or name in tied:
-                continue
-            if name.endswith('.base_layer.weight'):
-                module = model.get_submodule(name[:-len('.base_layer.weight')])
-                merged = Torch.to_local_tensor(tensor)
-                for adapter in module.lora_A:
-                    a = Torch.to_local_tensor(module.lora_A[adapter].weight)
-                    b = Torch.to_local_tensor(module.lora_B[adapter].weight)
-                    merged = merged + (b @ a) * module.scaling[adapter]
-            else:
-                merged = Torch.to_local_tensor(tensor)
-            yield normalize_param_name(name, keep_base_layer=False), merged
+        with torch.no_grad():
+            for name, tensor in model.state_dict().items():
+                if is_lora_key(name) or is_trainable_tokens_key(name) or name in tied:
+                    continue
+                if name.endswith('.base_layer.weight'):
+                    module = model.get_submodule(name[:-len('.base_layer.weight')])
+                    # A tuner layer owns ONE of the two adapters: TrainableTokensLayer has no lora_A, a
+                    # LoraLayer has no trainable_tokens_delta.
+                    lora_a = getattr(module, 'lora_A', None)
+                    if lora_a:
+                        for adapter in lora_a:
+                            tensor = tensor + (module.lora_B[adapter].weight @ module.lora_A[adapter].weight) * module.scaling[adapter]
+                    deltas = getattr(module, 'trainable_tokens_delta', None)
+                    if deltas is not None and len(deltas):
+                        if hasattr(tensor, 'full_tensor'):
+                            tensor = tensor.full_tensor()
+                        for adapter, delta in deltas.items():
+                            tensor = tensor.index_copy(0, module.token_indices[adapter].to(tensor.device),
+                                                       delta.to(tensor.device))
+                yield normalize_param_name(name, keep_base_layer=False), Torch.to_local_tensor(tensor)
 
     def _get_local_state_dict(self):
-        """Return {name: param} for this rank's local shard (used by EMA receiver and naive sync)."""
-        from twinkle.utils.framework import Torch
+        """Return {name: tensor} of this rank's LIVE local state (EMA receiver and naive sync).
+
+        The values are ``state_dict()`` views of the parameters themselves: blending into them
+        updates the model, whereas a gathered copy would leave a sharded reference untouched.
+        """
         model = self.strategy.unwrap_model(self.model)
-        return {name: Torch.to_local_tensor(tensor) for name, tensor in model.state_dict().items()}
+        return dict(model.state_dict())
+
+    def _get_local_ema_source_state(self):
+        """The in-process EMA source: a PEFT policy read in the reference's key space.
+
+        ``_get_local_state_dict`` spells the tensors the way the POLICY does (``base_model.model.``
+        prefix, ``lora_A``/``lora_B``, ``trainable_tokens_delta``); the bare reference blends by its
+        own canonical names, so blending the raw policy state KeyErrors on the first weight. A PEFT
+        policy is read through the merged generator instead; a plain policy has nothing to fold.
+        """
+        model = self.strategy.unwrap_model(self.model)
+        if isinstance(model, PeftModel):
+            return dict(self._local_adapter_merged_generator(model))
+        return self._get_local_state_dict()

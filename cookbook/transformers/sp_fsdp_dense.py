@@ -79,7 +79,6 @@ def train():
     if not _torch_baseline:
         model = kernelize(model)
     _use_fused_ce = args.model.enable_liger and not _torch_baseline and args.model.enable_fused_ce
-    _task = 'fused_lm_ce' if _use_fused_ce else 'causal_lm'
     lora_config = LoraConfig(**args.get_lora_args())
     model.add_adapter_to_model(args.lora.adapter_name, lora_config,
                                gradient_accumulation_steps=args.training.gradient_accumulation_steps)
@@ -110,7 +109,7 @@ def train():
             torch.cuda.synchronize()
 
     for step, batch in enumerate(dataloader):
-        model.forward_backward(inputs=batch, task=_task, adapter_name=args.lora.adapter_name)
+        model.forward_backward(inputs=batch, adapter_name=args.lora.adapter_name)
         model.clip_grad_and_step(adapter_name=args.lora.adapter_name)
         if step % args.training.log_interval == 0:
             metric = model.calculate_metric(is_training=True, adapter_name=args.lora.adapter_name)

@@ -10,9 +10,10 @@ its full tensor, the same call the receiver makes) and yields canonical names.
 
 PLAN (case | input | expected | failure it kills):
 1 lora_name_match | real 2-rank gloo FSDP2 LoRA policy + bare ref, nonzero lora_B | sent name set ==
-  ref canonical keys, per-name local shape matches, values bit-equal an independent unsharded
-  merged oracle sliced to this rank | the exact defect111 KeyError (0/15 name matches) AND a
-  vacuous/wrong merge (names right, values left unmerged or mis-sharded)
+  ref canonical keys, per-name full shape matches, values bit-equal an independent unsharded
+  merged oracle (the stream carries full tensors; the receiver slices to its own placement) | the
+  exact defect111 KeyError (0/15 name matches) AND a vacuous/wrong merge (names right, values left
+  unmerged or mis-sharded)
 2 full_identity | plain (non-PEFT) policy + bare ref, same shard layout | names == ref keys, local
   values identical | over-normalizing the full-param path that already worked
 3 tied_once | tie_word_embeddings=True, unsharded LoRA policy | lm_head.weight absent, embed sent
@@ -136,18 +137,11 @@ def _ema_gate(rank, directory):
             policy_shell = _shell(policy, cfg)
             ref_shell = _shell(ref, cfg)
             ref_local = ref_shell._get_local_state_dict()
-            world = 2
 
-            def _oracle_local(key, full):
-                shard = ref_local[key]
-                if hasattr(shard, 'placements') and shard.placements[0].is_shard():
-                    dim = shard.placements[0].dim
-                    n = full.shape[dim]
-                    per = (n + world - 1) // world
-                    return full.narrow(dim, rank * per, min(per, n - rank * per))
-                return full
-
-            # case 1: lora_name_match (names + shapes + bit-level merged values)
+            # case 1: lora_name_match (names + shapes + bit-level merged values).
+            # The paired-EMA stream carries FULL tensors (the receiver's blend_ema redistributes
+            # each to its own placement), so the sent weight is compared bit-exact against the
+            # FULL unsharded merged oracle -- not a per-rank slice.
             pairs = list(policy_shell._get_local_weight_generator())
             sent = dict(pairs)
             assert len(sent) == len(pairs), 'duplicate names in EMA stream'
@@ -156,18 +150,20 @@ def _ema_gate(rank, directory):
                 f'extra={sorted(set(sent) - set(ref_local))[:3]}')
             assert not any('lora_' in k or k.startswith('base_model.model.') for k in sent)
             for key, tensor in sent.items():
-                assert tensor.shape == ref_local[key].shape, f'shard shape mismatch for {key}'
-                torch.testing.assert_close(tensor, _oracle_local(key, oracle_merged[key]), rtol=0, atol=0)
+                assert tensor.shape == ref_local[key].shape, f'full shape mismatch for {key}'
+                torch.testing.assert_close(tensor, oracle_merged[key], rtol=0, atol=0)
             dist.barrier()
 
-            # case 2: full_identity (plain policy path unchanged)
+            # case 2: full_identity (plain policy path unchanged). The stream carries full
+            # tensors; ref_local holds live DTensor views, so gather the ref to full to compare.
             torch.manual_seed(7)
             plain = Qwen2ForCausalLM(cfg)
             _shard_fsdp2(plain)
             plain_sent = dict(_shell(plain, cfg)._get_local_weight_generator())
             assert set(plain_sent) == set(ref_local)
             for key, tensor in plain_sent.items():
-                assert torch.equal(tensor, ref_local[key]), f'full-param identity broken for {key}'
+                assert torch.equal(tensor, Torch.to_local_tensor(ref_local[key])), (
+                    f'full-param identity broken for {key}')
             dist.barrier()
 
             # case 3: tied_once (name filtering is placement-independent; unsharded keeps the

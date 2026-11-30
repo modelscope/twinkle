@@ -79,14 +79,13 @@ def train():
     # `--enable-liger` gates ONLY the fused-CE loss here — per-layer kernels
     # above come from kernelize(model)'s default config regardless of the flag.
     # With `enable_fused_ce=True` (default) it enables the
-    # LigerFusedLinearCrossEntropyLoss, which skips the lm_head GEMM so the
-    # (B,T,V) logits tensor is never materialised; the forward then runs under
-    # task='fused_lm_ce' (TransformersFusedCEPatch). Pass `--no-fused-ce` to
+    # LigerFusedLinearCrossEntropyLoss, whose ``fused_lm_head`` flag makes every forward
+    # skip the lm_head GEMM (TransformersFusedCEPatch), so the (B,T,V) logits tensor is
+    # never materialised; no task switch is involved. Pass `--no-fused-ce` to
     # keep the standard CE loss. The loss is device-agnostic: on NPU/CUDA it
     # auto-falls-back to materialised CE if the fused kernel raises for a
     # given shape (defensive).
     _use_fused_ce = args.model.enable_liger and args.model.enable_fused_ce
-    _task = 'fused_lm_ce' if _use_fused_ce else 'causal_lm'
 
     lora_config = LoraConfig(**args.get_lora_args())
     model.add_adapter_to_model(
@@ -150,7 +149,7 @@ def train():
             torch.cuda.synchronize()
         logger.info('[fsdp2] fused-CE: pre-loop barrier+device-sync drain applied')
     for batch in dataloader:
-        model.forward_backward(inputs=batch, task=_task)
+        model.forward_backward(inputs=batch)
         model.clip_grad_and_step()
         cur_step = optimizer_group.cur_step
         if cur_step % args.training.log_interval == 0:

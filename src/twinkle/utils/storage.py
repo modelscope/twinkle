@@ -19,7 +19,7 @@ DeepSpeed / mcore dist_checkpointing, all path APIs) uses unchanged:
   rotation) and defers an async save's seal to a join on the training loop.
 
 Remote filesystems go through fsspec: ``ossfs`` for ``oss://`` (install
-``twinkle[oss]``), ``s3fs`` for ``s3://`` (install ``twinkle[s3]``). Both
+``ossfs``), ``s3fs`` for ``s3://`` (install ``s3fs``). Both
 are imported lazily on first use, so this module never disturbs the base
 import chain. Credentials come from the environment variables the
 filesystems themselves read; they are never logged.
@@ -83,39 +83,69 @@ class WriteLease:
         if self.storage.remote:
             self.storage._upload_lease(self, markers=True)
 
-    def seal(self) -> None:
-        """Seal a save: remote flush ordering first, then rotation (both media).
+    def seal(self, error: Optional[BaseException] = None) -> None:
+        """Seal a save: cross-rank outcome first, then markers, cleanup and rotation.
 
-        The remote machinery (barrier, marker upload, staging cleanup) is shared
-        by the synchronous ``commit`` and the deferred async seal -- the background
-        tail cannot touch the training collectives, so both callers hold the
-        barrier here, on a thread that may. Every participating rank must call it,
-        or the barrier hangs. ``rotate`` then runs for local and remote alike:
-        the training save sets it, so save_total_limit rotation rides the seal
-        for sync and async saves uniformly.
+        ``error`` is this rank's own write failure, if any; :meth:`gather_outcome` brings
+        every rank's outcome to every rank, so the seal is the one synchronization point
+        of a save: the markers go up only once every rank's files landed, and a failure on
+        ANY rank surfaces on all of them. The remote machinery is shared by the synchronous
+        ``commit`` and the deferred async seal -- the background tail cannot touch the
+        training collectives, so both callers hold the collective here, on a thread that
+        may. A failed save raises before ``rotate``: a marker-less directory must never
+        count as the current save and push an older complete one out of the retention window.
         """
         if self.storage.remote:
-            import torch.distributed as dist
-
+            error = self.gather_outcome(error)
+            if error is not None:
+                self.abort()
+                raise error
             try:
-                if dist.is_available() and dist.is_initialized():
-                    dist.barrier()
                 self.upload_markers()
             except BaseException:
                 self.abort()
                 raise
             self.discard()
+        elif error is not None:
+            raise error
         self.rotate and self.rotate()
 
-    def commit(self) -> None:
-        """Flush this rank's files, then seal: barrier, markers, cleanup, rotation.
+    @staticmethod
+    def gather_outcome(error: Optional[BaseException]) -> Optional[BaseException]:
+        """Exchange the ranks' write outcomes; the failure to raise on this rank, or None.
 
-        The synchronous multi-rank save's single verb (every rank calls it; the
-        barrier inside seal orders all files before the markers). Local leases
-        skip the remote machinery; rotation still runs through ``seal``.
+        This replaces the plain barrier a seal used to hold: a rank whose write failed never
+        reached that barrier, so its peers sat in it until the process group timed out with
+        nothing on the console. Here the failing rank arrives too and reports, every rank
+        learns the save is broken, and all of them raise instead of sealing it.
         """
-        self.flush_files()
-        self.seal()
+        import torch.distributed as dist
+
+        if not (dist.is_available() and dist.is_initialized()):
+            return error
+        from twinkle.utils.framework import Framework
+
+        failures = Framework.all_gather_object(error is not None)
+        if not any(failures):
+            return None
+        return error or RuntimeError(
+            'Another rank failed to write its checkpoint files; the checkpoint is left without '
+            'its completion markers and must not be resumed from.')
+
+    def commit(self) -> None:
+        """Flush this rank's files, then seal: cross-rank outcome, markers, cleanup, rotation.
+
+        The synchronous multi-rank save's single verb (every rank calls it; the seal's
+        collective orders all files before the markers, and raises on every rank when any
+        write failed). Local leases skip the remote machinery; rotation still runs through
+        ``seal``.
+        """
+        error = None
+        try:
+            self.flush_files()
+        except BaseException as e:  # noqa: BLE001 -- reported to the seal, which re-raises it
+            error = e
+        self.seal(error)
 
     def discard(self) -> None:
         """Delete the staging directory after a successful flush (no-op locally)."""
@@ -123,13 +153,12 @@ class WriteLease:
             shutil.rmtree(self.path, ignore_errors=True)
 
     def abort(self) -> None:
-        """Best-effort cleanup after a failed flush: the uploaded half and the staged one."""
-        if not self.storage.remote:
-            return
-        try:
-            self.storage.delete_tree(self.target)
-        except Exception:  # noqa: BLE001 -- cleanup must not mask the flush error
-            pass
+        """Drop this rank's staging copy after a failed write; what landed stays as it is.
+
+        The target is shared by every rank of the save, so nothing here deletes it: the
+        completion markers never went up, which is what marks the directory incomplete to a
+        resume, and the next rotation sweeps a marker-less directory away.
+        """
         self.discard()
 
 
@@ -304,11 +333,21 @@ class _FsspecStorage(Storage):
         except ImportError as e:
             raise ImportError(
                 f'{self.scheme} paths need the {self.package} filesystem; '
-                f'install it (e.g. `pip install twinkle[{self.scheme[:-3]}]`) '
-                'and retry.') from e
+                f'install it (e.g. `pip install {self.package}`) '
+                'and retry.'
+            ) from e
 
     def _fs_path(self, path: str) -> str:
         return path[len(self.scheme):]
+
+    def _endpoint(self) -> str:
+        """The account/endpoint the filesystem resolves to, for the read-cache key.
+
+        fsspec filesystems carry the resolved endpoint and credentials as attributes
+        (``endpoint_url`` on s3fs, ``endpoint`` on ossfs); none of it is logged, only hashed.
+        """
+        fs = self._fs
+        return str(getattr(fs, 'endpoint_url', None) or getattr(fs, 'endpoint', None) or '')
 
     def _url(self, fs_path: str) -> str:
         return self.scheme + fs_path
@@ -344,7 +383,11 @@ class _FsspecStorage(Storage):
         # temp file + os.replace under a per-URL file lock, so ranks never see torn files
         # and the first one downloads while the rest reuse it.
         root = os.environ.get('TWINKLE_REMOTE_CACHE_DIR') or os.path.expanduser('~/.cache/twinkle-remote-cache')
-        key = f'{self.scheme[:-3]}-{hashlib.sha1(path.encode()).hexdigest()}'
+        # The endpoint is part of the key: the same bucket path on two endpoints (a staging and
+        # a production account) holds different bytes, and the version stamps below only compare
+        # against what this cache last saw.
+        endpoint = self._endpoint()
+        key = f'{self.scheme[:-3]}-{hashlib.sha1(f"{endpoint}/{path}".encode()).hexdigest()}'
         cache = os.path.join(root, key, leaf)
         os.makedirs(cache, exist_ok=True)
         return cache

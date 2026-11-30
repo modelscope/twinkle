@@ -1,12 +1,23 @@
 # Copyright (c) Alibaba, Inc. and its affiliates.
 import math
 import os
-from typing import Dict, List
+from typing import Dict, List, Optional
 
 from twinkle import DeviceGroup, Platform
 from twinkle.utils import get_logger
 
 logger = get_logger()
+
+
+def _allocation_address() -> str:
+    """Read the network address of the node on which an allocation probe actually runs."""
+    import ray
+
+    node_id = ray.get_runtime_context().get_node_id()
+    for node in ray.nodes():
+        if node['NodeID'] == node_id and node['Alive']:
+            return node['NodeManagerAddress']
+    raise RuntimeError('The allocated node is absent from the live runtime topology.')
 
 
 def _gpu_placement_group_cpus(node_cpu: int, nproc_per_node: int) -> int:
@@ -52,10 +63,34 @@ class ResourceManager:
                 'placement_group': placement_group,
                 'ray_address': str(ray.get_runtime_context().gcs_address)
             } for _ in devices]
-        manager._sort_npu_worker_devices()
+        manager._publish_addresses()
         return manager
 
-    def __init__(self, nproc_per_node: int, ncpu_proc_per_node: int, groups: List[DeviceGroup]):
+    @staticmethod
+    def infer_nproc_per_node(device_type: str, rank_span: int, nodes=None) -> int:
+        """The per-node device stride for a flat physical rank space, read from the Ray cluster.
+
+        Ranks map to (node, device) via ``rank // stride`` / ``rank % stride``, and each node's
+        placement group reserves ``stride`` devices. When the whole allocation fits on one node the
+        span itself is the stride (minimal reservation, all ranks on node 0); once it exceeds one
+        node the stride is the per-node device count -- the largest any alive node reports, so a
+        heterogeneous cluster keeps the smaller nodes out of the node filter instead of mapping
+        ranks onto devices they do not have. ``nodes`` is ``ray.nodes()`` output (injected for tests).
+        """
+        if nodes is None:
+            import ray
+            nodes = ray.nodes()
+        per_node = max(
+            (int((node.get('Resources') or {}).get(device_type, 0)) for node in nodes if node.get('Alive', True)),
+            default=0,
+        )
+        if per_node <= 0:
+            raise ValueError(
+                f'the device plan spans {rank_span} physical ranks, but no alive node of the Ray cluster '
+                f'reports a {device_type}; start Ray on the run\'s nodes with their devices visible.')
+        return min(rank_span, per_node)
+
+    def __init__(self, nproc_per_node: Optional[int], ncpu_proc_per_node: int, groups: List[DeviceGroup]):
         # CPU placement group default strategy:
         # - Old approach: use node_cpu//4 as CPU bundle per node, even if only 1~2 CPU processes are needed,
         #   this creates a huge PG (e.g., 640 CPU node requests 160 CPU PG).
@@ -119,6 +154,8 @@ class ResourceManager:
                     f"Shared DeviceGroup '{group.name}' references unallocated physical ranks {missing}; "
                     'shared ranks must be a subset of non-shared DeviceGroup ranks.')
         if device_type != 'CPU':
+            if nproc_per_node is None:
+                nproc_per_node = self.infer_nproc_per_node(device_type, max(all_ranks) + 1)
             # Calculate required nodes based on actual node indices spanned by all_ranks
             if all_ranks:
                 node_indices = [rank // nproc_per_node for rank in all_ranks]
@@ -344,18 +381,26 @@ class ResourceManager:
                 self.device_groups[group.name] = local_device_groups
 
         self.group_configs = groups
-        self._sort_npu_worker_devices()
+        self._publish_addresses()
         logger.info(f"nodes: {[n['NodeID'][:8] for n in self.nodes]}")
         logger.info(f'node_ranks: {self.node_ranks}')
         logger.info(f'node2pg keys: {list(self.node2pg.keys())}')
 
-    def _sort_npu_worker_devices(self) -> None:
-        # Ray-selected IDs can be unordered, but Ascend RTS requires ascending visible IDs.
-        # Sort within each worker so its card set and the allocation metadata stay consistent.
-        for group in self.group_configs:
-            if (group.device_type or '').upper() == 'NPU':
-                for worker in self.device_groups[group.name]:
-                    worker['gpu_rank'].sort(key=int)
+    def _publish_addresses(self) -> None:
+        """Attach actual node addresses to every reusable allocation, including physical rank views."""
+        import ray
+        from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
+
+        groups = list(dict.fromkeys(self.placement_groups + self.cpu_placement_groups))
+        probe = ray.remote(_allocation_address)
+        refs = [probe.options(num_cpus=0, scheduling_strategy=PlacementGroupSchedulingStrategy(
+            placement_group=group)).remote() for group in groups]
+        addresses = dict(zip(groups, ray.get(refs)))
+        for placements in self.device_groups.values():
+            for placement in placements:
+                placement['node_ip'] = addresses[placement['placement_group']]
+        for placement in self.rank_placements.values():
+            placement['node_ip'] = addresses[placement['placement_group']]
 
     @staticmethod
     def noset_env():

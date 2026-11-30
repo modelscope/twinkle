@@ -8,9 +8,9 @@ from unittest.mock import Mock
 import pytest
 import ray
 
-from twinkle.server.config import ServerConfig
-from twinkle.server.launcher.server_launcher import ServerLauncher
-from twinkle.server.model.pool.actor import controller_name
+from twinkle_server.config import ServerConfig
+from twinkle_server.launcher.server_launcher import ServerLauncher
+from twinkle_server.model.pool.actor import controller_name
 
 
 def test_unresponsive_controller_does_not_block_other_cleanup():
@@ -55,7 +55,10 @@ def test_unresponsive_controller_does_not_block_other_cleanup():
         ray.get(entered, timeout=10)
         assert finished.wait(2), 'Controller shutdown exceeded its budget and blocked the next owner'
         assert cleaned == [True]
-        assert len(errors) == 1 and isinstance(errors[0].__cause__, ray.exceptions.GetTimeoutError)
+        # a4ddc3b6: cleanup reports every failed owner as a BaseExceptionGroup of the original
+        # errors (here: the single blocked-controller GetTimeoutError).
+        assert len(errors) == 1 and isinstance(errors[0], BaseExceptionGroup)
+        assert [type(exc) for exc in errors[0].exceptions] == [ray.exceptions.GetTimeoutError]
         assert launcher._training_controller is controller
         ray.get(controller.unblock.remote(), timeout=5)
         launcher._stop_training_controller()
@@ -107,10 +110,12 @@ def test_cleanup_attempts_all_owners_and_reports_the_original_failure():
     def healthy():
         calls.append('healthy')
 
-    with pytest.raises(RuntimeError, match='cleanup is incomplete') as caught:
+    # a4ddc3b6: every failed owner is attempted, then reported together as a group carrying
+    # the ORIGINAL failure objects (not a wrapper with __cause__).
+    with pytest.raises(BaseExceptionGroup, match='cleanup is incomplete') as caught:
         ServerLauncher._run_cleanup([('first', failed), ('second', healthy)], raise_errors=True)
     assert calls == ['failed', 'healthy']
-    assert caught.value.__cause__ is error
+    assert caught.value.exceptions == (error,)
 
 
 def test_startup_rollback_preserves_startup_error_and_cleans_all_owners(monkeypatch):
@@ -132,7 +137,7 @@ def test_startup_rollback_preserves_startup_error_and_cleans_all_owners(monkeypa
 
     monkeypatch.setattr(launcher, '_deploy_application', deploy)
     monkeypatch.setattr(launcher, '_stop_training_controller', failed_cleanup)
-    monkeypatch.setattr('twinkle.server.telemetry.shutdown_telemetry_safely', lambda: calls.append('telemetry'))
+    monkeypatch.setattr('twinkle_server.telemetry.shutdown_telemetry_safely', lambda: calls.append('telemetry'))
     with pytest.raises(ValueError) as caught:
         launcher.launch()
     assert caught.value is error
@@ -158,28 +163,67 @@ def test_launch_preserves_blocking_policy_and_deploys_on_demand_training(monkeyp
     monkeypatch.setattr(launcher, '_wait_for_shutdown', lambda: calls.append('wait'))
     monkeypatch.setattr(launcher, '_shutdown', lambda **kwargs: calls.append('shutdown'))
     launcher.launch(blocking=blocking)
-    expected = ['environment', 'ray', 'serve', 'gateway', 'train', 'training']
+    expected = ['environment', 'ray', 'serve', 'train', 'training', 'gateway']
     assert calls == expected + (['wait', 'shutdown'] if blocking else [])
 
 
 def test_start_serve_reuses_existing_instance_without_restart(monkeypatch):
     launcher = ServerLauncher(ServerConfig())
-    client = Mock(return_value=object())
+    # 58b2b979: attachment probes _get_global_client(raise_if_no_controller_running=False) and
+    # reads the authoritative route table via get_serve_details(); a live client means reuse.
+    client = Mock(return_value=Mock(get_serve_details=Mock(return_value={'applications': {}})))
     start, shutdown = Mock(), Mock()
     monkeypatch.setattr('ray.serve.context._get_global_client', client)
     monkeypatch.setattr('ray.serve.start', start)
     monkeypatch.setattr('ray.serve.shutdown', shutdown)
     launcher._start_serve()
     launcher._start_serve()
-    client.assert_called_once_with()
+    client.assert_called_with(raise_if_no_controller_running=False)
     start.assert_not_called()
     shutdown.assert_not_called()
     assert launcher._serve_started
 
 
+def test_sampler_warmups_are_submitted_together_before_routes_are_published(monkeypatch):
+    config = ServerConfig.model_validate({'applications': [
+        {'name': 'gateway', 'import_path': 'server', 'route_prefix': '/api/v1', 'args': {'api_key': 'gateway-key'}},
+        {'name': 'sample-a', 'import_path': 'sampler', 'route_prefix': '/api/v1/sampler/a',
+         'args': {'model_id': 'a', 'device_group': {}, 'device_mesh': {}, 'sampler_type': 'mock'}},
+        {'name': 'sample-b', 'import_path': 'sampler', 'route_prefix': '/api/v1/sampler/b',
+         'args': {'model_id': 'b', 'device_group': {}, 'device_mesh': {}, 'sampler_type': 'mock',
+                  'api_key': 'sampler-key'}},
+    ]})
+    launcher = ServerLauncher(config)
+    factory = Mock()
+    first = Mock()
+    second = Mock()
+    first.initialize.remote.return_value = 'warming-a'
+    second.initialize.remote.return_value = 'warming-b'
+    factory.side_effect = [(first, {}, 'a'), (second, {}, 'b')]
+    monkeypatch.setattr('twinkle_server.sampler.pool.actor.create_sampler_controller', factory)
+    router = Mock(side_effect=['router-a', 'router-b'])
+    monkeypatch.setattr('twinkle_server.sampler.pool.router.build_sampler_router', router)
+    run = Mock()
+    monkeypatch.setattr('ray.serve.run', run)
+
+    def wait_for_warmups(pending):
+        assert pending == ['warming-a', 'warming-b']
+        assert launcher._sampler_controllers == [first, second]
+        run.assert_not_called()
+
+    monkeypatch.setattr(ray, 'get', wait_for_warmups)
+    samplers = config.applications[1:]
+    launcher._deploy_samplers(samplers)
+
+    assert [app.args.api_key for app in samplers] == ['gateway-key', 'sampler-key']
+    assert [call.kwargs['api_key'] for call in router.call_args_list] == ['gateway-key', 'sampler-key']
+    assert [call.kwargs['name'] for call in run.call_args_list] == ['sample-a', 'sample-b']
+
+
 def test_start_serve_starts_missing_instance_with_configured_listener(monkeypatch):
     launcher = ServerLauncher(ServerConfig(proxy_location='HeadOnly'))
-    client = Mock(side_effect=RuntimeError('Serve is not running'))
+    # 58b2b979: a missing controller returns None (no exception) under the non-raising probe.
+    client = Mock(return_value=None)
     start, shutdown = Mock(), Mock()
     monkeypatch.setattr('ray.serve.context._get_global_client', client)
     monkeypatch.setattr('ray.serve.start', start)
@@ -192,12 +236,14 @@ def test_start_serve_starts_missing_instance_with_configured_listener(monkeypatc
 
 @pytest.mark.parametrize('blocking', [False, True])
 def test_launch_server_forwards_blocking_policy(monkeypatch, blocking):
-    from twinkle.server.launcher.server_launcher import launch_server
+    from twinkle_server.launcher.server_launcher import launch_server
 
     config = ServerConfig()
     launcher = Mock()
     factory = Mock(return_value=launcher)
-    monkeypatch.setattr('twinkle.server.launcher.server_launcher.ServerLauncher', factory)
+    monkeypatch.setattr('twinkle_server.launcher.server_launcher.ServerLauncher', factory)
     launch_server(config=config, blocking=blocking)
-    factory.assert_called_once_with(config=config, ray_namespace=config.ray_namespace)
-    launcher.launch.assert_called_once_with(blocking=blocking)
+    # 58b2b979: the choke point forwards the cluster-attachment knobs and model_name.
+    factory.assert_called_once_with(config=config, ray_namespace=config.ray_namespace,
+                                    ray_address='auto', persistent_cluster=False)
+    launcher.launch.assert_called_once_with(blocking=blocking, model_name=None)

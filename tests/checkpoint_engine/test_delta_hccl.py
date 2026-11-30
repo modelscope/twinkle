@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import os
+import pickle
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -14,6 +16,7 @@ import torch
 from twinkle.checkpoint_engine.delta.transport import hccl_engine as mod
 from twinkle.checkpoint_engine.delta.transport.hccl_engine import DeltaHCCLCheckpointEngine
 from twinkle.checkpoint_engine.hccl_checkpoint_engine import MasterMetadata
+from twinkle.checkpoint_engine.zmq_auth import _HMAC_SIZE
 
 from .test_delta_pipeline import FakeTrainingEngine
 
@@ -35,9 +38,10 @@ class FakeSocket:
     def send_string(self, s, flags=0):
         pass
 
-    def send_pyobj(self, meta):
+    def send(self, msg):
+        # send_auth_pyobj: HMAC-SHA256 (32 bytes) || pickle; the engine always signs
         self.log.append('manifest')
-        self.metas.append(meta)
+        self.metas.append(pickle.loads(msg[_HMAC_SIZE:]))
 
     def close(self, linger=None):
         self.closed = True
@@ -129,8 +133,8 @@ def test_prepare_master_idempotent(env):
     e = make()
     first = e.prepare()
     sock = e.socket
-    assert first == META
-    assert e.prepare() == META and e.socket is sock
+    assert first == dataclasses.replace(META, auth_key=e.auth_key) and e.auth_key
+    assert e.prepare() == first and e.socket is sock
 
 
 def test_prepare_non_master(env):
@@ -149,7 +153,11 @@ def test_prepare_publishes_effective_hccl_env(env, monkeypatch):
     e.prepare()
     derived = _derive_hccl_socket_env_defaults(222)
     assert e.hccl_env == dict(derived, HCCL_IF_BASE_PORT='12345')
-    assert 'HCCL_HOST_SOCKET_PORT_RANGE' not in os.environ  # read-only: prepare() must not mutate env
+    # 183fa921: prepare() now pins the derived layout into the process env (ensure_hccl_socket_env,
+    # setdefault) so the published layout is the one this process will apply; explicit user overrides
+    # (HCCL_IF_BASE_PORT above) are preserved rather than overwritten.
+    for key, value in e.hccl_env.items():
+        assert os.environ[key] == value
     e.close()
     assert e.hccl_env is None
 

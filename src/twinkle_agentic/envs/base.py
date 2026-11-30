@@ -9,6 +9,7 @@ from twinkle import remote_function
 from twinkle.data_format import Trajectory
 from twinkle.data_format.message import Tool as ToolInfo
 from twinkle.utils import get_logger
+from twinkle.utils.probe import append_probe
 from .snapshot import list_workspace
 
 logger = get_logger()
@@ -27,11 +28,9 @@ def _record_tool_exec(episode_id: str, n: int) -> None:
     root = os.environ.get('TWINKLE_ROLLOUT_TRAJ_DUMP')
     if not root:
         return
-    import json
-    os.makedirs(root, exist_ok=True)
     rank = int(os.environ.get('RANK') or os.environ.get('LOCAL_RANK') or 0)
-    with open(os.path.join(root, f'tool_counts.rank{rank}.jsonl'), 'a', encoding='utf-8') as handle:
-        handle.write(json.dumps({'episode_id': episode_id, 'executed': int(n)}) + '\n')
+    append_probe('TWINKLE_ROLLOUT_TRAJ_DUMP', f'tool_counts.rank{rank}.jsonl',
+                 {'episode_id': episode_id, 'executed': int(n)})
 
 
 # What :meth:`Env.run_script` returns when it had to kill the script. 124 is
@@ -198,6 +197,11 @@ class Env(ABC):
     ``_step(state, tool_name, arguments)``, ``_run_script(state, source, interpreter, timeout, cap_memory)``,
     ``_close(state)`` and ``_workspace(state)``; plus :meth:`tools`.
     """
+    # ``close(episode_id)`` is a per-episode BUSINESS call (it returns that episode's
+    # reward and frees one session), NOT instance teardown -- wrapping it with ownership
+    # release would destroy the whole pool on every episode end. Only ``shutdown`` (close
+    # every session) is the destruction entry that releases the owned workers.
+    _lifecycle = ('shutdown',)
 
     #: What :meth:`snapshot` shows of the workspace: how many files to name, how
     #: many bytes of each body, how many bytes of bodies in total, and which

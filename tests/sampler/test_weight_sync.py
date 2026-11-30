@@ -45,6 +45,18 @@ logger = logging.getLogger(__name__)
 pytestmark = [pytest.mark.slow, pytest.mark.accel(2)]
 
 
+@pytest.fixture(autouse=True)
+def _twinkle_ray_isolation():
+    # twinkle.initialize is once-per-process: RayHelper caches the ResourceManager from the FIRST
+    # call and the shared registry's group config is first-write-wins. When the tiered suite runs
+    # several ray-mode weight-sync tests in one pytest process, a later test's different topology
+    # is silently ignored (it inherits this test's groups/placements) and leaked actors keep GPU
+    # memory. Release everything after each test so the next initialize builds its own topology.
+    yield
+    import twinkle
+    twinkle.shutdown()
+
+
 def log(msg):
     """Print message with timestamp."""
     import datetime
@@ -236,6 +248,9 @@ def test_standalone_weight_sync(model_gpus: int = 1, sampler_gpus: int = 1):
         log('  FAIL: Outputs are identical — weight sync may have failed.')
     sampler.shutdown()
 
+    assert outputs_differ, 'weight sync did not change the output — sync likely failed'
+    assert '4' in text_after.lower() or 'four' in text_after.lower(), \
+        f"after syncing the trained LoRA the model should answer 2+2, got {text_after!r}"
     return outputs_differ
 
 

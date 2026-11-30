@@ -1,4 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
+import importlib
 import math
 import torch
 import torch.nn.functional as F
@@ -25,6 +26,12 @@ class MaxLogitsTracker:
       ``max(qk^T * scale) <= max||q|| * max||k|| * scale``. QK-Clip then triggers earlier than it
       strictly needs to, which errs toward clipping rather than toward missing a spike.
 
+    FlashAttention is wrapped at every entry that takes ``(q, k, v)``: the dense
+    ``flash_attn_func`` and the varlen / packed ``_flash_attn_varlen_func`` /
+    ``_flash_attn_forward``. An attention kernel outside these entry points (Transformer Engine,
+    a platform's fused attention) records nothing; :class:`MuonClip` says so instead of
+    clipping silently never.
+
     One scalar covers the whole step -- not per layer, not per head -- because that is what the clip
     decision uses.
 
@@ -40,6 +47,7 @@ class MaxLogitsTracker:
     _orig_F_softmax = None
     _orig_sdpa = None
     _orig_flash_attn_func = None
+    _orig_flash: dict = {}
 
     @classmethod
     def _update(cls, value: torch.Tensor) -> None:
@@ -114,39 +122,43 @@ class MaxLogitsTracker:
 
         F.scaled_dot_product_attention = sdpa
 
+    #: Every FlashAttention entry that starts with ``(q, k, v)``: dense, varlen, the shared
+    #: forward. Wrapping only the dense one left every packed / varlen sequence unrecorded.
+    _FLASH_ENTRIES = ('flash_attn_func', '_flash_attn_varlen_func', '_flash_attn_forward')
+
     @classmethod
     def _install_flash_attn(cls) -> None:
-        try:
-            import flash_attn.flash_attn_interface as flash_interface
-        except Exception:  # noqa: BLE001  -- flash-attn is optional
-            return
-        cls._orig_flash_attn_func = flash_interface.flash_attn_func
+        import sys
 
-        def flash_attn(q,
-                       k,
-                       v,
-                       dropout_p=0.0,
-                       softmax_scale=None,
-                       causal=False,
-                       window_size=(-1, -1),
-                       alibi_slopes=None,
-                       deterministic=False,
-                       return_attn_probs=False):
+        # The package re-exports the interface's functions; a caller may hold either module's
+        # attribute at call time, so both are wrapped. A name already imported into another
+        # module's namespace before ``install`` keeps the original function object.
+        for module_name in ('flash_attn', 'flash_attn.flash_attn_interface'):
+            module = sys.modules.get(module_name)
+            if module is None:
+                try:
+                    module = importlib.import_module(module_name)
+                except Exception:  # noqa: BLE001  -- flash-attn is optional
+                    continue
+            for name in cls._FLASH_ENTRIES:
+                original = getattr(module, name, None)
+                if original is None or getattr(original, '_max_logits_wrapped', False):
+                    continue
+                cls._orig_flash[name] = original
+                original._max_logits_wrapped = True
+                setattr(module, name, cls._wrap_flash(original))
+        cls._orig_flash_attn_func = cls._orig_flash.get('flash_attn_func')
+
+    @classmethod
+    def _wrap_flash(cls, original):
+        def flash_attn(q, k, v, *args, **kwargs):
             with suppress(Exception):
-                cls._update(cls._logit_bound(q, k, softmax_scale))
-            return cls._orig_flash_attn_func(
-                q,
-                k,
-                v,
-                dropout_p=dropout_p,
-                softmax_scale=softmax_scale,
-                causal=causal,
-                window_size=window_size,
-                alibi_slopes=alibi_slopes,
-                deterministic=deterministic,
-                return_attn_probs=return_attn_probs)
+                # ``softmax_scale`` is read by keyword only; a positional one falls back to the
+                # entry's own default (1 / sqrt(d)), which is what the bound assumes then.
+                cls._update(cls._logit_bound(q, k, kwargs.get('softmax_scale')))
+            return original(q, k, v, *args, **kwargs)
 
-        flash_interface.flash_attn_func = flash_attn
+        return flash_attn
 
     @staticmethod
     def _logit_bound(query: torch.Tensor, key: torch.Tensor, scale: Optional[float]) -> torch.Tensor:

@@ -9,6 +9,7 @@ from collections import deque
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
+from twinkle import Platform
 from twinkle.utils import get_logger
 
 logger = get_logger()
@@ -27,23 +28,12 @@ _SWITCH_COST_WINDOW = 3
 _SWITCH_COST_FALLBACK_S = 10.0
 
 
-def _is_cuda_oom(exc: BaseException) -> bool:
-    """True if ``exc`` or its ray-wrapped cause chain is a CUDA out-of-memory error.
-
-    ray flattens the worker's ``torch.OutOfMemoryError`` into a ``RayTaskError`` whose message carries
-    the original text; detect by class name or message so this module need not import torch.
-    """
-    seen: set = set()
-    cur: BaseException | None = exc
-    while cur is not None and id(cur) not in seen:
-        seen.add(id(cur))
-        if type(cur).__name__ == 'OutOfMemoryError':
-            return True
-        text = str(cur)
-        if 'CUDA out of memory' in text or 'OutOfMemoryError' in text:
-            return True
-        cur = cur.__cause__ or cur.__context__
-    return False
+def engine_memory_fraction(rollout_config: Any) -> Optional[float]:
+    """The fraction of a card the rollout engine reserves: vLLM's ``gpu_memory_utilization``, or
+    SGLang's ``mem_fraction_static``; ``None`` when the config names neither."""
+    if getattr(rollout_config, 'rollout_sampler', None) == 'vllm':
+        return rollout_config.vllm_gpu_memory_utilization
+    return getattr(rollout_config, 'sglang_mem_fraction_static', None)
 
 
 @dataclass(frozen=True)
@@ -139,10 +129,7 @@ class RLResourceEstimator:
         memory = getattr(rollout_config, 'resource_gpu_memory_gib', None)
         if memory is None:
             raise ValueError('resource_gpu_memory_gib is required for resource estimation.')
-        utilization = (rollout_config.vllm_gpu_memory_utilization
-                       if rollout_config.rollout_sampler == 'vllm'
-                       else (getattr(rollout_config, 'sglang_mem_fraction_static', None) or 0.9))
-        return cls(gpu_memory_gib=memory, utilization=utilization)
+        return cls(gpu_memory_gib=memory, utilization=engine_memory_fraction(rollout_config) or 0.9)
 
     @staticmethod
     def prompt_length_summary(lengths: Iterable[int]) -> Dict[str, int]:
@@ -508,9 +495,17 @@ class ClusterAdapter:
     * :meth:`reclaim` before the batch is handed out retires the replicas on ``lend_ranks`` (their
       requests are resubmitted to the other replicas) and reloads ``model``.
 
+    A lend is planned against the measured headroom when ``engine_memory_fraction`` is given: once
+    the trainer is offloaded, the adapter asks it how much of each card a reserve of that fraction
+    would leave free, and skips the lend (trainer reloaded, the tightest margin logged) instead of
+    growing an engine that cannot fit. The out-of-memory error on the grown replica stays as the
+    last-resort guard, classified through ``Platform.is_out_of_memory``.
+
     A new replica is passed to ``warmups[role]`` before it takes requests (the sampler's
     ``checkpoint_manager.warm`` loads the current weights into it). ``widths[role]`` is the device
-    count of one replica of that role (default 1).
+    count of one replica of that role (default 1). Paired ``before_lend`` / ``after_reclaim``
+    callbacks prepare weights before offloading and restore them after reloading the trainer,
+    including when growing or warming a replica fails.
 
     Known gap (TODO): ``adjust``'s move does not weigh its own cost, the way :meth:`lend` weighs
     a lend cycle against its measured seconds. Retiring the idlest role's replica aborts its
@@ -532,41 +527,54 @@ class ClusterAdapter:
                  lend_ranks: Optional[Sequence[int]] = None,
                  spare_ranks: Sequence[int] = (),
                  warmups: Optional[Mapping[str, Callable[[Any], None]]] = None,
+                 before_lend: Mapping[str, Callable[[], None]] | None = None,
+                 after_reclaim: Mapping[str, Callable[[], None]] | None = None,
                  widths: Optional[Mapping[str, int]] = None,
                  window: int = 3,
                  ratio_up: float = 1.5,
                  ratio_down: float = 1.2,
                  cooldown: int = 5,
-                 lend_idle_ratio: float = 0.3):
+                 lend_idle_ratio: float = 0.3,
+                 engine_memory_fraction: float | None = None):
         if not roles:
             raise ValueError('ClusterAdapter needs at least one role.')
+        if engine_memory_fraction is not None and not 0 < engine_memory_fraction <= 1:
+            raise ValueError(f'engine_memory_fraction must be in (0, 1], got {engine_memory_fraction}.')
         if window < 1 or cooldown < 0:
             raise ValueError(f'window must be >= 1 and cooldown >= 0, got {window} / {cooldown}.')
         if not 1.0 <= ratio_down <= ratio_up:
             raise ValueError(f'need 1 <= ratio_down <= ratio_up, got {ratio_down} / {ratio_up}.')
         if lend_ranks and model is None:
             raise ValueError('lend_ranks are the trainer\'s devices: pass the trainer model to offload.')
-        unknown = sorted((set(warmups or {}) | set(widths or {})) - set(roles))
+        if set(before_lend or {}) != set(after_reclaim or {}):
+            raise ValueError('before_lend and after_reclaim must name the same roles.')
+        unknown = sorted((set(warmups or {}) | set(widths or {}) | set(before_lend or {})) - set(roles))
         if unknown:
-            raise ValueError(f'warmups / widths name unknown roles {unknown}; roles are {sorted(roles)}.')
+            raise ValueError(f'callbacks / widths name unknown roles {unknown}; roles are {sorted(roles)}.')
         if set(spare_ranks) & set(lend_ranks or ()):
             raise ValueError('spare_ranks and lend_ranks must not overlap.')
         self.roles = dict(roles)
         self.model = model
         self.lend_ranks = tuple(lend_ranks or ())
         self.warmups = dict(warmups or {})
+        self.before_lend = dict(before_lend or {})
+        self.after_reclaim = dict(after_reclaim or {})
         self.widths = {name: int((widths or {}).get(name, 1)) for name in self.roles}
         self.window = window
         self.ratio_up = ratio_up
         self.ratio_down = ratio_down
         self.cooldown = cooldown
         self.lend_idle_ratio = lend_idle_ratio
+        #: the fraction of a card the grown engine reserves (``None``: no budget, the OOM guard alone)
+        self.engine_memory_fraction = engine_memory_fraction
         self._spare = sorted(spare_ranks)
         self._history = {name: deque(maxlen=window) for name in self.roles}
         self._engaged = False
         self._cooldown = 0
         #: the role holding replicas on ``lend_ranks``, until ``reclaim``
         self._lent: Optional[str] = None
+        # Retain failed rollback state so reclaim cannot hand a merged model back to training.
+        self._pending_restore: str | None = None
         #: measured seconds of each lend->reclaim cycle (grow leg + retire/reload leg), most recent last
         self._switch_overheads: List[float] = []
         #: the grow leg's seconds of the cycle now running; ``reclaim`` folds it into the history
@@ -613,7 +621,8 @@ class ClusterAdapter:
         decision to ``train_idle_ratio`` alone).
         """
         with self._lock:
-            if not self.lend_ranks or self._lent is not None or train_idle_ratio <= self.lend_idle_ratio:
+            if (not self.lend_ranks or self._lent is not None or self._pending_restore is not None
+                    or train_idle_ratio <= self.lend_idle_ratio):
                 return
             if waited is not None and waited <= self._switch_cost():
                 return
@@ -624,24 +633,40 @@ class ClusterAdapter:
             if count == 0:
                 return
             started = time.monotonic()
-            self.model.offload_to_cpu()
+            self._pending_restore = name
             lend_targets = list(self.lend_ranks[:count * width])
             try:
+                if name in self.before_lend:
+                    self.before_lend[name]()
+                self.model.offload_to_cpu()
+                # Budget first: the trainer's residual footprint (staging buffers, NCCL groups,
+                # context) stays on its ranks after the offload, so an engine's reserve (fraction x
+                # the whole card) can exceed what is left. Measured before anything is grown, the
+                # skip costs one trainer reload; caught as an OOM it would also cost a half-built
+                # replica and its teardown.
+                headroom = self._lend_headroom()
+                if headroom is not None and headroom < 0:
+                    self._restore_trainer()
+                    logger.warning(
+                        f'ClusterAdapter: lend to {name} skipped on ranks {lend_targets}: after the '
+                        f'trainer offload a reserve of {self.engine_memory_fraction:.0%} of the card '
+                        f'leaves {headroom:.1%} at the tightest rank; lower the engine memory '
+                        'utilization to enable lending.')
+                    return
                 self.roles[name].add_workers(count, warmup=self.warmups.get(name), ranks=lend_targets)
             except BaseException as exc:
-                if not _is_cuda_oom(exc):
-                    self.model.reload_to_gpu()
+                if not Platform.is_out_of_memory(exc):
+                    self._restore_trainer()
                     raise
-                # defect117: the trainer process's residual CUDA footprint (staging buffers, NCCL
-                # groups, context) stays on its ranks after offload_to_cpu, so a grown engine's
-                # warm reserve (util x the whole card) can exceed the remaining free memory.
+                # The reserve fit at plan time but the engine still ran out (the trainer's own
+                # allocations between plan and grow, engine overheads outside its reserve).
                 # Retire the half-built replica, reload the trainer, and skip the lend (training
-                # continues) instead of crashing; lowering util enables it.
+                # continues) instead of crashing; lowering the utilization enables it.
                 try:
                     self.roles[name].remove_workers(ranks=lend_targets)
                 except BaseException:
                     logger.warning(f'ClusterAdapter: lend cleanup remove_workers failed on {lend_targets}.')
-                self.model.reload_to_gpu()
+                self._restore_trainer()
                 logger.warning(
                     f'ClusterAdapter: lend skipped on ranks {lend_targets}: insufficient GPU headroom '
                     f'({exc}); lower --vllm_gpu_memory_utilization to enable lending.')
@@ -654,15 +679,33 @@ class ClusterAdapter:
         """Retire the replicas on ``lend_ranks`` and reload the trainer; a no-op when nothing is lent."""
         with self._lock:
             if self._lent is None:
+                if self._pending_restore is not None:
+                    self._restore_trainer()
                 return
             name, self._lent = self._lent, None
             started = time.monotonic()
             try:
                 self.roles[name].remove_workers(ranks=list(self.lend_ranks))
             finally:
-                self.model.reload_to_gpu()
+                self._restore_trainer()
             self._switch_overheads.append(self._lend_duration + (time.monotonic() - started))
             self._lend_duration = 0.0
+
+    def _lend_headroom(self) -> float | None:
+        """The card fraction left at the tightest trainer rank once the grown engine has taken
+        ``engine_memory_fraction`` of it. ``None`` means there is no budget to plan with -- no
+        fraction was given, or this trainer / platform cannot measure free memory -- and the
+        out-of-memory guard on the grow stays the only check."""
+        if self.engine_memory_fraction is None:
+            return None
+        probe = getattr(self.model, 'lend_headroom', None)
+        return None if probe is None else probe(self.engine_memory_fraction)
+
+    def _restore_trainer(self) -> None:
+        self.model.reload_to_gpu()
+        if self._pending_restore in self.after_reclaim:
+            self.after_reclaim[self._pending_restore]()
+        self._pending_restore = None
 
     def _switch_cost(self) -> float:
         """The rolling-average seconds of one lend->reclaim cycle; a stand-in value until one is measured."""
