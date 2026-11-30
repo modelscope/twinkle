@@ -6,6 +6,8 @@ The Inline_Fast_Path wait itself (``submit_and_peek``) lives on
 queue state; this module owns the request-shaped pieces around it.
 """
 from __future__ import annotations
+import asyncio
+import math
 import uuid
 from collections.abc import Callable, Coroutine
 from typing import TYPE_CHECKING, Any
@@ -21,6 +23,7 @@ from twinkle.protocol.types.model import (
     AdapterRequest,
     DataPlaneForwardRequest,
     ForwardBackwardTaskRequest,
+    SaveRequest,
     TrainingRequest,
 )
 from twinkle_server.middleware.auth import get_session_id_from_request
@@ -216,6 +219,8 @@ async def run_submit(
     # forward_backward would be dropped as a duplicate AND handed the first adapter's
     # loss. That is a silent wrong-result bug, i.e. the exact failure this dedup
     # exists to prevent, one level up. ----
+    if isinstance(body, SaveRequest) and (request_id := body.tracked_request_id()) is not None:
+        return await submit_tracked_save(self, _task, body.training_id, request_id, token, task_type, **schedule_kwargs)
     sequenced = isinstance(body, (AdapterRequest, ForwardBackwardTaskRequest, DataPlaneForwardRequest))
     return await submit_training_task(
         self,
@@ -227,6 +232,30 @@ async def run_submit(
         token=token,
         task_type=task_type,
         **schedule_kwargs)
+
+
+async def submit_tracked_save(self, factory, training_id, request_id, token, task_type, **kwargs):
+    async def submit():
+        # Save receipts are independent opaque IDs. They have no ordering or high-water mark.
+        key = f'tracked-save::{request_id}'
+        prior = await self.state.claim_seq(key, request_id, math.ceil(self.sequence_retention_s))
+        if prior is not None:
+            return await self._peek_terminal(prior, fallback_status='pending')
+        try:
+            return await self.submit_and_peek(
+                factory, model_id=training_id, token=token, task_type=task_type, request_id=request_id, **kwargs)
+        except Exception:
+            if await self.state.get_future(request_id) is None:
+                await self.state.release_seq(key)
+            raise
+
+    submission = asyncio.create_task(submit())
+    try:
+        return await asyncio.shield(submission)
+    except asyncio.CancelledError:
+        self._queue_tasks.add(submission)
+        submission.add_done_callback(self._queue_task_done)
+        raise
 
 
 async def submit_training_task(self,

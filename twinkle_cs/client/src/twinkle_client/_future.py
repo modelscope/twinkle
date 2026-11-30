@@ -217,10 +217,17 @@ def resolve_response(
     )
 
 
-def submit_tracked_task(transport, url, body, model_cls, on_outcome_unknown, *, request_id=None):
+def submit_tracked_task(transport, url, body, model_cls, on_outcome_unknown, *, request_id=None, retry_submit=False):
     """Notify the caller only when a submitted task may still be running."""
     try:
-        response = transport.post_model(url, body)
+        try:
+            response = transport.post_model(url, body)
+        except requests.ReadTimeout:
+            if not retry_submit:
+                raise
+            # The first POST may have reached the server even if a later retry is rejected.
+            on_outcome_unknown(request_id)
+            response = transport.post_model(url, body)
     except (requests.ConnectTimeout, requests.exceptions.InvalidHeader, requests.exceptions.InvalidURL,
             requests.exceptions.InvalidSchema, requests.exceptions.MissingSchema):
         raise
