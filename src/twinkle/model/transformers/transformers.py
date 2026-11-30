@@ -62,7 +62,7 @@ from twinkle.utils import (construct_class, get_logger, prepare_replayed_selecti
 from twinkle.utils.framework import Torch
 from twinkle.utils.grad_clip import normalize_and_clip_grad_norm
 from twinkle.utils.storage import Storage, is_remote_url, to_local, write_dir
-from twinkle.utils.transformers_utils import filter_from_config_kwargs
+from twinkle.utils.transformers_utils import filter_from_config_kwargs, unwrap_tokenizer
 
 logger = get_logger()
 
@@ -584,7 +584,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             from transformers import AutoTokenizer
             processor = AutoTokenizer.from_pretrained(self.tokenizer_id, trust_remote_code=True)
             self._default_tokenizer = processor
-        tokenizer = getattr(processor, 'tokenizer', processor)
+        tokenizer = unwrap_tokenizer(processor)
         added = tokenizer.add_special_tokens({'additional_special_tokens': list(new_special_tokens)})
         if added:
             vocab_size = ((len(tokenizer) + 127) // 128) * 128
@@ -1069,11 +1069,11 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         pads ``position_ids`` with -1 (a last-valid-token pooling sentinel), which is out of
         bounds for that gather and triggers a CUDA device-side assert (defect85, first hit on
         bge-reranker-base cross-encoder training). Causal LMs have no
-        ``create_position_ids_from_input_ids`` and consume the -1 padding through rotary
-        masking, so this branch never fires for them. For encoder models we let HF derive
-        position_ids from input_ids (padded slots get ``padding_idx``, masked downstream) by
-        handing the model a copy of the batch without the synthetic position_ids; the caller's
-        original dict keeps position_ids for pooling.
+        ``create_position_ids_from_input_ids``, so this branch never fires for them; their -1
+        padding is handled by ``_clamp_padded_position_ids`` instead. For encoder models we let
+        HF derive position_ids from input_ids (padded slots get ``padding_idx``, masked
+        downstream) by handing the model a copy of the batch without the synthetic position_ids;
+        the caller's original dict keeps position_ids for pooling.
         """
         if 'position_ids' not in inputs or 'input_ids' not in inputs:
             return inputs
@@ -1084,6 +1084,41 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         if not derives:
             return inputs
         return {k: v for k, v in inputs.items() if k != 'position_ids'}
+
+    def _clamp_padded_position_ids(self, inputs):
+        """Keep twinkle's -1 padding sentinel out of a causal LM's arithmetic on ``position_ids``.
+
+        ``InputProcessor.padding_map`` pads ``position_ids`` with -1 so last-valid-token pooling
+        can key off ``>= 0``. Rotary ignores those slots, but a model that computes on the raw
+        positions before attention does not: Ministral3's llama-4 scaling evaluates
+        ``log(1 + floor(pos / original_max_position_embeddings))``, and ``floor(-1 / 16384) == -1``
+        makes that ``log(0) == -inf``, so ``query_states * scale`` goes infinite and its backward
+        returns NaN (whole-run ``grad_norm=nan``). Padded slots are masked out of the loss, so the
+        position value there is free: clamp it to a valid in-range 0 on the copy handed to the
+        model, leaving the caller's dict intact for pooling.
+
+        Packed / padding-free batches are left alone -- there ``position_ids`` restarts at 0 per
+        segment and the -1 tail pad deliberately stays inside the last ``cu_seqlens`` segment,
+        so turning it into 0 would invent a segment boundary.
+
+        No ``bool(tensor)`` before the shape checks: that is a device sync, and this runs before
+        the model call of every micro-batch of every transformers model.
+        """
+        pos = inputs.get("position_ids")
+        if not torch.is_tensor(pos):
+            return inputs
+        if any(k in inputs for k in ("cu_seq_lens_q", "cu_seqlens_q", "packed_seq_params")):
+            return inputs
+        ref = pos[0] if pos.dim() == 3 else pos
+        if ref.dim() == 2 and ref.shape[0] > 1:
+            # One sequence per row: the collator hands every packed / padding-free batch out as a
+            # single concatenated row, so a multi-row batch is never packed. Clamp without reading
+            # the data.
+            return {**inputs, "position_ids": pos.clamp_min(0)}
+        # A single row may be packed: only here is the data-dependent guard worth a sync.
+        if not bool((pos < 0).any()) or bool((ref == 0).sum(dim=-1).max() > 1):
+            return inputs
+        return {**inputs, "position_ids": pos.clamp_min(0)}
 
     def _compute_precision_autocast(self):
         """Run a full-parameter fp32 actor's forward in the mixed-precision compute dtype.
@@ -1129,6 +1164,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         """
         spec = get_task_spec(task)
         inputs = self._strip_encoder_position_ids(unwrapped_model, inputs)
+        inputs = self._clamp_padded_position_ids(inputs)
         if not spec.readout:
             return self.model(**inputs, use_cache=False)
         spec_obj = get_task_spec_obj(task)
