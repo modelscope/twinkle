@@ -131,7 +131,7 @@ class MultiLoraTransformersModel:
         return {**values, 'adapter_name': name, 'training_id': training_id}
 
     @_guarded_operation
-    def _submit(self, endpoint: str, model_cls, response_cls, *, on_progress=None, **values):
+    def _submit(self, endpoint: str, model_cls, response_cls, *, on_progress=None, on_outcome_unknown=None, **values):
         """Validate once, then send with a stable handle and retry identity."""
         if issubclass(model_cls, model_types.TrainingRequest):
             values = self._training_values(values)
@@ -141,9 +141,17 @@ class MultiLoraTransformersModel:
             values['seq_id'] = self._next_seq_id()
         body = build_request(model_cls, **values)
         self._ensure_created()
-        response = self._transport.post_model(f'{self.server_url}/{endpoint}', body)
-        progress_args = {} if on_progress is None else {'on_progress': on_progress}
-        result = self._await_task(response, response_cls, **progress_args)
+        url = f'{self.server_url}/{endpoint}'
+        if on_outcome_unknown is None:
+            response = self._transport.post_model(url, body)
+            progress_args = {} if on_progress is None else {'on_progress': on_progress}
+            result = self._await_task(response, response_cls, **progress_args)
+        else:
+            from twinkle_client._future import submit_tracked_task
+
+            result = submit_tracked_task(
+                self._transport, url, body, response_cls, on_outcome_unknown,
+                request_id=body.tracked_request_id(), retry_submit=True)
         with self._training_lock:
             if endpoint in {'step', 'clip_grad_and_step'}:
                 self._completed_step_calls += 1
@@ -481,6 +489,14 @@ class MultiLoraTransformersModel:
     def save(self, name: str, **kwargs) -> model_types.SaveResponse:
         """Save model checkpoint."""
         return self._submit('save', model_types.SaveRequest, model_types.SaveResponse, name=name, **kwargs)
+
+    def save_tracked(self, name: str, *, on_outcome_unknown, **kwargs) -> model_types.SaveResponse:
+        """Replay a lost save POST once using the same server task ID."""
+        from uuid import uuid4
+
+        return self._submit(
+            'save', model_types.SaveRequest, model_types.SaveResponse, name=name,
+            client_save_id=uuid4(), on_outcome_unknown=on_outcome_unknown, **kwargs)
 
     def load(self, name: str, **kwargs) -> None:
         """Load model checkpoint."""

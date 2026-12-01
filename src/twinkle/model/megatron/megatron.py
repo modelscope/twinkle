@@ -226,6 +226,10 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         self._router_replay_applied = False
         if self._router_replay_enabled:
             kwargs['moe_enable_routing_replay'] = True
+        # MTP switches are consumed HERE, not by the bridge: ``mtp_freeze`` is twinkle's
+        # "carry the heads, don't train them" switch and is not an mcore-bridge ModelConfig field,
+        # so forwarding it would raise TypeError at build time. Training itself needs no switch --
+        # ``mtp_num_layers`` (a real config field) turning the heads on is the whole contract.
         torch_util.set_device()
         # mcore requires an initialised process group even at world_size==1.
         self._try_init_process_group(force=True)
@@ -261,6 +265,7 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         # ``_attach_task_head``.
         task_head_loader = kwargs.pop('task_head_loader', None)
         task = kwargs.pop('task', None)
+        self._mtp_freeze_intent = bool(kwargs.pop('mtp_freeze', False))
         # Non-destructive: num_labels must stay in kwargs to reach ModelConfig for the seq_cls head
         # (popping it left num_labels=None and crashed OutputLayerLinear; defect68).
         num_labels = kwargs.get('num_labels', None)
@@ -306,6 +311,11 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         # MTP bookkeeping (pass gating, one-shot trainability warning, loss-tracker draining)
         # lives in the MtpTrainingState instance; the model keeps thin same-named shells below.
         self._mtp = MtpTrainingState()
+        self._mtp.frozen = self._mtp_freeze_intent
+        if self._mtp_freeze_intent:
+            # Before optimizer_group snapshots requires_grad below, so a frozen head costs no Adam
+            # state while still riding the HF export the rollout weight sync reads.
+            self._mtp.freeze(self.strategy.unwrap_model(self.model))
         # This correctly handles vocab sharding in Tensor Parallelism
         self.optimizer_group: Dict[str, MegatronOptimizerGroup] = {
             _default_adapter_name: self._construct_default_optimizer_group()
@@ -865,6 +875,10 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
 
         _mb_counter = [0]  # mutable counter for closure
         feed_mtp = self._mtp_training_enabled(forward_only=forward_only, task=task, disable_lora=disable_lora)
+        if feed_mtp:
+            # megatron logs its MTP loss only when the chunk is in training mode.
+            for chunk in self.model:
+                chunk.train()
 
         def post_loss_function(output_tensor, inputs, logps, unpacked_logits=None, entropies=None, embeddings=None):
             mb_idx = _mb_counter[0]
@@ -949,15 +963,17 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
             routed_experts_mb = batch.pop('routed_experts', None)
             # Per-token mask selecting which tokens replay vs recompute natively; not a model argument.
             replay_mask_mb = batch.pop('replay_mask', None)
-            # MTP joint training: labels stay out of the model call so the main loss stays external;
-            # the MTP heads get next-token targets on a separate keyword, never left in ``batch``.
             # Decision readout metadata is model payload for the loss-side head, not an mcore
             # forward argument -- popped so model(**model_kwargs) never sees it.
             decision_meta = batch.pop('decision_meta', None)
             model_kwargs = batch
-            if feed_mtp and labels is not None:
-                model_kwargs = dict(batch)
-                model_kwargs['mtp_labels'] = labels
+            if feed_mtp:
+                # megatron takes the MTP response boundary from ``loss_mask`` (popped above).
+                mtp_loss_mask = self._mtp.loss_mask(completion_mask, labels)
+                if mtp_loss_mask is not None:
+                    model_kwargs = dict(batch)
+                    model_kwargs['loss_mask'] = mtp_loss_mask
+                    self._mtp.fed = True
             unwrapped_model = self.strategy.unwrap_model([model])[0]
             rr.pre_mb(unwrapped_model, batch, routed_experts_mb, replay_mask_mb)
             if disable_lora and isinstance(unwrapped_model, PeftModel):

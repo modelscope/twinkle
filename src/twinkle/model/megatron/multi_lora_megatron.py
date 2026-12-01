@@ -122,6 +122,9 @@ class MultiLoraMegatronModel(MegatronModel):
         self._router_replay_applied = False
         if self._router_replay_enabled:
             kwargs['moe_enable_routing_replay'] = True
+        # Same twinkle-side MTP switch the parent pops: it is not an mcore-bridge ModelConfig field,
+        # so letting it through is a TypeError at build time.
+        self._mtp_freeze_intent = bool(kwargs.pop('mtp_freeze', False))
         torch_util.set_device()
         # mcore requires an initialised process group even at world_size==1.
         self._try_init_process_group(force=True)
@@ -183,6 +186,9 @@ class MultiLoraMegatronModel(MegatronModel):
         self.active_group = None
         # Inherited forward_backward reads this before any tenant adapter is added.
         self._mtp = MtpTrainingState()
+        self._mtp.frozen = self._mtp_freeze_intent
+        if self._mtp_freeze_intent:
+            self._mtp.freeze(self.strategy.unwrap_model(self.model))
         self.multi_adapter.reset_adapter_status()
 
     def _check_adapter_valid(self, adapter_name: str):

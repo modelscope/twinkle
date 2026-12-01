@@ -108,10 +108,12 @@ class FutureTransitions:
 
     @staticmethod
     def fail_replica(existing: dict | None, *, replica_id: str, failure: dict, now: str) -> dict | None:
-        if (existing is None or existing.get('replica_id') != replica_id
-                or existing.get('status') in FutureTransitions.terminal):
+        if existing is None or existing.get('replica_id') != replica_id:
             return None
-        return {**existing, 'status': 'failed', 'result': None, 'failure': failure, 'updated_at': now}
+        settled = FutureTransitions.finish_execution(existing, now=now)
+        if existing.get('status') in FutureTransitions.terminal:
+            return settled
+        return {**(settled or existing), 'status': 'failed', 'result': None, 'failure': failure, 'updated_at': now}
 
     @staticmethod
     def report_progress(existing: dict | None, *, progress: dict) -> dict | None:
@@ -122,6 +124,12 @@ class FutureTransitions:
             return None
         snapshot = {**progress, 'sequence': previous.get('sequence', 0) + 1}
         return {**existing, 'progress': snapshot}
+
+    @staticmethod
+    def finish_execution(existing: dict | None, *, now: str) -> dict | None:
+        if existing is None or existing.get('execution_finished') is not False:
+            return None
+        return {**existing, 'execution_finished': True, 'updated_at': now}
 
     @staticmethod
     def cancel(existing: dict | None, *, failure: dict, now: str) -> dict | None:
@@ -237,12 +245,17 @@ class FutureManager(BaseManager[FutureRecord]):
         transform = functools.partial(
             FutureTransitions.fail_replica, replica_id=replica_id, failure=failure.model_dump(), now=_now_iso())
         for request_id, record in (await self.get_all()).items():
-            if record.replica_id == replica_id and record.status not in TERMINAL_STATUSES:
+            if record.replica_id == replica_id and (
+                    record.status not in TERMINAL_STATUSES or record.execution_finished is False):
                 await self._backend.update_atomic(self._make_key(request_id), transform)
 
     async def report_progress(self, request_id: str, progress: dict[str, Any]) -> None:
         await self._backend.update_atomic(
             self._make_key(request_id), functools.partial(FutureTransitions.report_progress, progress=progress))
+
+    async def mark_execution_finished(self, request_id: str) -> None:
+        await self._backend.update_atomic(
+            self._make_key(request_id), functools.partial(FutureTransitions.finish_execution, now=_now_iso()))
 
     async def cancel_if_pending(self, request_id: str) -> str | None:
         """Cancel a task iff it has not started; return the resulting status.
@@ -277,7 +290,7 @@ class FutureManager(BaseManager[FutureRecord]):
 
         | status       | replica alive | past deadline | action            |
         |--------------|---------------|---------------|-------------------|
-        | Terminal     | —             | ts < cutoff       | delete            |
+        | Terminal and execution settled | — | ts < cutoff | delete            |
         | non-Terminal | yes           | no                | keep (untouched)  |
         | non-Terminal | yes           | yes               | write ``failed``  |
         | non-Terminal | no            | —                 | write ``failed``  |
@@ -297,7 +310,8 @@ class FutureManager(BaseManager[FutureRecord]):
         for request_id, record in all_records.items():
             if record.status in FutureTransitions.terminal:
                 timestamp = self._parse_timestamp(record.updated_at or record.created_at)
-                if timestamp < cutoff_time:
+                # Keep the receipt while a tracked request may still be reading a snapshot.
+                if timestamp < cutoff_time and record.execution_finished is not False:
                     expired_ids.append(request_id)
                 continue
 

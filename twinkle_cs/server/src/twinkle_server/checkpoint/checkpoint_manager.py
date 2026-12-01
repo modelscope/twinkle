@@ -472,9 +472,27 @@ class BaseCheckpointManager(BaseFileManager, ABC):
         supported. Missing checkpoints, traversal attempts, and paths that are
         not a real checkpoint all return False.
         """
-        # Basic safety check to prevent directory traversal
-        if '..' in checkpoint_id:
+        kind, _, name = checkpoint_id.partition('/')
+        if kind not in ('weights', 'sampler_weights') or not name or name.startswith('.') or '/' in name or '..' in name:
             return False
+        if kind != 'sampler_weights':
+            return self._delete_checkpoint(model_id, checkpoint_id)
+        try:
+            ckpt_dir = self.get_ckpt_dir(model_id, checkpoint_id)
+        except ValueError:
+            return False
+        if not ckpt_dir.parent.is_dir():
+            return False
+        with FileLock(str(ckpt_dir.parent / '.save.lock')):
+            return self._delete_checkpoint(model_id, checkpoint_id, ckpt_dir=ckpt_dir)
+
+    def _delete_checkpoint(self, model_id: str, checkpoint_id: str, *, ckpt_dir: Path | None = None) -> bool:
+        pending = ckpt_dir.with_name(f'.deleting-{ckpt_dir.name}') if ckpt_dir is not None else None
+        if pending is not None and pending.is_symlink():
+            self._remove_sampler_version(model_id, ckpt_dir, pending)
+            self._refresh_checkpoint_pointer(model_id, checkpoint_id)
+            pending.unlink()
+            return True
 
         # Delete only a checkpoint that the manager itself can resolve. This
         # rejects kind roots (``weights``), the run root (``.``), aliases whose
@@ -487,24 +505,49 @@ class BaseCheckpointManager(BaseFileManager, ABC):
         if checkpoint is None or checkpoint.checkpoint_id != checkpoint_id:
             return False
 
-        ckpt_dir = self.get_ckpt_dir(model_id, checkpoint_id)
+        if ckpt_dir is None:
+            ckpt_dir = self.get_ckpt_dir(model_id, checkpoint_id)
 
         if not ckpt_dir.exists():
             return False
 
         if ckpt_dir.is_symlink():
             target = ckpt_dir.resolve()
-            ckpt_dir.unlink()
-            latest = self.get_ckpt_dir(model_id, 'sampler_weights/latest')
-            if target == latest.resolve() and latest.exists():
-                _remove_checkpoint_path(latest)
-            if target.parent == (ckpt_dir.parent / '.versions').resolve():
-                shutil.rmtree(target)
+            if pending is not None and target.parent == (ckpt_dir.parent / '.versions').resolve():
+                # Persist the version target before unlinking any public name.
+                pending.symlink_to(target, target_is_directory=True)
+                self._remove_sampler_version(model_id, ckpt_dir, pending)
+            else:
+                ckpt_dir.unlink()
+                if pending is not None:
+                    latest = self.get_ckpt_dir(model_id, 'sampler_weights/latest')
+                    if target == latest.resolve() and latest.exists():
+                        _remove_checkpoint_path(latest)
         elif ckpt_dir.is_dir():
             shutil.rmtree(ckpt_dir)
         else:
             ckpt_dir.unlink()
 
+        self._refresh_checkpoint_pointer(model_id, checkpoint_id)
+        if pending is not None and pending.is_symlink():
+            pending.unlink()
+        return True
+
+    def _remove_sampler_version(self, model_id: str, ckpt_dir: Path, pending: Path) -> None:
+        target = ensure_inside(ckpt_dir.parent, pending.resolve())
+        if target.parent != (ckpt_dir.parent / '.versions').resolve():
+            raise ValueError('Invalid sampler version deletion target')
+        # A newer checkpoint may have been published under the same name since a failed attempt.
+        for link in (ckpt_dir, self.get_ckpt_dir(model_id, 'sampler_weights/latest')):
+            if link.is_symlink() and link.resolve() == target:
+                link.unlink()
+        try:
+            shutil.rmtree(target)
+        except FileNotFoundError:
+            if target.exists():
+                raise
+
+    def _refresh_checkpoint_pointer(self, model_id: str, checkpoint_id: str) -> None:
         # Refresh only the pointer for the deleted checkpoint's kind.
         all_ckpts = self.list_checkpoints(model_id)
         kind = 'sampler' if checkpoint_id.startswith('sampler_weights/') else 'training'
@@ -512,7 +555,6 @@ class BaseCheckpointManager(BaseFileManager, ABC):
         last_ckpt = remaining[-1] if remaining else None
         field = 'last_sampler_checkpoint' if kind == 'sampler' else 'last_checkpoint'
         self.training_run_manager.update(model_id, {field: last_ckpt.model_dump(mode='json') if last_ckpt else None})
-        return True
 
     def parse_path(self, path: str) -> Any | None:
         """

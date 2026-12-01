@@ -5,6 +5,7 @@ Twinkle-native gateway handlers.
 All endpoints are prefixed /twinkle/* and registered via _register_gateway_twinkle_routes(app, self_fn).
 """
 from __future__ import annotations
+import asyncio
 
 from collections.abc import Callable
 from fastapi import Depends, FastAPI, Request
@@ -189,18 +190,20 @@ def _register_gateway_twinkle_routes(app: FastAPI, self_fn: Callable[[], Gateway
     @app.delete(
         '/twinkle/training_runs/{run_id}/checkpoints/{checkpoint_id:path}',
         response_model=types.DeleteCheckpointResponse)
-    async def delete_run_checkpoint(request: Request, run_id: str,
-                                    checkpoint_id: str) -> types.DeleteCheckpointResponse:
+    async def delete_run_checkpoint(request: Request, run_id: str, checkpoint_id: str,
+                                    missing_ok: bool = False) -> types.DeleteCheckpointResponse:
+        """Delete a checkpoint, accepting an absent path only for an authorized training run."""
         token = get_token_from_request(request)
 
         if not validate_user_path(token, checkpoint_id):
             raise RequestRejectedError('Invalid checkpoint path: path traversal not allowed')
 
-        success = delete_checkpoint(token, 'twinkle', run_id, checkpoint_id)
+        success = await asyncio.to_thread(
+            delete_checkpoint, token, 'twinkle', run_id, checkpoint_id, missing_ok=missing_ok)
         if not success:
             raise ResourceNotFoundError(f'Checkpoint {checkpoint_id} not found or access denied')
 
-        return types.DeleteCheckpointResponse(success=True, message=f'Checkpoint {checkpoint_id} deleted successfully')
+        return types.DeleteCheckpointResponse(success=True, message=f'Checkpoint {checkpoint_id} is absent')
 
     @app.post('/twinkle/weights_info', response_model=types.WeightsInfoResponse)
     async def weights_info(request: Request, body: types.WeightsInfoRequest) -> types.WeightsInfoResponse:

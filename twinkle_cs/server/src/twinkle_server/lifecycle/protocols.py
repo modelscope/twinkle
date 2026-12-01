@@ -47,7 +47,8 @@ class QueuedDeployment(Protocol):
     async def submit_and_peek(self, *args: Any, **kwargs: Any) -> TaskEnvelope:
         ...
 
-    async def call_backend(self, fn: Any, /, *args: Any, admit: bool = True, **kwargs: Any) -> Any:
+    async def call_backend(self, fn: Any, /, *args: Any, admit: bool = True,
+                           wait_on_cancel: bool = False, **kwargs: Any) -> Any:
         ...
 
 
