@@ -5,6 +5,7 @@ Twinkle-native gateway handlers.
 All endpoints are prefixed /twinkle/* and registered via _register_gateway_twinkle_routes(app, self_fn).
 """
 from __future__ import annotations
+import asyncio
 
 from collections.abc import Callable
 from fastapi import Depends, FastAPI, Request
@@ -197,7 +198,8 @@ def _register_gateway_twinkle_routes(app: FastAPI, self_fn: Callable[[], Gateway
         if not validate_user_path(token, checkpoint_id):
             raise RequestRejectedError('Invalid checkpoint path: path traversal not allowed')
 
-        success = delete_checkpoint(token, 'twinkle', run_id, checkpoint_id, missing_ok=missing_ok)
+        success = await asyncio.to_thread(
+            delete_checkpoint, token, 'twinkle', run_id, checkpoint_id, missing_ok=missing_ok)
         if not success:
             raise ResourceNotFoundError(f'Checkpoint {checkpoint_id} not found or access denied')
 
