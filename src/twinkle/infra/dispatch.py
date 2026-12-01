@@ -687,10 +687,20 @@ def _raise_pending_failures(handle) -> None:
     A non-sync call hands back a reference, and a rank that raised stays inside it until someone
     collects it. A training loop that fires ``forward_backward`` and moves on would never see the
     error: Ray logs it while the driver keeps stepping on stale gradients. Before the next call on
-    the same handle the unread references are probed with ``ray.wait``; the finished ones are
-    collected here, which raises the worker's exception where the sync call used to raise it. A
-    handle the caller consumed (``result()`` or a projection) left the list at that read, so only
-    results nobody looked at -- small loss / metric records -- are fetched.
+    the same handle the unread references are settled here, which raises the worker's exception
+    where the sync call used to raise it. A handle the caller consumed (``result()`` or a
+    projection) left the list at that read, so only results nobody looked at -- small loss / metric
+    records -- are fetched.
+
+    The wait must BLOCK, not poll with ``timeout=0``. Without ``sync=True`` the driver can submit the
+    next call before the previous one has even started executing, so a poll sees nothing and the
+    failure happens afterwards: measured on S06, a rank raised 166 ms after the poll returned, the
+    next call (``save``, a collective) was submitted onto the doomed rank, and the driver blocked
+    forever in ``ray.get`` instead of raising -- the exact silent failure this function exists to
+    prevent. Settling is cheap and does not undo the de-sync: every result the caller actually
+    consumes drains the list at its read (``LazyCollect._project`` calls ``_notify_read`` too), so
+    the payloads that used to be gathered by ``sync=True`` are still never fetched here, and the
+    calls being settled are ones the next call depends on anyway.
     """
     import ray
 
@@ -700,7 +710,7 @@ def _raise_pending_failures(handle) -> None:
         if not handle._pending_refs:
             return
         ready, unread = ray.wait(
-            handle._pending_refs, num_returns=len(handle._pending_refs), timeout=0, fetch_local=False)
+            handle._pending_refs, num_returns=len(handle._pending_refs), timeout=None, fetch_local=False)
         handle._pending_refs = unread
     if ready:
         ray.get(ready)
