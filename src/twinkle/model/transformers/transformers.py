@@ -3216,9 +3216,12 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
     # lazy_collect=False: resume_from_checkpoint returns the training-state dict the driver consumes
     # immediately -- assembly.resume_model() hands it straight to loop.resume(), which subscripts
     # state['cur_step']. The lazy default returns an un-collected callable instead, so subscripting
-    # raises "'function' object is not subscriptable". Mirrors forward_only/calculate_metric, the other
-    # methods whose return value the driver reads. sync=True orders the workers but does not materialize
-    # the result; the megatron/hybrid/multi_lora variants are non-lazy for the same backend equivalence.
+    # raises "'function' object is not subscriptable". sync=True materialises the result in the driver
+    # (execute_all_sync is ray.get), which is exactly what a one-off call whose return the caller reads
+    # right away needs -- see remote_function(sync=...) in twinkle.infra.dispatch. It is not a
+    # rank-ordering tool: forward_only / calculate_metric read lazily and forward_backward /
+    # clip_grad_and_step never set it. The megatron/hybrid/multi_lora variants are non-lazy for the same
+    # backend equivalence.
     @remote_function(dispatch='all', collect='first', sync=True, lazy_collect=False, timeout=3600)
     @timed
     def resume_from_checkpoint(self, checkpoint_dir, *, resume_only_model=False, **kwargs):
