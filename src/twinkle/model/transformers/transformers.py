@@ -62,7 +62,7 @@ from twinkle.utils import (construct_class, get_logger, prepare_replayed_selecti
 from twinkle.utils.framework import Torch
 from twinkle.utils.grad_clip import normalize_and_clip_grad_norm
 from twinkle.utils.storage import Storage, is_remote_url, to_local, write_dir
-from twinkle.utils.transformers_utils import filter_from_config_kwargs
+from twinkle.utils.transformers_utils import filter_from_config_kwargs, unwrap_tokenizer
 
 logger = get_logger()
 
@@ -76,13 +76,31 @@ def _tied_duplicate_names(config, model) -> set:
     mid-run (an optimizer step or an FSDP all-gather may materialise the head as its own tensor).
     The flag can sit on a nested ``text_config`` for multimodal shells, so check both. Drop the
     head, keep the embedding: the receiver's traversal reaches the nested embedding first.
+
+    A tuner wrapper spells the head ``lm_head.base_layer.weight`` (LoRA / trainable_tokens) or
+    ``lm_head.modules_to_save.<adapter>.weight``, so the direct-parent check alone lets the tied
+    duplicate escape and the shared storage gets EMA-blended twice. Walk back over the wrapper
+    segments to find the owning module; an UNTIED head is untouched (the config gate above).
     """
     tied = getattr(config, 'tie_word_embeddings', None)
     if tied is None:
         tied = getattr(getattr(config, 'text_config', None), 'tie_word_embeddings', None)
     if not tied:
         return set()
-    return {name for name in model.state_dict() if name.split('.')[-2:-1] == ['lm_head']}
+    names = set()
+    for name in model.state_dict():
+        parts = name.split('.')
+        i = len(parts) - 2  # owning module of the leaf parameter/buffer
+        while i >= 0:
+            if parts[i] in ('base_layer', 'original_module'):
+                i -= 1
+            elif i >= 1 and parts[i - 1] == 'modules_to_save':
+                i -= 2  # skip the adapter-name segment together with 'modules_to_save'
+            else:
+                break
+        if i >= 0 and parts[i] == 'lm_head':
+            names.add(name)
+    return names
 
 
 def _no_sync_context(model, should_sync):
@@ -566,7 +584,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             from transformers import AutoTokenizer
             processor = AutoTokenizer.from_pretrained(self.tokenizer_id, trust_remote_code=True)
             self._default_tokenizer = processor
-        tokenizer = getattr(processor, 'tokenizer', processor)
+        tokenizer = unwrap_tokenizer(processor)
         added = tokenizer.add_special_tokens({'additional_special_tokens': list(new_special_tokens)})
         if added:
             vocab_size = ((len(tokenizer) + 127) // 128) * 128
@@ -1051,11 +1069,11 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         pads ``position_ids`` with -1 (a last-valid-token pooling sentinel), which is out of
         bounds for that gather and triggers a CUDA device-side assert (defect85, first hit on
         bge-reranker-base cross-encoder training). Causal LMs have no
-        ``create_position_ids_from_input_ids`` and consume the -1 padding through rotary
-        masking, so this branch never fires for them. For encoder models we let HF derive
-        position_ids from input_ids (padded slots get ``padding_idx``, masked downstream) by
-        handing the model a copy of the batch without the synthetic position_ids; the caller's
-        original dict keeps position_ids for pooling.
+        ``create_position_ids_from_input_ids``, so this branch never fires for them; their -1
+        padding is handled by ``_clamp_padded_position_ids`` instead. For encoder models we let
+        HF derive position_ids from input_ids (padded slots get ``padding_idx``, masked
+        downstream) by handing the model a copy of the batch without the synthetic position_ids;
+        the caller's original dict keeps position_ids for pooling.
         """
         if 'position_ids' not in inputs or 'input_ids' not in inputs:
             return inputs
@@ -1066,6 +1084,41 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         if not derives:
             return inputs
         return {k: v for k, v in inputs.items() if k != 'position_ids'}
+
+    def _clamp_padded_position_ids(self, inputs):
+        """Keep twinkle's -1 padding sentinel out of a causal LM's arithmetic on ``position_ids``.
+
+        ``InputProcessor.padding_map`` pads ``position_ids`` with -1 so last-valid-token pooling
+        can key off ``>= 0``. Rotary ignores those slots, but a model that computes on the raw
+        positions before attention does not: Ministral3's llama-4 scaling evaluates
+        ``log(1 + floor(pos / original_max_position_embeddings))``, and ``floor(-1 / 16384) == -1``
+        makes that ``log(0) == -inf``, so ``query_states * scale`` goes infinite and its backward
+        returns NaN (whole-run ``grad_norm=nan``). Padded slots are masked out of the loss, so the
+        position value there is free: clamp it to a valid in-range 0 on the copy handed to the
+        model, leaving the caller's dict intact for pooling.
+
+        Packed / padding-free batches are left alone -- there ``position_ids`` restarts at 0 per
+        segment and the -1 tail pad deliberately stays inside the last ``cu_seqlens`` segment,
+        so turning it into 0 would invent a segment boundary.
+
+        No ``bool(tensor)`` before the shape checks: that is a device sync, and this runs before
+        the model call of every micro-batch of every transformers model.
+        """
+        pos = inputs.get("position_ids")
+        if not torch.is_tensor(pos):
+            return inputs
+        if any(k in inputs for k in ("cu_seq_lens_q", "cu_seqlens_q", "packed_seq_params")):
+            return inputs
+        ref = pos[0] if pos.dim() == 3 else pos
+        if ref.dim() == 2 and ref.shape[0] > 1:
+            # One sequence per row: the collator hands every packed / padding-free batch out as a
+            # single concatenated row, so a multi-row batch is never packed. Clamp without reading
+            # the data.
+            return {**inputs, "position_ids": pos.clamp_min(0)}
+        # A single row may be packed: only here is the data-dependent guard worth a sync.
+        if not bool((pos < 0).any()) or bool((ref == 0).sum(dim=-1).max() > 1):
+            return inputs
+        return {**inputs, "position_ids": pos.clamp_min(0)}
 
     def _compute_precision_autocast(self):
         """Run a full-parameter fp32 actor's forward in the mixed-precision compute dtype.
@@ -1111,6 +1164,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         """
         spec = get_task_spec(task)
         inputs = self._strip_encoder_position_ids(unwrapped_model, inputs)
+        inputs = self._clamp_padded_position_ids(inputs)
         if not spec.readout:
             return self.model(**inputs, use_cache=False)
         spec_obj = get_task_spec_obj(task)
@@ -2644,7 +2698,13 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         torch_util.empty_cache()
 
     def __del__(self):
-        HubOperation.wait_for()
+        # At interpreter shutdown the hub module's globals are torn down (``_futures`` becomes
+        # None) while models are still being collected, and ``wait_for``'s ``list(_futures)``
+        # raises TypeError. Wait only while the hub state is still alive; during normal
+        # operation this is the unchanged wait, and genuine errors still propagate.
+        wait_for = getattr(HubOperation, 'wait_for', None)
+        if wait_for is not None and wait_for.__globals__.get('_futures') is not None:
+            wait_for()
         # Chain to TrainableModel.__del__: an unjoined in-flight async write at teardown
         # would silently lose the checkpoint.
         super().__del__()
@@ -3723,8 +3783,19 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         if isinstance(model, PeftModel):
             yield from self._local_adapter_merged_generator(model)
             return
-        for name, tensor in model.state_dict().items():
+        for name, tensor in self._local_bare_generator(model):
             yield name, Torch.to_local_tensor(tensor)
+
+    def _local_bare_generator(self, model):
+        """A plain policy's local state in the reference's key space: everything but the tied head.
+
+        A bare model stores a tied ``lm_head`` and the embedding in one tensor; yielding both
+        blends that storage twice on the receiver (its traversal reaches the embedding first).
+        """
+        tied = _tied_duplicate_names(getattr(self, 'hf_config', None), model)
+        for name, tensor in model.state_dict().items():
+            if name not in tied:
+                yield name, tensor
 
     def _local_adapter_merged_generator(self, model):
         """The PEFT policy's local state in the REFERENCE's key space, adapters folded into the base weights.
@@ -3764,8 +3835,20 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                         if hasattr(tensor, 'full_tensor'):
                             tensor = tensor.full_tensor()
                         for adapter, delta in deltas.items():
-                            tensor = tensor.index_copy(0, module.token_indices[adapter].to(tensor.device),
-                                                       delta.to(tensor.device))
+                            # PEFT 0.20 stores token_indices as a plain list[int]
+                            # (trainable_tokens/config.py), so ``.to`` AttributeErrors on the
+                            # standard CLI spelling. Mirror PEFT's own merge
+                            # (trainable_tokens/layer.py: ``torch.tensor(...).to(device)``);
+                            # a tensor-valued spelling keeps its exact former behaviour.
+                            index = module.token_indices[adapter]
+                            if not isinstance(index, torch.Tensor):
+                                index = torch.tensor(index)
+                            # ``index_copy`` is dtype-strict and the delta can be fp32 while the
+                            # base weight is bf16 (PEFT keeps trainable_tokens deltas in fp32).
+                            # Cast the DELTA to the base weight's dtype+device, exactly what
+                            # PEFT's own merge does (``get_merged_weights``: ``delta.to(W)``);
+                            # upcasting the base would change the wire dtype of the merged key.
+                            tensor = tensor.index_copy(0, index.to(tensor.device), delta.to(tensor))
                 yield normalize_param_name(name, keep_base_layer=False), Torch.to_local_tensor(tensor)
 
     def _get_local_state_dict(self):
@@ -3788,4 +3871,4 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         model = self.strategy.unwrap_model(self.model)
         if isinstance(model, PeftModel):
             return dict(self._local_adapter_merged_generator(model))
-        return self._get_local_state_dict()
+        return dict(self._local_bare_generator(model))

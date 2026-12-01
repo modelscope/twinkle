@@ -202,6 +202,7 @@ def test_weight_sync(model_gpus: int = 2, sampler_gpus: int = 1, vllm_tp: int = 
     responses = sampler.sample(traj, SamplingParams(max_tokens=32, temperature=0.0))
     if callable(responses):
         responses = responses()
+    texts = []
     for response in responses:
         if response and response.sequences:
             tokens = response.sequences[0].tokens
@@ -210,13 +211,16 @@ def test_weight_sync(model_gpus: int = 2, sampler_gpus: int = 1, vllm_tp: int = 
             from modelscope import AutoTokenizer
             tok = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
             text = tok.decode(tokens, skip_special_tokens=True)
+            texts.append(text)
             log(f"  Output: '{text[:200]}'")
 
     log('\n--- PASS: Weight sync completed without OOM or hang ---')
     log(f'  Base sync: {base_time:.2f}s, LoRA sync: {lora_time:.2f}s')
     sampler.shutdown()
     assert base_time > 0, base_time  # a real sync was timed; reaching here IS the rest of the check
-    return True
+    # The sample above used to be logged and discarded, so a sync that left the engine mute still
+    # passed. Require decoded text -- the point of sampling after a sync is that the receiver generates.
+    assert any(t.strip() for t in texts), 'no decoded text after sync — the sampler produced nothing'
 
 
 def main():

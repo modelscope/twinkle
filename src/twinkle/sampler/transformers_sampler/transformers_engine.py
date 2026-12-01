@@ -10,6 +10,7 @@ from twinkle import get_logger, requires
 from twinkle.data_format import SampledSequence, SampleResponse, SamplingParams
 from twinkle.sampler.base_engine import BaseSamplerEngine
 from twinkle.utils import Platform, torch_util
+from twinkle.utils.transformers_utils import unwrap_tokenizer
 
 logger = get_logger()
 
@@ -118,7 +119,10 @@ class TransformersEngine(BaseSamplerEngine):
             )
             loader.model_info.config = config
             if tokenizer is None:
-                tokenizer = getattr(processor, 'tokenizer', processor)
+                # ``MistralCommonBackend`` IS a ``PreTrainedTokenizerBase`` (carries pad/eos ids) yet
+                # also exposes a ``.tokenizer`` holding the raw ``mistral_common`` object, which has no
+                # ``pad_token_id``/``eos_token_id``; the rule lives in ``unwrap_tokenizer``.
+                tokenizer = unwrap_tokenizer(processor)
         if tokenizer is None:
             tokenizer = AutoTokenizer.from_pretrained(model_id, trust_remote_code=trust_remote_code)
         self.tokenizer = tokenizer

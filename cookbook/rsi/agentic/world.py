@@ -638,16 +638,16 @@ class WorldToolsMixin:
             schema for schema in self._world.schemas() if (schema.get('function') or {}).get('name') not in names
         ]
 
-    def step(self, tool_name: str, arguments: dict[str, Any] = None) -> StepResult:
+    def step(self, episode_id: str, tool_name: str, arguments: dict[str, Any] = None) -> StepResult:
         answer = self._answer_world(tool_name, arguments or {})
         if answer is not None:
             return StepResult(observation=answer, reward=0.0, done=False)
-        return super().step(tool_name, arguments)
+        return super().step(episode_id, tool_name, arguments)
 
-    def step_batch(self, calls: Sequence[tuple[str, dict[str, Any]]]) -> list[StepResult]:
+    def step_batch(self, episode_id: str, calls: Sequence[tuple[str, dict[str, Any]]]) -> list[StepResult]:
         """Dispatch host and sandbox calls separately, preserving their original order."""
         if self._world is None:
-            return super().step_batch(calls)
+            return super().step_batch(episode_id, calls)
         sandbox_at: list[int] = []
         out: list[StepResult | None] = [None] * len(calls)
         for index, (name, arguments) in enumerate(calls):
@@ -657,7 +657,7 @@ class WorldToolsMixin:
             else:
                 out[index] = StepResult(observation=answer, reward=0.0, done=False)
         if sandbox_at:
-            forwarded = super().step_batch([calls[i] for i in sandbox_at])
+            forwarded = super().step_batch(episode_id, [calls[i] for i in sandbox_at])
             if len(forwarded) != len(sandbox_at):
                 raise RuntimeError(f'step_batch returned {len(forwarded)} results for '
                                    f'{len(sandbox_at)} forwarded call(s); cannot pair observations '
@@ -678,16 +678,24 @@ class WorldToolsMixin:
             return f'Error: {name} is not available in this environment.'
         return answer
 
-    def close(self) -> None:
+    def close(self, episode_id: str):
+        """End the episode; an owned world's role and receipts go with it.
+
+        ``close`` is per-episode in the session contract, which is where the
+        world's per-episode state belongs: the database role is provisioned per
+        episode and the receipts record what one episode was served, so neither
+        may leak into the next episode on this slot.
+        """
         try:
-            super().close()
+            return super().close(episode_id)
         finally:
             if self._release_world_on_close and self._world is not None:
                 self._world.release()
+                self._world.receipts.clear()
 
-    def clear(self) -> None:
-        """Discard the owned world's previous episode state before reusing a slot."""
-        if self._release_world_on_close and self._world is not None:
-            self._world.release()
-            self._world.receipts.clear()
-        super().clear()
+    def shutdown(self) -> None:
+        try:
+            super().shutdown()
+        finally:
+            if self._release_world_on_close and self._world is not None:
+                self._world.release()

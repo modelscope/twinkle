@@ -240,6 +240,52 @@ class RayHelper:
     _actor_lifecycle_lock = threading.RLock()
     _released_worker_ids: set[str] = set()
 
+    #: The Ray session (``ray.get_runtime_context().get_session_name()``) the class-level state
+    #: above belongs to. ``ray.shutdown()`` is a public Ray API anyone may call (a test tearing
+    #: its session down, an embedding app restarting Ray); the registry handle, created-actors
+    #: log and resource manager do NOT survive it. Without this stamp the next ``initialize``
+    #: submits configs to the dead session's registry ("Can't find actor ... from a different
+    #: cluster") and every later ``shutdown`` fails on cross-session handles it can never kill.
+    _session_name: str | None = None
+
+    @staticmethod
+    def _sync_session() -> None:
+        """Drop session-scoped state when the Ray session changed underneath this process.
+
+        Called at the ``initialize`` / ``shutdown`` entries, before any registry or actor use.
+        A different session name means a different cluster instance: the old handles are
+        unreachable by construction (Ray refuses cross-session calls), so they are dropped
+        with a warning rather than retained -- retaining them poisons every later cleanup
+        with ``ActorHandleNotFoundError``. Reconnecting to the SAME running cluster keeps
+        the session name, so live state is correctly preserved.
+        """
+        import ray
+        if not ray.is_initialized():
+            return
+        name = ray.get_runtime_context().get_session_name()
+        if RayHelper._session_name == name:
+            return
+        previous = RayHelper._session_name
+        if previous is None:
+            # First sync in this process: there is no earlier session whose state could be stale.
+            # Dropping here would discard a resource manager the caller already installed from an
+            # owned allocation (server/sampler/app.py, server/model/runtime.py), and initialize
+            # would then build a second one -- a duplicate GPU placement group that deadlocks.
+            RayHelper._session_name = name
+            return
+        with RayHelper._actor_lifecycle_lock:
+            stale = len(RayHelper._created_actors)
+            RayHelper._created_actors.clear()
+            RayHelper._released_worker_ids.clear()
+        RayHelper._registry = None
+        RayHelper._remote_components.clear()
+        RayHelper.resource_manager = None
+        RayHelper._session_name = name
+        get_logger().warning(
+            'Ray session changed (%s -> %s): dropped %d stale actor handle(s), the registry '
+            'handle and the resource manager; they belong to the previous session and cannot '
+            'be used or killed from this one.', previous, name, stale)
+
     @staticmethod
     def _get_ray_custom_resources(device_groups) -> Dict[str, float]:
         """Return accelerator resources needed for local Ray startup.
@@ -370,6 +416,9 @@ class RayHelper:
                      num_gpus=num_gpus,
                      runtime_env={'worker_process_setup_hook': 'twinkle.infra._ray.ray_helper.worker_setup_hook'})
 
+        # The session may have been restarted outside RayHelper (a raw ray.shutdown() + ray.init()):
+        # invalidate the previous session's registry/actors/resource manager BEFORE reusing them.
+        RayHelper._sync_session()
         if RayHelper.resource_manager is None:
             # Resource manager initializes only once in the pipeline process.
             RayHelper.resource_manager = ResourceManager(nproc_per_node, ncpu_proc_per_node, device_groups)
@@ -400,6 +449,18 @@ class RayHelper:
                     continue
                 try:
                     ray.kill(actor, no_restart=True)
+                except ray.exceptions.ActorHandleNotFoundError:
+                    # Ray cannot resolve this handle in the current session (it was created in a
+                    # previous one, or its creation task never registered). The actor is unreachable
+                    # from here by construction -- kill is impossible, so drop the handle instead of
+                    # retaining it: a retained stale handle fails every later cleanup attempt with
+                    # the same cross-session error. Real cleanup failures still aggregate below.
+                    get_logger().warning(
+                        'Dropping actor handle %s: not resolvable in the current Ray session.',
+                        worker_id_of(actor))
+                    if actor in actors:
+                        actors.remove(actor)
+                    RayHelper._created_actors.remove(actor)
                 except BaseException as error:
                     failures.append(error)
                     get_logger().warning('Failed to release owned worker %s.', worker_id_of(actor), exc_info=True)
@@ -430,6 +491,9 @@ class RayHelper:
         import ray
         if not RayHelper.ray_inited():
             return
+        # Drop handles left by a previous session before releasing: a cross-session handle can
+        # never be killed from here, and retaining it would fail this (and every later) shutdown.
+        RayHelper._sync_session()
         failures = []
         try:
             RayHelper.release_workers(list(RayHelper._created_actors))

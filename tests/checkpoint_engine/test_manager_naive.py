@@ -507,6 +507,12 @@ def test_naive_sync_ema_blends_live_reference_parameters():
         def _get_local_state_dict(self):
             return self._state
 
+        def _get_local_ema_source_state(self):
+            # The manager reads the policy through this hook (manager.py::_sync_ema_naive).
+            # Mirror the mixin default (CheckpointEngineMixin._get_local_ema_source_state):
+            # a plain policy answers with its raw LOCAL state -- the live parameters.
+            return self._get_local_state_dict()
+
     class _EmaSampler(_Sampler):
 
         def __init__(self, state):

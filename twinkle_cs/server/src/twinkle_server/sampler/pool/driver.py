@@ -102,10 +102,7 @@ class SamplerDriver:
             f"sampling_{self.pool_id}_{instance.epoch}", instance.identity
         )
         await self.runtime.shutdown(instance.identity, name)
-        # Idle instances have no work to settle. Orphan recovery only knows
-        # the identity, so it must check persisted ownership too.
-        if not getattr(instance, "requests", True):
-            return
+        # A timed-out request can outlive its active request slot; settle persisted receipts too.
         failure = FutureFailureRecord(
             reason_code="orphaned_replica",
             attribution="server",

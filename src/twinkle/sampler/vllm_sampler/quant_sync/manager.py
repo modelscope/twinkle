@@ -25,7 +25,7 @@ from typing import Any, Dict, Iterable, Iterator, List, Optional, Set, Tuple
 import torch
 
 from twinkle import get_logger
-from .fp8_kernel import scaled_fp8_blockwise
+from .fp8_kernel import scaled_fp8_blockwise, scaled_fp8_per_tensor
 from .mxfp4_kernel import quantize_mxfp4_e2m1
 from .vllm_fp8 import build_fp8_method_patchers, process_fp8_weights_after_loading, stage_fp8_params_for_loading
 from .vllm_mxfp4 import (
@@ -37,7 +37,6 @@ from .vllm_mxfp4 import (
 
 logger = get_logger()
 
-_DEFAULT_WEIGHT_BLOCK_SIZE = (128, 128)
 
 
 @dataclass
@@ -304,13 +303,17 @@ def is_fp8_weight(name: str, model, drafter=None) -> bool:
     return False
 
 
-def _get_weight_block_size(quant_config) -> Tuple[int, int]:
+def _engine_weight_block_size(quant_config) -> Optional[Tuple[int, int]]:
+    """The block layout the ENGINE built its FP8 layers with; ``None`` means per-tensor scales.
+
+    Read off the engine's own quant config, never defaulted: a per-tensor engine (an ``Fp8Config``
+    without ``weight_block_size``) holds one scale per logical matrix, and a blockwise stream
+    handed to it fails the first weight's shape assert.
+    """
     block_size = getattr(quant_config, 'weight_block_size', None)
     if block_size is None and isinstance(quant_config, dict):
         block_size = quant_config.get('weight_block_size')
-    if block_size is None:
-        block_size = _DEFAULT_WEIGHT_BLOCK_SIZE
-    return block_size
+    return (int(block_size[0]), int(block_size[1])) if block_size else None
 
 
 _CHECKPOINT_SCALES: Dict[str, Dict[str, torch.Tensor]] = {}
@@ -511,11 +514,26 @@ def quant_weights(weights: Iterable[Tuple[str, torch.Tensor]],
 
     _quant_state.seen_params.clear()
     _quant_state.fp8_param_names.clear()
-    weight_block_size = _get_weight_block_size(quant_config)
+    weight_block_size = _engine_weight_block_size(quant_config)
 
     for name, weight in weights:
         if not is_fp8_weight(name, model, drafter=drafter):
             yield (name, weight)
+            continue
+
+        if weight_block_size is None:
+            # A per-tensor engine: ``<name>_scale`` holds one scale per logical matrix of the layer
+            # (three for a fused qkv), exactly the vector its ``PerTensorScaleParameter`` loads.
+            module = _owning_module(name, model, drafter)
+            if not name.endswith('weight') or getattr(module, 'logical_widths', None) is None:
+                raise RuntimeError(
+                    f'Per-tensor FP8 weight sync is implemented for dense linear layers only; {name!r} '
+                    'belongs to {kind}. Use a block-quantized FP8 engine (weight_block_size) for it.'
+                    .format(kind='a fused MoE layer' if module is not None else 'no resolvable layer'))
+            param_lp, param_scale = scaled_fp8_per_tensor(weight.to(dtype), module.logical_widths)
+            yield (name, param_lp)
+            yield (name + '_scale', param_scale)
+            del weight, param_lp, param_scale
             continue
 
         param_lp, param_scale = scaled_fp8_blockwise(weight.to(dtype), weight_block_size=weight_block_size)

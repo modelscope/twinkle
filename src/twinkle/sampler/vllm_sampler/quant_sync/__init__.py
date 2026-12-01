@@ -26,7 +26,7 @@ Originally ms-swift's ``swift.dev.weight_sync`` (itself a port of that repo's le
 ingest logic for a vLLM worker, with no dependency on any training framework.
 """
 from .checks import check_quantized_weight_sync
-from .fp8_kernel import FP8_MAX, FP8_MIN, is_triton_available, scaled_fp8_blockwise
+from .fp8_kernel import FP8_MAX, FP8_MIN, is_triton_available, scaled_fp8_blockwise, scaled_fp8_per_tensor
 from .manager import (
                       apply_vllm_quant_patches,
                       get_module_from_param_name,
@@ -79,6 +79,7 @@ __all__ = [
     'quantize_mxfp4_e2m1',
     'requantize_checkpoint',
     'scaled_fp8_blockwise',
+    'scaled_fp8_per_tensor',
     'stage_fp8_params_for_loading',
     'stage_mxfp4_moe_params_for_loading',
     'trainable_mxfp4_expert_modules',
