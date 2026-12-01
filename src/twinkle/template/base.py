@@ -377,6 +377,9 @@ class Template:
     def _engine_input_ids(self, input_ids):
         return input_ids
 
+    def _engine_prompt_ids(self, input_ids, trajectory, *, engine, add_generation_prompt, options):
+        return self._engine_input_ids(input_ids)
+
     @staticmethod
     def _engine_ids_tuple(input_ids) -> tuple[int, ...]:
         """Normalize engine IDs to plain integers for request serialization."""
@@ -421,6 +424,12 @@ class Template:
         else:
             return self._process_mm_string_format(messages, images, videos, audios)
 
+    def _prepare_video_for_template(self, video):
+        return self.preprocess_video(video)
+
+    def _prepare_videos_for_template(self, videos):
+        return self.preprocess_videos(videos)
+
     def _process_mm_list_format(self, messages: list, images: list, videos: list, audios: list) -> list:
         """Process list format content with trajectory-level media."""
         img_iter, vid_iter, aud_iter = iter(images), iter(videos), iter(audios)
@@ -462,7 +471,9 @@ class Template:
                         # Preprocess inline URL
                         for key in (btype, "url", "path"):
                             if key and block.get(key) is not None:
-                                block[key] = getattr(self, f"preprocess_{btype}", lambda x: x)(block[key])
+                                handler = (self._prepare_video_for_template if btype == 'video'
+                                           else getattr(self, f"preprocess_{btype}", lambda x: x))
+                                block[key] = handler(block[key])
                                 break
                     elif btype == "image":
                         url = next(img_iter, None)
@@ -587,7 +598,7 @@ class Template:
             audio for msg in trajectory["messages"] for audio in msg.get("audios", []) or []
         ]
         images = self.preprocess_images(extracted_images)
-        videos = self.preprocess_videos(extracted_videos)
+        videos = self._prepare_videos_for_template(extracted_videos)
         audios = self.preprocess_audios(extracted_audios)
 
         trajectory["messages"] = self._process_mm_messages(trajectory["messages"], images, videos, audios)
@@ -931,7 +942,10 @@ class Template:
                             rendered['messages'], original_ids, kept, render_prefix=render_prefix,
                             span_cache=span_cache,
                             decode=lambda values: self.tokenizer.decode(values, skip_special_tokens=True))
-                    engine_ids = list(self._engine_ids_tuple(self._engine_input_ids(ids)))
+                    engine_ids = self._engine_prompt_ids(
+                        ids, rendered if kept is None else result, engine=engine,
+                        add_generation_prompt=intent.add_generation_prompt, options=options)
+                    engine_ids = list(self._engine_ids_tuple(engine_ids))
                     if not intent.expand_media:
                         result['input_ids'] = engine_ids
                         result = {key: value for key, value in result.items() if key not in self.media_keys(result)}

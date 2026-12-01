@@ -4,6 +4,7 @@ import tempfile
 from collections.abc import Callable
 from contextlib import contextmanager
 from copy import copy
+from dataclasses import dataclass
 from io import BytesIO
 from typing import Any, Optional, Union
 
@@ -14,11 +15,18 @@ from PIL import Image
 from twinkle import remote_class, requires
 from twinkle.data_format import InputFeature
 from twinkle.template.base import ImageInput, Template, VideoInput
+from twinkle.template.contract import MediaBundle
 from twinkle.template.tools import HermesQwenParser
 from twinkle.template.utils import get_inputs_embeds_hf
 from twinkle.utils import load_mm_file
 
 _ROPE_INDEX_CACHE: dict[str, Callable] = {}
+
+
+@dataclass(frozen=True)
+class _PreparedVideo:
+    frames: torch.Tensor
+    metadata: dict[str, Any]
 
 
 @contextmanager
@@ -206,20 +214,94 @@ class Qwen3_5Template(Template):
         image_input.update(self._image_kwargs)
         return fetch_image(image_input, image_patch_size=self.patch_size)
 
-    def preprocess_video(self, video: VideoInput) -> list[Image.Image] | torch.Tensor:
+    def _prepare_image_for_vllm(self, image):
+        return self.preprocess_image(image)
+
+    def _fetch_video(self, video: str) -> _PreparedVideo:
         requires("qwen_vl_utils")
         from qwen_vl_utils.vision_process import fetch_video
 
+        with _as_local_video_path(video) as video_path:
+            frames, metadata = fetch_video({"video": video_path, **self._video_kwargs},
+                                           image_patch_size=self.patch_size, return_video_metadata=True)
+        return _PreparedVideo(frames=frames.to(torch.uint8), metadata=metadata)
+
+    def preprocess_video(self, video: VideoInput) -> list[Image.Image] | torch.Tensor:
         if isinstance(video, str):
-            # Base64 has to become a real file first: the reader backends only take paths/URLs.
-            with _as_local_video_path(video) as video_path:
-                video_input = {"video": video_path, **self._video_kwargs}
-                result = fetch_video(video_input, image_patch_size=self.patch_size, return_video_sample_fps=False)
-            return result
+            return self._fetch_video(video).frames.float()
         elif isinstance(video, list):
             return [self.preprocess_image(frame) for frame in video]
         else:
             return super().preprocess_video(video)
+
+    def _prepare_video_for_template(self, video):
+        return self._fetch_video(video) if isinstance(video, str) else self.preprocess_video(video)
+
+    def _prepare_videos_for_template(self, videos):
+        return [self._prepare_video_for_template(video) for video in videos]
+
+    def _prepare_video_for_vllm(self, video):
+        if not isinstance(video, str):
+            return video
+        prepared = self._fetch_video(video)
+        return prepared.frames.permute(0, 2, 3, 1).contiguous().numpy(), {
+            **prepared.metadata, 'do_sample_frames': False,
+        }
+
+    def _prepare_chat_template(self, trajectory, **kwargs):
+        messages, options = super()._prepare_chat_template(trajectory, **kwargs)
+        template = self.processor.chat_template
+        if isinstance(template, str) and 'preserve_thinking' not in template:
+            # Transformers replaces processor_kwargs when a templating option leaks into **kwargs.
+            options.pop('preserve_thinking', None)
+        return messages, options
+
+    def _apply_chat_template(self, trajectory, add_generation_prompt=False, **kwargs):
+        messages = []
+        metadata = []
+        for message in trajectory['messages']:
+            content = message.get('content')
+            if not isinstance(content, list):
+                messages.append(message)
+                continue
+            blocks = []
+            for block in content:
+                if isinstance(block, dict) and block.get('type') == 'video':
+                    for key in ('video', 'url', 'path'):
+                        value = block.get(key)
+                        if isinstance(value, _PreparedVideo):
+                            block = {**block, key: value.frames}
+                            metadata.append(value.metadata)
+                            break
+                        if value is not None:
+                            metadata.append({})
+                            break
+                blocks.append(block)
+            messages.append({**message, 'content': blocks})
+        if metadata and all(metadata):
+            # The frames already match the source timestamps. Letting Transformers sample them
+            # again would give the training and vLLM prompts different temporal grids.
+            kwargs['processor_kwargs'] = {**kwargs.get('processor_kwargs', {}), 'video_metadata': metadata,
+                                          'do_sample_frames': False}
+        if metadata:
+            # Transformers tokenizes the expanded text as a whole, while vLLM inserts timestamp
+            # tokens at the vision block. A newline keeps the preceding text out of the first timestamp token.
+            chat_template = kwargs.get('chat_template') or self.processor.chat_template
+            if isinstance(chat_template, str):
+                video_placeholder = '<|vision_start|><|video_pad|><|vision_end|>'
+                if video_placeholder in chat_template:
+                    kwargs['chat_template'] = chat_template.replace(video_placeholder, r'\n' + video_placeholder)
+        return super()._apply_chat_template({**trajectory, 'messages': messages}, add_generation_prompt, **kwargs)
+
+    def _engine_prompt_ids(self, input_ids, trajectory, *, engine, add_generation_prompt, options):
+        if engine != 'vllm' or not self.use_chat_template or not MediaBundle.from_sources(trajectory).videos:
+            return super()._engine_prompt_ids(input_ids, trajectory, engine=engine,
+                                              add_generation_prompt=add_generation_prompt, options=options)
+        # Qwen renders timestamps and a vision block per temporal patch when it expands a video.
+        # vLLM expects the original single placeholder and renders that entire sequence itself.
+        render_options = {**options, 'tokenize': False}
+        prompt = self._apply_chat_template(trajectory, add_generation_prompt, **render_options)
+        return self.tokenizer.encode(prompt, add_special_tokens=False)
 
     def _post_encode(self, model, inputs: dict[str, Any]) -> dict[str, Any]:
         input_ids = inputs["input_ids"]
