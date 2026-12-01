@@ -7,6 +7,7 @@ import asyncio
 from collections.abc import Callable
 from typing import Any
 
+from twinkle import DeviceMesh
 from twinkle.data_format import SampledSequence, SampleResponse, SamplingParams
 from twinkle.infra import remote_class, remote_function
 from twinkle_agentic.rollout.multi_turn import MultiTurnRollout
@@ -26,6 +27,7 @@ class MultiTurnVLLMSamplerTQ(VLLMSamplerTQ):
     def __init__(
         self,
         *args,
+        device_mesh: DeviceMesh | None = None,
         multi_turn_factory: MultiTurnEpisodeFactory,
         step_return_contexts: set[str] | frozenset[str] | None = None,
         **kwargs,
@@ -33,6 +35,7 @@ class MultiTurnVLLMSamplerTQ(VLLMSamplerTQ):
         self.multi_turn_factory = multi_turn_factory
         super().__init__(
             *args,
+            device_mesh=device_mesh,
             step_return_contexts=step_return_contexts,
             **kwargs,
         )

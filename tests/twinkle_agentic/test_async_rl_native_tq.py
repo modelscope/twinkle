@@ -6,6 +6,7 @@ import inspect
 import pytest
 
 from twinkle.data_format import SampledSequence, SampleResponse, SamplingParams
+from twinkle.infra import _get_device_mesh_param_name
 from twinkle.metric import MetricRecord
 from twinkle_agentic.async_rl import (AsyncMultiLoraGRPOPipeline, ContextSchedulePolicy, ContextScheduler,
                                       ContextStatus, LoraContext, LoraContextManager, ScheduleCandidate,
@@ -73,6 +74,10 @@ def test_cpu_service_actor_uses_twinkle_ray_mode(monkeypatch):
     }
     assert captured['actor_args'] == ('value', )
     assert captured['actor_kwargs'] == {'enabled': True}
+
+
+def test_multi_turn_sampler_declares_device_mesh_for_remote_init():
+    assert _get_device_mesh_param_name(MultiTurnVLLMSamplerTQ.__init__) == 'device_mesh'
 
 
 def test_train_batch_preserves_position_ids_from_tq():
