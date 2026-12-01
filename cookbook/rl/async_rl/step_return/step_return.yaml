@@ -1,0 +1,127 @@
+runtime:
+  run_id: step_return_multiturn_smoke
+  model_id: ${oc.env:MODEL_ID,ms://Qwen/Qwen3.5-4B}
+  mode: ray
+  model_gpus: 1
+  sampler_gpus: 1
+  sampler_tp: 1
+  sampler_max_loras: 2
+  # 这是 vLLM engine seed，不写入每个 SamplingParams 请求。
+  seed: 1
+  max_staleness: 0
+  max_steps: 1
+  allow_partial_rollout: false
+  rollout_max_retries: 0
+  rollout_retry_delay_s: 0.5
+  keep_adapter_versions: 1
+  output_dir: ${oc.env:OUTPUT_DIR,output/step_return_multiturn}
+
+metrics:
+  enabled: true
+  drain_interval_s: 0.2
+  queue_capacity: 1000
+  close_timeout_s: 10
+  jsonl:
+    enabled: true
+    path: ${oc.env:OUTPUT_DIR,output/step_return_multiturn}/metrics.jsonl
+    summary_path: ${oc.env:OUTPUT_DIR,output/step_return_multiturn}/summary.json
+    batch_size: 1
+    flush_interval_s: 0.2
+  swanlab:
+    enabled: false
+
+template:
+  cls: Qwen3_5Template
+  enable_thinking: false
+
+model:
+  strategy: native_fsdp
+  fsdp_config:
+    reshard_after_forward: true
+  sequence_parallel_size: 1
+  padding_free: false
+  max_length: 2048
+
+sampler:
+  max_model_len: 2048
+  gpu_memory_utilization: 0.55
+  max_num_seqs: 8
+  max_num_batched_tokens: 2048
+  enforce_eager: true
+
+rollout_output:
+  enabled: true
+  output_dir: ${oc.env:OUTPUT_DIR,output/step_return_multiturn}/rollouts
+  include_token_ids: false
+
+tq:
+  polling_mode: true
+  storage_units: 1
+
+scheduler:
+  rollout: {policy: round_robin, max_consecutive_units: 1}
+  advantage: {policy: oldest_partition, max_consecutive_units: 1}
+  train: {policy: sticky, max_consecutive_units: null}
+
+lora:
+  target_modules: [q_proj, v_proj]
+  r: 4
+  alpha: 8
+  dropout: 0.0
+  learning_rate: 2.0e-4
+  lr_scheduler:
+    cls: CosineAnnealingLR
+    T_max: 1
+    eta_min: 0.0
+
+loss:
+  cls: GRPOLoss
+  epsilon: 0.2
+
+multi_turn:
+  factory:
+    class_path: cookbook.rl.async_rl.step_return.arithmetic_agent.make_episode
+    kwargs:
+      max_turns: 3
+
+lora_contexts:
+  - tenant_id: arithmetic
+    training_run_id: step_return_smoke
+    adapter_name: arithmetic_lora
+    advantage:
+      type: StepReturnAdvantage
+      scale: group
+      gamma: 1.0
+    reward:
+      class_path: twinkle.reward.GSM8KAccuracyReward
+    dataset:
+      dataset_id: ${oc.env:STEP_RETURN_DATASET_ID,cookbook/rl/async_rl/step_return/train_smoke.jsonl}
+      subset_name: main
+      split: train
+      data_num: 2
+      max_length: 2048
+      processor: GSM8KProcessor
+      system_prompt: >-
+        这是一个强制的三轮工具调用协议，不得直接解题。
+        第一轮只输出一个 calc 调用，参数是 A*B 的数值，格式必须是
+        <tool_call>{"name":"calc","arguments":{"value":"A*B 的数字"}}</tool_call>。
+        第二轮只输出一个 calc 调用，参数是 C*D 的数值，格式必须是
+        <tool_call>{"name":"calc","arguments":{"value":"C*D 的数字"}}</tool_call>。
+        第三轮禁止调用工具，只输出 \boxed{A*B+C*D 的数字}。
+        不要解释，不要输出 Markdown，不要在一轮中调用两次工具。
+        calc 的 value 必须填写计算后的数字，不能写表达式。
+        工具只返回 done，不返回任何数字。
+    rollout:
+      # 只有 StepReturn context 显式打开逐轮数据面。
+      track_step_returns: true
+      batch_size: 2
+      num_generations: 2
+      max_tokens: 192
+      stop: "</tool_call>"
+      include_stop_str_in_output: true
+      temperature: 1.0
+      top_p: 0.95
+    train:
+      mini_batch_size: 2
+      micro_batch_size: 1
+      dynamic_batching: false

@@ -205,6 +205,11 @@ class AsyncMultiLoraGRPOPipeline:
             )
 
             rollout = item['rollout']
+            track_step_returns = _validate_track_step_returns(
+                rollout,
+                advantage_configs[context.key],
+                context_key=context.key,
+            )
             rollout_batch_size = int(rollout['batch_size'])
             num_generations = int(rollout['num_generations'])
             train_batch_config = TrainBatchConfig(
@@ -235,6 +240,7 @@ class AsyncMultiLoraGRPOPipeline:
                 'context': context,
                 'batch_size': rollout_batch_size,
                 'num_generations': num_generations,
+                'track_step_returns': track_step_returns,
                 'sampling_params': _rollout_sampling_params(rollout),
             }
             train_batch_configs[context.key] = train_batch_config
@@ -668,6 +674,21 @@ def _validate_step_return_runtime(
     if not factory_config.get('class_path'):
         raise ValueError('StepReturnAdvantage requires multi_turn.factory.class_path to produce verified '
                          'MultiTurnRollout step-return fields')
+
+
+def _validate_track_step_returns(
+    rollout_config: dict[str, Any],
+    advantage_config: dict[str, Any],
+    *,
+    context_key: str,
+) -> bool:
+    advantage_type = _validated_advantage_type(advantage_config, context_key=context_key)
+    enabled = bool(rollout_config.get('track_step_returns', False))
+    if advantage_type == 'StepReturnAdvantage' and not enabled:
+        raise ValueError(f'{context_key} uses StepReturnAdvantage but rollout.track_step_returns is false')
+    if advantage_type != 'StepReturnAdvantage' and enabled:
+        raise ValueError(f'{context_key} enables rollout.track_step_returns but does not use StepReturnAdvantage')
+    return enabled
 
 
 def _plain_non_tensor(value: Any) -> Any:
