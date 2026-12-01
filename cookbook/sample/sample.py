@@ -8,29 +8,24 @@ This script demonstrates how to:
 4. Send prompts (Trajectory format) and collect generated responses
 
 Usage:
-    # Single GPU inference
-    SAMPLER_GPUS=1 python sample.py
-
-    # Multi-GPU inference (tensor parallel)
-    SAMPLER_GPUS=2 python sample.py
-
-    # Use a different model / adapter
-    MODEL_ID=/path/to/model LORA_PATH=/path/to/adapter SAMPLER_GPUS=1 python sample.py
+    Set MODEL_ID, LORA_PATH and SAMPLER_GPUS above main().
+    python sample.py
 """
 
 from typing import List, Dict, Any
 
 import twinkle
 from twinkle import DeviceMesh, DeviceGroup, get_device_placement, get_logger
-from twinkle.cli import CLI
 from twinkle.data_format import SamplingParams
 from twinkle.sampler import vLLMSampler
 
 logger = get_logger()
-args = CLI.from_args()
 
-SAMPLER_GPUS = args.infra.sampler_gpus or 1
-LORA_PATH = args.lora.lora_path or '/path/to/lora'
+# Cookbook configuration.
+MODEL_ID = 'ms://Qwen/Qwen3.5-4B'
+
+SAMPLER_GPUS = 1
+LORA_PATH = '/path/to/lora'
 
 
 def build_prompts() -> List[Dict[str, Any]]:
@@ -67,7 +62,7 @@ def main():
 
     # ── 2. Create vLLMSampler with LoRA enabled ────────────────────────
     sampler = vLLMSampler(
-        model_id=args.model.model_id,
+        model_id=MODEL_ID,
         engine_args={
             'gpu_memory_utilization': 0.7,
             'max_model_len': 4096,
@@ -79,7 +74,7 @@ def main():
         device_mesh=sampler_mesh,
         remote_group='sampler',
     )
-    sampler.set_template('Qwen3_5Template', model_id=args.model.model_id)
+    sampler.set_template('Qwen3_5Template', model_id=MODEL_ID)
     logger.info(get_device_placement())
 
     # ── 3. Configure sampling parameters ────────────────────────────────
@@ -92,7 +87,7 @@ def main():
 
     # ── 4. Run inference ────────────────────────────────────────────────
     prompts = build_prompts()
-    logger.info(f'Sampling {len(prompts)} prompts with model {args.model.model_id} ...')
+    logger.info(f'Sampling {len(prompts)} prompts with model {MODEL_ID} ...')
 
     responses = sampler.sample(prompts, sampling_params, adapter_path=LORA_PATH)
 

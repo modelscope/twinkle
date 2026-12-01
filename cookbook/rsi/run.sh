@@ -4,13 +4,12 @@
 #   * the ms-agent harness drives twinkle's own loop and generates through the
 #     local sampler, so only the forward tunnel to the sandbox tools is needed --
 #     no policy endpoint is bound and nothing has to route back from the sandbox;
-#   * the keyword pool is off (--num-keywords 0), so the challenger proposes from
+#   * the keyword pool is off (NUM_KEYWORDS = 0), so the challenger proposes from
 #     scratch and the run starts without first spending rollouts inventing topics;
 #   * 32 concurrent jobs throughout (envs, and the sampler's in-flight cap).
 #
 # Usage (ENV_FILE is required -- set it every launch, no default):
 #     ENV_FILE=.temp/ablate.env sh cookbook/rsi/run.sh
-#     ENV_FILE=.temp/ablate.env sh cookbook/rsi/run.sh --max-steps 50   # extra flags forwarded
 #
 # The sandbox connection (SANDBOX_API_URL, and the ssh tunnel that backs it) lives
 # in that env file, sourced rather than duplicated here.
@@ -48,11 +47,6 @@ if ! curl -sS -m 5 -o /dev/null "$SANDBOX_API_URL" 2>/dev/null; then
 fi
 
 echo "[run] template=$SANDBOX_TEMPLATE api=$SANDBOX_API_URL runner=harness envs=32 keywords=off"
-exec python cookbook/rsi/rsi_grpo.py \
-    --num-envs 32 \
-    --num-keywords 0 \
-    --sandbox-template "$SANDBOX_TEMPLATE" \
-    --sandbox-api-url "$SANDBOX_API_URL" \
-    --agent-config cookbook/rsi/agentic/rsi_agent.yaml \
-    --agent-runner harness \
-    "$@"
+export SANDBOX_TEMPLATE SANDBOX_API_URL
+export RSI_AGENT_CONFIG=cookbook/rsi/agentic/rsi_agent.yaml RSI_AGENT_RUNNER=harness
+exec python cookbook/rsi/rsi_grpo.py

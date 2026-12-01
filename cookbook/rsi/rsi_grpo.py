@@ -20,7 +20,7 @@ challenger about it.
 
 Usage:
     python cookbook/rsi/rsi_grpo.py
-    python cookbook/rsi/rsi_grpo.py --seed-dataset ms://mlabonne/ToolACE --pass-band 1,3
+    # Set SEED_DATASET and PASS_BAND below to use a seed dataset.
 """
 import collections
 import json
@@ -34,7 +34,7 @@ from typing import Any, Dict, Iterator, List, Optional, Tuple
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 # One sample call in flight per workspace: the challenger runs one trajectory per
-# job and holds a workspace for the whole of it, so a cap below ``--num-envs``
+# job and holds a workspace for the whole of it, so a cap below ``NUM_ENVS``
 # leaves workspaces standing still, waiting their turn at the sampler. Set here
 # because the cap is read when vLLMSampler is defined, which is before there are
 # any parsed arguments to read it from -- a run with more workspaces than this
@@ -45,7 +45,6 @@ import twinkle  # noqa: E402
 from twinkle import DeviceGroup, DeviceMesh, get_device_placement, get_logger  # noqa: E402
 from twinkle.advantage import GRPOAdvantage  # noqa: E402
 from twinkle.checkpoint_engine import CheckpointEngineManager  # noqa: E402
-from twinkle.cli import CLI  # noqa: E402
 from twinkle.data_format import SamplingParams, Trajectory, user_data_get  # noqa: E402
 from twinkle.dataset import Dataset, DatasetMeta  # noqa: E402
 from twinkle.metric import CompletionRewardMetric  # noqa: E402
@@ -105,78 +104,104 @@ from cookbook.rsi.seed import ChainSeeder, KeywordSeeder, Seeder, TrajectorySeed
 from cookbook.rsi.task_seed import TaskSeedStore  # noqa: E402
 
 logger = get_logger()
-args = CLI.from_args()
+
+# Cookbook configuration.
+NUM_KEYWORDS = 0
+KEYWORDS_GROUP_SIZE = 3
+KEYWORD_RECYCLE = False
+SWANLAB_PROJECT = os.environ.get('SWANLAB_PROJECT', '')
+SWANLAB_MODE = os.environ.get('SWANLAB_MODE', 'local')
+SWANLAB_EXPERIMENT = os.environ.get('SWANLAB_EXPERIMENT', '')
+SWANLAB_LOG_DIR = os.environ.get('SWANLAB_LOG_DIR', 'outputs/swanlab')
+MIXED_PRECISION = 'bf16'
+VARIABLE_SEQ_LENGTHS = True
+PADDING_FREE = False
+GPU_MEMORY_UTILIZATION = 0.8
+MAX_MODEL_LEN = None
+RESUME_FROM_CHECKPOINT = None
+RESUME_ONLY_MODEL = False
+API_KEY = os.environ.get('LLM_BACKUP_API_KEY', '')
+API_BASE = os.environ.get('LLM_BACKUP_BASE_URL', '')
+API_CONCURRENCY = 32
+API_THINKING_BUDGET = 4096
+PASS_RATE_TARGET = 0.2
+PASS_RATE_WIDTH = 0.3
+MAX_EMPTY_ROUNDS = 0
+CHECK_LANGUAGE = 'python'
+CHECK_RETRIES = 1
+PROBLEM_MAX_CHARS = 8192
+SAVE_FAILED_ROLLOUTS = True
 
 # ========== Configuration ==========
-MODEL_ID = args.model.model_id or 'ms://Qwen/Qwen3.5-4B'
-USE_MEGATRON = args.model.strategy != 'native_fsdp'
+MODEL_ID = 'ms://Qwen/Qwen3.5-4B'
+USE_MEGATRON = True
 
-MODEL_GPUS = args.infra.model_gpus or 4
-SAMPLER_GPUS = args.infra.sampler_gpus or 4
+MODEL_GPUS = 4
+SAMPLER_GPUS = 4
 # The KL anchor, when there is one: frozen weights on their own GPUs.
-REF_GPUS = args.infra.ref_model_gpus or 0
+REF_GPUS = 0
 NUM_GPUS = MODEL_GPUS + SAMPLER_GPUS + REF_GPUS
 
-MAX_NEW_TOKENS = args.sampling.max_tokens or 4096
+MAX_NEW_TOKENS = 4096
 # One bound for the whole loop: rollouts are encoded against it and a trajectory
 # longer than it is not trained on. The measured value for a 4B policy on 4 trainer
 # GPUs is 16384 -- the limit is vocab x length x 2 bytes of logits against whatever
-# the card has left after the weights, so pass --max-length to match the hardware.
-MAX_LENGTH = args.template.max_length
-LEARNING_RATE = args.optimizer.learning_rate or 1e-5
-MAX_STEPS = args.training.max_steps or 200
+# the card has left after the weights, so set MAX_LENGTH to match the hardware.
+MAX_LENGTH = 8192
+LEARNING_RATE = 1e-05
+MAX_STEPS = 200
 # Trajectories a challenger batch has to reach before it is trained on, and the
 # solving side's share of them. Rounded to whole groups: with 8 rollouts a side,
-# --batch-size 128 at 0.5 is 8 proposing groups + 8 solving ones, the shape the
+# BATCH_SIZE = 128 at 0.5 is 8 proposing groups + 8 solving ones, the shape the
 # earlier experiments ran.
-BATCH_SIZE = args.training.batch_size or 8
-SOLVER_RATIO = args.challenger.solver_ratio
-MINI_BATCH_SIZE = args.training.mini_batch_size or 8
-MICRO_BATCH_SIZE = args.training.micro_batch_size or 2
-GRADIENT_ACCUMULATION_STEPS = args.training.gradient_accumulation_steps or 1
-SAVE_STEPS = args.training.save_steps or 50
-OUTPUT_DIR = args.training.output_dir or './output'
-EPSILON = args.loss.epsilon
-# Off by default. Anything above zero needs --ref-model-gpus as well.
-KL_BETA = args.rl.kl_coef
+BATCH_SIZE = 8
+SOLVER_RATIO = 0.5
+MINI_BATCH_SIZE = 8
+MICRO_BATCH_SIZE = 2
+GRADIENT_ACCUMULATION_STEPS = 1
+SAVE_STEPS = 50
+OUTPUT_DIR = './output'
+EPSILON = 0.2
+# Off by default. Anything above zero needs REF_GPUS as well.
+KL_BETA = 0.0
 
 # ========== Challenger configuration ==========
 # One workspace per concurrent job, for the challenger and the solver alike: a
 # task built in one workspace and checked in another is a task nobody can pass.
-NUM_ENVS = args.challenger.num_envs
-WORKSPACE_ROOT = args.challenger.workspace_root
-SAVE_DIR = args.challenger.save_dir
-MAX_TURNS = args.challenger.max_turns
+NUM_ENVS = 32
+WORKSPACE_ROOT = 'output/rsi/workspaces'
+SAVE_DIR = 'output/rsi/proposals'
+MAX_TURNS = 8
 
 # Rollouts spent proposing, and rollouts spent measuring how hard the proposal is.
 # The band is in attempt counts: a task no attempt solves is unverifiable, a task
 # every attempt solves teaches nothing.
-CHALLENGER_ROLLOUTS = args.challenger.num_challenger_rollouts
-DIFFICULTY_ROLLOUTS = args.challenger.num_solver_rollouts
-PASS_BAND = tuple(args.challenger.pass_band)
+CHALLENGER_ROLLOUTS = 8
+DIFFICULTY_ROLLOUTS = 8
+PASS_BAND = (1, 7)
 
 # The API backend, when there is one. Only the appended check-script and statement
 # turns go through it; the acting turns stay on the policy being trained, since
 # those are what the gradient comes from.
-API_MODEL = args.challenger.api_model
+API_MODEL = os.environ.get('LLM_BACKUP_MODEL', '')
 
 # One tool call per reply. A second call in the same reply is made blind -- the
 # observation the first one produced does not exist yet when it is written.
-ONE_CALL_PER_REPLY = args.challenger.one_call_per_reply
+ONE_CALL_PER_REPLY = True
 
 # Optional. Empty means the topics the keyword seeder invents are the only variety.
-SEED_DATASET = args.challenger.seed_dataset
-SEED_SUBSET = args.challenger.seed_subset
-SEED_SPLIT = args.challenger.seed_split
-SEED_LIMIT = args.challenger.seed_limit
+SEED_DATASET = ''
+SEED_SUBSET = ''
+SEED_SPLIT = 'train'
+SEED_LIMIT = 512
 
 # Empty keeps every slot local, which has no isolation beyond a memory cap: the
 # policy is being trained to run commands it wrote itself, in the trainer's own
 # process tree. A template name switches every slot to its own microVM instead,
 # and the workspace then lives inside the VM rather than under workspace_root.
-SANDBOX_TEMPLATE = args.challenger.sandbox_template
-SANDBOX_API_URL = args.challenger.sandbox_api_url
-SANDBOX_TIMEOUT = args.challenger.sandbox_timeout
+SANDBOX_TEMPLATE = os.environ.get('SANDBOX_TEMPLATE', '')
+SANDBOX_API_URL = os.environ.get('SANDBOX_API_URL', '')
+SANDBOX_TIMEOUT = 900
 
 # An agent framework's config hands the solving half over to that framework's own
 # program: it is started on the task, works until it decides it is done, and the
@@ -187,23 +212,23 @@ SANDBOX_TIMEOUT = args.challenger.sandbox_timeout
 # either way: it needs to interrupt the conversation to ask for a check script,
 # which is exactly what an agent that owns its loop will not allow.
 # Sandboxed runs only: the agent needs a machine of its own to work in.
-AGENT_CONFIG = args.challenger.agent_config
-AGENT_RUNNER = args.challenger.agent_runner
-AGENT_ENDPOINT_HOST = args.challenger.agent_endpoint_host
-AGENT_ENDPOINT_PORT = args.challenger.agent_endpoint_port
-AGENT_TIMEOUT = args.challenger.agent_timeout
+AGENT_CONFIG = os.environ.get('RSI_AGENT_CONFIG', '')
+AGENT_RUNNER = os.environ.get('RSI_AGENT_RUNNER', 'external')
+AGENT_ENDPOINT_HOST = ''
+AGENT_ENDPOINT_PORT = 0
+AGENT_TIMEOUT = 1800
 if AGENT_CONFIG and AGENT_RUNNER not in ('external', 'harness'):
-    raise SystemExit(f"--agent-runner must be 'external' or 'harness', got {AGENT_RUNNER!r}")
+    raise SystemExit(f"AGENT_RUNNER must be 'external' or 'harness', got {AGENT_RUNNER!r}")
 if AGENT_CONFIG and not SANDBOX_TEMPLATE:
-    raise SystemExit('--agent-config needs --sandbox-template: the agent runs commands it '
+    raise SystemExit('AGENT_CONFIG needs SANDBOX_TEMPLATE: the agent runs commands it '
                      'wrote itself, and a local workspace is the trainer\'s own process tree')
 if AGENT_CONFIG and AGENT_RUNNER == 'external' and not AGENT_ENDPOINT_HOST:
-    raise SystemExit('--agent-config with --agent-runner external needs --agent-endpoint-host: the '
+    raise SystemExit('AGENT_CONFIG with AGENT_RUNNER external needs AGENT_ENDPOINT_HOST: the '
                      'agent calls the policy from inside the sandbox, where loopback is the sandbox '
                      'itself. Give the address of this host that the sandbox can reach. (The '
                      "'harness' runner drives the loop locally and needs no endpoint.)")
 
-KEYWORD_PATH = args.challenger.keyword_path
+KEYWORD_PATH = 'output/rsi/keywords.jsonl'
 KEYWORD_QUERIES = [
     'data files: parsing, reshaping, and summarising CSV/JSON/YAML on disk',
     'text processing: extracting, rewriting, and validating structured text',
@@ -268,18 +293,18 @@ def create_seeder(sampler, rollout_template, sampling_params, knowledge_store=No
         # No summarizer: the rows are prompts, not episodes, and short enough to
         # hand over whole. One that quotes whole transcripts wants one.
         seeders.append(TrajectorySeeder(trajectories))
-    # --num-keywords 0 turns the keyword pool off: no rollouts are spent inventing
+    # NUM_KEYWORDS = 0 turns the keyword pool off: no rollouts are spent inventing
     # topics before training, and with no seed dataset either the challenger just
     # proposes from scratch. Any positive count keeps the pool.
-    if args.challenger.num_keywords > 0:
+    if NUM_KEYWORDS > 0:
         seeders.append(
             KeywordSeeder(
                 query=KEYWORD_QUERIES,
                 backend=sampler,
                 path=KEYWORD_PATH,
-                num_keywords=args.challenger.num_keywords,
-                keywords_group_size=args.challenger.keywords_group_size,
-                recycle=args.challenger.keyword_recycle,
+                num_keywords=NUM_KEYWORDS,
+                keywords_group_size=KEYWORDS_GROUP_SIZE,
+                recycle=KEYWORD_RECYCLE,
                 template=rollout_template,
                 sampling_params=sampling_params,
             ))
@@ -490,7 +515,7 @@ def main():
             novelty_floor=float(os.environ.get('TWINKLE_RSI_NOVELTY_FLOOR', '1.0')),
             novelty_cluster_quantile=float(os.environ.get('TWINKLE_RSI_NOVELTY_QUANTILE', '0.75')),
             novelty_tries=int(os.environ.get('TWINKLE_RSI_NOVELTY_TRIES', '3')),
-            novelty_workers=args.challenger.api_concurrency,
+            novelty_workers=API_CONCURRENCY,
             novelty_model=os.environ.get('TWINKLE_RSI_NOVELTY_MODEL') or API_MODEL or None,
             max_build_files=int(os.environ.get('TWINKLE_RSI_MAX_BUILD_FILES', '4')),
             stop_after_stuck_turns=int(os.environ.get('TWINKLE_RSI_STOP_AFTER_STUCK_TURNS', '2')),
@@ -500,7 +525,7 @@ def main():
             overlong_max_penalty=float(os.environ.get('TWINKLE_RSI_OVERLONG_MAX_PENALTY', '1.0')),
         )
         RsiChallenger.validate_options(curriculum)
-        if args.challenger.check_language != 'python':
+        if CHECK_LANGUAGE != 'python':
             raise ValueError('the sandbox RSI curriculum uses Python verifier scripts')
     if world is not None:
         logger.info(f'[rsi] host world at {world.root}: '
@@ -526,12 +551,12 @@ def main():
 
     # The dashboard, if one was asked for. Init once: a second call raises.
     swan = None
-    if args.report.swanlab_project and args.report.swanlab_mode != 'disabled':
+    if SWANLAB_PROJECT and SWANLAB_MODE != 'disabled':
         import swanlab
-        swanlab.init(project=args.report.swanlab_project,
-                     experiment_name=args.report.swanlab_experiment or None,
-                     logdir=args.report.swanlab_log_dir,
-                     mode=args.report.swanlab_mode)
+        swanlab.init(project=SWANLAB_PROJECT,
+                     experiment_name=SWANLAB_EXPERIMENT or None,
+                     logdir=SWANLAB_LOG_DIR,
+                     mode=SWANLAB_MODE)
         swan = swanlab
 
     # The actor. Full-parameter: no adapter is added, so every weight is trained and
@@ -543,8 +568,8 @@ def main():
     if USE_MEGATRON:
         from twinkle.model.megatron import MegatronModel
         model = MegatronModel(model_id=MODEL_ID, device_mesh=model_mesh, remote_group='model',
-                              mixed_precision=args.model.mixed_precision,
-                              variable_seq_lengths=args.model.variable_seq_lengths)
+                              mixed_precision=MIXED_PRECISION,
+                              variable_seq_lengths=VARIABLE_SEQ_LENGTHS)
         model.set_optimizer('default', lr=LEARNING_RATE)
         model.set_lr_scheduler('default', lr_decay_steps=MAX_STEPS, max_lr=LEARNING_RATE)
     else:
@@ -553,11 +578,11 @@ def main():
         model.set_optimizer('AdamW', lr=LEARNING_RATE)
         model.set_lr_scheduler('CosineAnnealingLR', T_max=MAX_STEPS, eta_min=0)
     if KL_BETA > 0 and not REF_GPUS:
-        raise RuntimeError(f'--kl-coef {KL_BETA} needs ref_logps to act on, and there is no '
-                           f'reference model without --ref-model-gpus. Set one, or set '
-                           f'--kl-coef 0.')
+        raise RuntimeError(f'KL_BETA {KL_BETA} needs ref_logps to act on, and there is no '
+                           f'reference model without REF_GPUS. Set one, or set '
+                           f'KL_BETA 0.')
     model.set_loss('GRPOLoss', epsilon=EPSILON, beta=KL_BETA)
-    model.set_processor(InputProcessor, padding_free=args.training.padding_free)
+    model.set_processor(InputProcessor, padding_free=PADDING_FREE)
     # 'raise', not the rollout template's 'delete': inputs / old_logps / advantages
     # are handed to forward_backward as parallel lists, so a row dropped during
     # encoding would pair every later row with someone else's advantage. Nothing
@@ -573,8 +598,8 @@ def main():
     sampler = vLLMSampler(
         model_id=MODEL_ID,
         engine_args={
-            'gpu_memory_utilization': args.sampler.gpu_memory_utilization,
-            'max_model_len': args.sampler.max_model_len or MAX_LENGTH,
+            'gpu_memory_utilization': GPU_MEMORY_UTILIZATION,
+            'max_model_len': MAX_MODEL_LEN or MAX_LENGTH,
         },
         device_mesh=sampler_mesh,
         remote_group='sampler',
@@ -591,14 +616,14 @@ def main():
         if USE_MEGATRON:
             from twinkle.model.megatron import MegatronModel
             ref_model = MegatronModel(model_id=MODEL_ID, device_mesh=ref_mesh, remote_group='ref',
-                                      mixed_precision=args.model.mixed_precision,
-                                      variable_seq_lengths=args.model.variable_seq_lengths)
+                                      mixed_precision=MIXED_PRECISION,
+                                      variable_seq_lengths=VARIABLE_SEQ_LENGTHS)
         else:
             ref_model = TransformersModel(model_id=MODEL_ID, device_mesh=ref_mesh, remote_group='ref')
         # advantages=None on this path, so GRPOLoss short-circuits to a zero loss and
         # only the logps are harvested.
         ref_model.set_loss('GRPOLoss', epsilon=EPSILON)
-        ref_model.set_processor(InputProcessor, padding_free=args.training.padding_free)
+        ref_model.set_processor(InputProcessor, padding_free=PADDING_FREE)
         # 'raise' for the actor's reason, and one more: the rows this returns are
         # zipped with the actor's own forward, so a row missing on one side only
         # would anchor the KL of every token after it to the wrong sequence.
@@ -608,14 +633,14 @@ def main():
     ckpt_manager = CheckpointEngineManager(model=model, sampler=sampler)
 
     optim_step = 0
-    if args.training.resume_from_checkpoint:
-        state = model.resume_from_checkpoint(args.training.resume_from_checkpoint,
-                                             resume_only_model=args.training.resume_only_model)
+    if RESUME_FROM_CHECKPOINT:
+        state = model.resume_from_checkpoint(RESUME_FROM_CHECKPOINT,
+                                             resume_only_model=RESUME_ONLY_MODEL)
         # There is no dataloader to skip forward: the tasks this loop trains on do
         # not exist yet. Only the step counter carries over, so the schedule and
         # MAX_STEPS mean the same thing across a restart.
         optim_step = int(state.get('cur_step') or 0)
-        logger.info(f'[rsi] resumed {args.training.resume_from_checkpoint} at step {optim_step}')
+        logger.info(f'[rsi] resumed {RESUME_FROM_CHECKPOINT} at step {optim_step}')
 
     # The local template every rollout encodes with. 'delete' rather than a
     # truncation: half an episode teaches the wrong lesson about its own reward.
@@ -640,11 +665,11 @@ def main():
     api = None
     api_kwargs = None
     if API_MODEL:
-        api = OpenAI(API_MODEL, api_key=args.challenger.api_key or None,
-                     base_url=args.challenger.api_base or None,
-                     concurrency=args.challenger.api_concurrency)
-        if args.challenger.api_thinking_budget > 0:
-            api_kwargs = {'extra_body': {'thinking_budget': args.challenger.api_thinking_budget}}
+        api = OpenAI(API_MODEL, api_key=API_KEY or None,
+                     base_url=API_BASE or None,
+                     concurrency=API_CONCURRENCY)
+        if API_THINKING_BUDGET > 0:
+            api_kwargs = {'extra_body': {'thinking_budget': API_THINKING_BUDGET}}
 
     # The task factory: act, verify, describe, then keep only what lands in band.
     # One workspace per concurrent job either way, and how many there are is how
@@ -705,16 +730,16 @@ def main():
         num_challenger_rollouts=CHALLENGER_ROLLOUTS,
         num_solver_rollouts=DIFFICULTY_ROLLOUTS,
         pass_band=PASS_BAND,
-        pass_rate_target=args.challenger.pass_rate_target,
-        pass_rate_width=args.challenger.pass_rate_width,
-        max_empty_rounds=args.challenger.max_empty_rounds,
-        check_language=args.challenger.check_language,
-        check_retries=args.challenger.check_retries,
-        problem_max_chars=args.challenger.problem_max_chars,
+        pass_rate_target=PASS_RATE_TARGET,
+        pass_rate_width=PASS_RATE_WIDTH,
+        max_empty_rounds=MAX_EMPTY_ROUNDS,
+        check_language=CHECK_LANGUAGE,
+        check_retries=CHECK_RETRIES,
+        problem_max_chars=PROBLEM_MAX_CHARS,
         brittle_check_fn=brittle_check_reason,
         api=api,
         save_dir=SAVE_DIR,
-        save_failed_rollouts=args.challenger.save_failed_rollouts,
+        save_failed_rollouts=SAVE_FAILED_ROLLOUTS,
         # Passed through to the challenger's own MultiTurnRollout.
         template=rollout_template,
         sampling_params=sampling_params,
