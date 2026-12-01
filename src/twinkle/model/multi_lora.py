@@ -289,19 +289,22 @@ class MultiLora:
         if not self.has_lora(tenant_adapter_name):
             raise ValueError(f'Adapter {tenant_adapter_name} does not exist')
         adapter_name = self.find_lora_by_tenant(tenant_adapter_name).adapter_name
-        if isinstance(self.module, list):
-            for _module in self.module:
-                if call_enable:
-                    # This will cost time
-                    _module.enable_adapter_layers()
-                if _module.active_adapter != adapter_name:
-                    _module.set_adapter(adapter_name)
-        else:
+        modules = self.module if isinstance(self.module, list) else [self.module]
+        switched = False
+        for _module in modules:
             if call_enable:
                 # This will cost time
-                self.module.enable_adapter_layers()
-            if self.module.active_adapter != adapter_name:
-                self.module.set_adapter(adapter_name)
+                _module.enable_adapter_layers()
+                switched = True
+            if _module.active_adapter != adapter_name:
+                _module.set_adapter(adapter_name)
+                switched = True
+        # enable_adapter_layers / set_adapter follow PEFT's single-adapter semantics: only the
+        # active adapter keeps requires_grad, every other slot is flipped to False. DDP/FSDP
+        # registered all slots at wrap time, so restore the all-trainable mask, but only after a
+        # real switch -- the steady state (same tenant) must not walk the module tree again.
+        if switched:
+            self.enable_slot_gradients()
 
     def deactivate_adapter(self):
         if isinstance(self.module, list):
@@ -340,6 +343,9 @@ class MultiLora:
     @contextmanager
     def _disable_lora_context(self, tenant_adapter_name):
         self.deactivate_adapter()
+        # disable_adapter_layers flips every slot to requires_grad=False too; the reference
+        # forward must keep the trainable set the wrap registered.
+        self.enable_slot_gradients()
         try:
             yield
         finally:

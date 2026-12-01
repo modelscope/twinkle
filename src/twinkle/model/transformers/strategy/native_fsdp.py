@@ -83,26 +83,6 @@ class NativeFSDPStrategy(TransformerStrategyBase):
         self.set_rank0_pre_ep_full_state_dict(clone_state_dict_to_cpu(model.state_dict()) if is_source_rank else {})
         self._pre_ep_state_captured = True
 
-    def prepare_adapter_config(self, config_or_dir, *, enable_ep: bool):
-        if not enable_ep:
-            return config_or_dir
-
-        from peft import LoraConfig
-
-        if not isinstance(config_or_dir, LoraConfig):
-            return config_or_dir
-
-        target_params = getattr(config_or_dir, 'target_parameters', None) or []
-        if target_params:
-            if getattr(config_or_dir, 'use_dora', False):
-                raise ValueError('PEFT ParamWrapper does not support use_dora=True with target_parameters; '
-                                 'disable DoRA when training expert parameters.')
-            if getattr(config_or_dir, 'lora_bias', False):
-                raise ValueError('PEFT ParamWrapper does not support lora_bias=True with target_parameters.')
-            if float(getattr(config_or_dir, 'lora_dropout', 0.0)) > 0.0:
-                raise ValueError('PEFT ParamWrapper does not support lora_dropout>0 with target_parameters.')
-        return config_or_dir
-
     def set_rank0_pre_ep_full_state_dict(self, state_dict: Dict[str, torch.Tensor]) -> None:
         self._rank0_pre_ep_full_state_dict = state_dict
 

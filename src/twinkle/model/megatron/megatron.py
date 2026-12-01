@@ -48,6 +48,7 @@ from twinkle.template import Template
 from twinkle.template.utils import construct_template
 from twinkle.utils import construct_class, get_logger, pad_and_stack_tensors, selective_log_softmax
 from twinkle.utils.storage import Storage, is_remote_url, to_local
+from twinkle.utils.trainer_state import dump_trainer_state, load_trainer_state
 from .moe.router_replay import RouterReplay
 from .mtp.mtp import MtpTrainingState
 from .utils._mindspeed_runtime import ensure_mindspeed_adaptor_patched, finalize_megatron_npu_patches
@@ -1341,7 +1342,10 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
             if output_frame == 'response':
                 # The public return copy only; eval_status.outputs keeps the full-length tensors.
                 model_output = self._project_response_output(model_output, inputs, response_rows, optimizer_config)
-            if output_fields:
+            # Under PP > 1 only the last stage produces the payload channels, and only its return
+            # value is collected (get_collect_ranks prefers the last PP stage); the other stages'
+            # empty outputs have no reader.
+            if output_fields and mpu.is_pipeline_last_stage():
                 for field in output_fields:
                     if model_output.get(field) is None:
                         raise ValueError(f'output_fields requested {field!r} but this forward produced none')
@@ -1808,8 +1812,7 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
             def _finalize_async_checkpoint() -> None:
                 rank = dist.get_rank()
                 if rank == 0:
-                    with open(state_path, 'w') as f:
-                        json.dump(trainer_state, f, indent=2)
+                    dump_trainer_state(trainer_state, state_path, indent=2)
                     tracker_path = os.path.join(checkpoint_dir, 'latest_checkpointed_iteration.txt')
                     with open(tracker_path, 'w') as f:
                         # frozen trigger-time step, not the live cur_step which training advances before
@@ -1830,8 +1833,7 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
             return lease.target
         rank = dist.get_rank() if dist.is_initialized() else 0
         if rank == 0 and save_optimizer:
-            with open(state_path, 'w') as f:
-                json.dump(trainer_state, f, indent=2)
+            dump_trainer_state(trainer_state, state_path, indent=2)
 
         # Copy the run metadata and rotate only after every checkpoint component has completed:
         # commit flushes this rank's files, and the seal inside it orders the barrier and
@@ -1893,7 +1895,7 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
             self._load_task_head_checkpoint(checkpoint_dir, adapter_name)
             optimizer_config = self.optimizer_group.get(adapter_name)
             if optimizer_config is not None and optimizer_config.optimizer is not None:
-                optimizer_config.optimizer.reload_model_params()
+                self._refresh_optimizer_weights(optimizer_config.optimizer)
 
         if dist.is_initialized():
             dist.barrier()
@@ -1942,8 +1944,7 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
 
         trainer_state_path = os.path.join(to_local(checkpoint_dir, require=('trainer_state.json',)),
                                           'trainer_state.json')
-        with open(trainer_state_path) as f:
-            trainer_state = json.load(f)
+        trainer_state = load_trainer_state(trainer_state_path)
         from twinkle.model.base import warn_cumulative_metric_state_not_restored
         warn_cumulative_metric_state_not_restored(optimizer_config, 'megatron')
         result = {
@@ -1985,8 +1986,23 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
             replica_id=mpu.get_data_parallel_rank(with_context_parallel=True),
         )
 
-    @staticmethod
+    def _refresh_optimizer_weights(self, optimizer) -> None:
+        """Make the optimizer's view of the weights match what ``load`` just wrote.
+
+        Under Megatron-FSDP the module parameters ARE the optimizer's fp32 main weights, and the
+        bf16 compute weights are refreshed from them after ``optimizer.step()`` only (mcore's
+        ``_copy_main_params_to_model_params``): a resumed run would otherwise forward its first
+        step through the stale compute weights. Every other layout keeps separate model params,
+        which ``reload_model_params`` re-reads.
+        """
+        if self.strategy.uses_fsdp(self.strategy.ddp_config):
+            for model_chunk in optimizer.model_chunks:
+                model_chunk.param_and_grad_buffer.copy_main_weights_to_model_weights()
+        else:
+            optimizer.reload_model_params()
+
     def _generate_state_dict(
+        self,
         model: list,
         optimizer=None,
         opt_param_scheduler=None,
@@ -2003,9 +2019,11 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         # DDP/FSDP/Float16Module wrappers prepend 'module.' to every sharded key. The checkpoint
         # contract (legacy save_mcore_checkpoint/load_mcore_checkpoint, mcore->HF conversion) uses
         # bare mcore names, and both this save path and the resume load template go through here,
-        # so unwrap at the single seam.
-        from megatron.core.utils import unwrap_model
-        model = unwrap_model(model)
+        # so unwrap at the single seam. mcore's own unwrap_model does not know the MegatronFSDP
+        # inner wrapper (only the mcore_fsdp_adapter around it), so it stops one level short and
+        # sharded_state_dict is then called on a wrapper that has no such method; the strategy's
+        # unwrap is the version-aware one that already handles both FSDP generations.
+        model = self.strategy.unwrap_model(model)
 
         state_dict: dict = {
             'checkpoint_version': 3.0,
@@ -2625,7 +2643,12 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
                 if isinstance(_model, PeftModel):
                     _model.unmerge_adapter()
 
-        if base_sync_done and adapter_name:
+        # A merged publication carries the policy and must fold the adapter in on EVERY call;
+        # base_sync_done only separates base from adapter in the LoRA-only protocol (see the
+        # transformers backend's sync_weights).
+        merged_peft = merge_and_sync and any(
+            isinstance(_model, PeftModel) for _model in self.strategy.unwrap_model(self.model))
+        if adapter_name and (base_sync_done or merged_peft):
             # The first base model synchronization finished, and is lora training
             if merge_and_sync:
 

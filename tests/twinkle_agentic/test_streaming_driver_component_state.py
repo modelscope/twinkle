@@ -1,11 +1,18 @@
 import copy
 from concurrent.futures import Future
 
-import json
 import torch
 
+from twinkle.utils.trainer_state import dump_trainer_state, load_trainer_state
 from twinkle_agentic.async_rl import StreamingDriver
 from twinkle_agentic.rollout.multi_turn import RolloutStatus
+
+
+def _through_checkpoint(state, tmp_path):
+    """What a resume hands back after the state went through ``trainer_state.json`` + its sidecar."""
+    path = tmp_path / 'trainer_state.json'
+    dump_trainer_state({'cur_step': 3, 'component_states': {'streaming_driver': state}}, path, indent=2)
+    return load_trainer_state(str(path))['component_states']['streaming_driver']
 
 
 class _Rollout:
@@ -179,7 +186,7 @@ def test_component_snapshot_does_not_mutate_scheduling_state():
     _finish(driver, rollout)
 
 
-def test_component_state_persists_multimodal_query_and_replays_it():
+def test_component_state_persists_multimodal_query_and_replays_it(tmp_path):
     query = {
         "messages": [{
             "role": "user",
@@ -196,7 +203,8 @@ def test_component_state_persists_multimodal_query_and_replays_it():
     source._admit()
 
     state = source.state_dict()
-    json.dumps(state)
+    # The checkpoint write is what makes the state JSON-safe (tensors go to the safetensors sidecar).
+    state = _through_checkpoint(state, tmp_path)
 
     restored_rollout = _Rollout()
     restored = StreamingDriver([], restored_rollout, batch_size=2, num_generations=2)

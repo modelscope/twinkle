@@ -62,6 +62,7 @@ from twinkle.utils import (construct_class, get_logger, prepare_replayed_selecti
 from twinkle.utils.framework import Torch
 from twinkle.utils.grad_clip import normalize_and_clip_grad_norm
 from twinkle.utils.storage import Storage, is_remote_url, to_local, write_dir
+from twinkle.utils.trainer_state import dump_trainer_state, load_trainer_state
 from twinkle.utils.transformers_utils import filter_from_config_kwargs, unwrap_tokenizer
 
 logger = get_logger()
@@ -2969,8 +2970,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         }
 
         def _write_trainer_state() -> None:
-            with open(os.path.join(output_dir, 'trainer_state.json'), 'w', encoding='utf-8') as f:
-                json.dump(trainer_state, f)
+            dump_trainer_state(trainer_state, os.path.join(output_dir, 'trainer_state.json'))
 
         # Under async_save the trainer_state.json is the resume completion marker: defer it to the
         # background write so a crash mid-write cannot leave a directory that looks complete.
@@ -3179,8 +3179,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
     def _restore_training_state(self, checkpoint_dir, *, adapter_name=''):
         checkpoint_dir = to_local(checkpoint_dir, require=('trainer_state.json',))
         trainer_state_path = os.path.join(checkpoint_dir, 'trainer_state.json')
-        with open(trainer_state_path) as f:
-            trainer_state = json.load(f)
+        trainer_state = load_trainer_state(trainer_state_path)
         if trainer_state['cur_step'] % trainer_state['gradient_accumulation_steps']:
             raise ValueError(
                 'Checkpoint was saved during gradient accumulation without pending gradients; '
@@ -3293,8 +3292,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         freeze_aligner = kwargs.pop('freeze_aligner', True)
         unwrapped_model = self.strategy.unwrap_model(self.model)
         if not isinstance(config_or_dir, str):
-            config_or_dir = self.strategy.prepare_adapter_config(
-                config_or_dir, enable_ep=getattr(self, '_enable_expert_parallel', False))
+            config_or_dir = self.strategy.prepare_adapter_config(config_or_dir, unwrapped_model)
 
         if getattr(self, '_enable_expert_parallel', False):
             self.strategy.capture_pre_ep_state_if_needed(self.model, enable_ep=self._enable_expert_parallel)
@@ -3702,7 +3700,12 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             with self.strategy.params_for_read(self.model, list(model.parameters())):
                 _tied_duplicates = _local_tied_names()
 
-                if base_sync_done and adapter_name:
+                # A merged publication carries the policy, so it must fold the adapter in on EVERY
+                # call. base_sync_done only distinguishes base from adapter only in the LoRA-only
+                # protocol; gating the merge on it made a resumed run's first publication ship the
+                # bare base while the trainer kept the trained adapter.
+                merged_peft = merge_and_sync and isinstance(model, PeftModel)
+                if adapter_name and (base_sync_done or merged_peft):
                     if merge_and_sync:
                         # LoRA Training and sync full model(merge_adapter)
                         # merge and skip lora weigts(already merged)
