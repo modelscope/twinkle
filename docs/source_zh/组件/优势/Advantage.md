@@ -31,7 +31,7 @@ class Advantage:
 
 ## 可用的优势函数
 
-Twinkle 提供了两种优势函数实现:
+Twinkle 提供了多种优势函数实现:
 
 ### GRPOAdvantage
 
@@ -53,9 +53,21 @@ RLOO (Reinforcement Learning with Leave-One-Out) 优势函数使用留一法计�
 
 详见: [RLOOAdvantage](RLOOAdvantage.md)
 
+### StepReturnAdvantage
+
+`StepReturnAdvantage` 使用多轮轨迹中的逐轮奖励计算折扣回报，并把 advantage 展开到
+对应 turn 的可训练 token。
+
+- 适合环境能够提供可靠逐步奖励的多轮 Agent 场景
+- 未提供 step reward 或全部 step reward 为零时保持与 GRPO 一致
+- 要求调用方提供经过校验的逐轮奖励和 token 数
+
+详见: [StepReturnAdvantage](StepReturnAdvantage.md)
+
 ## 如何选择
 
 - **GRPO**: 适合样本数量较少(4 个左右)的场景,计算效率高
 - **RLOO**: 适合样本数量较多(8 个以上)的场景,理论效果更好
+- **StepReturn**: 适合多轮 Agent 且环境能提供可靠逐步奖励的场景
 
 > 优势函数的选择对 RLHF 训练效果有重要影响。建议根据计算资源和样本数量选择合适的方法。
