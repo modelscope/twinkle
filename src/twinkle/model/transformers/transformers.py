@@ -2020,7 +2020,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             **kwargs,
         )
 
-    @remote_function(dispatch='slice_dp', collect='tensor_dict', sync=True)
+    @remote_function(dispatch='slice_dp', collect='tensor_dict')
     @timed
     def forward_backward(
         self,
@@ -2129,12 +2129,11 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             optimizer_config.train_status.num_tokens = 0
             return grad_norm
 
-    # sync=True: an optimizer step is a barrier in the training loop's semantics -- the very next
-    # remote call (weight sync, eval, save) must observe the stepped parameters. Making it declared-
-    # sync (rather than each recipe wrapping its call in collect()) also materializes worker
-    # exceptions at the call site in ray mode: a failed step surfaces immediately instead of parking
-    # inside the discarded LazyCollect and logging "Unhandled error" per rank.
-    @remote_function(dispatch='all', sync=True)
+    # No sync: an actor runs its calls in submission order, so the very next remote call (weight
+    # sync, eval, save) already observes the stepped parameters. A failed step surfaces through the
+    # caller's unread-result check at its next call (``_raise_pending_failures`` in dispatch.py)
+    # instead of parking inside the discarded LazyCollect.
+    @remote_function(dispatch='all')
     @timed
     def clip_grad_and_step(self, max_grad_norm: float = 1.0, norm_type=2, **kwargs):
         probe = os.environ.get('TWINKLE_STEP_DELTA_PROBE')

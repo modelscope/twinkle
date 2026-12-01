@@ -502,10 +502,11 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         return self._mtp.pop(loss_scale)
 
 
-    # sync=True orders the workers for PP's NCCL collectives; lazy_collect follows the global default
-    # (True) so the return keeps the Future protocol. Note the sync collect itself still materializes
-    # on the calling side -- the handle is a value wrapper there, resolved like any other.
-    @remote_function(dispatch='slice_dp', collect='tensor_dict', sync=True)
+    # No sync: the ranks are Ray actors fed by one caller, so each runs the calls in submission
+    # order (PP's NCCL P2P pairs up without a driver-side barrier) and the return stays a
+    # reference -- a caller that needs a value reads it, one that forwards it to the next remote
+    # call never materialises it here.
+    @remote_function(dispatch='slice_dp', collect='tensor_dict')
     @timed
     def forward_only(self,
                      *,
@@ -656,7 +657,7 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
     def backward(self, **kwargs):
         raise NotImplementedError('Megatron only supports `forward_backward` and `forward_only`')
 
-    @remote_function(dispatch='slice_dp', collect='tensor_dict', sync=True)
+    @remote_function(dispatch='slice_dp', collect='tensor_dict')
     @timed
     def forward_backward(self,
                          *,
@@ -668,8 +669,9 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
                          **kwargs):
         """Combined forward and backward pass using Megatron's scheduler.
 
-        sync=True is required in Ray mode: pipeline parallel's NCCL P2P needs all ranks to enter
-        simultaneously. ``get_forward_backward_func()`` picks the schedule (1F1B / interleaved /
+        No sync: every rank is a Ray actor fed by this one caller, so the ranks run the call in
+        submission order and PP's NCCL P2P pairs up without a driver-side barrier; the return is
+        a reference. ``get_forward_backward_func()`` picks the schedule (1F1B / interleaved /
         no-pipeline) and accumulates gradients across microbatches.
 
         Args:
@@ -1700,12 +1702,11 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
             raise NotImplementedError(
                 f'Unsupported scheduler: {scheduler_cls}, only support OptimizerParamScheduler currently.')
 
-    # sync=True: an optimizer step is a barrier in the training loop's semantics -- the very next
-    # remote call (weight sync, eval, save) must observe the stepped parameters. Making it declared-
-    # sync (rather than each recipe wrapping its call in collect()) also materializes worker
-    # exceptions at the call site in ray mode: a failed step surfaces immediately instead of parking
-    # inside the discarded LazyCollect and logging "Unhandled error" per rank.
-    @remote_function(dispatch='all', sync=True)
+    # No sync: an actor runs its calls in submission order, so the very next remote call (weight
+    # sync, eval, save) already observes the stepped parameters. A failed step surfaces through the
+    # caller's unread-result check at its next call (``_raise_pending_failures`` in dispatch.py)
+    # instead of parking inside the discarded LazyCollect.
+    @remote_function(dispatch='all')
     @timed
     def clip_grad_and_step(self, max_grad_norm: float = 1.0, norm_type=2, **kwargs):
         # defect44: capture the lr this update consumes before lr_step advances the schedule.

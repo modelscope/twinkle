@@ -247,7 +247,7 @@ class MultiLoraMegatronModel(MegatronModel):
         self.task_head_slots.release(adapter_name, self._task_head_host(),
                                      self.multi_adapter._write_param_tensor)
 
-    @remote_function(dispatch='slice_dp', collect='tensor_dict', sync=True)
+    @remote_function(dispatch='slice_dp', collect='tensor_dict')
     def forward_only(self, *, inputs: Union[InputFeature, List[InputFeature], List[Trajectory]], **kwargs):
         """Forward pass without gradient computation.
 
@@ -264,7 +264,7 @@ class MultiLoraMegatronModel(MegatronModel):
         with self.multi_adapter.adapter(adapter_name, disable_lora=disable_lora):
             return super().forward_only(inputs=inputs, **kwargs)
 
-    @remote_function(dispatch='slice_dp', collect='tensor_dict', sync=True)
+    @remote_function(dispatch='slice_dp', collect='tensor_dict')
     def forward_backward(self,
                          *,
                          inputs: Union[InputFeature, List[InputFeature], Trajectory, List[Trajectory]],

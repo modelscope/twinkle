@@ -3,6 +3,7 @@ import functools
 import inspect
 import os
 import sys
+import threading
 import types
 import uuid
 from concurrent.futures import Future
@@ -324,6 +325,7 @@ def remote_class(execute: Literal['first', 'peer', 'all'] = 'all', max_concurren
             # Replica lifecycle (health / add_workers / remove_workers / pressure) lives in infra.
             mount_worker_mixin(cls)
         cls._twinkle_pool = pool_class
+        _install_handle_pickle(cls)
         # Give every continuous-work method its awaitable form on the class, so Ray
         # has something to await instead of a call that would sit on the actor's
         # event loop and make the others wait behind it.
@@ -629,6 +631,81 @@ def _register_pool(handle, cls, group, execute, instance_id, args, kwargs, torch
     })
 
 
+def _install_handle_pickle(cls) -> None:
+    """Make a caller-side handle picklable when it is passed to another remote component.
+
+    ``_track_unread`` lazily attaches a ``threading.Lock`` and the driver's unread ObjectRefs to the
+    handle. Neither can be pickled, and neither means anything in another process. Without this,
+    ``CheckpointEngineManager(model=handle, sampler=handle)`` died in ray's ``prepare_args_internal``
+    with ``TypeError: cannot pickle '_thread.lock' object``; ray's serializability inspector then
+    walked the handle with ``inspect.getmembers`` and torch's ``Module.__dir__`` raised
+    ``AttributeError: ... no attribute '_parameters'``, masking the real cause.
+
+    Only that process-local bookkeeping is dropped -- ``_track_unread`` recreates it on the next
+    non-sync call. A class that defines its own pickle protocol keeps it.
+    """
+    if '__getstate__' in cls.__dict__ or '__reduce__' in cls.__dict__:
+        return
+
+    def __getstate__(self):
+        state = self.__dict__.copy()
+        state.pop('_pending_lock', None)
+        state.pop('_pending_refs', None)
+        return state
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+
+    cls.__getstate__ = __getstate__
+    cls.__setstate__ = __setstate__
+
+
+def _track_unread(handle, refs, lazy) -> None:
+    """Remember a non-sync call's references until the caller reads its handle."""
+    import ray
+
+    refs = [ref for ref in refs if isinstance(ref, ray.ObjectRef)]
+    if not refs:
+        return
+    if getattr(handle, '_pending_lock', None) is None:
+        handle._pending_lock = threading.Lock()
+        handle._pending_refs = []
+    lock, watched = handle._pending_lock, frozenset(refs)
+    with lock:
+        handle._pending_refs.extend(refs)
+
+    def _read() -> None:
+        with lock:
+            handle._pending_refs = [ref for ref in handle._pending_refs if ref not in watched]
+
+    lazy._on_read = _read
+
+
+def _raise_pending_failures(handle) -> None:
+    """Raise the failure of an earlier non-sync call whose result nobody read.
+
+    A non-sync call hands back a reference, and a rank that raised stays inside it until someone
+    collects it. A training loop that fires ``forward_backward`` and moves on would never see the
+    error: Ray logs it while the driver keeps stepping on stale gradients. Before the next call on
+    the same handle the unread references are probed with ``ray.wait``; the finished ones are
+    collected here, which raises the worker's exception where the sync call used to raise it. A
+    handle the caller consumed (``result()`` or a projection) left the list at that read, so only
+    results nobody looked at -- small loss / metric records -- are fetched.
+    """
+    import ray
+
+    if not getattr(handle, '_pending_refs', None):
+        return
+    with handle._pending_lock:
+        if not handle._pending_refs:
+            return
+        ready, unread = ray.wait(
+            handle._pending_refs, num_returns=len(handle._pending_refs), timeout=0, fetch_local=False)
+        handle._pending_refs = unread
+    if ready:
+        ray.get(ready)
+
+
 def _stash_value(value: Any) -> Any:
     """Lift ``value`` to an ObjectRef inside a remote worker; pass it through in the driver.
 
@@ -747,8 +824,13 @@ def remote_function(dispatch: Union[Literal['slice', 'all', 'slice_dp'], Callabl
             'tensor_dict': Merge per-worker output dicts (model forward outputs).
             'dp_flatten': Deduplicate per-worker lists by data rank, then flatten.
             Callable: A callable that handles the collection
-        sync: If True, use synchronous execution (execute_all_sync) instead of async.
-            Required for methods with NCCL collective operations (e.g., Megatron forward_backward).
+        sync: If True, use synchronous execution (execute_all_sync) instead of async: the caller
+            waits for every rank AND the return values materialise in the calling process. Reserve
+            it for one-off calls whose result the caller reads right away (save / resume /
+            add_adapter). Do not use it to order the ranks -- every rank is a Ray actor fed by one
+            caller and runs its calls in submission order -- and not on the training path: a
+            large return (full-vocab logits) would land in the driver. A failed rank surfaces
+            through the unread-result check at the caller's next call either way.
         lazy_collect: Do lazy collect, this boolean value decides whether this function needs lazy collect. If setting to None, it will follow the global setting.
         timeout: Timeout in seconds for ray.get() when collecting results. The decorator's
             explicitly declared value takes priority; the instance attribute ``_ray_get_timeout``
@@ -874,6 +956,9 @@ def remote_function(dispatch: Union[Literal['slice', 'all', 'slice_dp'], Callabl
             workers = _get_workers(workers, execute)
             if not workers:
                 return []
+            # A rank that failed in an earlier call nobody collected raises here, before more work
+            # is submitted on top of it.
+            _raise_pending_failures(self)
             # Replicas of a pool are independent engines: a data-parallel slice is a plain slice.
             _dispatch = 'slice' if pool and dispatch == 'slice_dp' else dispatch
             _mesh = None if pool else getattr(self, 'device_mesh', None)
@@ -913,6 +998,8 @@ def remote_function(dispatch: Union[Literal['slice', 'all', 'slice_dp'], Callabl
 
             _local_lazy_collect = infra._lazy_collect if lazy_collect is None else lazy_collect
             if _local_lazy_collect:
+                if not sync:
+                    _track_unread(self, result, result_func)
                 return result_func
             return result_func()
 
