@@ -607,7 +607,7 @@ class VLLMSamplerTQ(vLLMSampler):
             for generated, row, reward in zip(generated_samples, rows, rewards):
                 response = generated.response
                 sequence = response.sequences[0]
-                prompt_token_ids = list(response.prompt_token_ids or [])
+                prompt_token_ids = ([] if response.prompt_token_ids is None else list(response.prompt_token_ids))
                 completion_token_ids = list(sequence.tokens)
                 record = {
                     'submission_id': submission_id,
