@@ -104,7 +104,9 @@ class RedisBackend(StateBackend):
         """
         real_pattern = self._make_key(pattern)
         out: list[str] = []
-        async for key in self._client.scan_iter(match=real_pattern, count=500):
+        # Cursor pages are sequential round trips even when MATCH yields no keys.
+        # Keep pages bounded while reducing round trips for large task histories.
+        async for key in self._client.scan_iter(match=real_pattern, count=2000):
             out.append(self._strip_prefix(key))
         return out
 
@@ -167,22 +169,29 @@ class RedisBackend(StateBackend):
                     transport_failure = isinstance(exc.__context__,
                                                    (RedisConnectionError, RedisTimeoutError)) or (str(exc).startswith(
                                                        ('A ConnectionError occurred', 'A TimeoutError occurred')))
-                    if executing and transport_failure:
-                        raise RedisConnectionError('Atomic update outcome could not be confirmed') from exc
-                    self._metrics.redis_update_atomic_conflicts.add(1)
-                    backoff = min(
-                        _UPDATE_ATOMIC_BASE_BACKOFF_SECONDS * (2**attempt),
-                        _UPDATE_ATOMIC_MAX_BACKOFF_SECONDS,
-                    )
-                    await asyncio.sleep(backoff * random.random())
-                    continue
+                    if transport_failure:
+                        self._metrics.redis_health.set(0)
+                        if executing:
+                            raise RedisConnectionError('Atomic update outcome could not be confirmed') from exc
+                        connection_failures += 1
+                        if connection_failures >= 3:
+                            raise RedisConnectionError('Redis connection unavailable before atomic update') from exc
+                        delay = 0.05 * connection_failures
+                    else:
+                        self._metrics.redis_update_atomic_conflicts.add(1)
+                        backoff = min(
+                            _UPDATE_ATOMIC_BASE_BACKOFF_SECONDS * (2**attempt),
+                            _UPDATE_ATOMIC_MAX_BACKOFF_SECONDS,
+                        )
+                        delay = backoff * random.random()
                 except (RedisConnectionError, RedisTimeoutError):
                     self._metrics.redis_health.set(0)
                     connection_failures += 1
                     if executing or connection_failures >= 3:
                         raise
                     # Before EXEC there was no mutation, so reconnecting is safe.
-                    await asyncio.sleep(0.05 * connection_failures)
+                    delay = 0.05 * connection_failures
+            await asyncio.sleep(delay)
         self._metrics.redis_update_atomic_retries.record(_UPDATE_ATOMIC_MAX_RETRIES)
         raise ConcurrencyError(f'update_atomic exhausted {_UPDATE_ATOMIC_MAX_RETRIES} retries on key {key!r}')
 

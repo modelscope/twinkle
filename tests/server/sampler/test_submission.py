@@ -2,11 +2,13 @@
 import asyncio
 from contextlib import nullcontext
 from types import SimpleNamespace
+from uuid import uuid4
 
 import httpx
 import json
 import pytest
 import pytest_asyncio
+from tinker import types
 
 from tests.server.state.fake_backend import FakeBackend
 from twinkle_server.config.task_queue import TaskQueueConfig
@@ -52,6 +54,64 @@ async def sampler_queue():
 
 
 @pytest.mark.asyncio
+async def test_tokenized_prompt_at_context_limit_is_rejected_before_admission(sampler_queue):
+    queue, calls = sampler_queue
+    queue.max_model_len = 8
+    await queue.state.create_sampling_session({'base_model': 'base'}, sampling_session_id='context-session')
+
+    def routes(app, _):
+        _register_twinkle_sampler_routes(app, lambda: queue)
+        _register_tinker_sampler_routes(app, lambda: queue)
+
+    app = build_deployment_app('Sampler', routes)
+    headers = {'x-request-id': 'context-limit', 'Authorization': 'Bearer owner'}
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url='http://sampler', headers=headers,
+    ) as client:
+        for endpoint in ('sample', 'sample_stream'):
+            response = await client.post(f'/twinkle/{endpoint}', json={'inputs': [{'input_ids': [1] * 8}]})
+            assert response.status_code == 422, response.text
+            assert response.json()['category'] == 'user'
+        response = await client.post('/tinker/asample', json={
+            'sampling_session_id': 'context-session', 'seq_id': 0, 'num_samples': 1,
+            'prompt': types.ModelInput.from_ints([1] * 8).model_dump(),
+            'sampling_params': types.SamplingParams(max_tokens=1).model_dump(),
+        })
+        assert response.status_code == 422, response.text
+        assert calls == []
+        assert await queue.state.futures.count() == 0
+
+        # A batch may contain more tokens than the context of a single prompt.
+        accepted = await client.post('/twinkle/sample', json={'inputs': [{'input_ids': [1] * 7}, {'input_ids': [2] * 7}]})
+        assert accepted.status_code == 200
+        assert accepted.json()['status'] == 'completed'
+        assert calls == [[1] * 7, [2] * 7]
+
+
+@pytest.mark.asyncio
+async def test_tracked_sample_replays_before_current_context_validation(sampler_queue):
+    queue, calls = sampler_queue
+    queue.max_model_len = 8
+    app = build_deployment_app('Sampler', lambda app, _: _register_twinkle_sampler_routes(app, lambda: queue))
+    headers = {'x-request-id': 'tracked', 'Authorization': 'Bearer owner'}
+    body = {'inputs': [{'input_ids': [1] * 7}], 'client_sample_id': str(uuid4())}
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url='http://sampler', headers=headers,
+    ) as client:
+        accepted = await client.post('/twinkle/sample', json=body)
+        assert accepted.status_code == 200, accepted.text
+        queue.max_model_len = 7
+        replay = await client.post('/twinkle/sample', json=body)
+        assert replay.json() == accepted.json()
+        conflict = await client.post('/twinkle/sample', json={**body, 'inputs': [{'input_ids': [2] * 7}]})
+        assert conflict.status_code == 400, conflict.text
+        fresh = await client.post('/twinkle/sample', json={**body, 'client_sample_id': str(uuid4())})
+        assert fresh.status_code == 422, fresh.text
+        assert await queue.state.futures.count() == 1
+        assert calls == [[1] * 7]
+
+
+@pytest.mark.asyncio
 async def test_concurrent_sample_key_conflict_checks_the_winning_receipt(sampler_queue, monkeypatch):
     queue, calls = sampler_queue
     first_reads = 0
@@ -91,7 +151,6 @@ async def test_concurrent_sample_key_conflict_checks_the_winning_receipt(sampler
 
 @pytest.mark.asyncio
 async def test_tinker_retries_submission_and_polling_with_the_same_sequence(sampler_queue):
-    from tinker import types
     from tinker._client import AsyncTinker
     from tinker.lib.internal_client_holder import InternalClientHolder
     from tinker.lib.public_interfaces.sampling_client import SamplingClient

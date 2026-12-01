@@ -3,6 +3,7 @@ from __future__ import annotations
 import functools
 import hmac
 import time
+from collections.abc import AsyncIterator
 from typing import Any
 
 from twinkle.protocol.types.lifecycle import TERMINAL_STATUSES
@@ -13,6 +14,7 @@ from .base import BaseManager
 from .models import FutureFailureRecord, FutureRecord, _now_iso
 
 logger = get_logger()
+_FUTURE_READ_BATCH = 128
 
 
 class FutureTransitions:
@@ -244,10 +246,18 @@ class FutureManager(BaseManager[FutureRecord]):
         """Settle work after its replica is confirmed stopped, without contacting it."""
         transform = functools.partial(
             FutureTransitions.fail_replica, replica_id=replica_id, failure=failure.model_dump(), now=_now_iso())
-        for request_id, record in (await self.get_all()).items():
+        async for request_id, record in self._iter_records():
             if record.replica_id == replica_id and (
                     record.status not in TERMINAL_STATUSES or record.execution_finished is False):
                 await self._backend.update_atomic(self._make_key(request_id), transform)
+
+    async def _iter_records(self) -> AsyncIterator[tuple[str, FutureRecord]]:
+        # Bound each batch of potentially large Future results and model decoding work.
+        ids = list(dict.fromkeys(await self.keys()))
+        for start in range(0, len(ids), _FUTURE_READ_BATCH):
+            records = await self.get_all(resource_ids=ids[start:start + _FUTURE_READ_BATCH])
+            for entry in records.items():
+                yield entry
 
     async def report_progress(self, request_id: str, progress: dict[str, Any]) -> None:
         await self._backend.update_atomic(
@@ -304,10 +314,9 @@ class FutureManager(BaseManager[FutureRecord]):
             Number of terminal records removed (records written ``failed`` are not
             counted here; they are removed on a later pass once terminal).
         """
-        all_records = await self.get_all()
         now = time.time()
         expired_ids: list[str] = []
-        for request_id, record in all_records.items():
+        async for request_id, record in self._iter_records():
             if record.status in FutureTransitions.terminal:
                 timestamp = self._parse_timestamp(record.updated_at or record.created_at)
                 # Keep the receipt while a tracked request may still be reading a snapshot.

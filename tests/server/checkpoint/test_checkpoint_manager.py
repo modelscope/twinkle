@@ -1,5 +1,6 @@
 """Real filesystem save transactions shared by Tinker and Twinkle handlers."""
 import asyncio
+import threading
 from pathlib import Path
 
 import pytest
@@ -285,6 +286,57 @@ async def test_missing_backend_weights_does_not_publish_checkpoint(manager):
     assert info_path.read_bytes() == before
     assert not manager.list_checkpoints('run').checkpoints
     assert not list(Path(manager.get_save_dir('run', is_sampler=True)).glob('.pending-*'))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('manager', ['tinker', 'twinkle'], indirect=True)
+@pytest.mark.parametrize('save_method', ['save_training', 'save_sampler'])
+async def test_checkpoint_metadata_does_not_block_replica_health(manager, monkeypatch, save_method):
+    loop = asyncio.get_running_loop()
+    probe_answered = threading.Event()
+    write_metadata = manager.training_run_manager.update
+
+    def slow_metadata(*args):
+        loop.call_soon_threadsafe(probe_answered.set)
+        assert probe_answered.wait(1), 'Checkpoint metadata blocked the replica event loop'
+        write_metadata(*args)
+
+    monkeypatch.setattr(manager.training_run_manager, 'update', slow_metadata)
+    uri, _ = await getattr(manager, save_method)('run', 'step', _writer('weights'))
+    assert manager.get('run', manager.parse_path(uri).checkpoint_id).size_bytes > 0
+
+
+@pytest.mark.asyncio
+async def test_cancel_during_sampler_commit_keeps_staging_and_lock_until_commit_finishes(manager, monkeypatch):
+    loop = asyncio.get_running_loop()
+    committing = asyncio.Event()
+    allow_commit = threading.Event()
+    update = manager.training_run_manager.update
+    save_dir = Path(manager.get_save_dir('run', is_sampler=True))
+
+    def slow_first_commit(model_id, fields):
+        if not committing.is_set():
+            loop.call_soon_threadsafe(committing.set)
+            assert allow_commit.wait(5)
+        update(model_id, fields)
+
+    monkeypatch.setattr(manager.training_run_manager, 'update', slow_first_commit)
+    first = asyncio.create_task(manager.save_sampler('run', 'x', _writer('first')))
+    try:
+        await asyncio.wait_for(committing.wait(), 2)
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        assert list(save_dir.glob('.pending-*'))
+        second = asyncio.create_task(manager.save_sampler('run', 'x', _writer('second')))
+        await asyncio.sleep(0)
+        assert (save_dir / 'x' / 'weights').read_text() == 'first'
+        assert not second.done()
+    finally:
+        allow_commit.set()
+    _, directory = await asyncio.wait_for(second, 5)
+    assert Path(directory, 'weights').read_text() == 'second'
+    assert not list(save_dir.glob('.pending-*'))
 
 
 @pytest.mark.asyncio

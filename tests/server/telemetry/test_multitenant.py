@@ -20,6 +20,7 @@ from twinkle_server.identity import USER_ID_KEY_ENV, current_tenant_fingerprint,
 from twinkle_server.lifecycle.submit import submit_training_task
 from twinkle_server.middleware.auth import get_token_from_request, verify_request_token
 from twinkle_server.processor.twinkle_handlers import _register_processor_routes
+from twinkle_server.state.resource_snapshot_publisher import ResourceSnapshotPublisher
 from twinkle_server.state.server_state import ServerState
 from twinkle_server.task_queue.mixin import TaskQueueMixin
 from twinkle_server.config.telemetry import TelemetryConfig
@@ -29,6 +30,46 @@ from twinkle_server.telemetry.tracing import create_tracing_middleware
 from twinkle.utils.logger import get_logger
 
 TOKEN = 'synthetic-credential-测试'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('slow_view', ['sessions', 'sampling', 'futures'])
+async def test_slow_resource_does_not_block_training_snapshot(monkeypatch, slow_view):
+    backend = FakeBackend()
+    original_set = backend.set
+    refreshing = asyncio.Event()
+    counting = asyncio.Event()
+    writes = 0
+
+    async def capture(key, value, ttl=None):
+        nonlocal writes
+        await original_set(key, value, ttl)
+        if key == 'admin:index:trainings':
+            writes += 1
+            if writes == 2:
+                refreshing.set()
+
+    async def slow_read():
+        counting.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(backend, 'set', capture)
+    empty = SimpleNamespace(keys=AsyncMock(return_value=[]), get_all=AsyncMock(return_value={}),
+                            get_training_records=AsyncMock(return_value=[]),
+                            get_last_heartbeats=AsyncMock(return_value={}))
+    sessions = empty if slow_view != 'sessions' else SimpleNamespace(keys=slow_read)
+    sampling = empty if slow_view != 'sampling' else SimpleNamespace(keys=slow_read)
+    futures = SimpleNamespace(count=slow_read if slow_view == 'futures' else AsyncMock(return_value=0))
+    publisher = ResourceSnapshotPublisher(
+        backend, sessions, empty, sampling, futures,
+        expiration_timeout=300, publish_details=True, interval=0.02)
+    await publisher.start()
+    try:
+        await asyncio.wait_for(counting.wait(), 1)
+        await asyncio.wait_for(refreshing.wait(), 1)
+        assert (await backend.get('admin:index:trainings'))['rows'] == []
+    finally:
+        await publisher.stop()
 
 
 @pytest.mark.parametrize('salt', ['twinkle-path-salt-v1', 'custom-目录-salt'])
