@@ -6,6 +6,7 @@ All endpoints are prefixed /* and registered via _register_gateway_tinker_routes
 self_fn is injected via FastAPI Depends to obtain the GatewayServer instance at request time.
 """
 from __future__ import annotations
+import asyncio
 import logging
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
@@ -137,7 +138,7 @@ def _register_gateway_tinker_routes(app: FastAPI, self_fn: Callable[[], GatewayS
     @app.delete('/training_runs/{run_id}/checkpoints/{checkpoint_id:path}')
     async def delete_run_checkpoint(request: Request, run_id: str, checkpoint_id: str) -> Any:
         token = get_token_from_request(request)
-        success = delete_checkpoint(token, 'tinker', run_id, checkpoint_id)
+        success = await asyncio.to_thread(delete_checkpoint, token, 'tinker', run_id, checkpoint_id)
         if not success:
             raise HTTPException(status_code=404, detail=f'Checkpoint {checkpoint_id} not found for run {run_id}')
         return None
