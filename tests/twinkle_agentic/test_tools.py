@@ -5,7 +5,8 @@ import pytest
 
 from twinkle.data_format import ToolCall
 from twinkle.data_format.message import Tool as ToolInfo
-from twinkle_agentic.tools.base import Tool
+from twinkle_agentic.envs.base import Env, StepResult
+from twinkle_agentic.tools.base import Tool, ToolExecutionResult
 from twinkle_agentic.tools.tool_manager import ToolManager, _extract_name
 
 
@@ -48,6 +49,72 @@ class FailingTool(Tool):
 
     def tool_info(self) -> ToolInfo:
         return {'function': {'name': 'failing_tool', 'description': 'Always fails.'}}
+
+
+class ResultTool(Tool):
+
+    def __call__(self, tool_name: str, arguments: dict) -> ToolExecutionResult:
+        return ToolExecutionResult(
+            observation=f'result:{tool_name}',
+            reward=float(arguments.get('reward', 0.0)),
+            done=bool(arguments.get('done', False)),
+            info={'arguments': arguments},
+        )
+
+    def tool_info(self) -> ToolInfo:
+        return {'function': {'name': 'result_tool', 'description': 'Returns a full result.'}}
+
+
+class RecordingEnv(Env):
+
+    def __init__(self):
+        self.batch_calls = []
+
+    def step(self, tool_name: str, arguments: dict) -> StepResult:
+        return StepResult(
+            observation=f'{tool_name}:{arguments.get("index", 0)}',
+            reward=float(arguments.get('index', 0)),
+            done=bool(arguments.get('done', False)),
+            info={'source': 'step'},
+        )
+
+    def step_batch(self, calls):
+        self.batch_calls.append(list(calls))
+        return [
+            StepResult(
+                observation=f'{name}:{arguments.get("index", 0)}',
+                reward=float(arguments.get('index', 0)),
+                done=bool(arguments.get('done', False)),
+                info={'source': 'step_batch'},
+            ) for name, arguments in calls
+        ]
+
+    def tools(self):
+        return [
+            {
+                'type': 'function',
+                'function': {
+                    'name': name,
+                    'description': name,
+                    'parameters': {
+                        'type': 'object',
+                        'properties': {}
+                    },
+                },
+            } for name in ('first', 'second')
+        ]
+
+
+class RaisingBatchEnv(RecordingEnv):
+
+    def step_batch(self, calls):
+        raise RuntimeError('batch unavailable')
+
+
+class ShortBatchEnv(RecordingEnv):
+
+    def step_batch(self, calls):
+        return super().step_batch(calls)[:-1]
 
 
 # ---------------------------------------------------------------------------
@@ -225,6 +292,116 @@ class TestToolManager:
         result = tm({'function': {'name': 'failing_tool', 'arguments': {}}})
         assert 'Error' in result
         assert 'intentional failure' in result
+
+    def test_step_result_reuses_the_common_result_model(self):
+        result = StepResult(observation='done', reward=1.5, done=True, info={'kind': 'env'})
+
+        assert isinstance(result, ToolExecutionResult)
+        assert result.observation == 'done'
+        assert result.reward == 1.5
+        assert result.done is True
+        assert result.info == {'kind': 'env'}
+
+    def test_call_result_wraps_legacy_string_tools(self):
+        tm = ToolManager({'calculator': CalculatorTool()})
+
+        result = tm.call_result({
+            'function': {
+                'name': 'calculator',
+                'arguments': {
+                    'a': 3,
+                    'b': 4
+                }
+            }
+        })
+
+        assert result == ToolExecutionResult(observation='7')
+        assert tm({'function': {'name': 'calculator', 'arguments': {'a': 3, 'b': 4}}}) == '7'
+
+    def test_call_result_preserves_full_tool_results(self):
+        tm = ToolManager({'result_tool': ResultTool()})
+
+        result = tm.call_result({
+            'function': {
+                'name': 'result_tool',
+                'arguments': {
+                    'reward': 2.5,
+                    'done': True
+                }
+            }
+        })
+
+        assert result.observation == 'result:result_tool'
+        assert result.reward == 2.5
+        assert result.done is True
+        assert result.info['arguments']['reward'] == 2.5
+
+    def test_call_many_results_wraps_parallel_tools_in_input_order(self):
+        tm = ToolManager({'result_tool': ResultTool()})
+        calls = [
+            {'function': {'name': 'result_tool', 'arguments': {'reward': 1.0}}},
+            {'function': {'name': 'result_tool', 'arguments': {'reward': 2.0}}},
+        ]
+
+        results = tm.call_many_results(calls)
+
+        assert [result.reward for result in results] == [1.0, 2.0]
+        assert tm.call_many(calls) == ['result:result_tool', 'result:result_tool']
+
+    def test_shared_env_uses_one_step_batch_and_preserves_results(self):
+        env = RecordingEnv()
+        tm = env.tool_manager()
+        calls = [
+            {'function': {'name': 'first', 'arguments': {'index': 1, 'done': False}}},
+            {'function': {'name': 'second', 'arguments': {'index': 2, 'done': True}}},
+        ]
+
+        results = tm.call_many_results(calls)
+
+        assert env.batch_calls == [[('first', {
+            'index': 1,
+            'done': False
+        }), ('second', {
+            'index': 2,
+            'done': True
+        })]]
+        assert [result.observation for result in results] == ['first:1', 'second:2']
+        assert [result.reward for result in results] == [1.0, 2.0]
+        assert [result.done for result in results] == [False, True]
+        assert all(result.info['source'] == 'step_batch' for result in results)
+
+    def test_malformed_and_unknown_calls_return_unified_error_results(self):
+        tm = ToolManager({'mock': MockTool()})
+
+        results = tm.call_many_results([
+            {},
+            {'function': {
+                'name': 'missing',
+                'arguments': {}
+            }},
+        ])
+
+        assert all(isinstance(result, ToolExecutionResult) for result in results)
+        assert 'missing "function"' in results[0].observation
+        assert 'unknown tool' in results[1].observation
+        assert [result.reward for result in results] == [0.0, 0.0]
+        assert [result.done for result in results] == [False, False]
+
+    @pytest.mark.parametrize('env_type', [RaisingBatchEnv, ShortBatchEnv])
+    def test_step_batch_errors_fail_every_batched_call_closed(self, env_type):
+        env = env_type()
+        tm = env.tool_manager()
+        calls = [
+            {'function': {'name': 'first', 'arguments': {}}},
+            {'function': {'name': 'second', 'arguments': {}}},
+        ]
+
+        results = tm.call_many_results(calls)
+
+        assert len(results) == 2
+        assert all('Error: tool batch did not run' in result.observation for result in results)
+        assert all(result.reward == 0.0 for result in results)
+        assert all(result.done is False for result in results)
 
     def test_call_none_arguments(self):
         mock = MockTool()

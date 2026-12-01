@@ -9,6 +9,7 @@ from twinkle.infra import remote_class, remote_function
 from twinkle.template.base import Template
 from twinkle_agentic.protocol.api_sampler import APIGenerationError, APISampler
 from twinkle_agentic.protocol.base import API
+from twinkle_agentic.tools.base import ToolExecutionResult
 from twinkle_agentic.tools.tool_manager import ToolManager
 from .base import MAX_FOLLOWUPS, STOP_GENERATION_ERROR, Rollout
 from .ledger import TurnLedger
@@ -642,21 +643,33 @@ class MultiTurnRollout(Rollout):
 
     @staticmethod
     def _run_tools(tool_manager: ToolManager, tool_calls: List[Dict[str, Any]]) -> List[str]:
-        """Run one turn's calls, through ``call_many`` when the manager has it.
+        """Run one turn's calls and return their observations.
 
         A turn's calls go together because they share one Env round trip
         (``Env.step_batch``). Calls from *different* trajectories no longer meet
         here -- each episode has its own thread and, in the sandbox case, its own
         Env -- so there is nothing left to group across.
 
-        A manager that answers with fewer results than calls leaves the rest
-        empty rather than shifting them onto the wrong call.
+        Kept for callers that only need observations. The episode loop uses
+        :meth:`_run_tool_results` so reward and terminal state are preserved.
         """
-        if hasattr(tool_manager, 'call_many'):
-            contents = tool_manager.call_many(tool_calls)
+        return [result.observation for result in MultiTurnRollout._run_tool_results(tool_manager, tool_calls)]
+
+    @staticmethod
+    def _run_tool_results(tool_manager: ToolManager, tool_calls: List[Dict[str, Any]]) -> List[ToolExecutionResult]:
+        """Run one turn's calls and preserve the unified execution result."""
+        if hasattr(tool_manager, 'call_many_results'):
+            results = list(tool_manager.call_many_results(tool_calls))
+        elif hasattr(tool_manager, 'call_many'):
+            results = [
+                ToolExecutionResult(observation='' if value is None else str(value))
+                for value in tool_manager.call_many(tool_calls)
+            ]
         else:
-            contents = [tool_manager(tc) for tc in tool_calls]
-        obs = [''] * len(tool_calls)
-        for i, content in enumerate(contents[:len(tool_calls)]):
-            obs[i] = '' if content is None else str(content)
-        return obs
+            results = [
+                ToolExecutionResult(observation='' if value is None else str(value))
+                for value in (tool_manager(tool_call) for tool_call in tool_calls)
+            ]
+        results = results[:len(tool_calls)]
+        results.extend(ToolExecutionResult() for _ in range(len(tool_calls) - len(results)))
+        return results
