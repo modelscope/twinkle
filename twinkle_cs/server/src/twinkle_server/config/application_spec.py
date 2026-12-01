@@ -186,7 +186,12 @@ class ServerArgs(_ArgsBase):
     openai_model_aliases: dict[str, str] = Field(
         default_factory=dict, description='Explicit OpenAI request aliases for served base model names.')
     http_options: HttpOptions | None = None
-    route_prefix: str | None = None
+    # twinkle_client appends '/api/v1' to every base URL it is given, so the gateway
+    # must be mounted under '/api/v1' for default clients to land anywhere. Defaulting
+    # HERE (not just inside the gateway app) keeps the ray-serve entry route aligned
+    # without a hand-written YAML line; an explicit ``route_prefix`` still wins, and a
+    # gateway fronted by its own versioned router can opt out with ``route_prefix: /``.
+    route_prefix: str | None = '/api/v1'
     api_key: str | None = None
     owned_by: str = 'twinkle'
 

@@ -100,7 +100,7 @@ def pack_user_data(values: Any) -> List[Tuple[str, str]]:
     ``user_data`` must be a list of ``(key, json_string)`` pairs: a dict cannot be written to
     PyArrow (its struct schema would differ from shard to shard), and readers go through
     :func:`user_data_get`, which only understands the packed form — a dict is silently ignored
-    there, so e.g. ``key_rounds`` would be dropped without any error. Always pack before
+    there, so e.g. ``intents`` would be dropped without any error. Always pack before
     attaching to a trajectory.
     """
     if values is None:

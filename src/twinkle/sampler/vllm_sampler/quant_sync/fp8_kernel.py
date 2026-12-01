@@ -256,3 +256,33 @@ def scaled_fp8_blockwise(data_hp: torch.Tensor,
         return _scaled_fp8_blockwise_triton(data_hp, weight_block_size, use_ue8m0=use_ue8m0)
 
     return _scaled_fp8_blockwise_pytorch(data_hp, weight_block_size, use_ue8m0=use_ue8m0)
+
+
+def scaled_fp8_per_tensor(data_hp: torch.Tensor,
+                          logical_widths: Optional[Sequence[int]] = None) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Quantize a 2-D weight to FP8 with ONE scale per logical matrix along dim 0.
+
+    The engine's per-tensor layout (an ``Fp8Config`` without ``weight_block_size``) stores a scale
+    vector with one entry per logical width of the layer: a fused qkv holds three, a plain linear
+    one. Each row band therefore gets its own amax. Returns ``(fp8 weight, scale vector)``.
+    """
+    if data_hp.ndim != 2:
+        raise RuntimeError(f'Per-tensor FP8 export expects a 2D weight, got {data_hp.ndim}D')
+    widths = list(logical_widths) if logical_widths else [data_hp.shape[0]]
+    if sum(widths) != data_hp.shape[0]:
+        raise RuntimeError(f'Logical widths {widths} do not tile the weight rows {data_hp.shape[0]}')
+
+    data_fp = data_hp.to(torch.float32)
+    fp8_bands, scales = [], []
+    start = 0
+    for width in widths:
+        band = data_fp[start:start + width]
+        start += width
+        max_abs = band.abs().amax()
+        # An all-zero band gives max_abs == 0 (the scale would be 0 and the division NaN); it
+        # dequantizes correctly with a unit scale.
+        scale = torch.where(max_abs == 0, torch.ones_like(max_abs), max_abs / FP8_MAX)
+        band = torch.div(band, scale).clamp_(min=FP8_MIN, max=FP8_MAX).to(FP8_DTYPE)
+        fp8_bands.append(band)
+        scales.append(scale)
+    return torch.cat(fp8_bands), torch.stack(scales).to(torch.float32)

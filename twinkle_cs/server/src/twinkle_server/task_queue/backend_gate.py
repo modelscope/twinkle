@@ -77,7 +77,8 @@ class BackendGate:
             gate.release()
             raise BackendBusyError('This replica is waiting for a timed-out backend call to exit.')
 
-    async def call(self, fn: Callable[..., Any], /, *args: Any, admit: bool = True, **kwargs: Any) -> Any:
+    async def call(self, fn: Callable[..., Any], /, *args: Any, admit: bool = True,
+                   wait_on_cancel: bool = False, **kwargs: Any) -> Any:
         """Run one backend call outside the event loop.
 
         Normal model calls serialize through the admission gate. If the awaiting task
@@ -113,11 +114,24 @@ class BackendGate:
 
             concurrent_future.add_done_callback(release_gate)
 
+        execution = asyncio.wrap_future(concurrent_future, loop=loop)
         try:
-            return await asyncio.wrap_future(concurrent_future, loop=loop)
+            return await (asyncio.shield(execution) if wait_on_cancel else execution)
         except asyncio.CancelledError:
             if gate is not None and concurrent_future.running():
                 self._poisoned.set()
+            if wait_on_cancel:
+                # A queued call can be dropped. A running call must release its resources first.
+                concurrent_future.cancel()
+                while not execution.done():
+                    try:
+                        await asyncio.shield(execution)
+                    except asyncio.CancelledError:
+                        continue
+                    except Exception:
+                        break
+                if not execution.cancelled():
+                    execution.exception()
             raise
 
     def shutdown(self) -> None:

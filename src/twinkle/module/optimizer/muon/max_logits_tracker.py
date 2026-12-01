@@ -124,7 +124,10 @@ class MaxLogitsTracker:
 
     #: Every FlashAttention entry that starts with ``(q, k, v)``: dense, varlen, the shared
     #: forward. Wrapping only the dense one left every packed / varlen sequence unrecorded.
-    _FLASH_ENTRIES = ('flash_attn_func', '_flash_attn_varlen_func', '_flash_attn_forward')
+    # ``flash_attn_varlen_func`` / ``_flash_attn_varlen_forward`` are FA2's names of the varlen
+    # entries, ``_flash_attn_varlen_func`` FA3's; the CP zigzag ring resolves the FA2 forward.
+    _FLASH_ENTRIES = ('flash_attn_func', 'flash_attn_varlen_func', '_flash_attn_varlen_func',
+                      '_flash_attn_forward', '_flash_attn_varlen_forward')
 
     @classmethod
     def _install_flash_attn(cls) -> None:
@@ -142,11 +145,14 @@ class MaxLogitsTracker:
                     continue
             for name in cls._FLASH_ENTRIES:
                 original = getattr(module, name, None)
+                # Each namespace gets its OWN wrapper around the same original: marking the
+                # original instead would skip whichever namespace comes second.
                 if original is None or getattr(original, '_max_logits_wrapped', False):
                     continue
                 cls._orig_flash[name] = original
-                original._max_logits_wrapped = True
-                setattr(module, name, cls._wrap_flash(original))
+                wrapper = cls._wrap_flash(original)
+                wrapper._max_logits_wrapped = True
+                setattr(module, name, wrapper)
         cls._orig_flash_attn_func = cls._orig_flash.get('flash_attn_func')
 
     @classmethod

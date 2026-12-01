@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from twinkle_server.checkpoint import create_checkpoint_manager, create_training_run_manager
-from twinkle_server.exceptions import ResourceNotFoundError
+from twinkle_server.exceptions import RequestRejectedError, ResourceNotFoundError
 from twinkle_server.lifecycle.poll_config import long_poll_window, retrieve_poll_interval
 
 # Deliberately local: this layer works on canonical records and must not import the
@@ -66,8 +66,24 @@ def list_checkpoints(token: str, client_type: str, run_id: str) -> Any | None:
     return create_checkpoint_manager(token, client_type=client_type).list_checkpoints(run_id)
 
 
-def delete_checkpoint(token: str, client_type: str, run_id: str, checkpoint_id: str) -> bool:
-    return create_checkpoint_manager(token, client_type=client_type).delete(run_id, checkpoint_id)
+def delete_checkpoint(token: str, client_type: str, run_id: str, checkpoint_id: str, *,
+                      missing_ok: bool = False) -> bool:
+    manager = create_checkpoint_manager(token, client_type=client_type)
+    if missing_ok:
+        if get_training_run(token, client_type, run_id, check_permission=True) is None:
+            raise ResourceNotFoundError('Training run not found or access denied')
+        kind, _, name = checkpoint_id.partition('/')
+        if kind not in ('weights', 'sampler_weights') or not name or name == '.' or '/' in name:
+            raise RequestRejectedError('Expected a named checkpoint path')
+    if manager.delete(run_id, checkpoint_id):
+        return True
+    if missing_ok:
+        # Check the path itself: an unreadable checkpoint or a dangling link is not an absent file.
+        try:
+            manager.get_ckpt_dir(run_id, checkpoint_id).lstat()
+        except FileNotFoundError:
+            return True
+    return False
 
 
 def get_weights_info(token: str, client_type: str, path: str) -> Any | None:

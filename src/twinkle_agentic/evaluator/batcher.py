@@ -8,6 +8,7 @@ from time import monotonic
 from typing import Any, Hashable, Mapping
 
 from twinkle.data_format import SamplingParams, Trajectory
+from twinkle.utils.device_mesh import data_parallel_width
 from .base import BackendContractError, SamplerBatchError
 
 
@@ -89,12 +90,7 @@ class SamplerBatcher:
         return selected
 
     def _minimum_physical_batch_size(self) -> int:
-        mesh = getattr(self._sampler, 'device_mesh', None)
-        for name in ('data_world_size', 'dp_world_size'):
-            value = getattr(mesh, name, None)
-            if isinstance(value, int) and value > 0:
-                return value
-        return 1
+        return data_parallel_width(getattr(self._sampler, 'device_mesh', None))
 
     def _complete_batch(self, requests: list[_BatchRequest]) -> None:
         inputs = [request.trajectory for request in requests]

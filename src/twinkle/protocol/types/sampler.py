@@ -17,7 +17,8 @@ matching :mod:`twinkle.protocol.types.processor`.
 """
 from __future__ import annotations
 
-from pydantic import Field, JsonValue, StrictInt, field_validator, model_validator
+from hmac import digest
+from pydantic import UUID4, Field, JsonValue, StrictInt, field_validator, model_validator
 from typing import Any, Dict, List, Literal, Optional, Tuple
 
 from .base import ResponseModel, StrictRequest, passthrough
@@ -38,6 +39,7 @@ class SampleRequest(StrictRequest):
     inputs: WireInputBatch = Field(..., description='Trajectory or InputFeature entries to sample from')
     sampling_params: dict[str, JsonValue] | None = Field(
         None, description='Sampling parameters (max_tokens, temperature, num_samples, etc.)')
+    client_sample_id: UUID4 | None = None
     adapter_name: str = Field('', description='Adapter name for LoRA inference')
     adapter_uri: str | None = Field(None, description='Adapter URI (twinkle:// path or local path) for LoRA inference')
     require_deployed_adapter: bool | None = Field(
@@ -51,6 +53,12 @@ class SampleRequest(StrictRequest):
         if self.require_deployed_adapter and self.adapter_uri:
             raise ValueError('Select either the deployed adapter or an explicit adapter_uri')
         return self
+
+    def tracked_request_id(self, token: str) -> str | None:
+        if self.client_sample_id is None:
+            return None
+        identity = digest(token.encode(), self.client_sample_id.bytes, 'sha256')
+        return f'req_sample_{identity.hex()}'
 
 
 class SamplingMaskModel(ResponseModel):
@@ -85,6 +93,8 @@ class SampleResponseModel(ResponseModel):
     """Mirroring twinkle.data_format.SampleResponse."""
     sequences: list[SampledSequenceModel] = Field(..., description='List of sampled sequences')
     prompt_token_ids: list[int] | None = Field(None, description='Token IDs of the prompt the sequences continue')
+    prompt_token_ids_echoed: bool | None = Field(
+        None, description='Whether the backend returned request IDs before media expansion')
     prompt_logprobs: list[float | None] | None = None
     topk_prompt_logprobs: list[list[tuple[int, float]] | None] | None = None
 

@@ -455,8 +455,9 @@ class TwinkleWorkerExtension:
                                 try:
                                     tensor = tensor.clone()
                                 except torch.OutOfMemoryError:
-                                    logger.warning(f'cloning received weight {name!r} ran out of device memory; '
-                                                   'staging it on the CPU instead, which makes this sync slower.')
+                                    logger.warning(f'cloning received weight {name!r} ({full_size} bytes) '
+                                                   'ran out of device memory; staging it on the CPU instead, '
+                                                   'which makes this sync slower.')
                                     tensor = tensor.to('cpu', copy=True)
                         weights.append((name, tensor))
                         continue
@@ -507,8 +508,9 @@ class TwinkleWorkerExtension:
                             try:
                                 tensor = assembled.clone()
                             except torch.OutOfMemoryError:
-                                logger.warning(f'cloning assembled weight {name!r} ran out of device memory; '
-                                               'staging it on the CPU instead, which makes this sync slower.')
+                                logger.warning(f'cloning assembled weight {name!r} ({state["total"]} bytes) '
+                                               'ran out of device memory; staging it on the CPU instead, '
+                                               'which makes this sync slower.')
                                 tensor = assembled.to('cpu', copy=True)
                         weights.append((name, tensor))
                         del partial_tensors[name]

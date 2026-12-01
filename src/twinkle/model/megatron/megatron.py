@@ -30,6 +30,7 @@ from twinkle.data_format import InputFeature, ModelOutput, Trajectory, is_encode
 from twinkle.hub import HubOperation
 from twinkle.infra import remote_function
 from twinkle.utils import seed_from_env
+from twinkle.utils.transformers_utils import unwrap_tokenizer
 from twinkle.loss import CrossEntropyLoss, Loss
 from twinkle.metric import LossMetric, Metric, TrainMetric
 from twinkle.model.base import (ModelLoaderProtocol, TrainableModel, rotate_checkpoints,
@@ -415,7 +416,7 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
             from transformers import AutoTokenizer
             processor = AutoTokenizer.from_pretrained(self.tokenizer_id, trust_remote_code=True)
             self._default_tokenizer = processor
-        tokenizer = getattr(processor, 'tokenizer', processor)
+        tokenizer = unwrap_tokenizer(processor)
         added = tokenizer.add_special_tokens({'additional_special_tokens': list(new_special_tokens)})
         if added:
             text_config = self.hf_config.get_text_config()
