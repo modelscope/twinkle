@@ -58,12 +58,13 @@ class XCCLCheckpointEngine(CheckpointEngine):
         self,
         bucket_size: int = 3072 << 20,
         group_name: str = 'twinkle_ckpt',
-        rebuild_group: bool = True,
+        rebuild_group: bool = False,
         rollout_dtype: torch.dtype = torch.bfloat16,
         **kwargs,
     ) -> None:
         self.bucket_size = bucket_size
         self.group_name = group_name
+        # Reuse the communicator across sync steps.
         self.rebuild_group = rebuild_group
         self.rollout_dtype = rollout_dtype
         # Standalone group for the weight broadcast, outside any default process group
