@@ -9,7 +9,6 @@ endpoints.
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
 import logging
 import os
@@ -36,12 +35,12 @@ from twinkle_server.checkpoint import create_checkpoint_manager
 from twinkle_server.exceptions import EndpointUnavailableError, RequestRejectedError, ResourceNotFoundError
 from twinkle_server.lifecycle.envelope import envelope_from_record
 from twinkle_server.lifecycle.submit import backend_kwargs, resolve_twinkle_adapter_name, to_backend_inputs
-from twinkle_server.sampler.submission import SampleSubmission, existing_sample, sample_submission
+from twinkle_server.sampler.submission import existing_sample, sample_submission
 from twinkle_server.sampler.weights import is_full_checkpoint, resolve_sampler_weights, sample_with_weights
 from twinkle_server.task_errors import task_error_payload
 from twinkle_server.telemetry.correlation import MODEL_ID
 from twinkle_server.telemetry.tracing import traced_operation
-from .runtime import request_execution_scope, validate_prompt_lengths
+from .runtime import request_execution_scope, text_prompt_lengths, validate_prompt_lengths
 
 logger = logging.getLogger(__name__.replace('twinkle_server', 'twinkle.server', 1))
 
@@ -308,22 +307,15 @@ def _register_twinkle_sampler_routes(app: FastAPI, self_fn: Callable[[], Sampler
         Supports Trajectory or InputFeature inputs, with optional LoRA adapter.
         """
         token = await self._on_request_start(request)
-        request_id = body.tracked_request_id(token)
-        submission = None
-        if H_SAMPLE_IDEMPOTENCY_KEY in request.headers:
-            if request_id is not None:
-                raise RequestRejectedError('Use either client_sample_id or the sample idempotency header.')
-            submission = sample_submission(request, 'twinkle/sample', self._telemetry_base_model, await request.json())
-        elif request_id is not None:
-            fingerprint = hashlib.sha256(f'{request.url.path}\n{body.model_dump_json()}'.encode()).hexdigest()
-            submission = SampleSubmission(request_id, fingerprint)
+        tracked = body.client_sample_id is not None
+        payload = await request.json() if H_SAMPLE_IDEMPOTENCY_KEY in request.headers else body
+        submission = sample_submission(request, 'twinkle/sample', self._telemetry_base_model, payload)
         if submission is not None:
             record = await existing_sample(self.state, submission, token)
             if record is not None:
                 return envelope_from_record(submission.request_id, record)
 
-        prompt_lengths = [len(getattr(entry, 'input_ids', None) or ()) for entry in body.inputs]
-        validate_prompt_lengths(self, prompt_lengths)
+        validate_prompt_lengths(self, text_prompt_lengths(body.inputs, token_only=body.token_only))
         training_id = None
         deployed_uri = None
         if body.adapter_uri:
@@ -356,7 +348,7 @@ def _register_twinkle_sampler_routes(app: FastAPI, self_fn: Callable[[], Sampler
                     params,
                     adapter_name=adapter_name,
                     adapter_path=adapter_path,
-                    wait_on_cancel=request_id is not None,
+                    wait_on_cancel=tracked,
                     **extra,
                 )
 
@@ -369,13 +361,13 @@ def _register_twinkle_sampler_routes(app: FastAPI, self_fn: Callable[[], Sampler
         return await self.submit_concurrent_and_peek(
             _task,
             token=token,
-            input_tokens=sum(prompt_lengths),
+            input_tokens=sum(len(getattr(entry, 'input_ids', None) or ()) for entry in body.inputs),
             task_type='sample',
             execution_scope=request_execution_scope(request),
             training_id=training_id,
             request_id=submission.request_id if submission else None,
             submission_fingerprint=submission.fingerprint if submission else None,
-            track_execution=request_id is not None)
+            track_execution=tracked)
 
     @app.post('/twinkle/sample_to_data_plane', response_model=types.TaskEnvelope)
     async def sample_to_data_plane(
@@ -592,7 +584,6 @@ def _register_twinkle_sampler_routes(app: FastAPI, self_fn: Callable[[], Sampler
         generated, and this handler yields them to the HTTP response.
         """
         token = await self._on_request_start(request)
-        validate_prompt_lengths(self, (len(getattr(entry, 'input_ids', None) or ()) for entry in body.inputs))
 
         adapter_name = body.adapter_name or ''
         full_adapter_name = resolve_twinkle_adapter_name(request, adapter_name) or ''
@@ -611,6 +602,7 @@ def _register_twinkle_sampler_routes(app: FastAPI, self_fn: Callable[[], Sampler
             inputs_parsed = to_backend_inputs(body.inputs, single=True)
         except ValueError as e:
             raise RequestRejectedError(str(e))
+        validate_prompt_lengths(self, text_prompt_lengths(body.inputs))
 
         params = None
         if body.sampling_params:

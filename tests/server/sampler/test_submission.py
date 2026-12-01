@@ -2,19 +2,23 @@
 import asyncio
 from contextlib import nullcontext
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import httpx
 import json
 import pytest
 import pytest_asyncio
+from fastapi import Request
 from tinker import types
 
 from tests.server.state.fake_backend import FakeBackend
 from twinkle_server.config.task_queue import TaskQueueConfig
 from twinkle_server.deployment import build_deployment_app
+from twinkle_server.exceptions import ResourceExhaustedError
 from twinkle_server.gateway.tinker_handlers import _register_gateway_tinker_routes
 from twinkle_server.sampler.concurrency import SamplerConcurrency
+from twinkle_server.sampler.pool.router import SamplerRouter
 from twinkle_server.sampler.tinker_handlers import _register_tinker_sampler_routes
 from twinkle_server.sampler.twinkle_handlers import _register_twinkle_sampler_routes
 from twinkle_server.state.server_state import ServerState
@@ -72,6 +76,10 @@ async def test_tokenized_prompt_at_context_limit_is_rejected_before_admission(sa
             response = await client.post(f'/twinkle/{endpoint}', json={'inputs': [{'input_ids': [1] * 8}]})
             assert response.status_code == 422, response.text
             assert response.json()['category'] == 'user'
+            projected = await client.post(f'/twinkle/{endpoint}', json={
+                'inputs': [{'input_ids': [1] * 7, 'engine_input_ids': [1] * 8}],
+            })
+            assert projected.status_code == 422, projected.text
         response = await client.post('/tinker/asample', json={
             'sampling_session_id': 'context-session', 'seq_id': 0, 'num_samples': 1,
             'prompt': types.ModelInput.from_ints([1] * 8).model_dump(),
@@ -86,6 +94,15 @@ async def test_tokenized_prompt_at_context_limit_is_rejected_before_admission(sa
         assert accepted.status_code == 200
         assert accepted.json()['status'] == 'completed'
         assert calls == [[1] * 7, [2] * 7]
+
+        token_only = await client.post('/twinkle/sample', json={
+            'inputs': [{'input_ids': [1] * 7, 'engine_input_ids': [1] * 8}], 'token_only': True,
+        })
+        assert token_only.json()['status'] == 'completed'
+        multimodal = await client.post('/twinkle/sample', json={
+            'inputs': [{'input_ids': [1] * 8, 'engine_input_ids': [1] * 8, 'images': ['fixture.png']}],
+        })
+        assert multimodal.json()['status'] == 'completed'
 
 
 @pytest.mark.asyncio
@@ -109,6 +126,27 @@ async def test_tracked_sample_replays_before_current_context_validation(sampler_
         assert fresh.status_code == 422, fresh.text
         assert await queue.state.futures.count() == 1
         assert calls == [[1] * 7]
+
+    router = SamplerRouter.__new__(SamplerRouter)
+    router.state = queue.state
+    router.model_id = 'base'
+    dispatch = AsyncMock(side_effect=ResourceExhaustedError('Sampler pool is cold'))
+    router.controller = SimpleNamespace(request=SimpleNamespace(remote=dispatch))
+
+    def routes(app, _):
+        @app.post('/sampler/base/twinkle/sample')
+        async def forward(request: Request):
+            return await router.forward(request, 'twinkle/sample')
+
+    routed_app = build_deployment_app('SamplerRouter', routes)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=routed_app),
+                                 base_url='http://sampler', headers=headers) as client:
+        routed = await client.post('/sampler/base/twinkle/sample', json=body)
+        assert routed.status_code == 200, routed.text
+        assert routed.json() == accepted.json()
+        conflict = await client.post('/sampler/base/twinkle/sample', json={**body, 'inputs': [{'input_ids': [2]}]})
+        assert conflict.status_code == 400, conflict.text
+    dispatch.assert_not_awaited()
 
 
 @pytest.mark.asyncio

@@ -3,8 +3,11 @@
 
 from __future__ import annotations
 import asyncio
+from collections.abc import Iterator
 from dataclasses import dataclass
 
+from twinkle.protocol.types.data import WireInputFeature, WireInputs
+from twinkle.template.contract import feature_has_media
 from twinkle_server.deployment import build_deployment_app
 from twinkle_server.exceptions import InputTokensExceededError, ResourceNotFoundError
 from twinkle_server.lifecycle.proxy import ForwardedReply, ForwardedRequest
@@ -23,6 +26,21 @@ def validate_prompt_lengths(owner, lengths) -> None:
         if longest >= limit:
             raise InputTokensExceededError(
                 f'Prompt has {longest} tokens. The model context of {limit} tokens must leave room for generation.')
+
+
+def text_prompt_lengths(entries: WireInputs, *, token_only: bool = False) -> Iterator[int]:
+    """Use the vLLM input sequence when its final length is known at admission."""
+    for entry in entries:
+        if not isinstance(entry, WireInputFeature) or not entry.input_ids:
+            continue  # The backend encodes unencoded inputs.
+        ids = entry.input_ids
+        if not token_only and entry.engine_input_ids is not None:
+            ids = entry.engine_input_ids
+        if not ids or isinstance(ids[0], list):
+            continue
+        # The engine's multimodal processor can change the prompt length.
+        if not feature_has_media({**dict(entry), 'messages': [dict(msg) for msg in entry.messages or ()]}):
+            yield len(ids)
 
 
 @dataclass

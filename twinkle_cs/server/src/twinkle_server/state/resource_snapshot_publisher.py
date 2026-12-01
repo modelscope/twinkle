@@ -4,9 +4,7 @@
 import asyncio
 import math
 import time
-from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
-from functools import partial
 
 from twinkle_server.identity import tenant_fingerprint
 from twinkle_server.telemetry import MetricsRegistry
@@ -53,8 +51,7 @@ class ResourceSnapshotPublisher:
                 ("active_sampling_sessions", self._sampling, "sampling", self._sampling_rows),
                 ("active_futures", self._futures, None, None),
             )
-            self._tasks = tuple(
-                asyncio.create_task(self._publish_loop(partial(self._publish_view, *view))) for view in views)
+            self._tasks = tuple(asyncio.create_task(self._publish_loop(*view)) for view in views)
 
     async def stop(self) -> None:
         for task in self._tasks:
@@ -63,29 +60,26 @@ class ResourceSnapshotPublisher:
         self._tasks = ()
         MetricsRegistry.get().clear_resource_counts()
 
-    async def _publish_loop(self, publish: Callable[[], Awaitable[None]]) -> None:
+    async def _publish_loop(self, gauge, manager, name, collect) -> None:
+        registry = MetricsRegistry.get()
         while True:
             await asyncio.sleep(self._interval)
-            await publish()
-
-    async def _publish_view(self, gauge, manager, name, collect) -> None:
-        registry = MetricsRegistry.get()
-        try:
-            if not self._publish_details or collect is None:
-                registry.set_resource_count(gauge, await manager.count())
-                return
-            cutoff = time.time() - self._expiration_timeout
-            ids = await manager.keys()
-            registry.set_resource_count(gauge, len(ids))
-            rows = await collect(ids, cutoff)
-            await self._backend.set(
-                f"admin:index:{name}",
-                {"updated_at": datetime.now(UTC).isoformat(), "row_count": len(rows), "rows": rows},
-                ttl=self._ttl,
-            )
-        except Exception as exc:
-            # Leave the last successful view readable until its TTL expires.
-            logger.warning("Unable to refresh resource view %s (%s)", gauge, type(exc).__name__)
+            try:
+                if not self._publish_details or collect is None:
+                    registry.set_resource_count(gauge, await manager.count())
+                    continue
+                cutoff = time.time() - self._expiration_timeout
+                ids = await manager.keys()
+                registry.set_resource_count(gauge, len(ids))
+                rows = await collect(ids, cutoff)
+                await self._backend.set(
+                    f"admin:index:{name}",
+                    {"updated_at": datetime.now(UTC).isoformat(), "row_count": len(rows), "rows": rows},
+                    ttl=self._ttl,
+                )
+            except Exception as exc:
+                # Leave the last successful view readable until its TTL expires.
+                logger.warning("Unable to refresh resource view %s (%s)", gauge, type(exc).__name__)
 
     async def _session_rows(self, ids: list[str], cutoff: float) -> list[dict]:
         sessions = await self._sessions.get_all(resource_ids=ids)

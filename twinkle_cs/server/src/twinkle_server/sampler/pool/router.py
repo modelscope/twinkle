@@ -7,6 +7,7 @@ import asyncio
 import json
 from fastapi import Depends, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
+from pydantic import ValidationError
 
 from twinkle_server.checkpoint import create_checkpoint_manager
 from twinkle_server.deployment import bind_deployment, build_deployment_app
@@ -64,7 +65,11 @@ class SamplerRouter:
                 if base_model and base_model != self.model_id:
                     raise RequestRejectedError("Requested base model does not match this sampler.")
             if endpoint in ("twinkle/sample", "tinker/asample"):
-                submission = sample_submission(request, endpoint, self.model_id, data)
+                try:
+                    submission = sample_submission(request, endpoint, self.model_id, data)
+                except ValidationError:
+                    # The replica owns wire validation and its error response.
+                    pass
                 if submission is not None:
                     record = await existing_sample(self.state, submission, get_token_from_request(request))
                     if record is not None:

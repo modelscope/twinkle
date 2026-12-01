@@ -8,6 +8,7 @@ from typing import NamedTuple
 import json
 
 from twinkle.protocol.headers import H_SAMPLE_IDEMPOTENCY_KEY
+from twinkle.protocol.types.sampler import SampleRequest
 from twinkle_server.exceptions import RequestRejectedError
 from twinkle_server.middleware.auth import get_session_id_from_request, get_token_from_request
 
@@ -19,6 +20,16 @@ class SampleSubmission(NamedTuple):
 
 def sample_submission(request, endpoint, base_model, body) -> SampleSubmission | None:
     key = request.headers.get(H_SAMPLE_IDEMPOTENCY_KEY)
+    if endpoint == 'twinkle/sample':
+        if isinstance(body, dict) and body.get('client_sample_id') is not None:
+            body = SampleRequest.model_validate(body)
+        if isinstance(body, SampleRequest) and body.client_sample_id is not None:
+            if key is not None:
+                raise RequestRejectedError('Use either client_sample_id or the sample idempotency header.')
+            token = get_token_from_request(request)
+            # Use the replica's canonical path on both sides of the Router.
+            fingerprint = hashlib.sha256(f'/{endpoint}\n{body.model_dump_json()}'.encode()).hexdigest()
+            return SampleSubmission(body.tracked_request_id(token), fingerprint)
     if key is None and endpoint == 'tinker/asample':
         session_id, sequence_id = body.get('sampling_session_id'), body.get('seq_id')
         if session_id and sequence_id is not None:

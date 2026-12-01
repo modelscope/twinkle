@@ -325,8 +325,8 @@ async def test_cancel_during_sampler_commit_keeps_staging_and_lock_until_commit_
     try:
         await asyncio.wait_for(committing.wait(), 2)
         first.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await first
+        await asyncio.sleep(0)
+        assert not first.done()
         assert list(save_dir.glob('.pending-*'))
         second = asyncio.create_task(manager.save_sampler('run', 'x', _writer('second')))
         await asyncio.sleep(0)
@@ -334,9 +334,46 @@ async def test_cancel_during_sampler_commit_keeps_staging_and_lock_until_commit_
         assert not second.done()
     finally:
         allow_commit.set()
+    with pytest.raises(asyncio.CancelledError):
+        await first
     _, directory = await asyncio.wait_for(second, 5)
     assert Path(directory, 'weights').read_text() == 'second'
     assert not list(save_dir.glob('.pending-*'))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('save_method', 'pointer'), [
+    ('save_training', 'last_checkpoint'), ('save_sampler', 'last_sampler_checkpoint')])
+async def test_checkpoint_timeout_cannot_finish_before_commit(manager, monkeypatch, save_method, pointer):
+    loop = asyncio.get_running_loop()
+    committing = asyncio.Event()
+    allow_commit = threading.Event()
+    update = manager.training_run_manager.update
+    deadline = asyncio.timeout(None)
+
+    def slow_commit(model_id, fields):
+        loop.call_soon_threadsafe(committing.set)
+        assert allow_commit.wait(5)
+        update(model_id, fields)
+
+    async def save_with_timeout():
+        async with deadline:
+            return await getattr(manager, save_method)('run', 'step', _writer('weights'))
+
+    monkeypatch.setattr(manager.training_run_manager, 'update', slow_commit)
+    save = asyncio.create_task(save_with_timeout())
+    try:
+        await asyncio.wait_for(committing.wait(), 2)
+        deadline.reschedule(loop.time())
+        await asyncio.sleep(0)
+        assert deadline.expired()
+        assert not save.done()
+        assert pointer not in manager.training_run_manager._read_info('run')
+    finally:
+        allow_commit.set()
+    with pytest.raises(TimeoutError):
+        await asyncio.wait_for(save, 2)
+    assert manager.training_run_manager._read_info('run')[pointer]['checkpoint_id'].endswith('/step')
 
 
 @pytest.mark.asyncio
