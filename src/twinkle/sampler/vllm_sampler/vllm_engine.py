@@ -401,10 +401,37 @@ class VLLMEngine(BaseSamplerEngine):
         engine = AsyncLLM.from_vllm_config(
             vllm_config=vllm_config,
             usage_context=UsageContext.OPENAI_API_SERVER,
+            **self._spec_metrics_engine_kwargs(vllm_config),
         )
 
         logger.info(f'VLLMEngine initialized: model={self.model_id}')
         return engine
+
+    @staticmethod
+    def _spec_metrics_engine_kwargs(vllm_config: Any) -> Dict[str, Any]:
+        """Engine kwargs that install the spec-decoding counter logger, when one is needed.
+
+        Only a spec-enabled engine produces the stats, so a plain rollout keeps vLLM's own logging
+        path untouched. A vLLM old enough to lack ``stat_loggers`` is not an error: the rollout
+        still runs, it just cannot report acceptance (warned once here, not per step).
+        """
+        if getattr(vllm_config, 'speculative_config', None) is None:
+            return {}
+        from vllm.v1.engine.async_llm import AsyncLLM
+
+        if 'stat_loggers' not in inspect.signature(AsyncLLM.from_vllm_config).parameters:
+            logger.warning('This vLLM build has no AsyncLLM.from_vllm_config(stat_loggers=...): spec-decode '
+                           'acceptance metrics will not be collected.')
+            return {}
+        from .spec_metrics import spec_decode_stat_logger
+
+        return {'stat_loggers': [spec_decode_stat_logger]}
+
+    def spec_decode_metrics(self, reset: bool = True) -> Dict[str, float]:
+        """Draft/accept counters since the previous call; empty when spec decoding is off."""
+        from .spec_metrics import spec_decode_metrics
+
+        return spec_decode_metrics(reset=reset)
 
     async def get_tokenizer(self):
         """Get the tokenizer.

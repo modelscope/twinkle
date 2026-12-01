@@ -870,14 +870,26 @@ class TwinkleWorkerExtension:
     def _load_drafter_weights(self, weights: list[tuple[str, torch.Tensor]]) -> None:
         """Feed the same weight stream to the drafter, which keeps only what it owns.
 
-        The full stream is passed rather than a filtered subset because the key -> draft-parameter
-        mapping is the drafter's business, not ours: ``Qwen3NextMTP.load_weights`` rewrites ``mtp.``
-        to ``model.``, ``DeepSeekMTP.load_weights`` filters by spec-layer index, and both also need
-        the shared embedding / lm_head that live under main-model names. This mirrors sglang, whose
-        ``EAGLEWorkerV2.update_weights_from_tensor`` hands one ``named_tensors`` to the draft runner
-        and then to the target runner.
+        The whole stream is handed over (not a filtered subset) because the key -> draft-parameter
+        mapping belongs to the drafter: ``Qwen3NextMTP`` rewrites ``mtp.`` to ``model.``,
+        ``DeepSeekMTP`` filters by spec-layer index, and both also need the shared embedding under
+        main-model names.
+
+        Logged because a name mismatch here is invisible: vLLM's target loader drops the draft keys
+        silently, so the draft would keep its launch-time head until the acceptance rate collapses.
         """
-        self.feed_drafter(self._drafter_model(), weights)
+        drafter_model = self._drafter_model()
+        if drafter_model is None:
+            return
+        mtp_tensors = [name for name, _ in weights if 'mtp.' in name]
+        before = float(next(
+            (p for n, p in drafter_model.named_parameters() if n.endswith('fc.weight')), torch.zeros(())).sum())
+        self.feed_drafter(drafter_model, weights)
+        after = float(next(
+            (p for n, p in drafter_model.named_parameters() if n.endswith('fc.weight')), torch.zeros(())).sum())
+        # One call per bucket: most buckets carry no MTP tensors, so keep those off the info level.
+        log = logger.info if mtp_tensors else logger.debug
+        log(f'Drafter sync: {len(mtp_tensors)} MTP tensors, fc.weight {before} -> {after}')
 
     def get_state_keys(self):
         """Return internal parameter names; each loader adapts its own input names."""
