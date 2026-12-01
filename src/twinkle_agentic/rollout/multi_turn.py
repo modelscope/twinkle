@@ -9,6 +9,7 @@ from twinkle.infra import remote_class, remote_function
 from twinkle.template.base import Template
 from twinkle_agentic.protocol.api_sampler import APIGenerationError, APISampler
 from twinkle_agentic.protocol.base import API
+from twinkle_agentic.tools.base import ToolExecutionResult
 from twinkle_agentic.tools.tool_manager import ToolManager
 from .base import MAX_FOLLOWUPS, STOP_GENERATION_ERROR, Rollout
 from .ledger import TurnLedger
@@ -173,6 +174,7 @@ class MultiTurnRollout(Rollout):
         sampling_params: Optional[SamplingParams] = None,
         max_turns: int = 6,
         max_trajectory_tokens: Optional[int] = None,
+        track_step_returns: bool = False,
         concurrency: Optional[int] = None,
         tracer: Optional[TraceWriter] = None,
         adapter_path: Optional[str] = None,
@@ -245,6 +247,7 @@ class MultiTurnRollout(Rollout):
         # untrained model has to say so rather than stay silent.
         self.use_base_model = use_base_model
         self.max_trajectory_tokens = max_trajectory_tokens
+        self.track_step_returns = track_step_returns
         # How many stuck turns in a row end the episode; 0 runs to ``max_turns``
         # regardless. A turn is stuck when it made no progress at all, which is
         # either of:
@@ -366,7 +369,12 @@ class MultiTurnRollout(Rollout):
         # The token account for this episode. Every id the trajectory ends up
         # trained on passes through it; what stays in this function is the policy
         # that decides when to add one. See ``ledger.py``.
-        ledger = TurnLedger(self.template, label=f'trajectory {index}', max_tokens=self.max_trajectory_tokens)
+        ledger = TurnLedger(
+            self.template,
+            label=f'trajectory {index}',
+            max_tokens=self.max_trajectory_tokens,
+            track_step_returns=self.track_step_returns,
+        )
         # A trajectory that named no tools advertises the manager's, so the prompt
         # lists what can actually be dispatched.
         # A harness may shape the opening (system prompt, tool schema) before
@@ -554,7 +562,10 @@ class MultiTurnRollout(Rollout):
             #    messages the model did not write.
             if tool_manager is None:
                 raise ValueError('the model emitted tool_calls but this trajectory has no ToolManager')
-            observations = self._run_tools(tool_manager, tool_calls)
+            results = self._run_tool_results(tool_manager, tool_calls)
+            observations = [result.observation for result in results]
+            step_reward = sum(float(result.reward or 0.0) for result in results)
+            terminal = any(result.done for result in results)
             if self.stop_after_stuck_turns:
                 keys = [_call_key(tc) for tc in tool_calls]
                 all_repeats = bool(keys) and all(k in seen_calls for k in keys)
@@ -569,12 +580,18 @@ class MultiTurnRollout(Rollout):
                 tool_messages = self._harness_tool_messages(harness, ledger.input_feature, observations, tool_calls)
             else:
                 tool_messages = _default_tool_messages(tool_calls, observations)
-            overflowed = not ledger.observe(tool_messages)
+            overflowed = not ledger.observe(
+                tool_messages,
+                reward=step_reward if self.track_step_returns else None,
+            )
             if overflowed:
                 # Trajectory exceeded max_length.
                 truncated = True
             else:
                 pif = ledger.input_feature
+            if terminal:
+                tool_stop = 'environment_done'
+                break
             # Checked after the messages are appended, so the turns that ended
             # the episode are in the trajectory the caller reads.
             if self.stop_after_stuck_turns and stuck_turns >= self.stop_after_stuck_turns:
@@ -642,21 +659,33 @@ class MultiTurnRollout(Rollout):
 
     @staticmethod
     def _run_tools(tool_manager: ToolManager, tool_calls: List[Dict[str, Any]]) -> List[str]:
-        """Run one turn's calls, through ``call_many`` when the manager has it.
+        """Run one turn's calls and return their observations.
 
         A turn's calls go together because they share one Env round trip
         (``Env.step_batch``). Calls from *different* trajectories no longer meet
         here -- each episode has its own thread and, in the sandbox case, its own
         Env -- so there is nothing left to group across.
 
-        A manager that answers with fewer results than calls leaves the rest
-        empty rather than shifting them onto the wrong call.
+        Kept for callers that only need observations. The episode loop uses
+        :meth:`_run_tool_results` so reward and terminal state are preserved.
         """
-        if hasattr(tool_manager, 'call_many'):
-            contents = tool_manager.call_many(tool_calls)
+        return [result.observation for result in MultiTurnRollout._run_tool_results(tool_manager, tool_calls)]
+
+    @staticmethod
+    def _run_tool_results(tool_manager: ToolManager, tool_calls: List[Dict[str, Any]]) -> List[ToolExecutionResult]:
+        """Run one turn's calls and preserve the unified execution result."""
+        if hasattr(tool_manager, 'call_many_results'):
+            results = list(tool_manager.call_many_results(tool_calls))
+        elif hasattr(tool_manager, 'call_many'):
+            results = [
+                ToolExecutionResult(observation='' if value is None else str(value))
+                for value in tool_manager.call_many(tool_calls)
+            ]
         else:
-            contents = [tool_manager(tc) for tc in tool_calls]
-        obs = [''] * len(tool_calls)
-        for i, content in enumerate(contents[:len(tool_calls)]):
-            obs[i] = '' if content is None else str(content)
-        return obs
+            results = [
+                ToolExecutionResult(observation='' if value is None else str(value))
+                for value in (tool_manager(tool_call) for tool_call in tool_calls)
+            ]
+        results = results[:len(tool_calls)]
+        results.extend(ToolExecutionResult() for _ in range(len(tool_calls) - len(results)))
+        return results

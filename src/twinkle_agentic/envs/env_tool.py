@@ -3,7 +3,8 @@
 from typing import Any, Dict, List, Optional, Tuple
 
 from twinkle.data_format.message import Tool as ToolInfo
-from .base import Env, StepResult
+from twinkle_agentic.tools.base import ToolExecutionResult
+from .base import Env
 
 
 class EnvTool:
@@ -18,19 +19,23 @@ class EnvTool:
         self._tool_name = tool_name
         self._description = description
         self._parameters = parameters or {'type': 'object', 'properties': {}}
-        self.last_result: Optional[StepResult] = None
+        self.last_result: Optional[ToolExecutionResult] = None
 
-    def __call__(self, tool_name: str, arguments: Dict[str, Any]) -> str:
-        result = self._env.step(tool_name, arguments)
+    def __call__(self, tool_name: str, arguments: Dict[str, Any]) -> ToolExecutionResult:
+        result = self._as_result(self._env.step(tool_name, arguments))
         self.last_result = result
-        return result.observation
+        return result
 
-    def call_many(self, calls: List[Tuple[str, Dict[str, Any]]]) -> List[str]:
+    def call_many_results(self, calls: List[Tuple[str, Dict[str, Any]]]) -> List[ToolExecutionResult]:
         """Batch through ``Env.step_batch``."""
-        results = self._env.step_batch(calls)
+        results = [self._as_result(result) for result in self._env.step_batch(calls)]
         if results:
             self.last_result = results[-1]
-        return [r.observation for r in results]
+        return results
+
+    def call_many(self, calls: List[Tuple[str, Dict[str, Any]]]) -> List[str]:
+        """Return observations for callers that use the legacy string API."""
+        return [result.observation for result in self.call_many_results(calls)]
 
     def tool_info(self) -> ToolInfo:
         return {
@@ -51,6 +56,12 @@ class EnvTool:
         if self.last_result and 'episode_reward' in self.last_result.info:
             return self.last_result.info['episode_reward']
         return self.last_result.reward if self.last_result else 0.0
+
+    @staticmethod
+    def _as_result(result: Any) -> ToolExecutionResult:
+        if isinstance(result, ToolExecutionResult):
+            return result
+        return ToolExecutionResult(observation='' if result is None else str(result))
 
     @classmethod
     def from_schemas(cls, env: Env, schemas: List[ToolInfo]) -> List['EnvTool']:

@@ -102,3 +102,7 @@ class RolloutOutput(TypedDict, total=False):
     initial_policy_version: int
     final_policy_version: int
     policy_version_span: int
+    step_rewards: list[float]
+    turn_token_counts: list[int]
+    turn_spans: list[list[int]]
+    step_credit_valid: bool

@@ -2,6 +2,7 @@
 
 from .context_manager import ContextStatus, LoraContextManager
 from .data_plane import TQDataPlane
+from .multi_turn_sampler import MultiTurnVLLMSamplerTQ
 from .native_tq import ContextGRPOGroupNSampler
 from .pipeline import AsyncMultiLoraGRPOConfig, AsyncMultiLoraGRPOPipeline, create_cpu_actor
 from .scheduler import ContextSchedulePolicy, ContextScheduler, ScheduleCandidate, SchedulerConfig
@@ -19,6 +20,7 @@ __all__ = [
     'ContextGRPOGroupNSampler',
     'LoraContext',
     'LoraContextManager',
+    'MultiTurnVLLMSamplerTQ',
     'PartitionAdmission',
     'PreparedPartition',
     'PromptGroup',

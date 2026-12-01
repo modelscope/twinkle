@@ -1,11 +1,12 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 from abc import ABC, abstractmethod
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from twinkle.data_format import Trajectory
 from twinkle.data_format.message import Tool as ToolInfo
 from twinkle.utils import get_logger
+from twinkle_agentic.tools.base import ToolExecutionResult
 from twinkle_agentic.utils.leases import Leases
 from .snapshot import list_workspace
 
@@ -106,12 +107,8 @@ def format_command_output(stdout: str, stderr: str, exit_code: int) -> str:
 
 
 @dataclass
-class StepResult:
+class StepResult(ToolExecutionResult):
     """Result returned by :meth:`Env.step`."""
-    observation: str = ''
-    reward: float = 0.0
-    done: bool = False
-    info: Dict[str, Any] = field(default_factory=dict)
 
 
 class Env(ABC):

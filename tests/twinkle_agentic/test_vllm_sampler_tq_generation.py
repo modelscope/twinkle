@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import numpy as np
 import pytest
 import time
 from concurrent.futures import Future
@@ -386,7 +387,7 @@ def test_sampler_writes_one_atomic_rollout_file_per_prompt_group(tmp_path):
         _GeneratedSample(
             SampleResponse(
                 sequences=[SampledSequence('stop', [20 + index], decoded=f'completion-{index}')],
-                prompt_token_ids=[10, 11],
+                prompt_token_ids=np.array([10, 11]),
             ),
             (policy, ),
             attempts=1,

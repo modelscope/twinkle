@@ -1,8 +1,17 @@
 from __future__ import annotations
 
-import pytest
+from pathlib import Path
 
-from twinkle_agentic.async_rl.pipeline import _reward_for_context
+import pytest
+from omegaconf import OmegaConf
+
+from twinkle_agentic.async_rl.pipeline import (
+    _evaluation_sampling_params,
+    _reward_for_context,
+    _rollout_sampling_params,
+    _validate_step_return_runtime,
+    _validate_track_step_returns,
+)
 from twinkle_agentic.async_rl.utils import (
     TrainBatchConfig,
     build_native_fsdp_model_kwargs,
@@ -224,3 +233,77 @@ def test_context_batch_config_requires_token_limit_for_dynamic_batching():
             sampler_dp=1,
             model_dp=1,
         )
+
+
+def test_step_return_requires_multi_turn_factory_and_non_partial_rollout():
+    context_key = 'tenant/run/adapter'
+    with pytest.raises(ValueError, match='multi_turn.factory.class_path'):
+        _validate_step_return_runtime(
+            {context_key},
+            {},
+            allow_partial_rollout=False,
+        )
+    with pytest.raises(ValueError, match='allow_partial_rollout=false'):
+        _validate_step_return_runtime(
+            {context_key},
+            {
+                'factory': {
+                    'class_path': 'example.factory'
+                }
+            },
+            allow_partial_rollout=True,
+        )
+
+
+def test_pipeline_sampling_params_use_engine_seed_and_optional_stop_only():
+    rollout = {
+        'max_tokens': 256,
+        'temperature': 0.8,
+        'top_p': 0.95,
+        'stop': '</tool_call>',
+        'include_stop_str_in_output': True,
+    }
+
+    params = _rollout_sampling_params(rollout)
+    evaluation = _evaluation_sampling_params({}, rollout)
+
+    assert params.seed is None
+    assert evaluation.seed is None
+    assert params.stop == '</tool_call>'
+    assert params.include_stop_str_in_output is True
+
+
+def test_step_return_data_plane_is_explicitly_enabled_in_rollout_config():
+    context_key = 'tenant/run/adapter'
+    step_return = {'type': 'StepReturnAdvantage'}
+    grpo = {'type': 'GRPOAdvantage'}
+
+    assert _validate_track_step_returns(
+        {'track_step_returns': True},
+        step_return,
+        context_key=context_key,
+    ) is True
+    assert _validate_track_step_returns(
+        {},
+        grpo,
+        context_key=context_key,
+    ) is False
+    with pytest.raises(ValueError, match='track_step_returns is false'):
+        _validate_track_step_returns({}, step_return, context_key=context_key)
+    with pytest.raises(ValueError, match='does not use StepReturnAdvantage'):
+        _validate_track_step_returns(
+            {'track_step_returns': True},
+            grpo,
+            context_key=context_key,
+        )
+
+
+def test_step_return_cookbook_enables_the_opt_in_data_plane():
+    root = Path(__file__).resolve().parents[2]
+    config = OmegaConf.load(root / 'cookbook/rl/async_rl/step_return/step_return.yaml')
+    context = config.lora_contexts[0]
+
+    assert config.multi_turn.factory.class_path.endswith('arithmetic_agent.make_episode')
+    assert context.advantage.type == 'StepReturnAdvantage'
+    assert context.rollout.track_step_returns is True
+    assert config.runtime.allow_partial_rollout is False

@@ -26,7 +26,7 @@ prompt ids against what is already banked and refuses a prompt that does not
 extend it, rather than re-encoding to make it fit.
 """
 import threading
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from twinkle.data_format import Trajectory
 from twinkle.data_format.sampling import SampledSequence
@@ -55,7 +55,12 @@ class TurnLedger:
     which rebuilt them.
     """
 
-    def __init__(self, template: Template, *, label: str = 'trajectory', max_tokens: Optional[int] = None) -> None:
+    def __init__(self,
+                 template: Template,
+                 *,
+                 label: str = 'trajectory',
+                 max_tokens: Optional[int] = None,
+                 track_step_returns: bool = False) -> None:
         """
         Args:
             template: encodes the opening turn and every bridge after it. One
@@ -66,13 +71,21 @@ class TurnLedger:
                 task id is worth passing.
             max_tokens: the length past which the episode is over. None lets it
                 run to whatever the template's own limit is.
+            track_step_returns: emit per-turn action spans and trainable token
+                counts. Disabled by default so existing trajectories keep their
+                exact schema.
         """
         self.template = template
         self.label = label
         self.max_tokens = max_tokens
+        self.track_step_returns = track_step_returns
         self._pif: Dict[str, Any] = {}
         self._logprobs: List[Any] = []
         self._turns = 0
+        self._turn_spans: List[Tuple[int, int]] = []
+        self._turn_sample_counts: List[int] = []
+        self._step_rewards: List[Optional[float]] = []
+        self._step_credit_valid = True
 
     # ---------------------------------------------------------------- reading
 
@@ -94,6 +107,16 @@ class TurnLedger:
     def turns(self) -> int:
         """Generations banked. Not turns *attempted*: a failed call is not here."""
         return self._turns
+
+    @property
+    def spans(self) -> List[Tuple[int, int]]:
+        """Action-token spans banked when step-return tracking is enabled."""
+        return list(self._turn_spans)
+
+    @property
+    def step_rewards(self) -> List[float]:
+        """One reward per banked turn; unreported turns are zero."""
+        return [0.0 if reward is None else float(reward) for reward in self._step_rewards]
 
     def full(self) -> bool:
         """Has the episode reached :attr:`max_tokens`? Never true without one."""
@@ -123,6 +146,10 @@ class TurnLedger:
         self._pif = pif
         self._logprobs = []
         self._turns = 0
+        self._turn_spans = []
+        self._turn_sample_counts = []
+        self._step_rewards = []
+        self._step_credit_valid = True
 
     def record(self, seq: SampledSequence) -> None:
         """Bank one generation, taking its ids from the sampler.
@@ -138,7 +165,18 @@ class TurnLedger:
             raise RuntimeError(f'sampler returned a SampledSequence without '
                                f'new_input_feature.input_ids for {self.label}; '
                                f'cannot continue multi-turn.')
+        old_ids = list(self._pif.get('input_ids') or [])
         self._pif = _to_plain(dict(seq.new_input_feature))
+        if self.track_step_returns:
+            new_ids = list(self._pif.get('input_ids') or [])
+            start = len(old_ids)
+            end = len(new_ids)
+            tokens = list(seq.tokens)
+            if new_ids[:start] != old_ids or end - start != len(tokens) or new_ids[start:end] != tokens:
+                self._step_credit_valid = False
+            self._turn_spans.append((start, max(start, end)))
+            self._turn_sample_counts.append(len(tokens))
+            self._step_rewards.append(None)
         self._turns += 1
         self._extend_logprobs(seq)
 
@@ -157,16 +195,27 @@ class TurnLedger:
                                f'{self._turns} ({self.label})')
         self._logprobs.extend(seq.logprobs)
 
-    def observe(self, messages: Sequence[Dict[str, Any]]) -> bool:
+    def observe(self, messages: Sequence[Dict[str, Any]], *, reward: Optional[float] = None) -> bool:
         """Append messages the model did not write: tool results, a new question.
 
         Their tokens are masked out of the loss -- they are the environment's
         words, and training on them teaches the model to predict its own
         observations. False means the append did not fit.
+
+        ``reward`` is associated with the generation that produced these
+        messages, not with the observation text. The first report for a turn
+        wins, so appending several messages cannot double-count it.
         """
         extended = extend_with_bridge(self._pif, list(messages), self.template)
         if extended is None:
             return False
+        if reward is not None and self.track_step_returns:
+            if self._turns == 0:
+                raise ValueError(f'{self.label}: a step reward was reported before any '
+                                 'generation; there is no turn to credit it to.')
+            index = self._turns - 1
+            if self._step_rewards[index] is None:
+                self._step_rewards[index] = float(reward)
         self._pif = extended
         return True
 
@@ -222,9 +271,18 @@ class TurnLedger:
         if not seq.tokens:
             raise RuntimeError(f'the endpoint returned an empty continuation for {self.label}; '
                                'there is nothing to train on and nothing to append.')
+        turn_start = len(pif.get('input_ids') or [])
         pif = append_ids(pif, list(seq.tokens), self.template, trainable=True)
         if pif is None:
             return False
+        turn_end = len(pif.get('input_ids') or [])
+        if self.track_step_returns:
+            new_ids = list(pif.get('input_ids') or [])
+            if turn_end - turn_start != len(seq.tokens) or new_ids[turn_start:turn_end] != list(seq.tokens):
+                self._step_credit_valid = False
+            self._turn_spans.append((turn_start, turn_end))
+            self._turn_sample_counts.append(len(seq.tokens))
+            self._step_rewards.append(None)
         if messages is not None:
             pif['messages'] = list(messages)
         self._pif = pif
@@ -245,8 +303,38 @@ class TurnLedger:
         out.update(self._pif)
         out['messages'] = list(self._pif.get('messages') or trajectory.get('messages') or [])
         out['logprobs'] = self._logprobs if self._logprobs else None
+        if self.track_step_returns:
+            counts = self._turn_token_counts()
+            trainable = _trainable_token_count(self._pif)
+            valid = (
+                self._step_credit_valid and len(counts) == self._turns and len(self._turn_sample_counts) == self._turns
+                and len(self._step_rewards) == self._turns and sum(counts) == trainable
+                and all(count == sampled for count, sampled in zip(counts, self._turn_sample_counts)))
+            out['turn_spans'] = [[int(start), int(end)] for start, end in self._turn_spans]
+            out['turn_token_counts'] = counts
+            out['step_rewards'] = self.step_rewards
+            out['step_credit_valid'] = bool(valid)
         out.update(fields)
         return out
+
+    def _turn_token_counts(self) -> List[int]:
+        """Trainable positions attributable to each sampled action span."""
+        labels = self._pif.get('labels') or []
+        mask = self._pif.get('completion_mask')
+        counts: List[int] = []
+        for start, end in self._turn_spans:
+            if not labels:
+                counts.append(max(0, end - start))
+                continue
+            total = 0
+            for index in range(max(0, start - 1), min(end + 1, len(labels))):
+                if int(labels[index]) == -100:
+                    continue
+                if mask is not None and (index >= len(mask) or not mask[index]):
+                    continue
+                total += 1
+            counts.append(total)
+        return counts
 
     def audit(self) -> None:
         """Raise unless there is exactly one logprob per trainable token.
@@ -275,6 +363,14 @@ class TurnLedger:
             raise RuntimeError(f'logprobs/policy-token alignment failed for {self.label}: '
                                f'{len(self._logprobs)} logprobs vs {expected} positions selected '
                                'by (labels != -100) & completion_mask.')
+
+
+def _trainable_token_count(input_feature: Dict[str, Any]) -> int:
+    labels = input_feature.get('labels') or []
+    mask = input_feature.get('completion_mask')
+    if mask is None:
+        return sum(1 for label in labels if int(label) != -100)
+    return sum(1 for index, label in enumerate(labels) if int(label) != -100 and index < len(mask) and mask[index])
 
 
 class LedgerBook:

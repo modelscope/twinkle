@@ -9,6 +9,11 @@ This directory contains the YAML-managed CLI workflow. For client-orchestrated
 GRPO over HTTP, see
 [`cookbook/client/async_rl`](../../client/async_rl/README.md).
 
+For an opt-in multi-turn StepReturn example, see
+[`step_return/README.md`](step_return/README.md). Its default configuration
+enables `track_step_returns` only for the StepReturn context; the ordinary
+GRPO configuration in this directory remains unchanged.
+
 ## Resources
 
 The default configuration uses three GPUs:

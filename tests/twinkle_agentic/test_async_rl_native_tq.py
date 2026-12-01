@@ -5,20 +5,23 @@ import inspect
 
 import pytest
 
-from twinkle.data_format import SampledSequence, SampleResponse
+from twinkle.data_format import SampledSequence, SampleResponse, SamplingParams
+from twinkle.infra import _get_device_mesh_param_name
 from twinkle.metric import MetricRecord
 from twinkle_agentic.async_rl import (AsyncMultiLoraGRPOPipeline, ContextSchedulePolicy, ContextScheduler,
                                       ContextStatus, LoraContext, LoraContextManager, ScheduleCandidate,
                                       SchedulerConfig, TQDataPlane, TrainerWorker)
 from twinkle_agentic.async_rl.metrics import training_policy_metrics
+from twinkle_agentic.async_rl.multi_turn_sampler import MultiTurnVLLMSamplerTQ
 from twinkle_agentic.async_rl.native_tq import ContextGRPOGroupNSampler
 from twinkle_agentic.async_rl.pipeline import (
     _collect_adapter_path,
+    _compute_advantages,
     _require_adapter_path,
     _train_batch,
     create_cpu_actor,
 )
-from twinkle_agentic.async_rl.types import PartitionAdmission, PreparedPartition
+from twinkle_agentic.async_rl.types import PartitionAdmission, PreparedPartition, RolloutPolicy
 from twinkle_agentic.async_rl.utils import (
     TrainBatchConfig,
     sample_responses_to_rollout_rows,
@@ -73,6 +76,10 @@ def test_cpu_service_actor_uses_twinkle_ray_mode(monkeypatch):
     assert captured['actor_kwargs'] == {'enabled': True}
 
 
+def test_multi_turn_sampler_declares_device_mesh_for_remote_init():
+    assert _get_device_mesh_param_name(MultiTurnVLLMSamplerTQ.__init__) == 'device_mesh'
+
+
 def test_train_batch_preserves_position_ids_from_tq():
     class Batch(dict):
         batch_size = (1, )
@@ -110,6 +117,179 @@ def test_train_batch_preserves_position_ids_from_tq():
         'attention_mask': [1, 1],
         'position_ids': [0, 1],
     }]
+
+
+def test_advantage_algorithm_is_selected_per_context():
+    context = _context()
+    admission = PartitionAdmission(context, context.partition_id(0), 0, 1, 2, 0)
+    data = {
+        'rewards': [0.0, 1.0],
+        'step_rewards': [[0.5], [0.0]],
+        'turn_token_counts': [[1], [1]],
+        'step_credit_valid': [True, True],
+    }
+
+    default_advantages, returns = _compute_advantages(data, admission)
+    step_advantages, step_returns = _compute_advantages(
+        data,
+        admission,
+        advantage_configs={context.key: {
+            'type': 'StepReturnAdvantage',
+            'scale': 'group',
+            'gamma': 1.0,
+        }},
+    )
+
+    assert default_advantages == pytest.approx([-0.70710678, 0.70710678], abs=1e-6)
+    assert returns == [0.0, 1.0]
+    assert all(isinstance(row, list) for row in step_advantages)
+    assert step_returns == [0.0, 1.0]
+
+
+def test_step_return_advantage_rejects_missing_or_false_credit_fields():
+    context = _context()
+    admission = PartitionAdmission(context, context.partition_id(0), 0, 1, 2, 0)
+    configs = {context.key: {'type': 'StepReturnAdvantage'}}
+
+    with pytest.raises(ValueError, match='requires rollout fields'):
+        _compute_advantages({'rewards': [0.0, 1.0]}, admission, advantage_configs=configs)
+    with pytest.raises(ValueError, match='step_credit_valid=True'):
+        _compute_advantages(
+            {
+                'rewards': [0.0, 1.0],
+                'step_rewards': [[0.0], [0.0]],
+                'turn_token_counts': [[1], [1]],
+                'step_credit_valid': [True, False],
+            },
+            admission,
+            advantage_configs=configs,
+        )
+
+
+def test_multi_turn_sampler_does_not_rewrite_request_seed():
+    sampler = MultiTurnVLLMSamplerTQ.__new__(MultiTurnVLLMSamplerTQ)
+    seen = []
+
+    class Manager:
+
+        def __init__(self):
+            self.acquire_rollout_policy = type('RemoteMethod', (), {})()
+            self.acquire_rollout_policy.remote = self.acquire
+            self.release_rollout_policy = type('RemoteMethod', (), {})()
+            self.release_rollout_policy.remote = self.release
+
+        async def acquire(self, context):
+            return RolloutPolicy(context.key, context.adapter_name, 1, None)
+
+        async def release(self, _policy):
+            return None
+
+    async def generate(_context, _source, params, _policy):
+        seen.append(params)
+        return object()
+
+    sampler.context_manager = Manager()
+    sampler.step_return_contexts = frozenset()
+    sampler._generate_multi_turn_sample = generate
+
+    params = SamplingParams(seed=123)
+    asyncio.run(
+        sampler._generate_group_samples(
+            _context(),
+            [{
+                'generation_idx': 0
+            }, {
+                'generation_idx': 1
+            }],
+            params,
+            allow_partial_rollout=False,
+        ))
+
+    assert [value.seed for value in seen] == [123, 123]
+
+
+def test_multi_turn_sampler_isolates_step_return_fields_by_context():
+    step_context = _context('step')
+    grpo_context = _context('grpo')
+    policy = RolloutPolicy(step_context.key, step_context.adapter_name, 1, None)
+    sampler = MultiTurnVLLMSamplerTQ.__new__(MultiTurnVLLMSamplerTQ)
+    sampler.step_return_contexts = frozenset({step_context.key})
+    sampler.template = object()
+    track_flags = []
+
+    row = {
+        'input_ids': [1, 2, 3, 4],
+        'labels': [-100, -100, 3, 4],
+        'attention_mask': [1, 1, 1, 1],
+        'position_ids': [0, 1, 2, 3],
+        'logprobs': [[
+            (3, -0.1)
+        ], [
+            (4, -0.2)
+        ]],
+        'stop_reason': 'stop',
+        'step_rewards': [0.5],
+        'turn_token_counts': [2],
+        'turn_spans': [[2, 4]],
+        'step_credit_valid': True,
+    }
+
+    def factory(**kwargs):
+        track_flags.append(kwargs['track_step_returns'])
+
+        class Rollout:
+
+            def __call__(self, *_args, **_kwargs):
+                return [dict(row)]
+
+        return Rollout(), None
+
+    sampler.multi_turn_factory = factory
+    step_sample = sampler._run_multi_turn_episode(
+        step_context, {
+            'input_ids': [1, 2]
+        }, SamplingParams(), policy)
+    grpo_sample = sampler._run_multi_turn_episode(
+        grpo_context, {
+            'input_ids': [1, 2]
+        }, SamplingParams(), policy)
+
+    assert track_flags == [True, False]
+    assert step_sample.response.sequences[0].new_input_feature['step_rewards'] == [0.5]
+    grpo_feature = grpo_sample.response.sequences[0].new_input_feature
+    assert not any(field in grpo_feature for field in ('step_rewards', 'turn_token_counts', 'turn_spans',
+                                                       'step_credit_valid'))
+
+
+def test_multi_turn_sampler_rejects_missing_step_return_fields():
+    context = _context()
+    sampler = MultiTurnVLLMSamplerTQ.__new__(MultiTurnVLLMSamplerTQ)
+    sampler.step_return_contexts = frozenset({context.key})
+    sampler.template = object()
+
+    def factory(**_kwargs):
+
+        class Rollout:
+
+            def __call__(self, *_args, **_kwargs):
+                return [{
+                    'input_ids': [1, 2],
+                    'labels': [-100, 2],
+                    'logprobs': [-0.1],
+                    'stop_reason': 'stop',
+                    'step_rewards': [0.5],
+                    'turn_spans': [[1, 2]],
+                    'step_credit_valid': True,
+                }]
+
+        return Rollout(), None
+
+    sampler.multi_turn_factory = factory
+    with pytest.raises(ValueError, match='missing fields'):
+        sampler._run_multi_turn_episode(
+            context, {
+                'input_ids': [1, 2]
+            }, SamplingParams(), RolloutPolicy(context.key, context.adapter_name, 1, None))
 
 
 def test_train_batch_accumulates_real_micro_batches_before_one_optimizer_step():
