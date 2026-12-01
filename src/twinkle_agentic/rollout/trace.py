@@ -84,6 +84,7 @@ class TraceWriter:
             'trajectory': self.serialize(trajectory),
             'ground_truth': user_data_get(trajectory.get('user_data'), 'ground_truth', '') or '',
             'stop_reason': trajectory.get('stop_reason'),
+            'tool_stop': trajectory.get('tool_stop'),
             'truncated': bool(trajectory.get('truncated')),
             'success': success,
         }

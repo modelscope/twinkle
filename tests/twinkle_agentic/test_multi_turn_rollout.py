@@ -26,7 +26,10 @@ import re
 import threading
 from typing import Any, Dict, List, Optional
 
+from twinkle.advantage import StepReturnAdvantage
 from twinkle.data_format.sampling import SampledSequence, SampleResponse, SamplingParams
+from twinkle_agentic.envs.base import Env, StepResult
+from twinkle_agentic.rollout.ledger import TurnLedger
 from twinkle_agentic.rollout.multi_turn import MultiTurnRollout
 from twinkle_agentic.rollout.trace import TraceWriter
 from twinkle_agentic.tools.base import Tool
@@ -377,6 +380,50 @@ class FailTool(Tool):
         }
 
 
+class ScriptedEnv(Env):
+    """Environment whose result for each successive tool call is scripted."""
+
+    def __init__(self, tool_names, rewards, dones):
+        self._tool_names = list(tool_names)
+        self._rewards = list(rewards)
+        self._dones = list(dones)
+        self.calls = 0
+        self.batch_calls = 0
+
+    def tools(self):
+        return [
+            {
+                'type': 'function',
+                'function': {
+                    'name': name,
+                    'description': name,
+                    'parameters': {
+                        'type': 'object',
+                        'properties': {}
+                    },
+                },
+            } for name in self._tool_names
+        ]
+
+    def _result(self):
+        index = min(self.calls, max(len(self._rewards) - 1, 0))
+        self.calls += 1
+        reward = float(self._rewards[index]) if self._rewards else 0.0
+        done = bool(self._dones[index]) if self._dones else False
+        return StepResult(
+            observation=f'observed-{self.calls}',
+            reward=reward,
+            done=done,
+        )
+
+    def step(self, tool_name, arguments):
+        return self._result()
+
+    def step_batch(self, calls):
+        self.batch_calls += 1
+        return [self._result() for _ in calls]
+
+
 # =============================================================================
 # Fixtures
 # =============================================================================
@@ -408,7 +455,7 @@ def tool_manager():
 def make_rollout(sampler, template, tool_manager):
 
     def _make(max_turns: int = 4, sampling_params: SamplingParams | None = None,
-              stop_after_stuck_turns: int = 0):
+              stop_after_stuck_turns: int = 0, track_step_returns: bool = False):
         return MultiTurnRollout(
             sampler=sampler,
             template=template,
@@ -416,6 +463,7 @@ def make_rollout(sampler, template, tool_manager):
             sampling_params=sampling_params or SamplingParams(),
             max_turns=max_turns,
             stop_after_stuck_turns=stop_after_stuck_turns,
+            track_step_returns=track_step_returns,
         )
 
     return _make
@@ -511,6 +559,138 @@ def test_multiple_tool_calls_one_turn(make_rollout, sampler):
     assert out['turns'] == 2
     roles = [m['role'] for m in out['messages']]
     assert roles == ['user', 'assistant', 'tool', 'tool', 'assistant']
+
+
+def test_default_rollout_does_not_emit_step_return_fields(make_rollout, sampler):
+    sampler.queue(_tool_call_text('search', {'q': 'x'}), stop_reason='stop')
+    sampler.queue('Done.', stop_reason='stop')
+
+    out = make_rollout(max_turns=4)([_user_traj()])[0]
+
+    for field in ('step_rewards', 'turn_token_counts', 'turn_spans', 'step_credit_valid', 'turn_done'):
+        assert field not in out
+
+
+def test_opt_in_rollout_records_action_spans_and_trainable_counts(sampler, template):
+    env = ScriptedEnv(['act'], rewards=[0.5, 0.0], dones=[False, False])
+    sampler.queue(_tool_call_text('act', {}), stop_reason='stop')
+    sampler.queue(_tool_call_text('act', {}), stop_reason='stop')
+    sampler.queue('done', stop_reason='stop')
+    rollout = MultiTurnRollout(
+        sampler=sampler,
+        template=template,
+        tool_manager=env.tool_manager(),
+        max_turns=4,
+        track_step_returns=True,
+    )
+
+    out = rollout([_user_traj()])[0]
+
+    assert out['step_rewards'] == [0.5, 0.0, 0.0]
+    assert len(out['turn_spans']) == out['turns'] == 3
+    assert len(out['turn_token_counts']) == 3
+    assert out['step_credit_valid'] is True
+    assert sum(out['turn_token_counts']) == _count_trainable(out['labels'])
+    assert 'turn_done' not in out
+
+
+def test_done_ends_episode_after_current_observation_and_reward(tmp_path, sampler, template):
+    env = ScriptedEnv(['act'], rewards=[0.7, 9.9], dones=[True, False])
+    sampler.queue(_tool_call_text('act', {}), stop_reason='stop')
+    sampler.queue(_tool_call_text('act', {}), stop_reason='stop')
+    followup_calls = []
+    rollout = MultiTurnRollout(
+        sampler=sampler,
+        template=template,
+        tool_manager=env.tool_manager(),
+        max_turns=4,
+        track_step_returns=True,
+        followup_fn=lambda *_args: followup_calls.append(True),
+        tracer=TraceWriter(str(tmp_path / 'trace')),
+    )
+
+    out = rollout([_user_traj()])[0]
+
+    assert sampler.sample_calls == 1
+    assert out['turns'] == 1
+    assert out['tool_stop'] == 'environment_done'
+    assert out['truncated'] is False
+    assert out['step_rewards'] == [0.7]
+    assert out['messages'][-1]['role'] == 'tool'
+    assert out['messages'][-1]['content'] == 'observed-1'
+    assert followup_calls == []
+
+    trace = json.loads(next((tmp_path / 'trace').glob('*.json')).read_text())
+    assert trace['tool_stop'] == 'environment_done'
+    assert trace['trajectory']['tool_stop'] == 'environment_done'
+
+
+def test_any_done_in_multi_tool_turn_ends_after_all_observations(sampler, template):
+    env = ScriptedEnv(['first', 'second'], rewards=[0.5, 1.0], dones=[False, True])
+    decoded = _tool_call_text('first', {}) + _tool_call_text('second', {})
+    sampler.queue(decoded, stop_reason='stop')
+    sampler.queue('must not be sampled', stop_reason='stop')
+    rollout = MultiTurnRollout(
+        sampler=sampler,
+        template=template,
+        tool_manager=env.tool_manager(),
+        max_turns=4,
+        track_step_returns=True,
+    )
+
+    out = rollout([_user_traj()])[0]
+
+    assert sampler.sample_calls == 1
+    assert env.batch_calls == 1
+    assert out['turns'] == 1
+    assert out['tool_stop'] == 'environment_done'
+    assert out['step_rewards'] == [1.5]
+    assert [message['role'] for message in out['messages']].count('tool') == 2
+
+
+def test_step_return_ledger_fails_closed_on_mismatched_action_span(template):
+    ledger = TurnLedger(template, track_step_returns=True)
+    ledger.open(_user_traj())
+    new_input_feature = {
+        key: list(value) if isinstance(value, list) else value for key, value in ledger.input_feature.items()
+    }
+    new_input_feature['input_ids'] = [*new_input_feature['input_ids'], 88]
+    new_input_feature['labels'] = [*new_input_feature['labels'], 88]
+    new_input_feature['attention_mask'] = [*new_input_feature['attention_mask'], 1]
+
+    ledger.record(
+        SampledSequence(
+            stop_reason='stop',
+            tokens=[77],
+            logprobs=None,
+            decoded='',
+            new_input_feature=new_input_feature,
+        ))
+    out = ledger.merge(_user_traj())
+
+    assert out['step_credit_valid'] is False
+    with pytest.raises(ValueError, match='no verified step-credit data'):
+        StepReturnAdvantage().from_trajectories([out])
+
+
+def test_step_return_ledger_fails_closed_when_trainable_count_does_not_match(template):
+    ledger = TurnLedger(template, track_step_returns=True)
+    ledger.open(_user_traj())
+    sampled_token = template.tokenizer.encode('x', add_special_tokens=False)[0]
+    new_input_feature = template.concat_input_feature(ledger.input_feature, [sampled_token])
+    ledger.record(
+        SampledSequence(
+            stop_reason='stop',
+            tokens=[sampled_token],
+            logprobs=None,
+            decoded='',
+            new_input_feature=new_input_feature,
+        ))
+    ledger.input_feature['labels'] = [-100] * len(ledger.input_feature['labels'])
+
+    out = ledger.merge(_user_traj())
+
+    assert out['step_credit_valid'] is False
 
 
 def test_max_turns_truncation(make_rollout, sampler):

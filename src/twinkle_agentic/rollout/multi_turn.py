@@ -174,6 +174,7 @@ class MultiTurnRollout(Rollout):
         sampling_params: Optional[SamplingParams] = None,
         max_turns: int = 6,
         max_trajectory_tokens: Optional[int] = None,
+        track_step_returns: bool = False,
         concurrency: Optional[int] = None,
         tracer: Optional[TraceWriter] = None,
         adapter_path: Optional[str] = None,
@@ -246,6 +247,7 @@ class MultiTurnRollout(Rollout):
         # untrained model has to say so rather than stay silent.
         self.use_base_model = use_base_model
         self.max_trajectory_tokens = max_trajectory_tokens
+        self.track_step_returns = track_step_returns
         # How many stuck turns in a row end the episode; 0 runs to ``max_turns``
         # regardless. A turn is stuck when it made no progress at all, which is
         # either of:
@@ -367,7 +369,12 @@ class MultiTurnRollout(Rollout):
         # The token account for this episode. Every id the trajectory ends up
         # trained on passes through it; what stays in this function is the policy
         # that decides when to add one. See ``ledger.py``.
-        ledger = TurnLedger(self.template, label=f'trajectory {index}', max_tokens=self.max_trajectory_tokens)
+        ledger = TurnLedger(
+            self.template,
+            label=f'trajectory {index}',
+            max_tokens=self.max_trajectory_tokens,
+            track_step_returns=self.track_step_returns,
+        )
         # A trajectory that named no tools advertises the manager's, so the prompt
         # lists what can actually be dispatched.
         # A harness may shape the opening (system prompt, tool schema) before
@@ -555,7 +562,10 @@ class MultiTurnRollout(Rollout):
             #    messages the model did not write.
             if tool_manager is None:
                 raise ValueError('the model emitted tool_calls but this trajectory has no ToolManager')
-            observations = self._run_tools(tool_manager, tool_calls)
+            results = self._run_tool_results(tool_manager, tool_calls)
+            observations = [result.observation for result in results]
+            step_reward = sum(float(result.reward or 0.0) for result in results)
+            terminal = any(result.done for result in results)
             if self.stop_after_stuck_turns:
                 keys = [_call_key(tc) for tc in tool_calls]
                 all_repeats = bool(keys) and all(k in seen_calls for k in keys)
@@ -570,12 +580,18 @@ class MultiTurnRollout(Rollout):
                 tool_messages = self._harness_tool_messages(harness, ledger.input_feature, observations, tool_calls)
             else:
                 tool_messages = _default_tool_messages(tool_calls, observations)
-            overflowed = not ledger.observe(tool_messages)
+            overflowed = not ledger.observe(
+                tool_messages,
+                reward=step_reward if self.track_step_returns else None,
+            )
             if overflowed:
                 # Trajectory exceeded max_length.
                 truncated = True
             else:
                 pif = ledger.input_feature
+            if terminal:
+                tool_stop = 'environment_done'
+                break
             # Checked after the messages are appended, so the turns that ended
             # the episode are in the trajectory the caller reads.
             if self.stop_after_stuck_turns and stuck_turns >= self.stop_after_stuck_turns:
