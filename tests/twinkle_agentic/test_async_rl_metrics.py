@@ -30,6 +30,20 @@ def test_advantage_signal_metrics_report_zero_and_nonzero_groups():
     assert metrics['positive_advantage_ratio'] == pytest.approx(0.25)
 
 
+def test_advantage_signal_metrics_support_token_level_rows():
+    metrics = advantage_signal_metrics(
+        rewards=[1.0, 1.0, 0.0, 1.0],
+        advantages=[[0.0, 0.0], [0.0], [-1.0, 1.0], [1.0]],
+        num_generations=2,
+    )
+
+    assert metrics['group_count'] == 2
+    assert metrics['group_reward_std_mean'] == pytest.approx(0.25)
+    assert metrics['zero_advantage_group_ratio'] == pytest.approx(0.5)
+    assert metrics['positive_advantage_ratio'] == pytest.approx(2 / 6)
+    assert metrics['advantage_mean'] == pytest.approx(1 / 6)
+
+
 def test_advantage_signal_metrics_reject_incomplete_groups():
     with pytest.raises(ValueError, match='complete groups'):
         advantage_signal_metrics([1.0, 0.0, 1.0], [1.0, -1.0, 0.0], num_generations=2)
@@ -55,6 +69,17 @@ def test_rollout_metrics_include_rewards_tokens_and_truncation():
         'accuracy_reward': 0.5,
         'accuracy_reward_std': pytest.approx(2**-0.5),
     }
+
+
+def test_rollout_metrics_report_environment_done_termination():
+    metrics = rollout_metrics(
+        completion_lengths=[3, 4],
+        stop_reasons=['stop', 'stop'],
+        tool_stops=['environment_done', None],
+    )
+
+    assert metrics['environment_done_count'] == 1
+    assert metrics['environment_done_ratio'] == 0.5
 
 
 def test_completion_reward_metric_preserves_model_metric_contract():

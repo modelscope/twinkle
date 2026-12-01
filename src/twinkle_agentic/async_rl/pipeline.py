@@ -76,7 +76,6 @@ class AsyncMultiLoraGRPOPipeline:
 
         import twinkle
         from twinkle import DeviceGroup, DeviceMesh
-        from twinkle.data_format import SamplingParams
         from twinkle.model import MultiLoraTransformersModel
         from twinkle.processor import InputProcessor
         from .native_tq import ContextGRPOGroupNSampler
@@ -156,6 +155,7 @@ class AsyncMultiLoraGRPOPipeline:
         evaluation_config: dict[str, dict[str, Any]] = {}
         evaluation_rewards: dict[str, Any] = {}
         initial_paths: dict[str, str] = {}
+        advantage_configs: dict[str, dict[str, Any]] = {}
         global_evaluation = dict(raw_config.get('evaluation') or {})
         for item in raw_config['lora_contexts']:
             train = item['train']
@@ -166,6 +166,8 @@ class AsyncMultiLoraGRPOPipeline:
                 item['adapter_name'],
             )
             contexts.append(context)
+            advantage_configs[context.key] = dict(item.get('advantage') or {})
+            _validated_advantage_type(advantage_configs[context.key], context_key=context.key)
             adapter_lora_config = LoraConfig(
                 target_modules=resolve_context_lora_target_modules(item, lora_config_data),
                 r=lora_config_data['r'],
@@ -230,21 +232,10 @@ class AsyncMultiLoraGRPOPipeline:
                 enable_thinking=enable_thinking,
             )
             rollout_config[context.key] = {
-                'context':
-                context,
-                'batch_size':
-                rollout_batch_size,
-                'num_generations':
-                num_generations,
-                'sampling_params':
-                SamplingParams(
-                    max_tokens=rollout['max_tokens'],
-                    temperature=rollout['temperature'],
-                    top_p=rollout['top_p'],
-                    repetition_penalty=float(rollout.get('repetition_penalty', 1.0)),
-                    logprobs=1,
-                    num_samples=1,
-                ),
+                'context': context,
+                'batch_size': rollout_batch_size,
+                'num_generations': num_generations,
+                'sampling_params': _rollout_sampling_params(rollout),
             }
             train_batch_configs[context.key] = train_batch_config
             rewards[context.key] = _reward_for_context(
@@ -276,14 +267,7 @@ class AsyncMultiLoraGRPOPipeline:
                         full_batches_only=False,
                     ),
                     'sampling_params':
-                    SamplingParams(
-                        max_tokens=int(eval_sampling.get('max_tokens', rollout['max_tokens'])),
-                        temperature=float(eval_sampling.get('temperature', 0.0)),
-                        top_p=float(eval_sampling.get('top_p', 1.0)),
-                        repetition_penalty=float(eval_sampling.get('repetition_penalty', 1.0)),
-                        logprobs=0,
-                        num_samples=1,
-                    ),
+                    _evaluation_sampling_params(eval_sampling, rollout),
                 }
                 evaluation_rewards[context.key] = _reward_for_context(
                     eval_dataset.get('reward'),
@@ -307,6 +291,30 @@ class AsyncMultiLoraGRPOPipeline:
             ray.get(manager.register_context.remote(context, adapter_path=initial_paths[context.key]))
 
         from .vllm_sampler_tq import VLLMSamplerTQ
+
+        step_return_contexts = {
+            context_key
+            for context_key, config in advantage_configs.items()
+            if _validated_advantage_type(config, context_key=context_key) == 'StepReturnAdvantage'
+        }
+        multi_turn_config = dict(raw_config.get('multi_turn') or {})
+        _validate_step_return_runtime(
+            step_return_contexts,
+            multi_turn_config,
+            allow_partial_rollout=bool(runtime.get('allow_partial_rollout', False)),
+        )
+        multi_turn_factory = None
+        sampler_cls = VLLMSamplerTQ
+        if multi_turn_config:
+            from .multi_turn_sampler import MultiTurnVLLMSamplerTQ
+
+            factory_config = dict(multi_turn_config.get('factory') or {})
+            factory = locate(str(factory_config.get('class_path') or ''))
+            if not callable(factory):
+                raise TypeError('multi_turn.factory.class_path must reference a callable episode factory')
+            multi_turn_factory = partial(factory, **dict(factory_config.get('kwargs') or {}))
+            sampler_cls = MultiTurnVLLMSamplerTQ
+
         sampler_engine_args = {
             'tensor_parallel_size': sampler_tp,
             'enable_lora': True,
@@ -320,7 +328,10 @@ class AsyncMultiLoraGRPOPipeline:
         }
         if sampler_config.get('max_num_batched_tokens') is not None:
             sampler_engine_args['max_num_batched_tokens'] = int(sampler_config['max_num_batched_tokens'])
-        sampler = VLLMSamplerTQ(
+        sampler_kwargs = {'step_return_contexts': step_return_contexts}
+        if multi_turn_factory is not None:
+            sampler_kwargs['multi_turn_factory'] = multi_turn_factory
+        sampler = sampler_cls(
             model_id=runtime['model_id'],
             remote_group='sampler',
             device_mesh=sampler_mesh,
@@ -332,6 +343,7 @@ class AsyncMultiLoraGRPOPipeline:
             rollout_output_dir=(rollout_output_config.get('output_dir') if bool(
                 rollout_output_config.get('enabled', False)) else None),
             rollout_output_include_token_ids=bool(rollout_output_config.get('include_token_ids', False)),
+            **sampler_kwargs,
         )
         sampler.set_template(
             template_cls,
@@ -343,7 +355,7 @@ class AsyncMultiLoraGRPOPipeline:
         rollout_worker = create_cpu_actor(
             RolloutWorker,
             context_manager=manager,
-            data_plane=TQDataPlane(),
+            data_plane=TQDataPlane(step_return_contexts=step_return_contexts),
             sampler=sampler,
             prompt_batches=prompt_sources,
             rollout_config=rollout_config,
@@ -354,15 +366,15 @@ class AsyncMultiLoraGRPOPipeline:
         advantage_worker = create_cpu_actor(
             AdvantageWorker,
             context_manager=manager,
-            data_plane=TQDataPlane(),
-            advantage_fn=_compute_advantages,
+            data_plane=TQDataPlane(step_return_contexts=step_return_contexts),
+            advantage_fn=partial(_compute_advantages, advantage_configs=advantage_configs),
             scheduler=_scheduler(raw_config['scheduler']['advantage']),
             persistent=persistent,
         )
         trainer_worker = create_cpu_actor(
             TrainerWorker,
             context_manager=manager,
-            data_plane=TQDataPlane(),
+            data_plane=TQDataPlane(step_return_contexts=step_return_contexts),
             train_fn=partial(
                 _train_batch,
                 model,
@@ -604,10 +616,99 @@ def _reward_for_context(
     return reward_cls(**dict(config.get('kwargs') or {}))
 
 
-def _compute_advantages(data: Any, admission: PartitionAdmission) -> tuple[list[float], list[float]]:
-    from twinkle.advantage import GRPOAdvantage
+def _rollout_sampling_params(config: dict[str, Any]):
+    from twinkle.data_format import SamplingParams
+
+    return SamplingParams(
+        max_tokens=config['max_tokens'],
+        temperature=config['temperature'],
+        top_p=config['top_p'],
+        repetition_penalty=float(config.get('repetition_penalty', 1.0)),
+        stop=config.get('stop'),
+        include_stop_str_in_output=bool(config.get('include_stop_str_in_output', False)),
+        logprobs=1,
+        num_samples=1,
+    )
+
+
+def _evaluation_sampling_params(evaluation: dict[str, Any], rollout: dict[str, Any]):
+    from twinkle.data_format import SamplingParams
+
+    return SamplingParams(
+        max_tokens=int(evaluation.get('max_tokens', rollout['max_tokens'])),
+        temperature=float(evaluation.get('temperature', 0.0)),
+        top_p=float(evaluation.get('top_p', 1.0)),
+        repetition_penalty=float(evaluation.get('repetition_penalty', 1.0)),
+        stop=evaluation.get('stop', rollout.get('stop')),
+        include_stop_str_in_output=bool(
+            evaluation.get('include_stop_str_in_output', rollout.get('include_stop_str_in_output', False))),
+        logprobs=0,
+        num_samples=1,
+    )
+
+
+def _validated_advantage_type(config: dict[str, Any], *, context_key: str) -> str:
+    advantage_type = str(config.get('type', 'GRPOAdvantage'))
+    if advantage_type not in {'GRPOAdvantage', 'StepReturnAdvantage'}:
+        raise ValueError(f'unsupported advantage type {advantage_type!r} for {context_key}')
+    return advantage_type
+
+
+def _validate_step_return_runtime(
+    step_return_contexts: set[str],
+    multi_turn_config: dict[str, Any],
+    *,
+    allow_partial_rollout: bool,
+) -> None:
+    if not step_return_contexts:
+        return
+    if allow_partial_rollout:
+        raise ValueError('StepReturnAdvantage requires allow_partial_rollout=false so the episode policy is stable')
+    factory_config = dict(multi_turn_config.get('factory') or {})
+    if not factory_config.get('class_path'):
+        raise ValueError('StepReturnAdvantage requires multi_turn.factory.class_path to produce verified '
+                         'MultiTurnRollout step-return fields')
+
+
+def _plain_non_tensor(value: Any) -> Any:
+    return getattr(value, 'data', value)
+
+
+def _compute_advantages(
+    data: Any,
+    admission: PartitionAdmission,
+    *,
+    advantage_configs: dict[str, dict[str, Any]] | None = None,
+) -> tuple[Any, list[float]]:
+    from twinkle.advantage import GRPOAdvantage, StepReturnAdvantage
+
+    config = dict((advantage_configs or {}).get(admission.context.key) or {})
+    advantage_type = _validated_advantage_type(config, context_key=admission.context.key)
+    scale = str(config.get('scale', 'group'))
+    if scale not in {'group', 'batch', 'none'}:
+        raise ValueError(f'unsupported advantage scale {scale!r}')
     rewards = [float(value) for value in data['rewards']]
-    advantages = GRPOAdvantage()(rewards, num_generations=admission.num_generations, scale='group').tolist()
+
+    if advantage_type == 'StepReturnAdvantage':
+        required_fields = ('step_rewards', 'turn_token_counts', 'step_credit_valid')
+        missing = [name for name in required_fields if name not in data]
+        if missing:
+            raise ValueError(f'StepReturnAdvantage requires rollout fields {missing}')
+        valid_data = list(_plain_non_tensor(data['step_credit_valid']))
+        if len(valid_data) != len(rewards) or not all(bool(value) for value in valid_data):
+            raise ValueError('StepReturnAdvantage requires step_credit_valid=True for every rollout sample')
+        step_rewards = [[float(value) for value in _plain_non_tensor(row)] for row in data['step_rewards']]
+        turn_token_counts = [[int(value) for value in _plain_non_tensor(row)] for row in data['turn_token_counts']]
+        advantages = StepReturnAdvantage(gamma=float(config.get('gamma', 1.0))).token_advantages(
+            step_rewards,
+            turn_token_counts,
+            rewards=rewards,
+            num_generations=admission.num_generations,
+            scale=scale,
+        )
+        return advantages, rewards
+
+    advantages = GRPOAdvantage()(rewards, num_generations=admission.num_generations, scale=scale).tolist()
     return advantages, rewards
 
 
@@ -642,7 +743,7 @@ def _train_batch_with_config(
     size = int(data.batch_size[0])
     inputs = [{name: data[name][index] for name in REQUIRED_MODEL_INPUT_FIELDS} for index in range(size)]
     old_logps = list(data['logprobs'])
-    advantages = list(data['advantages'])
+    advantages = [_plain_non_tensor(value) for value in data['advantages']]
     if size != config.mini_batch_size:
         raise ValueError(f'train batch for {admission.context.key} has {size} samples; '
                          f'expected mini_batch_size={config.mini_batch_size}')

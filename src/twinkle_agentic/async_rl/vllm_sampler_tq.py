@@ -111,6 +111,7 @@ class _PromptGroupRolloutStats:
     completion_lengths: tuple[int, ...]
     stop_reasons: tuple[str | None, ...]
     policy_versions: tuple[int, ...]
+    tool_stops: tuple[str | None, ...] = ()
 
 
 @remote_class()
@@ -134,6 +135,7 @@ class VLLMSamplerTQ(vLLMSampler):
         rollout_retry_delay_s: float = 0.5,
         rollout_output_dir: str | None = None,
         rollout_output_include_token_ids: bool = False,
+        step_return_contexts: set[str] | frozenset[str] | None = None,
         **kwargs,
     ):
         self.context_manager = context_manager
@@ -141,7 +143,9 @@ class VLLMSamplerTQ(vLLMSampler):
         # Native YAML async-RL writes rollout groups to TransferQueue. The C/S
         # component mode only uses submit_generation/collect_generation and
         # stores results through the server DataPlane deployment.
-        self.data_plane = TQDataPlane() if context_manager is not None else None
+        self.step_return_contexts = frozenset(step_return_contexts or ())
+        self.data_plane = (
+            TQDataPlane(step_return_contexts=self.step_return_contexts) if context_manager is not None else None)
         self.reward_registry = dict(reward_registry or {})
         self.rollout_max_retries = int(rollout_max_retries)
         self.rollout_retry_delay_s = float(rollout_retry_delay_s)
@@ -446,8 +450,12 @@ class VLLMSamplerTQ(vLLMSampler):
         metric_rows = [{
             'completion_length': completion_length,
             'stop_reason': stop_reason,
-        } for stats in rollout_stats
-                       for completion_length, stop_reason in zip(stats.completion_lengths, stats.stop_reasons)]
+            'tool_stop': tool_stop,
+        } for stats in rollout_stats for completion_length, stop_reason, tool_stop in zip(
+            stats.completion_lengths,
+            stats.stop_reasons,
+            stats.tool_stops or (None, ) * len(stats.completion_lengths),
+        )]
         policy_versions = [version for stats in rollout_stats for version in stats.policy_versions]
         first_group = groups[0]
         dp_size = self.device_mesh.dp_world_size or 1
@@ -459,6 +467,7 @@ class VLLMSamplerTQ(vLLMSampler):
                 **rollout_metrics(
                     completion_lengths=[row['completion_length'] for row in metric_rows],
                     stop_reasons=[row['stop_reason'] for row in metric_rows],
+                    tool_stops=[row['tool_stop'] for row in metric_rows],
                     rollout_latency_s=time.perf_counter() - submitted_at,
                 ),
                 'policy_version_min':
@@ -544,6 +553,7 @@ class VLLMSamplerTQ(vLLMSampler):
                     rewards={'reward': rewards},
                     completion_lengths=[int(row['completion_length']) for row in rows],
                     stop_reasons=[row.get('stop_reason') for row in rows],
+                    tool_stops=[row.get('tool_stop') for row in rows],
                     rollout_latency_s=rollout_latency_s,
                 ),
                 'retry_count':
@@ -567,6 +577,7 @@ class VLLMSamplerTQ(vLLMSampler):
         return _PromptGroupRolloutStats(
             completion_lengths=tuple(int(row['completion_length']) for row in rows),
             stop_reasons=tuple(row.get('stop_reason') for row in rows),
+            tool_stops=tuple(row.get('tool_stop') for row in rows),
             policy_versions=tuple(policy_versions),
         )
 
@@ -623,6 +634,9 @@ class VLLMSamplerTQ(vLLMSampler):
                     'prompt': self.template.decode(prompt_token_ids, skip_special_tokens=False),
                     'completion': self.template.decode(completion_token_ids, skip_special_tokens=False),
                 }
+                for field_name in ('step_rewards', 'turn_token_counts', 'turn_spans', 'step_credit_valid'):
+                    if field_name in row:
+                        record[field_name] = row[field_name]
                 if self.rollout_output_include_token_ids:
                     record.update({
                         'prompt_token_ids': prompt_token_ids,

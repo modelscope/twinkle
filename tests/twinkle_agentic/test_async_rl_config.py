@@ -2,7 +2,12 @@ from __future__ import annotations
 
 import pytest
 
-from twinkle_agentic.async_rl.pipeline import _reward_for_context
+from twinkle_agentic.async_rl.pipeline import (
+    _evaluation_sampling_params,
+    _reward_for_context,
+    _rollout_sampling_params,
+    _validate_step_return_runtime,
+)
 from twinkle_agentic.async_rl.utils import (
     TrainBatchConfig,
     build_native_fsdp_model_kwargs,
@@ -224,3 +229,41 @@ def test_context_batch_config_requires_token_limit_for_dynamic_batching():
             sampler_dp=1,
             model_dp=1,
         )
+
+
+def test_step_return_requires_multi_turn_factory_and_non_partial_rollout():
+    context_key = 'tenant/run/adapter'
+    with pytest.raises(ValueError, match='multi_turn.factory.class_path'):
+        _validate_step_return_runtime(
+            {context_key},
+            {},
+            allow_partial_rollout=False,
+        )
+    with pytest.raises(ValueError, match='allow_partial_rollout=false'):
+        _validate_step_return_runtime(
+            {context_key},
+            {
+                'factory': {
+                    'class_path': 'example.factory'
+                }
+            },
+            allow_partial_rollout=True,
+        )
+
+
+def test_pipeline_sampling_params_use_engine_seed_and_optional_stop_only():
+    rollout = {
+        'max_tokens': 256,
+        'temperature': 0.8,
+        'top_p': 0.95,
+        'stop': '</tool_call>',
+        'include_stop_str_in_output': True,
+    }
+
+    params = _rollout_sampling_params(rollout)
+    evaluation = _evaluation_sampling_params({}, rollout)
+
+    assert params.seed is None
+    assert evaluation.seed is None
+    assert params.stop == '</tool_call>'
+    assert params.include_stop_str_in_output is True

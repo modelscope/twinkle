@@ -128,3 +128,104 @@ def test_data_plane_rejects_rollout_without_complete_model_inputs():
 
     assert 'attention_mask' in str(error.value)
     assert 'position_ids' in str(error.value)
+
+
+def test_step_return_fields_are_opt_in_and_isolated_by_context():
+    context = _context()
+    admission = PartitionAdmission(context, context.partition_id(0), 0, 1, 1, 0)
+    group = PromptGroup(context, admission, f'{admission.partition_id}/group_0', {}, object())
+    row = {
+        'input_ids': [1, 2],
+        'labels': [-100, 2],
+        'attention_mask': [1, 1],
+        'position_ids': [0, 1],
+        'logprobs': [-.1],
+        'generation_idx': 0,
+        'rollout_policy_version': 1,
+        'step_rewards': [0.5],
+        'turn_token_counts': [1],
+        'turn_spans': [[1, 2]],
+        'step_credit_valid': True,
+    }
+
+    default_fields, _ = build_rollout_group_sample_write(
+        group,
+        [row],
+        rewards=[1.],
+        expected_num_generations=1,
+    )
+    step_fields, _ = build_rollout_group_sample_write(
+        group,
+        [row],
+        rewards=[1.],
+        expected_num_generations=1,
+        include_step_returns=True,
+    )
+
+    assert not any(field in default_fields[0] for field in ('step_rewards', 'turn_token_counts', 'turn_spans',
+                                                            'step_credit_valid'))
+    assert step_fields[0]['step_rewards'] == [0.5]
+    assert step_fields[0]['turn_token_counts'] == [1]
+    assert step_fields[0]['turn_spans'] == [[1, 2]]
+    assert step_fields[0]['step_credit_valid'] is True
+
+
+@pytest.mark.parametrize('missing_field', ['step_rewards', 'turn_token_counts', 'turn_spans', 'step_credit_valid'])
+def test_step_return_write_fails_closed_when_a_field_is_missing(missing_field):
+    context = _context()
+    admission = PartitionAdmission(context, context.partition_id(0), 0, 1, 1, 0)
+    group = PromptGroup(context, admission, f'{admission.partition_id}/group_0', {}, object())
+    row = {
+        'input_ids': [1, 2],
+        'labels': [-100, 2],
+        'attention_mask': [1, 1],
+        'position_ids': [0, 1],
+        'logprobs': [-.1],
+        'generation_idx': 0,
+        'rollout_policy_version': 1,
+        'step_rewards': [0.5],
+        'turn_token_counts': [1],
+        'turn_spans': [[1, 2]],
+        'step_credit_valid': True,
+    }
+    row.pop(missing_field)
+
+    with pytest.raises(ValueError, match='missing step-return fields'):
+        build_rollout_group_sample_write(
+            group,
+            [row],
+            rewards=[1.],
+            expected_num_generations=1,
+            include_step_returns=True,
+        )
+
+
+def test_step_return_context_alone_changes_advantage_claim_fields():
+    context = _context()
+    admission = PartitionAdmission(context, context.partition_id(0), 0, 1, 1, 0)
+
+    class RecordingPlane(TQDataPlane):
+
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self.fields = None
+
+        async def _claim(self, _admission, _groups, fields, _task):
+            self.fields = list(fields)
+            return None
+
+    default_plane = RecordingPlane()
+    step_plane = RecordingPlane(step_return_contexts={context.key})
+
+    asyncio.run(default_plane.claim_advantage_batch(admission, 1))
+    asyncio.run(step_plane.claim_advantage_batch(admission, 1))
+
+    assert default_plane.fields == ['input_ids', 'logprobs', 'rewards']
+    assert step_plane.fields == [
+        'input_ids',
+        'logprobs',
+        'rewards',
+        'step_rewards',
+        'turn_token_counts',
+        'step_credit_valid',
+    ]

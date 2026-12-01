@@ -19,6 +19,7 @@ def rollout_metrics(
         rewards: Mapping[str, Sequence[float]] | None = None,
         completion_lengths: Sequence[int] = (),
         stop_reasons: Sequence[str | None] = (),
+        tool_stops: Sequence[str | None] = (),
         rollout_latency_s: float | None = None,
 ) -> dict[str, float | int]:
     """Summarize one RL rollout collection without retaining state."""
@@ -32,6 +33,9 @@ def rollout_metrics(
     if stop_reasons and len(stop_reasons) != len(completion_lengths):
         raise ValueError('stop reason and completion metric lengths must match: '
                          f'{len(stop_reasons)} != {len(completion_lengths)}')
+    if tool_stops and len(tool_stops) != len(completion_lengths):
+        raise ValueError('tool stop and completion metric lengths must match: '
+                         f'{len(tool_stops)} != {len(completion_lengths)}')
     if sample_count:
         metrics['sample_count'] = sample_count
     if completion_lengths:
@@ -46,6 +50,12 @@ def rollout_metrics(
             'completion_truncated_ratio': truncated_count / sample_count,
             'output_tokens': output_tokens,
         })
+        if tool_stops:
+            environment_done_count = sum(reason == 'environment_done' for reason in tool_stops)
+            metrics.update({
+                'environment_done_count': environment_done_count,
+                'environment_done_ratio': environment_done_count / sample_count,
+            })
         if rollout_latency_s is not None:
             latency = float(rollout_latency_s)
             metrics['rollout_latency_s'] = latency
@@ -84,14 +94,24 @@ def training_policy_metrics(
     }
 
 
+def _advantage_row(value: Any) -> list[float]:
+    if isinstance(value, (str, bytes)):
+        return [float(value)]
+    try:
+        values = iter(value)
+    except TypeError:
+        return [float(value)]
+    return [float(item) for item in values]
+
+
 def advantage_signal_metrics(
     rewards: Sequence[float],
-    advantages: Sequence[float],
+    advantages: Sequence[Any],
     *,
     num_generations: int,
     zero_tolerance: float = 1e-8,
 ) -> dict[str, float | int]:
-    """Summarize whether GRPO groups provide a useful learning signal."""
+    """Summarize scalar or token-level advantages at complete-group boundaries."""
     if num_generations <= 0:
         raise ValueError(f'num_generations must be positive, got {num_generations}')
     if len(rewards) != len(advantages):
@@ -101,25 +121,33 @@ def advantage_signal_metrics(
                          f'num_generations={num_generations}')
 
     reward_values = [float(value) for value in rewards]
-    advantage_values = [float(value) for value in advantages]
+    advantage_rows = [_advantage_row(value) for value in advantages]
     group_reward_stds: list[float] = []
     zero_advantage_groups = 0
     for start in range(0, len(reward_values), num_generations):
         group_rewards = reward_values[start:start + num_generations]
-        group_advantages = advantage_values[start:start + num_generations]
+        group_advantages = [value for row in advantage_rows[start:start + num_generations] for value in row]
         reward_mean = sum(group_rewards) / num_generations
         group_reward_stds.append(math.sqrt(sum((value - reward_mean)**2 for value in group_rewards) / num_generations))
-        if max(abs(value) for value in group_advantages) <= zero_tolerance:
+        if not group_advantages or max(abs(value) for value in group_advantages) <= zero_tolerance:
             zero_advantage_groups += 1
 
-    advantage_mean = sum(advantage_values) / len(advantage_values)
+    advantage_values = [value for row in advantage_rows for value in row]
     group_count = len(group_reward_stds)
+    if advantage_values:
+        advantage_mean = sum(advantage_values) / len(advantage_values)
+        positive_advantage_ratio = sum(value > zero_tolerance for value in advantage_values) / len(advantage_values)
+        advantage_std = math.sqrt(
+            sum((value - advantage_mean)**2 for value in advantage_values) / len(advantage_values))
+    else:
+        advantage_mean = 0.0
+        positive_advantage_ratio = 0.0
+        advantage_std = 0.0
     return {
         'group_count': group_count,
         'group_reward_std_mean': sum(group_reward_stds) / group_count,
         'zero_advantage_group_ratio': zero_advantage_groups / group_count,
-        'positive_advantage_ratio': sum(value > zero_tolerance for value in advantage_values) / len(advantage_values),
+        'positive_advantage_ratio': positive_advantage_ratio,
         'advantage_mean': advantage_mean,
-        'advantage_std':
-        math.sqrt(sum((value - advantage_mean)**2 for value in advantage_values) / len(advantage_values)),
+        'advantage_std': advantage_std,
     }

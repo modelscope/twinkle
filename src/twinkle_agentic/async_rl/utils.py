@@ -23,7 +23,13 @@ class TrainBatchConfig:
 
 
 def _extract_sampled_token_logps(logprobs: Any) -> list[float]:
-    return [0.0 if not item else float(item[0][1]) for item in logprobs or []]
+    values = []
+    for item in logprobs or []:
+        if isinstance(item, (int, float)) and not isinstance(item, bool):
+            values.append(float(item))
+        else:
+            values.append(0.0 if not item else float(item[0][1]))
+    return values
 
 
 def sample_responses_to_rollout_rows(

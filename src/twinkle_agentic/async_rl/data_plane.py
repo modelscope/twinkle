@@ -12,6 +12,8 @@ from .native_tq import (AsyncTQClient, append_fields, batch_size_for_groups, cle
 from .types import ClaimedBatch, LoraContext, PartitionAdmission, PreparedPartition, PromptGroup, RolloutOutput
 
 _REQUIRED_ROLLOUT_FIELDS = frozenset((*REQUIRED_MODEL_INPUT_FIELDS, 'logprobs', 'rewards'))
+_STEP_RETURN_FIELDS = ('step_rewards', 'turn_token_counts', 'turn_spans', 'step_credit_valid')
+_STEP_ADVANTAGE_FIELDS = ('step_rewards', 'turn_token_counts', 'step_credit_valid')
 
 
 def build_rollout_group_sample_write(
@@ -20,6 +22,7 @@ def build_rollout_group_sample_write(
     *,
     rewards: list[float] | None = None,
     expected_num_generations: int,
+    include_step_returns: bool = False,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     group_samples = [dict(sample) for sample in samples]
     if expected_num_generations <= 0:
@@ -43,7 +46,12 @@ def build_rollout_group_sample_write(
         generation_indices.append(generation_idx)
         logprobs = _require_rollout_logprobs(sample, sample_key=sample_key)
         sample['logprobs'] = logprobs
-        sample_fields.append(_rollout_sample_fields(sample))
+        sample_fields.append(
+            _rollout_sample_fields(
+                sample,
+                include_step_returns=include_step_returns,
+                sample_key=sample_key,
+            ))
         sample_tags.append(
             _sample_tag(
                 context=group.context,
@@ -89,8 +97,24 @@ def _require_rollout_logprobs(sample: dict[str, Any], *, sample_key: str) -> lis
     return values
 
 
-def _rollout_sample_fields(sample: dict[str, Any]) -> dict[str, Any]:
-    return {field_name: sample[field_name] for field_name in ROLLOUT_TRAIN_FIELDS if field_name in sample}
+def _rollout_sample_fields(
+    sample: dict[str, Any],
+    *,
+    include_step_returns: bool,
+    sample_key: str,
+) -> dict[str, Any]:
+    fields = {field_name: sample[field_name] for field_name in ROLLOUT_TRAIN_FIELDS if field_name in sample}
+    if not include_step_returns:
+        return fields
+
+    missing = [field_name for field_name in _STEP_RETURN_FIELDS if field_name not in sample]
+    if missing:
+        raise ValueError(f'rollout sample {sample_key!r} is missing step-return fields {missing}')
+    if sample['step_credit_valid'] is not True:
+        raise ValueError(f'rollout sample {sample_key!r} has no verified step-credit action spans')
+    for field_name in _STEP_RETURN_FIELDS:
+        fields[field_name] = sample[field_name]
+    return fields
 
 
 def _sample_tag(
@@ -131,7 +155,7 @@ def _sample_tag(
         length = _safe_len(sample.get(sample_field))
         if length is not None:
             tag[tag_field] = length
-    for field_name in ('stop_reason', 'truncated', 'turns'):
+    for field_name in ('stop_reason', 'tool_stop', 'truncated', 'turns'):
         if field_name in sample:
             tag[field_name] = sample[field_name]
     if 'completion_length' in sample:
@@ -157,8 +181,14 @@ def _safe_len(value: Any) -> int | None:
 class TQDataPlane:
     """Maps partition-level training operations to native TQ operations."""
 
-    def __init__(self, client: AsyncTQClient | None = None):
+    def __init__(
+        self,
+        client: AsyncTQClient | None = None,
+        *,
+        step_return_contexts: set[str] | frozenset[str] | None = None,
+    ):
         self._client = client
+        self.step_return_contexts = frozenset(step_return_contexts or ())
 
     @property
     def client(self) -> AsyncTQClient:
@@ -213,6 +243,7 @@ class TQDataPlane:
             rollout_rows,
             rewards=list(rewards),
             expected_num_generations=expected,
+            include_step_returns=self._uses_step_returns(group.context),
         )
         for index, fields in enumerate(sample_fields):
             missing = sorted(_REQUIRED_ROLLOUT_FIELDS - set(fields))
@@ -229,13 +260,18 @@ class TQDataPlane:
         await append_fields(self.client, rows_to_tq_fields(sample_fields), group.batch_meta)
 
     async def claim_advantage_batch(self, admission: PartitionAdmission, group_count: int) -> ClaimedBatch | None:
-        metadata = await self._claim(admission, group_count, ['input_ids', 'logprobs', 'rewards'],
-                                     self._advantage_task(admission))
+        step_fields = list(_STEP_ADVANTAGE_FIELDS) if self._uses_step_returns(admission.context) else []
+        metadata = await self._claim(
+            admission,
+            group_count,
+            ['input_ids', 'logprobs', 'rewards', *step_fields],
+            self._advantage_task(admission),
+        )
         if metadata is None:
             return None
         return ClaimedBatch(
             admission=admission,
-            data=await self.client.async_get_data(metadata.select_fields(['rewards'])),
+            data=await self.client.async_get_data(metadata.select_fields(['rewards', *step_fields])),
             batch_meta=metadata,
         )
 
@@ -265,6 +301,9 @@ class TQDataPlane:
 
     async def clear_partition(self, admission: PartitionAdmission) -> None:
         await clear_partition(self.client, admission.partition_id)
+
+    def _uses_step_returns(self, context: LoraContext) -> bool:
+        return context.key in self.step_return_contexts
 
     async def _claim(self, admission: PartitionAdmission, groups: int, fields: list[str], task: str) -> Any | None:
         return await fetch_ready_batch(
