@@ -227,6 +227,18 @@ Only two remain:
 - `TWINKLE_NPU_FLA`: Qwen3.5 FLA switch (on by default; set to `0`/`false` to disable)
 - `TWINKLE_NPU_GATED_RMSNorm_FP32`: force Gated RMSNorm computation up to FP32 (off by default)
 
+MultiLoRA Transformers workers automatically install the `'fla'` target for
+Qwen3.5 and Qwen3.5-MoE on Ascend, with or without Ulysses. Install
+`flash-linear-attention` and its matching `fla-core` built for the worker's
+TorchNPU and Triton Ascend environment. Set `TWINKLE_NPU_FLA=0` before starting
+the workers to keep the native unpacked path; packed GatedDeltaNet requires
+the Ascend FLA operators.
+
+CPU tests cover the dispatch and packed offsets with mocked kernels. Hardware
+validation still requires a BF16 training step on Ascend, first without SP and
+then with Ulysses on multiple ranks. Run both padded and packed inputs and check
+finite loss and LoRA gradients; an installation log alone only confirms dispatch.
+
 ## Caveats
 
 - `m.__class__ = impl_cls` is Python class-swap magic. An impl class **must**

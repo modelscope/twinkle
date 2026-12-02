@@ -196,6 +196,7 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
     def _lazy_wrap_model(self):
         if self._model_wrapped:
             return
+        self._install_ascend_fla()
         # PEFT freezes inactive slots. DDP must nevertheless register all slots,
         # since a later tenant may activate any of them on this resident model.
         with self.multi_adapter.trainable_slots():
@@ -203,6 +204,17 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
             # Reset must restore the synchronized (and possibly sharded) basis,
             # not the rank-local initialization captured before model wrapping.
             self.multi_adapter.save_initial_weights()
+
+    def _install_ascend_fla(self):
+        if Platform.device_prefix() != 'npu':
+            return
+        from twinkle.kernel import DEFAULT_KERNEL_CONFIG, kernelize
+        from twinkle.kernel.ops.fla.npu import is_qwen35_gdn
+
+        if any(is_qwen35_gdn(layer) for layer in self.model.modules()):
+            # Install before SP checks packed-kernel support. Do not install the other
+            # default kernel replacements on the PEFT model.
+            kernelize(self.model, {'fla': DEFAULT_KERNEL_CONFIG['fla']})
 
     def _validate_task_head_config(self) -> None:
         """Fail at construction, before any slot or memory is spent."""
