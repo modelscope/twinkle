@@ -15,10 +15,22 @@ landing on 0.80 for the whole cluster, whereas a fixed 0.5s checks at 0.05/0.55/
 catches most of it at 0.55. Backoff measured ~22% SLOWER per step (0.980s vs 0.800s mean)
 because its interval grows fastest exactly across the band where real tasks finish.
 
-A denser ceiling (~0.2s) would beat both, at 2.5x the poll rate against a shared state
-backend. That is a tuning knob, not a correctness one, and it is not worth optimising for
-small-model step times: at production scale a data-plane call runs for minutes and any of
-these granularities is noise.
+Why the fixed interval is 0.05s and not 0.5s (RCL-1, 2026-12-02, zero-card record split of
+S16): the inline window does NOT absorb every control-plane op. ``clip_grad_and_step``
+computes for 69-81ms on the server, just past the 50ms window, so every step fell into
+this endpoint and waited out a 0.5s tick: 0.49s per clip and 0.27s per forward_backward,
+about 0.72s per training step of pure notification delay (8% of a 9.07s step). That delay
+is the gap between "the server finished" and "the client learns it finished"; nothing
+computes during it. A 0.05s tick cuts it to ~0.05s. The cost is a 10x poll rate against
+the shared state backend (one ``get_future`` per in-flight retrieve request per tick);
+operators who run a contended shared backend can raise it again through
+``TWINKLE_POLL_INTERVAL``. A wake-on-terminal mechanism would remove the delay without
+polling, but the state backend lives in its own process with two implementations (Ray
+actor / Redis), so it is not a default-value change.
+
+At production scale a data-plane call runs for minutes and any of these granularities is
+noise; the dense tick is paid for by the short-op training loop, which is the loop this
+server exists to serve.
 """
 from __future__ import annotations
 
@@ -39,9 +51,10 @@ _ASSUMED_GATEWAY_IDLE_LIMIT = 60.0
 _DEFAULT_LONG_POLL_TIMEOUT = 30.0
 
 # Fixed poll interval for BOTH retrieve endpoints (env ``TWINKLE_POLL_INTERVAL``, default
-# 0.5s). Declared here so neither endpoint reads ``os.environ`` on its own. See the module
-# docstring for the measurement that rejected exponential backoff.
-_DEFAULT_POLL_INTERVAL = 0.5
+# 0.05s). Declared here so neither endpoint reads ``os.environ`` on its own. See the module
+# docstring for the two measurements: the one that rejected exponential backoff and the one
+# (RCL-1) that set this default.
+_DEFAULT_POLL_INTERVAL = 0.05
 
 # The last window value we warned about. ``long_poll_window()`` is on the hot path of both
 # retrieve endpoints -- not just startup -- so an unguarded warning would fire on every
