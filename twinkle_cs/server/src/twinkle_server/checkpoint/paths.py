@@ -7,6 +7,7 @@ from __future__ import annotations
 import os
 import re
 from pathlib import Path
+from typing import Any
 
 from twinkle_server.identity import CHECKPOINT_SALT_DEFAULT, fingerprint
 
@@ -18,6 +19,19 @@ SAVE_DIR_POINTER_KEY = 'save_dir_pointer'
 # Salt used when hashing tokens for directory isolation.
 # Override via env var TWINKLE_TOKEN_SALT to customise per-deployment.
 _TOKEN_SALT = os.environ.get('TWINKLE_TOKEN_SALT', CHECKPOINT_SALT_DEFAULT)
+
+
+def normalize_checkpoint_metadata(data: dict[str, Any], model_id: str) -> dict[str, Any]:
+    """Read checkpoint paths written by older servers in the shared storage format."""
+    if 'twinkle_path' in data:
+        return data
+    fields = data.copy()
+    path = fields.pop('tinker_path', None) or fields.pop('path', None)
+    if path is None and fields.get('checkpoint_id'):
+        path = f"twinkle://{model_id}/{fields['checkpoint_id']}"
+    if path is not None:
+        fields['twinkle_path'] = path
+    return fields
 
 
 def _hash_token(token: str) -> str:

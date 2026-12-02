@@ -32,7 +32,7 @@ from twinkle.protocol.types.training import Checkpoint, ParsedCheckpointTwinkleP
 from twinkle.utils.parallel import FileLock, acquire_lock, release_lock
 from twinkle.utils.storage import is_remote_url
 from twinkle_server.exceptions import RequestRejectedError
-from .paths import CHECKPOINT_INFO_FILENAME, ensure_inside, validate_user_path
+from .paths import CHECKPOINT_INFO_FILENAME, ensure_inside, normalize_checkpoint_metadata, validate_user_path
 from .versions import CheckpointPin, reclaim_retired_versions, retire_version
 from .training_run_manager import BaseFileManager, BaseTrainingRunManager
 
@@ -295,7 +295,7 @@ class BaseCheckpointManager(BaseFileManager, ABC):
             return None
         try:
             with open(meta_path) as f:
-                return json.load(f)
+                return normalize_checkpoint_metadata(json.load(f), model_id)
         except Exception:
             return None
 
@@ -413,7 +413,7 @@ class BaseCheckpointManager(BaseFileManager, ABC):
         if not weight_dir.is_dir():
             return
         for path in weight_dir.iterdir():
-            if path.name.startswith('.') or not path.is_symlink():
+            if path.name.startswith('.') or not path.is_dir():
                 continue
             checkpoint_id = f'{weight_dir.name}/{path.name}'
             data = self._read_ckpt_info(model_id, checkpoint_id)

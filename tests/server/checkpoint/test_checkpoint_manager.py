@@ -1,5 +1,6 @@
 """Real filesystem save transactions shared by Tinker and Twinkle handlers."""
 import asyncio
+import json
 import threading
 from pathlib import Path
 
@@ -28,6 +29,36 @@ def _writer(value, fail=False):
             raise RuntimeError('injected save failure')
         return str(checkpoint)
     return save
+
+
+@pytest.mark.parametrize('manager', ['tinker', 'twinkle'], indirect=True)
+@pytest.mark.parametrize('versioned', [False, True])
+def test_read_checkpoints_published_before_storage_unification(manager, versioned):
+    checkpoint_id = 'weights/step'
+    uri = f'twinkle://run/{checkpoint_id}'
+    run = manager.training_run_manager
+    target = run.get_model_dir('run') / checkpoint_id
+    directory = target.parent / '.versions' / 'original' if versioned else target
+    directory.mkdir(parents=True)
+    if versioned:
+        target.symlink_to(directory, target_is_directory=True)
+    record = {
+        'checkpoint_id': checkpoint_id, 'checkpoint_type': 'training', 'time': '2026-01-01T00:00:00',
+        'size_bytes': 7, 'base_model': 'test-model', 'tinker_path': uri,
+    }
+    metadata = directory / 'checkpoint_metadata.json'
+    old_metadata = json.dumps(record)
+    metadata.write_text(old_metadata)
+    run.update('run', {'training_run_id': 'run', 'model_owner': manager.token,
+                       'last_request_time': record['time'], 'last_checkpoint': record})
+
+    checkpoints = manager.list_checkpoints('run').checkpoints
+    assert [checkpoint.checkpoint_id for checkpoint in checkpoints] == [checkpoint_id]
+    key = 'tinker_path' if isinstance(manager, TinkerCheckpointManager) else 'twinkle_path'
+    assert getattr(manager.get('run', checkpoint_id), key) == uri
+    assert run.get('run').model_dump()['last_checkpoint'][key] == uri
+    assert Path(manager.resolve_checkpoint_dir(uri)).resolve() == directory
+    assert metadata.read_text() == old_metadata
 
 
 @pytest.mark.asyncio
