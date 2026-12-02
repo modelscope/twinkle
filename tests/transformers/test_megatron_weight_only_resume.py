@@ -8,6 +8,7 @@ import torch
 
 from twinkle.model.megatron.megatron import MegatronModel
 from twinkle.model.megatron.multi_lora_megatron import MultiLoraMegatronModel
+from twinkle.model.megatron.strategy.megatron import MegatronStrategy
 from twinkle.model.multi_lora import MultiLora
 
 
@@ -45,15 +46,17 @@ def test_weights_only_load_refreshes_target_master_params_and_preserves_adam_sta
     bridge = SimpleNamespace(
         load_weights=load_weights, _convert_post_process=lambda *args: None, _peft_format=False,
         hf_score_key='score.weight', config=SimpleNamespace(task_type='causal_lm'))
-    wrapper = SimpleNamespace(
-        _get_default_group=lambda: 'target', model=[parameter],
-        strategy=SimpleNamespace(unwrap_model=lambda model: model, bridge=bridge),
-        optimizer_group={'target': group, 'other': SimpleNamespace(optimizer=other)},
-        multi_adapter=SimpleNamespace(save_context=lambda adapter: nullcontext('slot'),
-                                      hf_lora_key_context=lambda slot: nullcontext(), load_lora_converter=None),
-        _load_task_head_checkpoint=lambda *args, **kwargs: None,
-    )
-    model_class.load(wrapper, str(tmp_path), adapter_name='target', load_optimizer=False)
+    wrapper = object.__new__(model_class)
+    torch.nn.Module.__init__(wrapper)
+    wrapper.model = [parameter]
+    wrapper.strategy = SimpleNamespace(
+        unwrap_model=lambda model: model, bridge=bridge, uses_fsdp=MegatronStrategy.uses_fsdp, ddp_config={})
+    wrapper.optimizer_group = {'target': group, 'other': SimpleNamespace(optimizer=other)}
+    wrapper.multi_adapter = SimpleNamespace(save_context=lambda adapter: nullcontext('slot'),
+                                            hf_lora_key_context=lambda slot: nullcontext(), load_lora_converter=None)
+    wrapper._get_default_group = lambda: 'target'
+    wrapper._load_task_head_checkpoint = lambda *args, **kwargs: None
+    wrapper.load(str(tmp_path), adapter_name='target', load_optimizer=False)
     assert parameter.item() == 2.
     assert optimizer.adam.state_dict()['state'][0]['step'] == before['state'][0]['step']
     optimizer.step()
