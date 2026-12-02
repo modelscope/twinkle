@@ -311,6 +311,11 @@ DEFAULT_WEIGHT_DECAY = 0.01
 _GENERATION_MAX_BATCH_SIZE = 8
 
 
+#: Checkpoint files only an optimizer-state resume reads (weights-only loads skip downloading them).
+_OPTIMIZER_STATE_PATTERNS = ('optimizer.pt', 'scheduler.pt', 'rng_state_rank_*.pt', 'global_step*/*', 'latest',
+                             'zero_to_fp32.py', 'zero_to_torch.py')
+
+
 def _read_hf_state_dict(checkpoint_dir: str) -> Dict[str, torch.Tensor]:
     """Read a full HuggingFace checkpoint directory into a CPU state dict.
 
@@ -3045,11 +3050,14 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                 load_optimizer: Whether to load optimizer and scheduler states.
         """
         load_optimizer = kwargs.get('load_optimizer', False)
+        # Without the optimizer, an object-store checkpoint only needs its weights / configs: skip the
+        # optimizer, scheduler, RNG and DeepSpeed shard files instead of downloading them.
+        ignore_patterns = None if load_optimizer else _OPTIMIZER_STATE_PATTERNS
         adapter_name = kwargs.pop('adapter_name', self._get_default_group())
 
         if output_dir is None:
             if is_remote_url(name):
-                checkpoint_dir = to_local(name)
+                checkpoint_dir = to_local(name, ignore_patterns=ignore_patterns)
             elif os.path.exists(name):
                 checkpoint_dir = name
             else:
@@ -3057,7 +3065,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                 token = kwargs.pop('token', None)
                 checkpoint_dir = HubOperation.download_model(name, token=token)
         else:
-            checkpoint_dir = to_local(os.path.join(output_dir, name))
+            checkpoint_dir = to_local(os.path.join(output_dir, name), ignore_patterns=ignore_patterns)
         model = self.strategy.unwrap_model(self.model)
         if isinstance(model, PeftModel):
             adapter_weights = load_peft_weights(checkpoint_dir, device='cpu')
