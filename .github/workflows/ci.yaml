@@ -39,6 +39,24 @@ env:
   GPUS_PER_SLOT: 2
 
 jobs:
+  # The object-storage tests need s3fs + moto (a local mock S3), not a GPU. They run in a clean environment of
+  # their own, so installing them never touches the accelerator images (and never conflicts with their pins).
+  storage:
+    name: storage (mock S3, CPU)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: |
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install -e '.[test]'
+      - run: >-
+          python -m pytest -q tests/utils/test_object_storage.py tests/utils/test_object_storage_options.py
+          tests/utils/test_f17_storage_lease_cache.py tests/model/test_model_base.py
+          tests/transformers/test_remote_save_failures.py
   test:
     strategy:
       fail-fast: false

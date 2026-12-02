@@ -41,7 +41,10 @@ test = [
   "pytest-asyncio",
   "pytest-xdist",
   "rouge",
-  "grimp>=3.0"
+  "grimp>=3.0",
+  # object-storage tests: s3fs is the s3:// filesystem, moto serves a local mock S3
+  "s3fs",
+  "moto[server]>=5",
 ]
 docs = [
   "sphinx>=5.3.0,<6.0.0",
