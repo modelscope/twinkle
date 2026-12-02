@@ -246,6 +246,30 @@ async def test_lazy_cleanup_retries_after_failed_start():
     assert client.state.start_cleanup_task.await_count == 2
 
 
+@pytest.mark.asyncio
+async def test_lazy_cleanup_survives_cancelled_readiness_request():
+    from twinkle_server.deployment import LazyCleanupMixin
+
+    entered, finish = asyncio.Event(), asyncio.Event()
+
+    async def rebuild():
+        entered.set()
+        await finish.wait()
+
+    client = LazyCleanupMixin()
+    client.state = SimpleNamespace(start_cleanup_task=AsyncMock(side_effect=rebuild))
+    first = asyncio.create_task(client._ensure_state_cleanup_started())
+    await entered.wait()
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+
+    finish.set()
+    await client._ensure_state_cleanup_started()
+    assert client._state_cleanup_started
+    client.state.start_cleanup_task.assert_awaited_once()
+
+
 # ============================================================
 # Metrics ObservableGauge (merged from test_metrics_observable_gauge)
 # ============================================================
