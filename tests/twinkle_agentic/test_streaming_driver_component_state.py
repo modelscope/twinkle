@@ -364,8 +364,8 @@ def test_completed_max_steps_restore_submits_no_rollout_and_ends_cleanly():
     driver.close()
 
 
-def test_mid_batch_checkpoint_replays_the_unacknowledged_delivery(tmp_path):
-    """A save inside a delivered batch must persist that batch: the trainer only trained part of it."""
+def test_mid_batch_checkpoint_without_a_trained_count_replays_the_whole_delivery(tmp_path):
+    """A caller that reports no trained rows gets the delivery replayed in full, not dropped."""
     rollout = _Rollout()
     driver = StreamingDriver(
         [_query(str(index)) for index in range(12)],
@@ -383,8 +383,10 @@ def test_mid_batch_checkpoint_replays_the_unacknowledged_delivery(tmp_path):
     assert len(rows) == 4
 
     state = _through_checkpoint(driver.state_dict(), tmp_path)
-    assert state['handed'] == 1
+    assert state['handed'] == 0
     assert state['consumed_batches'] == 0
+    assert state['replay_skip_rows'] == 0
+    assert len(state['unacked_keys']) == 2
     assert len(state['queries']) == 4
 
     restored_rollout = _Rollout()
@@ -401,6 +403,12 @@ def test_mid_batch_checkpoint_replays_the_unacknowledged_delivery(tmp_path):
     assert restored._exhausted is False
     assert restored._live == 8
     assert len(restored_rollout.calls) == 8
+
+    _finish_groups(restored, restored_rollout, list(restored._groups.values()))
+    rows, facts = restored._next_batch()
+    assert len(rows) == 4
+    assert facts['num_rows'] == 4
+    assert restored._handed == 1
 
     _finish(driver, rollout)
     _finish(restored, restored_rollout)
@@ -488,12 +496,20 @@ def test_batch_tail_checkpoint_does_not_replay_the_trained_delivery(tmp_path):
         max_staleness=1,
     )
     restored.load_state_dict(state)
-    # The dropped delivery's queries are neither replayed nor kept in the admission window.
-    assert restored._counters['resumed_queries'] == 0
-    assert restored._live == 0
-    assert restored_rollout.calls == []
+    # The dropped delivery's queries (0, 1) are neither replayed nor kept in the admission window;
+    # the other in-flight queries are, and the dropped rows stay in the cumulative history.
+    assert sorted(restored._groups) == ['2', '3']
+    assert restored._counters['resumed_queries'] == 2
+    assert restored._live == 8
+    assert len(restored_rollout.calls) == 4
     assert restored._exhausted is False
     assert restored._replay_skip_rows == 0
+
+    _finish_groups(restored, restored_rollout, list(restored._groups.values()))
+    rows, facts = restored._next_batch()
+    assert len(rows) == 4
+    assert facts['num_rows'] == 4
+    assert restored._handed == 2
 
     _finish(driver, rollout)
     _finish(restored, restored_rollout)

@@ -67,7 +67,7 @@ run 会**零更新静默结束**（`handed >= ceil(max_steps / steps_per_batch)`
 
 恢复时由 driver 自己按 `replay_skip_rows` 决定怎么处理这个 batch，调用方无需参与：
 
-- **mid-batch**（`0 < replay_skip_rows < batch_size`）：重放该 batch 的 query，第一次交付只给出
+- **mid-batch**（`replay_skip_rows < batch_size`）：重放该 batch 的 query，第一次交付只给出
   未训过的行（rows / facts 四列按同一偏移裁剪），训练器的 slice 循环照常消费。
 - **batch 尾**（`replay_skip_rows >= batch_size`）：整个 batch 已训完，`unacked_keys` 中的 query
   不重放、也不计入 `active_live`，不浪费一次生成。

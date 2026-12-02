@@ -627,14 +627,16 @@ class StreamingDriver:
 
         ``trained_rows`` is how many rows of the delivery the trainer is currently working through
         it had already trained; the resume replays that delivery's queries and hands out the rest.
+        Only a count of ``batch_size`` or more (the delivery trained in full) drops its queries.
         """
         with self._lock:
             groups = self._snapshot_groups()
             loader_state = self._loader_state()
             trained = int(trained_rows) if self._unacked else 0
             # `handed` is what the restored driver will count: the replayed delivery is handed out
-            # again, so it is not part of the count; a batch-tail checkpoint keeps it.
-            replayed = 0 < trained < self.batch_size
+            # again, so it is not part of the count; a batch-tail checkpoint keeps it. A caller that
+            # reports no count (`trained_rows=0`) gets the whole delivery replayed.
+            replayed = trained < self.batch_size
             state = {
                 'format': 'twinkle.streaming-driver.v1',
                 'handed': self._handed - int(replayed),
@@ -719,8 +721,8 @@ class StreamingDriver:
             self._replay_skip_rows = _nonnegative_component_state_int(state, 'replay_skip_rows', default=0)
             self._prompt_seq = int(state.get('prompts_drawn') or 0)
             unacked = {str(key) for key in (state.get('unacked_keys') or ())}
-            replayed = 0 < self._replay_skip_rows < self.batch_size
-            if self._replay_skip_rows and not replayed:
+            replayed = self._replay_skip_rows < self.batch_size
+            if not replayed:
                 # A batch-tail checkpoint: the delivery was trained in full. Its queries are not
                 # replayed, so no generation is spent on rows the trainer must never see again.
                 self._replay_skip_rows = 0
