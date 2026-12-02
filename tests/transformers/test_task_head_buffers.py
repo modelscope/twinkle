@@ -129,10 +129,12 @@ def test_cut_file_lands_on_full_rows_even_when_rows_match_the_local_shard():
     for name, parameter in head.named_parameters():
         torch.testing.assert_close(parameter[:2], trained[name])
         torch.testing.assert_close(parameter[2:], initial[name][2:])
-    # A file whose row count is neither the cut nor the full shape is a shape mismatch.
+    # A file whose row count is neither the cut nor the full shape is a shape mismatch
+    # (every tensor must be present, or the key check fires first).
+    bad = {f'task_head.{name}': value.clone() for name, value in trained.items()}
+    bad['task_head.classifier.weight'] = torch.zeros(3, 2)
     with pytest.raises(ValueError, match='shape mismatch'):
-        slots.import_state('a', host, {'task_head.classifier.weight': torch.zeros(3, 2)},
-                           lambda tensor, value: None)
+        slots.import_state('a', host, bad, lambda tensor, value: None)
     # The export side cuts to the same rows, so save -> load is a stable roundtrip.
     exported = slots.export_state('a', host, lambda tensor: tensor)
     assert all(value.shape[0] == 2 for value in exported.values())
