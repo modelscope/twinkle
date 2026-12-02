@@ -100,9 +100,11 @@ def test_attached_head_checkpoint_roundtrip(tmp_path, monkeypatch, task):
     assert set(head_state) == {'task_head.classifier.weight', 'task_head.classifier.bias'}
     slot = model.task_head_slots.bindings['a']
     host = model._task_head_host()
-    saved_head = dict(getattr(host, f'task_head_slot_{slot}').named_parameters())
+    saved_head = dict(model.task_head_slots.head_of('a', host).named_parameters())
     for key, tensor in head_state.items():
-        torch.testing.assert_close(tensor, saved_head[key[len('task_head.'):]], rtol=0, atol=0)
+        # The file carries the tenant's label count; the slot keeps the full capacity.
+        rows = tensor.shape[0]
+        torch.testing.assert_close(tensor, saved_head[key[len('task_head.')]:][:rows], rtol=0, atol=0)
 
     # A fresh tenant on a released slot must restore BOTH the LoRA and the head:
     # the released slot is back at build-time weights, so the fresh tenant reads as initial.
@@ -133,14 +135,13 @@ def test_attached_head_checkpoint_roundtrip(tmp_path, monkeypatch, task):
     os.remove(f'{legacy}/task_head.safetensors')
     legacy_model = build()
     add(legacy_model, 'a')
-    slot = legacy_model.task_head_slots.bindings['a']
     host = legacy_model._task_head_host()
     head_before = {k: p.detach().clone() for k, p in
-                   getattr(host, f'task_head_slot_{slot}').named_parameters()}
+                   legacy_model.task_head_slots.head_of('a', host).named_parameters()}
     legacy_model.load(legacy, adapter_name='a')
     assert not torch.equal(read(legacy_model, 'a'), trained)
     head_after = {k: p.detach().clone() for k, p in
-                  getattr(host, f'task_head_slot_{slot}').named_parameters()}
+                  legacy_model.task_head_slots.head_of('a', host).named_parameters()}
     assert head_before.keys() == head_after.keys()
     for key in head_before:
         torch.testing.assert_close(head_after[key], head_before[key], rtol=0, atol=0)
@@ -167,15 +168,14 @@ def test_head_checkpoint_rejected_on_slotless_host(tmp_path, monkeypatch):
         model_id=paths['embedding'], mixed_precision='no', gradient_checkpointing=False,
         max_loras=2, max_r=8, target_modules=['q_proj', 'v_proj'])
     plain.add_adapter_to_model('a', LoraConfig(r=4, lora_alpha=8, target_modules=['q_proj', 'v_proj']))
-    with pytest.raises(ValueError, match="cannot serve the checkpoint's head task"):
+    with pytest.raises(ValueError, match='binds no task-head slot'):
         plain.load(saved, adapter_name='a')
     # The LoRA base itself restored fine; only the head had nowhere to land.
     assert plain.multi_adapter.find_lora_by_tenant('a') is not None
 
 
 def _head_params(model, adapter_name):
-    slot = model.task_head_slots.bindings[adapter_name]
-    head = getattr(model._task_head_host(), f'task_head_slot_{slot}')
+    head = model.task_head_slots.head_of(adapter_name, model._task_head_host())
     return {k: p.detach().clone() for k, p in head.named_parameters()}
 
 
@@ -217,13 +217,14 @@ def test_megatron_optimizer_context_keeps_the_bound_head(tmp_path):
     module = SimpleNamespace(named_parameters=lambda prefix='', recurse=True, **kw: iter([
         ('model.0.lora_A.lora_0.weight', lora_a),
         ('model.0.lora_B.lora_0.weight', lora_b),
-        ('model.0.task_head_slot_0.classifier.weight', head_w),
-        ('model.0.task_head_slot_0.classifier.bias', head_b),
-        ('model.0.task_head_slot_1.classifier.weight', other_head_w),
+        ('model.0.task_head_slot_0.seq_cls.classifier.weight', head_w),
+        ('model.0.task_head_slot_0.seq_cls.classifier.bias', head_b),
+        ('model.0.task_head_slot_1.seq_cls.classifier.weight', other_head_w),
         ('model.0.self_attention.linear_qkv.weight', base_w),
     ]))
     slots = MultiLoraTaskHeadSlots(2)
     slots.bindings['tenant_a'] = 0  # the tenant binds slot 0; LoRA lives in physical lora_0
+    slots.tenant_kinds['tenant_a'] = 'seq_cls'
 
     class FakeLora:
         adapter_name = 'lora_0'
@@ -236,8 +237,8 @@ def test_megatron_optimizer_context_keeps_the_bound_head(tmp_path):
     with MultiLoraMegatronModel.optimizer_context(wrapper, 'tenant_a'):
         seen = dict(module.named_parameters())
     assert set(seen) == {'model.0.lora_A.lora_0.weight', 'model.0.lora_B.lora_0.weight',
-                         'model.0.task_head_slot_0.classifier.weight',
-                         'model.0.task_head_slot_0.classifier.bias'}, sorted(seen)
+                         'model.0.task_head_slot_0.seq_cls.classifier.weight',
+                         'model.0.task_head_slot_0.seq_cls.classifier.bias'}, sorted(seen)
 
 
 def test_single_model_attached_head_trains(tmp_path, monkeypatch):
@@ -361,3 +362,51 @@ def test_head_checkpoint_writer_is_the_last_pp_stage(tmp_path, monkeypatch):
     plain = _megatron_head_wrapper(SimpleNamespace())
     with pytest.raises(ValueError, match='no head to restore'):
         plain._load_task_head_checkpoint(str(checkpoint_dir), 'a')
+
+
+def test_deployment_default_labels_do_not_leak_to_other_head_tasks(tmp_path, monkeypatch):
+    """A seq_cls deployment (default num_labels=3) serving a reranker and a value tenant:
+    both read exactly ONE output row. With the default inherited, the reranker would train a
+    3-way readout whose softmax/pointwise loss reads the wrong logits."""
+    build, add, _, read, _ = _build(tmp_path, monkeypatch, 'seq_cls')
+    model = build()  # task='seq_cls', num_labels=3
+    from peft import LoraConfig
+    model.add_adapter_to_model('r', LoraConfig(r=4, lora_alpha=8, target_modules=['q_proj', 'v_proj']),
+                               task='reranker')
+    model.set_processor('InputProcessor', padding_side='right', adapter_name='r')
+    model.set_loss('PointwiseRerankerLoss', adapter_name='r')
+    model.set_optimizer('Adam', lr=1e-3, adapter_name='r')
+    model.add_adapter_to_model('v', LoraConfig(r=4, lora_alpha=8, target_modules=['q_proj', 'v_proj']),
+                               task='value')
+    model.set_processor('InputProcessor', padding_side='right', adapter_name='v')
+    model.set_loss('PPOValueLoss', adapter_name='v')
+    model.set_optimizer('Adam', lr=1e-3, adapter_name='v')
+    assert model.task_head_slots.tenant_labels == {'r': 1, 'v': 1}
+    host = model._task_head_host()
+    assert host.task_heads['r'].num_labels == 1 and host.task_heads['v'].num_labels == 1
+    assert host.task_heads['v'].squeeze_single is True
+    # A seq_cls tenant on the same host still defaults to the deployment's 3.
+    model.add_adapter_to_model('s', LoraConfig(r=4, lora_alpha=8, target_modules=['q_proj', 'v_proj']))
+    assert model.task_head_slots.tenant_labels['s'] == 3
+    # The optimizer view of a standard tenant maps its leaf to the stable checkpoint name.
+    mapping = model._optimizer_param_name_mapping('s', model.optimizer_group['s'].optimizer)
+    head_names = [name for name in mapping if name.startswith('task_head_slot_')]
+    assert head_names and all(mapping[name] == f'task_head.{name.split("seq_cls.", 1)[1]}' for name in head_names)
+
+
+def test_slotless_subclass_keeps_the_head_lifecycle_quiet():
+    """ms-swift's sentence-transformer host overrides __init__ without super(): no slot
+    pool, only the class-level defaults. Removing a tenant and the head state hooks must
+    not touch the pool (AttributeError before the class defaults existed)."""
+    from twinkle.model.transformers.multi_lora_transformers import MultiLoraTransformersModel
+
+    assert MultiLoraTransformersModel.task_head_slots is None
+    assert MultiLoraTransformersModel._default_head_task is None
+    assert MultiLoraTransformersModel._default_num_labels is None
+    host = object.__new__(MultiLoraTransformersModel)
+    host.multi_adapter = SimpleNamespace(_write_param_tensor=lambda *a: None, _read_param_tensor=lambda t: t)
+    host._task_head_host = lambda: SimpleNamespace()
+    MultiLoraTransformersModel._release_task_head_slot(host, 'a')  # no raise
+    assert MultiLoraTransformersModel._task_head_state(host, 'a') == {}
+    MultiLoraTransformersModel._restore_task_head_state(host, 'a', {})  # no raise
+

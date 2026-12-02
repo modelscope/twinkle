@@ -503,8 +503,12 @@ class TrainableModel(ABC):
         ...
 
     # -- attached readout heads: one lifecycle, backend hooks -----------------------
-    _head_task: Optional[str] = None
-    task_head_slots: Optional[Any] = None  # MultiLora hosts only
+    # Multi-LoRA host defaults. A subclass that overrides __init__ wholesale (ms-swift's
+    # sentence-transformer host) keeps these: it reads as a slot-less host whose tenants
+    # bind no head, instead of hitting AttributeError inside the head-slot machinery.
+    _default_head_task: Optional[str] = None
+    _default_num_labels: Optional[int] = None
+    task_head_slots: Optional[Any] = None
 
     def _head_model_path(self) -> str:
         """Where the decision families' loader replays its build from."""
