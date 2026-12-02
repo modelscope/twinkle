@@ -413,7 +413,6 @@ foundation for building customizable, enterprise-grade training services.
 | Component Type | Component Link                                                                                           | Component Function                                                                      | Author              |
 | -------------- | -------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------- | ------------------- |
 | Patch          | [qwen3_moe_transformers4_patch](https://www.modelscope.cn/models/twinkle-kit/qwen3_moe_transformers4_patch) | Fixes Qwen3 MoE model hang issue during FSDP2 training, effective for transformers==4.x | ModelScope Official |
-| Loss | [ChunkedLinearCrossEntropyLoss](src/twinkle/loss/chunked_linear_cross_entropy.py) ([usage](docs/source_en/Components/Loss/ChunkedLinearCrossEntropy.md)) | Trains causal LMs without materializing full-sequence vocabulary logits. | Twinkle contributors |
 
 ## Contributions
 

@@ -5,6 +5,7 @@
 
    CrossEntropy.md
    ChunkedCrossEntropy.md
+   ChunkedLinearCrossEntropy.md
    DPOLoss.md
    GKDLoss.md
    GRPOLoss.md
