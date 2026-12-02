@@ -377,7 +377,7 @@ async def test_training_save_failure_does_not_publish_checkpoint(monkeypatch, tm
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('operation', ['load', 'resume_from_checkpoint', 'upload_to_hub'])
+@pytest.mark.parametrize('operation', ['load', 'resume_from_checkpoint'])
 @pytest.mark.parametrize('local', [False, True], ids=['external', 'checkpoint-uri'])
 async def test_checkpoint_consumers_keep_backend_path_and_options(monkeypatch, tmp_path, operation, local):
     from unittest.mock import MagicMock
@@ -386,13 +386,16 @@ async def test_checkpoint_consumers_keep_backend_path_and_options(monkeypatch, t
 
     monkeypatch.setattr('twinkle_server.checkpoint.training_run_manager.TWINKLE_DEFAULT_SAVE_DIR', str(tmp_path))
     manager = TwinkleCheckpointManager('token', TwinkleTrainingRunManager('token'))
-    path = manager.save('run', 'step') if local else 'org/model'
+
+    async def save(name, output_dir):
+        Path(output_dir, name).mkdir()
+
+    path = (await manager.save_training('run', 'step', save))[0] if local else 'org/model'
     directory = str(manager.get_ckpt_dir('run', 'weights/step')) if local else path
     monkeypatch.setattr(handlers, 'create_checkpoint_manager', lambda *args, **kwargs: manager)
     service = _SchedulingManagement()
     service.backend = 'transformers'
     service.model = MagicMock()
-    service.submit_background_and_peek = service.submit_and_peek
     app = FastAPI()
     _register_model_twinkle_routes(app, lambda: service)
     endpoint = next(r.endpoint for r in app.routes if getattr(r, 'path', '') == f'/twinkle/{operation}')
@@ -401,30 +404,19 @@ async def test_checkpoint_consumers_keep_backend_path_and_options(monkeypatch, t
 
     if operation == 'load':
         body = types.LoadRequest(adapter_name='adapter', name=path, load_optimizer=True, strict=False, training_id='training-a')
-    elif operation == 'resume_from_checkpoint':
+    else:
         body = types.ResumeFromCheckpointRequest(adapter_name='adapter', name=path, resume_only_model=True, training_id='training-a')
         service.model.resume_from_checkpoint.return_value = {'step': 7}
-    else:
-        body = types.UploadToHubRequest(checkpoint_dir=path, hub_model_id='org/output', hub_token='hub-token')
-        if not local:
-            # A hub model ID is accepted by load/resume; upload requires an owned local checkpoint.
-            with pytest.raises(ValueError, match='Path escapes the permitted directory'):
-                await endpoint(request, body, service)
-            service.model.upload_to_hub.assert_not_called()
-            return
     response = await endpoint(request, body, service)
 
     if operation == 'load':
         service.model.load.assert_called_once_with(
             name='step' if local else path, output_dir=manager.get_save_dir('run') if local else None,
             load_optimizer=True, adapter_name='training-a', token='token', strict=False)
-    elif operation == 'resume_from_checkpoint':
+    else:
         service.model.resume_from_checkpoint.assert_called_once_with(
             directory, resume_only_model=True, adapter_name='training-a')
         assert response.result == {'result': {'step': 7}}
-    else:
-        service.model.upload_to_hub.assert_called_once_with(
-            checkpoint_dir=directory, hub_model_id='org/output', hub_token='hub-token', async_upload=False)
 
 
 class _PreflightManagement(_SchedulingManagement):

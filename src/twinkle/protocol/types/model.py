@@ -319,7 +319,7 @@ class SaveRequest(TrainingRequest):
     name: str | None = None
     client_save_id: UUID4 | None = None
     save_optimizer: bool = False
-    is_sampler: bool = False  # If True, delete existing sampler weights before saving
+    is_sampler: bool = False
     consumed_train_samples: int | None = backend_kwarg(default=None, ge=0)
     merge_lora: bool | None = backend_only('megatron', default=None)
 

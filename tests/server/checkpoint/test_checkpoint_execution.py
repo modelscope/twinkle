@@ -436,13 +436,13 @@ async def test_ray_rank_local_checkpoint_transfer_uses_only_the_ranks_optimizer(
 
 
 @pytest.mark.parametrize('load_optimizer', [False, True])
-def test_transformers_ranks_share_optimizer_and_read_legacy_rng(tmp_path, load_optimizer):
+def test_transformers_ranks_share_optimizer_and_stage_rank_rng(tmp_path, load_optimizer):
     from twinkle_server.model.backends.checkpoint_io import _prefetch_checkpoint
     from twinkle_server.model.backends.transformers_model import TwinkleCompatTransformersModel
 
     source = tmp_path / 'step'
     source.mkdir()
-    for name in ('adapter_model.safetensors', 'optimizer.pt', 'rng_state.pt', 'rng_state_rank_1.pt'):
+    for name in ('adapter_model.safetensors', 'optimizer.pt', 'rng_state_rank_0.pt', 'rng_state_rank_1.pt'):
         (source / name).write_text(name)
     model = object.__new__(TwinkleCompatTransformersModel)
     pattern, files = model.checkpoint_optimizer_files(source)

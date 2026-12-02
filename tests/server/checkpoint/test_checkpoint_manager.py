@@ -120,24 +120,6 @@ async def test_cancelling_lock_waiter_does_not_block_following_saves(manager, mo
     assert uri.endswith('/x') and Path(directory, 'weights').read_text() == 'last'
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize('manager', ['tinker', 'twinkle'], indirect=True)
-async def test_legacy_latest_and_alias_remain_readable(manager):
-    latest = Path(manager.get_save_dir('run', is_sampler=True)) / 'latest'
-    latest.mkdir(parents=True)
-    (latest / 'weights').write_text('legacy')
-    manager.save('run', 'latest', is_sampler=True)
-    alias = latest.parent / '20261009_000000'
-    alias.symlink_to(latest)
-    legacy_uri = f'{manager.path_prefix}run/sampler_weights/{alias.name}'
-    assert manager.resolve_load_path(legacy_uri).checkpoint_name == alias.name
-    await manager.save_sampler('run', 'named', _writer('new'))
-    assert alias.exists()
-    await manager.save_sampler('run', None, _writer('live'))
-    assert not alias.exists()
-    assert (latest.parent / 'named').exists()
-
-
 @pytest.mark.parametrize('name', ['x', None])
 @pytest.mark.parametrize('failure', ['backend', 'write', 'flush', 'replace'])
 @pytest.mark.asyncio
@@ -227,28 +209,19 @@ async def test_cancelling_active_save_keeps_previous_checkpoint(manager, name):
 
 @pytest.mark.parametrize('name', ['x', None])
 @pytest.mark.asyncio
-async def test_metadata_failure_restores_legacy_checkpoint_directory(manager, monkeypatch, name):
-    checkpoint_name = name or 'latest'
-    directory = Path(manager.get_save_dir('run', is_sampler=True)) / checkpoint_name
+async def test_save_preserves_unmanaged_directory(manager, name):
+    from unittest.mock import AsyncMock
+    from twinkle_server.exceptions import RequestRejectedError
+
+    directory = Path(manager.get_save_dir('run', is_sampler=True)) / (name or 'latest')
     directory.mkdir(parents=True)
-    (directory / 'weights').write_text('legacy')
-    uri = manager.save('run', checkpoint_name, is_sampler=True)
-    runs = manager.training_run_manager
-    info_path = runs.get_model_dir('run') / runs.train_run_info_filename
-    before = info_path.read_bytes()
-    checkpoint_before = (directory / 'checkpoint_metadata.json').read_bytes()
-
-    def fail(*args, **kwargs):
-        raise OSError('injected metadata failure')
-
-    monkeypatch.setattr(runs, 'update', fail)
-    with pytest.raises(OSError, match='metadata failure'):
-        await manager.save_sampler('run', name, _writer('new'))
-    assert directory.is_dir() and not directory.is_symlink()
-    assert Path(manager.parse_adapter_uri(uri)[1], 'weights').read_text() == 'legacy'
-    assert (directory / 'checkpoint_metadata.json').read_bytes() == checkpoint_before
-    assert info_path.read_bytes() == before
-    assert not list(directory.parent.glob('.pending-*'))
+    (directory / 'weights').write_text('unmanaged')
+    backend = AsyncMock()
+    with pytest.raises(RequestRejectedError, match='unmanaged path'):
+        await manager.save_sampler('run', name, backend)
+    backend.assert_not_awaited()
+    assert (directory / 'weights').read_text() == 'unmanaged'
+    assert not manager.delete('run', f'sampler_weights/{directory.name}')
     assert not list(directory.parent.joinpath('.versions').iterdir())
 
 
@@ -380,8 +353,15 @@ async def test_checkpoint_timeout_cannot_finish_before_commit(manager, monkeypat
 @pytest.mark.asyncio
 @pytest.mark.parametrize('manager', ['tinker', 'twinkle'], indirect=True)
 async def test_training_and_sampler_checkpoints_can_be_read_and_deleted_by_other_dialect(manager):
-    manager.training_run_manager.update('run', {
-        'training_run_id': 'run', 'model_owner': manager.token, 'last_request_time': '2026-10-11T00:00:00'})
+    from tinker.types import CreateModelRequest as TinkerCreate
+    from twinkle.protocol.types.training import CreateModelRequest as TwinkleCreate
+
+    config = dict(base_model='test-model', lora_config={'rank': 8, 'train_mlp': True}, user_metadata={'owner': 'a'})
+    if isinstance(manager, TinkerCheckpointManager):
+        request = TinkerCreate(session_id='session', model_seq_id=1, **config)
+    else:
+        request = TwinkleCreate(**config)
+    manager.training_run_manager.save('run', request)
     training_uri, training_dir = await manager.save_training('run', 'step', _writer('training'))
     sampler_uri, sampler_dir = await manager.save_sampler('run', 'sample', _writer('sampler'))
     peer_type = 'twinkle' if isinstance(manager, TinkerCheckpointManager) else 'tinker'
@@ -398,6 +378,17 @@ async def test_training_and_sampler_checkpoints_can_be_read_and_deleted_by_other
     assert run['last_checkpoint']['checkpoint_id'] == 'weights/step'
     assert run['last_sampler_checkpoint']['checkpoint_id'] == 'sampler_weights/sample'
 
+    # Deleting through either SDK must preserve the same on-disk record and response fields.
+    await manager.save_training('run', 'second', _writer('second'))
+    assert peer.delete('run', 'weights/second')
+    stored = peer.training_run_manager._read_info('run')['last_checkpoint']
+    assert stored == manager._read_ckpt_info('run', 'weights/step')
+    assert stored['twinkle_path'] == training_uri and 'tinker_path' not in stored
+    assert stored['train_mlp'] and stored['lora_rank'] == 8 and stored['user_metadata'] == {'owner': 'a'}
+    for reader in (manager, peer):
+        key = 'tinker_path' if isinstance(reader, TinkerCheckpointManager) else 'twinkle_path'
+        assert reader.training_run_manager.get('run').model_dump()['last_checkpoint'][key] == training_uri
+        assert getattr(reader.get('run', 'weights/step'), key) == training_uri
     version = Path(training_dir).resolve(strict=True)
     assert peer.delete('run', 'weights/step')
     info = manager.training_run_manager._read_info('run')
@@ -528,7 +519,7 @@ async def test_sampler_update_does_not_rewrite_existing_save_dir_pointer(monkeyp
     uri, directory = await manager.save_sampler('run', 'x', _writer('first'))
     assert pointer.read_bytes() == original
     assert Path(directory, 'weights').read_text() == 'first'
-    assert runs._read_info('run')['last_sampler_checkpoint']['tinker_path'] == uri
+    assert runs._read_info('run')['last_sampler_checkpoint']['twinkle_path'] == uri
 
 
 @pytest.mark.asyncio
@@ -620,3 +611,12 @@ async def test_delete_retry_recovers_version_after_public_link_and_metadata_are_
         assert last['checkpoint_id'] == key
     else:
         assert last is None
+
+
+@pytest.mark.asyncio
+async def test_sampler_rejects_incomplete_managed_uri(manager):
+    from twinkle_server.exceptions import RequestRejectedError
+
+    with pytest.raises(RequestRejectedError, match='Invalid checkpoint URI'):
+        async with manager.hold_adapter_uri('twinkle://my-adapter'):
+            pytest.fail('An incomplete service URI must not reach the sampler')

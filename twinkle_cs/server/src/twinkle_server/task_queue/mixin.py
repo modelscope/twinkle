@@ -480,23 +480,6 @@ class TaskQueueMixin:
             coro_factory, model_id=model_id, token=token, task_type=task_type, request_id=request_id, **schedule_kwargs)
         return await self._peek_terminal(ref['request_id'], fallback_status='pending')
 
-    async def submit_background_and_peek(
-        self,
-        coro_factory: Callable[[], Coroutine],
-        *,
-        model_id: str | None = None,
-        task_type: str | None = None,
-    ) -> TaskEnvelope:
-        """Fire-and-forget variant of :meth:`submit_and_peek` for pure-I/O tasks.
-
-        Uses ``schedule_background_task`` (outside the serial compute queue) but returns
-        the same Task_Envelope, so ``upload_to_hub`` shares the retrieve/future machinery
-        instead of its own status endpoint. The task is already RUNNING on return, so the
-        non-terminal fallback is ``running``.
-        """
-        ref = await self.schedule_background_task(coro_factory, model_id=model_id, task_type=task_type)
-        return await self._peek_terminal(ref['request_id'], fallback_status='running')
-
     async def schedule_background_task(
         self,
         coro_factory: Callable[[], Coroutine],

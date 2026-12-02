@@ -30,7 +30,7 @@ reports = Evaluator(
     sampler=sampler,
     datasets=['gsm8k'],
     template=template,
-    sampler_kwargs={'adapter_uri': 'twinkle://my-adapter'},
+    sampler_kwargs={'adapter_uri': 'twinkle://my-run/sampler_weights/my-adapter'},
     task_config={'limit': 100, 'generation_config': {'max_tokens': 2048}},
 ).run()
 ```

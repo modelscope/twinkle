@@ -9,9 +9,7 @@ Use these functions as the entry point rather than instantiating managers direct
         create_training_run_manager,
     )
 
-Imports of the concrete Tinker/Twinkle classes are deferred to call time
-so that ``__init__.py`` can import this module without triggering the
-``__init__ → factory → tinker → __init__`` circular-import chain.
+Import each protocol adapter on demand so native callers do not load the Tinker SDK.
 """
 
 

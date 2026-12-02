@@ -7,12 +7,15 @@ import json
 import os
 import tempfile
 from abc import ABC, abstractmethod
+from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any
 
 from twinkle import get_logger
+from twinkle.protocol.types.training import TrainingRun
 from twinkle.utils.parallel import FileLock, acquire_lock, release_lock
-from .paths import SAVE_DIR_POINTER_KEY, TWINKLE_DEFAULT_SAVE_DIR, _hash_token, _resolve_client_save_dir, ensure_inside
+from .paths import (SAVE_DIR_POINTER_KEY, TRAIN_RUN_INFO_FILENAME, TWINKLE_DEFAULT_SAVE_DIR, _hash_token,
+                    _resolve_client_save_dir, ensure_inside)
 
 logger = get_logger()
 
@@ -34,9 +37,11 @@ class BaseFileManager:
 class BaseTrainingRunManager(BaseFileManager, ABC):
     """Token-scoped run storage shared by both client protocols.
 
-    Concrete managers construct and parse protocol models. This class locates
+    Concrete managers adapt records to protocol responses. This class locates
     runs (including custom save-dir pointers), writes JSON and paginates results.
     """
+
+    train_run_info_filename = TRAIN_RUN_INFO_FILENAME
 
     def __init__(self, token: str):
         """
@@ -46,26 +51,6 @@ class BaseTrainingRunManager(BaseFileManager, ABC):
             token: User's authentication token for directory isolation
         """
         self.token = token
-
-    @property
-    @abstractmethod
-    def train_run_info_filename(self) -> str:
-        """Return the filename for training run metadata."""
-        pass
-
-    @abstractmethod
-    def _create_training_run(self, model_id: str, run_config: Any) -> dict[str, Any]:
-        """
-        Create training run data from model_id and run_config.
-
-        Args:
-            model_id: The model identifier
-            run_config: The run configuration
-
-        Returns:
-            Dictionary with training run data
-        """
-        pass
 
     @abstractmethod
     def _parse_training_run(self, data: dict[str, Any]) -> Any:
@@ -239,7 +224,18 @@ class BaseTrainingRunManager(BaseFileManager, ABC):
             model_id: Unique identifier for the model
             run_config: Configuration for the training run
         """
-        new_data = self._create_training_run(model_id, run_config)
+        lora = run_config.lora_config
+        new_data = TrainingRun(
+            training_run_id=model_id,
+            model_owner=self.token,
+            base_model=run_config.base_model,
+            user_metadata=run_config.user_metadata,
+            is_lora=lora is not None,
+            lora_rank=lora.rank if lora else None,
+            last_request_time=datetime.now(),
+        ).model_dump(mode='json')
+        if lora:
+            new_data.update(train_unembed=lora.train_unembed, train_mlp=lora.train_mlp, train_attn=lora.train_attn)
         save_dir = self._extract_save_dir(run_config)
         if save_dir:
             new_data['save_dir'] = _resolve_client_save_dir(save_dir).as_posix()

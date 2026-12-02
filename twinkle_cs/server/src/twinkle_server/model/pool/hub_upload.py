@@ -32,7 +32,6 @@ async def submit_upload(router, token: str, body: UploadToHubRequest) -> TaskEnv
 
     async def upload():
         manager = create_checkpoint_manager(token, client_type="twinkle")
-        folder = manager.resolve_upload_dir(body.checkpoint_dir)
         loop = asyncio.get_running_loop()
 
         async def record_progress(progress):
@@ -59,13 +58,12 @@ async def submit_upload(router, token: str, body: UploadToHubRequest) -> TaskEnv
                 write.cancel()
                 logger.warning("Could not finish recording progress for %s", request_id, exc_info=True)
 
-        revision = await router.call_backend(
-            HubOperation.upload_checkpoint,
-            repo_id=body.hub_model_id,
-            folder_path=folder,
-            token=body.hub_token or token,
-            report=report,
-        )
+        def transfer():
+            with manager.hold_upload_dir(body.checkpoint_dir) as folder:
+                return HubOperation.upload_checkpoint(
+                    repo_id=body.hub_model_id, folder_path=folder, token=body.hub_token or token, report=report)
+
+        revision = await router.call_backend(transfer)
         return UploadToHubResponse(repo_id=HubOperation.remove_source_type(body.hub_model_id), revision=revision)
 
     record = await router.state.get_future(request_id) if fingerprint is not None else None

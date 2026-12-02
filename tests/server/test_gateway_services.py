@@ -104,3 +104,43 @@ def test_completed_null_result_keeps_the_two_protocols_divergent(monkeypatch):
     assert tinker_resp.status_code == 500
     assert twinkle_resp.status_code == 200
     assert twinkle_resp.json()['status'] == 'completed'
+
+
+def test_tinker_publish_holds_native_checkpoint_until_transfer_finishes(tmp_path, monkeypatch):
+    import sys
+    from unittest.mock import Mock
+
+    from twinkle.hub import HubOperation
+    from twinkle.protocol.types.training import CreateModelRequest
+    from twinkle_server.checkpoint import create_checkpoint_manager
+
+    monkeypatch.setattr('twinkle_server.checkpoint.training_run_manager.TWINKLE_DEFAULT_SAVE_DIR', str(tmp_path))
+    manager = create_checkpoint_manager('')
+    manager.training_run_manager.save('run', CreateModelRequest(base_model='base'))
+
+    async def write(name, output_dir):
+        folder = Path(output_dir, name)
+        folder.mkdir()
+        (folder / 'weights').write_text('original')
+        return str(folder)
+
+    uri, directory = asyncio.run(manager.save_training('run', 'step', write))
+    version = Path(directory).resolve()
+    hub_api = Mock()
+    hub_api.ModelScopeConfig.get_user_info.return_value = ['owner']
+    monkeypatch.setitem(sys.modules, 'modelscope.hub.api', hub_api)
+
+    def publish(*, repo_id, folder_path, token, private):
+        assert (repo_id, Path(folder_path), private) == ('owner/run_step', version, True)
+        assert manager.delete('run', 'weights/step')
+        assert Path(folder_path, 'weights').read_text() == 'original'
+
+    monkeypatch.setattr(HubOperation, 'push_to_hub', publish)
+    monkeypatch.setattr(_FakeGateway, '_modelscope_config_lock', asyncio.Lock(), raising=False)
+    client = _parity_client(monkeypatch, {})
+    for prefix, key in (('/twinkle', 'twinkle_path'), ('', 'tinker_path')):
+        checkpoints = client.get(f'{prefix}/training_runs/run/checkpoints')
+        assert checkpoints.status_code == 200 and checkpoints.json()['checkpoints'][0][key] == uri
+    response = client.post('/training_runs/run/checkpoints/weights/step/publish')
+    assert response.status_code == 204
+    assert not version.exists()

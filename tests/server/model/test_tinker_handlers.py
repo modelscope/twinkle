@@ -267,7 +267,12 @@ async def test_load_weights_resolves_location_and_preserves_optimizer_flag(monke
     monkeypatch.setattr('twinkle_server.checkpoint.training_run_manager.TWINKLE_DEFAULT_SAVE_DIR', str(tmp_path))
     manager = TinkerCheckpointManager('token1', TinkerTrainingRunManager('token1'))
     if output_dir:
-        manager.save('model1', 'step')
+        from pathlib import Path
+
+        async def save(name, output_dir):
+            Path(output_dir, name).mkdir()
+
+        await manager.save_training('model1', 'step', save)
         output_dir = manager.get_save_dir('model1')
     monkeypatch.setattr(handlers, 'create_checkpoint_manager', lambda *args, **kwargs: manager)
     management = _SaveWeightsDummyManagement()

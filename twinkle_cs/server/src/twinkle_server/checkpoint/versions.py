@@ -1,7 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Keep managed checkpoint versions available while a sampler can replay them."""
+"""Keep managed checkpoint versions available while consumers hold a version."""
 
-import os
 import shutil
 from pathlib import Path
 from uuid import uuid4
@@ -21,7 +20,7 @@ def _reclaim(version):
     marker = _retired(version)
     if not marker.exists():
         return
-    for path in (version / ".replay").glob("*.lock"):
+    for path in version.parent.glob(f".{version.name}.*.pin"):
         pin = FileLock(str(path))
         if not acquire_lock(pin, blocking=False):
             return
@@ -47,34 +46,22 @@ def reclaim_retired_versions(versions):
             _reclaim(versions / marker.name[1 : -len(".retired")])
 
 
-class ReplayCheckpoint:
-    """A process-owned pin. File locks are released by the OS if the owner exits."""
+class CheckpointPin:
+    """A process-owned version pin. File locks are released by the OS if the owner exits."""
 
-    def __init__(self, path: str):
-        self.source = Path(path)
-        self.path = self.source
+    def __init__(self, path: str | Path):
+        self.path = Path(path)
         self._pin = None
         self._pin_path = None
 
     def acquire(self):
         # The caller holds the live checkpoint read lock until this pin is installed.
-        legacy = self.source.parent.name != ".versions"
-        versions = self.source.parent / ".versions" if legacy else self.source.parent
-        versions.mkdir(exist_ok=True)
-        with _guard(versions):
-            if legacy:
-                self.path = versions / uuid4().hex
-                # Legacy saves are mutable directories. A hard-linked snapshot keeps
-                # their files without duplicating the weights on shared storage.
-                try:
-                    shutil.copytree(self.source, self.path, copy_function=os.link)
-                    _retired(self.path).touch()
-                except BaseException:
-                    shutil.rmtree(self.path, ignore_errors=True)
-                    raise
-            pins = self.path / ".replay"
-            pins.mkdir(exist_ok=True)
-            self._pin_path = pins / f"{uuid4().hex}.lock"
+        if self.path.parent.name != ".versions":
+            raise ValueError("Expected a managed checkpoint version")
+        with _guard(self.path.parent):
+            if not self.path.is_dir():
+                raise FileNotFoundError(self.path)
+            self._pin_path = self.path.parent / f".{self.path.name}.{uuid4().hex}.pin"
             self._pin = FileLock(str(self._pin_path), thread_local=False)
             acquire_lock(self._pin, blocking=True)
 

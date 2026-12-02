@@ -211,10 +211,6 @@ class TwinkleCompatMockModel:
         # into ``GetTrainConfigsResponse.result: str`` (types/model.py:213).
         return '{}'
 
-    @remote_function()
-    def upload_to_hub(self, *args: Any, **kwargs: Any) -> None:
-        return None
-
     # ----- Adapter management -------------------------------------------- #
 
     @remote_function()

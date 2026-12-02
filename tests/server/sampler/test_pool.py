@@ -106,11 +106,11 @@ async def settle_jobs(pool):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(('full_checkpoint', 'patched', 'legacy'), [
-    (False, False, False), (True, False, False), (True, True, False), (True, False, True),
+@pytest.mark.parametrize(('full_checkpoint', 'patched'), [
+    (False, False), (True, False), (True, True),
 ])
 async def test_sampler_holds_selected_version_through_generation_after_reply(
-    tmp_path, monkeypatch, full_checkpoint, patched, legacy,
+    tmp_path, monkeypatch, full_checkpoint, patched,
 ):
     monkeypatch.setattr('twinkle_server.checkpoint.training_run_manager.TWINKLE_DEFAULT_SAVE_DIR', str(tmp_path))
     manager = create_checkpoint_manager('owner', client_type='twinkle')
@@ -123,13 +123,7 @@ async def test_sampler_holds_selected_version_through_generation_after_reply(
         (directory / filename).write_text(value)
         return str(directory)
 
-    if legacy:
-        public = manager.get_ckpt_dir('run', 'sampler_weights/step')
-        public.parent.mkdir(parents=True)
-        await save('old', 'step', public.parent)
-        uri = manager.save('run', 'step', is_sampler=True)
-    else:
-        uri, public = await manager.save_sampler('run', 'step', partial(save, 'old'))
+    uri, public = await manager.save_sampler('run', 'step', partial(save, 'old'))
     old = Path(public).resolve()
     replay = old
     pool, driver, clock = setup(minimum=0 if full_checkpoint else 1, maximum=1)

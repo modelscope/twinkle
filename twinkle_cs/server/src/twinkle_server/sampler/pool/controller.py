@@ -21,7 +21,7 @@ if TYPE_CHECKING:
 
 from twinkle.protocol.headers import H_CLIENT_ID, H_REQUEST_ID, H_SAMPLE_IDEMPOTENCY_SUPPORTED, H_SESSION_ID
 from twinkle_server.checkpoint.checkpoint_manager import await_checkpoint_io
-from twinkle_server.checkpoint.replay import ReplayCheckpoint
+from twinkle_server.checkpoint.versions import CheckpointPin
 from twinkle_server.config.application_spec import SamplerArgs
 from twinkle_server.config.resource_options import ResourceOptions
 from twinkle_server.exceptions import RequestRejectedError, ResourceExhaustedError
@@ -62,7 +62,7 @@ class SamplerController:
         self.lifecycle = InstanceLifecycle("Sampling")
         self._actions = []
         self._base_path = None
-        self._replay_checkpoints: dict[str, ReplayCheckpoint] = {}
+        self._replay_checkpoints: dict[str, CheckpointPin] = {}
         self._lock = asyncio.Lock()
         self._config_lock = asyncio.Lock()
         self._guard = SamplerConcurrency()
@@ -233,7 +233,7 @@ class SamplerController:
 
                 replay_checkpoint = self._replay_checkpoints.get(full_path)
                 if managed_checkpoint and full_path and replay_checkpoint is None:
-                    new_checkpoint = replay_checkpoint = ReplayCheckpoint(full_path)
+                    new_checkpoint = replay_checkpoint = CheckpointPin(full_path)
                     pending = asyncio.get_running_loop().run_in_executor(None, replay_checkpoint.acquire)
                     await await_checkpoint_io(pending)
 

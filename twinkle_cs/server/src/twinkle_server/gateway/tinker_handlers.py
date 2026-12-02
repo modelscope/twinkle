@@ -170,8 +170,6 @@ def _register_gateway_tinker_routes(app: FastAPI, self_fn: Callable[[], GatewayS
         if not checkpoint:
             raise HTTPException(status_code=404, detail=f'Checkpoint {checkpoint_id} not found')
 
-        checkpoint_dir = str(checkpoint_manager.get_ckpt_dir(run_id, checkpoint_id))
-
         async with self._modelscope_config_lock:
             try:
                 from modelscope.hub.api import HubApi, ModelScopeConfig
@@ -186,7 +184,11 @@ def _register_gateway_tinker_routes(app: FastAPI, self_fn: Callable[[], GatewayS
 
         checkpoint_name = checkpoint_id.split('/')[-1]
         hub_model_id = f'{username}/{run_id}_{checkpoint_name}'
-        HubOperation.push_to_hub(repo_id=hub_model_id, folder_path=checkpoint_dir, token=token, private=True)
+        def publish():
+            with checkpoint_manager.hold_upload_dir(checkpoint.tinker_path) as folder:
+                HubOperation.push_to_hub(repo_id=hub_model_id, folder_path=folder, token=token, private=True)
+
+        await asyncio.to_thread(publish)
 
         return Response(status_code=204)
 

@@ -639,27 +639,3 @@ def _register_model_twinkle_routes(app: FastAPI, self_fn: Callable[[], ModelMana
         # Owner-side stop lives on the pool router (wildcard /twinkle/{endpoint} -> native_request);
         # the model app rejects lifecycle operations like its create/add_adapter siblings.
         raise RequestRejectedError('Training lifecycle operations must use the catalog endpoint')
-
-    # ------------------------------------------------------------------ #
-    # Hub upload (pure I/O -> background task; state-tracked via Retrieve_Endpoint)
-    # ------------------------------------------------------------------ #
-
-    @app.post('/twinkle/upload_to_hub', response_model=types.TaskEnvelope)
-    async def upload_to_hub(
-            request: Request,
-            body: types.UploadToHubRequest,
-            self: ModelManagement = Depends(self_fn),
-    ) -> types.TaskEnvelope:
-        token = await self._on_request_start(request)
-
-        async def _task():
-            checkpoint_manager = create_checkpoint_manager(token, client_type='twinkle')
-            await self.call_backend(
-                self.model.upload_to_hub,
-                checkpoint_dir=checkpoint_manager.resolve_upload_dir(body.checkpoint_dir),
-                hub_model_id=body.hub_model_id,
-                hub_token=body.hub_token or token,
-                async_upload=False,
-            )
-
-        return await self.submit_background_and_peek(_task, task_type='upload_to_hub')

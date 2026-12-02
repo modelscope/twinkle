@@ -52,7 +52,6 @@ _REQUIRED_METHODS = (
     'add_adapter_to_model',
     'remove_adapter',
     'has_adapter',
-    'upload_to_hub',
 )
 
 
