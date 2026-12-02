@@ -154,6 +154,116 @@ async def test_cold_sample_retry_joins_disconnected_submission(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_serve_disconnect_preserves_sampler_rpc_on_retry(unused_tcp_port):
+    import httpx
+    import ray
+    from fastapi import FastAPI
+    from ray import serve
+
+    @serve.deployment
+    class Replica:
+        def __init__(self):
+            self.entered = asyncio.Event()
+            self.release = asyncio.Event()
+            self.events = []
+
+        async def invoke(self):
+            self.events.append('started')
+            self.entered.set()
+            try:
+                await self.release.wait()
+                self.events.append('completed')
+                return {'status': 200, 'headers': [], 'body': b'ok'}
+            except asyncio.CancelledError:
+                self.events.append('cancelled')
+                raise
+
+        async def wait_started(self):
+            await self.entered.wait()
+
+        async def finish(self):
+            self.release.set()
+
+        async def outcome(self):
+            return self.events
+
+    class ServeDriver(Driver):
+        async def invoke(self, instance, ticket, payload, queue=None):
+            return await serve.get_app_handle('disconnect-replica').invoke.remote()
+
+        async def wait_operation(self, instance, ticket):
+            pass
+
+    @ray.remote
+    class Pool:
+        def __init__(self):
+            pool, _, _ = setup(minimum=1, maximum=1)
+            pool.driver = ServeDriver()
+            self.pool = pool
+            self.count = 0
+            self.disconnected = asyncio.Event()
+            self.retry_joined = asyncio.Event()
+
+        async def forward(self):
+            self.count += 1
+            if self.count == 2:
+                self.retry_joined.set()
+            try:
+                return await self.pool.request(request(), submission=SampleSubmission('req_same', 'same-body'))
+            except asyncio.CancelledError:
+                self.disconnected.set()
+                raise
+
+        async def wait_disconnect(self):
+            await self.disconnected.wait()
+
+        async def wait_retry(self):
+            await self.retry_joined.wait()
+
+        async def outcome(self):
+            return len(self.pool.driver.started), self.pool.driver.stopped
+
+    app = FastAPI()
+
+    @serve.deployment
+    @serve.ingress(app)
+    class Router:
+        def __init__(self, pool):
+            self.pool = pool
+
+        @app.get('/')
+        async def forward(self):
+            return (await self.pool.forward.remote())['body'].decode()
+
+    owns_ray = not ray.is_initialized()
+    if owns_ray:
+        ray.init(num_cpus=4, include_dashboard=False)
+    try:
+        serve.start(http_options={'host': '127.0.0.1', 'port': unused_tcp_port})
+        replica = serve.run(Replica.bind(), name='disconnect-replica', route_prefix=None)
+        pool = Pool.remote()
+        serve.run(Router.bind(pool), name='disconnect-router', route_prefix='/')
+        async with httpx.AsyncClient(timeout=15) as http:
+            url = f'http://127.0.0.1:{unused_tcp_port}/'
+            original = asyncio.create_task(http.get(url))
+            await asyncio.wait_for(replica.wait_started.remote(), 10)
+            original.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await original
+            await asyncio.wait_for(pool.wait_disconnect.remote(), 10)
+            retry = asyncio.create_task(http.get(url))
+            await asyncio.wait_for(pool.wait_retry.remote(), 10)
+            await replica.finish.remote()
+            assert (await retry).json() == 'ok'
+            assert await replica.outcome.remote() == ['started', 'completed']
+            assert await pool.outcome.remote() == (1, [])
+    finally:
+        serve.shutdown()
+        if owns_ray:
+            ray.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_shutdown_rejects_unconfirmed_release_and_allows_retry():
     pool, driver, _ = setup()
     await pool.initialize()

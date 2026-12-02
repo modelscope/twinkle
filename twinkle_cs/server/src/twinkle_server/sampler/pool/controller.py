@@ -8,6 +8,7 @@ import math
 import time
 import uuid
 from copy import deepcopy
+from contextvars import Context
 from dataclasses import asdict, dataclass, field
 from typing import TYPE_CHECKING, Literal
 
@@ -82,7 +83,7 @@ class SamplerController:
 
     async def initialize(self):
         if self._initialization is None:
-            self._initialization = asyncio.create_task(self._initialize())
+            self._initialization = Context().run(asyncio.create_task, self._initialize())
         await asyncio.shield(self._initialization)
 
     async def _initialize(self):
@@ -342,7 +343,10 @@ class SamplerController:
                     reply_ready.set_exception(error)
                 raise
 
-        self.lifecycle.spawn(guarded())
+        # Ray Serve cancels downstream calls carrying the HTTP request context,
+        # even if the asyncio waiter is shielded. This job owns GPU resources
+        # beyond that request. Its trace parent comes from the forwarded headers.
+        Context().run(self.lifecycle.spawn, guarded())
         return await asyncio.shield(reply_ready)
 
     async def _close(self, instance):
