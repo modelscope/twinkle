@@ -49,4 +49,4 @@ def sample_submission(request, endpoint, base_model, body) -> SampleSubmission |
 
 async def existing_sample(state, submission, token):
     record = await state.futures.get_submission(submission.request_id, submission.fingerprint, token)
-    return record.model_dump() if record is not None else None
+    return record.model_dump() if record is not None and not record.awaits_execution_claim else None

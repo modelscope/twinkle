@@ -1,5 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 import asyncio
+import os
 from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -189,6 +190,109 @@ async def test_concurrent_sample_key_conflict_checks_the_winning_receipt(sampler
         replay = await client.post('/twinkle/sample', json={'inputs': [{'input_ids': prompt}]})
         assert replay.json()['request_id'] == accepted.json()['request_id']
         assert calls == [prompt]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('fault', ['receipt_timeout', 'receipt_already_exists', 'claim_timeout'])
+async def test_redis_lost_admission_reply_recovers_exactly_one_sample(sampler_queue, monkeypatch, fault):
+    from redis.exceptions import TimeoutError as RedisTimeoutError
+
+    from twinkle_server.state.backend.base import AtomicUpdateUnconfirmedError
+    from twinkle_server.state.backend.redis_backend import RedisBackend
+
+    url = os.environ.get('TWINKLE_TEST_REDIS_URL')
+    if not url:
+        pytest.skip('TWINKLE_TEST_REDIS_URL is required for the Redis regression')
+    queue, calls = sampler_queue
+    backend = RedisBackend(url, key_prefix=f'pr427-test-{uuid4().hex}:')
+    queue.state = queue._compute_worker._state = ServerState(backend=backend)
+    set_nx, update_atomic = backend.set_nx, backend.update_atomic
+    injected = False
+
+    async def lose_receipt_reply(*args, **kwargs):
+        nonlocal injected
+        result = await set_nx(*args, **kwargs)
+        if not injected:
+            assert result
+            injected = True
+            if fault == 'receipt_timeout':
+                raise RedisTimeoutError('reply lost after SET NX committed')
+            return False  # redis-py's retransmit can observe its own original SET.
+        return result
+
+    async def lose_claim_reply(*args, **kwargs):
+        nonlocal injected
+        result = await update_atomic(*args, **kwargs)
+        if not injected and isinstance(result, dict) and result.get('execution_claim'):
+            injected = True
+            raise AtomicUpdateUnconfirmedError('reply lost after the claim committed')
+        return result
+
+    if fault == 'claim_timeout':
+        monkeypatch.setattr(backend, 'update_atomic', lose_claim_reply)
+    else:
+        monkeypatch.setattr(backend, 'set_nx', lose_receipt_reply)
+    app = build_deployment_app('Sampler', lambda app, _: _register_twinkle_sampler_routes(app, lambda: queue))
+    headers = {'x-request-id': 'lost-reply', 'Authorization': 'Bearer owner'}
+    body = {'inputs': [{'input_ids': [1]}], 'client_sample_id': str(uuid4())}
+    admissions = []
+    monkeypatch.setattr(queue._compute_worker, 'record_admission', lambda task: admissions.append(task.request_id))
+    let_engine_finish = asyncio.Event()
+    both_candidates = asyncio.Event()
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app, raise_app_exceptions=False), base_url='http://sampler', headers=headers,
+        ) as client:
+            first = await client.post('/twinkle/sample', json=body)
+            if fault == 'receipt_timeout':
+                assert first.status_code == 500 and not calls
+                claim = queue.state.try_start_submission_future
+                compute = queue.call_backend
+                engine_started = asyncio.Event()
+                contenders = 0
+
+                async def claim_after_both_arrive(*args):
+                    nonlocal contenders
+                    contenders += 1
+                    if contenders == 2:
+                        both_candidates.set()
+                    await both_candidates.wait()
+                    return await claim(*args)
+
+                async def held_compute(*args, **kwargs):
+                    engine_started.set()
+                    await let_engine_finish.wait()
+                    return await compute(*args, **kwargs)
+
+                monkeypatch.setattr(queue.state, 'try_start_submission_future', claim_after_both_arrive)
+                monkeypatch.setattr(queue, 'call_backend', held_compute)
+                retries = await asyncio.gather(*(client.post('/twinkle/sample', json=body) for _ in range(2)))
+            else:
+                retries = [first, await client.post('/twinkle/sample', json=body)]
+            assert injected
+            assert all(reply.status_code == 200 for reply in retries), [reply.text for reply in retries]
+            request_ids = {reply.json()['request_id'] for reply in retries}
+            request_id, = request_ids
+            if fault == 'receipt_timeout':
+                await asyncio.wait_for(engine_started.wait(), 3)
+                async with asyncio.timeout(3):
+                    while queue._compute_worker._detached_reserved != 1:
+                        await asyncio.sleep(0.01)
+                record = await queue.state.get_future(request_id)
+                assert contenders == 2 and record['status'] == 'running' and record['execution_finished'] is False
+                let_engine_finish.set()
+            async with asyncio.timeout(3):
+                while (record := await queue.state.get_future(request_id))['execution_finished'] is False:
+                    await asyncio.sleep(0.01)
+            assert record['status'] == 'completed' and record['replica_id'] == queue.replica_id
+            assert calls == [[1]] and admissions == [request_id]
+    finally:
+        both_candidates.set()
+        let_engine_finish.set()
+        await queue.shutdown_task_queue()
+        for key in await backend.keys('*'):
+            await backend.delete(key)
+        await backend.close()
 
 
 @pytest.mark.asyncio

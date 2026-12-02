@@ -32,6 +32,7 @@ from twinkle_server.exceptions import RequestRejectedError
 from twinkle.utils.parallel import FileLock, acquire_lock, release_lock
 from twinkle.utils.storage import is_remote_url
 from .paths import CHECKPOINT_INFO_FILENAME, ensure_inside, validate_user_path
+from .replay import reclaim_retired_versions, retire_version
 from .training_run_manager import BaseFileManager, BaseTrainingRunManager
 
 logger = get_logger()
@@ -179,7 +180,7 @@ class _CheckpointFiles:
             still_referenced = any(path.is_symlink() and path.resolve() == previous
                                    for path in self._save_dir.iterdir())
             if not still_referenced:
-                shutil.rmtree(previous, ignore_errors=True)
+                retire_version(previous)
 
         if self._live_alias is not None:
             current_version = self.checkpoint_path.resolve()
@@ -481,7 +482,11 @@ class BaseCheckpointManager(BaseFileManager, ABC):
         except BaseException:
             files.rollback()
             raise
-        files.cleanup_obsolete()
+        try:
+            files.cleanup_obsolete()
+            reclaim_retired_versions(files.checkpoint_path.parent / '.versions')
+        except OSError:
+            logger.warning('Could not reclaim a superseded checkpoint after commit', exc_info=True)
 
     def get(self, model_id: str, checkpoint_id: str) -> Any | None:
         """
@@ -597,11 +602,7 @@ class BaseCheckpointManager(BaseFileManager, ABC):
         for link in (ckpt_dir, latest):
             if link is not None and link.is_symlink() and link.resolve() == target:
                 link.unlink()
-        try:
-            shutil.rmtree(target)
-        except FileNotFoundError:
-            if target.exists():
-                raise
+        retire_version(target)
 
     def _refresh_checkpoint_pointer(self, model_id: str, checkpoint_id: str) -> None:
         # Refresh only the pointer for the deleted checkpoint's kind.
@@ -722,7 +723,7 @@ class BaseCheckpointManager(BaseFileManager, ABC):
     async def hold_adapter_uri(self, adapter_uri: str, *, physical_path: str | None = None):
         parsed = self.parse_path(adapter_uri)
         if parsed is None:
-            yield self.parse_adapter_uri(adapter_uri)[1]
+            yield self.parse_adapter_uri(adapter_uri)[1], False
             return
         path = self.get_ckpt_dir(parsed.training_run_id, parsed.checkpoint_id)
         async with AsyncExitStack() as stack:
@@ -730,7 +731,7 @@ class BaseCheckpointManager(BaseFileManager, ABC):
                 resolved = await stack.enter_async_context(hold_checkpoint_for_read(path, physical_path=physical_path))
             except FileNotFoundError as error:
                 raise RequestRejectedError(f'Checkpoint directory does not exist for {adapter_uri}') from error
-            yield str(resolved)
+            yield str(resolved), True
 
     def resolve_load_path(self, path: str, validate_exists: bool = True) -> ResolvedLoadPath:
         """Resolve a service URI to the parent/name arguments expected by model.load.

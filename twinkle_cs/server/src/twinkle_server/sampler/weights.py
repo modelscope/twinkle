@@ -71,7 +71,7 @@ async def sample_with_checkpoint(service, request, token, uri, generate, *, clie
         return await sample_with_weights(service, None, generate)
     async with hold_sampling_checkpoint(
         token, uri, client_type=client_type, physical_path=request.scope.get('state', {}).get('checkpoint_path'),
-    ) as path:
+    ) as (path, _):
         if client_type == 'tinker' and path and not await asyncio.to_thread(os.path.exists, path):
             raise RequestRejectedError(f'Adapter URI {uri} does not exist. Please check the model path.')
         sampling = sample_with_weights(service, path, generate)

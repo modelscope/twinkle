@@ -64,6 +64,7 @@ class QueuedTask:
 
     training_id: str | None = None
     checkpoint_kind: CheckpointKind | None = None
+    submission_fingerprint: str | None = None
 
     def correlation_attrs(self) -> dict[str, str]:
         fields = {

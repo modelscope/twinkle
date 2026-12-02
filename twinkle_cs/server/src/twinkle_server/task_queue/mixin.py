@@ -416,7 +416,7 @@ class TaskQueueMixin:
             submission_fingerprint=submission_fingerprint,
             track_execution=track_execution)
         if started:
-            logger.info(f'[TaskQueue] Task {request_id} started concurrently, type={task_type or "unknown"}, '
+            logger.info(f'[TaskQueue] Task {request_id} scheduled concurrently, type={task_type or "unknown"}, '
                         f'model_id={model_id}, input_tokens={input_tokens}', extra=task.log_fields('started'))
         return {'request_id': request_id, 'model_id': model_id}
 

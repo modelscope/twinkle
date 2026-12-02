@@ -106,8 +106,12 @@ async def settle_jobs(pool):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('full_checkpoint', [False, True])
-async def test_sampler_holds_selected_version_through_generation_after_reply(tmp_path, monkeypatch, full_checkpoint):
+@pytest.mark.parametrize(('full_checkpoint', 'patched', 'legacy'), [
+    (False, False, False), (True, False, False), (True, True, False), (True, False, True),
+])
+async def test_sampler_holds_selected_version_through_generation_after_reply(
+    tmp_path, monkeypatch, full_checkpoint, patched, legacy,
+):
     monkeypatch.setattr('twinkle_server.checkpoint.training_run_manager.TWINKLE_DEFAULT_SAVE_DIR', str(tmp_path))
     manager = create_checkpoint_manager('owner', client_type='twinkle')
     manager.training_run_manager._write_info('run', {'base_model': 'mock'})
@@ -119,9 +123,16 @@ async def test_sampler_holds_selected_version_through_generation_after_reply(tmp
         (directory / filename).write_text(value)
         return str(directory)
 
-    uri, public = await manager.save_sampler('run', 'step', partial(save, 'old'))
+    if legacy:
+        public = manager.get_ckpt_dir('run', 'sampler_weights/step')
+        public.parent.mkdir(parents=True)
+        await save('old', 'step', public.parent)
+        uri = manager.save('run', 'step', is_sampler=True)
+    else:
+        uri, public = await manager.save_sampler('run', 'step', partial(save, 'old'))
     old = Path(public).resolve()
-    pool, driver, _ = setup(minimum=1, maximum=1)
+    replay = old
+    pool, driver, clock = setup(minimum=0 if full_checkpoint else 1, maximum=1)
     blocked = asyncio.Event()
     acquire = storage.acquire_lock
 
@@ -133,17 +144,29 @@ async def test_sampler_holds_selected_version_through_generation_after_reply(tmp
 
     monkeypatch.setattr(storage, 'acquire_lock', observe_lock)
     wait_operation = driver.wait_operation
+    load_weights = driver.load_weights
+    loaded = []
 
     async def finish_operation(*args):
+        reading_old = not driver.finish.is_set()
         await wait_operation(*args)
-        assert (old / filename).read_text() == 'old'
+        if reading_old:
+            assert (old / filename).read_text() == 'old'
+
+    async def load(instance, path):
+        if path is not None:
+            loaded.append(Path(path, filename).read_text())
+        await load_weights(instance, path)
 
     driver.wait_operation = finish_operation
+    driver.load_weights = load
     overwrite = None
     try:
         reply = await asyncio.wait_for(pool.request(request(), checkpoint=('owner', uri)), 4)
         assert json.loads(reply['body'])['status'] == 'pending'
         assert driver.calls[-1][1]['checkpoint_path'] == str(old)
+        if full_checkpoint:
+            replay = Path(pool._actions[-1]['base_path'])
         if not full_checkpoint:
             peer = await asyncio.wait_for(pool.request(request(), checkpoint=('owner', uri)), 4)
             assert json.loads(peer['body'])['status'] == 'pending'
@@ -154,13 +177,28 @@ async def test_sampler_holds_selected_version_through_generation_after_reply(tmp
         assert (old / filename).read_text() == 'old'
         driver.finish.set()
         await asyncio.wait_for(overwrite, 4)
-        assert not old.exists()
         assert Path(public, filename).read_text() == 'new'
+        if full_checkpoint:
+            assert (replay / filename).read_text() == 'old'
+            await settle_jobs(pool)
+            if patched:
+                assert (await pool.request(request('twinkle/apply_patch')))['status'] == 200
+                await settle_jobs(pool)
+            clock.now = 30
+            await pool.sweep()
+            assert not pool._ready_instances()
+            reply = await asyncio.wait_for(pool.request(request(), checkpoint=('owner', uri)), 4)
+            assert reply['status'] == 200
+            new = Path(public).resolve(strict=True)
+            assert driver.calls[-1][1]['checkpoint_path'] == str(new)
+            assert loaded == ['old', 'old', 'new']
+        assert replay.exists() is patched
     finally:
         driver.finish.set()
         if overwrite is not None:
             await asyncio.gather(overwrite, return_exceptions=True)
         await pool.shutdown()
+    assert not replay.exists()
 
 
 @pytest.mark.asyncio

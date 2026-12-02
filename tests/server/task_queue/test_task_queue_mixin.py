@@ -772,6 +772,7 @@ async def test_tracked_sampler_failure_remains_unsettled_until_execution_exits(m
         create_pending_future = FutureManager.create_pending
         store_future_status = FutureManager.store_status
         try_start_future = FutureManager.try_start
+        try_start_submission_future = FutureManager.try_start_submission
         mark_future_execution_finished = FutureManager.mark_execution_finished
 
     queue = make_concurrent_queue(TaskQueueConfig(execution_timeout=0.05, inline_fast_path_timeout=0.2))

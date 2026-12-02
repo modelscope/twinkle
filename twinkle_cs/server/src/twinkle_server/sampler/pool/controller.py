@@ -20,6 +20,8 @@ if TYPE_CHECKING:
     from twinkle_server.lifecycle.proxy import ForwardedReply, ForwardedRequest
 
 from twinkle.protocol.headers import H_CLIENT_ID, H_REQUEST_ID, H_SAMPLE_IDEMPOTENCY_SUPPORTED, H_SESSION_ID
+from twinkle_server.checkpoint.checkpoint_manager import await_checkpoint_io
+from twinkle_server.checkpoint.replay import ReplayCheckpoint
 from twinkle_server.config.application_spec import SamplerArgs
 from twinkle_server.config.resource_options import ResourceOptions
 from twinkle_server.exceptions import RequestRejectedError, ResourceExhaustedError
@@ -60,6 +62,7 @@ class SamplerController:
         self.lifecycle = InstanceLifecycle("Sampling")
         self._actions = []
         self._base_path = None
+        self._replay_checkpoints: dict[str, ReplayCheckpoint] = {}
         self._lock = asyncio.Lock()
         self._config_lock = asyncio.Lock()
         self._guard = SamplerConcurrency()
@@ -184,6 +187,18 @@ class SamplerController:
             return
         self._actions.append(deepcopy(action))
 
+    async def _release_replay_checkpoint(self, checkpoint):
+        pending = asyncio.get_running_loop().run_in_executor(None, checkpoint.close)
+        try:
+            await await_checkpoint_io(pending)
+        except OSError:
+            logger.warning("Could not reclaim released checkpoint %s", checkpoint.path, exc_info=True)
+
+    async def _release_superseded_checkpoints(self):
+        referenced = {action.get("base_path") for action in self._actions}
+        for path in self._replay_checkpoints.keys() - referenced:
+            await self._release_replay_checkpoint(self._replay_checkpoints.pop(path))
+
     async def _release(self, instance, ticket):
         async with self._lock:
             # Unknown completion retains ownership until shutdown is confirmed.
@@ -198,12 +213,13 @@ class SamplerController:
                     replica.state = "DRAINING"
         await asyncio.gather(*(self._close(replica) for replica in replicas))
 
-    async def _mutate(self, payload=None, full_path=None):
+    async def _mutate(self, payload=None, full_path=None, *, managed_checkpoint=False):
         # Lock order: config -> state. Never wait for startup while holding config,
         # because startup also replays the committed configuration under that lock.
         seed, seed_ticket = await self._select()
         replicas = []
         ticket = uuid.uuid4().hex
+        new_checkpoint = None
         try:
             async with self._config_lock:
                 async with self._lock:
@@ -214,6 +230,12 @@ class SamplerController:
                         raise ResourceExhaustedError("No ready sampler for control update")
                     for replica in replicas:
                         replica.requests.add(ticket)
+
+                replay_checkpoint = self._replay_checkpoints.get(full_path)
+                if managed_checkpoint and full_path and replay_checkpoint is None:
+                    new_checkpoint = replay_checkpoint = ReplayCheckpoint(full_path)
+                    pending = asyncio.get_running_loop().run_in_executor(None, replay_checkpoint.acquire)
+                    await await_checkpoint_io(pending)
 
                 async def broadcast():
                     response = None
@@ -247,7 +269,12 @@ class SamplerController:
                         raise ResourceExhaustedError("Sampler changed state during control update")
                     if payload is None:
                         self._base_path = full_path
-                        self._remember({"base_path": full_path})
+                        replay_path = str(replay_checkpoint.path) if replay_checkpoint is not None else full_path
+                        self._remember({"base_path": replay_path})
+                        if new_checkpoint is not None:
+                            self._replay_checkpoints[replay_path] = new_checkpoint
+                            new_checkpoint = None
+                        await self._release_superseded_checkpoints()
                     elif payload["endpoint"] != "twinkle/unload_adapter_paths":
                         self._remember(payload)
                     return response
@@ -255,6 +282,8 @@ class SamplerController:
                     await self._fence(replicas)
                     raise
         finally:
+            if new_checkpoint is not None:
+                await self._release_replay_checkpoint(new_checkpoint)
             for replica in replicas:
                 await self._release(replica, ticket)
             await self._release(seed, seed_ticket)
@@ -274,6 +303,7 @@ class SamplerController:
             }
         control = endpoint in _CONTROL_ENDPOINTS
         selects_weights = endpoint in _SAMPLING_ENDPOINTS
+        managed_checkpoint = False
         if submission is not None and submission.request_id in self._sample_replies:
             fingerprint, reply_ready = self._sample_replies[submission.request_id]
             if fingerprint != submission.fingerprint:
@@ -301,7 +331,7 @@ class SamplerController:
                     return
                 if selects_weights and full_path != self._base_path:
                     # A missing checkpoint selects the sampler's original base weights.
-                    await self._mutate(full_path=full_path)
+                    await self._mutate(full_path=full_path, managed_checkpoint=managed_checkpoint)
                 # This background operation survives cancellation of the forwarding RPC.
                 parent = extract_context(Headers(raw=payload["headers"]))
                 with traced_operation("sampler.wait_for_replica", parent_context=parent):
@@ -340,7 +370,7 @@ class SamplerController:
                     await self._guard.run(operation, exclusive=True, queue_timeout=remaining)
 
         async def guarded():
-            nonlocal full_path
+            nonlocal full_path, managed_checkpoint
             try:
                 timeout = self.args.queue_config.queue_timeout
                 if checkpoint is None:
@@ -353,8 +383,9 @@ class SamplerController:
                 async with AsyncExitStack() as stack:
                     try:
                         async with asyncio.timeout_at(deadline):
-                            path = await stack.enter_async_context(hold_sampling_checkpoint(token, uri,
-                                                                                           client_type=client_type))
+                            path, managed_checkpoint = await stack.enter_async_context(
+                                hold_sampling_checkpoint(token, uri, client_type=client_type)
+                            )
                             payload["checkpoint_path"] = path
                             full_path = path if await asyncio.to_thread(is_full_checkpoint, path) else None
                     except TimeoutError as error:
@@ -458,3 +489,5 @@ class SamplerController:
         self._guard.close()
         await self.lifecycle.join()
         self.lifecycle.require_released(self.instances.values())
+        self._actions.clear()
+        await self._release_superseded_checkpoints()

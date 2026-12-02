@@ -507,6 +507,9 @@ class ServerState:
         """Acquire task execution atomically, without inferring ownership from reads."""
         return await self._future_mgr.try_start(request_id)
 
+    async def try_start_submission_future(self, request_id: str, fingerprint: str, replica_id: str | None) -> bool:
+        return await self._future_mgr.try_start_submission(request_id, fingerprint, replica_id)
+
     async def cancel_future(self, request_id: str) -> dict[str, Any]:
         """Best-effort cancel: drop the task iff it has not started running.
 

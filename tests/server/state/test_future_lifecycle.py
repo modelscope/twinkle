@@ -188,6 +188,21 @@ async def test_cancel_drops_pending_but_never_running():
     assert await state.cancel_future('nope') == {'cancelled': False, 'state': 'not_found'}
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize('reason', ['cancelled', 'deadline_exceeded'])
+async def test_unclaimed_sampler_receipt_settles_without_running(manager, reason):
+    deadline = time.time() + (60 if reason == 'cancelled' else -1)
+    await manager.create_pending('sample', submission_fingerprint='body', absolute_deadline=deadline,
+                                 awaiting_claim=True, execution_finished=False)
+    if reason == 'cancelled':
+        assert await manager.cancel_if_pending('sample') == 'cancelled'
+
+    assert not await manager.try_start_submission('sample', 'body', 'replica')
+    record = await manager.get('sample')
+    assert record.failure.reason_code == reason
+    assert record.replica_id is None and record.execution_finished is True
+
+
 def test_cancelled_record_maps_to_error_envelope():
     from twinkle_server.lifecycle.envelope import envelope_from_record
     rec = {
