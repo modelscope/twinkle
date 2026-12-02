@@ -15,6 +15,11 @@
 # in that env file, sourced rather than duplicated here.
 set -eu
 
+if [ "$#" -ne 0 ]; then
+    echo 'RSI no longer accepts command-line arguments. Edit rsi_grpo.py and set sandbox variables in ENV_FILE.' >&2
+    exit 1
+fi
+
 HERE=$(cd "$(dirname "$0")" && pwd)
 REPO_ROOT=$(cd "$HERE/../.." && pwd)
 cd "$REPO_ROOT"

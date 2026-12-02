@@ -15,7 +15,7 @@ logger = get_logger()
 
 # Cookbook configuration.
 FSDP_SIZE = None
-DP_SIZE = None
+DP_SIZE = 1
 EP_SIZE = None
 MODE = 'local'
 TRAIN_SAMPLES = None

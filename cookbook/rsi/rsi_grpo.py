@@ -30,6 +30,10 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
+if __name__ == '__main__' and len(sys.argv) > 1:
+    raise SystemExit('RSI no longer accepts command-line arguments. Edit the settings in rsi_grpo.py '
+                     'and set SANDBOX_TEMPLATE and SANDBOX_API_URL in the environment.')
+
 # Resolve the checkout's cookbook for both direct and module invocation.
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
