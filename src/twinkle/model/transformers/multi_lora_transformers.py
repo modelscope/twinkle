@@ -312,7 +312,7 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
         with self._adapter_context(adapter_name, disable_lora=disable_lora):
             return super().forward_only(inputs=inputs, **kwargs)
 
-    @remote_function(collect='mean')
+    @remote_function(dispatch='slice_dp', collect='mean')
     def calculate_loss(self, **kwargs):
         self._check_adapter_valid(kwargs.get('adapter_name'))
         with self._adapter_context(kwargs.get('adapter_name')):
@@ -348,7 +348,7 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
         with self._adapter_context(kwargs.get('adapter_name')):
             super().lr_step(**kwargs)
 
-    @remote_function()
+    @remote_function(dispatch='all')
     def set_loss(self, loss_cls: Union[Type[Loss], str], **kwargs):
         self._check_adapter_valid(kwargs.get('adapter_name'))
         super().set_loss(loss_cls, **kwargs)

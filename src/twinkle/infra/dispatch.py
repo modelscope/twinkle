@@ -698,22 +698,39 @@ def _raise_pending_failures(handle) -> None:
     next call (``save``, a collective) was submitted onto the doomed rank, and the driver blocked
     forever in ``ray.get`` instead of raising -- the exact silent failure this function exists to
     prevent. Settling is cheap and does not undo the de-sync: every result the caller actually
-    consumes drains the list at its read (``LazyCollect._project`` calls ``_notify_read`` too), so
-    the payloads that used to be gathered by ``sync=True`` are still never fetched here, and the
-    calls being settled are ones the next call depends on anyway.
+    consumes drains the list at its read, so the payloads that used to be gathered by ``sync=True``
+    are still never fetched here, and the calls being settled are ones the next call depends on
+    anyway.
+
+    The references are settled ONE AT A TIME, and each is collected before waiting for the next.
+    A rank that raised inside a collective strands its peers: they sit in NCCL waiting for a rank
+    that will never arrive, so their references never become ready. Asking ``ray.wait`` for all of
+    them at once therefore blocks forever on the very failure it is meant to surface -- measured on
+    the S06 unread leg: driver in ``ray.wait``, rank 0 in ``backward``, rank 1 idle after raising.
+    Collecting each reference as it settles raises the worker's exception at that point, while a
+    clean call still settles every unread reference before the next one is submitted.
     """
     import ray
 
     if not getattr(handle, '_pending_refs', None):
         return
+    # Take the list under the lock and wait outside it: the wait is unbounded and the handle's
+    # other readers (``_track_unread`` from another thread) must not queue behind it. What they
+    # appended meanwhile is written back afterwards.
     with handle._pending_lock:
-        if not handle._pending_refs:
-            return
-        ready, unread = ray.wait(
-            handle._pending_refs, num_returns=len(handle._pending_refs), timeout=None, fetch_local=False)
-        handle._pending_refs = unread
-    if ready:
-        ray.get(ready)
+        pending, handle._pending_refs = handle._pending_refs, []
+    try:
+        while pending:
+            ready, pending = ray.wait(pending, num_returns=1, timeout=None, fetch_local=False)
+            ray.get(ready)
+    except BaseException:
+        # The remaining references belong to ranks stranded by this failure (a collective whose
+        # peer raised never completes); keeping them would block every later call on the handle.
+        pending = []
+        raise
+    finally:
+        with handle._pending_lock:
+            handle._pending_refs[:0] = pending
 
 
 def _stash_value(value: Any) -> Any:

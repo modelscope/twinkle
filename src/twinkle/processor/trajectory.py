@@ -400,21 +400,40 @@ class PrivilegedView:
     :func:`encode_privileged_feature`, multi-turn rows pin every assistant turn to its sampled ids.
     The encoded rows keep each student row's identity and original response ids; the policy's own
     trajectories are never touched. ``stash=True`` publishes the rows one by one so the teacher
-    forward consumes them as references.
+    forward consumes them as references. ``require_teacher_prompt=True`` turns the pass-through into
+    a hard error (OPSD's contract: every row must carry the privileged context).
     """
 
     def __init__(self, *, template: Any):
         self.template = template
 
     @remote_function(dispatch='all', collect='first', lazy_collect=True, stash=True)
-    def __call__(self, trajs: List[Trajectory], **kwargs) -> List[Dict[str, Any]]:
+    def __call__(self, trajs: List[Trajectory], *, require_teacher_prompt: bool = False,
+                 **kwargs) -> List[Dict[str, Any]]:
         features = []
         for traj in trajs:
             teacher_prompt = ground_truth(traj, 'teacher_prompt') or traj.get('teacher_prompt')
             if not teacher_prompt:
+                if require_teacher_prompt:
+                    raise ValueError('OPSD requires a per-sample `teacher_prompt` carrying the privileged '
+                                     'context; a row in this batch has none.')
                 features.append(traj)
                 continue
-            response_ids = [int(t) for t in traj['response_token_ids']]
+            # An on-policy rollout row declares its sampled ids; an off-policy encoded dataset row
+            # carries them only in its labels, at the trainable positions.
+            # TODO: this reads the response as ``labels != -100`` alone, while the MOPD teacher
+            # projection (``model/base.py::project_response_frame``) intersects the same mask with
+            # ``completion_mask``. The two agree on every current distill path (labels are set on
+            # response positions only); they would diverge on a row whose labels also cover prompt
+            # tokens. Unify on one definition before such a row exists.
+            response_ids = traj.get('response_token_ids')
+            if response_ids is None:
+                labels = traj.get('labels')
+                if labels is None:
+                    raise ValueError('a privileged teacher view needs response_token_ids or labelled '
+                                     'response tokens to re-score.')
+                response_ids = [labels[pos] for pos in response_positions(traj)]
+            response_ids = [int(t) for t in response_ids]
             messages = list(traj.get('messages') or [])
             assistant = [i for i, message in enumerate(messages) if message.get('role') == 'assistant']
             if len(assistant) == 1:
