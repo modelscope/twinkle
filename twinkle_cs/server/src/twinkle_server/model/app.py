@@ -34,9 +34,24 @@ logger = get_logger()
 __all__ = ['ModelManagement', 'build_model_app']
 
 # Ctor kwargs consumed by the MultiLora wrappers' signatures but unknown to the
-# plain (full-parameter) model classes, where **kwargs flows into HF
-# ``from_pretrained``. Dropped when constructing a full-mode backend.
+# plain model classes, where **kwargs flows into HF ``from_pretrained``. Dropped when the class
+# being constructed is not a MultiLora wrapper.
 _LORA_ONLY_CTOR_KWARGS = ('max_loras', 'max_r', 'max_length', 'target_modules', 'lora_config')
+
+
+def _strip_lora_only_ctor_kwargs(cls: type, kw: dict[str, Any]) -> None:
+    """Drop the wrapper-only ctor kwargs when ``cls`` is not a MultiLora wrapper.
+
+    The wrappers declare ``max_loras`` in their signature; a plain class does not, and its
+    ``**kwargs`` would carry the keys into HF ``from_pretrained`` (``unexpected keyword argument
+    'max_loras'``). Read the base class before the compat mixin is composed onto it.
+    """
+    import inspect
+
+    if 'max_loras' in inspect.signature(cls.__init__).parameters:
+        return
+    for key in _LORA_ONLY_CTOR_KWARGS:
+        kw.pop(key, None)
 
 
 def _validate_model_task(kw: dict[str, Any]) -> None:
@@ -147,7 +162,9 @@ def _make_transformers_model(kw: dict[str, Any]) -> Any:
         if kw.get('task') is None:
             kw.pop('num_labels', None)
         if model_cls_spec is not None:
-            return _make_model_class(_resolve_model_cls(model_cls_spec))(**kw)
+            base = _resolve_model_cls(model_cls_spec)
+            _strip_lora_only_ctor_kwargs(base, kw)
+            return _make_model_class(base)(**kw)
         return TwinkleCompatFullTransformersModel(**kw)
     from .backends.transformers_model import (TwinkleCompatSpectralHybridTransformersModel,
                                               TwinkleCompatTransformersModel)
@@ -155,7 +172,10 @@ def _make_transformers_model(kw: dict[str, Any]) -> Any:
     if train_mode == 'hybrid':
         return TwinkleCompatSpectralHybridTransformersModel(**kw)
     if model_cls_spec is not None:
-        return _make_model_class(_resolve_model_cls(model_cls_spec))(**kw)
+        base = _resolve_model_cls(model_cls_spec)
+        # LoRA mode reaches a plain class too: a deployment names one to serve a single adapter.
+        _strip_lora_only_ctor_kwargs(base, kw)
+        return _make_model_class(base)(**kw)
     return TwinkleCompatTransformersModel(**kw)
 
 
