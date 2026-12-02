@@ -47,7 +47,7 @@ class BackendGate:
 
     async def _acquire(self, gate: asyncio.Lock) -> None:
         if self._poisoned.is_set():
-            raise BackendBusyError('This replica is waiting for a timed-out backend call to exit.')
+            raise BackendBusyError('This replica cannot accept model calls while its backend state is uncertain.')
         if not gate.locked():
             await gate.acquire()
         else:
@@ -69,17 +69,17 @@ class BackendGate:
                     acquire_task.cancel()
                     with contextlib.suppress(asyncio.CancelledError):
                         await acquire_task
-                raise BackendBusyError('This replica is waiting for a timed-out backend call to exit.')
+                raise BackendBusyError('This replica cannot accept model calls while its backend state is uncertain.')
             poison_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await poison_task
             await acquire_task
         if self._poisoned.is_set():
             gate.release()
-            raise BackendBusyError('This replica is waiting for a timed-out backend call to exit.')
+            raise BackendBusyError('This replica cannot accept model calls while its backend state is uncertain.')
 
     async def call(self, fn: Callable[..., Any], /, *args: Any, admit: bool = True,
-                   wait_on_cancel: bool = False, **kwargs: Any) -> Any:
+                   wait_on_cancel: bool = False, fence_on_error: bool = False, **kwargs: Any) -> Any:
         """Run one backend call outside the event loop.
 
         Normal model calls serialize through the admission gate. If the awaiting task
@@ -102,15 +102,18 @@ class BackendGate:
                 gate.release()
             raise
 
+        def unsafe_failure(completed):
+            error = None if completed.cancelled() else completed.exception()
+            return error is not None and (fence_on_error or isinstance(error, GetTimeoutError))
+
         if gate is not None:
 
             def release_gate(completed) -> None:
 
                 def release() -> None:
-                    if checkpoint is not None and not completed.cancelled() and isinstance(
-                        completed.exception(), GetTimeoutError
-                    ):
-                        # The thread stopped waiting, but the Ray ranks may still be executing.
+                    if checkpoint is not None and unsafe_failure(completed):
+                        # A failed apply can leave ranks on different weights. Fence before waking peers.
+                        checkpoint.backend_unsafe = True
                         self._poisoned.set()
                     else:
                         self._poisoned.clear()
@@ -127,16 +130,14 @@ class BackendGate:
             return await (asyncio.shield(execution) if wait_on_cancel else execution)
         except GetTimeoutError:
             if checkpoint is not None:
-                checkpoint.backend_unconfirmed = True
+                checkpoint.backend_unsafe = True
             raise
         except asyncio.CancelledError:
             running = not concurrent_future.cancel() and concurrent_future.running()
             if gate is not None and running:
                 self._poisoned.set()
             if checkpoint is not None:
-                checkpoint.backend_unconfirmed = running or (
-                    not concurrent_future.cancelled() and isinstance(concurrent_future.exception(), GetTimeoutError)
-                )
+                checkpoint.backend_unsafe = running or unsafe_failure(concurrent_future)
             if wait_on_cancel:
                 while not execution.done():
                     try:

@@ -90,12 +90,13 @@ class TrainingRuntime:
         async def finished(executed, unsafe):
             if unsafe:
                 self._model_unhealthy = True
+                reason = "backend_state_unknown" if task.checkpoint_kind == "restore" else "execution_timeout"
                 self._training_controller.fail_instance.remote(
                     context.instance_id,
                     FutureFailureRecord(
-                        reason_code="execution_timeout",
+                        reason_code=reason,
                         attribution="server",
-                        message="Backend execution timed out; runtime is being terminated.",
+                        message="Backend state is uncertain; runtime is being terminated.",
                     ),
                 )
             else:

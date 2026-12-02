@@ -594,7 +594,7 @@ def _register_model_twinkle_routes(app: FastAPI, self_fn: Callable[[], ModelMana
             )
             await restore_checkpoint_weights(
                 self, checkpoint_dir=checkpoint_dir, resume=False, fallback=fallback,
-                prefetch=body.load_optimizer, adapter_name=model_adapter, **kwargs)
+                load_optimizer=body.load_optimizer, adapter_name=model_adapter, **kwargs)
 
         return await run_submit(self, request, body, task_type='load', backend_call=_call,
                                 checkpoint_kind='restore' if body.name.startswith('twinkle://') else None)
@@ -612,7 +612,7 @@ def _register_model_twinkle_routes(app: FastAPI, self_fn: Callable[[], ModelMana
                                resume_only_model=body.resume_only_model, adapter_name=model_adapter)
             ret = await restore_checkpoint_weights(
                 self, checkpoint_dir=checkpoint_dir if body.name.startswith('twinkle://') else None,
-                resume=True, fallback=fallback, prefetch=not body.resume_only_model, adapter_name=model_adapter)
+                resume=True, fallback=fallback, load_optimizer=not body.resume_only_model, adapter_name=model_adapter)
             return {'result': ret}
 
         return await run_submit(

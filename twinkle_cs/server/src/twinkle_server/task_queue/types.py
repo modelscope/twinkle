@@ -19,10 +19,10 @@ CheckpointKind = Literal['training', 'sampler', 'restore']
 
 @dataclass
 class CheckpointExecution:
-    """Record when a checkpoint's backend work may still be running."""
+    """Record whether the replica can safely accept subsequent model calls."""
 
     kind: CheckpointKind | None = None
-    backend_unconfirmed: bool = False
+    backend_unsafe: bool = False
 
 
 checkpoint_execution: ContextVar[CheckpointExecution | None] = ContextVar('checkpoint_execution', default=None)

@@ -308,7 +308,7 @@ def _register_model_tinker_routes(app: FastAPI, self_fn: Callable[[], ModelManag
             )
             await restore_checkpoint_weights(
                 self, checkpoint_dir=checkpoint_dir, resume=False, fallback=fallback,
-                prefetch=body.optimizer, adapter_name=model_adapter)
+                load_optimizer=body.optimizer, adapter_name=model_adapter)
             self.get_training_state(adapter_name).grad_ready = False
             return types.LoadWeightsResponse(path=body.path, type='load_weights')
 

@@ -559,7 +559,7 @@ class MultiLoraMegatronModel(MegatronModel):
         return [(ray.get_runtime_context().get_node_id(), local.name, optimizer_name)]
 
     @remote_function(dispatch='all', collect='first', sync=True, lazy_collect=False, timeout=3600)
-    def restore_server_checkpoint(self, restore_id: str, *, resume: bool, **kwargs):
+    def restore_server_checkpoint(self, restore_id: str, *, resume: bool, load_optimizer: bool, **kwargs):
         """Apply a prefetched checkpoint in the normal rank dispatch and backend gate."""
         prepared = getattr(self, '_server_checkpoint_read', None)
         if prepared is None or prepared[0] != restore_id:
@@ -567,8 +567,8 @@ class MultiLoraMegatronModel(MegatronModel):
         _, local = prepared
         try:
             if resume:
-                return self.resume_from_checkpoint(local.name, **kwargs)
-            return self.load(local.name, load_optimizer=True, **kwargs)
+                return self.resume_from_checkpoint(local.name, resume_only_model=not load_optimizer, **kwargs)
+            return self.load(local.name, load_optimizer=load_optimizer, **kwargs)
         finally:
             local.cleanup()
             self._server_checkpoint_read = None

@@ -1,5 +1,6 @@
 """Exercise checkpoint staging, publication and peer training on one worker."""
 import asyncio
+import errno
 import threading
 from functools import partial
 from pathlib import Path
@@ -54,12 +55,12 @@ async def test_slow_training_save_allows_peer_rollout_and_step(fail_write, tmp_p
         assert allow_stage.wait(5)
         return [('rank-node', 'local-dir')]
 
-    def copy_rank(node, local_root, *, name, shared_dir):
-        assert (node, local_root) == ('rank-node', 'local-dir')
+    def copy_rank(ranks, *, name, shared_dir):
+        assert ranks == [('rank-node', 'local-dir')]
         sealed_path.set_result(Path(shared_dir) / name)
-        return write
+        return [write]
 
-    monkeypatch.setattr('twinkle_server.model.checkpoint.copy_rank_checkpoint', copy_rank)
+    monkeypatch.setattr('twinkle_server.model.checkpoint.copy_rank_checkpoints', copy_rank)
 
     service = SimpleNamespace(model=SimpleNamespace(stage_server_checkpoint=stage_server_checkpoint),
                               call_backend=gate.call)
@@ -155,7 +156,8 @@ async def test_queued_request_expires_before_active_backend_returns():
 
 
 @pytest.mark.asyncio
-async def test_slow_restore_allows_peer_training_before_apply(tmp_path, monkeypatch):
+@pytest.mark.parametrize('with_optimizer', [True, False])
+async def test_slow_restore_allows_peer_training_before_apply(tmp_path, monkeypatch, with_optimizer):
     queue = _DummyQueue()
     queue.enable_compute_worker()
     source = tmp_path / 'checkpoint'
@@ -170,15 +172,16 @@ async def test_slow_restore_allows_peer_training_before_apply(tmp_path, monkeypa
         io_started.set()
         return [('rank-node', 'local-dir', 'optimizer.safetensors')]
 
-    monkeypatch.setattr('twinkle_server.model.checkpoint.prefetch_rank_checkpoint', lambda *args, **kwargs: read)
+    monkeypatch.setattr('twinkle_server.model.checkpoint.prefetch_checkpoints', lambda *args, **kwargs: [read])
 
-    async def restore_server_checkpoint(*, restore_id, resume, adapter_name):
+    async def restore_server_checkpoint(*, restore_id, resume, load_optimizer, adapter_name):
         assert restore_ids == [restore_id]
-        assert resume and adapter_name == 'training-a'
+        assert resume and load_optimizer is with_optimizer and adapter_name == 'training-a'
         events.append('apply')
         return {'cur_step': 17}
 
-    async def call_backend(method, **kwargs):
+    async def call_backend(method, *, fence_on_error=False, **kwargs):
+        assert fence_on_error is (method is restore_server_checkpoint)
         return await method(**kwargs)
 
     async def fallback():
@@ -191,7 +194,7 @@ async def test_slow_restore_allows_peer_training_before_apply(tmp_path, monkeypa
 
     async def restore():
         return await restore_checkpoint_weights(self=service, checkpoint_dir=source, resume=True,
-                                                fallback=fallback, adapter_name='training-a')
+                                                fallback=fallback, load_optimizer=with_optimizer, adapter_name='training-a')
 
     async def train_peer():
         events.append('peer-step')
@@ -217,6 +220,34 @@ async def test_slow_restore_allows_peer_training_before_apply(tmp_path, monkeypa
         if not read.done():
             read.set_result(None)
         await queue._compute_worker.stop()
+
+
+@pytest.mark.asyncio
+async def test_weight_only_restore_can_read_shared_version_when_local_disk_is_full(tmp_path, monkeypatch):
+    from ray.exceptions import RayTaskError
+
+    source = tmp_path / 'step'
+    source.mkdir()
+    (source / 'weights').write_text('saved')
+    async def prepare(method, **kwargs):
+        return [('node', '/tmp/rank', 'optimizer_rank_0.safetensors')]
+
+    def no_space(ranks, **kwargs):
+        error = OSError(errno.ENOSPC, 'local disk full')
+        raise RayTaskError('read', 'rank traceback', error).as_instanceof_cause()
+
+    async def direct(*, fence_on_error):
+        assert fence_on_error
+        return (source / 'weights').read_text()
+
+    service = SimpleNamespace(model=SimpleNamespace(prefetch_server_checkpoint=None), call_backend=prepare)
+    monkeypatch.setattr('twinkle_server.model.checkpoint.prefetch_checkpoints', no_space)
+    token = checkpoint_execution.set(CheckpointExecution('restore'))
+    try:
+        assert await restore_checkpoint_weights(service, checkpoint_dir=source, resume=False,
+                                                fallback=direct, load_optimizer=False) == 'saved'
+    finally:
+        checkpoint_execution.reset(token)
 
 
 @pytest.mark.asyncio
@@ -255,7 +286,7 @@ async def test_checkpoint_marks_unconfirmed_only_after_backend_dispatch(apply_st
         with pytest.raises(TimeoutError):
             await task
         assert apply_entered.is_set() is apply_started
-        assert execution.backend_unconfirmed is apply_started
+        assert execution.backend_unsafe is apply_started
     finally:
         release.set()
         if peer is not None:
@@ -264,7 +295,8 @@ async def test_checkpoint_marks_unconfirmed_only_after_backend_dispatch(apply_st
 
 
 @pytest.mark.asyncio
-async def test_checkpoint_ray_wait_timeout_fences_next_backend_call():
+@pytest.mark.parametrize('partial_apply', [False, True])
+async def test_unconfirmed_ray_call_or_partial_apply_fences_next_backend_call(partial_apply):
     from ray.exceptions import GetTimeoutError
     from twinkle_server.exceptions import BackendBusyError
 
@@ -272,13 +304,18 @@ async def test_checkpoint_ray_wait_timeout_fences_next_backend_call():
     execution = CheckpointExecution()
     token = checkpoint_execution.set(execution)
 
+    state = []
     def ray_wait():
+        if partial_apply:
+            state.append('weights changed')
+            raise ValueError('optimizer load failed')
         raise GetTimeoutError('Rank reply missing')
 
     try:
-        with pytest.raises(GetTimeoutError):
-            await gate.call(ray_wait)
-        assert execution.backend_unconfirmed
+        with pytest.raises(ValueError if partial_apply else GetTimeoutError):
+            await gate.call(ray_wait, fence_on_error=partial_apply)
+        assert bool(state) == partial_apply
+        assert execution.backend_unsafe
         with pytest.raises(BackendBusyError):
             await gate.call(pytest.fail, 'New compute must not start before the replica is fenced')
     finally:
@@ -287,15 +324,16 @@ async def test_checkpoint_ray_wait_timeout_fences_next_backend_call():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(('world_size', 'fail_stage'), [(1, False), (2, False), (2, True)])
+@pytest.mark.parametrize(('world_size', 'fail_stage', 'load_optimizer'), [(1, False, True), (2, False, True),
+                                                                (2, False, False), (2, True, True)])
 async def test_ray_rank_local_checkpoint_transfer_uses_only_the_ranks_optimizer(
-    tmp_path, monkeypatch, world_size, fail_stage,
+    tmp_path, monkeypatch, world_size, fail_stage, load_optimizer,
 ):
     import ray
 
     from twinkle.infra._ray.ray_helper import RayHelper
     from twinkle.infra.dispatch import _collect_func
-    from twinkle.model.megatron.checkpoint_io import copy_rank_checkpoint, prefetch_rank_checkpoint
+    from twinkle.model.megatron.checkpoint_io import copy_rank_checkpoints, prefetch_checkpoints
     from twinkle.model.megatron.multi_lora_megatron import MultiLoraMegatronModel
 
     model = MultiLoraMegatronModel
@@ -329,7 +367,8 @@ async def test_ray_rank_local_checkpoint_transfer_uses_only_the_ranks_optimizer(
         def prefetched_files(self):
             _, directory = self._server_checkpoint_read
             try:
-                return sorted(path.name for path in Path(directory.name).iterdir())
+                root = Path(directory.name)
+                return sorted(path.name for path in root.iterdir()), (root / 'adapter_config.json').stat().st_ino
             finally:
                 directory.cleanup()
 
@@ -352,9 +391,9 @@ async def test_ray_rank_local_checkpoint_transfer_uses_only_the_ranks_optimizer(
 
             def copy_rank(*args, **kwargs):
                 launch.append(args)
-                return copy_rank_checkpoint(*args, **kwargs)
+                return copy_rank_checkpoints(*args, **kwargs)
 
-            monkeypatch.setattr('twinkle_server.model.checkpoint.copy_rank_checkpoint', copy_rank)
+            monkeypatch.setattr('twinkle_server.model.checkpoint.copy_rank_checkpoints', copy_rank)
             service = SimpleNamespace(model=model, call_backend=call_backend)
             token = checkpoint_execution.set(CheckpointExecution('training'))
             try:
@@ -370,19 +409,25 @@ async def test_ray_rank_local_checkpoint_transfer_uses_only_the_ranks_optimizer(
         staged = await asyncio.to_thread(
             collect, model.stage_server_checkpoint, [actor.stage.remote('step', 'training') for actor in ranks])
         await asyncio.wait_for(asyncio.gather(
-            *(copy_rank_checkpoint(*rank, name='step', shared_dir=str(tmp_path)) for rank in staged)), 30)
+            *copy_rank_checkpoints(staged, name='step', shared_dir=str(tmp_path))), 30)
         checkpoint = tmp_path / 'step'
         assert len(list(checkpoint.iterdir())) == 1 + 2 * world_size
+        if not load_optimizer:
+            for path in checkpoint.glob('optimizer_rank_*'):
+                path.unlink()
         prepared = await asyncio.to_thread(
             collect, model.prefetch_server_checkpoint, [actor.prefetch.remote(str(checkpoint)) for actor in ranks])
         await asyncio.wait_for(asyncio.gather(
-            *(prefetch_rank_checkpoint(*rank, shared_dir=str(checkpoint)) for rank in prepared)), 30)
+            *prefetch_checkpoints(prepared, shared_dir=str(checkpoint), load_optimizer=load_optimizer)), 30)
+        inodes = set()
         for rank, actor in enumerate(ranks):
-            assert await actor.prefetched_files.remote() == [
-                'adapter_config.json',
-                f'optimizer_rank_{rank}.safetensors',
-                f'optimizer_rank_{rank}.safetensors.json',
-            ]
+            names, inode = await actor.prefetched_files.remote()
+            expected = ['adapter_config.json']
+            if load_optimizer:
+                expected += [f'optimizer_rank_{rank}.safetensors', f'optimizer_rank_{rank}.safetensors.json']
+            assert names == expected
+            inodes.add(inode)
+        assert len(inodes) == 1
     finally:
         for actor in ranks:
             ray.kill(actor)

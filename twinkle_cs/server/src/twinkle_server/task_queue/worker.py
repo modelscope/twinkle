@@ -601,7 +601,7 @@ class ComputeWorker:
                 await self._store_task_failed(task, error, QueueState.ACTIVE.value, reason_code='execution_timeout')
                 # Probe actor liveness after a timeout so an operator learns the replica's
                 # state without waiting for a second request to also time out.
-                if self._on_backend_timeout is not None and (checkpoint is None or checkpoint.backend_unconfirmed):
+                if self._on_backend_timeout is not None and (checkpoint is None or checkpoint.backend_unsafe):
                     try:
                         await self._on_backend_timeout()
                     except Exception as exc:
@@ -659,8 +659,9 @@ class ComputeWorker:
                 if executed:
                     self._record_execution_time(task, exec_time)
                 self._record_tasks_total(task, task_status)
-                unsafe = executed and task_status in ('timeout', 'cancelled') and (
-                    checkpoint is None or checkpoint.backend_unconfirmed)
+                unsafe = executed and (
+                    checkpoint.backend_unsafe if checkpoint is not None else task_status in ('timeout', 'cancelled')
+                )
                 await self.finish_task(task, executed, unsafe, finished_at)
 
     async def _try_run_one(self) -> bool:
