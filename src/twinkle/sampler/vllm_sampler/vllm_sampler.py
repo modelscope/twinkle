@@ -45,8 +45,11 @@ def _load_vllm_image(entry: Any) -> Any:
     """Decode one image entry to a PIL image, the canonical ``multi_modal_data['image']`` form.
 
     A raw ``bytes`` payload is not something the HF image processor's ``fetch_images`` accepts either, so an
-    image is loaded all the way to PIL rather than merely unwrapped. Templates with their own image resizing
-    can prepare the image using the same settings as the training prompt. Loaded images pass through here.
+    image is loaded all the way to PIL rather than merely unwrapped. This reuses twinkle's ``load_image`` --
+    the SAME loader the template's ``preprocess_image`` runs -- so the engine conditions generation on exactly
+    the RGB pixels the template encoded the prompt's ``<image>`` pad count from, keeping vLLM's re-expanded
+    vision grid identical to the one frozen into ``input_ids``. A non-str/bytes entry (an already-loaded PIL
+    image) passes through. Video is not a single image, so it only needs :func:`_unwrap_mm_ref`.
     """
     from twinkle.utils.vision_tools import load_image
     unwrapped = _unwrap_mm_ref(entry)
@@ -181,17 +184,15 @@ class vLLMSampler(Sampler, CheckpointEngineMixin, VLLMDeltaSamplerMixin):
     def apply_patch(self, patch_cls: Union[Patch, Type[Patch], str], **kwargs) -> None:
         apply_patch(self, patch_cls, **kwargs)
 
-    def _extract_multi_modal_data(self, feat: Any) -> Optional[Dict[str, Any]]:
+    @staticmethod
+    def _extract_multi_modal_data(feat: Any) -> Optional[Dict[str, Any]]:
         """Convert a canonical media bundle (or a legacy feature) to vLLM's request shape."""
         media = feat if isinstance(feat, MediaBundle) else MediaBundle.from_sources(feat)
         result = {}
         if media.images:
-            prepare = getattr(self.template, '_prepare_image_for_vllm', _load_vllm_image)
-            result['image'] = [prepare(item) for item in media.images]
+            result['image'] = [_load_vllm_image(item) for item in media.images]
         if media.videos:
-            prepare = getattr(self.template, '_prepare_video_for_vllm', None)
-            videos = [_unwrap_mm_ref(item) for item in media.videos]
-            result['video'] = [prepare(item) for item in videos] if prepare is not None else videos
+            result['video'] = [_unwrap_mm_ref(item) for item in media.videos]
         if media.audios:
             result['audio'] = [_unwrap_mm_ref(item) for item in media.audios]
         return result or None
