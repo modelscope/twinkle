@@ -791,13 +791,12 @@ class MultiLora:
             return name, parameter
 
     @contextmanager
-    def save_hf_key_context(self, adapter_name):
+    def hf_lora_key_context(self, adapter_name):
         """Temporarily mask LoraParallelLinear modules not in target_modules.
 
-        The bridge uses ``isinstance(module, LoraParallelLinear)`` to detect LoRA
-        layers during export.  For MultiLora every linear is pre-wrapped in
-        LoraParallelLinear (pre-allocated slots), but only a subset defined by
-        ``target_modules`` should actually be exported.
+        The bridge checks ``isinstance(module, LoraParallelLinear)`` in both
+        directions. Each physical slot pre-wraps all supported layers, while
+        each tenant checkpoint contains only its selected ``target_modules``.
 
         Because the bridge yields HF-format keys while ``target_modules`` uses
         Megatron-format names, post-hoc key matching in ``save_lora_converter``
@@ -845,7 +844,7 @@ class MultiLora:
         # Skip weights belonging to OTHER adapters
         if re.search(r'\.lora_\w+\.\w+\.', name) and not re.search(rf'\.lora_\w+\.{adapter_name}\.', name):
             return None
-        # target_modules filtering is handled by save_hf_key_context (class
+        # target_modules filtering is handled by hf_lora_key_context (class
         # patching makes the bridge skip non-target modules entirely), so we
         # only check the adapter-name / weight pattern here.
         if re.search(rf'\.lora_\w+\.({adapter_name}|weight)', name):

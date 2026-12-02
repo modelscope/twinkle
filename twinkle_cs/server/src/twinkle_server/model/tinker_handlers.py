@@ -9,6 +9,7 @@ via FastAPI Depends to obtain the ModelManagement instance at request time.
 """
 from __future__ import annotations
 
+import os
 from collections.abc import Callable
 from fastapi import Depends, FastAPI, Request
 from functools import partial
@@ -24,6 +25,7 @@ from twinkle_server.lifecycle.submit import submit_training_task
 from twinkle_server.validation import assert_sampler_weights_supported
 from twinkle_server.validation.tinker_loss import validate_tinker_loss
 from twinkle.utils.logger import get_logger
+from .checkpoint import restore_checkpoint_weights, save_checkpoint_weights
 
 logger = get_logger()
 
@@ -211,8 +213,8 @@ def _register_model_tinker_routes(app: FastAPI, self_fn: Callable[[], ModelManag
             self.assert_resource_exists(adapter_name)
             checkpoint_manager = create_checkpoint_manager(token, client_type='tinker')
             save_weights = partial(
-                self.call_backend,
-                self.model.save,
+                save_checkpoint_weights,
+                self,
                 adapter_name=self.resolve_model_adapter_name(adapter_name),
                 save_optimizer=True)
             tinker_path, _ = await checkpoint_manager.save_training(body.model_id, body.path, save_weights)
@@ -225,7 +227,8 @@ def _register_model_tinker_routes(app: FastAPI, self_fn: Callable[[], ModelManag
             seq_id=body.seq_id,
             stream='tinker::save_weights',
             token=token,
-            task_type='save_weights')
+            task_type='save_weights',
+            checkpoint_kind='training')
 
     @app.post('/tinker/save_weights_for_sampler')
     async def save_weights_for_sampler(
@@ -243,8 +246,8 @@ def _register_model_tinker_routes(app: FastAPI, self_fn: Callable[[], ModelManag
             checkpoint_manager = create_checkpoint_manager(token, client_type='tinker')
 
             save_weights = partial(
-                self.call_backend,
-                self.model.save,
+                save_checkpoint_weights,
+                self,
                 adapter_name=self.resolve_model_adapter_name(adapter_name),
                 save_optimizer=False)
 
@@ -271,7 +274,8 @@ def _register_model_tinker_routes(app: FastAPI, self_fn: Callable[[], ModelManag
             seq_id=body.seq_id,
             stream='tinker::save_weights_for_sampler',
             token=token,
-            task_type='save_weights_for_sampler')
+            task_type='save_weights_for_sampler',
+            checkpoint_kind='sampler')
 
     @app.post('/tinker/load_weights')
     async def load_weights(
@@ -291,12 +295,20 @@ def _register_model_tinker_routes(app: FastAPI, self_fn: Callable[[], ModelManag
             # backend actor. The backend receives an already-resolved location.
             checkpoint_manager = create_checkpoint_manager(token, client_type='tinker')
             resolved = checkpoint_manager.resolve_load_path(body.path)
-            await self.call_backend(
+            model_adapter = self.resolve_model_adapter_name(adapter_name)
+            fallback = partial(
+                self.call_backend,
                 self.model.tinker_load,
                 checkpoint_name=resolved.checkpoint_name,
                 output_dir=resolved.checkpoint_dir if resolved.is_twinkle_path else None,
                 load_optimizer=body.optimizer,
-                adapter_name=self.resolve_model_adapter_name(adapter_name))
+                adapter_name=model_adapter)
+            if body.optimizer and resolved.is_twinkle_path:
+                await restore_checkpoint_weights(
+                    self, checkpoint_dir=os.path.join(resolved.checkpoint_dir, resolved.checkpoint_name),
+                    resume=False, fallback=fallback, adapter_name=model_adapter)
+            else:
+                await fallback()
             self.get_training_state(adapter_name).grad_ready = False
             return types.LoadWeightsResponse(path=body.path, type='load_weights')
 
@@ -307,4 +319,5 @@ def _register_model_tinker_routes(app: FastAPI, self_fn: Callable[[], ModelManag
             seq_id=body.seq_id,
             stream='tinker::load_weights',
             token=token,
-            task_type='load_weights')
+            task_type='load_weights',
+            checkpoint_kind='restore' if body.optimizer and body.path.startswith('twinkle://') else None)

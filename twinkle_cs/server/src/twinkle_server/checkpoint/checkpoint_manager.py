@@ -5,9 +5,8 @@ Handlers bind backend arguments and construct protocol responses. This manager
 owns names, token-scoped paths, metadata and sampler publication. Concrete
 managers adapt stored metadata to their Tinker or Twinkle response models.
 
-Training saves record metadata after the backend returns. Sampler saves stage
-weights, publish a version link, commit run metadata, then remove obsolete
-weights; failures before the commit restore the previous public path.
+Both checkpoint kinds stage files before publishing a version link and
+committing the run metadata. Sampler saves also support an ephemeral alias.
 """
 from __future__ import annotations
 
@@ -70,8 +69,8 @@ def _remove_checkpoint_path(path: Path) -> None:
         shutil.rmtree(path)
 
 
-class _SamplerCheckpointFiles:
-    """Filesystem publication and rollback for one sampler save.
+class _CheckpointFiles:
+    """Filesystem publication and rollback for one save.
 
     The public checkpoint path is a link to an immutable physical version.
     Keep its previous target until the caller commits the run metadata. A
@@ -368,22 +367,7 @@ class BaseCheckpointManager(BaseFileManager, ABC):
 
     async def save_training(self, model_id: str, name: str | None,
                             save_weights: _CheckpointWeightSaver) -> tuple[str, str | None]:
-        """Write training weights before recording a successful checkpoint.
-
-        The backend retains ownership of training files and optimizer state.
-        Unlike sampler publication, this does not roll back backend file writes.
-        Return its result unchanged for the Twinkle save response.
-        """
-        checkpoint_name = self.get_ckpt_name(name)
-        save_dir = await asyncio.to_thread(self.get_save_dir, model_id)
-        perf = os.environ.get('TWINKLE_PERF') == '1'
-        t0 = time.perf_counter() if perf else 0.0
-        checkpoint_dir = await save_weights(name=checkpoint_name, output_dir=save_dir)
-        if perf:
-            logger.info('[server][perf] weight-save total %.3fs model=%s ckpt=%s',
-                        time.perf_counter() - t0, model_id, checkpoint_name)
-        uri = await _commit_in_thread(self.save, model_id, checkpoint_name)
-        return uri, checkpoint_dir
+        return await self._save_transaction(model_id, self.get_ckpt_name(name), save_weights, is_sampler=False)
 
     async def save_sampler(self, model_id: str, name: str | None,
                            save_weights: _CheckpointWeightSaver) -> tuple[str, str]:
@@ -397,11 +381,14 @@ class BaseCheckpointManager(BaseFileManager, ABC):
         explicit_name = self.get_ckpt_name(name) if name else None
         if explicit_name == 'latest':
             raise RequestRejectedError('Checkpoint name "latest" is reserved for unnamed sampler saves.')
+        return await self._save_transaction(model_id, explicit_name or 'latest', save_weights, is_sampler=True)
+
+    async def _save_transaction(self, model_id: str, name: str, save_weights: _CheckpointWeightSaver,
+                                *, is_sampler: bool) -> tuple[str, str | None]:
         version_id = uuid.uuid4().hex
-        checkpoint_name = explicit_name or 'latest'
-        uri_name = explicit_name or f'live_{version_id}'
-        live_alias_name = None if explicit_name else uri_name
-        save_dir = Path(self.get_save_dir(model_id, is_sampler=True))
+        live_alias_name = f'live_{version_id}' if is_sampler and name == 'latest' else None
+        uri_name = live_alias_name or name
+        save_dir = Path(await asyncio.to_thread(self.get_save_dir, model_id, is_sampler=is_sampler))
         save_dir.mkdir(parents=True, exist_ok=True)
         lock = FileLock(str(save_dir / '.save.lock'))
         # Use the shared helpers; blocking acquisition would stall async saves.
@@ -410,36 +397,39 @@ class BaseCheckpointManager(BaseFileManager, ABC):
         try:
             staging = tempfile.TemporaryDirectory(prefix='.pending-', dir=save_dir, ignore_cleanup_errors=True)
             try:
-                files = _SamplerCheckpointFiles(
+                files = _CheckpointFiles(
                     save_dir=save_dir,
                     staging_dir=Path(staging.name),
-                    name=checkpoint_name,
+                    name=name,
                     version_id=version_id,
                     live_alias_name=live_alias_name)
                 perf = os.environ.get('TWINKLE_PERF') == '1'
                 t0 = time.perf_counter() if perf else 0.0
-                await save_weights(name=checkpoint_name, output_dir=staging.name)
+                backend_path = await save_weights(name=name, output_dir=staging.name)
                 if perf:
-                    logger.info('[server][perf] weight-save total %.3fs model=%s ckpt=%s sampler=true',
-                                time.perf_counter() - t0, model_id, checkpoint_name)
+                    logger.info('[server][perf] weight-save total %.3fs model=%s ckpt=%s sampler=%s',
+                                time.perf_counter() - t0, model_id, name, is_sampler)
 
-                await _commit_in_thread(self._commit_sampler, files, model_id, uri_name)
+                await _commit_in_thread(self._commit_checkpoint, files, model_id, uri_name, is_sampler)
             finally:
                 await _commit_in_thread(staging.cleanup)
         finally:
             release_lock(lock)
-        uri = f'{self.path_prefix}{model_id}/sampler_weights/{uri_name}'
-        return uri, files.checkpoint_path.as_posix()
+        directory = files.checkpoint_path.as_posix() if is_sampler or backend_path is not None else None
+        weights_type = 'sampler_weights' if is_sampler else 'weights'
+        return f'{self.path_prefix}{model_id}/{weights_type}/{uri_name}', directory
 
-    def _commit_sampler(self, files: _SamplerCheckpointFiles, model_id: str, uri_name: str) -> None:
+    def _commit_checkpoint(self, files: _CheckpointFiles, model_id: str, uri_name: str, is_sampler: bool) -> None:
         try:
             if not files.staged_checkpoint.is_dir():
-                raise RuntimeError('Backend did not materialize the sampler checkpoint.')
+                kind = 'sampler' if is_sampler else 'training'
+                raise RuntimeError(f'Backend did not materialize the {kind} checkpoint.')
             metadata = self._build_checkpoint_metadata(
-                model_id=model_id, name=uri_name, checkpoint_path=files.staged_checkpoint, is_sampler=True)
+                model_id=model_id, name=uri_name, checkpoint_path=files.staged_checkpoint, is_sampler=is_sampler)
             files.publish(metadata)
             # Keep the backup until the run metadata commits.
-            self.training_run_manager.update(model_id, {'last_sampler_checkpoint': metadata})
+            field = 'last_sampler_checkpoint' if is_sampler else 'last_checkpoint'
+            self.training_run_manager.update(model_id, {field: metadata})
         except BaseException:
             files.rollback()
             raise

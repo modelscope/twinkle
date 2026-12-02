@@ -9,26 +9,6 @@ from twinkle_server.exceptions import RequestRejectedError
 from twinkle_server.task_queue.worker import ComputeWorker, _exception_summary
 
 
-@pytest.fixture(autouse=True)
-def _dummy_queue_admission_reconcile_set(monkeypatch):
-    """Mirror the host protocol added by ce049f27 ("Fix server warmup, training
-    admission, and GPU tracing", #423): ``_init_task_queue`` now creates
-    ``_submitting_request_ids`` and the serial ``_schedule_task`` path add/discards
-    the request id around the future write so the training controller can reconcile
-    its admission ticket. ``_DummyQueue`` hand-rolls the host state instead of
-    calling ``_init_task_queue``, so complete its construction with the same
-    per-instance set; without it every serial submission raises AttributeError
-    before the cancellation/terminal-state semantics under test are reached.
-    """
-    original_init = _DummyQueue.__init__
-
-    def __init__(self):
-        original_init(self)
-        self._submitting_request_ids = set()
-
-    monkeypatch.setattr(_DummyQueue, '__init__', __init__)
-
-
 def test_exception_summary_prefers_the_wrapped_cause():
     from ray.exceptions import RayTaskError
 

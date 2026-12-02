@@ -7,11 +7,31 @@ queue state enums live in twinkle.protocol.types and are shared by SDK/server.
 from __future__ import annotations
 import asyncio
 from collections.abc import Callable, Coroutine
+from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 
 from twinkle_server.telemetry.correlation import BASE_MODEL, TASK_ID, TENANT_FINGERPRINT, TRAINING_ID
 from twinkle_server.telemetry.tracing import get_trace_id
+
+CheckpointKind = Literal['training', 'sampler', 'restore']
+
+
+@dataclass
+class CheckpointExecution:
+    """Hold the adapter's turn across I/O without holding the replica's compute turn."""
+    io_started: asyncio.Future
+    applying: bool = False
+
+    def start_io(self) -> None:
+        self.io_started.set_result(None)
+
+    @property
+    def backend_active(self) -> bool:
+        return not self.io_started.done() or self.applying
+
+
+checkpoint_execution: ContextVar[CheckpointExecution | None] = ContextVar('checkpoint_execution', default=None)
 
 
 @dataclass
@@ -49,6 +69,7 @@ class QueuedTask:
     base_model: str | None = None
 
     training_id: str | None = None
+    checkpoint_kind: CheckpointKind | None = None
 
     def correlation_attrs(self) -> dict[str, str]:
         fields = {

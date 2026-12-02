@@ -47,6 +47,7 @@ class _DummyQueue(TaskQueueMixin):
         self._rate_limiter = _AllowingRateLimiter()
         self._task_metrics = None
         self._deployment_name = 'test'
+        self._submitting_request_ids = set()
 
     def enable_compute_worker(self):
         self._compute_worker = ComputeWorker(

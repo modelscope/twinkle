@@ -27,6 +27,7 @@ from twinkle.protocol.types.model import (
     TrainingRequest,
 )
 from twinkle_server.middleware.auth import get_session_id_from_request
+from twinkle_server.task_queue.types import CheckpointKind
 from twinkle_server.validation import assert_request_supported
 
 if TYPE_CHECKING:
@@ -154,6 +155,7 @@ async def run_submit(
     metrics: Callable[[Any, Any], dict[str, Any]] | None = None,
     assert_resource: bool = True,
     capability: str | None = None,
+    checkpoint_kind: CheckpointKind | None = None,
 ) -> TaskEnvelope:
     """The common Submit_Endpoint judgment sequence, called by every queued
     twinkle-native handler instead of being repeated in each.
@@ -197,6 +199,8 @@ async def run_submit(
     assert_request_supported(self, body, capability=capability)
 
     schedule_kwargs = metrics(self, body) if metrics is not None else {}
+    if checkpoint_kind is not None:
+        schedule_kwargs['checkpoint_kind'] = checkpoint_kind
 
     async def _task():
         if assert_resource:

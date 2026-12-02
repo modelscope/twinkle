@@ -12,6 +12,7 @@ obtain the ModelManagement instance at request time.
 from __future__ import annotations
 
 import asyncio
+import os
 import torch
 from collections.abc import Callable
 from fastapi import Depends, FastAPI, HTTPException, Request
@@ -30,6 +31,7 @@ from twinkle_server.model.data_plane_inputs import (data_plane_request_shape, me
                                                     resolve_data_plane_model_inputs, select_output_rows)
 from twinkle_server.validation import BackendCapability, assert_sampler_weights_supported
 from twinkle.utils.logger import get_logger
+from .checkpoint import restore_checkpoint_weights, save_checkpoint_weights
 
 logger = get_logger()
 
@@ -555,8 +557,8 @@ def _register_model_twinkle_routes(app: FastAPI, self_fn: Callable[[], ModelMana
         async def _call(self, body, adapter_name, token):
             checkpoint_manager = create_checkpoint_manager(token, client_type='twinkle')
             save_weights = partial(
-                self.call_backend,
-                self.model.save,
+                save_checkpoint_weights,
+                self,
                 adapter_name=self.resolve_model_adapter_name(adapter_name),
                 save_optimizer=body.save_optimizer,
                 **backend_kwargs(body))
@@ -566,7 +568,8 @@ def _register_model_twinkle_routes(app: FastAPI, self_fn: Callable[[], ModelMana
 
         if body.is_sampler:
             assert_sampler_weights_supported(self)
-        return await run_submit(self, request, body, task_type='save', backend_call=_call)
+        return await run_submit(self, request, body, task_type='save', backend_call=_call,
+                                checkpoint_kind='sampler' if body.is_sampler else 'training')
 
     @app.post('/twinkle/load', response_model=types.TaskEnvelope)
     async def load(request: Request, body: types.LoadRequest,
@@ -575,16 +578,27 @@ def _register_model_twinkle_routes(app: FastAPI, self_fn: Callable[[], ModelMana
         async def _call(self, body, adapter_name, token):
             checkpoint_manager = create_checkpoint_manager(token, client_type='twinkle')
             resolved = checkpoint_manager.resolve_load_path(body.name)
-            await self.call_backend(
+            model_adapter = self.resolve_model_adapter_name(adapter_name)
+            kwargs = backend_kwargs(body)
+            fallback = partial(
+                self.call_backend,
                 self.model.load,
                 name=resolved.checkpoint_name,
                 output_dir=resolved.checkpoint_dir,
-                adapter_name=self.resolve_model_adapter_name(adapter_name),
+                adapter_name=model_adapter,
                 load_optimizer=body.load_optimizer,
                 token=token,
-                **backend_kwargs(body))
+                **kwargs)
+            if body.load_optimizer and resolved.is_twinkle_path:
+                await restore_checkpoint_weights(
+                    self, checkpoint_dir=os.path.join(resolved.checkpoint_dir, resolved.checkpoint_name),
+                    resume=False, fallback=fallback, adapter_name=model_adapter, **kwargs)
+            else:
+                await fallback()
 
-        return await run_submit(self, request, body, task_type='load', backend_call=_call)
+        return await run_submit(self, request, body, task_type='load', backend_call=_call,
+                                checkpoint_kind='restore' if body.load_optimizer and body.name.startswith('twinkle://')
+                                else None)
 
     @app.post('/twinkle/resume_from_checkpoint', response_model=types.TaskEnvelope)
     async def resume_from_checkpoint(
@@ -594,14 +608,16 @@ def _register_model_twinkle_routes(app: FastAPI, self_fn: Callable[[], ModelMana
         async def _call(self, body, adapter_name, token):
             checkpoint_manager = create_checkpoint_manager(token, client_type='twinkle')
             checkpoint_dir = checkpoint_manager.resolve_checkpoint_dir(body.name)
-            ret = await self.call_backend(
-                self.model.resume_from_checkpoint,
-                checkpoint_dir,
-                resume_only_model=body.resume_only_model,
-                adapter_name=self.resolve_model_adapter_name(adapter_name))
+            model_adapter = self.resolve_model_adapter_name(adapter_name)
+            fallback = partial(self.call_backend, self.model.resume_from_checkpoint, checkpoint_dir,
+                               resume_only_model=body.resume_only_model, adapter_name=model_adapter)
+            ret = await restore_checkpoint_weights(
+                self, checkpoint_dir=checkpoint_dir, resume=True, fallback=fallback, adapter_name=model_adapter)
             return {'result': ret}
 
-        return await run_submit(self, request, body, task_type='resume', backend_call=_call)
+        return await run_submit(
+            self, request, body, task_type='resume', backend_call=_call,
+            checkpoint_kind='restore' if not body.resume_only_model and body.name.startswith('twinkle://') else None)
 
     # ------------------------------------------------------------------ #
     # Adapter lifecycle (create / drop the adapter itself: no resource assert)

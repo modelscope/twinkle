@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 from fastapi import FastAPI
 from starlette.requests import Request
@@ -569,7 +571,13 @@ async def test_hybrid_sampler_save_is_rejected_before_enqueue(monkeypatch, tmp_p
     service = _SchedulingManagement()
     service.train_mode = 'hybrid'
     saved = []
-    service.save = lambda name, output_dir, **kwargs: saved.append(name) or str(tmp_path / name)
+    def save(name, output_dir, **kwargs):
+        saved.append(name)
+        directory = Path(output_dir) / name
+        directory.mkdir()
+        return str(directory)
+
+    service.save = save
     app = FastAPI()
     _register_model_twinkle_routes(app, lambda: service)
     endpoint = next(r.endpoint for r in app.routes if getattr(r, 'path', '') == '/twinkle/save')

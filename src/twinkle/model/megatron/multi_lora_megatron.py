@@ -4,6 +4,8 @@ import numpy as np
 import os
 import random
 import re
+import shutil
+import tempfile
 import torch
 import torch.distributed as dist
 import torch.nn as nn
@@ -28,6 +30,7 @@ from twinkle.utils.safetensors import load_state_dict, save_state_dict
 from ..base import ModelLoaderProtocol
 from ..multi_lora import MultiLora, MultiLoraTaskHeadSlots
 from ..tasks import get_task_spec_obj
+from .checkpoint_io import copy_rank_checkpoint, prefetch_rank_checkpoint
 from .utils._mindspeed_runtime import ensure_mindspeed_adaptor_patched, finalize_megatron_npu_patches
 from .megatron import MegatronModel
 from .mtp.mtp import MtpTrainingState
@@ -492,7 +495,7 @@ class MultiLoraMegatronModel(MegatronModel):
             lora_converter = partial(self.multi_adapter.save_lora_converter, adapter_name=real_adapter_name)
             # Mask non-target LoraParallelLinear modules so the bridge skips them,
             # avoiding Megatron-vs-HF key format mismatch in save_lora_converter.
-            with self.multi_adapter.save_hf_key_context(real_adapter_name):
+            with self.multi_adapter.hf_lora_key_context(real_adapter_name):
                 if save_format == 'hf':
                     self._save_hf_format(checkpoint_dir, real_adapter_name, lora_converter=lora_converter)
                 else:
@@ -525,6 +528,47 @@ class MultiLoraMegatronModel(MegatronModel):
 
             return checkpoint_dir
 
+    @remote_function(dispatch='all', sync=True, lazy_collect=False, timeout=3600)
+    def stage_server_checkpoint(self, name: str, output_dir: str, **kwargs):
+        """Capture files on each rank before returning receipts for shared writes."""
+        # Put the scratch under /tmp even when TMPDIR points at shared storage.
+        local_dir = tempfile.mkdtemp(prefix='twinkle-checkpoint-', dir='/tmp')
+        try:
+            os.mkdir(os.path.join(local_dir, name))
+            self.save(name, local_dir, **kwargs)
+            # The save's final barrier makes the snapshot consistent across ranks.
+            # Its Ray results contain only refs, never checkpoint tensor contents.
+            return {'write': copy_rank_checkpoint(local_dir, name, output_dir)}
+        except BaseException:
+            shutil.rmtree(local_dir)
+            raise
+
+    @remote_function(dispatch='all', sync=True, lazy_collect=False, timeout=3600)
+    def prefetch_server_checkpoint(self, checkpoint_dir: str, restore_id: str):
+        """Start each rank's local copy and return immediately to the compute queue."""
+        previous = getattr(self, '_server_checkpoint_read', None)
+        if previous is not None:
+            previous[1].cleanup()
+        local = tempfile.TemporaryDirectory(prefix='twinkle-checkpoint-read-', dir='/tmp')
+        self._server_checkpoint_read = (restore_id, local)
+        optimizer_name = os.path.basename(self._rank_local_optimizer_path(checkpoint_dir))
+        return {'read': prefetch_rank_checkpoint(checkpoint_dir, local.name, optimizer_name)}
+
+    @remote_function(dispatch='all', collect='first', sync=True, lazy_collect=False, timeout=3600)
+    def restore_server_checkpoint(self, restore_id: str, *, resume: bool, **kwargs):
+        """Apply a prefetched checkpoint in the normal rank dispatch and backend gate."""
+        prepared = getattr(self, '_server_checkpoint_read', None)
+        if prepared is None or prepared[0] != restore_id:
+            raise RuntimeError('Rank-local checkpoint read does not match the requested restore.')
+        _, local = prepared
+        try:
+            if resume:
+                return self.resume_from_checkpoint(local.name, **kwargs)
+            return self.load(local.name, load_optimizer=True, **kwargs)
+        finally:
+            local.cleanup()
+            self._server_checkpoint_read = None
+
     @remote_function(dispatch='all')
     def load(self, name: str, output_dir: Optional[str] = None, **kwargs):
         load_optimizer = kwargs.pop('load_optimizer', False)
@@ -538,7 +582,11 @@ class MultiLoraMegatronModel(MegatronModel):
         else:
             checkpoint_dir = os.path.join(output_dir, name)
         bridge = self.strategy.bridge
-        with self.multi_adapter.save_context(adapter_name) as real_adapter_name, _seq_cls_head_lora_load_gate(bridge):
+        with (
+            self.multi_adapter.save_context(adapter_name) as real_adapter_name,
+            self.multi_adapter.hf_lora_key_context(real_adapter_name),
+            _seq_cls_head_lora_load_gate(bridge),
+        ):
             model = self.strategy.unwrap_model(self.model)
             bridge.load_weights(
                 model,
