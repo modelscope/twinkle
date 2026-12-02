@@ -36,7 +36,6 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence
 from twinkle import remote_class, remote_function
 from twinkle.data_format import user_data_get
 from twinkle.utils import get_logger
-from twinkle_agentic.async_rl.component_state_codec import decode_component_state, encode_component_state
 from twinkle_agentic.rollout.multi_turn import EpisodeError, RolloutStatus
 from twinkle.utils.probe import append_probe
 
@@ -601,7 +600,8 @@ class StreamingDriver:
         Only original query rows are persisted. Rollout trajectories, environment state and tool
         results deliberately stay outside this state: after a crash every saved query is replayed
         from its opening turn. This keeps the checkpoint independent of environment implementations
-        and avoids a second event journal beside the model checkpoint.
+        and avoids a second event journal beside the model checkpoint. A plain dict, tensors
+        included: the checkpoint write moves them into ``component_states.safetensors``.
         """
         with self._lock:
             groups = self._snapshot_groups()
@@ -625,7 +625,7 @@ class StreamingDriver:
                     for group in groups
                 ],
             }
-            return encode_component_state(state)
+            return state
 
     @staticmethod
     def _live_for_groups(groups: Sequence[_Group]) -> int:
@@ -661,7 +661,6 @@ class StreamingDriver:
         """
         if state is None:
             return
-        state = decode_component_state(state)
         if state.get('format') != 'twinkle.streaming-driver.v1':
             raise ValueError('unsupported StreamingDriver component state')
         queries = list(state.get('queries') or ())

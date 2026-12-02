@@ -53,6 +53,13 @@ def _cp_forward(rank, world_size, init_file, record):
         bound = MaxLogitsTracker.consume()
         record['bound'] = None if bound is None else float(bound)
         if record.get('check_warning'):
+            # ``consume()`` above DRAINS the tracker, and ``MuonClip.step`` consumes it again.
+            # Stepping here would see no measurement and warn for a reason the contract does not
+            # cover. Run the CP forward once more so the step is judged on a freshly recorded
+            # bound -- which is exactly the path this test claims to exercise.
+            zigzag_ring_flash_attn_varlen_func(
+                q, k, v, cu_seqlens=cu, max_seqlen=32, softmax_scale=0.5, causal=True,
+                group=dist.group.WORLD, backend='flash_attention_2')
             param = torch.nn.Parameter(torch.randn(4, 4, device=device))
             param.grad = torch.randn(4, 4, device=device)
             opt = MuonClip([{'params': [param], 'is_qk': True}], lr=1e-4)

@@ -230,12 +230,22 @@ class MultiLora:
         return len([_lora for _lora in self.loras if _lora.tenant_adapter_name is None])
 
     def reset_adapter_status(self):
-        """Force lora_0 require_grad, disable others"""
+        """Make lora_0 the active slot while keeping every preallocated slot trainable.
+
+        ``set_adapter`` follows PEFT's single-adapter semantics and freezes every sibling, but
+        DDP/FSDP registered all slots at wrap time, so the all-trainable mask has to be restored
+        after it -- the same contract ``activate_adapter`` honours. This path calls PEFT directly
+        rather than going through ``activate_adapter``, so it must restore the mask itself;
+        otherwise the model is left with frozen siblings from construction onwards, and entering
+        the initial tenant's context does not repair it (no switch happens, so the ``switched``
+        gate there is False).
+        """
         if isinstance(self.module, list):
             for _module in self.module:
                 _module.set_adapter('lora_0')
         else:
             self.module.set_adapter('lora_0')
+        self.enable_slot_gradients()
 
     def _named_slot_parameters(self, module):
         """Identify owned adapter parameters through their actual layer containers."""
@@ -289,19 +299,22 @@ class MultiLora:
         if not self.has_lora(tenant_adapter_name):
             raise ValueError(f'Adapter {tenant_adapter_name} does not exist')
         adapter_name = self.find_lora_by_tenant(tenant_adapter_name).adapter_name
-        if isinstance(self.module, list):
-            for _module in self.module:
-                if call_enable:
-                    # This will cost time
-                    _module.enable_adapter_layers()
-                if _module.active_adapter != adapter_name:
-                    _module.set_adapter(adapter_name)
-        else:
+        modules = self.module if isinstance(self.module, list) else [self.module]
+        switched = False
+        for _module in modules:
             if call_enable:
                 # This will cost time
-                self.module.enable_adapter_layers()
-            if self.module.active_adapter != adapter_name:
-                self.module.set_adapter(adapter_name)
+                _module.enable_adapter_layers()
+                switched = True
+            if _module.active_adapter != adapter_name:
+                _module.set_adapter(adapter_name)
+                switched = True
+        # enable_adapter_layers / set_adapter follow PEFT's single-adapter semantics: only the
+        # active adapter keeps requires_grad, every other slot is flipped to False. DDP/FSDP
+        # registered all slots at wrap time, so restore the all-trainable mask, but only after a
+        # real switch -- the steady state (same tenant) must not walk the module tree again.
+        if switched:
+            self.enable_slot_gradients()
 
     def deactivate_adapter(self):
         if isinstance(self.module, list):
@@ -340,6 +353,9 @@ class MultiLora:
     @contextmanager
     def _disable_lora_context(self, tenant_adapter_name):
         self.deactivate_adapter()
+        # disable_adapter_layers flips every slot to requires_grad=False too; the reference
+        # forward must keep the trainable set the wrap registered.
+        self.enable_slot_gradients()
         try:
             yield
         finally:
