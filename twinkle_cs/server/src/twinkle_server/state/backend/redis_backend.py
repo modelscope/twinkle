@@ -7,7 +7,7 @@ from collections.abc import Callable
 from typing import Any
 
 from twinkle_server.telemetry.metrics import MetricsRegistry
-from .base import ConcurrencyError, StateBackend
+from .base import AtomicUpdateUnconfirmedError, ConcurrencyError, StateBackend
 
 try:
     import redis.asyncio as aioredis
@@ -172,7 +172,7 @@ class RedisBackend(StateBackend):
                     if transport_failure:
                         self._metrics.redis_health.set(0)
                         if executing:
-                            raise RedisConnectionError('Atomic update outcome could not be confirmed') from exc
+                            raise AtomicUpdateUnconfirmedError('Atomic update outcome could not be confirmed') from exc
                         connection_failures += 1
                         if connection_failures >= 3:
                             raise RedisConnectionError('Redis connection unavailable before atomic update') from exc
@@ -184,10 +184,12 @@ class RedisBackend(StateBackend):
                             _UPDATE_ATOMIC_MAX_BACKOFF_SECONDS,
                         )
                         delay = backoff * random.random()
-                except (RedisConnectionError, RedisTimeoutError):
+                except (RedisConnectionError, RedisTimeoutError) as exc:
                     self._metrics.redis_health.set(0)
                     connection_failures += 1
-                    if executing or connection_failures >= 3:
+                    if executing:
+                        raise AtomicUpdateUnconfirmedError('Atomic update outcome could not be confirmed') from exc
+                    if connection_failures >= 3:
                         raise
                     # Before EXEC there was no mutation, so reconnecting is safe.
                     delay = 0.05 * connection_failures

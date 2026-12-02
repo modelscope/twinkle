@@ -9,7 +9,7 @@ from typing import Any
 from twinkle.protocol.types.lifecycle import TERMINAL_STATUSES
 from twinkle_server.exceptions import RequestRejectedError, ResourceNotFoundError
 from twinkle.utils.logger import get_logger
-from .backend.base import StateBackend
+from .backend.base import AtomicUpdateUnconfirmedError, StateBackend
 from .base import BaseManager
 from .models import FutureFailureRecord, FutureRecord, _now_iso
 
@@ -213,26 +213,30 @@ class FutureManager(BaseManager[FutureRecord]):
             result = result.model_dump()
         failure_data = failure.model_dump() if failure is not None else None
 
-        now = _now_iso()
-        return await self._backend.update_atomic(
-            self._make_key(request_id),
-            functools.partial(
-                FutureTransitions.update,
-                request_id=request_id,
-                new_status=status,
-                model_id=model_id,
-                reason=reason,
-                result=result,
-                failure=failure_data,
-                queue_state=queue_state,
-                queue_state_reason=queue_state_reason,
-                replica_id=replica_id,
-                absolute_deadline=absolute_deadline,
-                owner_token=owner_token,
-                now=now,
-            ),
-            return_changed=True,
+        key = self._make_key(request_id)
+        update = functools.partial(
+            FutureTransitions.update,
+            request_id=request_id,
+            new_status=status,
+            model_id=model_id,
+            reason=reason,
+            result=result,
+            failure=failure_data,
+            queue_state=queue_state,
+            queue_state_reason=queue_state_reason,
+            replica_id=replica_id,
+            absolute_deadline=absolute_deadline,
+            owner_token=owner_token,
+            now=_now_iso(),
         )
+        try:
+            return await self._backend.update_atomic(key, update, return_changed=True)
+        except AtomicUpdateUnconfirmedError:
+            if status != 'pending':
+                raise
+            # Admission has not enqueued the operation. Reasserting the same
+            # receipt is a no-op if EXEC committed; it cannot acquire execution.
+            return await self._backend.update_atomic(key, update, return_changed=True)
 
     async def try_start(self, request_id: str) -> bool:
         """True only when this attempt atomically acquired execution rights."""

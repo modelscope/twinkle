@@ -9,6 +9,8 @@ redis = pytest.importorskip('redis')
 ConnectionError = redis.exceptions.ConnectionError
 
 from twinkle_server.state.backend.redis_backend import RedisBackend
+from twinkle_server.state.backend.base import AtomicUpdateUnconfirmedError
+from twinkle_server.state.future_manager import FutureManager
 from tests.server.integration.on_demand_training.managed_redis import ManagedRedis
 
 
@@ -94,11 +96,47 @@ async def test_transport_watch_error_after_exec_is_never_replayed():
         'A ConnectionError occurred while watching one or more keys')
     backend._client.pipeline = lambda: pipe
     try:
-        with pytest.raises(ConnectionError, match='outcome could not be confirmed'):
+        with pytest.raises(AtomicUpdateUnconfirmedError, match='outcome could not be confirmed'):
             await backend.update_atomic('counter', lambda value: value + 1)
         assert pipe.execute.await_count == 1
     finally:
         await backend.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('committed', [False, True])
+@pytest.mark.skipif(not shutil.which('redis-server'), reason='redis-server executable required')
+async def test_future_admission_can_recover_a_lost_exec_reply(tmp_path, monkeypatch, committed):
+    from redis.asyncio.client import Pipeline
+
+    managed = ManagedRedis(tmp_path)
+    managed.start()
+    backend = RedisBackend(managed.url)
+    manager = FutureManager(backend, expiration_timeout=60)
+    execute = Pipeline.execute
+    calls = 0
+
+    async def lose_first_reply(pipe, *args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            if committed:
+                await execute(pipe, *args, **kwargs)
+            raise redis.exceptions.TimeoutError('lost EXEC reply')
+        return await execute(pipe, *args, **kwargs)
+
+    monkeypatch.setattr(Pipeline, 'execute', lose_first_reply)
+    try:
+        await manager.store_status('step', 'pending', 'training-a', replica_id='replica-a', owner_token='test')
+        pending = await manager.get('step')
+        assert pending.status == 'pending'
+        assert pending.owner_token == 'test' and pending.replica_id == 'replica-a'
+        assert calls == (1 if committed else 2)
+        assert await manager.try_start('step')
+        assert not await manager.try_start('step')
+    finally:
+        await backend.close()
+        managed.stop()
 
 
 @pytest.mark.asyncio
