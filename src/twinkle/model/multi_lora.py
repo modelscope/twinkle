@@ -264,10 +264,11 @@ class MultiLoraTaskHeadSlots:
                 shapes.add(tuple(tensor.to_local().shape))
             rows = self._rows(adapter_name, name)
             cut = (rows, ) + tuple(tensor.shape[1:]) if rows is not None else None
-            if cut is not None and tuple(value.shape) == cut and cut not in shapes:
+            if cut is not None and tuple(value.shape) == cut:
                 # A file cut to the tenant's label count: lay it over the initial weights.
-                # Only the exact cut shape qualifies -- never a local shard shape that happens
-                # to match, which the shard-aware write below must keep handling as a shard.
+                # Checkpoints are always written with full or cut shapes (never a local
+                # shard), so the cut shape is unambiguous even where a row-sharded parameter's
+                # local view happens to have the same row count.
                 full = self._initial_weights[self.bindings[adapter_name]][f'{self.tenant_kinds[adapter_name]}.{name}'].clone()
                 full[:rows] = value.to(full.dtype)
                 value = full

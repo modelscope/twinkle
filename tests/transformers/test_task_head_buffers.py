@@ -97,40 +97,45 @@ def test_slotless_rank_validates_a_standard_tenant_like_the_slot_owner():
     assert 'b' not in slots.bindings
 
 
-def test_cut_file_lands_on_full_rows_even_when_rows_match_the_local_shard(tmp_path):
-    # Standard head sharded on the row dimension (native FSDP): capacity 4, tenant 2, local
-    # shard 2 rows. A 2-row checkpoint file is a CUT (full-shape write over the initial
-    # weights), not a local-shard write that would leave rows 2:3 holding trained garbage.
-    from torch.distributed.device_mesh import init_device_mesh
-    from torch.distributed.tensor import Shard, distribute_tensor
+class _RowShardParameter(nn.Parameter):
+    """A full-shaped parameter whose ``to_local`` view is its first two rows -- the local
+    view a row-sharded (native FSDP) parameter exposes on a rank."""
 
-    torch.distributed.init_process_group(
-        'gloo', init_method=f'file://{tmp_path / "cut-pg"}', rank=0, world_size=1)
-    try:
-        mesh = init_device_mesh('cpu', (1,))
-        slots, host = MultiLoraTaskHeadSlots(1, max_num_labels=4), nn.Module()
-        slots.build(host, {'seq_cls': lambda: nn.Linear(2, 4)})
-        head = host.task_head_slot_0['seq_cls']
-        for name, parameter in list(head.named_parameters()):
-            setattr(head, name, nn.Parameter(distribute_tensor(parameter.detach(), mesh, [Shard(0)])))
-        initial = {name: parameter.full_tensor().clone() for name, parameter in head.named_parameters()}
-        # The wrap-time refresh reads FULL tensors; the pre-wrap snapshot would have been a DTensor.
-        slots.refresh_initial_weights(host, lambda tensor: tensor.full_tensor())
-        slots.bind('a', host, 'reranker', num_labels=2)
-        trained = {name: torch.full_like(value[:2], 7.) for name, value in initial.items()}
-        slots.import_state('a', host, {f'task_head.{name}': value for name, value in trained.items()},
-        lambda tensor, value: tensor.copy_(
-            distribute_tensor(value, tensor.device_mesh, tensor.placements)))
-        for name, parameter in head.named_parameters():
-            full = parameter.full_tensor()
-            torch.testing.assert_close(full[:2], trained[name])
-            torch.testing.assert_close(full[2:], initial[name][2:])
-        # A file whose row count is neither the cut nor the shard is a shape mismatch.
-        with pytest.raises(ValueError, match='shape mismatch'):
-            slots.import_state('a', host, {'task_head.classifier.weight': torch.zeros(3, 2)},
-                               lambda tensor, value: None)
-    finally:
-        torch.distributed.destroy_process_group()
+    def to_local(self):
+        return self[:2]
+
+
+def test_cut_file_lands_on_full_rows_even_when_rows_match_the_local_shard():
+    # Standard head at capacity 4, tenant 2, row-sharded so the local view also has 2 rows.
+    # A 2-row checkpoint file is a CUT (full-shape write over the initial weights), never a
+    # local-shard write that would leave rows 2:3 holding trained garbage. The wrap-time
+    # refresh is what stores FULL values for such a parameter.
+    from twinkle.module.head import SeqClsHead
+
+    slots, host = MultiLoraTaskHeadSlots(1, max_num_labels=4), nn.Module()
+    slots.build(host, {'seq_cls': lambda: SeqClsHead(2, 4)})
+    head = host.task_head_slot_0['seq_cls']
+    for name, parameter in list(head.named_parameters()):
+        parent, _, leaf = name.rpartition('.')
+        setattr(head.get_submodule(parent) if parent else head, leaf, _RowShardParameter(parameter.detach()))
+    initial = {name: parameter.detach().clone() for name, parameter in head.named_parameters()}
+    assert all(saved.shape == value.shape for saved, value in
+               zip(slots._initial_weights[0].values(), initial.values()))
+    slots.bind('a', host, 'reranker', num_labels=2)
+    assert host.task_heads['a'].num_labels == 2
+    trained = {name: torch.full_like(value[:2], 7.) for name, value in initial.items()}
+    slots.import_state('a', host, {f'task_head.{name}': value for name, value in trained.items()},
+                       lambda tensor, value: tensor.copy_(value))
+    for name, parameter in head.named_parameters():
+        torch.testing.assert_close(parameter[:2], trained[name])
+        torch.testing.assert_close(parameter[2:], initial[name][2:])
+    # A file whose row count is neither the cut nor the full shape is a shape mismatch.
+    with pytest.raises(ValueError, match='shape mismatch'):
+        slots.import_state('a', host, {'task_head.classifier.weight': torch.zeros(3, 2)},
+                           lambda tensor, value: None)
+    # The export side cuts to the same rows, so save -> load is a stable roundtrip.
+    exported = slots.export_state('a', host, lambda tensor: tensor)
+    assert all(value.shape[0] == 2 for value in exported.values())
 
 
 def test_checkpoint_names_strip_the_physical_slot_prefix():

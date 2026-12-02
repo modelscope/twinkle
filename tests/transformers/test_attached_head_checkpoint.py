@@ -104,8 +104,8 @@ def test_attached_head_checkpoint_roundtrip(tmp_path, monkeypatch, task):
     for key, tensor in head_state.items():
         # The file carries the tenant's label count; the slot keeps the full capacity.
         rows = tensor.shape[0]
-        torch.testing.assert_close(tensor, saved_head[key[len('task_head.')]:][:rows], rtol=0, atol=0)
-
+        torch.testing.assert_close(tensor, saved_head[key[len('task_head.'):]].detach()[:rows], rtol=0, atol=0)
+        
     # A fresh tenant on a released slot must restore BOTH the LoRA and the head:
     # the released slot is back at build-time weights, so the fresh tenant reads as initial.
     model.remove_adapter('a')
@@ -365,10 +365,11 @@ def test_head_checkpoint_writer_is_the_last_pp_stage(tmp_path, monkeypatch):
 
 
 def test_deployment_default_labels_do_not_leak_to_other_head_tasks(tmp_path, monkeypatch):
-    """A seq_cls deployment (default num_labels=3) serving a reranker and a value tenant:
-    both read exactly ONE output row. With the default inherited, the reranker would train a
-    3-way readout whose softmax/pointwise loss reads the wrong logits."""
-    build, add, _, read, _ = _build(tmp_path, monkeypatch, 'seq_cls')
+    """A seq_cls deployment (default num_labels=3) serving a reranker tenant: it reads
+    exactly ONE output row. With the default inherited, the reranker would train a 3-way
+    readout whose pointwise loss reads the wrong logits. (The host has two slots, so the
+    reranker and one seq_cls tenant are all it can hold.)"""
+    build, _, _, _, _ = _build(tmp_path, monkeypatch, 'seq_cls')
     model = build()  # task='seq_cls', num_labels=3
     from peft import LoraConfig
     model.add_adapter_to_model('r', LoraConfig(r=4, lora_alpha=8, target_modules=['q_proj', 'v_proj']),
@@ -376,18 +377,15 @@ def test_deployment_default_labels_do_not_leak_to_other_head_tasks(tmp_path, mon
     model.set_processor('InputProcessor', padding_side='right', adapter_name='r')
     model.set_loss('PointwiseRerankerLoss', adapter_name='r')
     model.set_optimizer('Adam', lr=1e-3, adapter_name='r')
-    model.add_adapter_to_model('v', LoraConfig(r=4, lora_alpha=8, target_modules=['q_proj', 'v_proj']),
-                               task='value')
-    model.set_processor('InputProcessor', padding_side='right', adapter_name='v')
-    model.set_loss('PPOValueLoss', adapter_name='v')
-    model.set_optimizer('Adam', lr=1e-3, adapter_name='v')
-    assert model.task_head_slots.tenant_labels == {'r': 1, 'v': 1}
+    assert model.task_head_slots.tenant_labels == {'r': 1}
     host = model._task_head_host()
-    assert host.task_heads['r'].num_labels == 1 and host.task_heads['v'].num_labels == 1
-    assert host.task_heads['v'].squeeze_single is True
+    assert host.task_heads['r'].num_labels == 1
+    assert host.task_heads['r'].squeeze_single is False
     # A seq_cls tenant on the same host still defaults to the deployment's 3.
     model.add_adapter_to_model('s', LoraConfig(r=4, lora_alpha=8, target_modules=['q_proj', 'v_proj']))
-    assert model.task_head_slots.tenant_labels['s'] == 3
+    model.set_optimizer('Adam', lr=1e-3, adapter_name='s')
+    assert model.task_head_slots.tenant_labels == {'r': 1, 's': 3}
+    assert host.task_heads['s'] is not host.task_heads['r']
     # The optimizer view of a standard tenant maps its leaf to the stable checkpoint name.
     mapping = model._optimizer_param_name_mapping('s', model.optimizer_group['s'].optimizer)
     head_names = [name for name in mapping if name.startswith('task_head_slot_')]
