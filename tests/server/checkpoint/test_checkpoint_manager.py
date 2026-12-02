@@ -161,6 +161,8 @@ async def test_save_failure_preserves_run_and_checkpoint(manager, monkeypatch, n
 async def test_publish_failure_preserves_existing_version(manager, monkeypatch):
     uri, directory = await manager.save_sampler('run', 'x', _writer('first'))
     previous = manager.parse_adapter_uri(uri)[1]
+    versions = Path(directory).parent / '.versions'
+    before = set(versions.iterdir())
     replace = Path.replace
 
     def fail(path, target):
@@ -173,7 +175,7 @@ async def test_publish_failure_preserves_existing_version(manager, monkeypatch):
         await manager.save_sampler('run', 'x', _writer('second'))
     assert manager.parse_adapter_uri(uri)[1] == previous
     assert Path(directory, 'weights').read_text() == 'first'
-    assert list(Path(directory).parent.joinpath('.versions').iterdir()) == [Path(previous)]
+    assert set(versions.iterdir()) == before
     assert not list(Path(directory).parent.glob('.pending-*'))
 
 
