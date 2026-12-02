@@ -1,5 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 """Transfer checkpoint files on their owning Ray node without using the object store."""
+
 import os
 import shutil
 from functools import lru_cache
@@ -15,7 +16,7 @@ def _copy_checkpoint(local_root: str, name: str, shared_dir: str) -> None:
             directory = target / Path(root).relative_to(source)
             directory.mkdir(exist_ok=True)
             for filename in filenames:
-                with (Path(root) / filename).open('rb') as src, (directory / filename).open('xb') as dst:
+                with (Path(root) / filename).open("rb") as src, (directory / filename).open("xb") as dst:
                     shutil.copyfileobj(src, dst, length=4 * 1024 * 1024)
                     dst.flush()
                     os.fsync(dst.fileno())
@@ -34,30 +35,28 @@ def _checkpoint_writer():
     return ray.remote(num_cpus=0, max_retries=0)(_copy_checkpoint)
 
 
-def _on_rank_node(remote, *args):
-    import ray
+def _on_rank_node(remote, node_id, *args):
     from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
-    node_id = ray.get_runtime_context().get_node_id()
     return remote.options(scheduling_strategy=NodeAffinitySchedulingStrategy(node_id, soft=False)).remote(*args)
 
 
-def copy_rank_checkpoint(local_root: str, name: str, shared_dir: str):
-    return _on_rank_node(_checkpoint_writer(), local_root, name, shared_dir)
+def copy_rank_checkpoint(node_id: str, local_root: str, *, name: str, shared_dir: str):
+    return _on_rank_node(_checkpoint_writer(), node_id, local_root, name, shared_dir)
 
 
 def _prefetch_checkpoint(shared_dir: str, local_dir: str, optimizer_name: str) -> None:
     source, target = Path(shared_dir), Path(local_dir)
-    optimizer_files = (optimizer_name, optimizer_name + '.json')
+    optimizer_files = (optimizer_name, optimizer_name + ".json")
     try:
         for name in optimizer_files:
             if not (source / name).is_file():
-                raise FileNotFoundError(f'Checkpoint optimizer state is missing: {name}')
+                raise FileNotFoundError(f"Checkpoint optimizer state is missing: {name}")
         for root, _, filenames in os.walk(source, onerror=_raise):
             directory = target / Path(root).relative_to(source)
             directory.mkdir(parents=True, exist_ok=True)
             for name in filenames:
-                if name.startswith('optimizer_rank_') and name not in optimizer_files:
+                if name.startswith("optimizer_rank_") and name not in optimizer_files:
                     continue
                 shutil.copyfile(Path(root) / name, directory / name)
     except BaseException:
@@ -72,5 +71,5 @@ def _checkpoint_reader():
     return ray.remote(num_cpus=0, max_retries=0)(_prefetch_checkpoint)
 
 
-def prefetch_rank_checkpoint(shared_dir: str, local_dir: str, optimizer_name: str):
-    return _on_rank_node(_checkpoint_reader(), shared_dir, local_dir, optimizer_name)
+def prefetch_rank_checkpoint(node_id: str, local_dir: str, optimizer_name: str, *, shared_dir: str):
+    return _on_rank_node(_checkpoint_reader(), node_id, shared_dir, local_dir, optimizer_name)

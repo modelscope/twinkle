@@ -96,10 +96,10 @@ def _reason_code_for_server_error(exc: TwinkleServerError) -> str:
 class ComputeWorker:
     """Serial background worker that processes GPU compute tasks.
 
-    Round-robins over per-adapter/per-token queues. Checkpoint staging runs in
-    that order and lets other training queues proceed during the write. The
-    adapter retains its order through save and restore I/O. Each replica can
-    stage one training checkpoint, one sampler export and one restore.
+    Round-robins over per-adapter/per-token queues. Checkpoints retain their
+    adapter's turn while other adapters proceed. BackendGate serializes their
+    actual model calls with other training. Each replica can stage one training
+    checkpoint, one sampler export and one restore.
     """
 
     def __init__(
@@ -176,7 +176,6 @@ class ComputeWorker:
                     task, 'Replica stopped before the checkpoint could execute.', QueueState.ACTIVE.value,
                     reason_code='orphaned_replica')
                 await self.finish_task(task, False)
-        await asyncio.gather(*self._queue_expirations, return_exceptions=True)
         detached = list(self._detached_tasks.items())
         for running, _ in detached:
             running.cancel()
@@ -192,6 +191,7 @@ class ComputeWorker:
                     reason_code='orphaned_replica')
         for queue_key in list(self.task_queues):
             await self.fail_queue_tasks(queue_key, 'Replica stopped before the task could execute.')
+        await asyncio.gather(*self._queue_expirations, return_exceptions=True)
         self._worker_task = None
         self._started = False
         self._request_ids.clear()
@@ -379,8 +379,7 @@ class ComputeWorker:
             await self._process_task(task, queue_wait)
             return
 
-        checkpoint = CheckpointExecution(asyncio.get_running_loop().create_future())
-        running = asyncio.create_task(self._process_task(task, queue_wait, checkpoint))
+        running = asyncio.create_task(self._process_task(task, queue_wait, CheckpointExecution(kind)))
         self._checkpoint_writes[kind] = (queue_key, task, running)
 
         def finished(done: asyncio.Task) -> None:
@@ -390,7 +389,6 @@ class ComputeWorker:
                 logger.error('Checkpoint task failed', exc_info=(type(error), error, error.__traceback__))
 
         running.add_done_callback(finished)
-        await asyncio.wait((running, checkpoint.io_started), return_when=asyncio.FIRST_COMPLETED)
 
     async def submit_detached(self, task: QueuedTask, *, replica_id: str | None,
                               absolute_deadline: float, submission_fingerprint: str | None = None,
@@ -570,7 +568,7 @@ class ComputeWorker:
                 await self._store_task_failed(task, error, QueueState.ACTIVE.value, reason_code='execution_timeout')
                 # Probe actor liveness after a timeout so an operator learns the replica's
                 # state without waiting for a second request to also time out.
-                if self._on_backend_timeout is not None and (checkpoint is None or checkpoint.backend_active):
+                if self._on_backend_timeout is not None and (checkpoint is None or checkpoint.backend_unconfirmed):
                     try:
                         await self._on_backend_timeout()
                     except Exception as exc:
@@ -629,7 +627,7 @@ class ComputeWorker:
                     self._record_execution_time(task, exec_time)
                 self._record_tasks_total(task, task_status)
                 unsafe = executed and task_status in ('timeout', 'cancelled') and (
-                    checkpoint is None or checkpoint.backend_active)
+                    checkpoint is None or checkpoint.backend_unconfirmed)
                 await self.finish_task(task, executed, unsafe, finished_at)
 
     async def _try_run_one(self) -> bool:

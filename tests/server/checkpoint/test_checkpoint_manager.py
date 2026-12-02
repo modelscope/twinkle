@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from twinkle_server.checkpoint import create_checkpoint_manager
+from twinkle_server.checkpoint.checkpoint_manager import hold_checkpoint_for_read
 from twinkle_server.checkpoint.tinker import TinkerCheckpointManager, TinkerTrainingRunManager
 from twinkle_server.checkpoint.twinkle import TwinkleCheckpointManager
 
@@ -397,15 +398,42 @@ async def test_training_and_sampler_checkpoints_can_be_read_and_deleted_by_other
     assert run['last_checkpoint']['checkpoint_id'] == 'weights/step'
     assert run['last_sampler_checkpoint']['checkpoint_id'] == 'sampler_weights/sample'
 
+    version = Path(training_dir).resolve(strict=True)
     assert peer.delete('run', 'weights/step')
     info = manager.training_run_manager._read_info('run')
     assert info['last_checkpoint'] is None
     assert info['last_sampler_checkpoint']['checkpoint_id'] == 'sampler_weights/sample'
     assert not Path(training_dir).exists()
+    assert not version.exists()
     assert Path(sampler_dir, 'weights').read_text() == 'sampler'
     assert not peer.delete('run', 'weights/step')
     assert peer.delete('run', 'sampler_weights/sample')
     assert manager.training_run_manager._read_info('run')['last_sampler_checkpoint'] is None
+
+
+@pytest.mark.asyncio
+async def test_restore_source_survives_until_reader_finishes(manager, monkeypatch):
+    from twinkle_server.checkpoint import checkpoint_manager as storage
+
+    _, public_path = await manager.save_training('run', 'step', _writer('old'))
+    blocked = asyncio.Event()
+    acquire = storage.acquire_lock
+
+    def observe_lock(lock, blocking):
+        acquired = acquire(lock, blocking)
+        if not acquired:
+            blocked.set()
+        return acquired
+
+    monkeypatch.setattr(storage, 'acquire_lock', observe_lock)
+    async with hold_checkpoint_for_read(public_path) as version:
+        overwrite = asyncio.create_task(manager.save_training('run', 'step', _writer('new')))
+        await asyncio.wait_for(blocked.wait(), 2)
+        assert (version / 'weights').read_text() == 'old'
+        assert not overwrite.done()
+    await asyncio.wait_for(overwrite, 2)
+    assert not version.exists()
+    assert (Path(public_path) / 'weights').read_text() == 'new'
 
 
 @pytest.mark.asyncio

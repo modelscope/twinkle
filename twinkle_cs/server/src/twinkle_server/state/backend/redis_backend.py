@@ -104,9 +104,7 @@ class RedisBackend(StateBackend):
         """
         real_pattern = self._make_key(pattern)
         out: list[str] = []
-        # Cursor pages are sequential round trips even when MATCH yields no keys.
-        # Keep pages bounded while reducing round trips for large task histories.
-        async for key in self._client.scan_iter(match=real_pattern, count=2000):
+        async for key in self._client.scan_iter(match=real_pattern, count=500):
             out.append(self._strip_prefix(key))
         return out
 
@@ -163,36 +161,30 @@ class RedisBackend(StateBackend):
                     await pipe.execute()
                     self._metrics.redis_update_atomic_retries.record(attempt)
                     return True if return_changed else new_value
-                except WatchError as exc:
-                    # redis-py also wraps a lost watched connection as WatchError.
-                    # Once EXEC was sent, its outcome may be unknown, not aborted.
-                    transport_failure = isinstance(exc.__context__,
-                                                   (RedisConnectionError, RedisTimeoutError)) or (str(exc).startswith(
-                                                       ('A ConnectionError occurred', 'A TimeoutError occurred')))
-                    if transport_failure:
+                except (WatchError, RedisConnectionError, RedisTimeoutError) as exc:
+                    # redis-py can wrap a lost watched connection as WatchError.
+                    conflict = (
+                        isinstance(exc, WatchError)
+                        and not isinstance(exc.__context__, (RedisConnectionError, RedisTimeoutError))
+                        and not str(exc).startswith(('A ConnectionError occurred', 'A TimeoutError occurred'))
+                    )
+                    if conflict:
+                        self._metrics.redis_update_atomic_conflicts.add(1)
+                        delay = random.random() * min(
+                            _UPDATE_ATOMIC_BASE_BACKOFF_SECONDS * (2**attempt),
+                            _UPDATE_ATOMIC_MAX_BACKOFF_SECONDS,
+                        )
+                    else:
                         self._metrics.redis_health.set(0)
                         if executing:
                             raise AtomicUpdateUnconfirmedError('Atomic update outcome could not be confirmed') from exc
                         connection_failures += 1
                         if connection_failures >= 3:
-                            raise RedisConnectionError('Redis connection unavailable before atomic update') from exc
+                            if isinstance(exc, WatchError):
+                                raise RedisConnectionError('Redis connection unavailable before atomic update') from exc
+                            raise
+                        # Before EXEC there was no mutation, so reconnecting is safe.
                         delay = 0.05 * connection_failures
-                    else:
-                        self._metrics.redis_update_atomic_conflicts.add(1)
-                        backoff = min(
-                            _UPDATE_ATOMIC_BASE_BACKOFF_SECONDS * (2**attempt),
-                            _UPDATE_ATOMIC_MAX_BACKOFF_SECONDS,
-                        )
-                        delay = backoff * random.random()
-                except (RedisConnectionError, RedisTimeoutError) as exc:
-                    self._metrics.redis_health.set(0)
-                    connection_failures += 1
-                    if executing:
-                        raise AtomicUpdateUnconfirmedError('Atomic update outcome could not be confirmed') from exc
-                    if connection_failures >= 3:
-                        raise
-                    # Before EXEC there was no mutation, so reconnecting is safe.
-                    delay = 0.05 * connection_failures
             await asyncio.sleep(delay)
         self._metrics.redis_update_atomic_retries.record(_UPDATE_ATOMIC_MAX_RETRIES)
         raise ConcurrencyError(f'update_atomic exhausted {_UPDATE_ATOMIC_MAX_RETRIES} retries on key {key!r}')

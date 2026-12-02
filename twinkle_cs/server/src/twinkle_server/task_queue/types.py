@@ -19,16 +19,10 @@ CheckpointKind = Literal['training', 'sampler', 'restore']
 
 @dataclass
 class CheckpointExecution:
-    """Hold the adapter's turn across I/O without holding the replica's compute turn."""
-    io_started: asyncio.Future
-    applying: bool = False
+    """Record when a checkpoint's backend work may still be running."""
 
-    def start_io(self) -> None:
-        self.io_started.set_result(None)
-
-    @property
-    def backend_active(self) -> bool:
-        return not self.io_started.done() or self.applying
+    kind: CheckpointKind | None = None
+    backend_unconfirmed: bool = False
 
 
 checkpoint_execution: ContextVar[CheckpointExecution | None] = ContextVar('checkpoint_execution', default=None)

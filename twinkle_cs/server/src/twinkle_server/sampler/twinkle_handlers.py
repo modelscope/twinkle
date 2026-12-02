@@ -36,7 +36,9 @@ from twinkle_server.exceptions import EndpointUnavailableError, RequestRejectedE
 from twinkle_server.lifecycle.envelope import envelope_from_record
 from twinkle_server.lifecycle.submit import backend_kwargs, resolve_twinkle_adapter_name, to_backend_inputs
 from twinkle_server.sampler.submission import existing_sample, sample_submission
-from twinkle_server.sampler.weights import is_full_checkpoint, resolve_sampler_weights, sample_with_weights
+from twinkle_server.sampler.weights import (
+    is_full_checkpoint, resolve_sampler_weights, sample_with_checkpoint, sample_with_weights,
+)
 from twinkle_server.task_errors import task_error_payload
 from twinkle_server.telemetry.correlation import MODEL_ID
 from twinkle_server.telemetry.tracing import traced_operation
@@ -325,9 +327,6 @@ def _register_twinkle_sampler_routes(app: FastAPI, self_fn: Callable[[], Sampler
             deployed_uri = _deployed_adapter_uri(self, body.adapter_name, body.require_deployed_adapter)
 
         async def _task():
-            resolved_uri = deployed_uri
-            if body.adapter_uri:
-                _, resolved_uri = checkpoint_manager.parse_adapter_uri(body.adapter_uri)
             adapter_name = resolve_twinkle_adapter_name(request, body.adapter_name) or ''
 
             # Parse inputs (shared seam; batch form)
@@ -352,8 +351,10 @@ def _register_twinkle_sampler_routes(app: FastAPI, self_fn: Callable[[], Sampler
                     **extra,
                 )
 
-            responses = await sample_with_weights(
-                self, resolved_uri, generate, full_checkpoint=None if body.adapter_uri else False)
+            if body.adapter_uri:
+                responses = await sample_with_checkpoint(self, request, token, body.adapter_uri, generate)
+            else:
+                responses = await sample_with_weights(self, deployed_uri, generate, full_checkpoint=False)
             samples = _to_sample_response_models(
                 responses, prompt_token_ids_echoed=getattr(self, 'sampler_type', None) in ('sglang', 'sglang_async'))
             return types.SampleResponseModelList(samples=samples).model_dump()
@@ -388,12 +389,7 @@ def _register_twinkle_sampler_routes(app: FastAPI, self_fn: Callable[[], Sampler
         if getattr(self, 'sampler_type', None) not in ('vllm_async', 'sglang_async'):
             raise EndpointUnavailableError('sampler_type must be vllm_async or sglang_async')
 
-        adapter_path = None
         full_adapter_name = resolve_twinkle_adapter_name(request, body.adapter_name) or ''
-        if body.adapter_uri:
-            from twinkle_server.checkpoint import create_checkpoint_manager
-            checkpoint_manager = create_checkpoint_manager(token, client_type='twinkle')
-            _, adapter_path = checkpoint_manager.parse_adapter_uri(body.adapter_uri)
 
         inputs = (await self.data_plane.get(body.input_ref) if body.input_ref is not None else body.inputs)
         inputs = to_backend_inputs(inputs)
@@ -433,7 +429,7 @@ def _register_twinkle_sampler_routes(app: FastAPI, self_fn: Callable[[], Sampler
                     raise
                 return await _await_futures(self, futures, request_ids)
 
-            responses = await sample_with_weights(self, adapter_path, generate)
+            responses = await sample_with_checkpoint(self, request, token, body.adapter_uri, generate)
             rows, tags = _build_rollout_rows_and_tags(
                 responses,
                 group_ids=body.group_ids,
@@ -588,12 +584,8 @@ def _register_twinkle_sampler_routes(app: FastAPI, self_fn: Callable[[], Sampler
         adapter_name = body.adapter_name or ''
         full_adapter_name = resolve_twinkle_adapter_name(request, adapter_name) or ''
 
-        if body.adapter_uri:
-            from twinkle_server.checkpoint import create_checkpoint_manager
-            checkpoint_manager = create_checkpoint_manager(token, client_type='twinkle')
-            _, resolved_uri = checkpoint_manager.parse_adapter_uri(body.adapter_uri)
-        else:
-            resolved_uri = _deployed_adapter_uri(self, adapter_name, body.require_deployed_adapter)
+        deployed_uri = None if body.adapter_uri else _deployed_adapter_uri(
+            self, adapter_name, body.require_deployed_adapter)
 
         # Streaming accepts exactly one input; the shared seam enforces that and
         # returns a single parsed object. Its ValueError maps to the same 400 this
@@ -639,8 +631,10 @@ def _register_twinkle_sampler_routes(app: FastAPI, self_fn: Callable[[], Sampler
                     raise
 
             try:
-                await sample_with_weights(
-                    self, resolved_uri, _stream_generation, full_checkpoint=None if body.adapter_uri else False)
+                if body.adapter_uri:
+                    await sample_with_checkpoint(self, request, token, body.adapter_uri, _stream_generation)
+                else:
+                    await sample_with_weights(self, deployed_uri, _stream_generation, full_checkpoint=False)
             except Exception as error:
                 try:
                     await q.put_async(error)

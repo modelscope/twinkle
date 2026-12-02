@@ -20,6 +20,7 @@ import time
 import uuid
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable
+from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Protocol
@@ -36,9 +37,8 @@ from .training_run_manager import BaseFileManager, BaseTrainingRunManager
 logger = get_logger()
 
 
-async def _commit_in_thread(commit, *args):
-    """Keep the save operation alive until its filesystem commit has settled."""
-    pending = asyncio.get_running_loop().run_in_executor(None, commit, *args)
+async def await_checkpoint_io(pending):
+    """Hold filesystem resources until their owner has finished using them."""
     try:
         return await asyncio.shield(pending)
     except asyncio.CancelledError:
@@ -50,8 +50,62 @@ async def _commit_in_thread(commit, *args):
             except Exception:
                 break
         if not pending.cancelled() and (error := pending.exception()) is not None:
-            logger.warning('Checkpoint commit failed during cancellation (%s)', type(error).__name__)
+            logger.warning('Checkpoint I/O failed during cancellation (%s)', type(error).__name__)
         raise
+
+
+async def _commit_in_thread(commit, *args):
+    pending = asyncio.get_running_loop().run_in_executor(None, commit, *args)
+    return await await_checkpoint_io(pending)
+
+
+def _checkpoint_lock(directory: Path) -> FileLock:
+    return FileLock(str(directory / '.save.lock'))
+
+
+@asynccontextmanager
+async def _hold_checkpoint_lock(directory: Path):
+    lock = _checkpoint_lock(directory)
+    while not acquire_lock(lock, blocking=False):
+        await asyncio.sleep(0.05)
+    try:
+        yield
+    finally:
+        release_lock(lock)
+
+
+@asynccontextmanager
+async def _hold_checkpoint_read_lock(directory: Path):
+    # The Unix FileLock used by saves and deletes takes an exclusive flock
+    # on this same file. Shared locks let multiple sampler requests run.
+    try:
+        import fcntl
+    except ImportError:
+        async with _hold_checkpoint_lock(directory):
+            yield
+        return
+
+    with (directory / '.save.lock').open('a+') as lock:
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                await asyncio.sleep(0.05)
+        yield
+
+
+@asynccontextmanager
+async def hold_checkpoint_for_read(checkpoint_dir: str | Path, *, physical_path: str | None = None):
+    """Resolve the live name while preventing replacement or deletion during the read."""
+    path = Path(checkpoint_dir)
+    source = Path(physical_path) if physical_path is not None else path
+    if os.name == 'nt' and physical_path is not None:
+        # The forwarding controller already owns the exclusive fallback lock.
+        yield await asyncio.to_thread(source.resolve, strict=True)
+        return
+    async with _hold_checkpoint_read_lock(path.parent):
+        yield await asyncio.to_thread(source.resolve, strict=True)
 
 
 class _CheckpointWeightSaver(Protocol):
@@ -390,11 +444,7 @@ class BaseCheckpointManager(BaseFileManager, ABC):
         uri_name = live_alias_name or name
         save_dir = Path(await asyncio.to_thread(self.get_save_dir, model_id, is_sampler=is_sampler))
         save_dir.mkdir(parents=True, exist_ok=True)
-        lock = FileLock(str(save_dir / '.save.lock'))
-        # Use the shared helpers; blocking acquisition would stall async saves.
-        while not acquire_lock(lock, blocking=False):
-            await asyncio.sleep(0.05)
-        try:
+        async with _hold_checkpoint_lock(save_dir):
             staging = tempfile.TemporaryDirectory(prefix='.pending-', dir=save_dir, ignore_cleanup_errors=True)
             try:
                 files = _CheckpointFiles(
@@ -413,8 +463,6 @@ class BaseCheckpointManager(BaseFileManager, ABC):
                 await _commit_in_thread(self._commit_checkpoint, files, model_id, uri_name, is_sampler)
             finally:
                 await _commit_in_thread(staging.cleanup)
-        finally:
-            release_lock(lock)
         directory = files.checkpoint_path.as_posix() if is_sampler or backend_path is not None else None
         weights_type = 'sampler_weights' if is_sampler else 'weights'
         return f'{self.path_prefix}{model_id}/{weights_type}/{uri_name}', directory
@@ -482,28 +530,27 @@ class BaseCheckpointManager(BaseFileManager, ABC):
     def delete(self, model_id: str, checkpoint_id: str) -> bool:
         """Remove a checkpoint and refresh only its kind's last-checkpoint pointer.
 
-        Sampler links own versions under .versions; legacy directories remain
+        Checkpoint links own versions under .versions; legacy directories remain
         supported. Missing checkpoints, traversal attempts, and paths that are
         not a real checkpoint all return False.
         """
         kind, _, name = checkpoint_id.partition('/')
         if kind not in ('weights', 'sampler_weights') or not name or name.startswith('.') or '/' in name or '..' in name:
             return False
-        if kind != 'sampler_weights':
-            return self._delete_checkpoint(model_id, checkpoint_id)
         try:
             ckpt_dir = self.get_ckpt_dir(model_id, checkpoint_id)
         except ValueError:
             return False
         if not ckpt_dir.parent.is_dir():
             return False
-        with FileLock(str(ckpt_dir.parent / '.save.lock')):
+        with _checkpoint_lock(ckpt_dir.parent):
             return self._delete_checkpoint(model_id, checkpoint_id, ckpt_dir=ckpt_dir)
 
-    def _delete_checkpoint(self, model_id: str, checkpoint_id: str, *, ckpt_dir: Path | None = None) -> bool:
-        pending = ckpt_dir.with_name(f'.deleting-{ckpt_dir.name}') if ckpt_dir is not None else None
-        if pending is not None and pending.is_symlink():
-            self._remove_sampler_version(model_id, ckpt_dir, pending)
+    def _delete_checkpoint(self, model_id: str, checkpoint_id: str, *, ckpt_dir: Path) -> bool:
+        pending = ckpt_dir.with_name(f'.deleting-{ckpt_dir.name}')
+        latest = ckpt_dir.with_name('latest') if ckpt_dir.parent.name == 'sampler_weights' else None
+        if pending.is_symlink():
+            self._remove_checkpoint_version(ckpt_dir, pending, latest)
             self._refresh_checkpoint_pointer(model_id, checkpoint_id)
             pending.unlink()
             return True
@@ -519,41 +566,36 @@ class BaseCheckpointManager(BaseFileManager, ABC):
         if checkpoint is None or checkpoint.checkpoint_id != checkpoint_id:
             return False
 
-        if ckpt_dir is None:
-            ckpt_dir = self.get_ckpt_dir(model_id, checkpoint_id)
-
         if not ckpt_dir.exists():
             return False
 
         if ckpt_dir.is_symlink():
             target = ckpt_dir.resolve()
-            if pending is not None and target.parent == (ckpt_dir.parent / '.versions').resolve():
+            if target.parent == (ckpt_dir.parent / '.versions').resolve():
                 # Persist the version target before unlinking any public name.
                 pending.symlink_to(target, target_is_directory=True)
-                self._remove_sampler_version(model_id, ckpt_dir, pending)
+                self._remove_checkpoint_version(ckpt_dir, pending, latest)
             else:
                 ckpt_dir.unlink()
-                if pending is not None:
-                    latest = self.get_ckpt_dir(model_id, 'sampler_weights/latest')
-                    if target == latest.resolve() and latest.exists():
-                        _remove_checkpoint_path(latest)
+                if latest is not None and target == latest.resolve() and latest.exists():
+                    _remove_checkpoint_path(latest)
         elif ckpt_dir.is_dir():
             shutil.rmtree(ckpt_dir)
         else:
             ckpt_dir.unlink()
 
         self._refresh_checkpoint_pointer(model_id, checkpoint_id)
-        if pending is not None and pending.is_symlink():
+        if pending.is_symlink():
             pending.unlink()
         return True
 
-    def _remove_sampler_version(self, model_id: str, ckpt_dir: Path, pending: Path) -> None:
+    def _remove_checkpoint_version(self, ckpt_dir: Path, pending: Path, latest: Path | None) -> None:
         target = ensure_inside(ckpt_dir.parent, pending.resolve())
         if target.parent != (ckpt_dir.parent / '.versions').resolve():
-            raise ValueError('Invalid sampler version deletion target')
+            raise ValueError('Invalid checkpoint version deletion target')
         # A newer checkpoint may have been published under the same name since a failed attempt.
-        for link in (ckpt_dir, self.get_ckpt_dir(model_id, 'sampler_weights/latest')):
-            if link.is_symlink() and link.resolve() == target:
+        for link in (ckpt_dir, latest):
+            if link is not None and link.is_symlink() and link.resolve() == target:
                 link.unlink()
         try:
             shutil.rmtree(target)
@@ -675,6 +717,20 @@ class BaseCheckpointManager(BaseFileManager, ABC):
         if parsed.checkpoint_type == 'sampler':
             checkpoint_dir = checkpoint_dir.resolve()
         return parsed.training_run_id, str(checkpoint_dir)
+
+    @asynccontextmanager
+    async def hold_adapter_uri(self, adapter_uri: str, *, physical_path: str | None = None):
+        parsed = self.parse_path(adapter_uri)
+        if parsed is None:
+            yield self.parse_adapter_uri(adapter_uri)[1]
+            return
+        path = self.get_ckpt_dir(parsed.training_run_id, parsed.checkpoint_id)
+        async with AsyncExitStack() as stack:
+            try:
+                resolved = await stack.enter_async_context(hold_checkpoint_for_read(path, physical_path=physical_path))
+            except FileNotFoundError as error:
+                raise RequestRejectedError(f'Checkpoint directory does not exist for {adapter_uri}') from error
+            yield str(resolved)
 
     def resolve_load_path(self, path: str, validate_exists: bool = True) -> ResolvedLoadPath:
         """Resolve a service URI to the parent/name arguments expected by model.load.

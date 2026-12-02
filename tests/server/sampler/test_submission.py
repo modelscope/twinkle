@@ -134,8 +134,9 @@ async def test_tracked_sample_replays_before_current_context_validation(sampler_
     router.controller = SimpleNamespace(request=SimpleNamespace(remote=dispatch))
 
     def routes(app, _):
-        @app.post('/sampler/base/twinkle/sample')
-        async def forward(request: Request):
+        @app.post('/sampler/{model_id}/twinkle/sample')
+        async def forward(request: Request, model_id: str):
+            router.model_id = model_id
             return await router.forward(request, 'twinkle/sample')
 
     routed_app = build_deployment_app('SamplerRouter', routes)
@@ -146,6 +147,9 @@ async def test_tracked_sample_replays_before_current_context_validation(sampler_
         assert routed.json() == accepted.json()
         conflict = await client.post('/sampler/base/twinkle/sample', json={**body, 'inputs': [{'input_ids': [2]}]})
         assert conflict.status_code == 400, conflict.text
+        wrong_model = await client.post('/sampler/other-model/twinkle/sample', json=body)
+        assert wrong_model.status_code == 400, wrong_model.text
+        assert 'different submission' in wrong_model.text
     dispatch.assert_not_awaited()
 
 

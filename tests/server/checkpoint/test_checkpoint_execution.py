@@ -1,5 +1,6 @@
 """Exercise checkpoint staging, publication and peer training on one worker."""
 import asyncio
+import threading
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -7,11 +8,11 @@ from types import SimpleNamespace
 import pytest
 
 from tests.server.task_queue.helpers import _DummyQueue
-from twinkle.model.megatron.checkpoint_io import copy_rank_checkpoint, prefetch_rank_checkpoint
 from twinkle_server.checkpoint import create_checkpoint_manager
 from twinkle_server.config.task_queue import TaskQueueConfig
 from twinkle_server.model.checkpoint import restore_checkpoint_weights, save_checkpoint_weights
-from twinkle_server.task_queue.types import checkpoint_execution
+from twinkle_server.task_queue.backend_gate import BackendGate
+from twinkle_server.task_queue.types import CheckpointExecution, checkpoint_execution
 
 
 async def _terminal(queue, request_id):
@@ -40,23 +41,28 @@ async def test_slow_training_save_allows_peer_rollout_and_step(fail_write, tmp_p
     old_uri, old_path = await manager.save_training('training-a', 'same-step', old_save)
     queue = _DummyQueue()
     queue.enable_compute_worker()
-    allow_stage = asyncio.Event()
+    gate = BackendGate(enable_admission_gate=True)
+    allow_stage = threading.Event()
     staging = asyncio.Event()
-    sealed_path = asyncio.get_running_loop().create_future()
-    write = asyncio.get_running_loop().create_future()
+    loop = asyncio.get_running_loop()
+    sealed_path = loop.create_future()
+    write = loop.create_future()
     events = []
 
-    async def stage_server_checkpoint(name, output_dir):
-        staging.set()
-        await allow_stage.wait()
-        sealed_path.set_result(Path(output_dir) / name)
-        return [{'write': write}]
+    def stage_server_checkpoint(name, checkpoint_kind):
+        loop.call_soon_threadsafe(staging.set)
+        assert allow_stage.wait(5)
+        return [('rank-node', 'local-dir')]
 
-    async def call_backend(method, **kwargs):
-        return await method(**kwargs)
+    def copy_rank(node, local_root, *, name, shared_dir):
+        assert (node, local_root) == ('rank-node', 'local-dir')
+        sealed_path.set_result(Path(shared_dir) / name)
+        return write
+
+    monkeypatch.setattr('twinkle_server.model.checkpoint.copy_rank_checkpoint', copy_rank)
 
     service = SimpleNamespace(model=SimpleNamespace(stage_server_checkpoint=stage_server_checkpoint),
-                              call_backend=call_backend)
+                              call_backend=gate.call)
 
     async def save():
         uri, path = await manager.save_training(
@@ -64,15 +70,13 @@ async def test_slow_training_save_allows_peer_rollout_and_step(fail_write, tmp_p
         return {'uri': uri, 'path': path}
 
     async def rollout_export():
-        events.append('peer-export')
-        checkpoint_execution.get().start_io()
+        await gate.call(events.append, 'peer-export')
 
     async def train():
-        events.append('peer-step')
+        await gate.call(events.append, 'peer-step')
 
     async def follow_save():
         events.append('peer-save')
-        checkpoint_execution.get().start_io()
 
     async def owner_step():
         events.append('owner-step')
@@ -118,6 +122,7 @@ async def test_slow_training_save_allows_peer_rollout_and_step(fail_write, tmp_p
         if not write.done():
             write.set_result(None)
         await queue._compute_worker.stop()
+        gate.shutdown()
 
 
 @pytest.mark.asyncio
@@ -150,18 +155,22 @@ async def test_queued_request_expires_before_active_backend_returns():
 
 
 @pytest.mark.asyncio
-async def test_slow_restore_allows_peer_training_before_apply(tmp_path):
+async def test_slow_restore_allows_peer_training_before_apply(tmp_path, monkeypatch):
     queue = _DummyQueue()
     queue.enable_compute_worker()
+    source = tmp_path / 'checkpoint'
+    source.mkdir()
     read = asyncio.get_running_loop().create_future()
     io_started, peer_step = asyncio.Event(), asyncio.Event()
     restore_ids, events = [], []
 
     async def prefetch_server_checkpoint(*, checkpoint_dir, restore_id):
-        assert checkpoint_dir == str(tmp_path.resolve())
+        assert checkpoint_dir == str(source.resolve())
         restore_ids.append(restore_id)
         io_started.set()
-        return [{'read': read}]
+        return [('rank-node', 'local-dir', 'optimizer.safetensors')]
+
+    monkeypatch.setattr('twinkle_server.model.checkpoint.prefetch_rank_checkpoint', lambda *args, **kwargs: read)
 
     async def restore_server_checkpoint(*, restore_id, resume, adapter_name):
         assert restore_ids == [restore_id]
@@ -181,7 +190,7 @@ async def test_slow_restore_allows_peer_training_before_apply(tmp_path):
         call_backend=call_backend)
 
     async def restore():
-        return await restore_checkpoint_weights(self=service, checkpoint_dir=tmp_path, resume=True,
+        return await restore_checkpoint_weights(self=service, checkpoint_dir=source, resume=True,
                                                 fallback=fallback, adapter_name='training-a')
 
     async def train_peer():
@@ -211,36 +220,165 @@ async def test_slow_restore_allows_peer_training_before_apply(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_ray_rank_local_checkpoint_transfer_uses_only_the_ranks_optimizer(tmp_path):
+@pytest.mark.parametrize('apply_started', [False, True])
+async def test_checkpoint_marks_unconfirmed_only_after_backend_dispatch(apply_started):
+    gate = BackendGate(enable_admission_gate=True)
+    loop = asyncio.get_running_loop()
+    entered, apply_entered = asyncio.Event(), asyncio.Event()
+    release = threading.Event()
+    deadline = asyncio.timeout(None)
+    execution = CheckpointExecution()
+
+    def block(signal):
+        loop.call_soon_threadsafe(signal.set)
+        assert release.wait(5)
+
+    async def apply():
+        token = checkpoint_execution.set(execution)
+        try:
+            async with deadline:
+                await gate.call(block, apply_entered)
+        finally:
+            checkpoint_execution.reset(token)
+
+    peer = None
+    if not apply_started:
+        peer = asyncio.create_task(gate.call(block, entered))
+        await asyncio.wait_for(entered.wait(), 2)
+    task = asyncio.create_task(apply())
+    try:
+        if apply_started:
+            await asyncio.wait_for(apply_entered.wait(), 2)
+        else:
+            await asyncio.sleep(0)  # Enter the timeout and wait on the peer's gate.
+        deadline.reschedule(loop.time())
+        with pytest.raises(TimeoutError):
+            await task
+        assert apply_entered.is_set() is apply_started
+        assert execution.backend_unconfirmed is apply_started
+    finally:
+        release.set()
+        if peer is not None:
+            await peer
+        gate.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_checkpoint_ray_wait_timeout_fences_next_backend_call():
+    from ray.exceptions import GetTimeoutError
+    from twinkle_server.exceptions import BackendBusyError
+
+    gate = BackendGate(enable_admission_gate=True)
+    execution = CheckpointExecution()
+    token = checkpoint_execution.set(execution)
+
+    def ray_wait():
+        raise GetTimeoutError('Rank reply missing')
+
+    try:
+        with pytest.raises(GetTimeoutError):
+            await gate.call(ray_wait)
+        assert execution.backend_unconfirmed
+        with pytest.raises(BackendBusyError):
+            await gate.call(pytest.fail, 'New compute must not start before the replica is fenced')
+    finally:
+        checkpoint_execution.reset(token)
+        gate.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('world_size', 'fail_stage'), [(1, False), (2, False), (2, True)])
+async def test_ray_rank_local_checkpoint_transfer_uses_only_the_ranks_optimizer(
+    tmp_path, monkeypatch, world_size, fail_stage,
+):
     import ray
-    import tempfile
+
+    from twinkle.infra._ray.ray_helper import RayHelper
+    from twinkle.infra.dispatch import _collect_func
+    from twinkle.model.megatron.checkpoint_io import copy_rank_checkpoint, prefetch_rank_checkpoint
+    from twinkle.model.megatron.multi_lora_megatron import MultiLoraMegatronModel
+
+    model = MultiLoraMegatronModel
 
     @ray.remote
     class Rank:
-        def stage(self, rank, target):
-            scratch = tempfile.mkdtemp(prefix='checkpoint-test-')
-            stage = Path(scratch) / 'step'
-            stage.mkdir()
-            (stage / f'optimizer_rank_{rank}.safetensors').write_text(str(rank))
-            (stage / f'optimizer_rank_{rank}.safetensors.json').write_text(str(rank))
-            if rank == 0:
+        def __init__(self, rank):
+            self.rank = rank
+
+        def save(self, name, output_dir):
+            stage = Path(output_dir) / name
+            optimizer = Path(self._rank_local_optimizer_path(stage))
+            optimizer.write_text(str(self.rank))
+            optimizer.with_suffix('.safetensors.json').write_text(str(self.rank))
+            if self.rank == 0:
                 (stage / 'adapter_config.json').write_text('{}')
-            return {'write': copy_rank_checkpoint(scratch, 'step', target)}
 
-        def prefetch(self, rank, source, target):
-            return {'read': prefetch_rank_checkpoint(source, target, f'optimizer_rank_{rank}.safetensors')}
+        def _rank_local_optimizer_path(self, checkpoint_dir):
+            return str(Path(checkpoint_dir) / f'optimizer_rank_{self.rank}.safetensors')
 
-    ranks = [Rank.remote(), Rank.remote()]
+        def stage(self, name, checkpoint_kind):
+            return model.stage_server_checkpoint.__wrapped__(self, name, checkpoint_kind)
+
+        def fail_stage(self, prepared):
+            assert Path(prepared[0][1]).is_dir()
+            raise OSError('injected rank-stage failure')
+
+        def prefetch(self, source):
+            return model.prefetch_server_checkpoint.__wrapped__(self, source, 'test-read')
+
+        def prefetched_files(self):
+            _, directory = self._server_checkpoint_read
+            try:
+                return sorted(path.name for path in Path(directory.name).iterdir())
+            finally:
+                directory.cleanup()
+
+    def collect(method, receipts):
+        return RayHelper.do_get_and_collect_func(_collect_func, method._collect, receipts, None, timeout=30)()
+
+    ranks = [Rank.remote(rank) for rank in range(world_size)]
     try:
-        receipts = await asyncio.gather(*(actor.stage.remote(rank, str(tmp_path)) for rank, actor in enumerate(ranks)))
-        await asyncio.wait_for(asyncio.gather(*(receipt['write'] for receipt in receipts)), 30)
+        if fail_stage:
+            manager = create_checkpoint_manager('review-token', client_type='twinkle')
+            monkeypatch.setattr(
+                'twinkle_server.checkpoint.training_run_manager.TWINKLE_DEFAULT_SAVE_DIR', str(tmp_path))
+            manager.training_run_manager._write_info('run', {'base_model': 'test-model'})
+            launch = []
+
+            async def call_backend(method, *, name, checkpoint_kind):
+                prepared = ranks[0].stage.remote(name, checkpoint_kind)
+                failed = ranks[1].fail_stage.remote(prepared)
+                return await asyncio.to_thread(collect, model.stage_server_checkpoint, [prepared, failed])
+
+            def copy_rank(*args, **kwargs):
+                launch.append(args)
+                return copy_rank_checkpoint(*args, **kwargs)
+
+            monkeypatch.setattr('twinkle_server.model.checkpoint.copy_rank_checkpoint', copy_rank)
+            service = SimpleNamespace(model=model, call_backend=call_backend)
+            token = checkpoint_execution.set(CheckpointExecution('training'))
+            try:
+                with pytest.raises(ray.exceptions.RayTaskError, match='injected rank-stage failure'):
+                    await manager.save_training('run', 'step', partial(save_checkpoint_weights, service))
+            finally:
+                checkpoint_execution.reset(token)
+            assert launch == []
+            assert not manager.get_ckpt_dir('run', 'weights/step').exists()
+            assert not list(Path(manager.get_save_dir('run')).glob('.pending-*'))
+            return
+
+        staged = await asyncio.to_thread(
+            collect, model.stage_server_checkpoint, [actor.stage.remote('step', 'training') for actor in ranks])
+        await asyncio.wait_for(asyncio.gather(
+            *(copy_rank_checkpoint(*rank, name='step', shared_dir=str(tmp_path)) for rank in staged)), 30)
         checkpoint = tmp_path / 'step'
-        assert len(list(checkpoint.iterdir())) == 5
-        reads = await asyncio.gather(*(actor.prefetch.remote(rank, str(checkpoint), str(tmp_path / str(rank)))
-                                       for rank, actor in enumerate(ranks)))
-        await asyncio.wait_for(asyncio.gather(*(receipt['read'] for receipt in reads)), 30)
-        for rank in range(2):
-            assert sorted(path.name for path in (tmp_path / str(rank)).iterdir()) == [
+        assert len(list(checkpoint.iterdir())) == 1 + 2 * world_size
+        prepared = await asyncio.to_thread(
+            collect, model.prefetch_server_checkpoint, [actor.prefetch.remote(str(checkpoint)) for actor in ranks])
+        await asyncio.wait_for(asyncio.gather(
+            *(prefetch_rank_checkpoint(*rank, shared_dir=str(checkpoint)) for rank in prepared)), 30)
+        for rank, actor in enumerate(ranks):
+            assert await actor.prefetched_files.remote() == [
                 'adapter_config.json',
                 f'optimizer_rank_{rank}.safetensors',
                 f'optimizer_rank_{rank}.safetensors.json',

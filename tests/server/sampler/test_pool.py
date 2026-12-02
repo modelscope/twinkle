@@ -2,11 +2,15 @@
 """Pool decisions against a controllable driver, without Ray or GPU side effects."""
 import asyncio
 import json
+from functools import partial
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from starlette.requests import Request
 
+from twinkle_server.checkpoint import create_checkpoint_manager
+from twinkle_server.checkpoint import checkpoint_manager as storage
 from twinkle_server.config.application_spec import SamplerArgs
 from twinkle_server.exceptions import RequestRejectedError
 from twinkle_server.lifecycle.submit import resolve_twinkle_adapter_name
@@ -99,6 +103,64 @@ async def settle_starts(pool):
 
 async def settle_jobs(pool):
     await asyncio.gather(*tuple(pool.lifecycle.jobs), return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('full_checkpoint', [False, True])
+async def test_sampler_holds_selected_version_through_generation_after_reply(tmp_path, monkeypatch, full_checkpoint):
+    monkeypatch.setattr('twinkle_server.checkpoint.training_run_manager.TWINKLE_DEFAULT_SAVE_DIR', str(tmp_path))
+    manager = create_checkpoint_manager('owner', client_type='twinkle')
+    manager.training_run_manager._write_info('run', {'base_model': 'mock'})
+    filename = 'model.safetensors' if full_checkpoint else 'adapter_config.json'
+
+    async def save(value, name, output_dir):
+        directory = Path(output_dir, name)
+        directory.mkdir()
+        (directory / filename).write_text(value)
+        return str(directory)
+
+    uri, public = await manager.save_sampler('run', 'step', partial(save, 'old'))
+    old = Path(public).resolve()
+    pool, driver, _ = setup(minimum=1, maximum=1)
+    blocked = asyncio.Event()
+    acquire = storage.acquire_lock
+
+    def observe_lock(lock, blocking):
+        acquired = acquire(lock, blocking)
+        if not acquired:
+            blocked.set()
+        return acquired
+
+    monkeypatch.setattr(storage, 'acquire_lock', observe_lock)
+    wait_operation = driver.wait_operation
+
+    async def finish_operation(*args):
+        await wait_operation(*args)
+        assert (old / filename).read_text() == 'old'
+
+    driver.wait_operation = finish_operation
+    overwrite = None
+    try:
+        reply = await asyncio.wait_for(pool.request(request(), checkpoint=('owner', uri)), 4)
+        assert json.loads(reply['body'])['status'] == 'pending'
+        assert driver.calls[-1][1]['checkpoint_path'] == str(old)
+        if not full_checkpoint:
+            peer = await asyncio.wait_for(pool.request(request(), checkpoint=('owner', uri)), 4)
+            assert json.loads(peer['body'])['status'] == 'pending'
+            assert driver.calls[-1][1]['checkpoint_path'] == str(old)
+        overwrite = asyncio.create_task(manager.save_sampler('run', 'step', partial(save, 'new')))
+        await asyncio.wait_for(blocked.wait(), 4)
+        assert not overwrite.done()
+        assert (old / filename).read_text() == 'old'
+        driver.finish.set()
+        await asyncio.wait_for(overwrite, 4)
+        assert not old.exists()
+        assert Path(public, filename).read_text() == 'new'
+    finally:
+        driver.finish.set()
+        if overwrite is not None:
+            await asyncio.gather(overwrite, return_exceptions=True)
+        await pool.shutdown()
 
 
 @pytest.mark.asyncio

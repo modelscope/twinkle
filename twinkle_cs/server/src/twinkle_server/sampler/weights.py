@@ -2,11 +2,15 @@
 """Run checkpoint loading and generation as one owned sampling job."""
 from __future__ import annotations
 
+import asyncio
 import glob
 import os
+from contextlib import asynccontextmanager
 from safetensors import SafetensorError
 
 from twinkle.utils import FullWeightLoadError
+from twinkle_server.checkpoint import create_checkpoint_manager
+from twinkle_server.checkpoint.checkpoint_manager import await_checkpoint_io
 from twinkle_server.exceptions import RequestRejectedError
 from twinkle_server.task_queue.backend_gate import BACKEND_TIMEOUT_EXCEPTIONS
 
@@ -53,3 +57,24 @@ async def sample_with_weights(service, resolved_uri: str | None, generate, *, fu
         return await generate(adapter_path)
 
     return await service.sampling_guard.run(job, exclusive=full_checkpoint)
+
+
+@asynccontextmanager
+async def hold_sampling_checkpoint(token, uri, *, client_type='twinkle', physical_path=None):
+    manager = create_checkpoint_manager(token, client_type=client_type)
+    async with manager.hold_adapter_uri(uri, physical_path=physical_path) as path:
+        yield path
+
+
+async def sample_with_checkpoint(service, request, token, uri, generate, *, client_type='twinkle'):
+    if not uri:
+        return await sample_with_weights(service, None, generate)
+    async with hold_sampling_checkpoint(
+        token, uri, client_type=client_type, physical_path=request.scope.get('state', {}).get('checkpoint_path'),
+    ) as path:
+        if client_type == 'tinker' and path and not await asyncio.to_thread(os.path.exists, path):
+            raise RequestRejectedError(f'Adapter URI {uri} does not exist. Please check the model path.')
+        sampling = sample_with_weights(service, path, generate)
+        if uri.startswith('twinkle://'):
+            return await await_checkpoint_io(asyncio.create_task(sampling))
+        return await sampling

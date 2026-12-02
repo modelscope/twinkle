@@ -24,6 +24,7 @@ from ray.exceptions import GetTimeoutError
 from typing import Any
 
 from twinkle_server.exceptions import BackendBusyError
+from .types import checkpoint_execution
 
 # Backend execution has the same deadline semantics for asyncio and Ray waits.
 BACKEND_TIMEOUT_EXCEPTIONS = (TimeoutError, GetTimeoutError)
@@ -89,6 +90,7 @@ class BackendGate:
         """
         loop = asyncio.get_running_loop()
         gate = self._admission if admit else None
+        checkpoint = checkpoint_execution.get() if gate is not None else None
         if gate is not None:
             await self._acquire(gate)
 
@@ -102,10 +104,16 @@ class BackendGate:
 
         if gate is not None:
 
-            def release_gate(_future) -> None:
+            def release_gate(completed) -> None:
 
                 def release() -> None:
-                    self._poisoned.clear()
+                    if checkpoint is not None and not completed.cancelled() and isinstance(
+                        completed.exception(), GetTimeoutError
+                    ):
+                        # The thread stopped waiting, but the Ray ranks may still be executing.
+                        self._poisoned.set()
+                    else:
+                        self._poisoned.clear()
                     if gate.locked():
                         gate.release()
 
@@ -117,12 +125,19 @@ class BackendGate:
         execution = asyncio.wrap_future(concurrent_future, loop=loop)
         try:
             return await (asyncio.shield(execution) if wait_on_cancel else execution)
+        except GetTimeoutError:
+            if checkpoint is not None:
+                checkpoint.backend_unconfirmed = True
+            raise
         except asyncio.CancelledError:
-            if gate is not None and concurrent_future.running():
+            running = not concurrent_future.cancel() and concurrent_future.running()
+            if gate is not None and running:
                 self._poisoned.set()
+            if checkpoint is not None:
+                checkpoint.backend_unconfirmed = running or (
+                    not concurrent_future.cancelled() and isinstance(concurrent_future.exception(), GetTimeoutError)
+                )
             if wait_on_cancel:
-                # A queued call can be dropped. A running call must release its resources first.
-                concurrent_future.cancel()
                 while not execution.done():
                     try:
                         await asyncio.shield(execution)

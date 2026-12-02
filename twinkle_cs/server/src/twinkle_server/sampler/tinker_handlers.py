@@ -9,7 +9,6 @@ schedule_concurrent_task() returning UntypedAPIFuture.
 from __future__ import annotations
 
 import asyncio
-import os
 from collections.abc import Callable
 from fastapi import Depends, FastAPI, Request
 from tinker import types
@@ -24,7 +23,7 @@ from twinkle_server.checkpoint import create_checkpoint_manager
 from twinkle_server.exceptions import RequestRejectedError
 from twinkle_server.lifecycle.sampling_target import resolve_tinker_sampling_target
 from twinkle_server.sampler.submission import existing_sample, sample_submission
-from twinkle_server.sampler.weights import sample_with_weights
+from twinkle_server.sampler.weights import sample_with_checkpoint
 from .runtime import request_execution_scope, validate_prompt_lengths
 
 
@@ -88,15 +87,6 @@ def _register_tinker_sampler_routes(app: FastAPI, self_fn: Callable[[], SamplerM
         async def _do_sample():
             prompt_inputs = {'input_ids': prompt_tokens}
 
-            # Parse and resolve adapter URI from model_path
-            adapter_uri = None
-            if model_path:
-                _, adapter_uri = checkpoint_manager.parse_adapter_uri(model_path)
-
-            # Base-model sampling is valid when no model_path was provided.
-            if adapter_uri and not os.path.exists(adapter_uri):
-                raise RequestRejectedError(f'Adapter URI {model_path} does not exist. Please check the model_path.')
-
             # Convert tinker SamplingParams to twinkle SamplingParams if needed
             sampling_params = None
             if body.sampling_params:
@@ -123,7 +113,7 @@ def _register_tinker_sampler_routes(app: FastAPI, self_fn: Callable[[], SamplerM
                     token_only=True,
                 )
 
-            responses = await sample_with_weights(self, adapter_uri, generate)
+            responses = await sample_with_checkpoint(self, request, token, model_path, generate, client_type='tinker')
             tinker_sequences = []
             for response in responses:
                 # twinkle logprobs are ``List[List[Tuple[int, float]]]``

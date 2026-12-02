@@ -7,8 +7,9 @@ import logging
 import math
 import time
 import uuid
-from copy import deepcopy
+from contextlib import AsyncExitStack
 from contextvars import Context
+from copy import deepcopy
 from dataclasses import asdict, dataclass, field
 from typing import TYPE_CHECKING, Literal
 
@@ -26,6 +27,7 @@ from twinkle_server.identity import sampler_controller_name, sampling_pool_id
 from twinkle_server.resources.instances import InstanceLifecycle
 from twinkle_server.sampler.concurrency import SamplerConcurrency
 from twinkle_server.sampler.submission import SampleSubmission
+from twinkle_server.sampler.weights import hold_sampling_checkpoint, is_full_checkpoint
 from twinkle_server.telemetry.tracing import extract_context, traced_operation
 
 logger = logging.getLogger(__name__.replace('twinkle_server', 'twinkle.server', 1))
@@ -83,7 +85,7 @@ class SamplerController:
 
     async def initialize(self):
         if self._initialization is None:
-            self._initialization = Context().run(asyncio.create_task, self._initialize())
+            self._initialization = asyncio.create_task(self._initialize(), context=Context())
         await asyncio.shield(self._initialization)
 
     async def _initialize(self):
@@ -258,7 +260,7 @@ class SamplerController:
             await self._release(seed, seed_ticket)
 
     async def request(self, payload: ForwardedRequest, stream_queue=None, full_path=None,
-                      submission: SampleSubmission | None = None) -> ForwardedReply:
+                      submission: SampleSubmission | None = None, *, checkpoint=None) -> ForwardedReply:
         await self.initialize()
         endpoint = payload["endpoint"]
         if endpoint == "twinkle/create":
@@ -328,16 +330,36 @@ class SamplerController:
             await operation()
             return True
 
+        async def dispatch(timeout):
+            if control or full_path is not None:
+                await self._guard.run(operation, exclusive=True, queue_timeout=timeout)
+            else:
+                deadline = asyncio.get_running_loop().time() + timeout
+                if not await self._guard.run(read_if_weights_match, queue_timeout=timeout):
+                    remaining = max(0.0, deadline - asyncio.get_running_loop().time())
+                    await self._guard.run(operation, exclusive=True, queue_timeout=remaining)
+
         async def guarded():
+            nonlocal full_path
             try:
                 timeout = self.args.queue_config.queue_timeout
-                if control or full_path is not None:
-                    await self._guard.run(operation, exclusive=True, queue_timeout=timeout)
-                else:
-                    deadline = asyncio.get_running_loop().time() + timeout
-                    if not await self._guard.run(read_if_weights_match, queue_timeout=timeout):
-                        remaining = max(0.0, deadline - asyncio.get_running_loop().time())
-                        await self._guard.run(operation, exclusive=True, queue_timeout=remaining)
+                if checkpoint is None:
+                    await dispatch(timeout)
+                    return
+                token, uri = checkpoint
+                client_type = "tinker" if endpoint.startswith("tinker/") else "twinkle"
+                loop = asyncio.get_running_loop()
+                deadline = loop.time() + timeout
+                async with AsyncExitStack() as stack:
+                    try:
+                        async with asyncio.timeout_at(deadline):
+                            path = await stack.enter_async_context(hold_sampling_checkpoint(token, uri,
+                                                                                           client_type=client_type))
+                            payload["checkpoint_path"] = path
+                            full_path = path if await asyncio.to_thread(is_full_checkpoint, path) else None
+                    except TimeoutError as error:
+                        raise ResourceExhaustedError("Timed out waiting for sampler checkpoint access") from error
+                    await dispatch(max(0.0, deadline - loop.time()))
             except BaseException as error:
                 if not reply_ready.done():
                     reply_ready.set_exception(error)

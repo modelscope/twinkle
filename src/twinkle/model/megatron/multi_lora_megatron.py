@@ -4,7 +4,6 @@ import numpy as np
 import os
 import random
 import re
-import shutil
 import tempfile
 import torch
 import torch.distributed as dist
@@ -30,7 +29,6 @@ from twinkle.utils.safetensors import load_state_dict, save_state_dict
 from ..base import ModelLoaderProtocol
 from ..multi_lora import MultiLora, MultiLoraTaskHeadSlots
 from ..tasks import get_task_spec_obj
-from .checkpoint_io import copy_rank_checkpoint, prefetch_rank_checkpoint
 from .utils._mindspeed_runtime import ensure_mindspeed_adaptor_patched, finalize_megatron_npu_patches
 from .megatron import MegatronModel
 from .mtp.mtp import MtpTrainingState
@@ -528,31 +526,37 @@ class MultiLoraMegatronModel(MegatronModel):
 
             return checkpoint_dir
 
-    @remote_function(dispatch='all', sync=True, lazy_collect=False, timeout=3600)
-    def stage_server_checkpoint(self, name: str, output_dir: str, **kwargs):
-        """Capture files on each rank before returning receipts for shared writes."""
-        # Put the scratch under /tmp even when TMPDIR points at shared storage.
-        local_dir = tempfile.mkdtemp(prefix='twinkle-checkpoint-', dir='/tmp')
+    @remote_function(dispatch='all', collect='flatten', sync=True, lazy_collect=False, timeout=3600)
+    def stage_server_checkpoint(self, name: str, checkpoint_kind: str, **kwargs):
+        """Prepare node-local files for the server to publish after all ranks succeed."""
+        import ray
+
+        staged = self.__dict__.setdefault('_server_checkpoint_writes', {})
+        previous = staged.pop(checkpoint_kind, None)
+        if previous is not None:
+            previous.cleanup()
+        local = tempfile.TemporaryDirectory(prefix='twinkle-checkpoint-', dir='/tmp')
         try:
-            os.mkdir(os.path.join(local_dir, name))
-            self.save(name, local_dir, **kwargs)
-            # The save's final barrier makes the snapshot consistent across ranks.
-            # Its Ray results contain only refs, never checkpoint tensor contents.
-            return {'write': copy_rank_checkpoint(local_dir, name, output_dir)}
+            os.mkdir(os.path.join(local.name, name))
+            self.save(name, local.name, **kwargs)
+            staged[checkpoint_kind] = local
+            return [(ray.get_runtime_context().get_node_id(), local.name)]
         except BaseException:
-            shutil.rmtree(local_dir)
+            local.cleanup()
             raise
 
-    @remote_function(dispatch='all', sync=True, lazy_collect=False, timeout=3600)
+    @remote_function(dispatch='all', collect='flatten', sync=True, lazy_collect=False, timeout=3600)
     def prefetch_server_checkpoint(self, checkpoint_dir: str, restore_id: str):
-        """Start each rank's local copy and return immediately to the compute queue."""
+        """Reserve a local destination for the server to populate."""
+        import ray
+
         previous = getattr(self, '_server_checkpoint_read', None)
         if previous is not None:
             previous[1].cleanup()
         local = tempfile.TemporaryDirectory(prefix='twinkle-checkpoint-read-', dir='/tmp')
         self._server_checkpoint_read = (restore_id, local)
         optimizer_name = os.path.basename(self._rank_local_optimizer_path(checkpoint_dir))
-        return {'read': prefetch_rank_checkpoint(checkpoint_dir, local.name, optimizer_name)}
+        return [(ray.get_runtime_context().get_node_id(), local.name, optimizer_name)]
 
     @remote_function(dispatch='all', collect='first', sync=True, lazy_collect=False, timeout=3600)
     def restore_server_checkpoint(self, restore_id: str, *, resume: bool, **kwargs):

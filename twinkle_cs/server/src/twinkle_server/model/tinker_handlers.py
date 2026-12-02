@@ -303,12 +303,12 @@ def _register_model_tinker_routes(app: FastAPI, self_fn: Callable[[], ModelManag
                 output_dir=resolved.checkpoint_dir if resolved.is_twinkle_path else None,
                 load_optimizer=body.optimizer,
                 adapter_name=model_adapter)
-            if body.optimizer and resolved.is_twinkle_path:
-                await restore_checkpoint_weights(
-                    self, checkpoint_dir=os.path.join(resolved.checkpoint_dir, resolved.checkpoint_name),
-                    resume=False, fallback=fallback, adapter_name=model_adapter)
-            else:
-                await fallback()
+            checkpoint_dir = (
+                os.path.join(resolved.checkpoint_dir, resolved.checkpoint_name) if resolved.is_twinkle_path else None
+            )
+            await restore_checkpoint_weights(
+                self, checkpoint_dir=checkpoint_dir, resume=False, fallback=fallback,
+                prefetch=body.optimizer, adapter_name=model_adapter)
             self.get_training_state(adapter_name).grad_ready = False
             return types.LoadWeightsResponse(path=body.path, type='load_weights')
 
@@ -320,4 +320,4 @@ def _register_model_tinker_routes(app: FastAPI, self_fn: Callable[[], ModelManag
             stream='tinker::load_weights',
             token=token,
             task_type='load_weights',
-            checkpoint_kind='restore' if body.optimizer and body.path.startswith('twinkle://') else None)
+            checkpoint_kind='restore' if body.path.startswith('twinkle://') else None)

@@ -27,8 +27,9 @@ def sample_submission(request, endpoint, base_model, body) -> SampleSubmission |
             if key is not None:
                 raise RequestRejectedError('Use either client_sample_id or the sample idempotency header.')
             token = get_token_from_request(request)
-            # Use the replica's canonical path on both sides of the Router.
-            fingerprint = hashlib.sha256(f'/{endpoint}\n{body.model_dump_json()}'.encode()).hexdigest()
+            # Preserve the SDK's polling ID and bind the receipt to this sampler.
+            payload = json.dumps([base_model, endpoint, body.model_dump(mode='json')], sort_keys=True)
+            fingerprint = hashlib.sha256(payload.encode()).hexdigest()
             return SampleSubmission(body.tracked_request_id(token), fingerprint)
     if key is None and endpoint == 'tinker/asample':
         session_id, sequence_id = body.get('sampling_session_id'), body.get('seq_id')

@@ -133,6 +133,8 @@ class SamplerRuntime:
                 "server": ("sampler", 80),
                 "client": ("controller", 0),
             }
+            if "checkpoint_path" in payload:
+                scope["state"]["checkpoint_path"] = payload["checkpoint_path"]
             try:
                 await self._rpc_app(scope, receive, send)
                 if not reply.done():

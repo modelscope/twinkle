@@ -589,16 +589,15 @@ def _register_model_twinkle_routes(app: FastAPI, self_fn: Callable[[], ModelMana
                 load_optimizer=body.load_optimizer,
                 token=token,
                 **kwargs)
-            if body.load_optimizer and resolved.is_twinkle_path:
-                await restore_checkpoint_weights(
-                    self, checkpoint_dir=os.path.join(resolved.checkpoint_dir, resolved.checkpoint_name),
-                    resume=False, fallback=fallback, adapter_name=model_adapter, **kwargs)
-            else:
-                await fallback()
+            checkpoint_dir = (
+                os.path.join(resolved.checkpoint_dir, resolved.checkpoint_name) if resolved.is_twinkle_path else None
+            )
+            await restore_checkpoint_weights(
+                self, checkpoint_dir=checkpoint_dir, resume=False, fallback=fallback,
+                prefetch=body.load_optimizer, adapter_name=model_adapter, **kwargs)
 
         return await run_submit(self, request, body, task_type='load', backend_call=_call,
-                                checkpoint_kind='restore' if body.load_optimizer and body.name.startswith('twinkle://')
-                                else None)
+                                checkpoint_kind='restore' if body.name.startswith('twinkle://') else None)
 
     @app.post('/twinkle/resume_from_checkpoint', response_model=types.TaskEnvelope)
     async def resume_from_checkpoint(
@@ -612,12 +611,13 @@ def _register_model_twinkle_routes(app: FastAPI, self_fn: Callable[[], ModelMana
             fallback = partial(self.call_backend, self.model.resume_from_checkpoint, checkpoint_dir,
                                resume_only_model=body.resume_only_model, adapter_name=model_adapter)
             ret = await restore_checkpoint_weights(
-                self, checkpoint_dir=checkpoint_dir, resume=True, fallback=fallback, adapter_name=model_adapter)
+                self, checkpoint_dir=checkpoint_dir if body.name.startswith('twinkle://') else None,
+                resume=True, fallback=fallback, prefetch=not body.resume_only_model, adapter_name=model_adapter)
             return {'result': ret}
 
         return await run_submit(
             self, request, body, task_type='resume', backend_call=_call,
-            checkpoint_kind='restore' if not body.resume_only_model and body.name.startswith('twinkle://') else None)
+            checkpoint_kind='restore' if body.name.startswith('twinkle://') else None)
 
     # ------------------------------------------------------------------ #
     # Adapter lifecycle (create / drop the adapter itself: no resource assert)

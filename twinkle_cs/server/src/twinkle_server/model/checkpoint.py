@@ -1,25 +1,27 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 """Checkpoint file I/O shared by the Twinkle and Tinker protocols."""
+
 import asyncio
 import os
+from functools import partial
 from uuid import uuid4
 
+from twinkle.model.megatron.checkpoint_io import copy_rank_checkpoint, prefetch_rank_checkpoint
+from twinkle_server.checkpoint.checkpoint_manager import await_checkpoint_io, hold_checkpoint_for_read
 from twinkle_server.task_queue.types import checkpoint_execution
 from twinkle_server.telemetry.tracing import traced_operation
 
 
-async def _await_rank_io(refs):
-    import ray
-
-    pending = asyncio.gather(*refs, return_exceptions=True)
-    try:
-        results = await asyncio.shield(pending)
-    except asyncio.CancelledError:
-        # Drain all CPU I/O before the staged directories can be released.
-        for ref in refs:
-            ray.cancel(ref)
-        await pending
-        raise
+async def _transfer_checkpoint(owner, method, transfer, *, dispatch_span, io_span, **kwargs):
+    with traced_operation(dispatch_span):
+        ranks = await owner.call_backend(method, **kwargs)
+    with traced_operation(io_span):
+        refs = []
+        try:
+            for rank in ranks:
+                refs.append(transfer(*rank))
+        finally:
+            results = await asyncio.gather(*refs, return_exceptions=True)
     for result in results:
         if isinstance(result, BaseException):
             raise result
@@ -28,31 +30,42 @@ async def _await_rank_io(refs):
 async def save_checkpoint_weights(self, *, name: str, output_dir: str, **kwargs):
     execution = checkpoint_execution.get()
     if execution is None:
-        return await self.call_backend(self.model.save, name=name, output_dir=output_dir, **kwargs)
+        save = self.call_backend(self.model.save, name=name, output_dir=output_dir, **kwargs)
+        return await await_checkpoint_io(asyncio.create_task(save))
 
-    with traced_operation('checkpoint.stage'):
-        receipts = await self.call_backend(self.model.stage_server_checkpoint, name=name, output_dir=output_dir, **kwargs)
-    execution.start_io()
-    with traced_operation('checkpoint.write'):
-        await _await_rank_io([receipt['write'] for receipt in receipts])
+    transfer = _transfer_checkpoint(
+        self,
+        self.model.stage_server_checkpoint,
+        partial(copy_rank_checkpoint, name=name, shared_dir=output_dir),
+        dispatch_span="checkpoint.stage",
+        io_span="checkpoint.write",
+        name=name,
+        checkpoint_kind=execution.kind,
+        **kwargs,
+    )
+    await await_checkpoint_io(asyncio.create_task(transfer))
     return os.path.join(output_dir, name)
 
 
-async def restore_checkpoint_weights(self, *, checkpoint_dir, resume, fallback, **kwargs):
-    execution = checkpoint_execution.get()
-    if execution is None:
+async def restore_checkpoint_weights(self, *, checkpoint_dir, resume, fallback, prefetch=True, **kwargs):
+    if checkpoint_dir is None:
         return await fallback()
 
-    restore_id = uuid4().hex
-    # Resolve the published version once. A new save with the same name must
-    # not change which files the different ranks read during this restore.
-    checkpoint_dir = os.path.realpath(checkpoint_dir)
-    receipts = await self.call_backend(
-        self.model.prefetch_server_checkpoint, checkpoint_dir=checkpoint_dir, restore_id=restore_id)
-    execution.start_io()
-    with traced_operation('checkpoint.read'):
-        await _await_rank_io([receipt['read'] for receipt in receipts])
-    execution.applying = True
-    with traced_operation('checkpoint.apply'):
+    async with hold_checkpoint_for_read(checkpoint_dir) as source:
+        if not prefetch or checkpoint_execution.get() is None:
+            return await await_checkpoint_io(asyncio.create_task(fallback()))
+        restore_id = uuid4().hex
+        transfer = _transfer_checkpoint(
+            self,
+            self.model.prefetch_server_checkpoint,
+            partial(prefetch_rank_checkpoint, shared_dir=os.fspath(source)),
+            dispatch_span="checkpoint.prefetch",
+            io_span="checkpoint.read",
+            checkpoint_dir=os.fspath(source),
+            restore_id=restore_id,
+        )
+        await await_checkpoint_io(asyncio.create_task(transfer))
+    with traced_operation("checkpoint.apply"):
         return await self.call_backend(
-            self.model.restore_server_checkpoint, restore_id=restore_id, resume=resume, **kwargs)
+            self.model.restore_server_checkpoint, restore_id=restore_id, resume=resume, **kwargs
+        )

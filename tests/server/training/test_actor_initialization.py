@@ -64,7 +64,11 @@ async def test_heartbeat_keeps_healthy_peer_alive_while_probe_and_close_block():
     cls = TrainingControllerActor.__ray_metadata__.modified_class
     good, bad = [SimpleNamespace(instance_id=name, state='READY') for name in ('good', 'bad')]
     probe_gate, close_gate = asyncio.Event(), asyncio.Event()
-    healthy_seen, close_started = asyncio.Event(), asyncio.Event()
+    healthy_seen, close_started, state_blocked = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def read_state(_key):
+        state_blocked.set()
+        await asyncio.Event().wait()
 
     async def health(instance):
         if instance is bad:
@@ -80,15 +84,18 @@ async def test_heartbeat_keeps_healthy_peer_alive_while_probe_and_close_block():
             healthy_seen.set()
 
     actor = SimpleNamespace(
-        store=SimpleNamespace(backend=SimpleNamespace(get=AsyncMock(return_value='active')),
+        store=SimpleNamespace(backend=SimpleNamespace(get=read_state),
                               key=lambda *args: 'active', models=SimpleNamespace(touch_replica_last_seen=touch)),
         core=SimpleNamespace(epoch='controller', instances={'bad': bad, 'good': good}, fail_instance=fail,
                              lifecycle=InstanceLifecycle('Training')),
         driver=SimpleNamespace(health=health), _unreachable_since={}, _failures={})
     actor._check_instance_health = lambda instance: cls._check_instance_health(actor, instance)
     actor._fail_unhealthy = lambda instance, message: cls._fail_unhealthy(actor, instance, message)
-    monitor = asyncio.create_task(cls._heartbeat(actor))
+    actor._persist_runtime_heartbeat = lambda identity: cls._persist_runtime_heartbeat(actor, identity)
+    heartbeat = asyncio.create_task(cls._heartbeat(actor))
+    monitor = asyncio.create_task(cls._monitor_runtime_health(actor))
     try:
+        await asyncio.wait_for(state_blocked.wait(), 1)
         await asyncio.wait_for(healthy_seen.wait(), 1)
         assert not probe_gate.is_set()
         probe_gate.set()
@@ -96,14 +103,15 @@ async def test_heartbeat_keeps_healthy_peer_alive_while_probe_and_close_block():
         # Closing a bad peer does not occupy the heartbeat monitor.
         healthy_seen.clear()
         await cls._check_instance_health(actor, good)
-        assert healthy_seen.is_set()
+        await asyncio.wait_for(healthy_seen.wait(), 1)
         cls._fail_unhealthy(actor, bad, 'duplicate')
-        assert len(actor.core.lifecycle.named_jobs) == 1
+        assert sum(key == ('health', 'bad') for key in actor.core.lifecycle.named_jobs) == 1
     finally:
         probe_gate.set()
         close_gate.set()
+        heartbeat.cancel()
         monitor.cancel()
-        await asyncio.gather(monitor, *actor.core.lifecycle.named_jobs.values(), return_exceptions=True)
+        await asyncio.gather(heartbeat, monitor, *actor.core.lifecycle.named_jobs.values(), return_exceptions=True)
     assert not actor.core.lifecycle.named_jobs
 
 
@@ -113,18 +121,32 @@ async def test_healthy_training_is_not_stopped_when_redis_heartbeat_fails():
     now = 0.0
     instance = SimpleNamespace(instance_id='healthy')
     check = AsyncMock(return_value={'unhealthy': False})
-    touch = AsyncMock(side_effect=TimeoutError('state backend is slow'))
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def persist(identity):
+        entered.set()
+        await release.wait()
+        raise TimeoutError('state backend is slow')
+
+    touch = AsyncMock(side_effect=persist)
     actor = SimpleNamespace(
         core=SimpleNamespace(lifecycle=InstanceLifecycle('Training', clock=lambda: now)),
         driver=SimpleNamespace(health=check),
         store=SimpleNamespace(models=SimpleNamespace(touch_replica_last_seen=touch)),
         _fail_unhealthy=Mock(),
     )
-    await cls._check_instance_health(actor, instance)
-    now = 31.0
-    await cls._check_instance_health(actor, instance)
-    assert touch.await_count == 2
-    actor._fail_unhealthy.assert_not_called()
+    actor._persist_runtime_heartbeat = lambda identity: cls._persist_runtime_heartbeat(actor, identity)
+    try:
+        await cls._check_instance_health(actor, instance)
+        await asyncio.wait_for(entered.wait(), 1)
+        now = 31.0
+        await asyncio.wait_for(cls._check_instance_health(actor, instance), 1)
+        assert check.await_count == 2
+        assert touch.await_count == 1
+        actor._fail_unhealthy.assert_not_called()
+    finally:
+        release.set()
+        await actor.core.lifecycle.join()
 
 
 @pytest.mark.asyncio

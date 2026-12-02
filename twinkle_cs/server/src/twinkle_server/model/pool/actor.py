@@ -48,7 +48,11 @@ class TrainingControllerActor:
             # First-time startup is rolled back by the launcher; auto-restart waits before retrying.
             self._restart_task = asyncio.create_task(self._restart_after_failure())
             raise
-        self._monitors = [asyncio.create_task(self._heartbeat()), asyncio.create_task(self._sweep())]
+        self._monitors = [
+            asyncio.create_task(self._heartbeat()),
+            asyncio.create_task(self._monitor_runtime_health()),
+            asyncio.create_task(self._sweep()),
+        ]
 
     async def _restart_after_failure(self):
         await asyncio.sleep(max(5.0, self.config.sweep_interval_s))
@@ -64,8 +68,10 @@ class TrainingControllerActor:
                 await self.store.models.touch_replica_last_seen(self.core.epoch)
             except Exception:
                 logger.exception("Training state heartbeat failed; admission remains fenced by the state backend")
-                await asyncio.sleep(5)
-                continue
+            await asyncio.sleep(5)
+
+    async def _monitor_runtime_health(self):
+        while True:
             await asyncio.gather(
                 *(
                     self._check_instance_health(instance)
@@ -80,11 +86,18 @@ class TrainingControllerActor:
         if healthy is False:
             self._fail_unhealthy(instance, "Training runtime became unavailable or reported a failed worker")
         elif healthy is True:
-            try:
-                await self.store.models.touch_replica_last_seen(instance.instance_id)
-            except Exception as error:
-                logger.warning("Could not persist heartbeat for training runtime %s (%s)",
-                               instance.instance_id, type(error).__name__)
+            self.core.lifecycle.spawn_once(
+                ("replica-heartbeat", instance.instance_id),
+                lambda: self._persist_runtime_heartbeat(instance.instance_id),
+            )
+
+    async def _persist_runtime_heartbeat(self, instance_id):
+        try:
+            async with asyncio.timeout(5):
+                await self.store.models.touch_replica_last_seen(instance_id)
+        except Exception as error:
+            logger.warning("Could not persist heartbeat for training runtime %s (%s)",
+                           instance_id, type(error).__name__)
 
     def _fail_unhealthy(self, instance, message):
         self.core.lifecycle.spawn_once(

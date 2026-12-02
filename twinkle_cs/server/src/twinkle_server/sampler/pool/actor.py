@@ -29,7 +29,7 @@ def create_controller_actor():
         async def initialize(self):
             await super().initialize()
             if not self._stopping and self._monitor_task is None:
-                self._monitor_task = Context().run(asyncio.create_task, self._monitor())
+                self._monitor_task = asyncio.create_task(self._monitor(), context=Context())
 
         async def shutdown(self):
             try:
