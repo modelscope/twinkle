@@ -17,7 +17,7 @@ Concepts, deployment, tuning and troubleshooting live in **[Agentic RL Deploymen
 
 `openenv` is enough for MBPP. Use `agentenv` when you need `unittest` + `@patch`, file writes, or pip installs.
 
-Either way the training host has 8 GPUs (`--model-gpus 4` + `--sampler-gpus 4`).
+Either way the training host has 8 GPUs (`MODEL_GPUS = 4` and `SAMPLER_GPUS = 4`).
 
 ## Run: openenv
 
@@ -85,21 +85,17 @@ sh run_agentenv.sh
 > "
 > ```
 
-## Arguments
+## Training configuration
 
-Command-line arguments are forwarded to `train.py` and override the `TRAIN_ARGS` defaults in `run_*.sh`:
+Set the training parameters in `train.py`, then start the selected backend with
+`sh run_openenv.sh` or `sh run_agentenv.sh`.
 
-```bash
-sh run_openenv.sh --max-steps 500 --batch-size 8
-```
+For a smoke test, set `BATCH_SIZE = 2`, `NUM_GENERATIONS = 4`, and `MAX_STEPS = 2`.
+Keep `BATCH_SIZE × NUM_GENERATIONS` at least as large as `MODEL_GPUS` so the
+length filter can admit a trainable batch.
 
-Smoke test. `batch-size × num-generations` **must be ≥ `--model-gpus`**, otherwise every batch is dropped by the length filter with only a warning:
-
-```bash
-sh run_openenv.sh --batch-size 2 --num-generations 4 --max-steps 2
-```
-
-`agentenv` memory = `batch-size × num-generations × 1GB + 8GB`, i.e. ~40GB at the default 32 concurrent sandboxes.
+`agentenv` memory is approximately `BATCH_SIZE × NUM_GENERATIONS × 1GB + 8GB`,
+or ~40GB at the default 32 concurrent sandboxes.
 
 ## Files
 
@@ -108,6 +104,6 @@ sh run_openenv.sh --batch-size 2 --num-generations 4 --max-steps 2
 | `train.py` | Training logic, backend-agnostic |
 | `_openenv.py` `_agentenv.py` | env construction, prompt, tools, hidden-test replay (the `_` prefix keeps them from shadowing the same-named pip packages) |
 | `openenv_server/` `agentenv_server/` | Per-backend `install.sh` (one-time setup) and `serve.sh` |
-| `run_openenv.sh` `run_agentenv.sh` | Launch commands and training hyper-parameters (keep both `TRAIN_ARGS` in sync) |
+| `run_openenv.sh` `run_agentenv.sh` | Backend connection settings and launch commands |
 
 To add a backend: write `_xxx.py` (`NAME`, `SYSTEM_PROMPT`, `TOOL_SCHEMA`, `make_env()`, `run_tests()`, `describe()`) and a `run_xxx.sh`, then add the name to `BACKENDS` in `train.py`.
