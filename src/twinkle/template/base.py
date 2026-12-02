@@ -377,7 +377,8 @@ class Template:
     def _engine_input_ids(self, input_ids):
         return input_ids
 
-    def _engine_prompt_ids(self, input_ids, trajectory, *, engine, add_generation_prompt, options):
+    def _engine_prompt_ids(self, input_ids, trajectory, *, engine, add_generation_prompt, options,
+                           original_ids=None, kept_indices=None):
         return self._engine_input_ids(input_ids)
 
     @staticmethod
@@ -927,7 +928,12 @@ class Template:
                 if ids is not None:
                     kept = result.pop('_kept_token_indices', None)
                     result.pop('_original_input_ids', None)
+                    engine_ids = self._engine_prompt_ids(
+                        ids, rendered, engine=engine, add_generation_prompt=intent.add_generation_prompt,
+                        options=options, original_ids=original_ids, kept_indices=kept)
                     if kept is not None:
+                        media = MediaBundle.from_sources(result)
+
                         def render_prefix(messages):
                             row = copy_trajectory(source)
                             row['messages'] = messages
@@ -942,9 +948,10 @@ class Template:
                             rendered['messages'], original_ids, kept, render_prefix=render_prefix,
                             span_cache=span_cache,
                             decode=lambda values: self.tokenizer.decode(values, skip_special_tokens=True))
-                    engine_ids = self._engine_prompt_ids(
-                        ids, rendered if kept is None else result, engine=engine,
-                        add_generation_prompt=intent.add_generation_prompt, options=options)
+                        # Slicing a message can replace its content blocks with decoded text.
+                        for field in ('images', 'videos', 'audios'):
+                            if values := getattr(media, field):
+                                result[field] = list(values)
                     engine_ids = list(self._engine_ids_tuple(engine_ids))
                     if not intent.expand_media:
                         result['input_ids'] = engine_ids

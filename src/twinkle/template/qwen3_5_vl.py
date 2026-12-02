@@ -15,7 +15,7 @@ from PIL import Image
 from twinkle import remote_class, requires
 from twinkle.data_format import InputFeature
 from twinkle.template.base import ImageInput, Template, VideoInput
-from twinkle.template.contract import MediaBundle
+from twinkle.template.contract import MaxLengthError, MediaBundle
 from twinkle.template.tools import HermesQwenParser
 from twinkle.template.utils import get_inputs_embeds_hf
 from twinkle.utils import load_mm_file
@@ -293,7 +293,8 @@ class Qwen3_5Template(Template):
                     kwargs['chat_template'] = chat_template.replace(video_placeholder, r'\n' + video_placeholder)
         return super()._apply_chat_template({**trajectory, 'messages': messages}, add_generation_prompt, **kwargs)
 
-    def _engine_prompt_ids(self, input_ids, trajectory, *, engine, add_generation_prompt, options):
+    def _engine_prompt_ids(self, input_ids, trajectory, *, engine, add_generation_prompt, options,
+                           original_ids=None, kept_indices=None):
         if engine != 'vllm' or not self.use_chat_template or not MediaBundle.from_sources(trajectory).videos:
             return super()._engine_prompt_ids(input_ids, trajectory, engine=engine,
                                               add_generation_prompt=add_generation_prompt, options=options)
@@ -301,7 +302,22 @@ class Qwen3_5Template(Template):
         # vLLM expects the original single placeholder and renders that entire sequence itself.
         render_options = {**options, 'tokenize': False}
         prompt = self._apply_chat_template(trajectory, add_generation_prompt, **render_options)
-        return self.tokenizer.encode(prompt, add_special_tokens=False)
+        engine_ids = self.tokenizer.encode(prompt, add_special_tokens=False)
+        if kept_indices is None:
+            return engine_ids
+
+        start, stop = kept_indices[0], kept_indices[-1] + 1
+        dropped_suffix = len(original_ids) - stop
+        engine_stop = len(engine_ids) - dropped_suffix
+        prefix, suffix = engine_ids[:start], engine_ids[engine_stop:]
+        # Only trim shared text tokens. Internal cuts or changes to a vision span would shift the
+        # expanded training prefix relative to the sequence that vLLM actually samples.
+        vision_markers = {self.config.vision_start_token_id, self.config.vision_end_token_id}
+        if (len(kept_indices) != stop - start or engine_stop <= start
+                or prefix != original_ids[:start] or suffix != original_ids[stop:]
+                or vision_markers.intersection(prefix + suffix)):
+            raise MaxLengthError('Qwen video prompt truncation would change its visual token sequence')
+        return engine_ids[start:engine_stop]
 
     def _post_encode(self, model, inputs: dict[str, Any]) -> dict[str, Any]:
         input_ids = inputs["input_ids"]

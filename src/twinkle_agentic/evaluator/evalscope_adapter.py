@@ -182,11 +182,13 @@ def _assistant_choice(raw: Any,
     )
 
 
-def _sequence_logprobs(sequence: Any, template: Any) -> Logprobs | None:
+def _sequence_logprobs(sequence: Any, template: Any, top_logprobs: int) -> Logprobs | None:
     values = read_value(sequence, 'logprobs')
-    if values is None:
-        return None
     tokens = read_value(sequence, 'tokens')
+    if values is None:
+        if tokens:
+            raise BackendContractError('Sampler returned tokens without requested logprobs')
+        return None
     if not isinstance(tokens, Sequence) or len(values) != len(tokens) or template is None:
         raise UnsupportedCapabilityError(
             'Exact token logprobs require token ids, aligned logprobs, and a template decoder')
@@ -194,9 +196,12 @@ def _sequence_logprobs(sequence: Any, template: Any) -> Logprobs | None:
     for token_id, position in zip(tokens, values, strict=True):
         if not position:
             raise BackendContractError('Sampler returned an empty logprob position')
+        own = next((score for candidate, score in position if candidate == token_id), None)
+        if own is None:
+            raise BackendContractError(f'Sampled token {token_id} is missing from the returned logprobs')
         token = template.decode([token_id])
-        top = [TopLogprob(token=template.decode([candidate]), logprob=score) for candidate, score in position]
-        own = next((score for candidate, score in position if candidate == token_id), position[0][1])
+        candidates = sorted(position, key=lambda entry: entry[1], reverse=True)[:top_logprobs] if top_logprobs else []
+        top = [TopLogprob(token=template.decode([candidate]), logprob=score) for candidate, score in candidates]
         result.append(Logprob(token=token, logprob=own, top_logprobs=top))
     return Logprobs(content=result)
 
@@ -403,8 +408,13 @@ class SamplerModelAPI(_BaseModelAPI):
         request_id = self._next_request_id()
         trajectory = to_twinkle_trajectory(input, tools, include_tools=tool_choice != 'none',
                                            convert_media=self._convert_media)
+        params = self._sampling_params(config)
+        top_logprobs = config.top_logprobs or 0
+        if config.logprobs:
+            # Twinkle's vLLM and SGLang samplers reserve 1 for the sampled token alone.
+            params.logprobs = 2 if top_logprobs == 1 else top_logprobs
         started = monotonic()
-        response = self._submit(trajectory, self._sampling_params(config))
+        response = self._submit(trajectory, params)
         elapsed = monotonic() - started
         sequences = read_value(response, 'sequences')
         if not isinstance(sequences, Sequence) or not sequences:
@@ -441,8 +451,7 @@ class SamplerModelAPI(_BaseModelAPI):
                     choice_index=index,
                     decoded=decoded,
                     stop_reason=stop_reason,
-                    logprobs=_sequence_logprobs(sequence, self.template)
-                    if 'top_logprobs' in self._explicit_generation_keys else None,
+                    logprobs=_sequence_logprobs(sequence, self.template, top_logprobs) if config.logprobs else None,
                 ))
         prompt_ids = read_value(response, 'prompt_token_ids')
         output_tokens = sum(len(read_value(sequence, 'tokens', []) or []) for sequence in sequences)

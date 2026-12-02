@@ -249,6 +249,38 @@ def test_video_prompt_preserves_timestamps_and_projects_one_vllm_placeholder(tem
 
 
 @requires_model
+@pytest.mark.parametrize('strategy', ['left', 'right'])
+def test_video_prompt_truncation_keeps_media_and_slices_the_same_prefix(template, monkeypatch, strategy):
+    import torch
+
+    from twinkle.template.contract import MaxLengthError, MediaBundle
+    from twinkle.template.qwen3_5_vl import _PreparedVideo
+
+    _skip_without_chat_template(template)
+    if not hasattr(template.processor, 'video_processor'):
+        pytest.skip('the processor does not accept video')
+    frames = torch.zeros((4, 3, 128, 128), dtype=torch.uint8)
+    metadata = {'fps': 1.0, 'total_num_frames': 8, 'frames_indices': [0, 2, 4, 6]}
+    monkeypatch.setattr(template, '_fetch_video', lambda _: _PreparedVideo(frames, metadata))
+    trajectory = {'messages': [{'role': 'user', 'content': [
+        {'type': 'text', 'text': 'Describe this. ' * 20},
+        {'type': 'video', 'video': 'example.mp4'},
+        {'type': 'text', 'text': 'Answer briefly. ' * 20},
+    ]}]}
+    full = template.encode_prompt(trajectory)
+    clipped = template.replace(max_length=len(full['input_ids']) - 7, truncation_strategy=strategy)
+    prompt = clipped.encode_prompt(trajectory)
+
+    keep = slice(7, None) if strategy == 'left' else slice(None, -7)
+    assert prompt['input_ids'] == full['input_ids'][keep]
+    assert prompt['engine_input_ids'] == full['engine_input_ids'][keep]
+    assert MediaBundle.from_sources(prompt).videos == ('example.mp4',)
+    too_short = template.replace(max_length=1, truncation_strategy=strategy)
+    with pytest.raises(MaxLengthError, match='would change its visual token sequence'):
+        too_short.encode_prompt(trajectory)
+
+
+@requires_model
 def test_vllm_image_payload_uses_same_resize_as_training_prompt(template, tmp_path):
     from types import SimpleNamespace
 

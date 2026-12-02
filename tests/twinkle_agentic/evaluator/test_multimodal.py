@@ -10,6 +10,7 @@ pytest.importorskip('evalscope')
 from evalscope.api.messages import ChatMessageUser, ContentAudio, ContentVideo
 from evalscope.api.model import GenerateConfig
 
+from twinkle.data_format import SampledSequence, SampleResponse
 from twinkle.protocol.json_utils import wire_trajectory
 from twinkle.template.contract import MediaBundle
 from twinkle_agentic.evaluator import Evaluator
@@ -176,6 +177,56 @@ def test_openai_rejects_conflicting_top_k_and_missing_requested_logprobs(openai_
     with pytest.raises(BackendContractError, match='without requested logprobs'):
         adapter.generate([ChatMessageUser(content='text')], [], 'auto', GenerateConfig(logprobs=True))
     assert len(requests) == 1
+
+
+@pytest.mark.parametrize('top_logprobs, expected_request, expected_top', [
+    (None, 0, []), (0, 0, []), (1, 2, ['5']), (2, 2, ['5', '6']),
+])
+def test_sampler_returns_the_sampled_token_and_requested_top_logprobs(top_logprobs, expected_request, expected_top):
+    positions = [[(4, -2.0), (6, -1.0), (5, -0.1)]]
+    choice, requested = _generate_sampler_logprobs(positions, top_logprobs)
+
+    assert requested == expected_request
+    logprob, = choice.logprobs.content
+    assert (logprob.token, logprob.logprob) == ('4', -2.0)
+    assert [candidate.token for candidate in logprob.top_logprobs] == expected_top
+
+
+@pytest.mark.parametrize('positions, error, message', [
+    (None, BackendContractError, 'without requested logprobs'),
+    ([], UnsupportedCapabilityError, 'aligned logprobs'),
+    ([[]], BackendContractError, 'empty logprob position'),
+    ([[(5, -0.1)]], BackendContractError, 'Sampled token 4 is missing'),
+])
+def test_sampler_rejects_missing_or_misaligned_logprobs(positions, error, message):
+    with pytest.raises(error, match=message):
+        _generate_sampler_logprobs(positions, None)
+
+
+def _generate_sampler_logprobs(positions, top_logprobs):
+    class Sampler:
+        requested = None
+
+        def sample(self, inputs, sampling_params):
+            self.requested = sampling_params.logprobs
+            return [SampleResponse(sequences=[SampledSequence(
+                stop_reason='stop', tokens=[4], decoded='4', logprobs=positions)])]
+
+    class Template:
+        def decode(self, tokens):
+            return str(tokens[0])
+
+    sampler = Sampler()
+    options = {'logprobs': True}
+    if top_logprobs is not None:
+        options['top_logprobs'] = top_logprobs
+    adapter = SamplerModelAPI(sampler, 'test-model', Template(), set(options), batch_size=1, batch_wait_ms=0,
+                              sampler_kwargs={})
+    try:
+        result = adapter.generate([ChatMessageUser(content='test')], [], 'auto', GenerateConfig(**options))
+        return result.choices[0], sampler.requested
+    finally:
+        adapter.batcher.close()
 
 
 def _evaluate(tmp_path, content, *, ignore_errors=False, **backend):
