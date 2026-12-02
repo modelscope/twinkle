@@ -75,4 +75,4 @@ task_config = {
 }
 ```
 
-评测视频或音频时，使用支持相应输入的 OpenAI 兼容服务。视频样本提供完整文件，样本级 `start`、`end` 和 `fps` 会报错。
+评测视频或音频时，使用支持相应输入的 OpenAI 兼容服务。视频样本用 `video_url.url` 指向完整视频，省略 `start`、`end` 和 `fps`。这些字段放在 `video_url` 内会报错，放在 `video_url` 同级会被忽略。

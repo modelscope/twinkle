@@ -75,4 +75,4 @@ task_config = {
 }
 ```
 
-For video or audio evaluation, choose an OpenAI-compatible service that accepts the input you want to evaluate. Pass whole video files. Sample-level `start`, `end`, and `fps` fields raise an error.
+For video or audio evaluation, choose an OpenAI-compatible service that supports the input. For video, use `video_url.url` to point to the complete video. Omit `start`, `end`, and `fps`. The evaluator rejects these fields inside `video_url`. When placed alongside `video_url`, these three fields are ignored.

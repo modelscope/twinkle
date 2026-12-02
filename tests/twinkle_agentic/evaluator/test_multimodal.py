@@ -50,13 +50,24 @@ def openai_server():
             thread.join()
 
 
-def test_native_evaluation_sends_openai_media_in_order(tmp_path, openai_server):
+@pytest.mark.parametrize('audio_source', ['base64', 'data_uri', 'file'])
+def test_native_evaluation_sends_openai_media_in_order(tmp_path, monkeypatch, openai_server, audio_source):
     api, requests, _ = openai_server
     image = tmp_path / 'image.png'
     image.write_bytes(b'image payload')
     video = tmp_path / 'video.mp4'
     video.write_bytes(b'video payload')
-    audio = base64.b64encode(b'audio payload').decode()
+    audio_bytes = b'audio payload'
+    audio = base64.b64encode(audio_bytes).decode()
+    if audio_source == 'file':
+        monkeypatch.chdir(tmp_path)
+        audio_path = tmp_path / 'clip'
+        audio_path.write_bytes(audio_bytes)
+        audio_input = audio_path.name
+    elif audio_source == 'data_uri':
+        audio_input = f'data:audio/wav;base64,{audio}'
+    else:
+        audio_input = audio
     remote_image = 'https://example.test/image.jpg'
     content = [
         {'type': 'text', 'text': 'First'},
@@ -64,7 +75,7 @@ def test_native_evaluation_sends_openai_media_in_order(tmp_path, openai_server):
         {'type': 'text', 'text': 'Then'},
         {'type': 'image_url', 'image_url': {'url': remote_image}},
         {'type': 'video_url', 'video_url': {'url': str(video)}},
-        {'type': 'input_audio', 'input_audio': {'data': f'data:audio/wav;base64,{audio}', 'format': 'wav'}},
+        {'type': 'input_audio', 'input_audio': {'data': audio_input, 'format': 'wav'}},
     ]
     report = _evaluate(tmp_path, content, api=api)
 
@@ -83,12 +94,12 @@ def test_native_evaluation_sends_openai_media_in_order(tmp_path, openai_server):
 
 
 @pytest.mark.parametrize('host', ['dashscope.aliyuncs.com', 'workspace.cn-beijing.maas.aliyuncs.com'])
-def test_dashscope_audio_retains_data_uri(host):
+@pytest.mark.parametrize('audio', ['YXVkaW8=', 'data:audio/mpeg;base64,YXVkaW8='])
+def test_dashscope_audio_uses_data_uri(host, audio):
     api = OpenAI('test-model', api_key='test', base_url=f'https://{host}/compatible-mode/v1')
     adapter = ProtocolModelAPI(api, api.model, set())
-    data_uri = 'data:audio/mpeg;base64,YXVkaW8='
-    assert adapter._convert_media(ContentAudio(audio=data_uri, format='mp3')) == {
-        'type': 'input_audio', 'input_audio': {'data': data_uri, 'format': 'mp3'}}
+    assert adapter._convert_media(ContentAudio(audio=audio, format='mp3')) == {
+        'type': 'input_audio', 'input_audio': {'data': 'data:audio/mpeg;base64,YXVkaW8=', 'format': 'mp3'}}
 
 
 def test_native_sampler_keeps_inline_media_in_trajectory_and_http_wire(tmp_path, recording_sampler):

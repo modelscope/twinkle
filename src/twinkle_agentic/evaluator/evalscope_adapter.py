@@ -1,7 +1,9 @@
 """Adapt EvalScope messages and generation results to Twinkle backends."""
 
+from base64 import b64decode
 from collections.abc import Callable, Mapping, Sequence
 from copy import deepcopy
+from os.path import exists
 from threading import Lock
 from time import monotonic
 from typing import Any
@@ -52,6 +54,17 @@ _OPENAI_FIELDS = {
 }
 _MEDIA_TYPES = {'image': ContentImage, 'video': ContentVideo, 'audio': ContentAudio}
 _MediaConverter = Callable[[ContentImage | ContentVideo | ContentAudio], dict[str, Any]]
+
+
+def _normalize_audio_source(source: str, mime_type: str) -> str:
+    # EvalScope accepts paths, URLs and data URIs. Wrap raw Base64 after checking for a local path.
+    try:
+        decoded = b64decode(source, validate=True)
+    except ValueError:
+        return source
+    if decoded and not exists(source):
+        return f'data:{mime_type};base64,{source}'
+    return source
 
 
 def _content_parts(
@@ -274,15 +287,18 @@ class ProtocolModelAPI(_BaseModelAPI):
 
     def _convert_media(self, media: ContentImage | ContentVideo | ContentAudio) -> dict[str, Any]:
         base_url = self.api._base_url
+        if not isinstance(media, ContentAudio):
+            return openai_chat_completion_part(media, base_url=base_url)
+
+        mime_type = 'audio/wav' if media.format == 'wav' else 'audio/mpeg'
+        source = _normalize_audio_source(media.audio, mime_type)
+        part = openai_chat_completion_part(media.model_copy(update={'audio': source}), base_url=base_url)
         # EvalScope 1.15 recognizes the legacy DashScope host. Workspace hosts use the same audio
         # format and also need the data URI prefix, even though their names do not contain dashscope.
         host = urlsplit(base_url).hostname or ''
-        workspace = host.endswith('.maas.aliyuncs.com')
-        part = openai_chat_completion_part(media, base_url=base_url)
-        if workspace and isinstance(media, ContentAudio):
+        if host.endswith('.maas.aliyuncs.com'):
             audio = part['input_audio']
             if not audio['data'].startswith('data:'):
-                mime_type = 'audio/wav' if media.format == 'wav' else 'audio/mpeg'
                 audio['data'] = f'data:{mime_type};base64,{audio["data"]}'
         return part
 
