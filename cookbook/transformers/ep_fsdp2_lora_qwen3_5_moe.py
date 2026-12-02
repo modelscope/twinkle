@@ -84,7 +84,11 @@ def save_checkpoint(model: TransformersModel, checkpoint_name: str, dataloader: 
 
 
 def train():
-    config = AutoConfig.from_pretrained(MODEL_ID, trust_remote_code=True)
+    from twinkle.hub import HubOperation
+    config = AutoConfig.from_pretrained(
+        HubOperation.download_model(MODEL_ID, ignore_model=True),
+        trust_remote_code=True,
+    )
     text_config = getattr(config, 'text_config', config)
     if hasattr(text_config, 'use_cache'):
         text_config.use_cache = False
