@@ -333,6 +333,11 @@ def _read_hf_state_dict(checkpoint_dir: str) -> Dict[str, torch.Tensor]:
     return state_dict
 
 
+#: Checkpoint files only an optimizer-state resume reads (weights-only loads skip downloading them).
+_OPTIMIZER_STATE_PATTERNS = ('optimizer.pt', 'optimizer_dcp/*', 'scheduler.pt', 'rng_state_rank_*.pt',
+                             'global_step*/*', 'latest', 'zero_to_fp32.py', 'zero_to_torch.py')
+
+
 @remote_class()
 class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, DeltaTrainerMixin,
                        FSDP2DeltaBackend):
@@ -2796,11 +2801,20 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                 save_total_limit: Maximum number of completed checkpoint directories to retain.
                 async_save: Offload the staged weight/tokenizer/trainer-state file I/O to a background
                     writer (the state itself is always gathered synchronously).
+                upload_mode: Remote output only. 'sync' uploads inside the save; 'background' returns to
+                    training once the checkpoint is staged and uploads in the background.
+                staging: Remote output only. 'disk' stages under ``staging_root()``; 'memory' stages in a
+                    RAM tmpfs (``memory_staging_root()``), so the checkpoint never touches local disk.
         """
         adapter_name = kwargs.pop('adapter_name', self._get_default_group())
         safe_serialization = kwargs.pop('safe_serialization', True)
         max_shard_size = kwargs.pop('max_shard_size', '5GB')
         save_total_limit = kwargs.pop('save_total_limit', None)
+        remote_save_total_limit = kwargs.pop('remote_save_total_limit', None)
+        upload_mode = kwargs.pop('upload_mode', 'sync')
+        staging = kwargs.pop('staging', 'disk')
+        # FSDP2: 'dcp' writes the optimizer as per-rank shards instead of one rank-0 optimizer.pt.
+        self._optimizer_format = kwargs.pop('optimizer_format', 'full')
         async_save = kwargs.pop('async_save', False)
         optimizer_config = self.optimizer_group[adapter_name]
         if name is None:
@@ -2815,8 +2829,11 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         # A local destination leases checkpoint_dir itself (the existing I/O runs in
         # place); a remote one stages locally and flushes into the object store.
         lease = Storage.from_url(checkpoint_dir).write_lease(
-            checkpoint_dir, markers=('trainer_state.json',) if kwargs.get('save_optimizer', False) else ())
-        lease.rotate = lambda: rotate_checkpoints(output_dir, lease.target, save_total_limit)
+            checkpoint_dir,
+            markers=('trainer_state.json',) if kwargs.get('save_optimizer', False) else (),
+            memory=staging == 'memory')
+        lease.rotate = lambda: rotate_checkpoints(output_dir, lease.target, save_total_limit,
+                                                  remote_save_total_limit)
         checkpoint_dir = lease.path
         if isinstance(self.strategy, NativeFSDPStrategy) and self.strategy.use_rank0_pretrained_broadcast():
             # Initial adapter snapshots precede the first forward. Materialize on every
@@ -2891,7 +2908,13 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             self._defer_lease_seal(lease)
         else:
             _write_checkpoint()
-            lease.commit()
+            if upload_mode == 'background' and lease.storage.remote:
+                # The checkpoint is fully written locally; only the upload runs in the background.
+                # The seal (barrier -> markers -> staging cleanup -> rotation) waits for the next join.
+                self.submit_async_write(lease.flush_files)
+                self._defer_lease_seal(lease)
+            else:
+                lease.commit()
         return lease.target
 
     def _get_adapter_state_dict_for_save(self, adapter_name: str) -> dict:
@@ -2915,11 +2938,13 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         if optimizer is not None:
             optimizer_path = os.path.join(output_dir, 'optimizer.pt')
             name_mapping = self._optimizer_param_name_mapping(adapter_name, optimizer)
+            fmt = getattr(self, '_optimizer_format', 'full')
             self.strategy.save_optimizer_checkpoint(
                 self.model,
                 optimizer,
                 optimizer_path,
                 param_name_mapping=name_mapping,
+                **({'fmt': fmt} if fmt != 'full' else {}),
             )
         if Platform.is_master():
             if lr_scheduler is not None:
@@ -3019,9 +3044,12 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         load_optimizer = kwargs.get('load_optimizer', False)
         adapter_name = kwargs.pop('adapter_name', self._get_default_group())
 
+        # Without the optimizer, an object-store checkpoint only needs its weights / configs: skip the
+        # optimizer, scheduler, RNG and DeepSpeed shard files instead of downloading them.
+        ignore_patterns = None if load_optimizer else _OPTIMIZER_STATE_PATTERNS
         if output_dir is None:
             if is_remote_url(name):
-                checkpoint_dir = to_local(name)
+                checkpoint_dir = to_local(name, ignore_patterns=ignore_patterns)
             elif os.path.exists(name):
                 checkpoint_dir = name
             else:
@@ -3029,7 +3057,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                 token = kwargs.pop('token', None)
                 checkpoint_dir = HubOperation.download_model(name, token=token)
         else:
-            checkpoint_dir = to_local(os.path.join(output_dir, name))
+            checkpoint_dir = to_local(os.path.join(output_dir, name), ignore_patterns=ignore_patterns)
         model = self.strategy.unwrap_model(self.model)
         if isinstance(model, PeftModel):
             adapter_weights = load_peft_weights(checkpoint_dir, device='cpu')

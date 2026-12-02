@@ -278,10 +278,31 @@ class NativeFSDPStrategy(TransformerStrategyBase):
     def needs_wrapped_optimizer_state(self) -> bool:
         return self.device_mesh is not None
 
-    def save_optimizer_checkpoint(self, model, optimizer, output_path: str, *, param_name_mapping=None):
+    #: sharded optimizer checkpoint written by ``save_optimizer_checkpoint(fmt='dcp')``, beside optimizer.pt
+    DCP_OPTIMIZER_DIR = 'optimizer_dcp'
+
+    def optimizer_checkpoint_exists(self, output_dir: str) -> bool:
+        return super().optimizer_checkpoint_exists(output_dir) or os.path.isdir(
+            os.path.join(output_dir, self.DCP_OPTIMIZER_DIR))
+
+    def save_optimizer_checkpoint(self, model, optimizer, output_path: str, *, param_name_mapping=None,
+                                  fmt: str = 'full'):
+        """Write the optimizer state: ``fmt='full'`` gathers it on rank 0 into one ``optimizer.pt``;
+        ``fmt='dcp'`` has every rank write its own shard in parallel (torch.distributed.checkpoint) into
+        ``optimizer_dcp/`` beside it, without the rank-0 gather. Loading detects either layout."""
         import torch
 
         from twinkle.model.state_dict_utils import remap_optimizer_state_names
+        if fmt == 'dcp' and self.needs_wrapped_optimizer_state():
+            import torch.distributed.checkpoint as dcp
+            from torch.distributed.checkpoint.state_dict import StateDictOptions, get_optimizer_state_dict
+
+            # Sharded (DTensor) state, initialized for every parameter, stays on its rank.
+            optim_state = get_optimizer_state_dict(model, optimizer, options=StateDictOptions(full_state_dict=False))
+            remap_optimizer_state_names(optim_state, param_name_mapping or {})
+            dcp.save({'optimizer': optim_state},
+                     checkpoint_id=os.path.join(os.path.dirname(output_path), self.DCP_OPTIMIZER_DIR))
+            return
         if not self.needs_wrapped_optimizer_state():
             if Platform.is_master():
                 optim_state = optimizer.state_dict()
@@ -308,6 +329,25 @@ class NativeFSDPStrategy(TransformerStrategyBase):
         import torch
 
         from twinkle.model.state_dict_utils import remap_optimizer_state_names
+        dcp_dir = os.path.join(os.path.dirname(input_path), self.DCP_OPTIMIZER_DIR)
+        if self.needs_wrapped_optimizer_state() and os.path.isdir(dcp_dir):
+            import torch.distributed.checkpoint as dcp
+            from torch.distributed.checkpoint.state_dict import (
+                StateDictOptions,
+                get_optimizer_state_dict,
+                set_optimizer_state_dict,
+            )
+
+            # The template (this rank's shards, every slot initialized) is filled in place, then applied.
+            template = get_optimizer_state_dict(model, optimizer, options=StateDictOptions(full_state_dict=False))
+            saved_names = {physical: logical for logical, physical in (param_name_mapping or {}).items()}
+            remap_optimizer_state_names(template, saved_names)
+            state = {'optimizer': template}
+            dcp.load(state, checkpoint_id=dcp_dir)
+            remap_optimizer_state_names(state['optimizer'], param_name_mapping or {})
+            set_optimizer_state_dict(model, optimizer, state['optimizer'],
+                                     options=StateDictOptions(full_state_dict=False))
+            return
         if not self.needs_wrapped_optimizer_state():
             # weights_only=True: optimizer state is tensors + plain containers (verified), so a
             # hostile checkpoint's pickle payload never reaches an unrestricted unpickler.

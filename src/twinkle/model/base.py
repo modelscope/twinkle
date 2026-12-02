@@ -2,6 +2,7 @@
 import os
 import re
 import shutil
+import time
 from abc import ABC, abstractmethod
 from concurrent.futures import Future, ThreadPoolExecutor
 from itertools import chain
@@ -19,6 +20,9 @@ from twinkle.perf import timed
 from twinkle.processor import InputProcessor
 from twinkle.processor.tasks import get_task_spec
 from twinkle.template import Template
+from twinkle.utils import get_logger
+
+logger = get_logger()
 
 if TYPE_CHECKING:
     import torch
@@ -108,18 +112,32 @@ def write_task_head_checkpoint(checkpoint_dir: str, state: Dict[str, Any]) -> No
               os.path.join(checkpoint_dir, 'task_head.safetensors'))
 
 
-def rotate_checkpoints(output_dir: str, current_checkpoint_dir: str, save_total_limit: Optional[int]) -> None:
-    """Retain the newest completed checkpoint directories, always protecting the current save."""
-    if save_total_limit is None:
+def rotate_checkpoints(output_dir: str,
+                       current_checkpoint_dir: str,
+                       save_total_limit: int | None,
+                       remote_save_total_limit: int | None = None) -> None:
+    """Retain the newest completed checkpoint directories, always protecting the current save.
+
+    For an ``oss://`` / ``s3://`` ``output_dir`` the limit is ``remote_save_total_limit`` when set, else
+    ``save_total_limit`` (a remote run keeps no local checkpoint copies, so there is nothing else for
+    ``save_total_limit`` to limit). ``-1`` keeps every completed remote checkpoint; marker-less partials
+    left by a crashed upload are still cleaned up.
+    """
+    storage = Storage.from_url(output_dir)
+    limit = save_total_limit
+    if storage.remote and remote_save_total_limit is not None:
+        limit = remote_save_total_limit
+    if limit is None:
         return
-    if save_total_limit < 1:
-        raise ValueError('save_total_limit must be >= 1.')
+    keep_all = storage.remote and limit == -1
+    if not keep_all and limit < 1:
+        raise ValueError('save_total_limit must be >= 1 (remote_save_total_limit: >= 1, or -1 to keep all).')
     if not Platform.is_master():
         return
-    storage = Storage.from_url(output_dir)
     if not storage.is_dir(output_dir):
         return
     checkpoints = []
+    current_order = _rotation_order(os.path.basename(current_checkpoint_dir.rstrip('/')))
     for entry in storage.iterdir(output_dir):
         if not entry.is_dir or re.fullmatch(r'checkpoint-(?:\d+|final)', entry.name) is None:
             continue
@@ -127,14 +145,20 @@ def rotate_checkpoints(output_dir: str, current_checkpoint_dir: str, save_total_
             # Only a marker-complete directory counts remotely: a marker-less partial
             # is a crashed upload, cleaned here instead of occupying a retention slot.
             if not any(storage.exists(f'{entry.path}/{marker}') for marker in _ROTATION_MARKERS):
-                if not storage.same_dir(entry.path, current_checkpoint_dir):
+                # Only an EARLIER partial is a crashed upload. A later one may be another rank's
+                # in-flight background upload of the next save (upload_mode='background' / async_save:
+                # ranks start uploading the next checkpoint as soon as they pass this seal's barrier).
+                if (not storage.same_dir(entry.path, current_checkpoint_dir)
+                        and _rotation_order(entry.name) < current_order):
                     storage.delete_tree(entry.path)
                 continue
         checkpoints.append(
             (storage.same_dir(entry.path, current_checkpoint_dir),
              entry.mtime_ns or _rotation_order(entry.name), entry.name, entry.path))
+    if keep_all:
+        return
     checkpoints.sort()
-    for _, _, _, checkpoint_path in checkpoints[:-save_total_limit]:
+    for _, _, _, checkpoint_path in checkpoints[:-limit]:
         storage.delete_tree(checkpoint_path)
 
 
@@ -336,8 +360,13 @@ class TrainableModel(ABC):
         error = None
         if future is not None:
             self._async_write_future = None
+            waited_from = time.monotonic() if not future.done() else None
             try:
                 future.result()
+                if waited_from is not None and time.monotonic() - waited_from > 1.0:
+                    logger.warning(f'Waited {time.monotonic() - waited_from:.1f}s for the previous checkpoint '
+                                   'write/upload to finish; consider a larger save interval or more upload '
+                                   'bandwidth (TWINKLE_STORAGE_MAX_FILES / TWINKLE_STORAGE_MAX_CONCURRENCY).')
             except BaseException as e:
                 # A failed write must never be sealed: its markers would vouch for files
                 # that never landed. Carried into every seal below, which raises it after

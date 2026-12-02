@@ -1768,6 +1768,13 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         safe_serialization = kwargs.pop('safe_serialization', True)
         max_shard_size = kwargs.pop('max_shard_size', '5GB')
         save_total_limit = kwargs.pop('save_total_limit', None)
+        remote_save_total_limit = kwargs.pop('remote_save_total_limit', None)
+        upload_mode = kwargs.pop('upload_mode', 'sync')
+        # 'memory' stages a remote save in a RAM tmpfs instead of on disk (see TransformersModel.save).
+        staging = kwargs.pop('staging', 'disk')
+        # Remote output: write the dist-checkpoint shards straight to the bucket through MSC
+        # (twinkle.utils.msc) instead of staging them; the HF weights and small files still stage.
+        mcore_direct_io = kwargs.pop('mcore_direct_io', False)
         async_save = kwargs.pop('async_save', False)
         if async_save and save_total_limit is not None:
             # The rolling delete cannot tell whether an in-flight async write has finished, so
@@ -1789,8 +1796,10 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         # place); a remote one stages locally and flushes into the object store.
         lease = Storage.from_url(checkpoint_dir).write_lease(
             checkpoint_dir,
-            markers=('trainer_state.json', 'latest_checkpointed_iteration.txt') if save_optimizer else ())
-        lease.rotate = lambda: rotate_checkpoints(output_dir, lease.target, save_total_limit)
+            markers=('trainer_state.json', 'latest_checkpointed_iteration.txt') if save_optimizer else (),
+            memory=staging == 'memory')
+        lease.rotate = lambda: rotate_checkpoints(output_dir, lease.target, save_total_limit,
+                                                  remote_save_total_limit)
         checkpoint_dir = lease.path
 
         is_lora = (optimizer_config.adapter_name != _default_adapter_name)
@@ -1813,6 +1822,7 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
                 checkpoint_dir,
                 optimizer_config=optimizer_config,
                 async_save=async_save,
+                direct_dir=lease.target if mcore_direct_io and lease.storage.remote else None,
                 **kwargs,
             )
         trainer_state = {
@@ -1857,7 +1867,13 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         # the marker upload before the rotation. The final barrier keeps workers from
         # continuing while rotation is in flight.
         stage_checkpoint_args(output_dir, lease)
-        lease.commit()  # this rank's files, then barrier + markers + rotation (local: rotation only)
+        if upload_mode == 'background' and lease.storage.remote:
+            # Every rank uploads its own staging in the background; the seal (barrier -> markers ->
+            # rotation) runs at the next join (the next save, or wait_async_saves at the end).
+            self.submit_async_write(lease.flush_files)
+            self._defer_lease_seal(lease)
+        else:
+            lease.commit()  # this rank's files, then barrier + markers + rotation (local: rotation only)
         if dist.is_initialized():
             dist.barrier()
 
@@ -1878,12 +1894,24 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
                 ``no_load_rng``, etc.).
         """
         resume = kwargs.pop('load_optimizer', False)
-        if output_dir is not None:
-            checkpoint_dir = os.path.join(output_dir, name)
-        elif is_remote_url(name):
-            # An object-store checkpoint: materialize into the local cache before the
-            # local probes below would misread the URL as a missing path / hub id.
-            checkpoint_dir = to_local(name)
+        mcore_direct_io = kwargs.pop('mcore_direct_io', False)
+        mcore_dir = None
+        source = os.path.join(output_dir, name) if output_dir is not None else name
+        if is_remote_url(source):
+            # An object-store checkpoint: materialize into the local cache before the local probes
+            # below would misread the URL as a missing path / hub id -- but only what this load reads.
+            # A weights-only load reads the HF weights, never the iter_* dist-ckpt shards; a resume
+            # restores the model from the shards, never from the HF weights.
+            if resume:
+                ignore = ['*.safetensors', '*.safetensors.index.json']
+                if mcore_direct_io:
+                    ignore.append('iter_*/*')  # read in place through MSC
+                    mcore_dir = source
+            else:
+                ignore = ['iter_*/*']
+            checkpoint_dir = to_local(source, ignore_patterns=ignore)
+        elif output_dir is not None:
+            checkpoint_dir = source
         elif os.path.exists(name):
             checkpoint_dir = name
         elif not resume:
@@ -1900,6 +1928,7 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
             self._load_mcore_optimizer(
                 checkpoint_dir,
                 adapter_name=adapter_name,
+                mcore_dir=mcore_dir,
                 **kwargs,
             )
         else:
@@ -1959,8 +1988,10 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
                 'component_states': {},
             }
 
-        trainer_state_path = os.path.join(to_local(checkpoint_dir, require=('trainer_state.json',)),
-                                          'trainer_state.json')
+        # Only the progress file: the weights / shards were read by load() above (or in place).
+        trainer_state_path = os.path.join(
+            to_local(checkpoint_dir, require=('trainer_state.json',), allow_patterns=['trainer_state.json']),
+            'trainer_state.json')
         trainer_state = load_trainer_state(trainer_state_path)
         from twinkle.model.base import warn_cumulative_metric_state_not_restored
         warn_cumulative_metric_state_not_restored(optimizer_config, 'megatron')
@@ -2071,7 +2102,14 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
     def _mcore_async_calls_queue(self):
         """The mcore-native async write queue, owned per model instance (no megatron global args)."""
         if self._mcore_async_queue is None:
-            from megatron.core.dist_checkpointing.strategies.async_utils import AsyncCallsQueue
+            try:  # megatron-core <= 0.19
+                from megatron.core.dist_checkpointing.strategies.async_utils import AsyncCallsQueue
+            except ImportError:  # megatron-core >= 0.20 moved async checkpointing to nvidia-resiliency-ext
+                try:
+                    from nvidia_resiliency_ext.checkpointing.async_ckpt.core import AsyncCallsQueue
+                except ImportError as e:
+                    raise ImportError('async_save with megatron-core >= 0.20 needs nvidia-resiliency-ext '
+                                      '(`pip install "nvidia-resiliency-ext>=0.7"`).') from e
             self._mcore_async_queue = AsyncCallsQueue(persistent=False)
         return self._mcore_async_queue
 
@@ -2093,21 +2131,29 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         self,
         checkpoint_dir: str,
         optimizer_config: 'MegatronOptimizerGroup',
+        direct_dir: str | None = None,
         **kwargs,
     ):
         """Write the optimizer/scheduler/RNG state in mcore dist-ckpt format.
 
         With ``async_save=True`` the tensors are staged to host memory here and the shard writes
         move to an mcore async worker; the caller receives the AsyncRequest. Returns None on the
-        synchronous path."""
+        synchronous path. ``direct_dir`` (the remote checkpoint URL) writes the ``iter_*`` shards there
+        in place through MSC; the tracker still goes to ``checkpoint_dir`` (the lease), so it lands
+        with the other completion markers, after every shard."""
         from megatron.core import dist_checkpointing
         from megatron.core import parallel_state as mpu
         from megatron.core.dist_checkpointing.strategies.fully_parallel import FullyParallelSaveStrategyWrapper
         from megatron.core.dist_checkpointing.strategies.torch import TorchDistSaveShardedStrategy
 
         iteration = optimizer_config.cur_step
-        iter_dir = os.path.join(checkpoint_dir, f'iter_{iteration:07d}')
-        os.makedirs(iter_dir, exist_ok=True)
+        if direct_dir is not None:
+            from twinkle.utils import msc
+            iter_dir = f"{direct_dir.rstrip('/')}/iter_{iteration:07d}"
+            msc.enable_for(iter_dir)
+        else:
+            iter_dir = os.path.join(checkpoint_dir, f'iter_{iteration:07d}')
+            os.makedirs(iter_dir, exist_ok=True)
 
         # The sharding type must match the data-parallel wrapper the strategy chose at wrap time
         # (Megatron-FSDP stores optimizer state as DTensors, plain DDP does not).
@@ -2185,8 +2231,14 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         self,
         checkpoint_dir: str,
         adapter_name: str = '',
+        mcore_dir: str | None = None,
         **kwargs,
     ):
+        """Restore model / optimizer / scheduler / RNG from the mcore dist checkpoint.
+
+        ``mcore_dir`` (a remote checkpoint URL) reads the ``iter_*`` shards in place through MSC, each
+        rank fetching only its byte ranges; the tracker is read from ``checkpoint_dir`` either way.
+        """
         from megatron.core import dist_checkpointing
         from megatron.core import parallel_state as mpu
         from megatron.core import tensor_parallel
@@ -2209,7 +2261,12 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
             logger.warning(f'No checkpoint found in {checkpoint_dir}')
             return
 
-        iter_dir = os.path.join(checkpoint_dir, f'iter_{iteration:07d}')
+        if mcore_dir is not None:
+            from twinkle.utils import msc
+            iter_dir = f"{mcore_dir.rstrip('/')}/iter_{iteration:07d}"
+            msc.enable_for(iter_dir)
+        else:
+            iter_dir = os.path.join(checkpoint_dir, f'iter_{iteration:07d}')
 
         # Load common (non-sharded) state to inspect content metadata.
         common_state = dist_checkpointing.load_common_state_dict(iter_dir)
