@@ -929,6 +929,31 @@ def _slim_cpu_worker(rank, port, checkpoint):
                 dist.all_reduce(projection.weight.grad)
                 projection.weight.grad.div_(2)
                 torch.testing.assert_close(projection.weight.grad, expected_grad, rtol=1e-5, atol=1e-6)
+
+                from twinkle.loss import ChunkedLinearCrossEntropyLoss
+
+                # The head is replicated and applied after gathering hidden states. Its
+                # gradient must not carry GatherLoss's sequence-world-size multiplier.
+                head = torch.nn.Linear(3, 11)
+                backbone = torch.nn.Linear(3, 3)
+                dense_inputs, dense = processor.postprocess_outputs(inputs, {'logits': head(backbone(full))})
+                expected = CrossEntropyLoss(reduction='sum')(dense_inputs, dense)
+                expected['loss'].backward()
+                head_grad, backbone_grad = head.weight.grad.clone(), backbone.weight.grad.clone()
+                head.zero_grad()
+                backbone.zero_grad()
+                local_hidden = backbone(local)
+                restored, gathered = processor.postprocess_outputs(
+                    prepared, {'logits': local_hidden, 'lm_head': head}, gather_fn=strategy.gather_loss_tensors)
+                assert gathered['logits'].shape[-1] == 3
+                actual = ChunkedLinearCrossEntropyLoss(chunk_size=2)(restored, gathered)
+                torch.testing.assert_close(actual['loss'], expected['loss'])
+                torch.testing.assert_close(actual['num_tokens'].float(), expected['num_tokens'])
+                actual['loss'].backward()
+                dist.all_reduce(backbone.weight.grad)
+                backbone.weight.grad.div_(2)
+                torch.testing.assert_close(backbone.weight.grad, backbone_grad, rtol=1e-5, atol=1e-6)
+                torch.testing.assert_close(head.weight.grad, head_grad, rtol=1e-5, atol=1e-6)
     finally:
         dist.destroy_process_group()
 

@@ -191,7 +191,7 @@ def _fused_lm_head_context(model, loss_instance, labels, wants_logits):
     """``TransformersFusedCEPatch`` for a forward whose only logits consumer is a fused-linear loss.
 
     The patch (lm_head.forward -> identity, lm_head module stashed under ``outputs['lm_head']``)
-    is keyed on the active loss declaring ``fused_lm_head`` (Liger fused-linear CE / GRPO), never
+    is keyed on the active loss declaring ``fused_lm_head``, never
     on a task name: the data contract of such a forward is ``causal_lm``. A forward that must hand
     real logits to someone else -- the caller (``return_logits``, ``output_fields``), sampling
     replay -- runs unpatched and the loss falls back to materialised logits, so the caller never
@@ -977,7 +977,8 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         """
         loss_require_logits = getattr(loss_instance, 'require_logits', False) or 'logits' in output_fields
         loss_require_entropy = getattr(loss_instance, 'require_entropy', False) or 'entropies' in output_fields
-        loss_require_logps = getattr(loss_instance, 'require_logps', True) or 'logps' in output_fields
+        loss_require_logps = (
+            getattr(loss_instance, 'require_logps', True) or bool({'logps', 'entropies'}.intersection(output_fields)))
         loss_require_values = getattr(loss_instance, 'require_values', False) or 'values' in output_fields
         if get_task_spec(task).requires_logps and labels is not None and loss_require_logps:
             if replay is not None:
@@ -995,7 +996,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                 masked_labels = labels.masked_fill(~loss_mask, 0)
                 logits = outputs['logits']
                 if temperature != 1.0:
-                    logits.div_(temperature)
+                    logits = logits / temperature
                 if loss_require_entropy:
                     outputs['logps'], outputs['entropies'] = selective_log_softmax(
                         logits, masked_labels, return_entropy=True, vocab_parallel=False)
@@ -1044,6 +1045,9 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             status.loss_reduction = getattr(loss_instance, 'reduction', 'mean')
         status.loss_value = outputs.get('aux_loss', 0)
         return_outputs = copy(outputs)
+        # The head is an internal loss input, not a model output or RPC payload.
+        if 'lm_head' in return_outputs:
+            del return_outputs['lm_head']
         if not return_logits and 'logits' not in (output_fields or ()):
             return_outputs['logits'] = None
         if recorded_routing is not None:
@@ -1309,7 +1313,8 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         # processes every forward with the wrong template.
         with get_task_spec_obj(task).transformers_context(unwrapped_model, template=optimizer_config.template), \
                 _fused_lm_head_context(unwrapped_model, loss_instance, labels,
-                                       return_logits or 'logits' in output_fields or enable_sampling_replay), \
+                                       return_logits or {'logits', 'logps', 'entropies', 'values'}.intersection(
+                                           output_fields) or enable_sampling_replay), \
                 _resolve_mm_graph_context(unwrapped_model, optimizer_config.template), \
                 self._mm_forward_context(optimizer_config), self._compute_precision_autocast():
             with self.sp_strategy.context() if self.sp_strategy is not None else contextlib.nullcontext():
@@ -1540,7 +1545,8 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             # selected, and the forward-only path resolves it from ``adapter_name`` just the same.
             with get_task_spec_obj(task).transformers_context(unwrapped_model, template=optimizer_config.template), \
                     _fused_lm_head_context(unwrapped_model, loss_instance, labels,
-                                           return_logits or 'logits' in output_fields or enable_sampling_replay), \
+                                           return_logits or {'logits', 'logps', 'entropies', 'values'}.intersection(
+                                               output_fields) or enable_sampling_replay), \
                     lora_ctx, self._mm_forward_context(optimizer_config), self._compute_precision_autocast():
                 with self.sp_strategy.context() if self.sp_strategy is not None else contextlib.nullcontext():
                     # In eval mode use_cache defaults to True, and Transformers skips detecting
