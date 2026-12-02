@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from twinkle.model.transformers.strategy.base import TransformerStrategyBase
 from twinkle.model.transformers.transformers import TransformersModel
 
 
@@ -70,6 +71,9 @@ def test_forward_hands_the_model_no_negative_positions():
     wrapper = SimpleNamespace(model=model)
     wrapper._strip_encoder_position_ids = TransformersModel._strip_encoder_position_ids.__get__(wrapper)
     wrapper._clamp_padded_position_ids = TransformersModel._clamp_padded_position_ids.__get__(wrapper)
+    # 8913eb64 routed every forward through strategy.readout_forward; bind the REAL base method so
+    # the use_cache=False assertion below still checks product behaviour, not a stub.
+    wrapper.strategy = SimpleNamespace(readout_forward=TransformerStrategyBase.readout_forward.__get__(wrapper))
     TransformersModel._forward_with_task_readout(
         wrapper, model, 'causal_lm',
         {'position_ids': torch.tensor([[0, 1, -1]]), 'attention_mask': torch.tensor([[1, 1, 0]])})

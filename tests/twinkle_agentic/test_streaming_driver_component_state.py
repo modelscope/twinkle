@@ -547,7 +547,11 @@ def test_acknowledged_delivery_leaves_the_snapshot():
     driver._next_batch()
     second = driver.state_dict()
     assert second['consumed_batches'] == 1
-    assert second['handed'] == 2
+    # The delivery is unacknowledged and no trained count is reported, so the resume replays it and
+    # the snapshot does not count it as handed.
+    assert second['handed'] == 1
+    assert second['unacked_keys'] == [group.key for group in groups[2:]]
+    assert driver.state_dict(trained_rows=4)['handed'] == 2
     keys = {query['key'] for query in second['queries']}
     assert keys == {group.key for group in groups[2:]}
     _finish(driver, rollout)

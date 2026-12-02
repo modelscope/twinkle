@@ -46,11 +46,15 @@ def test_weights_only_load_refreshes_target_master_params_and_preserves_adam_sta
         hf_score_key='score.weight', config=SimpleNamespace(task_type='causal_lm'))
     wrapper = SimpleNamespace(
         _get_default_group=lambda: 'target', model=[parameter],
-        strategy=SimpleNamespace(unwrap_model=lambda model: model, bridge=bridge),
+        strategy=SimpleNamespace(unwrap_model=lambda model: model, bridge=bridge, uses_fsdp=lambda config: False,
+                                 ddp_config=None),
         optimizer_group={'target': group, 'other': SimpleNamespace(optimizer=other)},
         multi_adapter=SimpleNamespace(save_context=lambda adapter: nullcontext('slot'), load_lora_converter=None),
         _load_task_head_checkpoint=lambda *args, **kwargs: None,
     )
+    # megatron.py:1915 now refreshes the resumed optimizer's weight view. Bind the REAL method of
+    # the class under test; the double's reload_model_params above fixes the non-FSDP branch.
+    wrapper._refresh_optimizer_weights = model_class._refresh_optimizer_weights.__get__(wrapper)
     model_class.load(wrapper, str(tmp_path), adapter_name='target', load_optimizer=False)
     assert parameter.item() == 2.
     assert optimizer.adam.state_dict()['state'][0]['step'] == before['state'][0]['step']

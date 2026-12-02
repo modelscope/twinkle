@@ -23,12 +23,14 @@ import os
 import socket
 import time
 import traceback
+from datetime import timedelta
 
 import torch
 import torch.distributed as dist
 
 from twinkle.checkpoint_engine.nccl_checkpoint_engine import MasterMetadata
-from twinkle.checkpoint_engine.xpu_checkpoint_engine import XCCLCheckpointEngine, _RelayPG
+from twinkle.checkpoint_engine.xpu_checkpoint_engine import XCCLCheckpointEngine
+from twinkle.comm.backends.xccl import XCCLCommunicator, _RelayPG
 
 _WORLD = 2
 _N = 16
@@ -62,13 +64,16 @@ def _child(rank: int, store_port: int, reverse: bool, q: mp.Queue) -> None:
         engine = XCCLCheckpointEngine(bucket_size=4096, group_name='f15', rebuild_group=False)
         engine.rank = rank
         engine.world_size = _WORLD
-        # Degenerate relay shape per _init_xccl_pg: same (host, dev0) collision -> members=[0],
-        # excluded=[1], pg=None (len(members) == 1).
+        # Degenerate relay shape per XCCLCommunicator._init_xccl_pg: same (host, dev0) collision ->
+        # members=[0], excluded=[1], pg=None (len(members) == 1).
         relay = _RelayPG(rank, _WORLD, [0], [1], None, torch.device('cpu'))
         relay.setup_sockets(store, 'f15')
-        engine._relay = relay
-        engine._pg = relay
-        engine._store = store
+        # ab9c67d0 moved the relay out of the engine into the XCCL communicator: the engine now holds
+        # one `_comm`, and `_pg`/`_relay`/`_store` live on it. Same degenerate wiring, new owner.
+        comm = XCCLCommunicator(rank, _WORLD, torch.device('cpu'), store, 'f15', timedelta(seconds=60))
+        comm._relay = relay
+        comm._pg = relay
+        engine._comm = comm
         engine._group_initialized = True
 
         if reverse:
@@ -79,16 +84,20 @@ def _child(rank: int, store_port: int, reverse: bool, q: mp.Queue) -> None:
                 token = f'F15_REV_MARK pid={os.getpid()} ns={time.time_ns()}'
                 print(token, flush=True)
                 # Pre-fix behaviour: close the relay unconditionally, keep _pg under reuse.
-                if self._relay is not None:
-                    self._relay.close()
-                    self._relay = None
-                super(XCCLCheckpointEngine, self).finalize()
+                if self._comm is not None and self._comm._relay is not None:
+                    self._comm._relay.close()
+                    self._comm._relay = None
+                # base.CheckpointEngine.finalize is now abstract (raises NotImplementedError), so the
+                # reverse calls the REAL subclass finalize: with rebuild_group=False it returns early,
+                # which is exactly the pre-fix shape -- relay closed, channel object kept.
+                orig_finalize(self)
 
             XCCLCheckpointEngine.finalize = _old_finalize
 
         def one_round(round_idx: int):
             t = _expected(round_idx) if rank == 0 else torch.zeros(_N, dtype=torch.float32)
-            engine._group_broadcast(t)  # real engine boundary -> _pg_broadcast -> relay.broadcast
+            # real engine boundary -> _comm.broadcast -> _pg.broadcast -> relay.broadcast
+            engine._broadcast_bucket(t)
             dist.barrier()
             assert torch.equal(t, _expected(round_idx)), (
                 f'rank{rank} round{round_idx + 1}: tensor not conserved: {t.tolist()}')
@@ -97,15 +106,16 @@ def _child(rank: int, store_port: int, reverse: bool, q: mp.Queue) -> None:
         one_round(0)
         engine.finalize()
         if reverse:
-            assert engine._pg is relay  # the bug: _pg still points at the CLOSED relay
+            assert engine._comm._pg is relay  # the bug: _pg still points at the CLOSED relay
             assert relay._sock is None and not relay._conns
         else:
             # Oracle: the relay (the reused channel) is NOT closed by finalize.
-            assert engine._relay is relay and engine._pg is relay and engine._store is store
+            assert engine._comm._relay is relay and engine._comm._pg is relay
+            assert engine._comm._store is store
             assert (relay._conns if rank == 0 else relay._sock is not None), 'relay sockets closed'
             # The reuse fast path must keep the very same channel object.
             engine.init_process_group(rank, _WORLD, MasterMetadata(zmq_ip='', zmq_port=0))
-            assert engine._pg is relay
+            assert engine._comm._pg is relay
 
         # Round 2
         if reverse:
@@ -117,7 +127,7 @@ def _child(rank: int, store_port: int, reverse: bool, q: mp.Queue) -> None:
                 q.put(('bad', rank, 'round2 unexpectedly succeeded on a closed relay', token))
         else:
             one_round(1)
-            assert engine._relay is relay, 'relay dropped after the second round'
+            assert engine._comm._relay is relay, 'relay dropped after the second round'
             q.put(('ok', rank, 'two rounds conserved; relay open', token))
     except Exception:  # noqa: BLE001 - report the full trace to the parent
         q.put(('err', rank, traceback.format_exc(), token))
