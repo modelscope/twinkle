@@ -211,7 +211,7 @@ class _SaveWeightsDummyManagement:
     async def schedule_task(self, task, **kwargs):
         return await task()
 
-    async def call_backend(self, fn, /, *args, **kwargs):
+    async def call_backend(self, fn, /, *args, fence_on_error=False, **kwargs):
         return fn(*args, **kwargs)
 
 

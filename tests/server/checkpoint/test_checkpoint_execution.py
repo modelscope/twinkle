@@ -41,7 +41,7 @@ async def test_slow_training_save_allows_peer_rollout_and_step(fail_write, tmp_p
 
     old_uri, old_path = await manager.save_training('training-a', 'same-step', old_save)
     queue = _DummyQueue()
-    queue.enable_compute_worker()
+    queue.enable_compute_worker(stage_checkpoints=True)
     gate = BackendGate(enable_admission_gate=True)
     allow_stage = threading.Event()
     staging = asyncio.Event()
@@ -159,7 +159,7 @@ async def test_queued_request_expires_before_active_backend_returns():
 @pytest.mark.parametrize('with_optimizer', [True, False])
 async def test_slow_restore_allows_peer_training_before_apply(tmp_path, monkeypatch, with_optimizer):
     queue = _DummyQueue()
-    queue.enable_compute_worker()
+    queue.enable_compute_worker(stage_checkpoints=True)
     source = tmp_path / 'checkpoint'
     source.mkdir()
     read = asyncio.get_running_loop().create_future()
@@ -333,10 +333,10 @@ async def test_ray_rank_local_checkpoint_transfer_uses_only_the_ranks_optimizer(
 
     from twinkle.infra._ray.ray_helper import RayHelper
     from twinkle.infra.dispatch import _collect_func
-    from twinkle.model.megatron.checkpoint_io import copy_rank_checkpoints, prefetch_checkpoints
-    from twinkle.model.megatron.multi_lora_megatron import MultiLoraMegatronModel
+    from twinkle_server.model.backends.checkpoint_io import copy_rank_checkpoints, prefetch_checkpoints
+    from twinkle_server.model.backends.megatron_model import TwinkleCompatMegatronModel
 
-    model = MultiLoraMegatronModel
+    model = TwinkleCompatMegatronModel
 
     @ray.remote
     class Rank:
@@ -353,6 +353,8 @@ async def test_ray_rank_local_checkpoint_transfer_uses_only_the_ranks_optimizer(
 
         def _rank_local_optimizer_path(self, checkpoint_dir):
             return str(Path(checkpoint_dir) / f'optimizer_rank_{self.rank}.safetensors')
+
+        checkpoint_optimizer_files = model.checkpoint_optimizer_files
 
         def stage(self, name, checkpoint_kind):
             return model.stage_server_checkpoint.__wrapped__(self, name, checkpoint_kind)
@@ -431,3 +433,24 @@ async def test_ray_rank_local_checkpoint_transfer_uses_only_the_ranks_optimizer(
     finally:
         for actor in ranks:
             ray.kill(actor)
+
+
+@pytest.mark.parametrize('load_optimizer', [False, True])
+def test_transformers_ranks_share_optimizer_and_read_legacy_rng(tmp_path, load_optimizer):
+    from twinkle_server.model.backends.checkpoint_io import _prefetch_checkpoint
+    from twinkle_server.model.backends.transformers_model import TwinkleCompatTransformersModel
+
+    source = tmp_path / 'step'
+    source.mkdir()
+    for name in ('adapter_model.safetensors', 'optimizer.pt', 'rng_state.pt', 'rng_state_rank_1.pt'):
+        (source / name).write_text(name)
+    model = object.__new__(TwinkleCompatTransformersModel)
+    pattern, files = model.checkpoint_optimizer_files(source)
+    ranks = [(tmp_path / str(rank), files) for rank in range(2)]
+    _prefetch_checkpoint(source, ranks, pattern, load_optimizer)
+    for path in source.iterdir():
+        first, second = (root / path.name for root, _ in ranks)
+        if path.name == 'optimizer.pt' and not load_optimizer:
+            assert not first.exists() and not second.exists()
+        else:
+            assert first.read_text() == path.name and first.samefile(second)

@@ -9,7 +9,6 @@ via FastAPI Depends to obtain the ModelManagement instance at request time.
 """
 from __future__ import annotations
 
-import os
 from collections.abc import Callable
 from fastapi import Depends, FastAPI, Request
 from functools import partial
@@ -300,14 +299,11 @@ def _register_model_tinker_routes(app: FastAPI, self_fn: Callable[[], ModelManag
                 self.call_backend,
                 self.model.tinker_load,
                 checkpoint_name=resolved.checkpoint_name,
-                output_dir=resolved.checkpoint_dir if resolved.is_twinkle_path else None,
+                output_dir=resolved.checkpoint_dir,
                 load_optimizer=body.optimizer,
                 adapter_name=model_adapter)
-            checkpoint_dir = (
-                os.path.join(resolved.checkpoint_dir, resolved.checkpoint_name) if resolved.is_twinkle_path else None
-            )
             await restore_checkpoint_weights(
-                self, checkpoint_dir=checkpoint_dir, resume=False, fallback=fallback,
+                self, checkpoint_dir=resolved.managed_directory, resume=False, fallback=fallback,
                 load_optimizer=body.optimizer, adapter_name=model_adapter)
             self.get_training_state(adapter_name).grad_ready = False
             return types.LoadWeightsResponse(path=body.path, type='load_weights')
@@ -320,4 +316,4 @@ def _register_model_tinker_routes(app: FastAPI, self_fn: Callable[[], ModelManag
             stream='tinker::load_weights',
             token=token,
             task_type='load_weights',
-            checkpoint_kind='restore' if body.path.startswith('twinkle://') else None)
+            checkpoint_kind='restore')

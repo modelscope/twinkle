@@ -21,7 +21,7 @@ CheckpointKind = Literal['training', 'sampler', 'restore']
 class CheckpointExecution:
     """Record whether the replica can safely accept subsequent model calls."""
 
-    kind: CheckpointKind | None = None
+    staged_kind: CheckpointKind | None = None
     backend_unsafe: bool = False
 
 

@@ -110,6 +110,7 @@ class ComputeWorker:
         deployment_name: str,
         on_backend_timeout: Callable[[], Any] | None = None,
         *,
+        stage_checkpoints: bool = False,
         compute_node: str | None = None,
         gpu_devices: Sequence[str] = (),
     ) -> None:
@@ -117,6 +118,7 @@ class ComputeWorker:
         self._config = config
         self._task_metrics = task_metrics
         self._deployment_name = deployment_name
+        self._stage_checkpoints = stage_checkpoints
         self._compute_node = compute_node
         # Ray uses physical GPU indices or UUIDs in CUDA_VISIBLE_DEVICES.
         self._gpu_selector = '|'.join(gpu_devices)
@@ -126,7 +128,7 @@ class ComputeWorker:
         self.task_queues: dict[str, deque[QueuedTask]] = {}
         self._queue_timers: dict[str, asyncio.TimerHandle] = {}
         self._queue_expirations: set[asyncio.Task] = set()
-        self._checkpoint_writes: dict[CheckpointKind, tuple[str, QueuedTask, asyncio.Task]] = {}
+        self._active_checkpoints: dict[CheckpointKind, tuple[str, QueuedTask, asyncio.Task]] = {}
         self._request_ids: set[str] = set()
         self._task_outcomes: dict[str, dict[str, Any]] = {}
         self.queue_order: Deque[str] = deque()
@@ -166,7 +168,7 @@ class ComputeWorker:
                 await self._worker_task
             except asyncio.CancelledError:
                 pass
-        checkpoints = list(self._checkpoint_writes.values())
+        checkpoints = list(self._active_checkpoints.values())
         for _, _, writing in checkpoints:
             writing.cancel()
         await asyncio.gather(*(writing for _, _, writing in checkpoints), return_exceptions=True)
@@ -361,8 +363,8 @@ class ComputeWorker:
     # ------------------------------------------------------------------
 
     def _can_run(self, queue_key: str, task: QueuedTask) -> bool:
-        return task.checkpoint_kind not in self._checkpoint_writes and all(
-            queue_key != writing_key for writing_key, _, _ in self._checkpoint_writes.values())
+        return task.checkpoint_kind not in self._active_checkpoints and all(
+            queue_key != writing_key for writing_key, _, _ in self._active_checkpoints.values())
 
     async def _fail_timed_out_task(self, task: QueuedTask, waited: float) -> None:
         """Mark a queue-timed-out task as FAILED and release it from the queue."""
@@ -380,11 +382,15 @@ class ComputeWorker:
             await self._process_task(task, queue_wait)
             return
 
+        if not self._stage_checkpoints:
+            await self._process_task(task, queue_wait, CheckpointExecution())
+            return
+
         running = asyncio.create_task(self._process_task(task, queue_wait, CheckpointExecution(kind)))
-        self._checkpoint_writes[kind] = (queue_key, task, running)
+        self._active_checkpoints[kind] = (queue_key, task, running)
 
         def finished(done: asyncio.Task) -> None:
-            self._checkpoint_writes.pop(kind)
+            self._active_checkpoints.pop(kind)
             self.new_task_event.set()
             if not done.cancelled() and (error := done.exception()) is not None:
                 logger.error('Checkpoint task failed', exc_info=(type(error), error, error.__traceback__))

@@ -68,6 +68,7 @@ class TaskQueueMixin:
         deployment_name: str = '',
         *,
         enable_admission_gate: bool = False,
+        stage_checkpoints: bool = False,
         on_backend_timeout: Callable[[], Coroutine[Any, Any, None]] | None = None,
         collect_width: int = 1,
         telemetry_base_model: str | None = None,
@@ -129,6 +130,7 @@ class TaskQueueMixin:
             task_metrics=self._task_metrics,
             deployment_name=deployment_name,
             on_backend_timeout=on_backend_timeout,
+            stage_checkpoints=stage_checkpoints,
             compute_node=compute_node,
             gpu_devices=gpu_devices,
         )

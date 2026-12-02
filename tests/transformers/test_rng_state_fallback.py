@@ -22,6 +22,12 @@ import pytest
 from twinkle.model.transformers.transformers import TransformersModel
 
 
+@pytest.fixture(autouse=True)
+def _capture_twinkle_warnings(monkeypatch):
+    # caplog collects from the root logger. Twinkle sends its warnings to stderr directly.
+    monkeypatch.setattr(logging.getLogger('twinkle'), 'propagate', True)
+
+
 def _wrapper(tmp_path, *, rank_files=(), master=False, rank=0):
     ckpt = tmp_path / 'ckpt'
     ckpt.mkdir()

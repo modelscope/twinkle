@@ -81,7 +81,7 @@ class _SchedulingManagement:
         from twinkle.protocol.types.lifecycle import TaskEnvelope
         return TaskEnvelope(request_id='req-test', status='completed', result=result)
 
-    async def call_backend(self, fn, /, *args, admit=True, **kwargs):
+    async def call_backend(self, fn, /, *args, admit=True, fence_on_error=False, **kwargs):
         return fn(*args, **kwargs)
 
 

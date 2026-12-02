@@ -12,7 +12,6 @@ obtain the ModelManagement instance at request time.
 from __future__ import annotations
 
 import asyncio
-import os
 import torch
 from collections.abc import Callable
 from fastapi import Depends, FastAPI, HTTPException, Request
@@ -589,15 +588,12 @@ def _register_model_twinkle_routes(app: FastAPI, self_fn: Callable[[], ModelMana
                 load_optimizer=body.load_optimizer,
                 token=token,
                 **kwargs)
-            checkpoint_dir = (
-                os.path.join(resolved.checkpoint_dir, resolved.checkpoint_name) if resolved.is_twinkle_path else None
-            )
             await restore_checkpoint_weights(
-                self, checkpoint_dir=checkpoint_dir, resume=False, fallback=fallback,
+                self, checkpoint_dir=resolved.managed_directory, resume=False, fallback=fallback,
                 load_optimizer=body.load_optimizer, adapter_name=model_adapter, **kwargs)
 
         return await run_submit(self, request, body, task_type='load', backend_call=_call,
-                                checkpoint_kind='restore' if body.name.startswith('twinkle://') else None)
+                                checkpoint_kind='restore')
 
     @app.post('/twinkle/resume_from_checkpoint', response_model=types.TaskEnvelope)
     async def resume_from_checkpoint(
@@ -606,18 +602,19 @@ def _register_model_twinkle_routes(app: FastAPI, self_fn: Callable[[], ModelMana
 
         async def _call(self, body, adapter_name, token):
             checkpoint_manager = create_checkpoint_manager(token, client_type='twinkle')
-            checkpoint_dir = checkpoint_manager.resolve_checkpoint_dir(body.name)
+            resolved = checkpoint_manager.resolve_load_path(body.name)
             model_adapter = self.resolve_model_adapter_name(adapter_name)
-            fallback = partial(self.call_backend, self.model.resume_from_checkpoint, checkpoint_dir,
+            fallback = partial(self.call_backend, self.model.resume_from_checkpoint,
+                               resolved.managed_directory or resolved.checkpoint_name,
                                resume_only_model=body.resume_only_model, adapter_name=model_adapter)
             ret = await restore_checkpoint_weights(
-                self, checkpoint_dir=checkpoint_dir if body.name.startswith('twinkle://') else None,
+                self, checkpoint_dir=resolved.managed_directory,
                 resume=True, fallback=fallback, load_optimizer=not body.resume_only_model, adapter_name=model_adapter)
             return {'result': ret}
 
         return await run_submit(
             self, request, body, task_type='resume', backend_call=_call,
-            checkpoint_kind='restore' if body.name.startswith('twinkle://') else None)
+            checkpoint_kind='restore')
 
     # ------------------------------------------------------------------ #
     # Adapter lifecycle (create / drop the adapter itself: no resource assert)

@@ -7,8 +7,8 @@ import os
 from functools import partial
 from uuid import uuid4
 
-from twinkle.model.megatron.checkpoint_io import copy_rank_checkpoints, prefetch_checkpoints
 from twinkle_server.checkpoint.checkpoint_manager import await_checkpoint_io, hold_checkpoint_for_read
+from twinkle_server.model.backends.checkpoint_io import copy_rank_checkpoints, prefetch_checkpoints
 from twinkle_server.task_queue.types import checkpoint_execution
 from twinkle_server.telemetry.tracing import traced_operation
 
@@ -29,7 +29,7 @@ async def _transfer_checkpoint(owner, method, transfer, *, dispatch_span, io_spa
 
 async def save_checkpoint_weights(self, *, name: str, output_dir: str, **kwargs):
     execution = checkpoint_execution.get()
-    if execution is None:
+    if execution is None or execution.staged_kind is None:
         save = self.call_backend(self.model.save, name=name, output_dir=output_dir, **kwargs)
         return await await_checkpoint_io(asyncio.create_task(save))
 
@@ -40,7 +40,7 @@ async def save_checkpoint_weights(self, *, name: str, output_dir: str, **kwargs)
         dispatch_span="checkpoint.stage",
         io_span="checkpoint.write",
         name=name,
-        checkpoint_kind=execution.kind,
+        checkpoint_kind=execution.staged_kind,
         **kwargs,
     )
     await await_checkpoint_io(asyncio.create_task(transfer))
@@ -49,11 +49,12 @@ async def save_checkpoint_weights(self, *, name: str, output_dir: str, **kwargs)
 
 async def restore_checkpoint_weights(self, *, checkpoint_dir, resume, fallback, load_optimizer=True, **kwargs):
     if checkpoint_dir is None:
-        return await fallback()
+        return await fallback(fence_on_error=True)
 
     async with hold_checkpoint_for_read(checkpoint_dir) as source:
-        if checkpoint_execution.get() is None:
-            return await await_checkpoint_io(asyncio.create_task(fallback()))
+        execution = checkpoint_execution.get()
+        if execution is None or execution.staged_kind is None:
+            return await await_checkpoint_io(asyncio.create_task(fallback(fence_on_error=True)))
         restore_id = uuid4().hex
         transfer = _transfer_checkpoint(
             self,
@@ -75,6 +76,10 @@ async def restore_checkpoint_weights(self, *, checkpoint_dir, resume, fallback, 
             return await await_checkpoint_io(asyncio.create_task(fallback(fence_on_error=True)))
     with traced_operation("checkpoint.apply"):
         return await self.call_backend(
-            self.model.restore_server_checkpoint, fence_on_error=True, restore_id=restore_id,
-            resume=resume, load_optimizer=load_optimizer, **kwargs
+            self.model.restore_server_checkpoint,
+            fence_on_error=True,
+            restore_id=restore_id,
+            resume=resume,
+            load_optimizer=load_optimizer,
+            **kwargs,
         )

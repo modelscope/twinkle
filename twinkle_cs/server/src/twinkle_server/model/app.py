@@ -25,6 +25,7 @@ from twinkle_server.task_queue import TaskQueueMixin
 from twinkle_server.utils import wrap_builder_with_device_group_env
 from twinkle.utils.logger import get_logger
 from twinkle.utils.unsafe import trust_remote_code
+from .backends.checkpoint_io import RankCheckpointMixin
 from .runtime import TrainingRuntime
 from .tinker_handlers import _register_model_tinker_routes
 from .twinkle_handlers import _register_model_twinkle_routes
@@ -329,6 +330,7 @@ class ModelManagement(TrainingRuntime, TaskQueueMixin):
             queue_config,
             deployment_name='Model',
             enable_admission_gate=True,
+            stage_checkpoints=isinstance(self.model, RankCheckpointMixin),
             on_backend_timeout=self._probe_after_timeout,
             collect_width=len(actors) if actors else 1,
             telemetry_base_model=self._telemetry_base_model,

@@ -154,6 +154,12 @@ class TwinkleCompatModelBase:
     which is what lets local, ray and the server endpoint share ONE implementation.
     """
 
+    @remote_function(dispatch='all', sync=True, lazy_collect=False, timeout=3600)
+    def tinker_load(self, *, checkpoint_name: str, output_dir: str | None = None, **kwargs):
+        if output_dir is not None:
+            kwargs['output_dir'] = output_dir
+        return self.load(name=checkpoint_name, **kwargs)
+
     @staticmethod
     def _normalize_ref_outputs(kwargs: dict) -> None:
         """Convert HTTP/Ray-serialized reference logps to one padded tensor."""

@@ -408,3 +408,37 @@ async def test_completion_write_failure_retains_ticket_and_execution_fact(monkey
     finally:
         await queue.shutdown_task_queue()
         await controller.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('managed', [True, False], ids=['managed', 'external'])
+async def test_serial_restore_partial_apply_fences_runtime(tmp_path, managed):
+    from functools import partial
+    from twinkle_server.exceptions import BackendBusyError
+    from twinkle_server.model.checkpoint import restore_checkpoint_weights
+
+    controller, state, runtime, _ = await setup()
+    identity = await create(controller, state, 'partial-restore')
+    instance = controller.instances[controller.trainings[identity].instance_id]
+    queue = RuntimeQueue(controller, state, instance)
+    applied = []
+    runtime.fail_shutdown = True
+
+    def load():
+        applied.append('weights')
+        raise ValueError('optimizer failed after weights changed')
+
+    try:
+        restore = partial(restore_checkpoint_weights, queue, checkpoint_dir=tmp_path if managed else None,
+                          resume=True, fallback=partial(queue.call_backend, load))
+        task = await queue.schedule_task(restore, model_id=identity, token='owner', checkpoint_kind='restore')
+        assert (await settle(state, task['request_id']))['status'] == 'failed'
+        assert applied == ['weights']
+        with pytest.raises(BackendBusyError):
+            await queue.call_backend(applied.append, 'peer')
+        await controller.wait_for_jobs()
+        assert queue._model_unhealthy and instance.state == 'QUARANTINED'
+    finally:
+        await queue.shutdown_task_queue()
+        runtime.fail_shutdown = False
+        await controller.shutdown()

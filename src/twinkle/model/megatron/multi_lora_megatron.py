@@ -4,7 +4,6 @@ import numpy as np
 import os
 import random
 import re
-import tempfile
 import torch
 import torch.distributed as dist
 import torch.nn as nn
@@ -525,53 +524,6 @@ class MultiLoraMegatronModel(MegatronModel):
                 dist.barrier()
 
             return checkpoint_dir
-
-    @remote_function(dispatch='all', collect='flatten', sync=True, lazy_collect=False, timeout=3600)
-    def stage_server_checkpoint(self, name: str, checkpoint_kind: str, **kwargs):
-        """Prepare node-local files for the server to publish after all ranks succeed."""
-        import ray
-
-        staged = self.__dict__.setdefault('_server_checkpoint_writes', {})
-        previous = staged.pop(checkpoint_kind, None)
-        if previous is not None:
-            previous.cleanup()
-        local = tempfile.TemporaryDirectory(prefix='twinkle-checkpoint-', dir='/tmp')
-        try:
-            os.mkdir(os.path.join(local.name, name))
-            self.save(name, local.name, **kwargs)
-            staged[checkpoint_kind] = local
-            return [(ray.get_runtime_context().get_node_id(), local.name)]
-        except BaseException:
-            local.cleanup()
-            raise
-
-    @remote_function(dispatch='all', collect='flatten', sync=True, lazy_collect=False, timeout=3600)
-    def prefetch_server_checkpoint(self, checkpoint_dir: str, restore_id: str):
-        """Reserve a local destination for the server to populate."""
-        import ray
-
-        previous = getattr(self, '_server_checkpoint_read', None)
-        if previous is not None:
-            previous[1].cleanup()
-        local = tempfile.TemporaryDirectory(prefix='twinkle-checkpoint-read-', dir='/tmp')
-        self._server_checkpoint_read = (restore_id, local)
-        optimizer_name = os.path.basename(self._rank_local_optimizer_path(checkpoint_dir))
-        return [(ray.get_runtime_context().get_node_id(), local.name, optimizer_name)]
-
-    @remote_function(dispatch='all', collect='first', sync=True, lazy_collect=False, timeout=3600)
-    def restore_server_checkpoint(self, restore_id: str, *, resume: bool, load_optimizer: bool, **kwargs):
-        """Apply a prefetched checkpoint in the normal rank dispatch and backend gate."""
-        prepared = getattr(self, '_server_checkpoint_read', None)
-        if prepared is None or prepared[0] != restore_id:
-            raise RuntimeError('Rank-local checkpoint read does not match the requested restore.')
-        _, local = prepared
-        try:
-            if resume:
-                return self.resume_from_checkpoint(local.name, resume_only_model=not load_optimizer, **kwargs)
-            return self.load(local.name, load_optimizer=load_optimizer, **kwargs)
-        finally:
-            local.cleanup()
-            self._server_checkpoint_read = None
 
     @remote_function(dispatch='all')
     def load(self, name: str, output_dir: Optional[str] = None, **kwargs):

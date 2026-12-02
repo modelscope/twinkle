@@ -9,12 +9,14 @@ wrappers:
 - TwinkleCompatFullMegatronModel: exclusive full-parameter training, wraps the
   plain MegatronModel (no PEFT/MultiLora).
 """
+import os
 import torch
 from tinker import types
 
 from twinkle import remote_class, remote_function
 from twinkle.data_format import InputFeature, Trajectory
 from twinkle.model.megatron import MegatronModel, MultiLoraMegatronModel
+from twinkle_server.model.backends.checkpoint_io import RankCheckpointMixin
 from twinkle_server.model.backends.common import (TwinkleCompatModelBase, clean_metrics,
                                                   collect_forward_backward_results, decision_forward_output,
                                                   to_cpu_safe_output)
@@ -104,18 +106,6 @@ class _MegatronTinkerCompatMixin(TwinkleCompatModelBase):
         metric = super().calculate_metric(is_training, **kwargs)
         return clean_metrics(metric)
 
-    @remote_function(dispatch='all', sync=True, timeout=3600)
-    def tinker_load(self, *, checkpoint_name: str, output_dir: str | None = None, **kwargs):
-        """Load a checkpoint from an already-resolved location.
-
-        Path resolution (token isolation, twinkle-vs-external path shapes) belongs to the
-        handler layer: it is a server storage policy, and this class runs inside a Ray
-        actor as a compute backend.
-        """
-        if output_dir is not None:
-            return super().load(name=checkpoint_name, output_dir=output_dir, **kwargs)
-        return super().load(name=checkpoint_name, **kwargs)
-
     # ------------------------------------------------------------------
     # Twinkle-native methods (InputFeature/Trajectory-based I/O)
     # ------------------------------------------------------------------
@@ -146,8 +136,12 @@ class _MegatronTinkerCompatMixin(TwinkleCompatModelBase):
 
 
 @remote_class(execute='all')
-class TwinkleCompatMegatronModel(_MegatronTinkerCompatMixin, MultiLoraMegatronModel):
+class TwinkleCompatMegatronModel(RankCheckpointMixin, _MegatronTinkerCompatMixin, MultiLoraMegatronModel):
     """Compatibility wrapper around MultiLoraMegatronModel for Twinkle/Tinker."""
+
+    def checkpoint_optimizer_files(self, checkpoint_dir):
+        shard = os.path.basename(self._rank_local_optimizer_path(checkpoint_dir))
+        return 'optimizer_rank_*', (shard, shard + '.json')
 
 
 @remote_class(execute='all')

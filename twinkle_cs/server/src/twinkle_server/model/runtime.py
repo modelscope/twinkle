@@ -114,10 +114,6 @@ class TrainingRuntime:
                     logger.exception("Training completion notification failed for %s", task.request_id)
 
         task.on_finished = finished
-        if task.checkpoint_kind is not None and not (
-            hasattr(type(self.model), 'stage_server_checkpoint') and getattr(self.model, '_actors', ())
-        ):
-            task.checkpoint_kind = None
         if task.task_type == "apply_patch":
             await self._training_controller.mark_dirty.remote(context.instance_id, context.epoch)
 

@@ -784,10 +784,7 @@ class BaseCheckpointManager(BaseFileManager, ABC):
         Resume and upload instead consume the full checkpoint directory.
         Sampler caching uses ``parse_adapter_uri`` to resolve version symlinks.
         """
-        resolved = self.resolve_load_path(path)
-        if resolved.checkpoint_dir is None:
-            return path
-        return (Path(resolved.checkpoint_dir) / resolved.checkpoint_name).as_posix()
+        return self.resolve_load_path(path).managed_directory or path
 
     def resolve_upload_dir(self, path: str) -> str:
         """Resolve an owned checkpoint or a local path inside the caller's save directory."""
