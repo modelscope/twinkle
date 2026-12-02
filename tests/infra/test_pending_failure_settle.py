@@ -1,0 +1,89 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+"""Unit tests for the unread-reference settle in ``_raise_pending_failures`` (S06).
+
+A non-sync call leaves its references on the handle; the next call settles them so a rank that
+raised is reported instead of silently training on. These exercise the real settle against plain
+Ray actors on CPU -- no GPU, no Megatron, no server component.
+"""
+from __future__ import annotations
+
+import threading
+import time
+
+import pytest
+
+ray = pytest.importorskip('ray')
+
+from twinkle.infra.dispatch import _raise_pending_failures  # noqa: E402
+
+
+@ray.remote
+class _Peer:
+    """One rank of a call: it either returns a small record, raises, or never comes back."""
+
+    def ok(self, value: int):
+        return value
+
+    def boom(self):
+        raise RuntimeError('rank failed inside the collective')
+
+    def late_boom(self, seconds: float):
+        time.sleep(seconds)
+        raise RuntimeError('rank failed after the driver moved on')
+
+    def stranded(self, seconds: float):
+        # What a peer looks like when the rank that raised was its collective partner: the task is
+        # still running and its reference will not become ready within any test window.
+        time.sleep(seconds)
+        return seconds
+
+
+@pytest.fixture(scope='module', autouse=True)
+def _ray_local():
+    ray.init(address='local', ignore_reinit_error=True, num_cpus=4, logging_level='ERROR')
+    yield
+
+
+def _handle(*refs):
+    handle = type('Handle', (), {})()
+    handle._pending_lock = threading.Lock()
+    handle._pending_refs = list(refs)
+    return handle
+
+
+def test_failure_raises_while_its_peer_is_stranded():
+    stranded, failed = _Peer.remote(), _Peer.remote()
+    stuck_ref = stranded.stranded.remote(120.0)
+    # The stranded reference is first: settling must not wait for it to become ready.
+    handle = _handle(stuck_ref, failed.boom.remote())
+    started = time.monotonic()
+    with pytest.raises(Exception) as excinfo:
+        _raise_pending_failures(handle)
+    assert 'rank failed inside the collective' in str(excinfo.value)
+    assert time.monotonic() - started < 30
+    # The stranded peer's reference is dropped: it would never become ready, and keeping it would
+    # block every later call on the handle (a retry of ``save()`` / ``close()``) in this same wait.
+    assert handle._pending_refs == []
+    # The handle is usable afterwards: the next settle has nothing left to wait for.
+    _raise_pending_failures(handle)
+
+
+def test_clean_unread_references_all_settle():
+    one, two = _Peer.remote(), _Peer.remote()
+    handle = _handle(one.ok.remote(1), two.ok.remote(2))
+    _raise_pending_failures(handle)
+    assert handle._pending_refs == []
+
+
+def test_failure_that_lands_after_submission_still_raises():
+    early, late = _Peer.remote(), _Peer.remote()
+    handle = _handle(early.ok.remote(0), late.late_boom.remote(0.5))
+    with pytest.raises(Exception) as excinfo:
+        _raise_pending_failures(handle)
+    assert 'rank failed after the driver moved on' in str(excinfo.value)
+
+
+def test_empty_pending_list_is_a_noop():
+    handle = _handle()
+    _raise_pending_failures(handle)
+    assert handle._pending_refs == []

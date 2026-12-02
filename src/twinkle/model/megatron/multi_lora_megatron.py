@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-import json
 import numpy as np
 import os
 import random
@@ -25,6 +24,7 @@ from twinkle.metric import Metric
 from twinkle.processor import InputProcessor
 from twinkle.utils import get_logger
 from twinkle.utils.safetensors import load_state_dict, save_state_dict
+from twinkle.utils.trainer_state import dump_trainer_state, load_trainer_state
 from ..base import ModelLoaderProtocol
 from ..multi_lora import MultiLora, MultiLoraTaskHeadSlots
 from ..tasks import get_task_spec_obj
@@ -122,6 +122,9 @@ class MultiLoraMegatronModel(MegatronModel):
         self._router_replay_applied = False
         if self._router_replay_enabled:
             kwargs['moe_enable_routing_replay'] = True
+        # Same twinkle-side MTP switch the parent pops: it is not an mcore-bridge ModelConfig field,
+        # so letting it through is a TypeError at build time.
+        self._mtp_freeze_intent = bool(kwargs.pop('mtp_freeze', False))
         torch_util.set_device()
         # mcore requires an initialised process group even at world_size==1.
         self._try_init_process_group(force=True)
@@ -183,6 +186,9 @@ class MultiLoraMegatronModel(MegatronModel):
         self.active_group = None
         # Inherited forward_backward reads this before any tenant adapter is added.
         self._mtp = MtpTrainingState()
+        self._mtp.frozen = self._mtp_freeze_intent
+        if self._mtp_freeze_intent:
+            self._mtp.freeze(self.strategy.unwrap_model(self.model))
         self.multi_adapter.reset_adapter_status()
 
     def _check_adapter_valid(self, adapter_name: str):
@@ -247,7 +253,7 @@ class MultiLoraMegatronModel(MegatronModel):
         self.task_head_slots.release(adapter_name, self._task_head_host(),
                                      self.multi_adapter._write_param_tensor)
 
-    @remote_function(dispatch='slice_dp', collect='tensor_dict', sync=True)
+    @remote_function(dispatch='slice_dp', collect='tensor_dict')
     def forward_only(self, *, inputs: Union[InputFeature, List[InputFeature], List[Trajectory]], **kwargs):
         """Forward pass without gradient computation.
 
@@ -264,7 +270,7 @@ class MultiLoraMegatronModel(MegatronModel):
         with self.multi_adapter.adapter(adapter_name, disable_lora=disable_lora):
             return super().forward_only(inputs=inputs, **kwargs)
 
-    @remote_function(dispatch='slice_dp', collect='tensor_dict', sync=True)
+    @remote_function(dispatch='slice_dp', collect='tensor_dict')
     def forward_backward(self,
                          *,
                          inputs: Union[InputFeature, List[InputFeature], Trajectory, List[Trajectory]],
@@ -517,8 +523,7 @@ class MultiLoraMegatronModel(MegatronModel):
                 rank = dist.get_rank() if dist.is_initialized() else 0
                 if rank == 0:
                     os.makedirs(checkpoint_dir, exist_ok=True)
-                    with open(os.path.join(checkpoint_dir, 'trainer_state.json'), 'w') as f:
-                        json.dump(trainer_state, f, indent=2)
+                    dump_trainer_state(trainer_state, os.path.join(checkpoint_dir, 'trainer_state.json'), indent=2)
             # Final synchronization to ensure all ranks complete save
             if dist.is_initialized():
                 dist.barrier()
@@ -554,7 +559,7 @@ class MultiLoraMegatronModel(MegatronModel):
 
         optimizer_config = self.optimizer_group.get(adapter_name)
         if optimizer_config is not None and optimizer_config.optimizer is not None:
-            optimizer_config.optimizer.reload_model_params()
+            self._refresh_optimizer_weights(optimizer_config.optimizer)
         if load_optimizer:
             with self.optimizer_context(adapter_name):
                 self._load_multi_lora_optimizer(checkpoint_dir, adapter_name=adapter_name, **kwargs)
@@ -583,8 +588,7 @@ class MultiLoraMegatronModel(MegatronModel):
         if not os.path.isfile(trainer_state_path):
             raise FileNotFoundError(f'trainer_state.json not found in {checkpoint_dir}. '
                                     f'Ensure the checkpoint was saved with save_optimizer=True.')
-        with open(trainer_state_path) as f:
-            trainer_state = json.load(f)
+        trainer_state = load_trainer_state(trainer_state_path)
         from twinkle.model.base import warn_cumulative_metric_state_not_restored
         warn_cumulative_metric_state_not_restored(optimizer_config, 'multi-lora megatron')
 

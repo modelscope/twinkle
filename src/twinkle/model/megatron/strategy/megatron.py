@@ -431,6 +431,9 @@ class MegatronStrategy:
         # into the config object (which the run would silently ignore).
         if MegatronStrategy.uses_fsdp(ddp_config):
             from megatron.core.distributed import FullyShardedDataParallel as data_parallel_cls
+            # Its uneven DTensor shards break mcore's ShardedTensor factories at save time.
+            from twinkle.patch.megatron_fsdp_checkpoint import patch_megatron_fsdp_checkpoint
+            patch_megatron_fsdp_checkpoint()
         else:
             data_parallel_cls = MegatronDDP
 

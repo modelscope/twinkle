@@ -28,27 +28,15 @@ DPO data format (after preprocessing):
     - positive: List[Trajectory] - chosen responses
     - negative: List[Trajectory] - rejected responses
 
-Environment variables (all optional):
-    USE_MEGATRON      – Use Megatron backend (default: 0, use Transformers)
-    MODEL_ID          – (default: ms://Qwen/Qwen3-4B)
-    DATASET_ID        – (default: ms://hjh0119/shareAI-Llama3-DPO-zh-en-emoji)
-    MODEL_GPUS        – GPUs for policy model                 (default: 8)
-    BATCH_SIZE        – global batch size (preference pairs)  (default: 8)
-    LR                – learning rate                         (default: 1e-4)
-    DPO_BETA          – DPO temperature parameter             (default: 0.1)
-    LOSS_TYPE         – DPO variant (sigmoid/hinge/ipo)       (default: sigmoid)
-    SAVE_STEPS        – checkpoint save interval              (default: 100)
-    MAX_LENGTH        – max sequence length                   (default: 2048)
+Edit the configuration below before launching this script.
 """
 
-import os
 from typing import Any, Dict, List, Optional
 
 from peft import LoraConfig
 
 import twinkle
 from twinkle import DeviceGroup, DeviceMesh, get_device_placement, get_logger
-from twinkle.cli import CLI
 from twinkle.data_format import Trajectory
 from twinkle.dataloader import DataLoader
 from twinkle.dataset import Dataset, DatasetMeta
@@ -58,30 +46,31 @@ from twinkle.preprocessor import EmojiDPOProcessor
 from twinkle.processor import InputProcessor
 
 logger = get_logger()
-args = CLI.from_args()
 
 # ── Configuration ─────────────────────────────────────────────────────────────
-USE_MEGATRON = args.model.strategy != 'native_fsdp'
-MODEL_ID = args.model.model_id or 'ms://Qwen/Qwen3-4B'
-DATASET_ID = args.dataset.dataset_id or 'ms://hjh0119/shareAI-Llama3-DPO-zh-en-emoji'
+USE_MEGATRON = False
+MODEL_ID = 'ms://Qwen/Qwen3-4B'
+DATASET_ID = 'ms://hjh0119/shareAI-Llama3-DPO-zh-en-emoji'
 
-MODEL_GPUS = args.infra.model_gpus or 8
+MODEL_GPUS = 8
 
-BATCH_SIZE = args.training.batch_size or 8
-GRADIENT_ACCUMULATION_STEPS = args.training.gradient_accumulation_steps or 2
-LEARNING_RATE = args.optimizer.learning_rate or 1e-4
-DPO_BETA = args.loss.beta
-SFT_WEIGHT = args.loss.sft_weight
-LOSS_TYPE = args.loss.loss_type
-SAVE_STEPS = args.training.save_steps or 100
-MAX_LENGTH = args.template.max_length
-ADAPTER_NAME = args.lora.adapter_name or 'default'
-SYSTEM_PROMPT = args.template.default_system or 'You are a helpful assistant.'
+DEVICE_TYPE = 'GPU'
+TRAIN_SAMPLES = 6000
+BATCH_SIZE = 8
+GRADIENT_ACCUMULATION_STEPS = 2
+LEARNING_RATE = 0.0001
+DPO_BETA = 0.1
+SFT_WEIGHT = 1.0
+LOSS_TYPE = 'sigmoid'
+SAVE_STEPS = 100
+MAX_LENGTH = 2048
+ADAPTER_NAME = 'default'
+SYSTEM_PROMPT = 'You are a helpful assistant.'
 
 
 def create_dpo_dataset():
     """Create DPO dataset with positive/negative format."""
-    dataset = Dataset(DatasetMeta(DATASET_ID, data_slice=range(6000)))
+    dataset = Dataset(DatasetMeta(DATASET_ID, data_slice=range(TRAIN_SAMPLES)))
     dataset.set_template('Template', model_id=MODEL_ID, max_length=MAX_LENGTH)
     dataset.map(
         EmojiDPOProcessor,
@@ -130,7 +119,7 @@ def prepare_dpo_batch(batch: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 def main():
     # Set up device groups - only one group for LoRA training
     device_groups = [
-        DeviceGroup(name='policy', ranks=list(range(MODEL_GPUS)), device_type='GPU'),
+        DeviceGroup(name='policy', ranks=list(range(MODEL_GPUS)), device_type=DEVICE_TYPE),
     ]
 
     # Configure device mesh based on backend
@@ -143,7 +132,7 @@ def main():
         # Transformers: dp_size=8
         # FSDP2 forward_only & forward has problems with `with unwrapped_model.disable_adapter()`
         from twinkle.model import TransformersModel
-        policy_mesh = DeviceMesh.from_sizes(world_size=MODEL_GPUS, dp_size=8)
+        policy_mesh = DeviceMesh.from_sizes(world_size=MODEL_GPUS, dp_size=MODEL_GPUS)
         ModelClass = TransformersModel
 
     twinkle.initialize(mode='ray', nproc_per_node=MODEL_GPUS, groups=device_groups)

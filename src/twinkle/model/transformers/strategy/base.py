@@ -34,6 +34,10 @@ from contextlib import contextmanager, nullcontext
 import os
 from typing import Any, Dict, Optional
 
+from twinkle.utils import get_logger
+
+logger = get_logger()
+
 # Env flags transformers/accelerate read to pick their FSDP-aware loading path (rank0 load,
 # meta-device placement, no full CPU materialization per rank).
 _FSDP_EFFICIENT_LOADING_ENV = {
@@ -200,9 +204,45 @@ class TransformerStrategyBase(ABC):
         """Snapshot pre-expert-parallel weights; only needed where EP rewrites modules."""
         return
 
-    def prepare_adapter_config(self, config_or_dir, *, enable_ep: bool):
-        """Adjust a PEFT config for expert parallelism; pass-through unless EP-aware."""
-        return config_or_dir
+    def prepare_adapter_config(self, config_or_dir, model):
+        """Guard a PEFT LoRA config against what ``ParamWrapper`` cannot do, judging its FINAL shape.
+
+        peft routes fused-MoE expert targets to raw parameters (``target_parameters`` ->
+        ``ParamWrapper``) but fills that field only inside ``get_peft_model``, i.e. after this hook:
+        so ask peft's own in-place converter what the config will become, on a copy. DoRa and
+        ``lora_bias`` are refused; ``lora_dropout`` cannot be applied to a parameter and is dropped
+        with a warning (swift's default is 0.05, so refusing would break the documented default).
+        """
+        from copy import deepcopy
+
+        from peft import LoraConfig
+
+        if not isinstance(config_or_dir, LoraConfig):
+            return config_or_dir
+        config = config_or_dir
+        try:
+            from peft.utils.transformers_weight_conversion import (
+                convert_peft_config_for_transformers,
+                get_model_conversion_mapping,
+            )
+        except ImportError:  # peft without the transformers-v5 weight conversion: nothing to probe
+            return config
+        probe = deepcopy(config)
+        convert_peft_config_for_transformers(probe, model, get_model_conversion_mapping(model))
+        target_params = getattr(probe, 'target_parameters', None) or []
+        if not target_params:
+            return config
+        if getattr(config, 'use_dora', False):
+            raise ValueError('PEFT ParamWrapper does not support use_dora=True with target_parameters; '
+                             'disable DoRA when training expert parameters.')
+        if getattr(config, 'lora_bias', False):
+            raise ValueError('PEFT ParamWrapper does not support lora_bias=True with target_parameters.')
+        if float(getattr(config, 'lora_dropout', 0.0) or 0.0) > 0.0:
+            logger.warning(
+                f'lora_dropout={config.lora_dropout} is dropped: peft targets the fused expert parameters '
+                f'{sorted(target_params)} through ParamWrapper, which cannot apply dropout.')
+            config.lora_dropout = 0.0
+        return config
 
     def pretrained_load_context(self):
         """Context manager active while ``from_pretrained`` loads weights."""
@@ -216,6 +256,15 @@ class TransformerStrategyBase(ABC):
         sync) is wrapped in it. The default leaves the parameters as they are.
         """
         return nullcontext()
+
+    def readout_forward(self, model, inputs):
+        """Run the wrapped ``model`` on ``inputs`` for a forward whose outputs are only read.
+
+        The model layer routes every forward through here so the strategy can undo, for a
+        read-only pass, whatever its wrapper does for the sake of training. The default is the
+        plain call.
+        """
+        return model(**inputs, use_cache=False)
 
     # ── layer 3: optional capabilities ─────────────────────────────────────
 

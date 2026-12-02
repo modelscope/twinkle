@@ -25,7 +25,7 @@ dependencies = [
 
 
 [project.optional-dependencies]
-eval = ["evalscope>=1.11,<1.12"]
+eval = ["evalscope>=1.15.1,<1.16"]
 megatron = ["megatron-core>=0.18,<0.21", "transformer-engine[pytorch]", "mcore_bridge>=1.7.0"]
 e2b = [
   "e2b==2.31.0",
@@ -61,7 +61,7 @@ pythonpath = ["src", "twinkle_cs/client/src", "twinkle_cs/server/src"]
 testpaths = ["tests"]
 addopts = "--strict-markers -ra"
 markers = [
-  "accel(n): needs n accelerators (CUDA or NPU); defaults to 1",
+  "accel(n, backend=None): needs n accelerators (CUDA or NPU); with backend, a box collectiving over it",
   "slow: downloads real weights or runs a real training loop; daily CI only",
   "requires_tinker: needs the tinker SDK installed (skip when absent)",
 ]

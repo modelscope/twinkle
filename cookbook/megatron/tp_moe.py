@@ -3,36 +3,56 @@ from tqdm import tqdm
 
 import twinkle
 from twinkle import DeviceMesh, Platform, get_device_placement, get_logger
-from twinkle.cli import CLI
 from twinkle.dataloader import DataLoader
 from twinkle.dataset import Dataset, DatasetMeta
 from twinkle.model import MegatronModel
 from twinkle.preprocessor import SelfCognitionProcessor
 
 logger = get_logger()
-args = CLI.from_args()
+
+# Cookbook configuration.
+DP_SIZE = 2
+TP_SIZE = 2
+PP_SIZE = 2
+EP_SIZE = 2
+SEQUENCE_PARALLEL = True
+MODE = 'local'
+EVAL_SAMPLES = None
+DATASET_ID = 'ms://swift/self-cognition'
+TEMPLATE_CLS = 'Qwen3_5Template'
+MODEL_ID = 'ms://Qwen/Qwen3.5-30B-A3B'
+MODEL_NAME = 'twinkle大模型'
+MODEL_AUTHOR = 'ModelScope社区'
+BATCH_SIZE = 8
+TRAIN_SAMPLES = 1000
+LORA_CONFIG = {'target_modules': 'all-linear', 'r': 8, 'lora_alpha': 32, 'lora_dropout': 0.05}
+ADAPTER_NAME = 'default'
+LEARNING_RATE = 0.0001
+NUM_WARMUP_STEPS = 0
+EVAL_INTERVAL = 20
+LOG_INTERVAL = 10
 
 # Construct a device_mesh, tp=pp=ep=dp=2
 device_mesh = DeviceMesh.from_sizes(
-    dp_size=args.infra.dp_size, tp_size=args.infra.tp_size,
-    pp_size=args.infra.pp_size, ep_size=args.infra.ep_size,
-    sequence_parallel=args.infra.sequence_parallel,
+    dp_size=DP_SIZE, tp_size=TP_SIZE,
+    pp_size=PP_SIZE, ep_size=EP_SIZE,
+    sequence_parallel=SEQUENCE_PARALLEL,
 )
 # use torchrun mode
-twinkle.initialize(mode=args.infra.mode, global_device_mesh=device_mesh)
+twinkle.initialize(mode=MODE, global_device_mesh=device_mesh)
 
 
 def eval(model):
     # Eval samples
-    eval_samples = args.training.eval_samples or 100
-    dataset = Dataset(dataset_meta=DatasetMeta(args.dataset.dataset_id, data_slice=range(eval_samples)))
-    dataset.set_template(args.template.template_cls, model_id=args.model.model_id)
+    eval_samples = EVAL_SAMPLES or 100
+    dataset = Dataset(dataset_meta=DatasetMeta(DATASET_ID, data_slice=range(eval_samples)))
+    dataset.set_template(TEMPLATE_CLS, model_id=MODEL_ID)
     dataset.map(SelfCognitionProcessor(
-        args.extra.get('model_name', 'twinkle大模型'),
-        args.extra.get('model_author', 'ModelScope社区'),
+        MODEL_NAME,
+        MODEL_AUTHOR,
     ))
     dataset.encode()
-    dataloader = DataLoader(dataset=dataset, batch_size=args.training.batch_size)
+    dataloader = DataLoader(dataset=dataset, batch_size=BATCH_SIZE)
     for step, batch in tqdm(enumerate(dataloader)):
         model.forward_only(inputs=batch)
     metrics = model.calculate_metric(is_training=False)
@@ -41,44 +61,44 @@ def eval(model):
 
 def train():
     # Training samples
-    train_samples = args.training.train_samples or 1000
-    dataset = Dataset(dataset_meta=DatasetMeta(args.dataset.dataset_id, data_slice=range(train_samples)))
+    train_samples = TRAIN_SAMPLES or 1000
+    dataset = Dataset(dataset_meta=DatasetMeta(DATASET_ID, data_slice=range(train_samples)))
     # Set template to prepare encoding
-    dataset.set_template(args.template.template_cls, model_id=args.model.model_id)
+    dataset.set_template(TEMPLATE_CLS, model_id=MODEL_ID)
     # Preprocess the dataset to standard format
     dataset.map(SelfCognitionProcessor(
-        args.extra.get('model_name', 'twinkle大模型'),
-        args.extra.get('model_author', 'ModelScope社区'),
+        MODEL_NAME,
+        MODEL_AUTHOR,
     ))
     # Encode dataset
     dataset.encode()
     # Global batch size
-    dataloader = DataLoader(dataset=dataset, batch_size=args.training.batch_size)
+    dataloader = DataLoader(dataset=dataset, batch_size=BATCH_SIZE)
     # Use a MegatronModel
-    model = MegatronModel(model_id=args.model.model_id)
+    model = MegatronModel(model_id=MODEL_ID)
 
-    lora_config = LoraConfig(**args.get_lora_args())
+    lora_config = LoraConfig(**LORA_CONFIG)
 
     # Add a lora to model, with name from args
     # Comment this to use full-parameter training
-    model.add_adapter_to_model(args.lora.adapter_name, lora_config)
+    model.add_adapter_to_model(ADAPTER_NAME, lora_config)
     # Add Optimizer
-    model.set_optimizer(optimizer_cls='default', lr=args.optimizer.learning_rate)
+    model.set_optimizer(optimizer_cls='default', lr=LEARNING_RATE)
     # Add LRScheduler
-    model.set_lr_scheduler(scheduler_cls='default', lr_warmup_steps=args.scheduler.num_warmup_steps,
+    model.set_lr_scheduler(scheduler_cls='default', lr_warmup_steps=NUM_WARMUP_STEPS,
                            lr_decay_steps=len(dataloader))
     logger.info(get_device_placement())
     # Print the training config
     logger.info(model.get_train_configs())
     logger.info(f'Total steps: {len(dataloader)}')
     loss_metric = 99.0
-    eval_interval = args.training.eval_interval or 20
+    eval_interval = EVAL_INTERVAL or 20
     for step, batch in enumerate(dataloader):
         # Do forward and backward
         model.forward_backward(inputs=batch)
         # Step
         model.clip_grad_and_step()
-        if step % args.training.log_interval == 0:
+        if step % LOG_INTERVAL == 0:
             # Print metric
             metric = model.calculate_metric(is_training=True)
             logger.info(f'Current is step {step} of {len(dataloader)}, metric: {metric}')

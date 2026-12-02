@@ -53,7 +53,7 @@ class LazyCollect:
     success); the exception is raised at the real collect.
     """
 
-    def __init__(self, futures, method, collect_func, device_mesh, timeout=None):
+    def __init__(self, futures, method, collect_func, device_mesh, timeout=None, on_read=None):
         self._futures = futures
         self._method = method
         self._collect_func = collect_func
@@ -63,16 +63,26 @@ class LazyCollect:
         self._timeout = timeout
         self._completion_ref = None
         self._completion_future = None
+        #: Called once on the first read, in the issuing process (the handle that submitted the
+        #: call stops watching this result for a failure nobody collected).
+        self._on_read = on_read
 
     def __getstate__(self):
-        # Completion waiters belong to this process, not to a serialized handle.
+        # Completion waiters and the read callback belong to this process, not to a serialized handle.
         state = self.__dict__.copy()
         state['_completion_future'] = None
+        state['_on_read'] = None
         return state
+
+    def _notify_read(self) -> None:
+        callback, self._on_read = self._on_read, None
+        if callback is not None:
+            callback()
 
     def _get_result(self, fetched: Optional[Dict[Any, Any]] = None):
         """Collect and cache the result; ``fetched`` holds ref values a caller already got in one batch."""
         import ray
+        self._notify_read()
         if not self._has_result:
             values = dict(fetched or {})
             pending = list(dict.fromkeys(ref for ref in self._futures
@@ -142,6 +152,7 @@ class LazyCollect:
 
     def _project(self, operation, *arguments):
         """Project the return value remotely; the caller retains only the selected reference."""
+        self._notify_read()
         remote = RayHelper._get_remote_component(_project_collected)
         ref = remote.options(num_cpus=0).remote(
             self._futures, self._method, self._collect_func, self.device_mesh, operation, arguments,
@@ -170,6 +181,7 @@ class LazyCollect:
         """
         import ray
 
+        self._notify_read()
         remote = RayHelper._get_remote_component(_split_collected)
         refs = ray.get(remote.options(num_cpus=0).remote(
             self._futures, self._method, self._collect_func, self.device_mesh, list(parts), self._timeout))

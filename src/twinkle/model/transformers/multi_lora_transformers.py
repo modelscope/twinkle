@@ -270,14 +270,13 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
 
     @contextmanager
     def _adapter_context(self, adapter_name: str, disable_lora: bool = False):
-        """Activate a tenant while keeping FSDP2's trainable parameter set stable."""
-        try:
-            with self.multi_adapter.adapter(adapter_name, disable_lora=disable_lora) as slot_name:
-                self.multi_adapter.enable_slot_gradients()
-                yield slot_name
-        finally:
-            # Leaving a disable_lora context re-enables adapter layers, which flips the flags again.
-            self.multi_adapter.enable_slot_gradients()
+        """Activate a tenant while keeping FSDP2's trainable parameter set stable.
+
+        The mask is restored inside ``MultiLora`` right after the PEFT calls that rewrite
+        requires_grad (``set_adapter`` / ``enable_adapter_layers`` / ``disable_adapter_layers``),
+        so the steady state of one tenant costs no module-tree walk per micro-batch."""
+        with self.multi_adapter.adapter(adapter_name, disable_lora=disable_lora) as slot_name:
+            yield slot_name
 
     @remote_function(dispatch='slice_dp', collect='tensor_dict')
     def forward(self, *, inputs: Union[InputFeature, List[InputFeature], Trajectory, List[Trajectory]], **kwargs):
@@ -313,7 +312,7 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
         with self._adapter_context(adapter_name, disable_lora=disable_lora):
             return super().forward_only(inputs=inputs, **kwargs)
 
-    @remote_function(collect='mean')
+    @remote_function(dispatch='slice_dp', collect='mean')
     def calculate_loss(self, **kwargs):
         self._check_adapter_valid(kwargs.get('adapter_name'))
         with self._adapter_context(kwargs.get('adapter_name')):
@@ -349,7 +348,7 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
         with self._adapter_context(kwargs.get('adapter_name')):
             super().lr_step(**kwargs)
 
-    @remote_function()
+    @remote_function(dispatch='all')
     def set_loss(self, loss_cls: Union[Type[Loss], str], **kwargs):
         self._check_adapter_valid(kwargs.get('adapter_name'))
         super().set_loss(loss_cls, **kwargs)
@@ -402,10 +401,7 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
             # Bind BEFORE any state mutation below, so binding errors surface first; the
             # failure path below rolls everything back.
             self._bind_task_head_slot(adapter_name)
-        config = self.strategy.prepare_adapter_config(
-            config,
-            enable_ep=getattr(self, '_enable_expert_parallel', False),
-        )
+        config = self.strategy.prepare_adapter_config(config, self.strategy.unwrap_model(self.model))
         # Limit the max peft version in pyproject.toml, in case any newer version opens some untested module grad.
         config.bias = 'none'
         config.init_lora_weights = False

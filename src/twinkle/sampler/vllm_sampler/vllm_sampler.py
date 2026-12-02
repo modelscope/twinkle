@@ -606,6 +606,17 @@ class vLLMSampler(Sampler, CheckpointEngineMixin, VLLMDeltaSamplerMixin):
     def get_state_keys(self):
         return self._run_in_loop(self.engine.get_state_keys())
 
+    @remote_function(dispatch='all', collect='flatten', lazy_collect=False)
+    def get_spec_decode_metrics(self, reset: bool = True) -> List[Dict[str, float]]:
+        """Speculative-decoding draft/accept counters since the previous call, per replica.
+
+        One dict per replica (empty list when spec decoding is off), so the caller can sum the
+        counts across replicas before deriving ratios -- averaging per-replica rates would weigh
+        a lightly loaded replica as much as a busy one. See ``spec_metrics`` for the fields.
+        """
+        metrics = self.engine.spec_decode_metrics(reset=reset)
+        return [metrics] if metrics else []
+
     @remote_function(dispatch='all', collect='none', lazy_collect=False)
     def direct_weight_sync_metadata(self):
         """Control-only metadata; model tensors never pass through this actor."""
