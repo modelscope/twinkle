@@ -207,9 +207,8 @@ def _skip_without_chat_template(template) -> None:
                     'has no reference to match against')
 
 
-@requires_model
-@pytest.mark.parametrize('add_vision_id', [False, True])
-def test_video_prompt_preserves_timestamps_and_projects_one_vllm_placeholder(template, monkeypatch, add_vision_id):
+@pytest.fixture
+def video_metadata(template, monkeypatch):
     import torch
 
     from twinkle.template.qwen3_5_vl import _PreparedVideo
@@ -220,6 +219,12 @@ def test_video_prompt_preserves_timestamps_and_projects_one_vllm_placeholder(tem
     frames = torch.zeros((4, 3, 128, 128), dtype=torch.uint8)
     metadata = {'fps': 1.0, 'total_num_frames': 8, 'frames_indices': [0, 2, 4, 6]}
     monkeypatch.setattr(template, '_fetch_video', lambda _: _PreparedVideo(frames, metadata))
+    return metadata
+
+
+@requires_model
+@pytest.mark.parametrize('add_vision_id', [False, True])
+def test_video_prompt_preserves_timestamps_and_projects_one_vllm_placeholder(template, video_metadata, add_vision_id):
     trajectory = {'chat_template_kwargs': {'add_vision_id': add_vision_id}, 'messages': [{'role': 'user', 'content': [
         {'type': 'text', 'text': 'Describe the video.'}, {'type': 'video', 'video': 'example.mp4'}]}]}
 
@@ -244,24 +249,16 @@ def test_video_prompt_preserves_timestamps_and_projects_one_vllm_placeholder(tem
 
     engine_frames, engine_metadata = template._prepare_video_for_vllm('example.mp4')
     assert engine_frames.shape == (4, 128, 128, 3)
-    assert engine_metadata == {**metadata, 'do_sample_frames': False}
+    assert engine_metadata == {**video_metadata, 'do_sample_frames': False}
     assert encoded['messages'] == trajectory['messages']
 
 
 @requires_model
+@pytest.mark.usefixtures('video_metadata')
 @pytest.mark.parametrize('strategy', ['left', 'right'])
-def test_video_prompt_truncation_keeps_media_and_slices_the_same_prefix(template, monkeypatch, strategy):
-    import torch
-
+def test_video_prompt_truncation_keeps_media_and_slices_the_same_prefix(template, strategy):
     from twinkle.template.contract import MaxLengthError, MediaBundle
-    from twinkle.template.qwen3_5_vl import _PreparedVideo
 
-    _skip_without_chat_template(template)
-    if not hasattr(template.processor, 'video_processor'):
-        pytest.skip('the processor does not accept video')
-    frames = torch.zeros((4, 3, 128, 128), dtype=torch.uint8)
-    metadata = {'fps': 1.0, 'total_num_frames': 8, 'frames_indices': [0, 2, 4, 6]}
-    monkeypatch.setattr(template, '_fetch_video', lambda _: _PreparedVideo(frames, metadata))
     trajectory = {'messages': [{'role': 'user', 'content': [
         {'type': 'text', 'text': 'Describe this. ' * 20},
         {'type': 'video', 'video': 'example.mp4'},

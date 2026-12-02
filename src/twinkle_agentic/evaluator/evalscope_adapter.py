@@ -61,16 +61,13 @@ def _content_parts(
         return content, None
     if not isinstance(content, Sequence):
         raise UnsupportedCapabilityError(f'Unsupported message content type {type(content).__name__}')
-    texts: list[str] = []
     reasoning: list[str] = []
     blocks: list[dict[str, Any]] = []
     has_media = False
     for part in content:
         kind = read_value(part, 'type')
         if kind == 'text':
-            value = read_value(part, 'text', '')
-            texts.append(value)
-            blocks.append({'type': 'text', 'text': value})
+            blocks.append({'type': 'text', 'text': read_value(part, 'text', '')})
         elif kind == 'reasoning':
             reasoning.append(read_value(part, 'reasoning', ''))
         elif kind in _MEDIA_TYPES and convert_media is not None:
@@ -86,7 +83,8 @@ def _content_parts(
             raise UnsupportedCapabilityError(f'Multimodal content type {kind!r} is unsupported by Twinkle Evaluator')
     if has_media and reasoning:
         raise UnsupportedCapabilityError('Twinkle Evaluator cannot mix reasoning and media in a user message')
-    return (blocks if has_media else '\n'.join(texts)), ('\n'.join(reasoning) if reasoning else None)
+    content = blocks if has_media else '\n'.join(block['text'] for block in blocks)
+    return content, '\n'.join(reasoning) if reasoning else None
 
 
 def _tool_call_to_twinkle(tool_call: Any) -> dict[str, Any]:
@@ -318,39 +316,36 @@ class ProtocolModelAPI(_BaseModelAPI):
                                            convert_media=self._convert_media if is_openai else None)
         params = self._sampling_params(config, is_openai=is_openai)
         overrides = self._api_overrides(config, tool_choice)
+        include_logprobs = is_openai and config.logprobs
         started = monotonic()
-        probabilities = None
-        if is_openai and config.logprobs:
+        if include_logprobs:
             completion = self.api._create_completion(trajectory, params, overrides)
-            choices_raw = []
-            probabilities = []
-            for index, choice in enumerate(completion.choices or []):
-                message = self.api._choice_to_message(choice)
-                logprobs = choice.logprobs
-                if message.get('content') and (logprobs is None or not logprobs.content):
-                    raise BackendContractError(f'OpenAI choice {index} returned text without requested logprobs')
-                choices_raw.append(message)
-                probabilities.append(Logprobs.model_validate(logprobs.model_dump())
-                                     if logprobs is not None and logprobs.content is not None else None)
+            choices_raw = [
+                (self.api._choice_to_message(choice), choice.logprobs)
+                for choice in completion.choices or ()
+            ]
         else:
             response = self.api(trajectory, params, **overrides)
-            choices_raw = response if isinstance(response, list) else [response]
+            choices_raw = [(message, None) for message in (response if isinstance(response, list) else [response])]
         elapsed = monotonic() - started
         if not choices_raw:
             raise BackendContractError(f'API {type(self.api).__name__} returned no choices for {self.model_name}')
-        if any(not isinstance(item, Mapping) for item in choices_raw):
-            raise BackendContractError(
-                f'API {type(self.api).__name__} returned a non-message choice for {self.model_name}')
-        choices = [
-            _assistant_choice(
-                item,
+        choices = []
+        for index, (message, logprobs) in enumerate(choices_raw):
+            if not isinstance(message, Mapping):
+                raise BackendContractError(
+                    f'API {type(self.api).__name__} returned a non-message choice for {self.model_name}')
+            token_logprobs = logprobs.content if logprobs is not None else None
+            if include_logprobs and message.get('content') and not token_logprobs:
+                raise BackendContractError(f'OpenAI choice {index} returned text without requested logprobs')
+            choices.append(_assistant_choice(
+                message,
                 model=self.model_name,
                 request_id=request_id,
                 choice_index=index,
-                stop_reason=read_value(item, 'finish_reason'),
-                logprobs=probabilities[index] if probabilities is not None else None,
-            ) for index, item in enumerate(choices_raw)
-        ]
+                stop_reason=read_value(message, 'finish_reason'),
+                logprobs=Logprobs.model_validate(logprobs.model_dump()) if token_logprobs is not None else None,
+            ))
         return ModelOutput(model=self.model_name, choices=choices, time=elapsed)
 
 

@@ -229,10 +229,9 @@ class Qwen3_5Template(Template):
     def preprocess_video(self, video: VideoInput) -> list[Image.Image] | torch.Tensor:
         if isinstance(video, str):
             return self._fetch_video(video).frames.float()
-        elif isinstance(video, list):
+        if isinstance(video, list):
             return [self.preprocess_image(frame) for frame in video]
-        else:
-            return super().preprocess_video(video)
+        return super().preprocess_video(video)
 
     def _prepare_video_for_template(self, video):
         return self._fetch_video(video) if isinstance(video, str) else self.preprocess_video(video)
@@ -267,30 +266,29 @@ class Qwen3_5Template(Template):
             blocks = []
             for block in content:
                 if isinstance(block, dict) and block.get('type') == 'video':
-                    for key in ('video', 'url', 'path'):
-                        value = block.get(key)
-                        if isinstance(value, _PreparedVideo):
-                            block = {**block, key: value.frames}
-                            metadata.append(value.metadata)
-                            break
-                        if value is not None:
+                    key = next((name for name in ('video', 'url', 'path') if block.get(name) is not None), None)
+                    if key is not None:
+                        video = block[key]
+                        if isinstance(video, _PreparedVideo):
+                            metadata.append(video.metadata)
+                            block = {**block, key: video.frames}
+                        else:
                             metadata.append({})
-                            break
                 blocks.append(block)
             messages.append({**message, 'content': blocks})
-        if metadata and all(metadata):
+        if not metadata:
+            return super()._apply_chat_template(trajectory, add_generation_prompt, **kwargs)
+        if all(metadata):
             # The frames already match the source timestamps. Letting Transformers sample them
             # again would give the training and vLLM prompts different temporal grids.
             kwargs['processor_kwargs'] = {**kwargs.get('processor_kwargs', {}), 'video_metadata': metadata,
                                           'do_sample_frames': False}
-        if metadata:
-            # Transformers tokenizes the expanded text as a whole, while vLLM inserts timestamp
-            # tokens at the vision block. A newline keeps the preceding text out of the first timestamp token.
-            chat_template = kwargs.get('chat_template') or self.processor.chat_template
-            if isinstance(chat_template, str):
-                video_placeholder = '<|vision_start|><|video_pad|><|vision_end|>'
-                if video_placeholder in chat_template:
-                    kwargs['chat_template'] = chat_template.replace(video_placeholder, r'\n' + video_placeholder)
+        # Transformers tokenizes the expanded text as a whole, while vLLM inserts timestamp
+        # tokens at the vision block. A newline keeps the preceding text out of the first timestamp token.
+        chat_template = kwargs.get('chat_template') or self.processor.chat_template
+        video_placeholder = '<|vision_start|><|video_pad|><|vision_end|>'
+        if isinstance(chat_template, str) and video_placeholder in chat_template:
+            kwargs['chat_template'] = chat_template.replace(video_placeholder, r'\n' + video_placeholder)
         return super()._apply_chat_template({**trajectory, 'messages': messages}, add_generation_prompt, **kwargs)
 
     def _engine_prompt_ids(self, input_ids, trajectory, *, engine, add_generation_prompt, options,
