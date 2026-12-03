@@ -957,6 +957,7 @@ class RayHelper:
                 env_vars['MASTER_PORT'] = str(port)
                 # Prevent Ray from overriding CUDA_VISIBLE_DEVICES set in runtime_env
                 # This is critical for multi-GPU workers (gpus_per_worker > 1)
+                Platform.get_platform(device_type_upper).set_extra_envs(env_vars)
                 env_vars.update(ResourceManager.noset_env())
             if max_concurrency is not None:
                 # Read back in the worker to size the thread pool that runs
