@@ -324,11 +324,11 @@ class ServerLauncher:
         if any(app.import_path in ('server', 'model', 'sampler') for app in self.config.applications):
             os.environ['TWINKLE_STATE_RAY_NAMESPACE'] = self.ray_namespace
         os.environ.update(self.config.persistence.to_env_vars())
-        limit = self.config.checkpoint_storage_limit_bytes
-        if limit is None:
+        limit_gb = self.config.checkpoint_storage_limit_gb
+        if limit_gb is None:
             os.environ.pop(CHECKPOINT_STORAGE_LIMIT_ENV, None)
         else:
-            os.environ[CHECKPOINT_STORAGE_LIMIT_ENV] = str(limit)
+            os.environ[CHECKPOINT_STORAGE_LIMIT_ENV] = str(limit_gb * 10**9)
         gateways = [app for app in self.config.applications if app.import_path == 'server']
         if gateways:
             os.environ.update(gateways[0].args.server_config.to_env_vars())

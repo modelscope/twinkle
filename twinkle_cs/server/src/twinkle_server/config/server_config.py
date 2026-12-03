@@ -39,8 +39,8 @@ class ServerConfig(BaseModel):
     http_options: HttpOptions = Field(default_factory=HttpOptions)
     telemetry: TelemetryConfig = Field(default_factory=TelemetryConfig)
     persistence: PersistenceConfig = Field(default_factory=PersistenceConfig)
-    checkpoint_storage_limit_bytes: int | None = Field(
-        default=None, gt=0, strict=True, description='Maximum bytes of persistent checkpoints per token.')
+    checkpoint_storage_limit_gb: int | None = Field(
+        default=None, gt=0, strict=True, description='Persistent checkpoint quota per token in decimal GB.')
     task_queue: TaskQueueConfig = Field(default_factory=TaskQueueConfig)
     resources: ResourceOptions = Field(default_factory=ResourceOptions)
     applications: list[ApplicationSpec] = Field(default_factory=list)

@@ -466,10 +466,10 @@ metadata files before reopening the service.
 
 ### Persistent checkpoint quota
 
-Set the per-token quota in the server YAML. This example gives each token 300 GB. Omit the field to disable the quota.
+Set the per-token quota as a positive integer in GB (1 GB = 1,000,000,000 bytes). Omit the field to disable the quota.
 
 ```yaml
-checkpoint_storage_limit_bytes: 300000000000
+checkpoint_storage_limit_gb: 300
 ```
 
 Training checkpoints and named sampler checkpoints share the quota. The server checks the net increase against the currently published checkpoints. Even when a save exceeds the quota, clients can read, resume from, upload, and delete existing checkpoints. Use the same quota configuration for all writers sharing a storage root.

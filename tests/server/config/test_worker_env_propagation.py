@@ -57,13 +57,15 @@ def test_ray_runtime_env_seeds_workers_with_perf(monkeypatch):
     assert runtime_env.get('env_vars', {}).get('TWINKLE_PERF') == '1'
 
 
-def test_checkpoint_storage_limit_is_set_for_serve_workers_and_cleared_when_unconfigured(monkeypatch):
+def test_checkpoint_storage_limit_is_set_for_serve_workers_and_cleared_when_unconfigured(monkeypatch, tmp_path):
     from twinkle_server.config import ServerConfig
     from twinkle_server.launcher.server_launcher import ServerLauncher
 
     for key in (CHECKPOINT_STORAGE_LIMIT_ENV, 'TWINKLE_PERSISTENCE_MODE', 'TWINKLE_TELEMETRY_ENABLED'):
         monkeypatch.setenv(key, '')
-    launcher = ServerLauncher(ServerConfig(checkpoint_storage_limit_bytes=300_000_000_000))
+    path = tmp_path / 'server.yaml'
+    path.write_text('checkpoint_storage_limit_gb: 300\n')
+    launcher = ServerLauncher(ServerConfig.from_yaml(path))
     launcher._configure_environment()
     assert build_propagated_env_vars()[CHECKPOINT_STORAGE_LIMIT_ENV] == '300000000000'
     launcher = ServerLauncher(ServerConfig())
