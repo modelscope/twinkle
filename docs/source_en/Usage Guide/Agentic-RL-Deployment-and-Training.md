@@ -531,7 +531,7 @@ To add a backend: write `_xxx.py` (providing `NAME`, `SYSTEM_PROMPT`, `TOOL_SCHE
 | `/dev/kvm is not accessible` | The running account is not in the kvm group, or the host has no KVM. Run `sudo server --setup-host --runtime-user aenv --runtime-group aenv` and restart |
 | `ublk_drv is not loaded` | Run `sudo modprobe ublk_drv`; kernels < 6.8 need an upgrade |
 | `ImportError: AgentEnv requires the E2B SDK` | `pip install 'e2b>=2.7'` |
-| `Invalid API key format: expected "e2b_"` | A client-side local check in the old e2b SDK before it sends the request. Upgrade to `e2b>=2.7`: the check has been removed, and the `validate_api_key=False` passed by `AgentEnv` is ignored |
+| `Invalid API key format: expected "e2b_"` | The SDK rejected the key format before sending the request. Use `e2b>=2.7` in the training environment. |
 | `400: template xxx not found` | The template was not created, or the build has not reached ready. Check the status with `aenv template list` |
 | `alias 'xxx' already points to ...` | An alias cannot be rebound; run `aenv template delete xxx` first |
 | `pip install` fails inside the sandbox | Egress is blocked by policy, or PyPI is unreachable from the current network; preinstall in the template instead |

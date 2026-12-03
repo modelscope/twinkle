@@ -26,7 +26,7 @@
 
 **说明**：
 - 昆仑芯驱动、`torch_xmlir` 以及 XPU 版的 `torch` / `vllm_kunlun` 由昆仑芯提供（通常通过厂商容器镜像），Twinkle 不负责安装。
-- `vllm_kunlun` 及其依赖来自昆仑芯；部分算子当前存在 dtype 限制（见[已知限制](#已知限制)）。
+- `vllm_kunlun` 及其依赖来自昆仑芯；部分算子当前存在 dtype 限制（见{ref}`已知限制 <xpu-known-limitations>`）。
 
 ## 支持的硬件
 
@@ -89,19 +89,20 @@ python verify_xpu.py
 | vLLM 采样（TP=1） | vLLM | ✅ 已验证 | 需 `enforce_eager=True`；纯文本模型 |
 | vLLM 采样（TP=2） | vLLM | ✅ 已验证 | 张量并行 |
 | GRPO（colocate） | native_fsdp | ✅ 已验证 | 全量权重同步（`merge_and_sync=True`）；relay ~0.7 GB/s |
-| Megatron LoRA（TP=2） | Megatron | ✅ 已验证 | Twinkle 侧零改动；cuda-alike 路径 |
+| Megatron LoRA（TP=2） | Megatron | ✅ 已验证 | 使用兼容 CUDA 的设备接口 |
 | 权重同步（训练↔采样） | XCCL | ✅ 已验证 | 经 `XCCLCheckpointEngine`，单机 relay |
 
+(xpu-known-limitations)=
 ## 已知限制
 
 以下为当前昆仑芯 XPU 栈（厂商 kernel / `vllm_kunlun`）的限制，而非 Twinkle 逻辑问题：
 
-- **LoRA 采样不可用**：`enable_lora=True` 的 `vLLMSampler` 无法启动。底层 LoRA 算子（`bgmv_shrink_cluster`、`sgmv_expand_sdnn`、`sgmv_expand_slice`）在 0.21 栈上仅支持 fp16。RL 请使用全量权重同步（`merge_and_sync=True`）。（0.25.1 栈厂商新增了 bf16 适配层，但 LoRA 路径仍有其他问题。）
+- **LoRA 采样不可用**：`enable_lora=True` 的 `vLLMSampler` 无法启动。底层 LoRA 算子（`bgmv_shrink_cluster`、`sgmv_expand_sdnn`、`sgmv_expand_slice`）在 0.21 栈上仅支持 fp16。RL 请使用全量权重同步（`merge_and_sync=True`）。在 0.25.1 栈上也使用全量权重同步。
 - **部分模型需 fp16**：GDN FLA 算子仅支持 fp16，Qwen3.5 推理必须用 float16。
 - **CUDA graph 关闭**：vLLM 需 `enforce_eager=True`；XPU 上的 graph 捕获尚未验证。
 - **多模态（Qwen-VL）阻塞**：ViT SDPA 算子触发硬件级 `kl3ChannelCheckErrors` / `noc idle timeout`，需物理重置卡。请使用纯文本模型。
 - **仅支持单机**：`XCCLCheckpointEngine` 的多机（节点间/节点内）广播已实现但尚未验证，当前仅验证单机 relay 模式。
-- **vllm_kunlun 0.25.1 的 `logprobs`**：logprobs 路径可能返回 NaN/未初始化的 top-logprob token id，导致 tokenizer `OverflowError`。已反馈厂商。
+- **vllm_kunlun 0.25.1 的 `logprobs`**：logprobs 路径可能返回 NaN/未初始化的 top-logprob token id，导致 tokenizer `OverflowError`。
 
 ## 平台内部实现（参考）
 

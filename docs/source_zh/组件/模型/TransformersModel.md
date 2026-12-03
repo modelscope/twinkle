@@ -56,7 +56,7 @@ class TransformersModel:
   - `reduce_dtype`: 梯度归约精度。跨卡reduce-scatter累加在该精度下进行，设为`fp32`可降低多卡累加误差，代价是归约通信量翻倍（即"BF16计算、FP32归约"）；
   - `output_dtype`: 每个FSDP包装单元forward输出cast到的精度。
 
-  三个字段均可缺省，取值支持`'bf16'` / `'fp16'` / `'fp32'`（或对应的`torch.dtype`）；缺省字段回落到顶层`mixed_precision`字符串定出的基准精度，完全不配置时行为与旧版本一致。例如：
+  三个字段均可缺省，取值支持`'bf16'` / `'fp16'` / `'fp32'`（或对应的`torch.dtype`）；缺省字段使用顶层 `mixed_precision` 指定的基准精度。例如：
 
   ```python
   TransformersModel(

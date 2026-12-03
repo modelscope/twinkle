@@ -356,7 +356,7 @@ The Transformers backend differs from the Megatron backend only in the `backend`
 | `server` | Central management service, which handles training runs and checkpoints |
 | `model` | Model service, which hosts the base model for training |
 | `processor` | Data preprocessing service, which runs tokenization and template conversion on CPU. Each Processor application is pinned to one Serve replica, and the number of CPU workers is set through `ncpu_proc_per_node`. |
-| `sampler` | Inference sampling service |
+| `sampler` | Inference sampling service. Set `args.sampler_type` to `torch` to use [TransformersSampler](../../Components/Sampler/TransformersSampler.md). |
 
 ### Model backends (backend)
 
@@ -488,7 +488,7 @@ Each persisted future is written with an immutable `absolute_deadline` at creati
 
 ## On-demand training and device reclamation
 
-The training service can load the model when a request arrives and release the device automatically after use. Keep the original `applications` configuration and set the following in the `args` of `import_path: model`:
+The training service can load the model when a request arrives and release the device automatically after use. Configure on-demand loading in the `args` of an `import_path: model` application:
 
 ```yaml
 - name: training-qwen

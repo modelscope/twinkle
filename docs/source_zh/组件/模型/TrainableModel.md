@@ -1,6 +1,6 @@
 # TrainableModel
 
-`TrainableModel`（`twinkle.model.base`）是 twinkle 所有训练模型的基类，旧名 `TwinkleModel` 已不再使用。twinkle 的模型不单单包含模型本身，也包含模型配套的训练组件，其他文档中介绍的组件基本都在这里组合使用。
+`TrainableModel`（`twinkle.model.base`）是 Twinkle 训练模型的基类。twinkle 的模型不单单包含模型本身，也包含模型配套的训练组件，其他文档中介绍的组件基本都在这里组合使用。
 
 任何符合 `TrainableModel` 基类设定的模型都可以配合框架的其他组件使用。抽象方法按模型的生命周期分组：计算、优化、持久化、装配、资源管理。
 

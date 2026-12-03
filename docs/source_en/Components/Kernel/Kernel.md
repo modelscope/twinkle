@@ -155,22 +155,7 @@ register_op('sdpa_attention', implementations={...}, installer=install_sdpa)
 
 The default config refers to such ops through a logical target (`'sdpa': KernelChoice(op='sdpa_attention', backends=('npu',))`); the logical target is only an identifier passed to the installer and is not resolved by the generic replacer. A failing installer raises: the model must not be left in a half-installed state the user is unaware of.
 
-## Migration guide (old API → new style)
-
-| Old usage | New style |
-| --- | --- |
-| `kernelize(model, npu_builtin(model))` | `kernelize(model)` (default config prefers CANN on NPU) |
-| `kernelize(model, liger_builtin(model))` | Build an all-liger mapping yourself, or use `{**DEFAULT_KERNEL_CONFIG, ...}` and write the chains of the targets you want to change as `('liger', ...)` |
-| `{**npu_builtin(m), **liger_builtin(m)}` merged by hand | `{**DEFAULT_KERNEL_CONFIG, ...}` to override per target |
-| `{Qwen3RMSNorm: {'npu': NpuRMSNorm}}` (device-conditional dict) | `{Qwen3RMSNorm: NpuRMSNorm}` or `KernelChoice(op='rms_norm', backends=('npu',))` |
-| `from twinkle.kernel.npu_impls.x import ...` | `from twinkle.kernel.ops.<op>.npu import ...` |
-| `from twinkle.kernel.liger_impls.x import ...` | `from twinkle.kernel.ops.<op>.liger import ...` |
-
-`npu_builtin()` / `liger_builtin()` / the device-conditional dict (`{'npu': impl}`) have been removed with no compatibility layer; platform checks are folded into `KernelImpl.available()`. On NPU, the default replacement result of `kernelize(model)` matches the old version; on CUDA it changed from no-op to applying the default config (takes effect when liger is available, ≈ no-op when not installed).
-
 ## Environment variables
-
-Only two are kept:
 
 - `TWINKLE_NPU_FLA`: Qwen3.5 FLA switch (on by default; set to `0`/`false` to turn off)
 - `TWINKLE_NPU_GATED_RMSNorm_FP32`: force Gated RMSNorm to compute in FP32 (off by default)
