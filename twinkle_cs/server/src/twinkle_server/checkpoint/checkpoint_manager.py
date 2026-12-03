@@ -233,7 +233,7 @@ class CheckpointManager:
             return name
         return datetime.now().strftime('%Y%m%d_%H%M%S')
 
-    def _read_ckpt_info(self, model_id: str, checkpoint_id: str, *, strict: bool = False) -> dict[str, Any] | None:
+    def _read_ckpt_info(self, model_id: str, checkpoint_id: str) -> dict[str, Any] | None:
         """
         Read checkpoint metadata from disk.
 
@@ -244,14 +244,22 @@ class CheckpointManager:
         Returns:
             Dictionary with checkpoint metadata or None if not found
         """
-        meta_path = self.get_ckpt_dir(model_id, checkpoint_id) / CHECKPOINT_INFO_FILENAME
+        return self._read_checkpoint_record(self.get_ckpt_dir(model_id, checkpoint_id))
+
+    @staticmethod
+    def _read_checkpoint_record(path: Path, *, strict: bool = False) -> dict[str, Any] | None:
         try:
-            with open(meta_path) as f:
-                return json.load(f)
-        except Exception:
+            with (path / CHECKPOINT_INFO_FILENAME).open() as stream:
+                return json.load(stream)
+        except FileNotFoundError:
+            # An unnamed sampler version can be retired after the directory iterator finds it.
+            # Persistent links stay stable while the quota lock is held.
+            if strict and path.is_symlink():
+                raise
+        except (OSError, ValueError):
             if strict:
                 raise
-            return None
+        return None
 
     def _published_storage_bytes(self) -> int:
         total = 0
@@ -266,49 +274,22 @@ class CheckpointManager:
                     directory = self.training_run_manager.get_model_dir(run.name, save_dir=record['save_dir'])
             for kind in ('weights', 'sampler_weights'):
                 total += sum(_persistent_size(record)
-                             for record in self._checkpoint_records(run.name, directory / kind, strict=True))
+                             for record in self._checkpoint_records(directory / kind, strict=True))
         return total
 
-    @contextmanager
-    def _account_storage_change(self, previous: Path | None, added_bytes: int | None = None):
-        """Serialize tenant quota commits on the shared filesystem, outside backend writes."""
-        base = self.training_run_manager.get_base_dir()
-        usage = base / '.checkpoint-usage.json'
-        limit = os.environ.get(CHECKPOINT_STORAGE_LIMIT_ENV)
-        if limit is None:
-            usage.unlink(missing_ok=True)
-            yield
+    def _quota_lock(self):
+        return FileLock(str(self.training_run_manager.get_base_dir() / '.checkpoint-usage.lock'))
+
+    def _check_storage_limit(self, path: Path, size: int, limit: int) -> None:
+        previous = self._read_checkpoint_record(path, strict=True) if path.is_symlink() else None
+        delta = size - (_persistent_size(previous) if previous else 0)
+        if delta <= 0:
             return
-
-        base.mkdir(parents=True, exist_ok=True)
-        with FileLock(str(base / '.checkpoint-usage.lock')):
-            try:
-                used = json.loads(usage.read_text())['bytes']
-            except FileNotFoundError:
-                if added_bytes is None:
-                    # Deleting is how tenants recover space. It does not need a recount.
-                    yield
-                    return
-                used = self._published_storage_bytes()
-                self.training_run_manager._write_json_atomic(usage, {'bytes': used})
-            removed_bytes = 0
-            if previous is not None and previous.is_symlink():
-                record = json.loads((previous / CHECKPOINT_INFO_FILENAME).read_text())
-                removed_bytes = _persistent_size(record)
-            delta = (added_bytes or 0) - removed_bytes
-            if delta > 0 and used + delta > int(limit):
-                raise ResourceQuotaExceededError(
-                    f'Checkpoint storage limit exceeded: {used} bytes used, {delta} bytes added, '
-                    f'{limit} bytes allowed. Delete an existing checkpoint to make room.')
-
-            # If publication, rollback, or accounting is interrupted, the next write
-            # rebuilds from the visible checkpoint metadata.
-            usage.unlink()
-            yield
-            try:
-                self.training_run_manager._write_json_atomic(usage, {'bytes': used + delta})
-            except OSError:
-                logger.warning('Could not record checkpoint storage usage; the next write will recount.', exc_info=True)
+        used = self._published_storage_bytes()
+        if used + delta > limit:
+            raise ResourceQuotaExceededError(
+                f'Checkpoint storage limit exceeded: {used} bytes used, {delta} bytes added, '
+                f'{limit} bytes allowed. Delete an existing checkpoint to make room.')
 
     def _build_checkpoint_metadata(self,
                                    model_id: str,
@@ -386,9 +367,10 @@ class CheckpointManager:
             model_id=model_id, name=name, checkpoint_path=files.staged_checkpoint, is_sampler=is_sampler)
         if ephemeral:
             metadata['ephemeral'] = True
-        accounting = nullcontext() if ephemeral else self._account_storage_change(
-            files.checkpoint_path, metadata['size_bytes'])
-        with accounting:
+        limit = None if ephemeral else os.environ.get(CHECKPOINT_STORAGE_LIMIT_ENV)
+        with self._quota_lock() if limit is not None else nullcontext():
+            if limit is not None:
+                self._check_storage_limit(files.checkpoint_path, metadata['size_bytes'], int(limit))
             try:
                 files.publish(metadata)
                 # Keep the backup until the run metadata commits.
@@ -434,14 +416,15 @@ class CheckpointManager:
             return None
         return Checkpoint.model_validate(data)
 
-    def _checkpoint_records(self, model_id: str, weight_dir: Path, *, strict: bool = False) -> Iterator[dict[str, Any]]:
+    def _checkpoint_records(self, weight_dir: Path, *, strict: bool = False) -> Iterator[dict[str, Any]]:
         if not weight_dir.is_dir():
             return
         for path in weight_dir.iterdir():
             if path.name.startswith('.') or not path.is_symlink():
                 continue
             checkpoint_id = f'{weight_dir.name}/{path.name}'
-            data = self._read_ckpt_info(model_id, checkpoint_id, strict=strict)
+            path = ensure_inside(weight_dir, path)
+            data = self._read_checkpoint_record(path, strict=strict)
             if data and data.get('checkpoint_id') == checkpoint_id:
                 yield data
 
@@ -453,7 +436,7 @@ class CheckpointManager:
         checkpoints = [
             Checkpoint.model_validate(data)
             for kind in ('weights', 'sampler_weights')
-            for data in self._checkpoint_records(model_id, run_dir / kind)
+            for data in self._checkpoint_records(run_dir / kind)
         ]
         checkpoints.sort(key=lambda ckpt: ckpt.time)
         return CheckpointsListResponse(checkpoints=checkpoints, cursor=None)
@@ -478,18 +461,13 @@ class CheckpointManager:
 
     def _delete_checkpoint(self, model_id: str, checkpoint_id: str, *, ckpt_dir: Path) -> bool:
         pending = ckpt_dir.with_name(f'.deleting-{ckpt_dir.name}')
-        accounted = None
         if not pending.is_symlink():
             if not ckpt_dir.is_symlink() or ckpt_dir.resolve().parent != (ckpt_dir.parent / '.versions').resolve():
                 return False
             metadata = self._read_ckpt_info(model_id, checkpoint_id)
             if not metadata or metadata.get('checkpoint_id') != checkpoint_id:
                 return False
-            if not metadata.get('ephemeral'):
-                accounted = ckpt_dir
-        elif ckpt_dir.is_symlink() and ckpt_dir.resolve() == pending.resolve():
-            accounted = ckpt_dir
-        with self._account_storage_change(accounted) if accounted is not None else nullcontext():
+        with self._quota_lock() if os.environ.get(CHECKPOINT_STORAGE_LIMIT_ENV) is not None else nullcontext():
             self._discard_checkpoint(ckpt_dir, pending)
             self._refresh_checkpoint_pointer(model_id, ckpt_dir.parent)
             pending.unlink()
@@ -507,7 +485,7 @@ class CheckpointManager:
         retire_version(target)
 
     def _refresh_checkpoint_pointer(self, model_id: str, weight_dir: Path) -> None:
-        records = self._checkpoint_records(model_id, weight_dir)
+        records = self._checkpoint_records(weight_dir)
         latest = max(records, key=lambda record: datetime.fromisoformat(record['time']), default=None)
         self.training_run_manager.set_last_checkpoint(model_id, latest, is_sampler=weight_dir.name == 'sampler_weights')
 

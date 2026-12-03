@@ -64,23 +64,35 @@ async def test_storage_limit_serializes_commits_across_runs_and_counts_custom_ro
 
 
 @pytest.mark.asyncio
-async def test_storage_limit_recounts_only_without_a_valid_snapshot(manager, monkeypatch):
+async def test_quota_recount_survives_live_retirement_and_ignores_old_usage(manager, monkeypatch):
     await manager.save_training('run', 'history', _writer('x' * 7))
+    live, live_path = await manager.save_sampler('run', None, _writer('x' * 20))
+    new_live_path = Path(live_path)
+    old_usage = manager.training_run_manager.get_base_dir() / '.checkpoint-usage.json'
+    old_usage.write_text('{}')
     monkeypatch.setenv('TWINKLE_CHECKPOINT_STORAGE_LIMIT_BYTES', '10')
-    recounts = []
-    recount = manager._published_storage_bytes
+    enumerated = threading.Event()
+    retired = threading.Event()
+    read_record = manager._read_checkpoint_record
 
-    def read_existing():
-        recounts.append(True)
-        return recount()
+    def read_after_retirement(path, *, strict=False):
+        if strict and path == new_live_path:
+            enumerated.set()
+            assert retired.wait(5)
+        return read_record(path, strict=strict)
 
-    monkeypatch.setattr(manager, '_published_storage_bytes', read_existing)
-    with pytest.raises(ResourceQuotaExceededError):
-        await manager.save_sampler('run', 'over', _writer('x' * 4))
-    await manager.save_sampler('run', 'fits', _writer('x' * 3))
+    monkeypatch.setattr(manager, '_read_checkpoint_record', read_after_retirement)
+    save = asyncio.create_task(manager.save_training('run', 'fits', _writer('x' * 3)))
+    try:
+        assert await asyncio.to_thread(enumerated.wait, 5)
+        next_live, _ = await manager.save_sampler('run', None, _writer('x' * 20))
+        assert next_live != live and not new_live_path.is_symlink()
+    finally:
+        retired.set()
+        await save
+
     with pytest.raises(ResourceQuotaExceededError):
         await manager.save_training('run', 'over', _writer('x'))
-    assert len(recounts) == 1
 
     def fail_commit(*args, **kwargs):
         raise OSError('injected commit failure')
@@ -91,17 +103,10 @@ async def test_storage_limit_recounts_only_without_a_valid_snapshot(manager, mon
             await manager.save_training('run', 'history', _writer('x'))
     assert manager.get('run', 'weights/history').size_bytes == 7
     with pytest.raises(ResourceQuotaExceededError):
-        await manager.save_training('run', 'over', _writer('x' * 3))
-    assert len(recounts) == 2
-
-    monkeypatch.delenv('TWINKLE_CHECKPOINT_STORAGE_LIMIT_BYTES')
-    await manager.save_training('run', 'unlimited', _writer('x' * 3))
-    monkeypatch.setenv('TWINKLE_CHECKPOINT_STORAGE_LIMIT_BYTES', '13')
-    with pytest.raises(ResourceQuotaExceededError):
         await manager.save_training('run', 'over', _writer('x'))
+
     assert manager.delete('run', 'weights/history')
-    await manager.save_training('run', 'fits', _writer('x' * 7))
-    assert len(recounts) == 3
+    await manager.save_training('run', 'fits', _writer('x' * 10))
 
 
 @pytest.mark.asyncio

@@ -1,6 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Base file manager and abstract training-run manager.
-"""
+"""Token-scoped training run metadata."""
 from __future__ import annotations
 
 import json
@@ -54,21 +53,6 @@ class TrainingRunManager:
         data = self._read_json_file(self._default_model_dir(model_id) / self.train_run_info_filename)
         if data.get(SAVE_DIR_POINTER_KEY):
             return data
-        return None
-
-    @staticmethod
-    def _extract_save_dir(run_config: Any) -> str | None:
-        save_dir = getattr(run_config, 'save_dir', None)
-        if save_dir:
-            return save_dir
-        model_extra = getattr(run_config, 'model_extra', None)
-        if isinstance(model_extra, dict):
-            save_dir = model_extra.get('save_dir')
-            if save_dir:
-                return save_dir
-        user_metadata = getattr(run_config, 'user_metadata', None)
-        if isinstance(user_metadata, dict):
-            return user_metadata.get('save_dir')
         return None
 
     def get_base_dir(self) -> Path:
@@ -178,7 +162,7 @@ class TrainingRunManager:
         ).model_dump(mode='json')
         if lora:
             new_data.update(train_unembed=lora.train_unembed, train_mlp=lora.train_mlp, train_attn=lora.train_attn)
-        save_dir = self._extract_save_dir(run_config)
+        save_dir = getattr(run_config, 'save_dir', None)
         if save_dir:
             new_data['save_dir'] = _resolve_client_save_dir(save_dir).as_posix()
         self._write_info(model_id, new_data)
