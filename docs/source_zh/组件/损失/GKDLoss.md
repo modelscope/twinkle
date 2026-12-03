@@ -1,27 +1,35 @@
 # GKD 损失
 
-广义知识蒸馏（GKD）损失使用 Jensen-Shannon 散度将知识从教师模型蒸馏到学生模型。
+`GKDLoss` 是在线蒸馏损失（Generalized Knowledge Distillation，arxiv 2306.13649）：在学生自己生成的 token 上，用 β 加权的 Jensen-Shannon 散度拉近学生与教师的分布。
+
+`JSD_β(S‖T) = β·KL(T‖M) + (1-β)·KL(S‖M)`，`M = β·T + (1-β)·S`。`β=0` 退化为前向 KL（mean-seeking），`β=1` 为反向 KL（mode-seeking），`β=0.5` 是对称 JSD。
 
 ```python
-from twinkle.loss import GKDLoss
-
-loss_fn = GKDLoss(
-    teacher_mode='full',  # 'full', 'topk_local', 'topk_remote'
-    beta=0.5,             # JSD 的插值权重
-    temperature=1.0,
-)
-
-model.set_loss(loss_fn)
+model.set_loss(GKDLoss, beta=0.5, temperature=1.0)
+# 教师先对学生 rollout 打分，结果随学生 forward 传入
+model.forward_backward(inputs, teacher_logits=teacher_logits)
+# 或远程 API 教师（vLLM 兼容 /v1/completions 的 prompt_logprobs）：
+model.forward_backward(inputs, teacher_topk_logprobs=lp, teacher_topk_indices=ids)
 ```
 
-**参数:**
-- `teacher_mode`: 获取教师 logits 的方式
-  - `full`: 来自本地教师模型的全词表 logits
-  - `topk_local`: 来自本地教师的 top-k logits，使用分块计算以节省内存
-  - `topk_remote`: 来自远程 API 教师的 top-k logits
-- `beta`: 学生和教师分布在 JSD 中的插值权重（0 = 纯学生，1 = 纯教师）
-- `temperature`: 学生和教师分布的 softmax 温度
+## 构造参数
 
-GKD 损失内部实现了分块计算，以减少处理大词表时的峰值内存使用。
+| 参数 | 含义 |
+|---|---|
+| `beta` | JSD 混合中教师的权重，须在 [0, 1]，默认 0.5 |
+| `temperature` | 散度计算前对 logits 的 softmax 温度，须大于 0，默认 1.0 |
+| `ignore_index` | 不计分的 label，默认 -100 |
+| `chunk_size` | 每块处理的有效 token 数，分块计算以控制峰值显存，默认 512 |
+| `sft_alpha` | 数据集标注行上附加 SFT 交叉熵项的权重，默认 0（纯蒸馏） |
 
-> GKD 适用于训练模仿大型教师模型行为的小型学生模型，同时支持本地和远程教师设置。
+## forward 关键字
+
+| 键 | 含义 |
+|---|---|
+| `outputs['logits']` | 学生模型的整词表 logits（`require_logits=True`） |
+| `teacher_logits` | 本地教师的全词表 logits `[batch, seq_len, vocab]` |
+| `teacher_topk_logprobs` / `teacher_topk_indices` | 远程教师 API 返回的 top-k log 概率与对应 token id，二者成对 |
+| `topk` | 与 `teacher_logits` 一起用时，只取教师分布的 top-k token 参与散度，进一步省显存 |
+| `apply_sft_loss` | 本行数据来自标注数据集时置 `True`，附加 `sft_alpha × SFT` 项；学生自生成行保持纯蒸馏 |
+
+教师输入二选一：`teacher_logits`，或 `teacher_topk_logprobs` + `teacher_topk_indices`；都没有时报错。学生 logits 与 labels 长度不一致时按 labels 右对齐（多模态模型的额外前缀 logits 被裁掉），教师输入过长时同样截齐。

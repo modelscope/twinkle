@@ -5,29 +5,51 @@
 ```python
 class TransformersModel:
 
-    def __init__(self, # noqa
-                 model_cls: Optional[Union[Type[PreTrainedModel], str, Type[_BaseAutoModelClass]]] = AutoModelForCausalLM,
+    def __init__(self,
+                 model_cls: Optional[Union[Type[PreTrainedModel], str, Type[_BaseAutoModelClass]]] = None,
                  model_id: Optional[str] = None,
                  config: Optional[PretrainedConfig] = None,
                  device_mesh: Optional[DeviceMesh] = None,
                  mixed_precision: Literal['no', 'fp8', 'fp16', 'bf16'] = 'bf16',
-                 strategy: Literal['accelerate', 'native_fsdp'] = 'accelerate',
+                 strategy: Literal['accelerate', 'native_fsdp', 'deepspeed'] = 'accelerate',
                  ddp_config: Dict[str, Any] = None,
                  fsdp_config: Dict[str, Any] = None,
                  grad_scaler_config: Dict[str, Any] = None,
                  memory_efficient_init: bool = False,
+                 deepspeed_config: Dict[str, Any] = None,
+                 model_loader: Optional[ModelLoaderProtocol] = None,
+                 gradient_checkpointing: bool = True,
+                 gradient_checkpointing_kwargs: Optional[Dict[str, Any]] = None,
+                 vit_gradient_checkpointing: Optional[bool] = None,
+                 vit_gradient_checkpointing_kwargs: Optional[Dict[str, Any]] = None,
+                 model_arch: Optional[Dict[str, Any]] = None,
+                 neftune_noise_alpha: Optional[float] = None,
+                 acc_strategy: str = 'token',
+                 new_special_tokens: Optional[List[str]] = None,
+                 init_strategy: Optional[str] = None,
+                 use_liger_kernel: bool = False,
+                 liger_kernel_config: Optional[Dict[str, Any]] = None,
                  **kwargs):
         ...
 
     ...
 ```
 
-- model_cls: 使用哪个类拉起模型，默认为`AutoModelForCausalLM`
+- model_cls: 使用哪个类拉起模型，可以是类、类名字符串或 `AutoModel` 类。不传时取模型 config 的 `architectures[0]`，再退到 `AutoModelForCausalLM`
 - model_id: 模型id
 - config: 拉起模型的配置
 - device_mesh: DeviceMesh信息
 - mixed_precision: 混合精度信息，默认`bf16`，如果有30系以上显卡建议维持不变
-- strategy: 如何封装模型使用多卡训练，默认使用`accelerate`框架。
+- strategy: 如何封装模型使用多卡训练：`accelerate`（默认，accelerate 的 DDP / FSDP）、`native_fsdp`（PyTorch 原生 FSDP2）、`deepspeed`。`fsdp_config['expert_parallel']` 或 `device_mesh.ep_size > 1` 时自动切到原生 FSDP。transformers 后端不支持流水线并行，`pp_world_size > 1` 报错，需要 pp 用 megatron 后端
+- deepspeed_config: `strategy='deepspeed'` 时的 DeepSpeed 配置
+- model_loader: 自定义加载器（`ModelLoaderProtocol`：`build_config` / `build_processor` / `build_model` 及 `process_*` 钩子），接管模型构造；不传时用 `AutoConfig` 加载 config，并会以 `trust_remote_code=True` 执行 checkpoint 自带的代码，只在信任的 checkpoint 上这样做
+- gradient_checkpointing: 默认开启梯度检查点；`gradient_checkpointing_kwargs` 透传给 `model.gradient_checkpointing_enable`。`vit_gradient_checkpointing(_kwargs)` 单独控制视觉塔
+- model_arch: 模型结构角色 `{'language_model', 'vision_tower', 'aligner'}` 对应的模块名列表，供参数分组与按角色冻结使用
+- neftune_noise_alpha: NEFTune 噪声系数，`None` 不启用
+- acc_strategy: 默认 `Accuracy` 指标的统计方式
+- new_special_tokens: 新增的特殊 token，构造时扩展词表与 embedding
+- init_strategy: 对从 config 初始化、尚未加载权重的参数做重新初始化（只处理尺度非有限或大于 1e7 的参数）
+- use_liger_kernel / liger_kernel_config: 用 Liger Kernel 替换部分算子
 - ddp_config: strategy为`accelerate`时的DDP配置，参见：[DDPKwargs](https://github.com/huggingface/accelerate/blob/main/src/accelerate/utils/dataclasses.py#L155)
 - fsdp_config: strategy为`accelerate`时的FSDP配置，参见：[FSDPConfig](https://github.com/huggingface/accelerate/blob/main/src/accelerate/utils/dataclasses.py#L1566)。strategy为`native_fsdp`时额外支持`mixed_precision`子配置（独立精度配置，字段对应FSDP2的[MixedPrecisionPolicy](https://docs.pytorch.org/docs/stable/distributed.fsdp.fully_shard.html#torch.distributed.fsdp.MixedPrecisionPolicy)）：
   - `param_dtype`: 计算精度。前向/反向前，FSDP将all-gather出的完整参数cast到该精度参与计算；
@@ -73,10 +95,10 @@ for data in dataloader:
 `TransformersModel.save()` 既可以只保存权重，也可以保存可续训的训练检查点。
 
 - `model.save(name, save_optimizer=True, consumed_train_samples=...)` 保存权重、优化器、调度器、scaler、RNG 状态和 `trainer_state.json`。
-- `model.resume_from_checkpoint(checkpoint_dir)` 恢复完整训练状态（权重、优化器、调度器、scaler、RNG），返回 `{'cur_step', 'consumed_train_samples', 'gradient_accumulation_steps'}`。
-- `model.resume_from_checkpoint(checkpoint_dir, resume_only_model=True)` 仅加载权重并返回进度元数据，不恢复优化器状态。
+- `model.resume_from_checkpoint(checkpoint_dir)` 恢复完整训练状态（权重、优化器、调度器、scaler、RNG），返回 `{'cur_step', 'consumed_train_samples', 'gradient_accumulation_steps'}`，checkpoint 里存了 `component_states` 时一并返回。
+- `model.resume_from_checkpoint(checkpoint_dir, resume_only_model=True)` 仅加载权重，不恢复优化器与训练进度：返回的 `cur_step` / `consumed_train_samples` 为 0，`component_states` 为空字典，`gradient_accumulation_steps` 取当前配置。
 - `dataloader.resume_from_checkpoint(consumed_train_samples)` 跳过已消费的样本。
-- `dataloader.get_state()` 返回 `{'consumed_train_samples': int}` — DataLoader 会自动追踪已消费样本数，无需手动维护计数器。
+- `dataloader.get_state()` 返回 `{'version': 2, 'epoch', 'offset', 'consumed_train_samples', 'data_seed', ...}`，与 checkpoint 一起保存；恢复时 `dataloader.load_state(state)` 精确回到中断位置，旧 checkpoint 只有累计样本数时用 `skip_consumed_samples`。
 
 对于全参训练，恢复模型权重时需要在创建 `TransformersModel` 时直接把 checkpoint 路径传给 `model_id`，例如 `TransformersModel(model_id='./output/fsdp2/last-checkpoint')`，随后再调用 `resume_from_checkpoint(...)` 恢复优化器和训练进度。
 

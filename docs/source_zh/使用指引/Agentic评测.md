@@ -6,7 +6,7 @@
 pip install 'twinkle-kit[eval]'
 ```
 
-`twinkle_agentic.evaluator.Evaluator` 是 EvalScope Native runner 的一次性轻量封装。数据集、AgentLoop、工具、Judge、缓存、指标和报告仍由 EvalScope 负责，Twinkle 只适配被评测模型。
+`twinkle_agentic.evaluator.Evaluator` 是 EvalScope Native runner 的一次性封装。数据集、AgentLoop、工具、Judge、缓存、指标和报告仍由 EvalScope 负责，Twinkle 只适配被评测模型。构造参数、两条路径的行为与错误类型见 [Evaluator](../组件/评测器/Evaluator.md)。
 
 ## Protocol API
 

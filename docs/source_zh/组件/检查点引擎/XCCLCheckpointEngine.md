@@ -15,9 +15,9 @@ engine = XCCLCheckpointEngine(bucket_size=512<<20)
 
 ## 特性
 
-- **NCCL 直替**：继承 `NCCLCheckpointEngine`，分桶、ZMQ 元数据握手、双缓冲等逻辑原样复用。
-- **XCCL 组 + relay 兜底**：将直接构造 `ProcessGroupNCCL`（当两个 rank 共享同一 local device index 时会死锁）替换为 stateless 的 `ProcessGroupXCCL`，并对冲突 rank 提供 relay 路径。
-- **基于 store 的初始化 barrier**：就绪 barrier 走 TCPStore，而非设备集合通信。
+- **独立实现**：直接继承 `CheckpointEngine`，不继承 NCCL 引擎（避免 XPU 的需求变成 GPU 路径里的分支）；分桶与 ZMQ 元数据握手沿用同一套接口约定。
+- **XCCL 组 + relay 兜底**：通信组由 `twinkle.comm` 的 `'xccl'` communicator（`comm/backends/xccl.py`）提供——直接构造 `ProcessGroupNCCL` 在两个 rank 共享同一 local device index 时会死锁，它改用独立 rendezvous store 上的 stateless `ProcessGroupXCCL`，并对冲突 rank 提供 relay 路径。
+- **基于 store 的初始化 barrier**：就绪 barrier 走 rendezvous store，而非设备集合通信。
 
 ## 为何需要独立引擎
 
