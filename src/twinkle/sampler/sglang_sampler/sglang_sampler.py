@@ -16,6 +16,7 @@ from twinkle.data_format import (InputFeature, PoolingParams, PoolingResponse, S
 from twinkle.hub import HubOperation
 from twinkle.patch import Patch, apply_patch
 from twinkle.perf import timed
+from .decision import DECISION_META_MISSING, decision_layout, option_counts
 from twinkle.sampler.base import Sampler
 from twinkle.sampler.vllm_sampler.vllm_sampler import SAMPLER_MAX_CONCURRENCY
 from twinkle.template.contract import MediaBundle, engine_input_ids
@@ -90,7 +91,7 @@ class SGLangSampler(Sampler, CheckpointEngineMixin, SGLangDeltaSamplerMixin):
         self._inflight_request_ids: set = set()
 
         from .sglang_engine import SGLangEngine, sglang_engine_arg_names
-        engine_kwargs = engine_args.copy() if engine_args else {}
+        engine_kwargs = dict(engine_args) if engine_args else {}
         # User-set keys are validated fail-loud BEFORE twinkle's defaults merge in (same contract
         # as vLLM's engine_kwargs guard): a typo'd or retired knob the user set on purpose must
         # raise, not warn-and-vanish in the engine's injected-key filter downstream.
@@ -406,6 +407,33 @@ class SGLangSampler(Sampler, CheckpointEngineMixin, SGLangDeltaSamplerMixin):
                 lora_names = [registered or (adapter_name or None)] * len(encoded_inputs)
 
             async def _encode_all():
+                if pooling_params.task == 'decision':
+                    # The layout must be built on the rank that encoded the record, never in the caller.
+                    if any(lora_name for lora_name in lora_names):
+                        raise ValueError(
+                            "task 'decision' takes no adapter: sglang scores the checkpoint weights it "
+                            'loaded and serves no per-request LoRA on this route. Merge the adapter first.')
+                    records = []
+                    for feat in encoded_inputs:
+                        meta = feat.get('decision_meta') if isinstance(feat, dict) else None
+                        if meta is None:
+                            raise ValueError(DECISION_META_MISSING)
+                        ids = engine_input_ids(feat)
+                        family = pooling_params.decision_family
+                        records.append((ids, decision_layout(family, ids, meta), option_counts(family, meta)))
+                    # One request carries every record: sglang schedules them itself.
+                    logits = await self.engine.encode_decision([ids for ids, _, _ in records],
+                                                               [layout for _, layout, _ in records])
+                    responses: List[PoolingResponse] = []
+                    for values, (ids, _, counts) in zip(logits, records):
+                        if len(values) != sum(counts):
+                            raise RuntimeError(
+                                f'the decision head scored {len(values)} options, but the record has '
+                                f'{sum(counts)} ({counts}); the backend dropped part of the layout.')
+                        responses.append(
+                            PoolingResponse(data=values, task='decision', prompt_token_ids=ids,
+                                            meta={'n_options': counts}))
+                    return responses
                 tasks = [
                     self._encode_single(
                         feat,

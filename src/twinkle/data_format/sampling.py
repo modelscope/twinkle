@@ -268,7 +268,10 @@ class SampleResponse:
 #: (embedding->embed, seq_cls/reranker->classify). A *generative* reranker is not a pooling task at all
 #: -- it is a decoder-only causal LM scored by the yes/no logprob difference of its first generated
 #: token, so it runs on the generation path, never through ``encode``.
-PoolingTask = Literal["embed", "classify"]
+PoolingTask = Literal["embed", "classify", "decision"]
+
+#: The decision (System-1 scoring) checkpoint families a serving engine scores natively.
+DECISION_FAMILIES = ("kev", "clef")
 
 
 def pooling_to_list(raw: Any, normalize: bool = False) -> list[float]:
@@ -324,7 +327,10 @@ class PoolingParams:
     as a (query, document) relevance score rather than a plain classify; vLLM infers this from the
     scoring model so the flag is a no-op there, but sglang routes on it explicitly (it wants the raw
     text pair, not token ids). ``dimensions`` truncates an embedding (Matryoshka-style); ``normalize``
-    L2-normalises the returned vector.
+    L2-normalises the returned vector. ``decision`` is a System-1 scoring forward: the options of each
+    record are scored by the model's decision head and the response carries one logit per option.
+    Only SGLang serves it, and only for the checkpoint families ``decision_family`` names (``kev`` /
+    ``clef``); the layout the engine reads is built from the template's ``decision_meta``.
     """
 
     task: PoolingTask = "embed"
@@ -332,11 +338,17 @@ class PoolingParams:
     is_cross_encoder: bool = False
     dimensions: int | None = None
     normalize: bool = False
+    decision_family: str | None = None
 
     def __post_init__(self):
-        valid = ("embed", "classify")
+        valid = ("embed", "classify", "decision")
         if self.task not in valid:
             raise ValueError(f"task must be one of {valid}, got {self.task!r}")
+        if self.task == "decision" and self.decision_family not in DECISION_FAMILIES:
+            raise ValueError(f"task 'decision' needs decision_family one of {DECISION_FAMILIES}, "
+                             f"got {self.decision_family!r}")
+        if self.task != "decision" and self.decision_family is not None:
+            raise ValueError('decision_family is only read by task \'decision\'; set task or drop it.')
         if self.dimensions is not None:
             if not isinstance(self.dimensions, int) or isinstance(self.dimensions, bool):
                 raise ValueError(f"dimensions must be an int or None, got {type(self.dimensions)}")
@@ -381,13 +393,17 @@ class PoolingResponse:
 
     ``data`` is a flat list of floats whose meaning follows ``task``: an embedding vector for ``embed``,
     or the per-class logits/probs for ``classify`` (a cross-encoder relevance score is the single value
-    a ``classify`` scoring model returns). Plain python so it crosses Ray's result boundary and
+    a ``classify`` scoring model returns), or one logit per option of the record for ``decision``. Plain
+    python so it crosses Ray's result boundary and
     serialises to jsonl without further conversion.
     """
 
     data: list[float]
     task: PoolingTask = "embed"
     prompt_token_ids: list[int] | None = None
+    #: What the backend adds about the record it scored; ``decision`` names the option count of each
+    #: question (``n_options``), the boundaries ``data``'s flat logits are grouped by.
+    meta: dict | None = None
 
 
 def _sampler_candidates(tokens: list[int], logprobs) -> list[list[tuple[int, float]]]:

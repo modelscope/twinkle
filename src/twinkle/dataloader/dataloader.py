@@ -112,6 +112,8 @@ class DataLoader:
         self._resume_pending = False
         self._consumed_in_pass = 0
         self._consumed_train_samples = 0
+        # The pass a next_batch() draw is part-way through; None until the first draw.
+        self._demand_iter = None
         self._base_batch_sampler = None
         self._base_sampler = None
         self._data_generator = None
@@ -374,6 +376,8 @@ class DataLoader:
         self._resume_epoch = epoch
         self._resume_offset = offset
         self._resume_pending = True
+        # A draw in progress re-enters the pass, which skips what the state already covered.
+        self._demand_iter = None
         from torch.utils.data import IterableDataset
         if offset and isinstance(self.dataset, IterableDataset):
             logger.info(f'Resuming iterable dataset pass {epoch}: fast-forwarding past {offset} output rows; '
@@ -394,6 +398,46 @@ class DataLoader:
             'data_seed': self.data_seed,
             'retry_seed': self._retry_seed,
         }
+
+    def next_batch(self, batch_size: int) -> list:
+        """The next ``batch_size`` samples, drawn whenever the caller asks for them.
+
+        The on-demand counterpart of iterating: a consumer that trains dataset blocks beside its own
+        loop takes one block per call instead of running ``for batch in loader``. A block that reaches
+        the end of a pass continues into the next one, so it is shorter only when the dataset holds
+        fewer samples than one block. ``get_state`` / ``load_state`` carry the position as for any
+        other read, exact to the sample because this loader yields one sample per step
+        (``batch_size=1``): a wider loader would round the position to its own step.
+        """
+        if batch_size <= 0:
+            raise ValueError(f'next_batch needs batch_size > 0, got {batch_size}.')
+        if self.batch_size != 1:
+            raise ValueError(f'next_batch needs a loader built with batch_size=1, got {self.batch_size}.')
+        rows: list = []
+        while len(rows) < batch_size:
+            batch = self._next_on_demand()
+            if batch is None:
+                if not rows:
+                    raise RuntimeError('next_batch: the dataset holds no samples.')
+                return rows
+            rows.extend(batch)
+        return rows
+
+    def _next_on_demand(self):
+        if self._demand_iter is None:
+            self._demand_iter = iter(self)
+        try:
+            return next(self._demand_iter)
+        except StopIteration:
+            pass
+        # The pass ended: the next one reads in the following epoch's order.
+        self._demand_iter = None
+        self.set_epoch(int(self.get_state()['epoch']))
+        self._demand_iter = iter(self)
+        try:
+            return next(self._demand_iter)
+        except StopIteration:
+            return None
 
     def _begin_pass(self) -> None:
         """Set up the pass about to start, and spend the resume position so the next one starts clean."""

@@ -440,6 +440,9 @@ class vLLMSampler(Sampler, CheckpointEngineMixin, VLLMDeltaSamplerMixin):
             pooling_params = PoolingParams()
         elif isinstance(pooling_params, dict):
             pooling_params = PoolingParams.from_dict(pooling_params)
+        if pooling_params.task == 'decision':
+            # Only SGLang serves the decision pooler; a generation/classify engine has no such head.
+            raise NotImplementedError("vLLMSampler does not serve task 'decision'; use the SGLang sampler.")
 
         with self._gate().read():
             # Same gate contract as sample(): a pause waits for in-flight work and holds new calls.
