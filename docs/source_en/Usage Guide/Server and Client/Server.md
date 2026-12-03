@@ -446,6 +446,24 @@ twinkle-server check-config -c server_config.yaml
 
 Additionally, this refactor introduces two new top-level fields — `telemetry` and `persistence` — which did not exist before. Add them as needed.
 
+### Upgrade existing checkpoint storage
+
+Run the preflight with the server's checkpoint storage mounted and the same
+`TWINKLE_TOKEN_SALT` used by the server. Omit `--save-root` to use
+`TWINKLE_DEFAULT_SAVE_DIR` (default `./outputs`). If runs use custom
+`save_dir` values, pass the default root and each custom root explicitly.
+
+```bash
+twinkle-server migrate-checkpoints --save-root /srv/twinkle/outputs --save-root /mnt/custom
+```
+
+Stop every Twinkle deployment that accesses these roots, then rerun the
+command as the server user with `--apply`. The command moves checkpoint
+directories in place and preserves their `twinkle://` URIs. If it is
+interrupted, run the same command again with the same roots before restarting
+the server. Verify that the preflight reports zero remaining directories and
+metadata files before reopening the service.
+
 ## Execution time bounds
 
 Every backend call has a finite time bound. `T` is the effective task execution

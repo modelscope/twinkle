@@ -15,7 +15,7 @@ from twinkle import get_logger
 from twinkle.protocol.types.training import TrainingRun
 from twinkle.utils.parallel import FileLock, acquire_lock, release_lock
 from .paths import (SAVE_DIR_POINTER_KEY, TRAIN_RUN_INFO_FILENAME, TWINKLE_DEFAULT_SAVE_DIR, _hash_token,
-                    _resolve_client_save_dir, ensure_inside, normalize_checkpoint_metadata)
+                    _resolve_client_save_dir, ensure_inside)
 
 logger = get_logger()
 
@@ -254,9 +254,6 @@ class BaseTrainingRunManager(BaseFileManager, ABC):
         data = self._read_info(model_id)
         if not data:
             return None
-        for field in ('last_checkpoint', 'last_sampler_checkpoint'):
-            if data.get(field) is not None:
-                data[field] = normalize_checkpoint_metadata(data[field], model_id)
         return self._parse_training_run(data)
 
     def update(self, model_id: str, updates: dict[str, Any]):
