@@ -1,83 +1,51 @@
-# ChunkedLinearCrossEntropyLoss
+# Chunked Linear Cross-Entropy
 
-Use `ChunkedLinearCrossEntropyLoss` to train a Transformers causal LM with a
-standard linear output head when the full token-by-vocabulary logits tensor is
-too large. It uses pure PyTorch operations and does not require Liger.
-
-## Usage
-
-Both passing a loss instance (the same style as `ChunkedCrossEntropyLoss`) and
-passing the class name or registry key (`chunked_linear_cross_entropy`) with
-keyword arguments work with `model.set_loss` and the Transformers client:
+`ChunkedLinearCrossEntropyLoss` is for Transformers causal language models with
+a standard linear output head (`lm_head`). Unlike [chunked cross-entropy](ChunkedCrossEntropy.md),
+which chunks the computation over existing logits, it also chunks the output
+projection along the token dimension. This avoids generating a full
+token-by-vocabulary logits tensor for the entire batch at once.
 
 ```python
 from twinkle.loss import ChunkedLinearCrossEntropyLoss
 
-# Option 1: pass an instance
-model.set_loss(ChunkedLinearCrossEntropyLoss(chunk_size=1024, reduction="sum"))
-
-# Option 2: pass the class name or registry key with keyword arguments
-model.set_loss("ChunkedLinearCrossEntropyLoss", chunk_size=1024, reduction="sum")
-# or: model.set_loss("chunked_linear_cross_entropy", chunk_size=1024, reduction="sum")
-
-result = model.forward_backward(inputs=batch, task="causal_lm")
+model.set_loss(ChunkedLinearCrossEntropyLoss, chunk_size=1024, reduction='sum')
 ```
 
-No special task flag is needed.
+## Constructor Parameters
 
-## Difference from `ChunkedCrossEntropyLoss`
+| Parameter | Description |
+|---|---|
+| `chunk_size` | Maximum number of tokens projected per chunk. Defaults to `1024` and must be a positive integer. Smaller chunks save memory but require more projection calls. |
+| `ignore_index` | Additional label ID to ignore besides `-100`. Defaults to `-100`. |
+| `reduction` | `'sum'` (default) returns the summed loss and valid-token count for training normalization. `'mean'` averages over valid tokens. |
+| `label_smoothing` | Label smoothing factor in `[0, 1]`. Defaults to `0.0`. |
+| `softcap` | Applies a tanh cap to logits before cross-entropy. Defaults to `None`; when set, it must be positive. Do not set it if the model already caps logits. |
+| `skip_ignored_tokens` | Whether the fused path skips projecting ignored tokens. Defaults to `True`. |
 
-- `ChunkedCrossEntropyLoss` takes already-materialized `[batch * seq_len, vocab_size]`
-  `logits` from the model and chunks the `log_softmax` / loss computation along
-  the token dimension. Full `logits` and `grad_logits` tensors are still allocated.
-- `ChunkedLinearCrossEntropyLoss` sets `fused_lm_head = True`, so on the
-  Transformers `causal_lm` path it receives `hidden_states` and the `lm_head`
-  module directly, projecting at most `chunk_size` token rows at a time and
-  recomputing each chunk during backward without ever materializing full-sequence
-  vocabulary logits.
-- Note that `ChunkedLinearCrossEntropyLoss` defaults to `chunk_size=1024` and
-  `reduction="sum"`, whereas `ChunkedCrossEntropyLoss` requires `chunk_size` and
-  defaults to `reduction="mean"`. `ChunkedLinearCrossEntropyLoss` does not support
-  `dft`, and skips `Accuracy` metric accumulation when `lm_head` is fused
-  (since full logits are not materialized).
+DFT (`dft`) is not supported. `loss_scale` weights each token's loss without
+changing the denominator of the mean.
 
-## Parameters
+## Computation
 
-- `chunk_size` (`int`, default: `1024`): Maximum number of token rows projected
-  per chunk. Lower `chunk_size` to save memory at the cost of more projection
-  calls.
-- `ignore_index` (`int`, default: `-100`): Additional label ID to ignore
-  besides `-100`.
-- `reduction` (`str`, default: `"sum"`): `"sum"` returns the summed loss and
-  valid-token count for Twinkle's training normalization; `"mean"` returns a
-  valid-token mean.
-- `label_smoothing` (`float`, default: `0.0`): Label smoothing factor in `[0, 1]`.
-- `softcap` (`float | None`, default: `None`): Optional positive tanh cap
-  applied to logits entering this loss. Do not set it when the model already
-  applies a logits cap.
-- `skip_ignored_tokens` (`bool`, default: `True`): Skip projecting rows whose
-  labels are `-100` or `ignore_index`.
+The loss declares `require_logits=True`, `require_logps=False`, and
+`fused_lm_head=True`. On the fused path, the model passes hidden states and the
+output head to the loss. The forward pass projects tokens and accumulates the
+loss in chunks, and the backward pass recomputes each chunk's logits. A
+trainable head still needs a full weight-gradient accumulator; a frozen head
+does not. Sequence parallelism gathers hidden states rather than vocabulary
+logits on this path. `Accuracy` does not accumulate because full logits are
+not available.
 
-## Behavior and Limitations
+When the caller requests `logits`, `logps`, `entropies`, or `values`, or enables
+sampling replay, the model uses its ordinary forward pass and produces full
+logits. The loss computes cross-entropy directly from those logits, so this
+path does not save projection memory.
 
-- A trainable head still needs a full weight-gradient accumulator; a frozen head
-  does not.
-- Labels are already shifted by Twinkle templates. The loss ignores `-100`
-  (Twinkle's pad/mask value) and the configured `ignore_index`.
-- `loss_scale` multiplies each token loss without changing the denominator.
-- The fused path assumes the model passes the linear head output through
-  unchanged. A model whose config sets `final_logit_softcapping`,
-  `logits_scaling` or `logit_scale` (Gemma, Granite, Cohere and similar)
-  transforms logits after the head, so the forward raises `ValueError` instead
-  of computing a wrong loss. Use `CrossEntropyLoss` for those models.
-- Requests for real logits or channels that depend on them (`logits`, `logps`,
-  `entropies`, `values`, or sampling replay) use the ordinary materialized
-  forward and do not get the memory savings. Sequence parallelism continues to
-  gather the loss inputs, but on the fused path it gathers hidden states, not
-  vocabulary logits.
-- The fused path uses the head's weight dtype for projection and supports
-  first-order gradients. It is not intended for LoRA or other custom computation
-  **on the output head itself**. A trainable ZeRO-3 output head is unsupported.
-
-See the [implementation](../../../../src/twinkle/loss/chunked_linear_cross_entropy.py)
-for the full constructor.
+The fused path only supports models that leave logits unchanged after the
+output head. It raises `ValueError` if `final_logit_softcapping`,
+`logits_scaling`, or `logit_scale` in the model's `config` or `text_config` is
+neither `None` nor `1`. Use `CrossEntropyLoss` for these models. The fused path
+supports only first-order gradients. It does not support LoRA applied directly
+to the output head, custom output-head computations, or a trainable ZeRO-3
+output head.
