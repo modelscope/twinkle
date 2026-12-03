@@ -23,7 +23,7 @@ def audit(request):
     encoded = template.batch_encode(train, add_generation_prompt=False)
     if isinstance(encoded, dict):
         encoded = [dict(zip(encoded, values)) for values in zip(*encoded.values())]
-    supervised = sum(sum(x != -100 for x in row['labels']) for row in encoded)
+    supervised = sum(sum(int(x != -100) for x in row['labels']) for row in encoded)
     manifest = work / 'encoding.json'
     atomic_json(manifest, {'train': {'n_encoded': len(encoded), 'supervised_tokens': supervised}})
     predictions = read_json(work / 'predictions.json')['answers']

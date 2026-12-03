@@ -103,7 +103,7 @@ def train(spec):
                 optimizer_updates=step,
                 seconds=seconds,
                 input_tokens_per_second=sum(len(r['input_ids']) for r in batch) / seconds,
-                supervised_tokens_per_second=sum(sum(x != -100 for x in r['labels']) for r in batch) / seconds)
+                supervised_tokens_per_second=sum(sum(int(x != -100) for x in r['labels']) for r in batch) / seconds)
             atomic_json(output / 'progress.json', metrics)
             with (output / 'metrics.jsonl').open('a') as log:
                 log.write(json.dumps(metrics) + '\n')
