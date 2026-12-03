@@ -27,7 +27,7 @@ _REQUIRED_METHODS = (
     'tinker_forward_backward',
     'tinker_step',
     'tinker_calculate_metric',
-    'tinker_load',
+    'checkpoint_io',
     'forward_only',
     'forward_backward',
     'forward',

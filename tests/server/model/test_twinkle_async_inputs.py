@@ -69,6 +69,9 @@ class _SchedulingManagement:
         self.model_calls.append((inputs, adapter_name, kwargs))
         return {'loss': 1.0}
 
+    def checkpoint_io(self, op, *args, **kwargs):
+        return getattr(self, op)(*args, **kwargs)
+
     async def get(self, ref, *, fields=None):
         rows = self.rows[ref.ref_id]
         if fields is None:
@@ -81,7 +84,7 @@ class _SchedulingManagement:
         from twinkle.protocol.types.lifecycle import TaskEnvelope
         return TaskEnvelope(request_id='req-test', status='completed', result=result)
 
-    async def call_backend(self, fn, /, *args, admit=True, fence_on_error=False, **kwargs):
+    async def call_backend(self, fn, /, *args, admit=True, fence_on_error=False, wait_on_cancel=False, **kwargs):
         return fn(*args, **kwargs)
 
 
@@ -396,6 +399,7 @@ async def test_checkpoint_consumers_keep_backend_path_and_options(monkeypatch, t
     service = _SchedulingManagement()
     service.backend = 'transformers'
     service.model = MagicMock()
+    service.model.checkpoint_io.side_effect = lambda op, *args, **kw: getattr(service.model, op)(*args, **kw)
     app = FastAPI()
     _register_model_twinkle_routes(app, lambda: service)
     endpoint = next(r.endpoint for r in app.routes if getattr(r, 'path', '') == f'/twinkle/{operation}')

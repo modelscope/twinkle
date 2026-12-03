@@ -193,6 +193,7 @@ class _SaveWeightsDummyManagement:
     def __init__(self):
         self.training_state = TrainingExecutionState(grad_ready=True)
         self.model = MagicMock()
+        self.model.checkpoint_io.side_effect = lambda op, *args, **kw: getattr(self.model, op)(*args, **kw)
         self.state = MagicMock()
         self.state.get_model_metadata = AsyncMock(return_value={'base_model': 'test-model'})
         self.state.create_sampling_session = AsyncMock(return_value='session-123')
@@ -211,7 +212,7 @@ class _SaveWeightsDummyManagement:
     async def schedule_task(self, task, **kwargs):
         return await task()
 
-    async def call_backend(self, fn, /, *args, fence_on_error=False, **kwargs):
+    async def call_backend(self, fn, /, *args, fence_on_error=False, wait_on_cancel=False, **kwargs):
         return fn(*args, **kwargs)
 
 
@@ -281,8 +282,8 @@ async def test_load_weights_resolves_location_and_preserves_optimizer_flag(monke
     endpoint = next(r.endpoint for r in app.routes if getattr(r, 'path', '') == '/tinker/load_weights')
     response = await endpoint(Request({'type': 'http', 'headers': []}),
                               types.LoadWeightsRequest(model_id='model1', path=path, optimizer=True), management)
-    management.model.tinker_load.assert_called_once_with(
-        checkpoint_name='step' if output_dir else path, output_dir=output_dir,
+    management.model.load.assert_called_once_with(
+        name='step' if output_dir else path, output_dir=output_dir,
         load_optimizer=True, adapter_name='model1')
     assert management.training_state.grad_ready is False
     assert response.path == path and response.type == 'load_weights'

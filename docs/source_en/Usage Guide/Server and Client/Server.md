@@ -463,7 +463,7 @@ Set the per-token quota as a positive integer in GB (1 GB = 1,000,000,000 bytes)
 checkpoint_storage_limit_gb: 300
 ```
 
-The training backend writes directly to a temporary directory on shared storage. The server publishes the checkpoint once the write completes. Training requests on the same replica wait for the write.
+The training backend writes directly to a temporary directory on shared storage. The server publishes the checkpoint once the write completes.
 
 Training checkpoints and named sampler checkpoints share the quota. The server checks the net increase against the currently published checkpoints. Even when a save exceeds the quota, clients can read, resume from, upload, and delete existing checkpoints. Use the same quota configuration for all writers sharing a storage root.
 
@@ -471,22 +471,13 @@ Twinkle `ClientCheckpointManager.sync_weights()` and Tinker's unnamed sampler sa
 
 Training scripts control the save schedule. Save after a chosen number of optimizer updates and at the end of training. Choose the interval based on how much work can be replayed, the cost of each save, and how many versions to retain.
 
-## Execution time upper bounds
+## Request timeouts and resource release
 
-Every backend call has a finite upper bound on its duration. `T` is the effective execution timeout of a task: it equals `execution_timeout` from the task-queue configuration, and takes `3600` seconds when that setting is `0`. `asyncio.wait_for` uses `T`. Ray waits use `R`: this constant is used when a method explicitly declares a timeout, otherwise `T` is used. The default value of `T` is `1800` seconds.
+`queue_timeout` limits how long a request can wait for admission. `execution_timeout` applies after execution starts and defaults to 1800 seconds. A value of `0` uses 3600 seconds. A Ray call can declare its own deadline for waiting for results.
 
-Two **different** upper bounds follow from this, and the two must not be combined into one number:
+Saving and restoring checkpoints use shared storage directly. Training requests on the same replica wait during checkpoint I/O. If a checkpoint call fails or reaches its execution deadline, the service holds the files until the ranks stop using them. A restore that times out after it starts fences the training replica. An execution deadline can therefore be reached before the operation has released its files or the server can reuse the replica.
 
-| Upper bound | Expression | Meaning |
-|------|--------|------|
-| Record terminal-state bound | `queue_timeout + T` | After this point, the future record of the task is guaranteed to be in a terminal state (`completed`/`failed`). Use it to set alert thresholds and the total polling timeout on the client. |
-| Resource release bound | `Collect_Width × R` from the start of execution; `queue_timeout + Collect_Width × R` from submission | After this point, the executor thread occupied by the task and the in-flight call on the model actor are guaranteed to have finished. Use it for capacity planning. |
-
-`Collect_Width = len(self._actors) = world_size = tp × pp × dp`, that is, the number of futures that each `remote_function` result collection waits for. Evidence: the `self._futures` that `LazyCollect._get_result` (`infra/_ray/ray_helper.py`) iterates over come from `_get_workers(self._actors, execute)` (called in `infra/dispatch.py`, defined in `infra/continuous_work.py`), and with `execute='all'` they cover all actors rather than the data-parallel width. Therefore, on a deployment with `tp=8`, the resource release bound counted from the start of execution is `8 × R`, not `R`.
-
-After a task record reaches a terminal state, the per-replica admission gate stays closed for at most an additional `max(0, Collect_Width × R − T)`: at this point the record is already in a terminal state, but a leaked executor thread may still hold the gate until its `ray.get` returns or raises. Tasks that arrive within this window fail fast with a `server`/503 error.
-
-Each persisted future is written with an immutable `absolute_deadline` at creation, so the cleanup result is determined by the task's own contract regardless of which deployment process holds the cleanup lease.
+Future records carry an absolute deadline for state cleanup.
 
 ## On-demand training and device reclamation
 

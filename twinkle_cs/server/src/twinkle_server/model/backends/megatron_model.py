@@ -9,14 +9,12 @@ wrappers:
 - TwinkleCompatFullMegatronModel: exclusive full-parameter training, wraps the
   plain MegatronModel (no PEFT/MultiLora).
 """
-import os
 import torch
 from tinker import types
 
 from twinkle import remote_class, remote_function
 from twinkle.data_format import InputFeature, Trajectory
 from twinkle.model.megatron import MegatronModel, MultiLoraMegatronModel
-from twinkle_server.model.backends.checkpoint_io import CheckpointPrefetchMixin
 from twinkle_server.model.backends.common import (TwinkleCompatModelBase, clean_metrics,
                                                   collect_forward_backward_results, decision_forward_output,
                                                   to_cpu_safe_output)
@@ -136,13 +134,8 @@ class _MegatronTinkerCompatMixin(TwinkleCompatModelBase):
 
 
 @remote_class(execute='all')
-class TwinkleCompatMegatronModel(CheckpointPrefetchMixin, _MegatronTinkerCompatMixin, MultiLoraMegatronModel):
+class TwinkleCompatMegatronModel(_MegatronTinkerCompatMixin, MultiLoraMegatronModel):
     """Compatibility wrapper around MultiLoraMegatronModel for Twinkle/Tinker."""
-
-    def checkpoint_optimizer_files(self, checkpoint_dir):
-        shard = os.path.basename(self._rank_local_optimizer_path(checkpoint_dir))
-        return 'optimizer_rank_*', (shard, shard + '.json')
-
 
 @remote_class(execute='all')
 class TwinkleCompatFullMegatronModel(_MegatronTinkerCompatMixin, MegatronModel):

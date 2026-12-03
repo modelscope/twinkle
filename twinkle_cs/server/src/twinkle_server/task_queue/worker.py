@@ -96,10 +96,8 @@ def _reason_code_for_server_error(exc: TwinkleServerError) -> str:
 class ComputeWorker:
     """Serial background worker that processes GPU compute tasks.
 
-    Round-robins over per-adapter/per-token queues. Checkpoints retain their
-    adapter's turn while other adapters proceed. BackendGate serializes their
-    actual model calls with other training. Each replica can stage one training
-    checkpoint, one sampler export and one restore.
+    Round-robins over per-adapter/per-token queues. A checkpoint keeps its
+    replica's queue turn until the backend stops accessing the files.
     """
 
     def __init__(
@@ -110,7 +108,6 @@ class ComputeWorker:
         deployment_name: str,
         on_backend_timeout: Callable[[], Any] | None = None,
         *,
-        prefetch_restores: bool = False,
         compute_node: str | None = None,
         gpu_devices: Sequence[str] = (),
     ) -> None:
@@ -118,7 +115,6 @@ class ComputeWorker:
         self._config = config
         self._task_metrics = task_metrics
         self._deployment_name = deployment_name
-        self._prefetch_restores = prefetch_restores
         self._compute_node = compute_node
         # Ray uses physical GPU indices or UUIDs in CUDA_VISIBLE_DEVICES.
         self._gpu_selector = '|'.join(gpu_devices)
@@ -128,7 +124,6 @@ class ComputeWorker:
         self.task_queues: dict[str, deque[QueuedTask]] = {}
         self._queue_timers: dict[str, asyncio.TimerHandle] = {}
         self._queue_expirations: set[asyncio.Task] = set()
-        self._active_restore: tuple[str, QueuedTask, asyncio.Task] | None = None
         self._request_ids: set[str] = set()
         self._task_outcomes: dict[str, dict[str, Any]] = {}
         self.queue_order: Deque[str] = deque()
@@ -168,15 +163,6 @@ class ComputeWorker:
                 await self._worker_task
             except asyncio.CancelledError:
                 pass
-        if self._active_restore is not None:
-            _, task, running = self._active_restore
-            running.cancel()
-            await asyncio.gather(running, return_exceptions=True)
-            if running.cancelled() and not await self._is_record_terminal(task.request_id):
-                await self._store_task_failed(
-                    task, 'Replica stopped before the checkpoint could execute.', QueueState.ACTIVE.value,
-                    reason_code='orphaned_replica')
-                await self.finish_task(task, False)
         detached = list(self._detached_tasks.items())
         for running, _ in detached:
             running.cancel()
@@ -361,10 +347,6 @@ class ComputeWorker:
     # Worker loop helpers
     # ------------------------------------------------------------------
 
-    def _can_run(self, queue_key: str, task: QueuedTask) -> bool:
-        return self._active_restore is None or (
-            task.checkpoint_kind != 'restore' and queue_key != self._active_restore[0])
-
     async def _fail_timed_out_task(self, task: QueuedTask, waited: float) -> None:
         """Mark a queue-timed-out task as FAILED and release it from the queue."""
         error = f'Queue timeout exceeded: waited {waited:.2f}s'
@@ -374,27 +356,6 @@ class ComputeWorker:
             self._record_tasks_total(task, 'timeout')
         finally:
             await self.finish_task(task, False)
-
-    async def _execute_task(self, queue_key: str, task: QueuedTask, queue_wait: float) -> None:
-        kind = task.checkpoint_kind
-        if kind is None:
-            await self._process_task(task, queue_wait)
-            return
-
-        if kind != 'restore' or not self._prefetch_restores:
-            await self._process_task(task, queue_wait, CheckpointExecution())
-            return
-
-        running = asyncio.create_task(self._process_task(task, queue_wait, CheckpointExecution(prefetch_restore=True)))
-        self._active_restore = (queue_key, task, running)
-
-        def finished(done: asyncio.Task) -> None:
-            self._active_restore = None
-            self.new_task_event.set()
-            if not done.cancelled() and (error := done.exception()) is not None:
-                logger.error('Checkpoint task failed', exc_info=(type(error), error, error.__traceback__))
-
-        running.add_done_callback(finished)
 
     async def submit_detached(self, task: QueuedTask, *, replica_id: str | None,
                               absolute_deadline: float, submission_fingerprint: str | None = None,
@@ -682,7 +643,7 @@ class ComputeWorker:
             self.queue_order.rotate(-1)
 
             q = self.task_queues.get(queue_key)
-            if not q or not self._can_run(queue_key, q[0]):
+            if not q:
                 continue
 
             task = q.popleft()
@@ -698,7 +659,8 @@ class ComputeWorker:
                 return True
 
             # Execute the task (serial: stops after the first execution)
-            await self._execute_task(queue_key, task, queue_wait)
+            checkpoint = CheckpointExecution() if task.checkpoint_kind is not None else None
+            await self._process_task(task, queue_wait, checkpoint)
             return True
 
         return False

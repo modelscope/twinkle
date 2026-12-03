@@ -19,12 +19,13 @@ from typing import Any
 from twinkle import remote_class, remote_function
 from twinkle.utils.logger import get_logger
 from twinkle.utils.seed import stable_seed
+from .checkpoint_io import CheckpointIOMixin
 
 logger = get_logger()
 
 
 @remote_class()
-class TwinkleCompatMockModel:
+class TwinkleCompatMockModel(CheckpointIOMixin):
     """Deterministic mock model for CPU-only testing."""
 
     def __init__(
@@ -138,10 +139,6 @@ class TwinkleCompatMockModel:
     @remote_function()
     def calculate_metric(self, *args: Any, **kwargs: Any) -> dict[str, float]:
         return {'loss': 0.5, 'grad_norm': 0.1}
-
-    @remote_function()
-    def tinker_load(self, *, checkpoint_name: str, output_dir: str | None = None, **kwargs: Any) -> None:
-        return None
 
     # ----- Configuration setters ----------------------------------------- #
 

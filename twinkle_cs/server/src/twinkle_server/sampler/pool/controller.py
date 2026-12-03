@@ -288,8 +288,9 @@ class SamplerController:
                 await self._release(replica, ticket)
             await self._release(seed, seed_ticket)
 
-    async def request(self, payload: ForwardedRequest, stream_queue=None, full_path=None,
-                      submission: SampleSubmission | None = None, *, checkpoint=None) -> ForwardedReply:
+    async def request(self, payload: ForwardedRequest, stream_queue=None, *,
+                      submission: SampleSubmission | None = None,
+                      checkpoint: tuple[str, str] | None = None) -> ForwardedReply:
         await self.initialize()
         endpoint = payload["endpoint"]
         if endpoint == "twinkle/create":
@@ -303,6 +304,7 @@ class SamplerController:
             }
         control = endpoint in _CONTROL_ENDPOINTS
         selects_weights = endpoint in _SAMPLING_ENDPOINTS
+        full_path = None
         managed_checkpoint = False
         if submission is not None and submission.request_id in self._sample_replies:
             fingerprint, reply_ready = self._sample_replies[submission.request_id]

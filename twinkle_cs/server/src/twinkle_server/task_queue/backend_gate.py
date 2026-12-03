@@ -84,7 +84,8 @@ class BackendGate:
 
         Normal model calls serialize through the admission gate. If the awaiting task
         times out while its thread is still running, the gate is poisoned: waiters fail
-        immediately until that thread exits. Health probes bypass the gate and use a
+        immediately. An uncertain checkpoint keeps the gate closed for replica teardown.
+        Health probes bypass the gate and use a
         reserved executor thread. Sampler deployments disable the gate because their
         backend owns request concurrency.
         """
@@ -111,7 +112,7 @@ class BackendGate:
             def release_gate(completed) -> None:
 
                 def release() -> None:
-                    if checkpoint is not None and unsafe_failure(completed):
+                    if checkpoint is not None and (checkpoint.backend_unsafe or unsafe_failure(completed)):
                         # A failed apply can leave ranks on different weights. Fence before waking peers.
                         checkpoint.backend_unsafe = True
                         self._poisoned.set()
@@ -133,11 +134,12 @@ class BackendGate:
                 checkpoint.backend_unsafe = True
             raise
         except asyncio.CancelledError:
-            running = not concurrent_future.cancel() and concurrent_future.running()
-            if gate is not None and running:
-                self._poisoned.set()
+            dispatched = not concurrent_future.cancel()
+            running = dispatched and concurrent_future.running()
             if checkpoint is not None:
-                checkpoint.backend_unsafe = running or unsafe_failure(concurrent_future)
+                checkpoint.backend_unsafe |= running or (dispatched and fence_on_error)
+            if gate is not None and (running or (checkpoint is not None and checkpoint.backend_unsafe)):
+                self._poisoned.set()
             if wait_on_cancel:
                 while not execution.done():
                     try:

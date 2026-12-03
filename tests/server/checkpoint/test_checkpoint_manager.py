@@ -5,6 +5,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
+from twinkle_server.checkpoint.paths import TRAIN_RUN_INFO_FILENAME
 
 from twinkle_server.checkpoint import create_checkpoint_manager
 from twinkle_server.checkpoint.checkpoint_manager import hold_checkpoint_for_read
@@ -225,7 +226,7 @@ async def test_save_failure_preserves_run_and_checkpoint(manager, monkeypatch, n
     import twinkle_server.checkpoint.training_run_manager as run_module
     runs = manager.training_run_manager
     old_uri, directory = await manager.save_sampler('run', name, _writer('first'))
-    info_path = runs.get_model_dir('run') / runs.train_run_info_filename
+    info_path = runs.get_model_dir('run') / TRAIN_RUN_INFO_FILENAME
     before = info_path.read_bytes()
     before_checkpoint = Path(directory, 'checkpoint_metadata.json').read_bytes()
     versions = set(Path(directory).parent.joinpath('.versions').iterdir())
@@ -282,7 +283,7 @@ async def test_publish_failure_preserves_existing_version(manager, monkeypatch):
 async def test_cancelling_active_save_keeps_previous_checkpoint(manager, name):
     uri, directory = await manager.save_sampler('run', name, _writer('first'))
     runs = manager.training_run_manager
-    info_path = runs.get_model_dir('run') / runs.train_run_info_filename
+    info_path = runs.get_model_dir('run') / TRAIN_RUN_INFO_FILENAME
     before = info_path.read_bytes()
     started = asyncio.Event()
 
@@ -328,7 +329,7 @@ async def test_save_preserves_unmanaged_directory(manager):
 @pytest.mark.asyncio
 async def test_failed_first_save_does_not_publish_checkpoint(manager, monkeypatch, name):
     runs = manager.training_run_manager
-    info_path = runs.get_model_dir('run') / runs.train_run_info_filename
+    info_path = runs.get_model_dir('run') / TRAIN_RUN_INFO_FILENAME
     before = info_path.read_bytes()
 
     def fail(*args, **kwargs):
@@ -348,7 +349,7 @@ async def test_failed_first_save_does_not_publish_checkpoint(manager, monkeypatc
 @pytest.mark.asyncio
 async def test_missing_backend_weights_does_not_publish_checkpoint(manager):
     runs = manager.training_run_manager
-    info_path = runs.get_model_dir('run') / runs.train_run_info_filename
+    info_path = runs.get_model_dir('run') / TRAIN_RUN_INFO_FILENAME
     before = info_path.read_bytes()
 
     async def save_without_weights(*, name, output_dir):
@@ -596,7 +597,7 @@ async def test_sampler_update_does_not_rewrite_existing_save_dir_pointer(monkeyp
     runs = TrainingRunManager('test-token')
     (tmp_path / 'external').mkdir()
     runs._write_info('run', {'base_model': 'test-model', 'save_dir': str(tmp_path / 'external')})
-    pointer = runs._default_model_dir('run') / runs.train_run_info_filename
+    pointer = runs._default_model_dir('run') / TRAIN_RUN_INFO_FILENAME
     original = pointer.read_bytes()
     write_atomic = runs._write_json_atomic
 

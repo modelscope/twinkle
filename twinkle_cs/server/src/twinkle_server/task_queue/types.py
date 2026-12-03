@@ -20,7 +20,6 @@ from twinkle_server.telemetry.tracing import get_trace_id
 class CheckpointExecution:
     """Record whether the replica can safely accept subsequent model calls."""
 
-    prefetch_restore: bool = False
     backend_unsafe: bool = False
 
 

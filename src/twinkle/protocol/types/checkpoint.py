@@ -3,8 +3,9 @@
 Server-specific Pydantic models for checkpoint path resolution.
 """
 from pathlib import Path
-from pydantic import BaseModel
 from typing import Optional
+
+from pydantic import BaseModel
 
 
 class ResolvedLoadPath(BaseModel):

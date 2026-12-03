@@ -591,19 +591,10 @@ def _register_model_twinkle_routes(app: FastAPI, self_fn: Callable[[], ModelMana
             checkpoint_manager = create_checkpoint_manager(token)
             resolved = checkpoint_manager.resolve_load_path(body.name)
             model_adapter = self.resolve_model_adapter_name(adapter_name)
-            kwargs = backend_kwargs(body)
-            fallback = partial(
-                self.call_backend,
-                self.model.load,
-                name=resolved.checkpoint_name,
-                output_dir=resolved.checkpoint_dir,
-                adapter_name=model_adapter,
-                load_optimizer=body.load_optimizer,
-                token=token,
-                **kwargs)
             await restore_checkpoint_weights(
-                self, checkpoint_dir=resolved.managed_directory, resume=False, fallback=fallback,
-                load_optimizer=body.load_optimizer, adapter_name=model_adapter, **kwargs)
+                self, 'load', managed_directory=resolved.managed_directory, name=resolved.checkpoint_name,
+                output_dir=resolved.checkpoint_dir, adapter_name=model_adapter, load_optimizer=body.load_optimizer,
+                token=token, **backend_kwargs(body))
 
         return await run_submit(self, request, body, task_type='load', backend_call=_call,
                                 checkpoint_kind='restore')
@@ -617,12 +608,10 @@ def _register_model_twinkle_routes(app: FastAPI, self_fn: Callable[[], ModelMana
             checkpoint_manager = create_checkpoint_manager(token)
             resolved = checkpoint_manager.resolve_load_path(body.name)
             model_adapter = self.resolve_model_adapter_name(adapter_name)
-            fallback = partial(self.call_backend, self.model.resume_from_checkpoint,
-                               resolved.managed_directory or resolved.checkpoint_name,
-                               resume_only_model=body.resume_only_model, adapter_name=model_adapter)
             ret = await restore_checkpoint_weights(
-                self, checkpoint_dir=resolved.managed_directory,
-                resume=True, fallback=fallback, load_optimizer=not body.resume_only_model, adapter_name=model_adapter)
+                self, 'resume_from_checkpoint', resolved.managed_directory or resolved.checkpoint_name,
+                managed_directory=resolved.managed_directory,
+                resume_only_model=body.resume_only_model, adapter_name=model_adapter)
             return {'result': ret}
 
         return await run_submit(

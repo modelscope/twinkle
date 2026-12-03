@@ -429,8 +429,9 @@ async def test_serial_restore_partial_apply_fences_runtime(tmp_path, managed):
         raise ValueError('optimizer failed after weights changed')
 
     try:
-        restore = partial(restore_checkpoint_weights, queue, checkpoint_dir=tmp_path if managed else None,
-                          resume=True, fallback=partial(queue.call_backend, load))
+        queue.model = SimpleNamespace(checkpoint_io=lambda op: load())
+        restore = partial(restore_checkpoint_weights, queue, 'load',
+                          managed_directory=tmp_path if managed else None)
         task = await queue.schedule_task(restore, model_id=identity, token='owner', checkpoint_kind='restore')
         assert (await settle(state, task['request_id']))['status'] == 'failed'
         assert applied == ['weights']

@@ -21,8 +21,6 @@ logger = get_logger()
 class TrainingRunManager:
     """Read and write token-scoped run metadata."""
 
-    train_run_info_filename = TRAIN_RUN_INFO_FILENAME
-
     def __init__(self, token: str):
         """
         Initialize the manager with a user token.
@@ -50,7 +48,7 @@ class TrainingRunManager:
             return {}
 
     def _read_save_dir_pointer(self, model_id: str) -> dict[str, Any] | None:
-        data = self._read_json_file(self._default_model_dir(model_id) / self.train_run_info_filename)
+        data = self._read_json_file(self._default_model_dir(model_id) / TRAIN_RUN_INFO_FILENAME)
         if data.get(SAVE_DIR_POINTER_KEY):
             return data
         return None
@@ -99,7 +97,7 @@ class TrainingRunManager:
         Returns:
             Dictionary with metadata or empty dict if not found
         """
-        return self._read_json_file(self.get_model_dir(model_id) / self.train_run_info_filename)
+        return self._read_json_file(self.get_model_dir(model_id) / TRAIN_RUN_INFO_FILENAME)
 
     def _write_info(self, model_id: str, data: dict[str, Any]):
         """
@@ -112,13 +110,13 @@ class TrainingRunManager:
         save_dir = data.get('save_dir')
         model_dir = self.get_model_dir(model_id, save_dir=save_dir)
         model_dir.mkdir(parents=True, exist_ok=True)
-        metadata_path = model_dir / self.train_run_info_filename
+        metadata_path = model_dir / TRAIN_RUN_INFO_FILENAME
         self._write_json_atomic(metadata_path, data)
         if save_dir:
             pointer_dir = self._default_model_dir(model_id)
             if pointer_dir.resolve() != model_dir.resolve():
                 pointer_dir.mkdir(parents=True, exist_ok=True)
-                pointer_path = pointer_dir / self.train_run_info_filename
+                pointer_path = pointer_dir / TRAIN_RUN_INFO_FILENAME
                 pointer_data = {
                     SAVE_DIR_POINTER_KEY: True,
                     'training_run_id': model_id,
@@ -192,7 +190,7 @@ class TrainingRunManager:
         lock = FileLock(str(model_dir / '.run.lock'))
         acquire_lock(lock, blocking=True)
         try:
-            path = model_dir / self.train_run_info_filename
+            path = model_dir / TRAIN_RUN_INFO_FILENAME
             info = self._read_json_file(path)
             if info:
                 field = 'last_sampler_checkpoint' if is_sampler else 'last_checkpoint'
@@ -216,10 +214,10 @@ class TrainingRunManager:
         candidates = []
         if base_dir.exists():
             for d in base_dir.iterdir():
-                if d.is_dir() and (d / self.train_run_info_filename).exists():
+                if d.is_dir() and (d / TRAIN_RUN_INFO_FILENAME).exists():
                     candidates.append(d)
 
-        candidates.sort(key=lambda d: (d / self.train_run_info_filename).stat().st_mtime, reverse=True)
+        candidates.sort(key=lambda d: (d / TRAIN_RUN_INFO_FILENAME).stat().st_mtime, reverse=True)
 
         # All runs in the token directory belong to this user
         runs = []

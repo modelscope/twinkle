@@ -617,9 +617,16 @@ async def test_replaying_config_has_the_same_startup_deadline():
     await pool.shutdown()
 
 
+def full_checkpoint_path(root, name):
+    directory = root / name
+    directory.mkdir()
+    (directory / 'model.safetensors').touch()
+    return str(directory)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize('kind', ['control', 'weights'])
-async def test_mutation_reserves_every_replica_against_idle_sweep(kind):
+async def test_mutation_reserves_every_replica_against_idle_sweep(kind, tmp_path):
     pool, driver, clock = setup(minimum=1, maximum=2)
     driver.finish.set()
     await pool.initialize()
@@ -640,7 +647,7 @@ async def test_mutation_reserves_every_replica_against_idle_sweep(kind):
         task = asyncio.create_task(pool.request(request('twinkle/set_template')))
     else:
         driver.load_weights = update
-        task = asyncio.create_task(pool.request(request(), full_path='B'))
+        task = asyncio.create_task(pool.request(request(), checkpoint=('owner', full_checkpoint_path(tmp_path, 'B'))))
     try:
         await asyncio.wait_for(entered.wait(), 1)
         await pool.sweep()
@@ -656,7 +663,7 @@ async def test_mutation_reserves_every_replica_against_idle_sweep(kind):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('stage', ['invoke', 'wait_operation', 'load_weights'])
-async def test_control_deadline_fences_all_participants(stage):
+async def test_control_deadline_fences_all_participants(stage, tmp_path):
     pool, driver, _ = setup()
     driver.finish.set()
     pool.args.queue_config.execution_timeout = 0.03
@@ -669,7 +676,7 @@ async def test_control_deadline_fences_all_participants(stage):
     setattr(driver, stage, blocked)
     task = asyncio.create_task(pool.request(
         request() if stage == 'load_weights' else request('twinkle/set_template'),
-        full_path='B' if stage == 'load_weights' else None))
+        checkpoint=('owner', full_checkpoint_path(tmp_path, 'B')) if stage == 'load_weights' else None))
     try:
         await asyncio.wait_for(entered.wait(), 1)
         with pytest.raises(TimeoutError):
@@ -687,15 +694,16 @@ async def test_control_deadline_fences_all_participants(stage):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('endpoint', ['twinkle/sample', 'twinkle/sample_stream', 'twinkle/encode', 'tinker/asample'])
-async def test_original_weights_restored_before_ordinary_request(endpoint):
+async def test_original_weights_restored_before_ordinary_request(endpoint, tmp_path):
     pool, driver, _ = setup(minimum=1, maximum=1)
     ordinary = None
     try:
-        await pool.request(request(), full_path='checkpoint')
+        checkpoint = full_checkpoint_path(tmp_path, 'checkpoint')
+        await pool.request(request(), checkpoint=('owner', checkpoint))
         ordinary = asyncio.create_task(pool.request(request(endpoint)))
         await asyncio.sleep(0)
         assert not ordinary.done()
-        assert [payload['base_path'] for _, payload in driver.calls if 'base_path' in payload] == ['checkpoint']
+        assert [payload['base_path'] for _, payload in driver.calls if 'base_path' in payload] == [checkpoint]
 
         driver.finish.set()
         assert (await ordinary)['status'] == 200
@@ -711,10 +719,11 @@ async def test_original_weights_restored_before_ordinary_request(endpoint):
 
 
 @pytest.mark.asyncio
-async def test_superseded_checkpoint_is_not_needed_to_start_new_replica():
+async def test_superseded_checkpoint_is_not_needed_to_start_new_replica(tmp_path):
     pool, driver, _ = setup(minimum=1)
     driver.finish.set()
-    valid = {'A', 'B'}
+    first, second = (full_checkpoint_path(tmp_path, name) for name in ('A', 'B'))
+    valid = {first, second}
     original = driver.load_weights
 
     async def load(instance, path):
@@ -724,15 +733,15 @@ async def test_superseded_checkpoint_is_not_needed_to_start_new_replica():
 
     driver.load_weights = load
     try:
-        for path in ('A', 'B'):
-            await pool.request(request(), full_path=path)
+        for path in (first, second):
+            await pool.request(request(), checkpoint=('owner', path))
             await settle_jobs(pool)
-        valid.remove('A')
+        valid.remove(first)
         instance = pool._new_instance()
         await pool.lifecycle.startups[instance.identity]
         assert instance.state == 'READY'
         assert [payload['base_path'] for identity, payload in driver.calls
-                if identity == instance.identity and 'base_path' in payload] == ['B']
+                if identity == instance.identity and 'base_path' in payload] == [second]
     finally:
         await pool.shutdown()
 

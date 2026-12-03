@@ -49,13 +49,12 @@ class _DummyQueue(TaskQueueMixin):
         self._deployment_name = 'test'
         self._submitting_request_ids = set()
 
-    def enable_compute_worker(self, *, prefetch_restores=False):
+    def enable_compute_worker(self):
         self._compute_worker = ComputeWorker(
             state=self.state,
             config=self._task_queue_config,
             task_metrics=None,
             deployment_name=self._deployment_name,
-            prefetch_restores=prefetch_restores,
         )
         self._event_loop = None
         self._queue_tasks = set()

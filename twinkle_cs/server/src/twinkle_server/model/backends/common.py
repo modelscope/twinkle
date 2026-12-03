@@ -15,6 +15,7 @@ from typing import Any, List
 from twinkle import DeviceMesh, remote_function
 from twinkle.data_format.encoding import is_encoded
 from twinkle.processor.trajectory import response_positions
+from .checkpoint_io import CheckpointIOMixin
 from twinkle_server.model.tinker_datum import datum_to_input_feature, extract_rl_features_for_loss
 from twinkle_server.validation.tinker_loss import validate_tinker_loss
 from twinkle.template import Template
@@ -146,19 +147,13 @@ def clean_metrics(metrics: dict) -> dict:
     return cleaned
 
 
-class TwinkleCompatModelBase:
+class TwinkleCompatModelBase(CheckpointIOMixin):
     """Base class containing common logic for Twinkle compatibility wrappers.
 
     The task-head temperature read/write (``task_head_temperatures``) lives on
     :class:`~twinkle.model.base.TrainableModel` -- this mixin's backends inherit it,
     which is what lets local, ray and the server endpoint share ONE implementation.
     """
-
-    @remote_function(dispatch='all', sync=True, lazy_collect=False, timeout=3600)
-    def tinker_load(self, *, checkpoint_name: str, output_dir: str | None = None, **kwargs):
-        if output_dir is not None:
-            kwargs['output_dir'] = output_dir
-        return self.load(name=checkpoint_name, **kwargs)
 
     @staticmethod
     def _normalize_ref_outputs(kwargs: dict) -> None:
