@@ -48,6 +48,7 @@ def train(spec):
     output.mkdir(parents=True)
     world = spec['nodes'] * spec['gpus_per_node']
     os.environ['TWINKLE_RAY_NAMESPACE'] = 'posttrain-sft-' + digest(str(output.resolve()))[:16]
+    os.environ['LOCAL_WORLD_SIZE'] = str(spec['gpus_per_node'])
     try:
         twinkle.initialize(
             mode='ray',
