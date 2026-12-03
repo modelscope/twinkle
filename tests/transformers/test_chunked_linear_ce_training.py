@@ -71,3 +71,25 @@ def test_chunked_ce_through_transformers_training(tmp_path, monkeypatch, reducti
     assert projections[-1][0] is not _identity_forward
     assert scored["logps"].shape[-1] == 4
     handle.remove()
+
+@pytest.mark.parametrize("keep_logits", [False, True])
+def test_temperature_scales_logps_without_copying_unused_logits(keep_logits):
+    from types import SimpleNamespace
+
+    from twinkle.model.transformers.transformers import TransformersModel
+
+    raw = torch.randn(2, 3, 7)
+    original = raw.clone()
+    labels = torch.tensor([[1, 2, -100], [3, -100, 4]])
+    outputs = {"logits": raw}
+    TransformersModel._postprocess_forward_outputs(
+        None, outputs, labels=labels, task="causal_lm", temperature=2.0, sampling_masks=None,
+        return_logits=False, loss_instance=SimpleNamespace(require_logits=keep_logits, require_logps=True))
+    expected = (original / 2).log_softmax(-1).gather(-1, labels.clamp(min=0)[..., None]).squeeze(-1)
+    torch.testing.assert_close(outputs["logps"], expected)
+    if keep_logits:
+        assert outputs["logits"] is raw
+        torch.testing.assert_close(raw, original)
+    else:
+        assert outputs["logits"] is None
+        torch.testing.assert_close(raw, original / 2)

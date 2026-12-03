@@ -996,7 +996,12 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                 masked_labels = labels.masked_fill(~loss_mask, 0)
                 logits = outputs['logits']
                 if temperature != 1.0:
-                    logits = logits / temperature
+                    # Divide in place unless the raw logits outlive this block (a caller or the loss
+                    # reads them, or values are derived from them): a copy holds a second [B, T, V].
+                    if return_logits or loss_require_logits or loss_require_values:
+                        logits = logits / temperature
+                    else:
+                        logits.div_(temperature)
                 if loss_require_entropy:
                     outputs['logps'], outputs['entropies'] = selective_log_softmax(
                         logits, masked_labels, return_entropy=True, vocab_parallel=False)
