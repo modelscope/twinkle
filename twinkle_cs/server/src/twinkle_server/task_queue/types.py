@@ -14,14 +14,14 @@ from typing import Any, Literal
 from twinkle_server.telemetry.correlation import BASE_MODEL, TASK_ID, TENANT_FINGERPRINT, TRAINING_ID
 from twinkle_server.telemetry.tracing import get_trace_id
 
-CheckpointKind = Literal['training', 'sampler', 'restore']
+CheckpointKind = Literal['save', 'restore']
 
 
 @dataclass
 class CheckpointExecution:
     """Record whether the replica can safely accept subsequent model calls."""
 
-    staged_kind: CheckpointKind | None = None
+    prefetch_restore: bool = False
     backend_unsafe: bool = False
 
 

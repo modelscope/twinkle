@@ -227,7 +227,7 @@ def _register_model_tinker_routes(app: FastAPI, self_fn: Callable[[], ModelManag
             stream='tinker::save_weights',
             token=token,
             task_type='save_weights',
-            checkpoint_kind='training')
+            checkpoint_kind='save')
 
     @app.post('/tinker/save_weights_for_sampler')
     async def save_weights_for_sampler(
@@ -274,7 +274,7 @@ def _register_model_tinker_routes(app: FastAPI, self_fn: Callable[[], ModelManag
             stream='tinker::save_weights_for_sampler',
             token=token,
             task_type='save_weights_for_sampler',
-            checkpoint_kind='sampler')
+            checkpoint_kind='save')
 
     @app.post('/tinker/load_weights')
     async def load_weights(

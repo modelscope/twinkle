@@ -463,6 +463,8 @@ Set the per-token quota as a positive integer in GB (1 GB = 1,000,000,000 bytes)
 checkpoint_storage_limit_gb: 300
 ```
 
+The training backend writes directly to a temporary directory on shared storage. The server publishes the checkpoint once the write completes. Training requests on the same replica wait for the write.
+
 Training checkpoints and named sampler checkpoints share the quota. The server checks the net increase against the currently published checkpoints. Even when a save exceeds the quota, clients can read, resume from, upload, and delete existing checkpoints. Use the same quota configuration for all writers sharing a storage root.
 
 Twinkle `ClientCheckpointManager.sync_weights()` and Tinker's unnamed sampler saves publish temporary rollout weights. These saves and staging files are outside the quota. Each temporary URI identifies one version and can expire after the next publication. To resume training, load a training checkpoint and publish its policy before sampling. Save a named checkpoint when you need to retain a policy or export it later.

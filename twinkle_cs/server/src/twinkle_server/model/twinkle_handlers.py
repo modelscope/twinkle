@@ -581,7 +581,7 @@ def _register_model_twinkle_routes(app: FastAPI, self_fn: Callable[[], ModelMana
         if body.is_sampler:
             assert_sampler_weights_supported(self)
         return await run_submit(self, request, body, task_type='save', backend_call=_call,
-                                checkpoint_kind='sampler' if body.is_sampler else 'training')
+                                checkpoint_kind='save')
 
     @app.post('/twinkle/load', response_model=types.TaskEnvelope)
     async def load(request: Request, body: types.LoadRequest,

@@ -42,7 +42,7 @@ from twinkle_server.state.models import FutureFailureRecord
 from twinkle_server.task_queue.backend_gate import BACKEND_TIMEOUT_EXCEPTIONS
 from twinkle_server.telemetry.metrics import METERED_TASK_TYPES
 from twinkle_server.telemetry.tracing import get_trace_id, set_span_error, traced_operation
-from .types import CheckpointExecution, CheckpointKind, QueuedTask, checkpoint_execution
+from .types import CheckpointExecution, QueuedTask, checkpoint_execution
 
 if TYPE_CHECKING:
     from twinkle_server.state import ServerState
@@ -110,7 +110,7 @@ class ComputeWorker:
         deployment_name: str,
         on_backend_timeout: Callable[[], Any] | None = None,
         *,
-        stage_checkpoints: bool = False,
+        prefetch_restores: bool = False,
         compute_node: str | None = None,
         gpu_devices: Sequence[str] = (),
     ) -> None:
@@ -118,7 +118,7 @@ class ComputeWorker:
         self._config = config
         self._task_metrics = task_metrics
         self._deployment_name = deployment_name
-        self._stage_checkpoints = stage_checkpoints
+        self._prefetch_restores = prefetch_restores
         self._compute_node = compute_node
         # Ray uses physical GPU indices or UUIDs in CUDA_VISIBLE_DEVICES.
         self._gpu_selector = '|'.join(gpu_devices)
@@ -128,7 +128,7 @@ class ComputeWorker:
         self.task_queues: dict[str, deque[QueuedTask]] = {}
         self._queue_timers: dict[str, asyncio.TimerHandle] = {}
         self._queue_expirations: set[asyncio.Task] = set()
-        self._active_checkpoints: dict[CheckpointKind, tuple[str, QueuedTask, asyncio.Task]] = {}
+        self._active_restore: tuple[str, QueuedTask, asyncio.Task] | None = None
         self._request_ids: set[str] = set()
         self._task_outcomes: dict[str, dict[str, Any]] = {}
         self.queue_order: Deque[str] = deque()
@@ -168,12 +168,11 @@ class ComputeWorker:
                 await self._worker_task
             except asyncio.CancelledError:
                 pass
-        checkpoints = list(self._active_checkpoints.values())
-        for _, _, writing in checkpoints:
-            writing.cancel()
-        await asyncio.gather(*(writing for _, _, writing in checkpoints), return_exceptions=True)
-        for _, task, writing in checkpoints:
-            if writing.cancelled() and not await self._is_record_terminal(task.request_id):
+        if self._active_restore is not None:
+            _, task, running = self._active_restore
+            running.cancel()
+            await asyncio.gather(running, return_exceptions=True)
+            if running.cancelled() and not await self._is_record_terminal(task.request_id):
                 await self._store_task_failed(
                     task, 'Replica stopped before the checkpoint could execute.', QueueState.ACTIVE.value,
                     reason_code='orphaned_replica')
@@ -363,8 +362,8 @@ class ComputeWorker:
     # ------------------------------------------------------------------
 
     def _can_run(self, queue_key: str, task: QueuedTask) -> bool:
-        return task.checkpoint_kind not in self._active_checkpoints and all(
-            queue_key != writing_key for writing_key, _, _ in self._active_checkpoints.values())
+        return self._active_restore is None or (
+            task.checkpoint_kind != 'restore' and queue_key != self._active_restore[0])
 
     async def _fail_timed_out_task(self, task: QueuedTask, waited: float) -> None:
         """Mark a queue-timed-out task as FAILED and release it from the queue."""
@@ -382,15 +381,15 @@ class ComputeWorker:
             await self._process_task(task, queue_wait)
             return
 
-        if not self._stage_checkpoints:
+        if kind != 'restore' or not self._prefetch_restores:
             await self._process_task(task, queue_wait, CheckpointExecution())
             return
 
-        running = asyncio.create_task(self._process_task(task, queue_wait, CheckpointExecution(kind)))
-        self._active_checkpoints[kind] = (queue_key, task, running)
+        running = asyncio.create_task(self._process_task(task, queue_wait, CheckpointExecution(prefetch_restore=True)))
+        self._active_restore = (queue_key, task, running)
 
         def finished(done: asyncio.Task) -> None:
-            self._active_checkpoints.pop(kind)
+            self._active_restore = None
             self.new_task_event.set()
             if not done.cancelled() and (error := done.exception()) is not None:
                 logger.error('Checkpoint task failed', exc_info=(type(error), error, error.__traceback__))

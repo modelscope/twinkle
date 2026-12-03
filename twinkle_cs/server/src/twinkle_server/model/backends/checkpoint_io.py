@@ -13,39 +13,11 @@ from twinkle import remote_function
 
 
 class RankCheckpointMixin:
-    """Server backends whose ranks can serialize into independent local directories."""
+    """Prefetch managed checkpoints on each rank before applying a restore."""
 
     def checkpoint_optimizer_files(self, checkpoint_dir):
         """Return the optimizer file pattern and any files required privately by this rank."""
         return "optimizer.pt", ()
-
-    @remote_function(dispatch="all", collect="flatten", sync=True, lazy_collect=False, timeout=3600)
-    def stage_server_checkpoint(self, name: str, checkpoint_kind: str, stage_id: str, **kwargs):
-        """Prepare node-local files for the server to publish after all ranks succeed."""
-        import ray
-
-        staged = self.__dict__.setdefault("_server_checkpoint_writes", {})
-        previous = staged.pop(checkpoint_kind, None)
-        if previous is not None:
-            previous[1].cleanup()
-        local = tempfile.TemporaryDirectory(prefix="twinkle-checkpoint-", dir="/tmp")
-        try:
-            os.mkdir(os.path.join(local.name, name))
-            self.save(name, local.name, **kwargs)
-            staged[checkpoint_kind] = (stage_id, local)
-            return [(ray.get_runtime_context().get_node_id(), local.name)]
-        except BaseException:
-            local.cleanup()
-            raise
-
-    @remote_function(dispatch="all", sync=True, lazy_collect=False)
-    def discard_staged_checkpoint(self, checkpoint_kind: str, stage_id: str):
-        """Release this rank's snapshot after a failed staged save."""
-        staged = self.__dict__.get("_server_checkpoint_writes", {})
-        snapshot = staged.get(checkpoint_kind)
-        if snapshot is not None and snapshot[0] == stage_id:
-            snapshot[1].cleanup()
-            del staged[checkpoint_kind]
 
     @remote_function(dispatch="all", collect="flatten", sync=True, lazy_collect=False, timeout=3600)
     def prefetch_server_checkpoint(self, checkpoint_dir: str, restore_id: str):
@@ -76,47 +48,8 @@ class RankCheckpointMixin:
             self._server_checkpoint_read = None
 
 
-def _copy_checkpoint(local_root: str, name: str, shared_dir: str) -> None:
-    """Run on the source rank's Ray node, without touching any model state."""
-    source = Path(local_root) / name
-    target = Path(shared_dir) / name
-    try:
-        for root, _, filenames in os.walk(source, onerror=_raise):
-            directory = target / Path(root).relative_to(source)
-            directory.mkdir(exist_ok=True)
-            for filename in filenames:
-                with (Path(root) / filename).open("rb") as src, (directory / filename).open("xb") as dst:
-                    shutil.copyfileobj(src, dst, length=4 * 1024 * 1024)
-                    dst.flush()
-                    os.fsync(dst.fileno())
-    finally:
-        shutil.rmtree(local_root)
-
-
 def _raise(error: OSError) -> None:
     raise error
-
-
-@lru_cache(maxsize=2)
-def _remote_transfer(function):
-    import ray
-
-    return ray.remote(num_cpus=0, max_retries=0)(function)
-
-
-def _on_rank_node(function, node_id, *args):
-    from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
-
-    return (
-        _remote_transfer(function)
-        .options(scheduling_strategy=NodeAffinitySchedulingStrategy(node_id, soft=False))
-        .remote(*args)
-    )
-
-
-def copy_rank_checkpoints(ranks, *, name: str, shared_dir: str):
-    for node_id, local_root in ranks:
-        yield _on_rank_node(_copy_checkpoint, node_id, local_root, name, shared_dir)
 
 
 def _prefetch_checkpoint(shared_dir, ranks, optimizer_pattern, load_optimizer):
@@ -148,9 +81,19 @@ def _prefetch_checkpoint(shared_dir, ranks, optimizer_pattern, load_optimizer):
         raise
 
 
+@lru_cache(maxsize=1)
+def _remote_prefetch():
+    import ray
+
+    return ray.remote(num_cpus=0, max_retries=0)(_prefetch_checkpoint)
+
+
 def prefetch_checkpoints(ranks, *, shared_dir: str, load_optimizer: bool):
+    from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
+
     by_node = defaultdict(list)
     for node_id, directory, pattern, private_files in ranks:
         by_node[node_id, pattern].append((directory, private_files))
     for (node_id, pattern), destinations in by_node.items():
-        yield _on_rank_node(_prefetch_checkpoint, node_id, shared_dir, destinations, pattern, load_optimizer)
+        task = _remote_prefetch().options(scheduling_strategy=NodeAffinitySchedulingStrategy(node_id, soft=False))
+        yield task.remote(shared_dir, destinations, pattern, load_optimizer)
