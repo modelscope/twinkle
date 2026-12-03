@@ -64,6 +64,8 @@ reports = Evaluator(
 
 ## 能力边界
 
-以下情况在评测前报 `UnsupportedCapabilityError`，不会静默近似或忽略：流式；多模态 content（只支持 `text` 与 `reasoning` 两种 part）；显式写了适配器不支持的 generation 字段（sampler 路径只支持 `max_tokens`、`seed`、`stop_seqs`、`temperature`、`top_k`、`top_p`、`repetition_penalty`、`n`、`logprobs`、`top_logprobs`）；带工具的评测要求 `generation_config.n == 1`，sampler 路径的 `tool_choice` 只接受 `'auto'` / `'none'`。
+content part 支持 `text`、`reasoning`、`image`、`video`、`audio`：API 路径把三种媒体透传给 OpenAI 兼容服务（音频接受 WAV 与 MP3，裸 Base64 自动包装为 data URI）；sampler 路径的 `image`/`video` 取决于 `template.media_types` 是否支持，`audio` 一律不支持。视频只接受整段，指定 `start`、`end`、`fps` 报错；同一条 user 消息不能混合 `reasoning` 与媒体。
+
+以下情况在评测前报 `UnsupportedCapabilityError`，不会静默近似或忽略：流式；不支持的 content part 类型；显式写了适配器不支持的 generation 字段（sampler 路径只支持 `max_tokens`、`seed`、`stop_seqs`、`temperature`、`top_k`、`top_p`、`repetition_penalty`、`n`、`logprobs`、`top_logprobs`）；带工具的评测要求 `generation_config.n == 1`，sampler 路径的 `tool_choice` 只接受 `'auto'` / `'none'`。
 
 `BackendContractError`（`RuntimeError` 子类）表示 sampler 或 API 返回了不合约的值：空 choices、`tool_calls` 不是序列、arguments 不是 JSON 对象等。
