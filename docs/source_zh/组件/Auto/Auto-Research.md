@@ -81,8 +81,7 @@ Auto 的核心是一个 **LLM 驱动的工具调用代理**（`AgentLoop`），�
 **监控与分析：**
 - *"训练进展如何？"*
 - *"显示 reward 相关的指标"*
-- *"放大到 step 100-200"*
-- *"重置图表视图"*
+- *"最近的 loss 趋势怎么样？"*
 
 **搜索：**
 - *"搜索数学数据集"*
@@ -90,7 +89,7 @@ Auto 的核心是一个 **LLM 驱动的工具调用代理**（`AgentLoop`），�
 
 ### 可用工具
 
-代理内置 13 个工具：
+代理内置 14 个工具（`twinkle_client.auto.agent.tool_schemas.TOOL_SCHEMAS`）：
 
 | 工具 | 说明 |
 |------|------|
@@ -107,8 +106,6 @@ Auto 的核心是一个 **LLM 驱动的工具调用代理**（`AgentLoop`），�
 | `list_supported_models` | 查询服务器支持的模型 |
 | `search_datasets` | 在 ModelScope 搜索数据集 |
 | `search_models` | 在 ModelScope 搜索模型 |
-| `zoom_metrics` | 调整指标图表视图范围 |
-| `select_metrics` | 选择显示哪些指标（最多 4 个） |
 | `get_cluster_info` | 获取 GPU/集群资源信息 |
 
 ### 服务器启动

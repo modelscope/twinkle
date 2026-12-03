@@ -4,7 +4,7 @@
 多轮工具调用。如果进程在这些 query 完成前退出，只恢复模型参数和 dataloader 游标会丢失
 已经消费的 prompt。
 
-本方案让 `StreamingDriver` 进入模型 checkpoint 的 `component_states`，只保存原始 query
+本方案让 [StreamingDriver](StreamingDriver.md) 进入模型 checkpoint 的 `component_states`，只保存原始 query
 和调度游标。它不复用 Env 快照，也不保存半条 trajectory、工具结果或 turn journal。
 
 ## 设计边界

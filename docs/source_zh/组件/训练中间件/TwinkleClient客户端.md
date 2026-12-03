@@ -5,21 +5,29 @@
 ## 初始化
 
 ```python
-from twinkle_client.manager import TwinkleClient
+from twinkle_client import init_twinkle_client
 
-client = TwinkleClient(
-    base_url='http://localhost:8000',   # 或 TWINKLE_SERVER_URL 环境变量
-    api_key='your-api-key',             # 或 TWINKLE_SERVER_TOKEN 环境变量
+client = init_twinkle_client(
+    base_url='http://localhost:8000',   # 不传读 TWINKLE_SERVER_URL
+    api_key='your-api-key',             # 不传读 TWINKLE_SERVER_TOKEN
     route_prefix='/twinkle',            # API 路由前缀
     session_heartbeat_interval=10,      # 心跳间隔（秒）
     session_metadata={'user': 'alice'}, # 可选的会话元数据
 )
 ```
 
-初始化时客户端会：
-1. 将 `base_url` 和 `api_key` 设置到共享上下文（所有客户端对象自动使用）
-2. 创建服务端会话
-3. 启动后台心跳线程保持会话活跃
+`init_twinkle_client` 调用 `TwinkleClient.connect(...)`：把 `base_url` 与 `api_key` 写入共享上下文（之后创建的客户端对象自动使用），向服务端 `create_session` 创建会话并把 `session_id` 绑定到上下文，后续请求在 `X-Twinkle-Session-Id` 头里携带它；最后启动后台线程，每 `session_heartbeat_interval` 秒 touch 一次会话。`TwinkleClient` 的构造函数只接收已连接的 `transport`，需要自定义连接过程时再直接使用。
+
+## 组件工厂
+
+客户端上的工厂方法把 `transport` 显式注入组件，使组件绑定到该客户端而不是共享上下文：
+
+```python
+model = client.model('Qwen/Qwen3.5-4B')                       # MultiLoraTransformersModel
+sampler = client.sampler('Qwen/Qwen3.5-4B')                   # vLLMSampler，构造即向服务端发创建请求
+dataset = client.dataset('LazyDataset', rows)                # 第一个参数是 twinkle_client.dataset 中的类名或类
+dataloader = client.dataloader(dataset, batch_size=4)
+```
 
 ## 健康检查
 

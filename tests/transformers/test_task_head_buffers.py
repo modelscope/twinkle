@@ -21,29 +21,29 @@ def _write(tensor, value):
 
 
 def test_released_head_restores_nonpersistent_calibration():
-    slots, host = MultiLoraTaskHeadSlots(2), nn.Module()
-    slots.build(host, _head)
-    slots.bind('a', host)
-    slots.bind('b', host)
+    slots, host = MultiLoraTaskHeadSlots(2, decision_loader=('family', 'Loader')), nn.Module()
+    slots.build(host, {'decision': _head})
+    slots.bind('a', host, 'decision')
+    slots.bind('b', host, 'decision')
     a, b = host.task_heads['a'], host.task_heads['b']
     temperature = a.temperature
     a.temperature.fill_(9)
     slots.release('a', host, _write)
-    slots.bind('c', host)
+    slots.bind('c', host, 'decision')
     assert host.task_heads['c'].temperature is temperature
     torch.testing.assert_close(temperature, torch.tensor([1., 2.]))
     torch.testing.assert_close(b.temperature, torch.tensor([1., 2.]))
 
 
 def test_calibrated_checkpoint_moves_to_another_slot():
-    slots, host = MultiLoraTaskHeadSlots(2), nn.Module()
-    slots.build(host, _head)
-    slots.bind('a', host)
+    slots, host = MultiLoraTaskHeadSlots(2, decision_loader=('family', 'Loader')), nn.Module()
+    slots.build(host, {'decision': _head})
+    slots.bind('a', host, 'decision')
     host.task_heads['a'].temperature.fill_(7)
     saved = slots.export_state('a', host, lambda tensor: tensor)
     slots.release('a', host, _write)
-    slots.bind('b', host)
-    slots.bind('a', host)
+    slots.bind('b', host, 'decision')
+    slots.bind('a', host, 'decision')
     assert slots.bindings['a'] == 1
     slots.import_state('a', host, saved, _write)
     torch.testing.assert_close(host.task_heads['a'].temperature, torch.full((2,), 7.))
@@ -64,9 +64,9 @@ def test_single_head_checkpoint_restores_calibration(tmp_path):
 
 
 def test_bad_buffer_shape_rejected_before_any_tensor_changes():
-    slots, host = MultiLoraTaskHeadSlots(1), nn.Module()
-    slots.build(host, _head)
-    slots.bind('a', host)
+    slots, host = MultiLoraTaskHeadSlots(1, decision_loader=('family', 'Loader')), nn.Module()
+    slots.build(host, {'decision': _head})
+    slots.bind('a', host, 'decision')
     head = host.task_heads['a']
     before = head.weight.detach().clone()
     state = slots.export_state('a', host, lambda tensor: tensor)
@@ -75,6 +75,82 @@ def test_bad_buffer_shape_rejected_before_any_tensor_changes():
     with pytest.raises(ValueError, match='shape'):
         slots.import_state('a', host, state, _write)
     torch.testing.assert_close(head.weight, before)
+
+
+@pytest.mark.parametrize('capacity', [0, -1, 2.0, True])
+def test_label_capacity_must_be_a_positive_integer(capacity):
+    with pytest.raises(ValueError, match='max_num_labels'):
+        MultiLoraTaskHeadSlots(2, max_num_labels=capacity)
+
+
+def test_slotless_rank_validates_a_standard_tenant_like_the_slot_owner():
+    # A non-last-PP megatron stage never calls build(): its bind must still accept or reject
+    # a tenant exactly as the last stage does, or the ranks bind different tenants.
+    slots, host = MultiLoraTaskHeadSlots(2, max_num_labels=4), nn.Module()
+    slots.bind('a', host, 'seq_cls', num_labels=3)
+    assert slots.bindings == {'a': 0} and slots.tenant_labels == {'a': 3}
+    assert slots.head_of('a', host) is None
+    with pytest.raises(ValueError, match=r'num_labels in \[1, 4\]'):
+        slots.bind('b', host, 'reranker', num_labels=5)
+    with pytest.raises(ValueError, match='num_labels'):
+        slots.bind('b', host, 'seq_cls')  # seq_cls has no task default
+    assert 'b' not in slots.bindings
+
+
+class _RowShardParameter(nn.Parameter):
+    """A full-shaped parameter whose ``to_local`` view is its first two rows -- the local
+    view a row-sharded (native FSDP) parameter exposes on a rank."""
+
+    def to_local(self):
+        return self[:2]
+
+
+def test_cut_file_lands_on_full_rows_even_when_rows_match_the_local_shard():
+    # Standard head at capacity 4, tenant 2, row-sharded so the local view also has 2 rows.
+    # A 2-row checkpoint file is a CUT (full-shape write over the initial weights), never a
+    # local-shard write that would leave rows 2:3 holding trained garbage. The wrap-time
+    # refresh is what stores FULL values for such a parameter.
+    from twinkle.module.head import SeqClsHead
+
+    slots, host = MultiLoraTaskHeadSlots(1, max_num_labels=4), nn.Module()
+    slots.build(host, {'seq_cls': lambda: SeqClsHead(2, 4)})
+    head = host.task_head_slot_0['seq_cls']
+    for name, parameter in list(head.named_parameters()):
+        parent, _, leaf = name.rpartition('.')
+        setattr(head.get_submodule(parent) if parent else head, leaf, _RowShardParameter(parameter.detach()))
+    initial = {name: parameter.detach().clone() for name, parameter in head.named_parameters()}
+    assert all(saved.shape == value.shape for saved, value in
+               zip(slots._initial_weights[0].values(), initial.values()))
+    slots.bind('a', host, 'reranker', num_labels=2)
+    assert host.task_heads['a'].num_labels == 2
+    trained = {name: torch.full_like(value[:2], 7.) for name, value in initial.items()}
+    slots.import_state('a', host, {f'task_head.{name}': value for name, value in trained.items()},
+                       lambda tensor, value: tensor.copy_(value))
+    for name, parameter in head.named_parameters():
+        torch.testing.assert_close(parameter[:2], trained[name])
+        torch.testing.assert_close(parameter[2:], initial[name][2:])
+    # A file whose row count is neither the cut nor the full shape is a shape mismatch
+    # (every tensor must be present, or the key check fires first).
+    bad = {f'task_head.{name}': value.clone() for name, value in trained.items()}
+    bad['task_head.classifier.weight'] = torch.zeros(3, 2)
+    with pytest.raises(ValueError, match='shape mismatch'):
+        slots.import_state('a', host, bad, lambda tensor, value: None)
+    # The export side cuts to the same rows, so save -> load is a stable roundtrip.
+    exported = slots.export_state('a', host, lambda tensor: tensor)
+    assert all(value.shape[0] == 2 for value in exported.values())
+
+
+def test_checkpoint_names_strip_the_physical_slot_prefix():
+    slots, host = MultiLoraTaskHeadSlots(2), nn.Module()
+    slots.bind('a', host, 'seq_cls', num_labels=3)
+    prefix = slots.leaf_prefix('a')
+    assert prefix == 'task_head_slot_0.seq_cls.'
+    name = f'{prefix}classifier.weight'
+    assert f'task_head.{name[len(prefix):]}' == 'task_head.classifier.weight'
+    # The megatron optimizer filter must match the same prefix and nothing of another slot.
+    pattern = slots.optimizer_pattern('a')
+    assert pattern.search(name) and not pattern.search('task_head_slot_1.seq_cls.classifier.weight')
+    assert slots.leaf_prefix('headless') is None and slots.optimizer_pattern('headless') is None
 
 
 @pytest.fixture(params=[False, True], ids=['plain', 'sharded'])

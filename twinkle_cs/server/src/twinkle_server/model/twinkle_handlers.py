@@ -35,6 +35,28 @@ from .checkpoint import restore_checkpoint_weights, save_checkpoint_weights
 logger = get_logger()
 
 
+#: Keys ``InputProcessor.to_tensor`` tensorizes unconditionally, so they keep riding tensors here.
+_TENSOR_LIST_KEYS = ('position_ids', 'completion_mask', 'mm_token_type_ids', 'routed_experts')
+
+
+def tensorize_flat_lists(inputs: dict) -> None:
+    """Tensorize one backend input record's FLAT numeric lists, in place.
+
+    Mirrors the local contract in ``twinkle/processor/base.py:217``: the generic rule fires only
+    when ``value[0]`` is itself a scalar. Drilling THROUGH nesting (the previous ``first_element``)
+    also caught multi-doc rows -- a reranker row carries one token list per positive/negative and
+    those lengths differ -- so ``torch.tensor`` got a ragged nested list and raised
+    ``expected sequence of length 26 at dim 1 (got 27)``. Those rows must stay lists so the
+    processor's per-candidate flatten can split them, exactly as they do locally.
+    """
+    for key in inputs:
+        value = inputs[key]
+        if not isinstance(value, list) or not value:
+            continue
+        if isinstance(value[0], (int, float)) or key in _TENSOR_LIST_KEYS:
+            inputs[key] = torch.tensor(value)
+
+
 def _dp_metrics(self, body):
     """Scheduling metrics for inline data-parallel endpoints (forward / forward_backward)."""
     return input_metrics(self, body, data_parallel=True)
@@ -178,18 +200,9 @@ def _register_model_twinkle_routes(app: FastAPI, self_fn: Callable[[], ModelMana
 
         async def _call(self, body, adapter_name, token):
 
-            def first_element(data):
-                while isinstance(data, list):
-                    if len(data) == 0:
-                        return None
-                    data = data[0]
-                return data
-
             all_inputs = to_backend_inputs(body.inputs)
             for inputs in all_inputs:
-                for key in inputs:
-                    if isinstance(inputs[key], list) and isinstance(first_element(inputs[key]), (int, float)):
-                        inputs[key] = torch.tensor(inputs[key])
+                tensorize_flat_lists(inputs)
             kwargs = backend_kwargs(body)
             has_teacher_topk = 'teacher_topk_indices' in kwargs or 'teacher_topk_logprobs' in kwargs
             teacher_logits = kwargs.get('teacher_logits')

@@ -5,4 +5,6 @@
 
    Sampler.md
    vLLMSampler.md
+   SGLangSampler.md
+   TransformersSampler.md
    TorchSampler.md

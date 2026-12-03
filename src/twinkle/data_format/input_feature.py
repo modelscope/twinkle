@@ -23,7 +23,8 @@ class InputFeature(TypedDict, total=False):
         completion_mask: Boolean array used in RL algorithms, indicate which tokens need to calculate loss.
         loss_scale: Optional per-token loss weights.
         channel: Optional sample group used for per-channel loss metrics.
-        length: The length of input_ids.
+        length: The length of input_ids -- one int per document when input_ids is 2-D (a multi-document
+            reranker row), mirroring InputType's own list-of-lists shape.
 
     Multimodal model tensors use model-specific numerical fields such as pixel_values and input_features.
     """
@@ -35,5 +36,5 @@ class InputFeature(TypedDict, total=False):
     completion_mask: InputType
     loss_scale: InputType
     channel: Any
-    length: int
+    length: Union[int, List[int]]
     routed_experts: InputType

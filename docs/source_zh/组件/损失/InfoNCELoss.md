@@ -38,10 +38,12 @@ labels:     [ 1,  0,    0,    0,  1,  0,    0,    0, ...]
 | `fake_neg_margin` | float | 0.1 | 假负样本遮蔽阈值 |
 | `include_qq` | bool | False | 添加 query-query 相似度块 |
 | `include_dd` | bool | False | 添加 doc-doc 相似度块 |
+| `process_group` | group | None | all-gather 用的进程组，`None` 用默认组 |
+| `mrl_dims` | dict | None | Matryoshka 多前缀训练，`{维度: 权重}`，见[嵌入损失变体](嵌入损失变体.md) |
 
 ## 跨 Rank 聚合
 
-当 `use_batch=True` 且分布式训练激活时，嵌入会从所有 DP rank 聚合以最大化批内负样本多样性。仅本地分片保留梯度。
+当 `use_batch=True` 且分布式训练激活时，嵌入会从所有 DP rank 聚合以最大化批内负样本多样性。仅本地分片保留梯度。负样本池覆盖当前 microbatch 及其 DP peers，不含梯度累积窗口内的其他 microbatch。
 
 ## 相似度块
 
@@ -59,10 +61,10 @@ from twinkle.metric import EmbeddingMetric
 
 # 配置 Embedding 模型
 model.set_loss(InfonceLoss(temperature=0.05, use_batch=True, include_qq=True))
-model.set_metric(EmbeddingMetric(device_mesh=mesh, process_group=pg))
+model.add_metric(EmbeddingMetric)
 
 # 训练循环
 for batch in dataloader:
-    model.forward_backward(batch)
+    model.forward_backward(inputs=batch)
     model.clip_grad_and_step()
 ```

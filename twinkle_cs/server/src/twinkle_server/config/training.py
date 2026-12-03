@@ -133,6 +133,10 @@ class LoraArguments(BaseModel):
     max_loras: int = Field(default=5, gt=0, strict=True)
     max_r: int = Field(default=32, gt=0, strict=True)
     target_modules: str | list[str] = "all-linear"
+    # Label capacity of the pre-allocated classification head on every multi-LoRA slot. A
+    # tenant uses its first ``num_labels`` rows; a tenant with more labels than this is
+    # refused at bind time (raise the capacity and redeploy to serve it).
+    max_num_labels: int = Field(default=100, gt=0, strict=True)
     hybrid: SpectralHybridArgs | None = None
 
 

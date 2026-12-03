@@ -1,0 +1,88 @@
+
+# StreamingDriver
+
+`StreamingDriver` 让采样与训练重叠：后台线程持续把 prompt 行提交给 `MultiTurnRollout`、推进一步、给完成的 episode 打分，整组就绪后按 `batch_size` 凑成一批交给训练循环；训练一批时其余 episode 继续在途。
+
+```python
+from twinkle_agentic.async_rl import StreamingDriver
+
+driver = StreamingDriver(
+    dataloader, rollout,
+    batch_size=64, num_generations=8,
+    max_staleness=1, sync_interval=1, checkpoint_manager=ckpt_manager,
+    orms=[acc_reward], orm_names=['acc'],
+)
+for rows, facts in driver:
+    ...                                  # 训练一批；rows 是轨迹，facts 是与 rows 对齐的轻量信息
+    ckpt_manager.sync_weights()          # 新策略版本
+driver.close()
+```
+
+## 构造参数
+
+| 参数 | 含义 |
+|---|---|
+| `dataloader` | 产出 prompt 行批次的可迭代对象，读 `num_epochs` 遍 |
+| `rollout` | `MultiTurnRollout`，driver 调它的 `step` 推进 episode |
+| `batch_size` | 每批行数，须是 `num_generations` 的整数倍 |
+| `num_generations` | 每个 prompt 行的 episode 数（一个组） |
+| `num_epochs` | 遍数，小数也读完整一遍 |
+| `max_steps` | 交付多少批后停止；`None` 直到数据耗尽 |
+| `max_staleness` | 交付的组最多落后当前策略多少个版本 |
+| `sync_interval` | 两次权重同步之间训练的批数 |
+| `checkpoint_manager` | `version()` 即策略版本；不传时版本按交付批数除以 `sync_interval` 计，只用于控制准入，不丢弃 |
+| `orms` / `orm_names` | 结果打分器 `scorer([traj]) -> [score]`，每个完成的 episode 调用一次；`orm_names` 是 `facts['scores'][i]['rewards']['orm']` 里的键名，不传按位置命名 `orm_0`、`orm_1` |
+| `prms` / `prm_names` | 过程打分器，在每个关闭的 segment 上对当前轨迹调用；结果在 `facts['scores'][i]['prm_segments']` |
+| `prm_segment` | `prm_segment(sample, traj) -> bool`，刚结束的 step 是否关闭一个 PRM segment；默认每步都关闭，最后一步总是关闭 |
+| `on_step` | `on_step(sample, prm_scores) -> bool`，拿到 segment 分数后调用，返回 `False` 停止该 episode（按失败丢弃）；需要传 `prms` |
+| `on_sample` | `on_sample(sample) -> Optional[bool]`，每个已打分的 episode 调用，返回 `False` 丢弃 |
+| `on_group` | `on_group(row, samples, attempt) -> list[traj]`，每个完整的组调用一次，见下文 |
+| `max_group_regenerations` | 一个组允许被替换（`on_group` 或补齐缺失成员）的次数，用尽后按原样接受，不完整则丢弃 |
+| `cluster_adapter` | `ClusterAdapter`，见 [ClusterAdapter](ClusterAdapter.md) |
+| `max_no_slot_wait` | 一个成员因环境池满而重试的墙钟上限（秒），默认 1800；超过后整组丢弃 |
+
+## 迭代
+
+一个 driver 只能迭代一次，每次产出 `(rows, facts)`：
+
+- `rows`：轨迹，原样传递（Ray 下是引用），driver 不打开它。`segment_policy='collect'` 下一个 episode 可以是多行。
+- `facts`：按行对齐的轻量字段：`num_rows`、`episode_ids`、`prompt_lengths`、`response_lengths`、`response_length_min` / `_max` / `_sum`、`policy_versions`、`truncated`、`num_truncated`、`turns`、`version_spans`、`scores`。`scores[i]` 的 `rewards.orm` 是 `{orm名: float 或 None}`，带基线时还有 `rewards.baseline`，有 PRM 时还有 `prm_segments = {'end_turns': [...], 'scores': {prm名: [...]}}`。judge 没给出结果记 `None`，不是 0。rollout 写在轨迹上的 `rewards.env` / `rewards.check` 不进入 `facts`。
+
+每次拉取确认上一批已被训练循环取走；训练一批时其余 episode 继续在途。有 `checkpoint_manager` 时，交付前按成员淘汰落后超过 `max_staleness` 个版本的 episode，并只补做这些槽位。
+
+### 组的生命周期
+
+1. 准入：`_live`（已准入未淘汰的成员数）不超过 `(max_staleness + 1) * sync_interval * batch_size` 时，从 dataloader 取下一行，为它提交 `num_generations` 个 episode。
+2. 推进：后台线程对每个 episode 调 `rollout.step`；episode 结束后调 `orms` 打分，`on_sample` 返回 `False` 则丢弃。
+3. 结算：组内没有未完成的成员时：有丢失成员且 `attempt < max_group_regenerations` 则只补做丢失的槽位（`regenerated` 计数）；否则 `on_group` 决定是否替换；最后进入就绪队列（`_accept`）。
+4. 交付：凑够 `batch_size` 行后交给训练循环。
+
+`on_group` 返回空列表接受该组；返回非基线轨迹（须恰好 `num_generations` 条，`user_data.sampling_params` 覆盖采样）且 `attempt < max_group_regenerations` 时用它替换整组重新采样，替换后的组再次经过 `on_group`；返回 `user_data.role='baseline'` 的轨迹时先运行基线，基线打分后写入各成员 `RolloutStatus.baseline`，再接受该组。只返回基线时不再允许替换。
+
+### 环境池满
+
+`rollout.step` 返回无空闲 session 时，该成员按 0.5 s 起步、上限 15 s 的指数退避加抖动重试，不消耗 `max_group_regenerations`；超过 `max_no_slot_wait` 整组丢弃（`no_slot_dropped`）。
+
+### 停止条件
+
+- `max_steps` 批已交付，或数据耗尽且无在途 episode：迭代结束。
+- 连续 32 个 episode 失败，或最近 256 个 episode 中失败超过一半：后台线程抛错，下一次拉取时抛出。
+- `close(timeout=30)`：停止在途 episode、关闭 rollout，返回最终 `stats()`；超时抛 `TimeoutError`，某些 episode 关闭失败抛 `BaseExceptionGroup`。再次调用 `close` 可确认收敛。
+
+## 交接容量与权重发布
+
+driver 负责准入、版本记账和已完成记录的交接；optimizer batch 大小与发布时机由训练配方决定，配方在自己的循环里请求发布（`checkpoint_manager.sync_weights()`）。driver 不传输权重，只读 `version()` 判断新鲜度。
+
+在途容量由准入上界决定：`(max_staleness + 1) * sync_interval * batch_size` 行。每次交接恰好 `batch_size` 行（`num_generations` 的整数倍），完整且已打分的组保持连续，未完成或等待评分的组留在缓冲区。容量与交接大小没有各自的旋钮：要预留下一批生成工作就调 `max_staleness` / `sync_interval`，要改变每次交接的行数就调 `batch_size`。数据耗尽、无在途 episode 且无待结算组时迭代结束，不足一批的剩余行不交付。容量和交接大小都不放宽版本校验，交付前仍按 `max_staleness` 淘汰落后成员。
+
+存在活跃 partial rollout 时，原地发布必须先暂停生成，完成权重同步后再恢复：`CheckpointEngineManager.sync_weights()` 传输前调 `sampler.pause_generation()`，并在 `finally` 中 `resume_generation()`。`pause_generation` 优先用引擎自带的暂停把在途请求冻结在原地，其次用引擎的 wait 模式，两者都不支持时用门控挡住新的 `sample` 调用并等待在途请求结束。增量同步路径由 `begin_delta_sync` / `publish_delta_sampler` 持有同一对操作；传输失败走 `fail_delta_sampler`，标记 sampler 不可用并中止在途请求，必须重启整个训练/rollout 作业才能重新 seed。暂停或传输失败都向上传播，不会无条件恢复生成。
+
+`abort_all_inflight()` 只中断当前在途请求，不暂停采样器，新的提交照常受理，因此不能单独作为安全发布屏障。暂停、恢复、中断都声明为 `@remote_function(dispatch='all', collect='none', lazy_collect=False)`，对每个副本下发且不回收结果，因此不会被某次生成的结果收集挡住。`ClusterAdapter` 只做副本再平衡与设备借还（`adjust` / `lend` / `reclaim`），发布事务仍由配方和 checkpoint manager 负责。
+
+## stats
+
+`stats()` 返回运行计数：`admitted`、`dropped_stale`、`dropped_sample`、`dropped_group`、`episode_errors`、`stopped`、`regenerated`、`no_slot`、`no_slot_dropped`、`resumed_queries`，以及 `version`、`handed`、`inflight`、`live`、`ready_rows`、`train_idle_ratio`（上一批等待时间里采样侧造成的占比）。
+
+## checkpoint
+
+`state_dict(trained_rows)` / `load_state_dict(state)` 保存并恢复原始 query、dataloader 游标与已交付未确认的批次，见 [Agentic RL 训练恢复](DurableRolloutResume.md)。

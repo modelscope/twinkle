@@ -46,6 +46,7 @@ def test_weights_only_load_refreshes_target_master_params_and_preserves_adam_sta
     bridge = SimpleNamespace(
         load_weights=load_weights, _convert_post_process=lambda *args: None, _peft_format=False,
         hf_score_key='score.weight', config=SimpleNamespace(task_type='causal_lm'))
+    # Exercise the real optimizer refresh on the model class without starting a Megatron runtime.
     wrapper = object.__new__(model_class)
     torch.nn.Module.__init__(wrapper)
     wrapper.model = [parameter]

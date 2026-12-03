@@ -651,6 +651,7 @@ def _install_handle_pickle(cls) -> None:
         state = self.__dict__.copy()
         state.pop('_pending_lock', None)
         state.pop('_pending_refs', None)
+        state.pop('_pending_deferred', None)
         return state
 
     def __setstate__(self, state):
@@ -660,8 +661,14 @@ def _install_handle_pickle(cls) -> None:
     cls.__setstate__ = __setstate__
 
 
-def _track_unread(handle, refs, lazy) -> None:
-    """Remember a non-sync call's references until the caller reads its handle."""
+def _track_unread(handle, refs, lazy, *, deferred: bool = False) -> None:
+    """Remember a non-sync call's references until the caller reads its handle.
+
+    ``deferred`` marks the references of an ``offload_blocking`` call. Its body is allowed to block
+    for as long as the caller keeps working (a weight receive waits on the sender), so the next call
+    on the handle must not wait for it; such references are kept apart and only checked for a
+    failure that already happened (see ``_raise_pending_failures``).
+    """
     import ray
 
     refs = [ref for ref in refs if isinstance(ref, ray.ObjectRef)]
@@ -670,13 +677,16 @@ def _track_unread(handle, refs, lazy) -> None:
     if getattr(handle, '_pending_lock', None) is None:
         handle._pending_lock = threading.Lock()
         handle._pending_refs = []
+        handle._pending_deferred = []
     lock, watched = handle._pending_lock, frozenset(refs)
+    name = '_pending_deferred' if deferred else '_pending_refs'
     with lock:
-        handle._pending_refs.extend(refs)
+        getattr(handle, name).extend(refs)
 
     def _read() -> None:
         with lock:
-            handle._pending_refs = [ref for ref in handle._pending_refs if ref not in watched]
+            tracked = getattr(handle, name)
+            tracked[:] = [ref for ref in tracked if ref not in watched]
 
     lazy._on_read = _read
 
@@ -709,10 +719,17 @@ def _raise_pending_failures(handle) -> None:
     the S06 unread leg: driver in ``ray.wait``, rank 0 in ``backward``, rank 1 idle after raising.
     Collecting each reference as it settles raises the worker's exception at that point, while a
     clean call still settles every unread reference before the next one is submitted.
+
+    The references of an ``offload_blocking`` call are the exception and are never waited for here.
+    That flag declares a body which may block for as long as the caller keeps driving other work
+    (the weight receive that waits on the sender), and its point is to keep the ACTOR free for the
+    next call; blocking the driver on it would move the same stall from the actor to the driver
+    (defect88). Only the ones that already finished are collected, so a failed receive still raises
+    here; one still running stays on the handle for the next call.
     """
     import ray
 
-    if not getattr(handle, '_pending_refs', None):
+    if not getattr(handle, '_pending_refs', None) and not getattr(handle, '_pending_deferred', None):
         return
     # Take the list under the lock and wait outside it: the wait is unbounded and the handle's
     # other readers (``_track_unread`` from another thread) must not queue behind it. What they
@@ -731,6 +748,19 @@ def _raise_pending_failures(handle) -> None:
     finally:
         with handle._pending_lock:
             handle._pending_refs[:0] = pending
+    deferred = list(getattr(handle, '_pending_deferred', None) or [])
+    if not deferred:
+        return
+    ready, running = ray.wait(deferred, num_returns=len(deferred), timeout=0, fetch_local=False)
+    try:
+        for ref in ready:
+            ray.get(ref)
+    finally:
+        # Every ready reference leaves the ledger, whether it was collected or the one before it
+        # raised: a failed one has been reported and must not raise again at every later call.
+        if ready:
+            with handle._pending_lock:
+                handle._pending_deferred[:] = [ref for ref in handle._pending_deferred if ref in running]
 
 
 def _stash_value(value: Any) -> Any:
@@ -1026,7 +1056,7 @@ def remote_function(dispatch: Union[Literal['slice', 'all', 'slice_dp'], Callabl
             _local_lazy_collect = infra._lazy_collect if lazy_collect is None else lazy_collect
             if _local_lazy_collect:
                 if not sync:
-                    _track_unread(self, result, result_func)
+                    _track_unread(self, result, result_func, deferred=offload_blocking)
                 return result_func
             return result_func()
 

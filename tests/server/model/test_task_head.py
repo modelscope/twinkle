@@ -218,6 +218,33 @@ def test_transformers_decision_uses_loader_architecture(monkeypatch, mode):
         assert received['task_head_loader'] == ('family', 'Loader')
 
 
+@pytest.mark.parametrize('is_wrapper', [False, True])
+def test_lora_mode_plain_model_class_drops_wrapper_ctor_kwargs(monkeypatch, is_wrapper):
+    # LoRA + an explicit model_cls: the MultiLora wrappers take max_loras & co, a plain class does
+    # not and would forward them into HF from_pretrained.
+    from twinkle_server.model import app
+
+    class Plain:
+
+        def __init__(self, model_id):
+            self.kwargs = {'model_id': model_id}
+
+    class Wrapper:
+
+        def __init__(self, model_id, max_loras=5, **kwargs):
+            self.kwargs = {'model_id': model_id, 'max_loras': max_loras, **kwargs}
+
+    base = Wrapper if is_wrapper else Plain
+    monkeypatch.setattr(app, '_resolve_model_cls', lambda spec: base)
+    monkeypatch.setattr(app, '_make_model_class', lambda cls: cls)
+    built = app._make_transformers_model({
+        'model_id': 'backbone', 'train_mode': 'lora', 'model_cls': 'pkg:Cls', 'max_loras': 4, 'max_r': 8
+    })
+    assert type(built) is base
+    expected = {'model_id': 'backbone', 'max_loras': 4, 'max_r': 8} if is_wrapper else {'model_id': 'backbone'}
+    assert built.kwargs == expected
+
+
 @pytest.mark.parametrize('model_cls', [None, 'swift.dev.model.sentence_transformer_model:SentenceTransformerModel'])
 def test_native_st_guard_uses_resolved_directory(tmp_path, monkeypatch, model_cls):
     from transformers import AutoConfig
