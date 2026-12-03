@@ -1,21 +1,43 @@
+import importlib.util
+import os
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 import warnings
 from importlib import import_module
-from transformers.utils.import_utils import is_causal_conv1d_available, is_flash_linear_attention_available
+from transformers.utils.import_utils import is_causal_conv1d_available
 from typing import Any, Optional, Tuple
 
 from twinkle.model.transformers.strategy.sequence_parallel.utils import (
     get_packed_cu_seqlens_from_sequence_parallel_context, head_to_seq_shard, seq_to_head_shard)
 from twinkle.patch import Patch
 
-if is_flash_linear_attention_available():
+# transformers' ``is_flash_linear_attention_available`` only whitelists cuda/xpu/mlu, so on
+# Ascend NPU it reports False even when fla imports cleanly and its triton kernels run.
+# Probe the actual operator imports instead -- the same import-as-probe semantics the
+# kernel/ops/fla chain established (twinkle/kernel/ops/fla/npu.py): any failure (fla
+# missing, too old to ship these operators -- which also subsumes transformers'
+# fla>=0.2.2 version gate -- or a broken triton backend) degrades to the torch
+# implementations instead of crashing the import. Do NOT consult
+# ``is_flash_linear_attention_available`` here: twinkle.kernel.ops.fla.npu flips the
+# transformers flag only at model-init time, after this module has already bound its
+# copy of the function object, so the answer would be permanently stale.
+try:
     from fla.modules.convolution import causal_conv1d as _FLA_CAUSAL_CONV1D_FN
     from fla.ops.gated_delta_rule import chunk_gated_delta_rule as _FLA_CHUNK_GATED_DELTA_RULE
-else:
+except Exception:  # noqa: BLE001 -- probing an optional accelerator package: any failure means unavailable
     _FLA_CAUSAL_CONV1D_FN = None
     _FLA_CHUNK_GATED_DELTA_RULE = None
+else:
+    # TWINKLE_NPU_FLA gates the whole NPU fla chain (twinkle/kernel/ops/fla/npu.py).
+    # Honor it at module level too: when it disables the NPU fla path, the raw fla
+    # bindings must not silently bypass the kill-switch and the npu_causal_conv1d_fn
+    # layout adapter. (torch_npu is only probed via find_spec -- never imported here.)
+    if importlib.util.find_spec('torch_npu') is not None:
+        env = os.environ.get('TWINKLE_NPU_FLA', '').lower().strip()
+        if env in ('0', 'false', 'off', 'no'):
+            _FLA_CAUSAL_CONV1D_FN = None
+            _FLA_CHUNK_GATED_DELTA_RULE = None
 
 if is_causal_conv1d_available():
     from causal_conv1d import causal_conv1d_fn as _CAUSAL_CONV1D_FN
