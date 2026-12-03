@@ -26,7 +26,7 @@ The adaptation was verified inside the vendor container image (`kylin_v11-vllm_0
 
 **Notes**:
 - The Kunlunxin driver, `torch_xmlir`, and the XPU builds of `torch` / `vllm_kunlun` are provided by Kunlunxin (usually through the vendor container image). Twinkle does not install them.
-- `vllm_kunlun` and its dependencies come from Kunlunxin; some operators currently have dtype restrictions (see {ref}`Known limitations <xpu-known-limitations>`).
+- `vllm_kunlun` and its dependencies come from Kunlunxin; some operators currently have dtype restrictions (see [Known limitations](#known-limitations)).
 
 ## Supported hardware
 
@@ -89,20 +89,19 @@ The following capabilities have been verified end to end on the Kunlunxin P800 (
 | vLLM sampling (TP=1) | vLLM | ✅ Verified | Requires `enforce_eager=True`; text-only models |
 | vLLM sampling (TP=2) | vLLM | ✅ Verified | Tensor parallel |
 | GRPO (colocate) | native_fsdp | ✅ Verified | Full-weight sync (`merge_and_sync=True`); relay ~0.7 GB/s |
-| Megatron LoRA (TP=2) | Megatron | ✅ Verified | Uses the CUDA-compatible device interface |
+| Megatron LoRA (TP=2) | Megatron | ✅ Verified | Zero changes on the Twinkle side; cuda-alike route |
 | Weight sync (training↔sampling) | XCCL | ✅ Verified | Through `XCCLCheckpointEngine`; single-node relay |
 
-(xpu-known-limitations)=
 ## Known limitations
 
 The following are limitations of the current Kunlunxin XPU stack (vendor kernel / `vllm_kunlun`), not problems in the Twinkle logic:
 
-- **LoRA sampling is unavailable**: a `vLLMSampler` with `enable_lora=True` fails to start. The underlying LoRA operators (`bgmv_shrink_cluster`, `sgmv_expand_sdnn`, `sgmv_expand_slice`) only support fp16 on the 0.21 stack. For RL, use full-weight sync (`merge_and_sync=True`). Use full-weight sync on the 0.25.1 stack as well.
+- **LoRA sampling is unavailable**: a `vLLMSampler` with `enable_lora=True` fails to start. The underlying LoRA operators (`bgmv_shrink_cluster`, `sgmv_expand_sdnn`, `sgmv_expand_slice`) only support fp16 on the 0.21 stack. For RL, use full-weight sync (`merge_and_sync=True`). (The 0.25.1 stack adds a bf16 adaptation layer from the vendor, but the LoRA path still has other problems.)
 - **Some models need fp16**: the GDN FLA operator only supports fp16, so Qwen3.5 inference must use float16.
 - **CUDA graph is disabled**: vLLM needs `enforce_eager=True`; graph capture on XPU has not been verified yet.
 - **Multimodal (Qwen-VL) is blocked**: the ViT SDPA operator triggers hardware-level `kl3ChannelCheckErrors` / `noc idle timeout`, and the card needs a physical reset. Use text-only models.
 - **Single node only**: the multi-node (inter-node/intra-node) broadcast of `XCCLCheckpointEngine` is implemented but not verified yet; only the single-node relay mode is verified currently.
-- **`logprobs` with vllm_kunlun 0.25.1**: the logprobs path may return NaN/uninitialized top-logprob token ids, which causes a tokenizer `OverflowError`.
+- **`logprobs` with vllm_kunlun 0.25.1**: the logprobs path may return NaN/uninitialized top-logprob token ids, which causes a tokenizer `OverflowError`. Reported to the vendor.
 
 ## Platform internals (reference)
 

@@ -56,7 +56,7 @@ class TransformersModel:
   - `reduce_dtype`: gradient reduction precision. Cross-GPU reduce-scatter accumulation is performed in this precision. Setting it to `fp32` reduces multi-GPU accumulation error at the cost of doubling the reduction communication volume (that is, "BF16 compute, FP32 reduce");
   - `output_dtype`: the precision that the forward output of each FSDP-wrapped unit is cast to.
 
-  All three fields are optional, and the values support `'bf16'` / `'fp16'` / `'fp32'` (or the corresponding `torch.dtype`). A missing field falls back to the base precision determined by the top-level `mixed_precision` string. For example:
+  All three fields are optional, and the values support `'bf16'` / `'fp16'` / `'fp32'` (or the corresponding `torch.dtype`). A missing field falls back to the base precision determined by the top-level `mixed_precision` string, and with nothing configured the behavior is the same as in previous versions. For example:
 
   ```python
   TransformersModel(

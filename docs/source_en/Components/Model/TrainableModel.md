@@ -1,6 +1,6 @@
 # TrainableModel
 
-`TrainableModel` (`twinkle.model.base`) is the base class for training models in Twinkle. A twinkle model contains not only the model itself but also the training components that go with it, and most of the components introduced in other documents are combined here.
+`TrainableModel` (`twinkle.model.base`) is the base class of all training models in twinkle; the old name `TwinkleModel` is no longer used. A twinkle model contains not only the model itself but also the training components that go with it, and most of the components introduced in other documents are combined here.
 
 Any model that conforms to the `TrainableModel` base class can be used with the other components of the framework. The abstract methods are grouped by the model lifecycle: computation, optimization, persistence, assembly, and resource management.
 
