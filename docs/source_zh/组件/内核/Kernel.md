@@ -175,6 +175,10 @@ register_op('sdpa_attention', implementations={...}, installer=install_sdpa)
 - `TWINKLE_NPU_FLA`：Qwen3.5 FLA 开关（默认开，设为 `0`/`false` 关闭）
 - `TWINKLE_NPU_GATED_RMSNorm_FP32`：将 Gated RMSNorm 强制升到 FP32 计算（默认关）
 
+MultiLoRA Transformers worker 会在昇腾环境自动为 Qwen3.5 和 Qwen3.5-MoE 安装 `'fla'` target（无论是否开启 Ulysses 序列并行）。请为对应 worker 的 TorchNPU 与 Triton Ascend 环境安装配套的 `flash-linear-attention` 及 `fla-core`。如需保留原生非 packed 路径，可在启动 worker 前设置 `TWINKLE_NPU_FLA=0`；packed GatedDeltaNet 则必须依赖昇腾 FLA 算子。
+
+CPU 单测通过 mock 内核覆盖了分派逻辑与 packed 偏移量；在昇腾真机验证时需使用 BF16 分别执行单卡（无 SP）及多卡 Ulysses 训练步，覆盖 padded 与 packed 输入并检查 loss 与 LoRA 梯度正常收敛（仅凭安装日志只能确认完成了分派挂载）。
+
 ## 注意事项
 
 - `m.__class__ = impl_cls` 是 Python class 替换魔法。impl 类**必须**只覆盖 `forward`（以及辅助方法），不能定义 `__init__`，否则原 instance 的 attribute 会与 impl 的预期错位
