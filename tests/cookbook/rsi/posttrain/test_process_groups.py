@@ -35,3 +35,10 @@ def test_single_node_creates_one_group_and_invalid_topology_is_rejected():
     assert distributed.calls == [(0, 1)]
     with pytest.raises(ValueError, match='topology'):
         module.new_node_local_group(distributed, 0, 5, 2)
+
+
+def test_isolated_ray_actor_needs_no_sibling_process_group():
+    distributed = Distributed()
+    for rank in range(40):
+        assert module.new_node_local_group(distributed, rank, 40, 1) is None
+    assert distributed.calls == []

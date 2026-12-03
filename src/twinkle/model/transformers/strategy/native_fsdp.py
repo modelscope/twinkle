@@ -929,6 +929,8 @@ def _broadcast_sharded_state_dict(
         if is_source_rank:
             if full_tensor is None:
                 raise RuntimeError(f'Local source rank {local_source_rank} does not have full state_dict tensor.')
+        if len(local_ranks) == 1:
+            return full_tensor
         if use_local_broadcast:
             dist.broadcast(full_tensor, src=local_source_rank, group=local_group)
             return full_tensor
