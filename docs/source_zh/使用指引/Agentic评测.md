@@ -55,7 +55,7 @@ print('GSM8K 得分', reports['gsm8k'].score)
 
 使用 Client/Server 的 `HTTPSampler` 时，还要向 `Evaluator` 传入 `model_id`，例如 `model_id='Qwen/Qwen3.5-4B'`。
 
-评测已保存的 LoRA 时，可用 `sampler_kwargs={'adapter_path': ...}` 指定快照。vLLM 直连填写本地路径，`HTTPSampler` 填写保存采样权重时返回的 URI，例如 `twinkle://my-run/sampler_weights/my-adapter`。服务端已部署的 LoRA 可以用 `HTTPSampler` 的 `adapter_name` 选择。
+评测已保存的 LoRA 时，可用 `sampler_kwargs={'adapter_path': ...}` 指定快照。vLLM 直连填写本地路径，`HTTPSampler` 填写 Twinkle 快照 URI。服务端已部署的 LoRA 可以用 `HTTPSampler` 的 `adapter_name` 选择。
 
 ## 用自己的图片做问答评测
 

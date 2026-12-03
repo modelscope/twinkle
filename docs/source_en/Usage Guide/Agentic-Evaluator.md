@@ -55,7 +55,7 @@ print('GSM8K 得分', reports['gsm8k'].score)
 
 When you use the Client/Server `HTTPSampler`, also pass `model_id` to `Evaluator`, for example `model_id='Qwen/Qwen3.5-4B'`.
 
-To evaluate a saved LoRA, specify its snapshot with `sampler_kwargs={'adapter_path': ...}`. Use a local path for direct vLLM or the URI returned by a Twinkle sampler save, such as `twinkle://my-run/sampler_weights/my-adapter`, for `HTTPSampler`. To use a LoRA already deployed on the server, set `adapter_name` on `HTTPSampler`.
+To evaluate a saved LoRA, specify the snapshot with `sampler_kwargs={'adapter_path': ...}`. For a direct vLLM connection, fill in a local path; for `HTTPSampler`, fill in a Twinkle snapshot URI. For a LoRA already deployed on the server, select it with the `adapter_name` of `HTTPSampler`.
 
 ## Evaluate with your own images in a QA task
 

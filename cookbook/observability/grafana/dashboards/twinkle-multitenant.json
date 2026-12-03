@@ -200,7 +200,7 @@
         "graphMode": "none",
         "textMode": "value_and_name",
         "colorMode": "value",
-        "reduceOptions": {"values": false, "calcs": ["last"], "fields": "/^(Last refresh|Current trainings)$/"}
+        "reduceOptions": {"values": false, "calcs": ["last"], "fields": "/^(updated_at|row_count)$/"}
       },
       "targets": [{"refId": "A", "panelId": 18}],
       "transformations": [
