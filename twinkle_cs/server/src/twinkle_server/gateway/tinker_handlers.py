@@ -18,7 +18,7 @@ if TYPE_CHECKING:
     from .app import GatewayServer
 
 from twinkle.hub import HubOperation
-from twinkle_server.checkpoint import create_checkpoint_manager, TrainingRunManager
+from twinkle_server.checkpoint import TrainingRunManager, create_checkpoint_manager
 from twinkle_server.lifecycle.envelope import error_payload_from_failure
 from twinkle_server.lifecycle.sampling_target import resolve_tinker_sampling_target
 from twinkle_server.middleware.auth import get_token_from_request

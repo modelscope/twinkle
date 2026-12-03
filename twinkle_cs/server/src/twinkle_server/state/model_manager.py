@@ -71,9 +71,8 @@ class ModelManager(BaseManager[ModelRecord]):
     async def rebuild_indexes(self) -> None:
         """Rebuild the per-token model counters from the persisted ``model::*`` records.
 
-        Called by the training controller after orphan recovery and before admitting work. The atomic ``token_count::<token>`` keys
-        are derived data; rebuilding them from the authoritative model records
-        keeps them correct after a restart or a crash that left them stale.
+        The training controller rebuilds these derived counters after orphan recovery
+        and before admitting work.
         """
         all_records = await self.get_all()
         counts: dict[str, int] = {}

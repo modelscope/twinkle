@@ -147,9 +147,13 @@ def migrate_checkpoints_cmd(
         typer.echo(f'error: {exc}', err=True)
         raise typer.Exit(code=2) from None
     if apply:
-        typer.echo(f'Migrated {moved} checkpoint directories and updated {updated} metadata files; converted {aliases} legacy sampler aliases.')
+        typer.echo(
+            f'Migrated {moved} checkpoint directories and updated {updated} metadata files; '
+            f'converted {aliases} legacy sampler aliases.')
     else:
-        typer.echo(f'Dry run: {moved} checkpoint directories and {updated} metadata files to migrate; {aliases} legacy sampler aliases to convert.')
+        typer.echo(
+            f'Dry run: {moved} checkpoint directories and {updated} metadata files to migrate; '
+            f'{aliases} legacy sampler aliases to convert.')
 
 
 def main(argv: list[str] | None = None) -> int:

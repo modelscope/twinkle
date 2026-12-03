@@ -345,14 +345,17 @@ async def test_sampler_save_materializes_weights_and_returns_sdk_mode(monkeypatc
     body = types.SaveWeightsForSamplerRequest(model_id='model1', path=name, sampling_session_seq_id=sequence_id)
     route = next(route for route in app.routes if getattr(route, 'path', None) == '/tinker/save_weights_for_sampler')
     response = await route.endpoint(Request({'type': 'http', 'headers': []}), body, management)
-    management.model.save.assert_called_once_with(
-        name=name or 'latest', output_dir=ANY, adapter_name='' if full_mode else 'model1', save_optimizer=False)
     management.state.create_sampling_session.assert_awaited_once()
     payload = management.state.create_sampling_session.call_args.args[0]
     uri = payload['model_path']
     assert payload == {**body.model_dump(), 'model_path': uri, 'base_model': 'test-model'}
     checkpoint_id = manager.parse_path(uri).checkpoint_id
-    assert Path(manager.get_ckpt_dir('model1', checkpoint_id), 'weights').read_text() == 'sampler'
+    checkpoint = manager.get_ckpt_dir('model1', checkpoint_id)
+    management.model.save.assert_called_once_with(
+        name=checkpoint.name, output_dir=ANY, adapter_name='' if full_mode else 'model1', save_optimizer=False)
+    if name is None:
+        assert checkpoint.name.startswith('live_') and checkpoint.readlink().parts[0] == '.versions'
+    assert (checkpoint / 'weights').read_text() == 'sampler'
     assert response.path == (uri if sequence_id is None else None)
     if name:
         assert uri == 'twinkle://model1/sampler_weights/step-1'

@@ -1,9 +1,8 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 """Shared checkpoint storage workflows for both client protocols.
 
-Handlers bind backend arguments and construct protocol responses. This manager
-owns names, token-scoped paths, metadata and sampler publication. Concrete
-managers adapt stored metadata to their Tinker or Twinkle response models.
+Handlers bind backend arguments and construct Tinker or Twinkle responses.
+The checkpoint manager owns names, token-scoped paths, metadata and publication.
 
 Both checkpoint kinds stage files before publishing a version link and
 committing the run metadata. Unnamed sampler saves publish an ephemeral URI that points directly to its version.
@@ -167,6 +166,7 @@ class _CheckpointFiles:
                                    for path in self._save_dir.iterdir())
             if not still_referenced:
                 retire_version(previous)
+
 
 class CheckpointManager:
     """Token-scoped checkpoint storage shared by both client protocols."""
@@ -483,7 +483,7 @@ class CheckpointManager:
             hub_model_id: The hub model ID (e.g., 'user/model-name')
 
         Returns:
-            WeightsInfoResponse or None if not found or failed to download
+            Checkpoint metadata, or None if unavailable.
         """
         try:
             # Download only the checkpoint_metadata.json file from hub

@@ -1,12 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Gateway use cases that do real assembly or control flow.
-
-What is *not* here is the point: ``create_session`` / ``touch_session`` were one-line
-forwards to ``state``, so "is it in this file?" told a reader nothing. Now the file holds
-only the long-poll loop and checkpoint deletion with its missing-path policy. The four handlers that call ``self.state`` directly (``get_capacity_info``,
-``cancel_future``, ``get_cleanup_stats``, ``get_model_metadata``) deliberately stay
-direct: wrapping them for symmetry would add forwarding, not structure.
-"""
+"""Shared future polling and checkpoint deletion for gateway routes."""
 from __future__ import annotations
 
 import asyncio

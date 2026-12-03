@@ -115,7 +115,12 @@ def test_tinker_publish_holds_native_checkpoint_until_transfer_finishes(tmp_path
     from twinkle_server.checkpoint import create_checkpoint_manager
 
     monkeypatch.setattr('twinkle_server.checkpoint.training_run_manager.TWINKLE_DEFAULT_SAVE_DIR', str(tmp_path))
-    manager = create_checkpoint_manager('')
+    from twinkle_server.gateway import tinker_handlers, twinkle_handlers
+
+    token = 'checkpoint-owner'
+    monkeypatch.setattr(tinker_handlers, 'get_token_from_request', lambda _: token)
+    monkeypatch.setattr(twinkle_handlers, 'get_token_from_request', lambda _: token)
+    manager = create_checkpoint_manager(token)
     manager.training_run_manager.save('run', CreateModelRequest(
         base_model='base', lora_config=LoraConfig(rank=4, train_mlp=False)))
 
