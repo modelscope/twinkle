@@ -46,7 +46,7 @@ from twinkle.model.micro_batch import (
     select_batch,
 )
 from twinkle.model.optimizer_group import BaseOptimizerGroup, TrainStatus
-from twinkle.model.tasks import get_task_spec_obj
+from twinkle.model.tasks import HEAD_MODULE_NAMES, get_task_spec_obj
 from twinkle.model.transformers.moe import apply_expert_parallel
 from twinkle.model.transformers.strategy import AccelerateStrategy, DeepSpeedStrategy, NativeFSDPStrategy
 from twinkle.module.optimizer import (GaLoreConfig, MuonConfig, apply_param_groups_spec, create_galore_param_groups,
@@ -2683,13 +2683,21 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         for name, param in model.named_parameters():
             if param.requires_grad and (pattern.search(name) or is_default):
                 params[name] = param
-        # The single-model attached readout head: heads live in the ``task_heads`` dict on
-        # the unwrapped model -- dict-held modules never show up in named_parameters, and
-        # the LoRA pattern would miss them anyway, so without this merge the head computed
-        # gradients the optimizer never updated. The multi-LoRA host is exempt: its heads
-        # ride pre-allocated slots and the MultiLora override merges them itself.
+        # The single-model attached readout head, resolved the way the readout does (head_for):
+        # the per-adapter ``task_heads`` dict first, the single mounted head as fallback. Dict-held
+        # modules never show up in named_parameters and the LoRA pattern would miss them anyway, so
+        # without this merge the head computed gradients the optimizer never updated. The fallback
+        # matters on swift.dev's local path: the family loader mounts the head on the model at build
+        # time and add_adapter_to_model is called without task=, so no dictionary ever exists and the
+        # single head is the one the forward reads. The multi-LoRA host is exempt: its heads ride
+        # pre-allocated slots and the MultiLora override merges them itself.
         if getattr(self, 'task_head_slots', None) is None:
-            head = (getattr(model, 'task_heads', None) or {}).get(adapter_name)
+            heads = getattr(model, 'task_heads', None)
+            if heads is not None:
+                head = heads.get(adapter_name)
+            else:
+                head = next((getattr(model, name) for name in HEAD_MODULE_NAMES
+                             if getattr(model, name, None) is not None), None)
             if head is not None:
                 for name, param in head.named_parameters():
                     if param.requires_grad:
