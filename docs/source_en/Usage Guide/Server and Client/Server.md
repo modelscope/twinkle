@@ -464,6 +464,18 @@ interrupted, run the same command again with the same roots before restarting
 the server. Verify that the preflight reports zero remaining directories and
 metadata files before reopening the service.
 
+### Persistent checkpoint quota
+
+Set the per-token quota in the server YAML. This example gives each token 300 GB. Omit the field to disable the quota.
+
+```yaml
+checkpoint_storage_limit_bytes: 300000000000
+```
+
+Training checkpoints and named sampler checkpoints share the quota. The server checks the added bytes before publishing a save. If the save would exceed the quota, clients can still read, resume from, upload, or delete existing checkpoints. Unnamed rollout weights and in-progress staging files are outside this quota. Use the same quota configuration for all writers sharing a storage root.
+
+Training scripts control the save schedule. Save after a chosen number of optimizer updates and at the end of training. Choose the interval based on how much work can be replayed, the cost of each save, and how many versions to retain.
+
 ## Execution time bounds
 
 Every backend call has a finite time bound. `T` is the effective task execution

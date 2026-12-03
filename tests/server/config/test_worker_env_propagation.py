@@ -19,6 +19,7 @@ from unittest.mock import Mock
 import pytest
 
 from twinkle_server.config.env_propagation import (
+    CHECKPOINT_STORAGE_LIMIT_ENV,
     SHARED_WORKER_ENV_KEYS,
     build_propagated_env_vars,
     build_shared_env_vars,
@@ -54,6 +55,20 @@ def test_ray_runtime_env_seeds_workers_with_perf(monkeypatch):
     monkeypatch.setenv('TWINKLE_PERF', '1')
     runtime_env = build_ray_runtime_env()
     assert runtime_env.get('env_vars', {}).get('TWINKLE_PERF') == '1'
+
+
+def test_checkpoint_storage_limit_is_set_for_serve_workers_and_cleared_when_unconfigured(monkeypatch):
+    from twinkle_server.config import ServerConfig
+    from twinkle_server.launcher.server_launcher import ServerLauncher
+
+    for key in (CHECKPOINT_STORAGE_LIMIT_ENV, 'TWINKLE_PERSISTENCE_MODE', 'TWINKLE_TELEMETRY_ENABLED'):
+        monkeypatch.setenv(key, '')
+    launcher = ServerLauncher(ServerConfig(checkpoint_storage_limit_bytes=300_000_000_000))
+    launcher._configure_environment()
+    assert build_propagated_env_vars()[CHECKPOINT_STORAGE_LIMIT_ENV] == '300000000000'
+    launcher = ServerLauncher(ServerConfig())
+    launcher._configure_environment()
+    assert CHECKPOINT_STORAGE_LIMIT_ENV not in build_propagated_env_vars()
 
 
 def test_serve_application_env_carries_perf(monkeypatch, tmp_path):

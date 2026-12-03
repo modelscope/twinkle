@@ -8,6 +8,7 @@ import pytest
 from twinkle_server.checkpoint import create_checkpoint_manager
 from twinkle_server.checkpoint.checkpoint_manager import hold_checkpoint_for_read
 from twinkle_server.checkpoint import CheckpointManager, TrainingRunManager
+from twinkle_server.exceptions import ResourceQuotaExceededError
 
 
 @pytest.fixture
@@ -28,6 +29,79 @@ def _writer(value, fail=False):
             raise RuntimeError('injected save failure')
         return str(checkpoint)
     return save
+
+
+@pytest.mark.asyncio
+async def test_storage_limit_serializes_commits_across_runs_and_counts_custom_roots(manager, monkeypatch, tmp_path):
+    other_run = create_checkpoint_manager(manager.token)
+    custom_root = tmp_path / 'custom-root'
+    custom_root.mkdir()
+    other_run.training_run_manager._write_info('custom', {'base_model': 'test-model', 'save_dir': str(custom_root)})
+    await other_run.save_sampler('custom', 'existing', _writer('xx'))
+    monkeypatch.setenv('TWINKLE_CHECKPOINT_STORAGE_LIMIT_BYTES', '10')
+    results = await asyncio.gather(
+        manager.save_training('run', 'one', _writer('x' * 6)),
+        other_run.save_sampler('custom', 'two', _writer('x' * 6)),
+        return_exceptions=True)
+    assert sum(isinstance(result, ResourceQuotaExceededError) for result in results) == 1
+    candidate, = (value for value in results if isinstance(value, tuple))
+    selected = manager.parse_path(candidate[0])
+    assert manager.get(selected.training_run_id, selected.checkpoint_id).size_bytes == 6
+    assert manager.delete(selected.training_run_id, selected.checkpoint_id)
+    assert manager.delete('custom', 'sampler_weights/existing')
+
+    await manager.save_training('run', 'one', _writer('x' * 7))
+    await other_run.save_sampler('custom', 'two', _writer('x' * 3))
+    with pytest.raises(ResourceQuotaExceededError):
+        await manager.save_training('run', 'one', _writer('x' * 8))
+    assert manager.get('run', 'weights/one').size_bytes == 7
+    await manager.save_training('run', 'one', _writer('small'))
+    await other_run.save_sampler('custom', None, _writer('x' * 20))
+    await manager.save_training('run', 'three', _writer('xx'))
+    other_token = create_checkpoint_manager('other-token')
+    await other_token.save_training('run', 'one', _writer('x' * 10))
+    assert not list(Path(manager.get_save_dir('run')).glob('.pending-*'))
+
+
+@pytest.mark.asyncio
+async def test_storage_limit_recounts_only_without_a_valid_snapshot(manager, monkeypatch):
+    await manager.save_training('run', 'history', _writer('x' * 7))
+    monkeypatch.setenv('TWINKLE_CHECKPOINT_STORAGE_LIMIT_BYTES', '10')
+    recounts = []
+    recount = manager._published_storage_bytes
+
+    def read_existing():
+        recounts.append(True)
+        return recount()
+
+    monkeypatch.setattr(manager, '_published_storage_bytes', read_existing)
+    with pytest.raises(ResourceQuotaExceededError):
+        await manager.save_sampler('run', 'over', _writer('x' * 4))
+    await manager.save_sampler('run', 'fits', _writer('x' * 3))
+    with pytest.raises(ResourceQuotaExceededError):
+        await manager.save_training('run', 'over', _writer('x'))
+    assert len(recounts) == 1
+
+    def fail_commit(*args, **kwargs):
+        raise OSError('injected commit failure')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(manager.training_run_manager, 'set_last_checkpoint', fail_commit)
+        with pytest.raises(OSError, match='injected commit failure'):
+            await manager.save_training('run', 'history', _writer('x'))
+    assert manager.get('run', 'weights/history').size_bytes == 7
+    with pytest.raises(ResourceQuotaExceededError):
+        await manager.save_training('run', 'over', _writer('x' * 3))
+    assert len(recounts) == 2
+
+    monkeypatch.delenv('TWINKLE_CHECKPOINT_STORAGE_LIMIT_BYTES')
+    await manager.save_training('run', 'unlimited', _writer('x' * 3))
+    monkeypatch.setenv('TWINKLE_CHECKPOINT_STORAGE_LIMIT_BYTES', '13')
+    with pytest.raises(ResourceQuotaExceededError):
+        await manager.save_training('run', 'over', _writer('x'))
+    assert manager.delete('run', 'weights/history')
+    await manager.save_training('run', 'fits', _writer('x' * 7))
+    assert len(recounts) == 3
 
 
 @pytest.mark.asyncio
