@@ -132,7 +132,9 @@ class WireInputFeature(_WireConversation):
     position_ids: Ints1to3 | None = None
     # Exactly ``[seq_len, num_layers, topk]``.
     routed_experts: Ints3 | None = None
-    length: StrictInt | None = None
+    # Mirrors input_ids' dimensionality: a multi-document row (reranker training folds one encoded
+    # entry per positive/negative) carries one length per document, exactly as Ints1to2 carries 2-D ids.
+    length: StrictInt | list[StrictInt] | None = None
 
     # Some training templates use images for encoded tensors. Raw trajectories still use media references.
     images: MediaList | Numbers1to4 | None = None
