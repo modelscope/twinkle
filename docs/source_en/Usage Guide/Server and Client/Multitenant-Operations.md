@@ -1,141 +1,108 @@
-# Multitenant operations
+# Multi-tenant Operations
 
 ## Configure observability
 
-Follow [Start the training operations dashboard](https://github.com/modelscope/twinkle/tree/main/cookbook/observability#start-the-training-operations-dashboard)
-for both local and self-hosted use. The Compose example runs Collector, Tempo,
-Loki, Mimir, and Grafana with persistent storage.
-Set `telemetry.otlp_endpoint` to a Collector reachable from Runtime. Choose a
-retention period and storage backend for your deployment. The example retains
-30 days of data. Keep Mimir's TSDB and working directories on supported block
-storage. Restrict access to the Collector and Redis, and require authentication
-for Grafana.
+Both local and self-hosted deployments follow the [training operations startup steps](https://github.com/modelscope/twinkle/tree/main/cookbook/observability#start-the-training-operations-dashboard).
+This Compose setup runs Collector, Tempo, Loki, Mimir, and Grafana with persistent storage.
+Point `telemetry.otlp_endpoint` at a Collector that the Runtime can reach. Configure the
+retention period and the storage backend as your deployment needs; the example keeps 30 days of data. Mimir's TSDB and working directory use a supported block storage.
+Restrict access to the Collector and Redis, and enable Grafana login authentication.
 
-Set the same `TWINKLE_TELEMETRY_USER_ID_KEY` in every Runtime process. Use a
-randomly generated secret separate from `TWINKLE_TOKEN_SALT`. When the key is
-absent, tenant attribution and Redis snapshots are disabled. Rotating the key
-changes the fingerprint. Existing telemetry and previously attributed sessions
-keep their original fingerprints until they expire or the sessions are recreated.
-Checkpoint directories keep their existing format.
+All Runtime processes use the same `TWINKLE_TELEMETRY_USER_ID_KEY`. This random key is independent of
+`TWINKLE_TOKEN_SALT`. When the key is not configured, per-user attribution and the Redis snapshot are paused. After a rotation, new fingerprints are generated;
+existing telemetry and old sessions that were already attributed keep the original fingerprint until the retention period ends or the session is rebuilt.
+Checkpoint directories follow the existing rules.
 
-## Redis access
+## Redis permissions
 
-Provision a dedicated Redis account against the same database as Runtime.
-Apply the exact `persistence.key_prefix` when provisioning the dashboard and
-the ACL. This example assumes an empty prefix and Redis database 0.
+Configure a separate read-only account for Grafana that connects to the Redis database used by the Runtime.
+When you configure the dashboards and the ACL, all three keys must carry the actual `persistence.key_prefix`.
+The example below applies to an empty prefix and the Redis default database.
 
 ```text
 ACL SETUSER twinkle-grafana reset on >DEPLOYMENT_SECRET ~admin:index:sessions ~admin:index:trainings ~admin:index:sampling +get
 ```
 
-Supply the password through your secret manager. Verify the
-Grafana data source can read all three keys with GET. Also verify that the same
-account cannot read any business key, write, or enumerate keys with SCAN or KEYS.
-The Runtime cleanup leader refreshes the snapshots at `metrics_update_interval`
-(15 seconds by default). Each snapshot has a generation time and a TTL of
-three refresh intervals, rounded up to seconds. Empty snapshots contain an
-empty row list and a count of zero. Requests without a token appear as
-**Unattributed** and can be selected with `unassigned`.
+Provide the password through a secrets management service. Query the three operations keys for real with the
+Grafana data source, and verify that the same account is refused when it reads business keys,
+writes, or enumerates with SCAN or KEYS. The cleanup leader of the Runtime refreshes on
+`metrics_update_interval`, every 15 seconds by default. The snapshot carries the generation time,
+and its TTL is three refresh periods rounded up to whole seconds. An empty snapshot has an empty row list and zero counts.
+Requests without a token are grouped as "Unassigned" in usage and details; filter them with `unassigned`.
 
-## Find a training and investigate an error
+## Find trainings and troubleshoot
 
-1. Select the time range and open **Current trainings** or **Recent training
-   activity**. **Training snapshot** shows the last refresh and total live
-   trainings before filters. A fresh snapshot with zero trainings is empty.
-   A fresh snapshot with a positive count and an empty filtered table has no
-   matches. **Unavailable** indicates a missing or expired snapshot. A data
-   source error indicates a failed Redis read. Historical logs and traces
-   remain independently searchable.
-2. Click the **Training ID** to open **Training task logs** with that training
-   and time range. GRPO rollouts using that training’s published checkpoint
-   appear as `sample`. Base-weight sampling has no checkpoint training ID.
-   Use **Log outcome** to narrow to failures, refusals, or
-   timeouts. To search a longer log history, open the logs panel in **Explore**.
-3. Expand a log and choose **View trace**, or open **Runtime task traces**.
-   The execution span shows queue wait, execution time, outcome and error type.
-   For a known task ID, search Tempo with
-   `{ span.twinkle.task_id = "req_..." }`, or filter Loki with
-   `{service_name="runtime-service"} | twinkle_task_id = "req_..."`.
-   **Logs for this span** searches by the task ID. From the span's **Links**,
-   open **Node GPU utilization** or **Node CPU utilization** to inspect the
-   device's node around that execution.
+1. Select the time range first, and find the training in **Current trainings** or **Recent training activity**.
+   **Training snapshot** shows the last refresh and the current training count before filtering.
+   A snapshot that has been refreshed with a count of zero means there is no training at the moment. A count above zero with an empty filtered table means nothing matched.
+   **Unavailable** means the snapshot is missing or stale. A data source error means the read from Redis failed.
+   Historical logs and traces can still be queried separately.
+2. Click **Training ID** to open **Training task logs** for that training in the selected time range.
+   GRPO rollouts generated from a checkpoint that the training published show as `sample`.
+   Sampling with the base weights has no checkpoint training ID. Use **Log outcome** to find failures, timeouts, or rejections. When you need to see longer logs, go to **Explore** from the panel menu.
+3. Expand a log and click **View trace**, or open **Runtime task traces** to find the task.
+   The execution span shows the queueing, the execution, the result, and the error type. When you know the task ID, query
+   `{ span.twinkle.task_id = "req_..." }` in Tempo, or
+   `{service_name="runtime-service"} | twinkle_task_id = "req_..."` in Loki.
+   **Logs for this span** on the span finds logs by task ID.
+   Open **Node GPU utilization** or **Node CPU utilization** from **Links**
+   to see the resource curves of the node where the execution ran.
 
-## Check tenant usage and resources
+## View tenant usage and resources
 
-- **User fingerprint prefix** accepts a fingerprint or its prefix. The
-  full value appears as `twinkle.tenant_fingerprint` in a task trace.
-  **Base model** and the fingerprint filter apply to training and usage.
-  **Training ID** narrows the training and diagnostic panels. **Resource
-  node** narrows the node metrics. Queue depth is global across tenants
-  and models. **Serve ingress wait p95** measures waiting for an HTTP
-  replica (optional Ray scrape). **Serve ingress waits over 1 s** shows the
-  estimated tail count in each five-minute window. **Compute queue wait p95**
-  starts at task admission. Open the task trace and select
-  `sampler.wait_for_replica` to see how long the sampling pool took to select
-  a replica, including a cold start. This span keeps measuring after the
-  original client connection closes.
-- Usage includes admitted training compute and ordinary sampling requests.
-  Retries that replay an accepted request contribute once. For a manual retry
-  of Twinkle `sample` or `asample` after a timeout, reuse the original
-  `idempotency_key` and input while the receipt is retained. Input token
-  counts use token IDs known at admission. The Tinker SDK keeps the sampling
-  sequence across automatic retries when initialized with `init_tinker_client()`.
-  Execution seconds sum task duration across replicas. The time-range totals use Prometheus `increase()`
-  estimates. Each time series needs two samples in the selected range.
-  Activity already included in the first sample of a new series can be missed,
-  especially for a tenant making only a few requests.
-  Heartbeats and polling appear separately. These rates and Runtime HTTP p95
-  are service-level metrics across tenants.
-- **Business admission rejections / second** groups rate limits, quota and
-  unavailable capacity. A rejected training creation can arrive as a
-  failed future over HTTP 200. Replaying that receipt or reading it again
-  adds no rejection. **Recorded business rejections** shows the latest
-  cumulative counts from live processes, including the first observed rejection.
-  The legacy HTTP 429 metric remains available in Explore.
-- The two deployment references are requests per second and input tokens
-  per second. Grafana compares five-minute rates against the same references
-  for every tenant and highlights the corresponding panels.
-- CPU and GPU metrics are emitted once per node and backend destination.
-  RSS is per process. Interpret GPU charts as physical device usage by node
-  and UUID. Attribute a device to a model only when its allocation is exclusive.
-- **Drilldown → Traces** shows span rates, errors and latency using the
-  Tempo local-blocks processor. **Drilldown → Logs** shows service and label
-  activity. Use **Last Runtime metric received** to check exporter freshness
-  and confirm trace and log ingestion separately.
+- **User fingerprint prefix** accepts a full fingerprint or a prefix; copy it from
+  `twinkle.tenant_fingerprint` in a task trace. **Base model** and the fingerprint filter trainings and usage.
+  **Training ID** filters the training and diagnostics sections. **Resource node** filters node resources.
+  Queue depth aggregates all tenants and models. After the optional Ray metric collection is enabled,
+  **Serve ingress wait p95** shows the time spent waiting for an HTTP replica to be assigned, and **Serve ingress waits over 1 s**
+  shows the estimated number of requests that waited more than one second in each five-minute window. **Compute queue wait p95** is measured from the moment the task is accepted.
+  When sampling is slow, open the task trace and look at `sampler.wait_for_replica`. It records the time the sampling pool waited for an available replica,
+  including cold start. After the original connection drops, this wait is still recorded in full.
+- Usage counts only accepted training compute and regular sampling. Retried replays count once. When Twinkle's
+  `sample` or `asample` is retried manually after a timeout, reuse the original
+  `idempotency_key` and the same input within the receipt retention period. Input tokens are the number of token ids present at acceptance;
+  the Tinker SDK initialized through `init_tinker_client()` reuses the same sampling sequence number on automatic retry.
+  Execution seconds are the sum of task execution time across replicas. Interval totals are estimated with the Prometheus
+  `increase()`, which needs at least two samples per time series. If the first sample of a new time series already carries a cumulative value,
+  that part of the usage may be undercounted, and tenants with few requests run into this easily. Heartbeats and result polling are shown separately;
+  their rates and the Runtime HTTP p95 both aggregate all tenants.
+- **Business admission rejections / second** are broken down by rate limit, quota, and insufficient capacity.
+  A failed training creation may come back as an HTTP 200 that carries a failure receipt. A replay or repeated polling of the same receipt counts once.
+  **Recorded business rejections** shows the latest cumulative value reported by the running processes, so the first rejection is visible too.
+  The existing HTTP 429 metrics can be queried in Explore.
+- The deployment sets two reference lines: request rate and input token rate. Grafana uses the same reference lines for all tenants,
+  highlighted by the five-minute rate.
+- CPU and GPU are reported once per node and per scrape destination; process RSS is reported per process.
+  The GPU panels show physical cards by node and UUID. Confirm that the model has exclusive use of the device before you attribute full-card usage.
+- **Drilldown → Traces** uses Tempo local-blocks to aggregate span rates, errors, and durations by service and other attributes.
+  **Drilldown → Logs** browses services and labels.
+  **Last Runtime metric received** tells whether metrics are reported on time; check logs and traces separately.
 
-## Maintainer guide
+## Maintenance entry points
 
-| Field | Origin and use |
+| Field | Source and purpose |
 | --- | --- |
-| `base_model` | Public model name from deployment configuration. Use it to filter usage and training. |
-| `training_id` | Training handle. Training requests supply it at enqueue. Normal rollout sampling gets it from a published checkpoint owned by the caller. |
-| `task_id` | ID of the accepted task, returned as `request_id` in the future receipt. Use it to join span and log details. |
-| `tenant_fingerprint` | An opaque fingerprint of the caller's token. With a telemetry key configured, requests without a token use `unassigned`. |
+| `base_model` | The model name published by the deployment configuration, used to filter usage and trainings. |
+| `training_id` | Written by the training handle when the task is enqueued. A regular rollout is associated with the training through the checkpoint the caller published. |
+| `task_id` | The ID of an accepted task, called `request_id` in the receipt, used to correlate spans and task logs. |
+| `tenant_fingerprint` | The fingerprint of the token. With a telemetry key configured, requests without a token are recorded as `unassigned`. |
 
-For a missing signal, check **Last Runtime metric received**, then check the
-Runtime endpoint and Collector logs. Follow the signal to Mimir for metrics,
-Loki for logs, or Tempo for traces, before checking the Grafana filters. Redis
-serves the current resource tables. Historical logs and traces can be queried
-during a Redis outage.
+When a panel has no data, check **Last Runtime metric received** first, then verify the Runtime export address and the
+Collector logs. Then query Mimir metrics, Loki logs, or Tempo traces separately, and finally check the Grafana filters.
+Redis provides the current resource table; when Redis is temporarily unreadable, historical logs and traces can still be queried.
 
-Keep the Runtime workers at the default log level, INFO, to populate **Recent
-training activity** and show successful tasks in **Training task logs**.
-`LOG_LEVEL=WARNING` suppresses INFO task events before they reach Loki. In Loki
-Explore, expand a task log to see its Python module in `scope_name`.
+Keep the Runtime workers at the default INFO level so that **Recent training activity** and **Training task logs**
+show regular tasks. With `LOG_LEVEL=WARNING`, INFO task events do not reach Loki.
+Expand a task log in Loki Explore to see the source Python module through `scope_name`.
 
-For a code change, start at `server/telemetry/worker_init.py` for per-process
-startup, `server/task_queue/types.py` for the task's correlation fields, and
-`server/task_queue/worker.py` for admission metrics and execution spans.
-HTTP metrics count each hop. A business rejection is counted at the HTTP error
-boundary or the first failed training receipt. Task outcomes are recorded
-after admission. `ResourceMetricsCollector` observes node CPU/GPU and process
-memory. `ResourceSnapshotPublisher` publishes current business state from the
-cleanup leader.
+To take over the code, start from `twinkle_server/telemetry/worker_init.py` (process start and stop),
+`twinkle_server/task_queue/types.py` (task correlation fields), and `twinkle_server/task_queue/worker.py`
+(admission metrics and execution span); the source is under `twinkle_cs/server/src/`. HTTP metrics are counted hop by hop; business rejections are counted at the source that returns the error or when the failed training receipt is first written.
+The task terminal state is recorded after admission. `ResourceMetricsCollector` collects node CPU/GPU and process memory.
+`ResourceSnapshotPublisher` publishes the current business state from the cleanup leader.
 
 ## Verify the deployment
 
-Confirm that Runtime metrics, logs, and traces arrive. Check the configured
-retention and query stored samples after restarting the backends. Verify Grafana
-authentication, Redis permissions, and device identity labels. Use the Twinkle
-and Tinker clients to exercise session creation, heartbeat, sampling, and result
-retrieval through your deployment's API endpoint.
+After you confirm that the Runtime's metrics, logs, and traces reach the backend, check the retention period and query the saved samples after a restart.
+Verify Grafana authentication, Redis permissions, and device identification. Use the Twinkle and Tinker clients through the deployed API
+address to verify session creation, heartbeat, sampling, and result collection.

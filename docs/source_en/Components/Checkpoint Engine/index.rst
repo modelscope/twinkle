@@ -6,4 +6,5 @@ Checkpoint Engine
    CheckpointEngine.md
    NCCLCheckpointEngine.md
    HCCLCheckpointEngine.md
-XCCLCheckpointEngine.md
+   XCCLCheckpointEngine.md
+   Incremental-Sync.md

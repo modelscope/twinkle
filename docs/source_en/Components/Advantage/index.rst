@@ -1,5 +1,5 @@
 Advantage
-===============
+=========
 .. toctree::
    :maxdepth: 1
 
