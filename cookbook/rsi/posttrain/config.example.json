@@ -1,0 +1,20 @@
+{
+  "gpus": 40,
+  "read_roots": ["/srv/posttrain/data", "/srv/twinkle/cookbook/rsi/posttrain"],
+  "contracts": "/srv/twinkle/cookbook/rsi/posttrain/CONTRACTS.txt",
+  "request_file": null,
+  "inference": {
+    "gpus_per_node": 8,
+    "tensor_parallel_size": 8,
+    "max_model_len": 262144,
+    "max_output_tokens": 16384,
+    "gpu_memory_utilization": 0.95,
+    "dtype": "bfloat16",
+    "max_num_seqs": 16,
+    "max_num_batched_tokens": 32768,
+    "enable_chunked_prefill": true,
+    "enable_prefix_caching": true,
+    "mamba_cache_mode": "align",
+    "template": "Qwen3_5Template"
+  }
+}

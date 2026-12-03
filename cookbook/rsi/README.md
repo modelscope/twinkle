@@ -3,6 +3,11 @@
 `rsi_grpo.py` proposes tasks, verifies them and trains on the kept proposals.
 These additions are opt-in. See [agentic/README.md](agentic/README.md) for the sandbox setup.
 
+`cookbook.rsi.posttrain` connects Qwen error review, recipe design, Twinkle SFT,
+independent validation and checkpoint adoption in one resumable loop. Subsequent
+research uses the adopted trained weights. Run `python -m cookbook.rsi.posttrain --help`
+from this checkout; the example includes interface contracts and a metadata-only trajectory export.
+
 ## Code layout
 
 The experiment lives in this checkout, outside the installed `twinkle_agentic`
