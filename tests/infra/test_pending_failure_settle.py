@@ -14,7 +14,7 @@ import pytest
 
 ray = pytest.importorskip('ray')
 
-from twinkle.infra.dispatch import _raise_pending_failures  # noqa: E402
+from twinkle.infra.dispatch import _raise_pending_failures, _track_unread  # noqa: E402
 
 
 @ray.remote
@@ -49,6 +49,15 @@ def _handle(*refs):
     handle._pending_lock = threading.Lock()
     handle._pending_refs = list(refs)
     return handle
+
+
+def _wait_until_ready(ref, seconds: float = 60.0) -> None:
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        ready, _ = ray.wait([ref], num_returns=1, timeout=1.0)
+        if ready:
+            return
+    raise AssertionError(f'reference {ref} did not settle within {seconds}s')
 
 
 def test_failure_raises_while_its_peer_is_stranded():
@@ -87,3 +96,40 @@ def test_empty_pending_list_is_a_noop():
     handle = _handle()
     _raise_pending_failures(handle)
     assert handle._pending_refs == []
+
+
+def test_running_offload_reference_is_kept_and_a_failed_one_raises():
+    # The two states an unread offload_blocking call can be in at the next call: still blocked on
+    # its sender (kept, never waited for), or already failed (raised here).
+    stuck_ref = _Peer.remote().stranded.remote(120.0)
+    handle = _handle()
+    handle._pending_deferred = [stuck_ref]
+    started = time.monotonic()
+    _raise_pending_failures(handle)
+    assert time.monotonic() - started < 30
+    assert handle._pending_deferred == [stuck_ref]
+
+    handle = _handle()
+    failed_ref = _Peer.remote().boom.remote()
+    _wait_until_ready(failed_ref)  # a replica's cold start is not what the zero-timeout check measures
+    handle._pending_deferred = [stuck_ref, failed_ref]
+    with pytest.raises(Exception, match='rank failed inside the collective'):
+        _raise_pending_failures(handle)
+    # The running one outlives the failure beside it, and the reported one is gone: a later call
+    # does not raise the same failure again.
+    assert handle._pending_deferred == [stuck_ref]
+    _raise_pending_failures(handle)
+    assert handle._pending_deferred == [stuck_ref]
+
+
+def test_offload_reference_is_settled_once_the_caller_read_it():
+    one = _Peer.remote()
+    handle = _handle()
+    handle._pending_lock = threading.Lock()
+    handle._pending_refs = []
+    handle._pending_deferred = []
+    lazy = type('Lazy', (), {})()
+    _track_unread(handle, [one.ok.remote(1)], lazy, deferred=True)
+    assert len(handle._pending_deferred) == 1 and handle._pending_refs == []
+    lazy._on_read()
+    assert handle._pending_deferred == []

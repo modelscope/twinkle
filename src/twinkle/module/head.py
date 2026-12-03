@@ -22,6 +22,11 @@ class SeqClsHead(nn.Module):
     ``squeeze_single`` mirrors ``TransformersValuePatch``: True (the value task) surfaces
     per-token ``[B, T]``; False (seq_cls / reranker) keeps ``[B, T, num_labels]`` and leaves
     the last-valid-token pooling to the processor / the forward_step readout branch.
+
+    ``num_labels`` may be smaller than the classifier's capacity: a multi-LoRA host pre-allocates
+    one classifier per slot at the deployment's label capacity and a tenant narrows it to its
+    own label count, so only the first ``num_labels`` outputs are read. The classifier itself
+    still runs over all its rows (the parameter stays one tensor the wrap registered).
     """
 
     #: readout-interface flags, same names the decision ScoringHead families declare.
@@ -44,6 +49,8 @@ class SeqClsHead(nn.Module):
         # classifier's dtype so the readout matmul matches -- the same cast HF's *ForSequenceClassification
         # does (self.score(pooled.to(self.dtype))). The keep_fp32 heads upcast their inputs themselves.
         out = self.classifier(hidden_states.to(self.classifier.weight.dtype))
+        # Narrow to the tenant's label count BEFORE any loss / softmax sees the logits.
+        out = out[..., :self.num_labels]
         if self.squeeze_single and out.dim() == 3 and out.shape[-1] == 1:
             out = out[..., 0]
         return out
