@@ -34,6 +34,16 @@ def validate(spec):
     checkpoint_identity(spec['model'])
 
 
+def checked_metrics(metrics):
+    metrics = dict(metrics)
+    metrics['loss'] = float(metrics['loss'])
+    if 'grad_norm' in metrics:
+        metrics['grad_norm'] = float(metrics['grad_norm'])
+    if any(type(value) in (int, float) and not math.isfinite(value) for value in metrics.values()):
+        raise FloatingPointError('Nonfinite training metric')
+    return metrics
+
+
 def train(spec):
     import ray
 
@@ -97,9 +107,7 @@ def train(spec):
             batch = [encoded[(offset + i) % len(encoded)] for i in range(spec['batch_size'])]
             model.forward_backward(inputs=batch, micro_batch_size=spec['micro_batch_size'])
             model.clip_grad_and_step(max_grad_norm=spec.get('max_grad_norm', 1.))
-            metrics = model.calculate_metric(is_training=True)
-            if any(type(v) in (int, float) and not math.isfinite(v) for v in metrics.values()):
-                raise FloatingPointError('Nonfinite training metric')
+            metrics = checked_metrics(model.calculate_metric(is_training=True))
             seconds = time.monotonic() - start
             metrics.update(
                 optimizer_updates=step,
