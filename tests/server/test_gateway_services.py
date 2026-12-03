@@ -111,12 +111,13 @@ def test_tinker_publish_holds_native_checkpoint_until_transfer_finishes(tmp_path
     from unittest.mock import Mock
 
     from twinkle.hub import HubOperation
-    from twinkle.protocol.types.training import CreateModelRequest
+    from twinkle.protocol.types.training import CreateModelRequest, LoraConfig
     from twinkle_server.checkpoint import create_checkpoint_manager
 
     monkeypatch.setattr('twinkle_server.checkpoint.training_run_manager.TWINKLE_DEFAULT_SAVE_DIR', str(tmp_path))
     manager = create_checkpoint_manager('')
-    manager.training_run_manager.save('run', CreateModelRequest(base_model='base'))
+    manager.training_run_manager.save('run', CreateModelRequest(
+        base_model='base', lora_config=LoraConfig(rank=4, train_mlp=False)))
 
     async def write(name, output_dir):
         folder = Path(output_dir, name)
@@ -141,6 +142,12 @@ def test_tinker_publish_holds_native_checkpoint_until_transfer_finishes(tmp_path
     for prefix, key in (('/twinkle', 'twinkle_path'), ('', 'tinker_path')):
         checkpoints = client.get(f'{prefix}/training_runs/run/checkpoints')
         assert checkpoints.status_code == 200 and checkpoints.json()['checkpoints'][0][key] == uri
+        run = client.get(f'{prefix}/training_runs/run')
+        assert run.status_code == 200 and run.json()['last_checkpoint'][key] == uri
+        queried = client.post(f'{prefix}/weights_info', json={key: uri})
+        assert queried.status_code == 200 and queried.json()['lora_rank'] == 4
+        if key == 'tinker_path':
+            assert queried.json()['train_mlp'] is False
     response = client.post('/training_runs/run/checkpoints/weights/step/publish')
     assert response.status_code == 204
     assert not version.exists()

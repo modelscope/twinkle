@@ -169,9 +169,9 @@ async def test_usage_is_recorded_once_at_admission(
     async def rejected():
         return {}
 
-    @app.post('/register')
-    async def register(request: Request):
-        return await queue.state.register_model({'base_model': 'base-model'}, get_token_from_request(request))
+    @app.post('/create-session')
+    async def create_session():
+        return await queue.state.create_session({})
 
     caplog.set_level(logging.INFO)
     logger = get_logger()
@@ -184,7 +184,7 @@ async def test_usage_is_recorded_once_at_admission(
         ) as client:
             routes = (
                 'train', 'train', 'clip/training-1', 'clip/training-1', 'clip/training-2',
-                'sample', 'sample', 'save', 'heartbeat', 'poll', 'rejected', 'register',
+                'sample', 'sample', 'save', 'heartbeat', 'poll', 'rejected', 'create-session',
             )
             for route in routes:
                 response = await client.post('/' + route)
@@ -232,7 +232,7 @@ async def test_usage_is_recorded_once_at_admission(
             assert span.attributes['twinkle.execution_seconds'] > 0
             assert span.attributes['twinkle.compute_node'] == 'gpu-rank-0'
             assert span.attributes['twinkle.compute_gpus'] == '2|5'
-        for name in ('server_state.register_model', 'processor.call.process'):
+        for name in ('server_state.create_session', 'processor.call.process'):
             assert next(span.attributes['twinkle.tenant_fingerprint'] for span in spans if span.name == name) == user_id
         assert token not in repr([dict(span.attributes) for span in spans])
         sample_logs = [record for record in caplog.records

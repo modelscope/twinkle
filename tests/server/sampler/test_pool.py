@@ -113,7 +113,7 @@ async def test_sampler_holds_selected_version_through_generation_after_reply(
     tmp_path, monkeypatch, full_checkpoint, patched,
 ):
     monkeypatch.setattr('twinkle_server.checkpoint.training_run_manager.TWINKLE_DEFAULT_SAVE_DIR', str(tmp_path))
-    manager = create_checkpoint_manager('owner', client_type='twinkle')
+    manager = create_checkpoint_manager('owner')
     manager.training_run_manager._write_info('run', {'base_model': 'mock'})
     filename = 'model.safetensors' if full_checkpoint else 'adapter_config.json'
 

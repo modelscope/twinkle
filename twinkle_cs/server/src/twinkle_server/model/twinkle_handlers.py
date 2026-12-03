@@ -567,7 +567,7 @@ def _register_model_twinkle_routes(app: FastAPI, self_fn: Callable[[], ModelMana
                    self: ModelManagement = Depends(self_fn)) -> types.TaskEnvelope:
 
         async def _call(self, body, adapter_name, token):
-            checkpoint_manager = create_checkpoint_manager(token, client_type='twinkle')
+            checkpoint_manager = create_checkpoint_manager(token)
             save_weights = partial(
                 save_checkpoint_weights,
                 self,
@@ -588,7 +588,7 @@ def _register_model_twinkle_routes(app: FastAPI, self_fn: Callable[[], ModelMana
                    self: ModelManagement = Depends(self_fn)) -> types.TaskEnvelope:
 
         async def _call(self, body, adapter_name, token):
-            checkpoint_manager = create_checkpoint_manager(token, client_type='twinkle')
+            checkpoint_manager = create_checkpoint_manager(token)
             resolved = checkpoint_manager.resolve_load_path(body.name)
             model_adapter = self.resolve_model_adapter_name(adapter_name)
             kwargs = backend_kwargs(body)
@@ -614,7 +614,7 @@ def _register_model_twinkle_routes(app: FastAPI, self_fn: Callable[[], ModelMana
         self: ModelManagement = Depends(self_fn)) -> types.TaskEnvelope:
 
         async def _call(self, body, adapter_name, token):
-            checkpoint_manager = create_checkpoint_manager(token, client_type='twinkle')
+            checkpoint_manager = create_checkpoint_manager(token)
             resolved = checkpoint_manager.resolve_load_path(body.name)
             model_adapter = self.resolve_model_adapter_name(adapter_name)
             fallback = partial(self.call_backend, self.model.resume_from_checkpoint,

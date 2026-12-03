@@ -34,7 +34,7 @@ def http_request(body, token='owner'):
 @pytest.mark.parametrize('owned', [True, False], ids=['owned', 'outside-tenant-directory'])
 async def test_upload_after_recycle_is_cpu_only_and_preserves_future_ownership(monkeypatch, tmp_path, owned):
     monkeypatch.setattr('twinkle_server.checkpoint.training_run_manager.TWINKLE_DEFAULT_SAVE_DIR', str(tmp_path))
-    manager = create_checkpoint_manager('owner', client_type='twinkle')
+    manager = create_checkpoint_manager('owner')
     checkpoint = (manager.training_run_manager.get_base_dir() if owned else tmp_path) / 'checkpoint'
     checkpoint.mkdir(parents=True)
     router = TrainingRouter.__new__(TrainingRouter)
@@ -138,7 +138,7 @@ async def test_upload_reads_one_version_through_overwrite_and_delete(monkeypatch
 @pytest.mark.parametrize('failed_stage', ['preparing', 'batch_committed'])
 async def test_upload_keeps_its_receipt_when_progress_cannot_be_written(monkeypatch, tmp_path, failed_stage):
     monkeypatch.setattr('twinkle_server.checkpoint.training_run_manager.TWINKLE_DEFAULT_SAVE_DIR', str(tmp_path))
-    checkpoint = create_checkpoint_manager('owner', client_type='twinkle').training_run_manager.get_base_dir() / 'saved'
+    checkpoint = create_checkpoint_manager('owner').training_run_manager.get_base_dir() / 'saved'
     checkpoint.mkdir(parents=True)
     router = TrainingRouter.__new__(TrainingRouter)
     router.model = SimpleNamespace(name='public-model')
@@ -180,7 +180,7 @@ async def test_upload_keeps_its_receipt_when_progress_cannot_be_written(monkeypa
 @pytest.mark.asyncio
 async def test_keyed_upload_reconnects_to_original_task(monkeypatch, tmp_path):
     monkeypatch.setattr('twinkle_server.checkpoint.training_run_manager.TWINKLE_DEFAULT_SAVE_DIR', str(tmp_path))
-    checkpoint = create_checkpoint_manager('owner', client_type='twinkle').training_run_manager.get_base_dir() / 'saved'
+    checkpoint = create_checkpoint_manager('owner').training_run_manager.get_base_dir() / 'saved'
     checkpoint.mkdir(parents=True)
     first_claim, allow_first_claim = asyncio.Event(), asyncio.Event()
     registered, continue_submission = asyncio.Event(), asyncio.Event()

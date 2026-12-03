@@ -321,7 +321,7 @@ def _register_twinkle_sampler_routes(app: FastAPI, self_fn: Callable[[], Sampler
         training_id = None
         deployed_uri = None
         if body.adapter_uri:
-            checkpoint_manager = create_checkpoint_manager(token, client_type='twinkle')
+            checkpoint_manager = create_checkpoint_manager(token)
             training_id = await asyncio.to_thread(checkpoint_manager.sampling_training_id, body.adapter_uri)
         else:
             deployed_uri = _deployed_adapter_uri(self, body.adapter_name, body.require_deployed_adapter)
@@ -487,7 +487,7 @@ def _register_twinkle_sampler_routes(app: FastAPI, self_fn: Callable[[], Sampler
         for adapter_path in body.adapter_paths:
             if adapter_path.startswith('twinkle://'):
                 from twinkle_server.checkpoint import create_checkpoint_manager
-                checkpoint_manager = create_checkpoint_manager(token, client_type='twinkle')
+                checkpoint_manager = create_checkpoint_manager(token)
                 _, adapter_path = checkpoint_manager.parse_adapter_uri(adapter_path)
             resolved_paths.append(adapter_path)
         unload = getattr(self.sampler, 'unload_adapter_paths', None)

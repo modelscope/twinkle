@@ -520,7 +520,7 @@ class ComputeWorker:
         self._detached_tasks[running] = task
         scope = task.execution_scope
         if scope is not None:
-            scope.track(running, task.request_id)
+            scope.track(running)
 
         def done(completed: asyncio.Task) -> None:
             self._detached_tasks.pop(completed, None)

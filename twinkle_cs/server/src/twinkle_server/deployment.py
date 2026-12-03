@@ -26,12 +26,10 @@ the per-builder execution order exactly
 wrapping the full response path when enabled.
 """
 from __future__ import annotations
-import asyncio
 import logging
 import traceback
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
-from contextvars import Context
 from typing import Any
 
 from fastapi import FastAPI, Request
@@ -340,17 +338,10 @@ class LazyCleanupMixin:
     """
 
     _state_cleanup_started: bool = False
-    _state_cleanup_start: asyncio.Task[None] | None = None
 
     async def _ensure_state_cleanup_started(self) -> None:
         if self._state_cleanup_started:
             return
-        if self._state_cleanup_start is None or self._state_cleanup_start.done():
-            # Initialize once even when Ray Serve cancels the first HTTP probe.
-            self._state_cleanup_start = Context().run(asyncio.create_task, self._start_state_cleanup())
-        await asyncio.shield(self._state_cleanup_start)
-
-    async def _start_state_cleanup(self) -> None:
         try:
             # Idempotent via the ResourceCleanupCoordinator's own start guard.
             await self.state.start_cleanup_task()

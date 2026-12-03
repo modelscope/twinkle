@@ -12,7 +12,7 @@ from pydantic import ValidationError
 from twinkle.protocol.types.training import Checkpoint
 from twinkle.utils.parallel import FileLock
 from .paths import CHECKPOINT_INFO_FILENAME, SAVE_DIR_POINTER_KEY, TRAIN_RUN_INFO_FILENAME, _hash_token
-from .training_run_manager import BaseTrainingRunManager
+from .training_run_manager import TrainingRunManager
 
 _PENDING_PREFIX = ".migrating-"
 _KINDS = {"weights": "training", "sampler_weights": "sampler"}
@@ -115,7 +115,8 @@ def _physical_path(public: Path, marker: Path, versions: Path) -> Path:
     return public
 
 
-def _plan_kind(directory: Path, run_id: str, moves: list[Path], updates: dict[Path, dict]) -> None:
+def _plan_kind(directory: Path, run_id: str, moves: list[Path], updates: dict[Path, dict],
+               legacy_live: dict[Path, Path]) -> None:
     if directory.is_symlink() or (directory.exists() and not directory.is_dir()):
         raise ValueError(f"Expected a regular checkpoint directory at {directory}")
     if not directory.exists():
@@ -159,9 +160,11 @@ def _plan_kind(directory: Path, run_id: str, moves: list[Path], updates: dict[Pa
                 or name != "latest"
                 or not alias.name.startswith("live_")
                 or not alias.is_symlink()
-                or alias.readlink() != Path("latest")
+                or (alias.readlink() != Path("latest") and alias.resolve() != physical)
             ):
                 raise ValueError(f"Checkpoint ID does not match {public}")
+            legacy_live[public] = alias
+            normalized["ephemeral"] = True
         if normalized != data:
             updates[info] = normalized
         if not public.is_symlink():
@@ -186,7 +189,23 @@ def _publish_directory(public: Path) -> None:
     marker.replace(public)
 
 
-def migrate_checkpoints(save_roots: list[Path], *, apply: bool = False) -> tuple[int, int]:
+def _publish_live_alias(latest: Path, alias: Path) -> None:
+    target = latest.resolve(strict=True).relative_to(latest.parent)
+    pending = alias.with_name(f".direct-{alias.name}")
+    if not pending.is_symlink():
+        pending.symlink_to(target, target_is_directory=True)
+    if pending.readlink() != target:
+        raise ValueError(f"Invalid sampler migration marker at {pending}")
+    pending.replace(alias)
+    # Only the alias in the metadata identifies this version. The others have
+    # already expired, even if a previous retirement failed to unlink them.
+    for previous in latest.parent.glob("live_*"):
+        if previous.is_symlink() and previous.readlink() == Path("latest"):
+            previous.unlink()
+    latest.unlink()
+
+
+def migrate_checkpoints(save_roots: list[Path], *, apply: bool = False) -> tuple[int, int, int]:
     """Validate all roots, then convert metadata and move directories in place."""
     roots = sorted({path.expanduser().resolve(strict=True) for path in save_roots})
     with ExitStack() as locks:
@@ -197,9 +216,10 @@ def migrate_checkpoints(save_roots: list[Path], *, apply: bool = False) -> tuple
                 locks.enter_context(FileLock(str(root / ".checkpoint-migration.lock"), timeout=0))
         moves: list[Path] = []
         updates: dict[Path, dict] = {}
+        legacy_live: dict[Path, Path] = {}
         for run, data in _runs(roots).items():
             for kind in _KINDS:
-                _plan_kind(run / kind, run.name, moves, updates)
+                _plan_kind(run / kind, run.name, moves, updates, legacy_live)
             normalized = data.copy()
             info = run / TRAIN_RUN_INFO_FILENAME
             for field, kind in (("last_checkpoint", "weights"), ("last_sampler_checkpoint", "sampler_weights")):
@@ -209,7 +229,9 @@ def migrate_checkpoints(save_roots: list[Path], *, apply: bool = False) -> tuple
                 updates[info] = normalized
         if apply:
             for path, data in updates.items():
-                BaseTrainingRunManager._write_json_atomic(path, data)
+                TrainingRunManager._write_json_atomic(path, data)
             for public in moves:
                 _publish_directory(public)
-        return len(moves), len(updates)
+            for latest, alias in legacy_live.items():
+                _publish_live_alias(latest, alias)
+        return len(moves), len(updates), len(legacy_live)

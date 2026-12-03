@@ -142,14 +142,14 @@ def migrate_checkpoints_cmd(
     from twinkle_server.checkpoint.paths import TWINKLE_DEFAULT_SAVE_DIR
 
     try:
-        moved, updated = migrate_checkpoints(save_roots or [Path(TWINKLE_DEFAULT_SAVE_DIR)], apply=apply)
+        moved, updated, aliases = migrate_checkpoints(save_roots or [Path(TWINKLE_DEFAULT_SAVE_DIR)], apply=apply)
     except (OSError, ValueError, Timeout) as exc:
         typer.echo(f'error: {exc}', err=True)
         raise typer.Exit(code=2) from None
     if apply:
-        typer.echo(f'Migrated {moved} checkpoint directories and updated {updated} metadata files.')
+        typer.echo(f'Migrated {moved} checkpoint directories and updated {updated} metadata files; converted {aliases} legacy sampler aliases.')
     else:
-        typer.echo(f'Dry run: {moved} checkpoint directories and {updated} metadata files to migrate.')
+        typer.echo(f'Dry run: {moved} checkpoint directories and {updated} metadata files to migrate; {aliases} legacy sampler aliases to convert.')
 
 
 def main(argv: list[str] | None = None) -> int:

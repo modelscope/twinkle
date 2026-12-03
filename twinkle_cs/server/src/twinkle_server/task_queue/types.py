@@ -32,12 +32,9 @@ checkpoint_execution: ContextVar[CheckpointExecution | None] = ContextVar('check
 class ExecutionScope:
     """Completion witnesses for an operation, independent of its client future."""
     jobs: set[asyncio.Task] = field(default_factory=set)
-    request_ids: set[str] = field(default_factory=set)
 
-    def track(self, job: asyncio.Task, request_id: str | None = None) -> None:
+    def track(self, job: asyncio.Task) -> None:
         self.jobs.add(job)
-        if request_id is not None:
-            self.request_ids.add(request_id)
 
     async def wait(self):
         observed = set()

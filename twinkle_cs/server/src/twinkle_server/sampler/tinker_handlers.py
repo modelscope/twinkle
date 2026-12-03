@@ -81,7 +81,7 @@ def _register_tinker_sampler_routes(app: FastAPI, self_fn: Callable[[], SamplerM
         validate_prompt_lengths(self, (len(prompt_tokens),))
         training_id = None
         if model_path:
-            checkpoint_manager = create_checkpoint_manager(token, client_type='tinker')
+            checkpoint_manager = create_checkpoint_manager(token)
             training_id = await asyncio.to_thread(checkpoint_manager.sampling_training_id, model_path)
 
         async def _do_sample():

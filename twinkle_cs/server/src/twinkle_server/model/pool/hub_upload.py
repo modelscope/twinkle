@@ -31,7 +31,7 @@ async def submit_upload(router, token: str, body: UploadToHubRequest) -> TaskEnv
         fingerprint = hashlib.sha256(payload.encode()).hexdigest()
 
     async def upload():
-        manager = create_checkpoint_manager(token, client_type="twinkle")
+        manager = create_checkpoint_manager(token)
         loop = asyncio.get_running_loop()
 
         async def record_progress(progress):

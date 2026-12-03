@@ -60,8 +60,8 @@ async def sample_with_weights(service, resolved_uri: str | None, generate, *, fu
 
 
 @asynccontextmanager
-async def hold_sampling_checkpoint(token, uri, *, client_type='twinkle', physical_path=None):
-    manager = create_checkpoint_manager(token, client_type=client_type)
+async def hold_sampling_checkpoint(token, uri, *, physical_path=None):
+    manager = create_checkpoint_manager(token)
     async with manager.hold_adapter_uri(uri, physical_path=physical_path) as path:
         yield path
 
@@ -70,7 +70,7 @@ async def sample_with_checkpoint(service, request, token, uri, generate, *, clie
     if not uri:
         return await sample_with_weights(service, None, generate)
     async with hold_sampling_checkpoint(
-        token, uri, client_type=client_type, physical_path=request.scope.get('state', {}).get('checkpoint_path'),
+        token, uri, physical_path=request.scope.get('state', {}).get('checkpoint_path'),
     ) as (path, _):
         if client_type == 'tinker' and path and not await asyncio.to_thread(os.path.exists, path):
             raise RequestRejectedError(f'Adapter URI {uri} does not exist. Please check the model path.')

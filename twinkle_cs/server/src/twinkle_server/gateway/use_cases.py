@@ -3,9 +3,7 @@
 
 What is *not* here is the point: ``create_session`` / ``touch_session`` were one-line
 forwards to ``state``, so "is it in this file?" told a reader nothing. Now the file holds
-only the long-poll loop and the five checkpoint use cases, which wire up
-``create_*_manager(token, client_type)`` -- i.e. things a handler cannot express in one
-line. The four handlers that call ``self.state`` directly (``get_capacity_info``,
+only the long-poll loop and checkpoint deletion with its missing-path policy. The four handlers that call ``self.state`` directly (``get_capacity_info``,
 ``cancel_future``, ``get_cleanup_stats``, ``get_model_metadata``) deliberately stay
 direct: wrapping them for symmetry would add forwarding, not structure.
 """
@@ -15,7 +13,7 @@ import asyncio
 from dataclasses import dataclass
 from typing import Any
 
-from twinkle_server.checkpoint import create_checkpoint_manager, create_training_run_manager
+from twinkle_server.checkpoint import create_checkpoint_manager, TrainingRunManager
 from twinkle_server.exceptions import RequestRejectedError, ResourceNotFoundError
 from twinkle_server.lifecycle.poll_config import long_poll_window, retrieve_poll_interval
 
@@ -51,26 +49,11 @@ async def poll_future(
         await asyncio.sleep(interval)
 
 
-def list_training_runs(token: str, client_type: str, *, limit: int, offset: int) -> Any:
-    return create_training_run_manager(token, client_type=client_type).list_runs(limit=limit, offset=offset)
-
-
-def get_training_run(token: str, client_type: str, run_id: str, *, check_permission: bool = False) -> Any | None:
-    manager = create_training_run_manager(token, client_type=client_type)
-    if check_permission and hasattr(manager, 'get_with_permission'):
-        return manager.get_with_permission(run_id)
-    return manager.get(run_id)
-
-
-def list_checkpoints(token: str, client_type: str, run_id: str) -> Any | None:
-    return create_checkpoint_manager(token, client_type=client_type).list_checkpoints(run_id)
-
-
-def delete_checkpoint(token: str, client_type: str, run_id: str, checkpoint_id: str, *,
+def delete_checkpoint(token: str, run_id: str, checkpoint_id: str, *,
                       missing_ok: bool = False) -> bool:
-    manager = create_checkpoint_manager(token, client_type=client_type)
+    manager = create_checkpoint_manager(token)
     if missing_ok:
-        if get_training_run(token, client_type, run_id, check_permission=True) is None:
+        if TrainingRunManager(token).get_with_permission(run_id) is None:
             raise ResourceNotFoundError('Training run not found or access denied')
         kind, _, name = checkpoint_id.partition('/')
         if kind not in ('weights', 'sampler_weights') or not name or name == '.' or '/' in name:
@@ -84,7 +67,3 @@ def delete_checkpoint(token: str, client_type: str, run_id: str, checkpoint_id: 
         except FileNotFoundError:
             return True
     return False
-
-
-def get_weights_info(token: str, client_type: str, path: str) -> Any | None:
-    return create_checkpoint_manager(token, client_type=client_type).get_weights_info(path)

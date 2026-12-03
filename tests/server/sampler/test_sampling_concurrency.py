@@ -557,7 +557,7 @@ async def test_invalid_checkpoint_rejects_request_without_disabling_sampling(mak
 @pytest.mark.parametrize('dialect', ['twinkle', 'tinker'])
 async def test_direct_sampling_can_read_its_version_during_overwrite(make_service, tmp_path, monkeypatch, dialect):
     monkeypatch.setattr('twinkle_server.checkpoint.training_run_manager.TWINKLE_DEFAULT_SAVE_DIR', str(tmp_path))
-    manager = create_checkpoint_manager('token', client_type=dialect)
+    manager = create_checkpoint_manager('token')
     manager.training_run_manager._write_info('run', {'base_model': 'mock-model'})
     service = make_service()
     service.sampler.release.clear()

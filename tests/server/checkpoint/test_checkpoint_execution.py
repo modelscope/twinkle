@@ -29,7 +29,7 @@ async def _terminal(queue, request_id):
 @pytest.mark.parametrize('fail_write', [False, True])
 async def test_slow_training_save_allows_peer_rollout_and_step(fail_write, tmp_path, monkeypatch):
     monkeypatch.setattr('twinkle_server.checkpoint.training_run_manager.TWINKLE_DEFAULT_SAVE_DIR', str(tmp_path))
-    manager = create_checkpoint_manager('one-token', client_type='twinkle')
+    manager = create_checkpoint_manager('one-token')
     manager.training_run_manager._write_info('training-a', {'base_model': 'test-model'})
     public = manager.get_ckpt_dir('training-a', 'weights/same-step')
 
@@ -380,7 +380,7 @@ async def test_ray_rank_local_checkpoint_transfer_uses_only_the_ranks_optimizer(
     ranks = [Rank.remote(rank) for rank in range(world_size)]
     try:
         if fail_stage:
-            manager = create_checkpoint_manager('review-token', client_type='twinkle')
+            manager = create_checkpoint_manager('review-token')
             monkeypatch.setattr(
                 'twinkle_server.checkpoint.training_run_manager.TWINKLE_DEFAULT_SAVE_DIR', str(tmp_path))
             manager.training_run_manager._write_info('run', {'base_model': 'test-model'})

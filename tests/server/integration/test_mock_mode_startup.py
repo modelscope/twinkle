@@ -301,7 +301,7 @@ def _exercise_tinker_session(client) -> None:
     from pathlib import Path
     from peft import LoraConfig
     from twinkle_server.checkpoint import create_checkpoint_manager
-    checkpoint_manager = create_checkpoint_manager('EMPTY_TOKEN', client_type='tinker')
+    checkpoint_manager = create_checkpoint_manager('EMPTY_TOKEN')
     sampler_dir = Path(checkpoint_manager.resolve_checkpoint_dir(sampler_ckpt.path)).resolve()
     LoraConfig(r=4, target_modules='all-linear').save_pretrained(sampler_dir)
     # Gateway's /asample resolves ``base_model`` from ``body.base_model`` or

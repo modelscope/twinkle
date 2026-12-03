@@ -32,7 +32,7 @@ def _legacy_checkpoint(manager, save_dir, kind="weights", name="step", *, live=F
         "tinker_path": f"twinkle://run/{checkpoint_id}",
     }
     (published / "checkpoint_metadata.json").write_text(json.dumps(record))
-    run.update("run", {"last_checkpoint" if kind == "weights" else "last_sampler_checkpoint": record})
+    run.set_last_checkpoint("run", record, is_sampler=kind == "sampler_weights")
     return published, record
 
 
@@ -43,9 +43,8 @@ async def test_migration_dry_run_resume_and_checkpoint_lifecycle(tmp_path, monke
     root.mkdir()
     custom.mkdir()
     monkeypatch.setattr("twinkle_server.checkpoint.training_run_manager.TWINKLE_DEFAULT_SAVE_DIR", str(root))
-    tinker = create_checkpoint_manager("owner", client_type="tinker")
-    native = create_checkpoint_manager("owner", client_type="twinkle")
-    public, record = _legacy_checkpoint(tinker, custom, kind, name, live=live)
+    native = create_checkpoint_manager("owner")
+    public, record = _legacy_checkpoint(native, custom, kind, name, live=live)
     uri = record["tinker_path"]
     checkpoint_id = record["checkpoint_id"]
     runner = CliRunner()
@@ -79,13 +78,15 @@ async def test_migration_dry_run_resume_and_checkpoint_lifecycle(tmp_path, monke
 
     result = runner.invoke(app, [*command, "--apply"])
     assert result.exit_code == 0, result.output
-    assert public.resolve(strict=True) == original
+    assert Path(native.resolve_checkpoint_dir(uri)).resolve(strict=True) == original
+    if live:
+        assert not public.is_symlink()
     assert not marker.is_symlink()
     result = runner.invoke(app, [*command, "--apply"])
     assert result.exit_code == 0
     assert "Migrated 0 checkpoint directories and updated 0 metadata files" in result.output
     assert native.list_checkpoints("run").checkpoints[0].twinkle_path == uri
-    assert tinker.get("run", checkpoint_id).tinker_path == uri
+    assert native.get("run", checkpoint_id).twinkle_path == uri
     assert Path(native.resolve_checkpoint_dir(uri)).resolve() == original
     assert json.loads((original / "checkpoint_metadata.json").read_text())["twinkle_path"] == uri
     assert "tinker_path" not in json.loads((original / "checkpoint_metadata.json").read_text())
@@ -98,7 +99,7 @@ async def test_migration_dry_run_resume_and_checkpoint_lifecycle(tmp_path, monke
         (path / "weights").write_text("new weights")
         return str(path)
 
-    with tinker.hold_upload_dir(uri) as folder:
+    with native.hold_upload_dir(uri) as folder:
         if live:
             # Publishing another unnamed sampler checkpoint retires the old live URI.
             new_uri, directory = await native.save_sampler("run", None, write)
@@ -107,7 +108,7 @@ async def test_migration_dry_run_resume_and_checkpoint_lifecycle(tmp_path, monke
             assert new_uri == uri
         assert Path(directory, "weights").read_text() == "new weights"
         assert (Path(folder) / "weights").read_text() == "old weights"
-        assert tinker.delete("run", native.parse_path(new_uri).checkpoint_id)
+        assert native.delete("run", native.parse_path(new_uri).checkpoint_id)
         assert not Path(directory).exists()
     assert not original.exists()
 

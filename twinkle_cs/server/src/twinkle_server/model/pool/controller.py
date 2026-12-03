@@ -152,9 +152,11 @@ class TrainingController:
             training.terminal_reason = "orphaned_replica"
             training.terminal_at = time.time()
             await self.store.retire(training)
-        await self.store.models.rebuild_indexes()
         if old_controller:
             await self.store.models.unregister_replica(old_controller["epoch"])
+        # This controller owns admission for the persistence namespace.
+        # Repair quota only after the old owner has stopped and before opening admission.
+        await self.store.models.rebuild_indexes()
         await self.store.models.register_replica(self.epoch, 0)
         await self.store.models.touch_replica_last_seen(self.epoch)
         try:

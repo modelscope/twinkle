@@ -11,7 +11,7 @@ from twinkle.protocol.serialize import deserialize_object
 from twinkle.protocol.types import model as native
 from twinkle.protocol.types.training import CreateModelRequest
 from twinkle.protocol.types.training import LoraConfig as RunLoraConfig
-from twinkle_server.checkpoint import create_training_run_manager
+from twinkle_server.checkpoint import TrainingRunManager
 from twinkle_server.exceptions import ResourceNotFoundError
 from twinkle_server.lifecycle.submit import backend_kwargs
 from twinkle_server.middleware.auth import get_session_id_from_request, get_token_from_request
@@ -180,7 +180,7 @@ class TrainingRuntime:
                 await self.call_backend(self.model.set_optimizer, "Adam", adapter_name=backend_adapter)
 
             def save_training_metadata():
-                create_training_run_manager(training.token, client_type=request.client_type).save(adapter, run_config)
+                TrainingRunManager(training.token).save(adapter, run_config)
 
             await asyncio.to_thread(save_training_metadata)
 

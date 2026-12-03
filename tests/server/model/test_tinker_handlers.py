@@ -221,12 +221,12 @@ class _SaveWeightsDummyManagement:
 async def test_training_save_records_metadata_only_after_backend_success(monkeypatch, tmp_path, fail_backend, full_mode):
     from pathlib import Path
     import twinkle_server.model.tinker_handlers as handlers
-    from twinkle_server.checkpoint.tinker import TinkerCheckpointManager, TinkerTrainingRunManager
+    from twinkle_server.checkpoint import CheckpointManager, TrainingRunManager
 
     monkeypatch.setattr('twinkle_server.checkpoint.training_run_manager.TWINKLE_DEFAULT_SAVE_DIR', str(tmp_path))
-    runs = TinkerTrainingRunManager('token1')
+    runs = TrainingRunManager('token1')
     runs._write_info('model1', {'base_model': 'test-model'})
-    manager = TinkerCheckpointManager('token1', runs)
+    manager = CheckpointManager('token1', runs)
     monkeypatch.setattr(handlers, 'create_checkpoint_manager', lambda *args, **kwargs: manager)
     management = _SaveWeightsDummyManagement()
     management.train_mode = 'full' if full_mode else 'lora'
@@ -263,9 +263,9 @@ async def test_training_save_records_metadata_only_after_backend_success(monkeyp
 @pytest.mark.parametrize('path,output_dir', [('org/model', None), ('twinkle://model1/weights/step', 'local')])
 async def test_load_weights_resolves_location_and_preserves_optimizer_flag(monkeypatch, tmp_path, path, output_dir):
     import twinkle_server.model.tinker_handlers as handlers
-    from twinkle_server.checkpoint.tinker import TinkerCheckpointManager, TinkerTrainingRunManager
+    from twinkle_server.checkpoint import CheckpointManager, TrainingRunManager
     monkeypatch.setattr('twinkle_server.checkpoint.training_run_manager.TWINKLE_DEFAULT_SAVE_DIR', str(tmp_path))
-    manager = TinkerCheckpointManager('token1', TinkerTrainingRunManager('token1'))
+    manager = CheckpointManager('token1', TrainingRunManager('token1'))
     if output_dir:
         from pathlib import Path
 
@@ -328,7 +328,7 @@ async def test_sampler_save_materializes_weights_and_returns_sdk_mode(monkeypatc
     from twinkle_server.checkpoint import create_checkpoint_manager
     import twinkle_server.model.tinker_handlers as handlers
     monkeypatch.setattr('twinkle_server.checkpoint.training_run_manager.TWINKLE_DEFAULT_SAVE_DIR', str(tmp_path))
-    manager = create_checkpoint_manager('token1', client_type='tinker')
+    manager = create_checkpoint_manager('token1')
     manager.training_run_manager._write_info('model1', {'base_model': 'test-model'})
     monkeypatch.setattr(handlers, 'create_checkpoint_manager', lambda *args, **kwargs: manager)
     management = _SaveWeightsDummyManagement()

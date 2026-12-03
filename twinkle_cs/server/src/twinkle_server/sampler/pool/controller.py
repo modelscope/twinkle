@@ -377,14 +377,13 @@ class SamplerController:
                     await dispatch(timeout)
                     return
                 token, uri = checkpoint
-                client_type = "tinker" if endpoint.startswith("tinker/") else "twinkle"
                 loop = asyncio.get_running_loop()
                 deadline = loop.time() + timeout
                 async with AsyncExitStack() as stack:
                     try:
                         async with asyncio.timeout_at(deadline):
                             path, managed_checkpoint = await stack.enter_async_context(
-                                hold_sampling_checkpoint(token, uri, client_type=client_type)
+                                hold_sampling_checkpoint(token, uri)
                             )
                             payload["checkpoint_path"] = path
                             full_path = path if await asyncio.to_thread(is_full_checkpoint, path) else None

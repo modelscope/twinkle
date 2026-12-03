@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from .app import ModelManagement
 
-from twinkle_server.checkpoint import create_checkpoint_manager, create_training_run_manager
+from twinkle_server.checkpoint import create_checkpoint_manager, TrainingRunManager
 from twinkle_server.exceptions import RequestRejectedError
 from twinkle_server.lifecycle.submit import submit_training_task
 from twinkle_server.validation import assert_sampler_weights_supported
@@ -49,7 +49,7 @@ def _register_model_tinker_routes(app: FastAPI, self_fn: Callable[[], ModelManag
                        self: ModelManagement = Depends(self_fn)) -> types.GetInfoResponse:
         request.state.training_id = body.model_id
         token = await self._on_request_start(request)
-        training_run_manager = create_training_run_manager(token, client_type='tinker')
+        training_run_manager = TrainingRunManager(token)
         metadata = training_run_manager.get(str(body.model_id))
         model_name = metadata.base_model if metadata else self.base_model
         lora_rank = None
@@ -210,7 +210,7 @@ def _register_model_tinker_routes(app: FastAPI, self_fn: Callable[[], ModelManag
         async def _do_save():
             adapter_name = body.model_id
             self.assert_resource_exists(adapter_name)
-            checkpoint_manager = create_checkpoint_manager(token, client_type='tinker')
+            checkpoint_manager = create_checkpoint_manager(token)
             save_weights = partial(
                 save_checkpoint_weights,
                 self,
@@ -242,7 +242,7 @@ def _register_model_tinker_routes(app: FastAPI, self_fn: Callable[[], ModelManag
         async def _do_save_for_sampler():
             adapter_name = body.model_id
             self.assert_resource_exists(adapter_name)
-            checkpoint_manager = create_checkpoint_manager(token, client_type='tinker')
+            checkpoint_manager = create_checkpoint_manager(token)
 
             save_weights = partial(
                 save_checkpoint_weights,
@@ -292,7 +292,7 @@ def _register_model_tinker_routes(app: FastAPI, self_fn: Callable[[], ModelManag
             # Path resolution (token isolation, twinkle-vs-external path shapes) is a
             # server storage policy and belongs in the handler, not in the GPU-side
             # backend actor. The backend receives an already-resolved location.
-            checkpoint_manager = create_checkpoint_manager(token, client_type='tinker')
+            checkpoint_manager = create_checkpoint_manager(token)
             resolved = checkpoint_manager.resolve_load_path(body.path)
             model_adapter = self.resolve_model_adapter_name(adapter_name)
             fallback = partial(

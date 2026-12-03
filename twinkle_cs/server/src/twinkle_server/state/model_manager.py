@@ -71,7 +71,7 @@ class ModelManager(BaseManager[ModelRecord]):
     async def rebuild_indexes(self) -> None:
         """Rebuild the per-token model counters from the persisted ``model::*`` records.
 
-        Called on cleanup-task start. The atomic ``token_count::<token>`` keys
+        Called by the training controller after orphan recovery and before admitting work. The atomic ``token_count::<token>`` keys
         are derived data; rebuilding them from the authoritative model records
         keeps them correct after a restart or a crash that left them stale.
         """
@@ -154,29 +154,6 @@ class ModelManager(BaseManager[ModelRecord]):
             if (ls is None and rid in registered) or (ls is not None and (now - ls) <= liveness_threshold):
                 alive.add(rid)
         return alive
-
-    async def get_available_replica_ids(self, candidate_ids: list[str]) -> list[str]:
-        """Return the subset of ``candidate_ids`` that still have capacity.
-
-        A replica has capacity when its persisted loaded-model count is strictly
-        less than its declared ``max_loras``. Unknown replicas (no capacity row
-        in the backend) are included conservatively — callers may not have
-        registered every candidate up front.
-        """
-        if not candidate_ids:
-            return []
-        replicas = await self._replicas.get_all()
-        loaded_per_replica = await self._loaded_per_replica(replica_filter=set(candidate_ids) | replicas.keys())
-        available: list[str] = []
-        for rid in candidate_ids:
-            max_loras = replicas.get(rid)
-            if max_loras is None:
-                # Unknown replica — include conservatively.
-                available.append(rid)
-                continue
-            if loaded_per_replica.get(rid, 0) < max_loras:
-                available.append(rid)
-        return available
 
     # ----- CRUD ----------------------------------------------------------- #
 

@@ -6,7 +6,7 @@ owns names, token-scoped paths, metadata and sampler publication. Concrete
 managers adapt stored metadata to their Tinker or Twinkle response models.
 
 Both checkpoint kinds stage files before publishing a version link and
-committing the run metadata. Sampler saves also support an ephemeral alias.
+committing the run metadata. Unnamed sampler saves publish an ephemeral URI that points directly to its version.
 """
 from __future__ import annotations
 
@@ -18,7 +18,6 @@ import shutil
 import tempfile
 import time
 import uuid
-from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Iterator
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from datetime import datetime
@@ -28,13 +27,13 @@ from typing import Any, Protocol
 from twinkle import get_logger
 from twinkle.hub import HubOperation
 from twinkle.protocol.types import ResolvedLoadPath
-from twinkle.protocol.types.training import Checkpoint, ParsedCheckpointTwinklePath
+from twinkle.protocol.types.training import Checkpoint, CheckpointsListResponse, ParsedCheckpointTwinklePath
 from twinkle.utils.parallel import FileLock, acquire_lock, release_lock
 from twinkle.utils.storage import is_remote_url
 from twinkle_server.exceptions import RequestRejectedError
 from .paths import CHECKPOINT_INFO_FILENAME, ensure_inside, validate_user_path
 from .versions import CheckpointPin, reclaim_retired_versions, retire_version
-from .training_run_manager import BaseFileManager, BaseTrainingRunManager
+from .training_run_manager import TrainingRunManager
 
 logger = get_logger()
 
@@ -126,7 +125,7 @@ class _CheckpointFiles:
     Staging-directory lifetime and save serialization belong to the caller.
     """
 
-    def __init__(self, save_dir: Path, staging_dir: Path, name: str, version_id: str, live_alias_name: str | None):
+    def __init__(self, save_dir: Path, staging_dir: Path, name: str, version_id: str):
         self.staged_checkpoint = staging_dir / name
         self.checkpoint_path = save_dir / name
         self._save_dir = save_dir
@@ -137,9 +136,7 @@ class _CheckpointFiles:
             raise RequestRejectedError(f'Checkpoint name is occupied by an unmanaged path: {name}')
         self._previous_version = self.checkpoint_path.resolve() if self._previous_link is not None else None
         self._new_link = staging_dir / '.new'
-        self._live_alias = save_dir / live_alias_name if live_alias_name else None
         self._link_published = False
-        self._alias_published = False
 
     def publish(self, metadata: dict[str, Any]) -> None:
         """Publish the complete weights; retain a backup until metadata commits."""
@@ -150,14 +147,9 @@ class _CheckpointFiles:
 
         self._new_link.replace(self.checkpoint_path)
         self._link_published = True
-        if self._live_alias is not None:
-            self._live_alias.symlink_to('latest', target_is_directory=True)
-            self._alias_published = True
 
     def rollback(self) -> None:
         """Restore the previous public path and discard the uncommitted version."""
-        if self._alias_published:
-            self._live_alias.unlink()
         if self._link_published:
             if self._previous_link is None:
                 self.checkpoint_path.unlink()
@@ -167,7 +159,7 @@ class _CheckpointFiles:
         shutil.rmtree(self._version_dir, ignore_errors=True)
 
     def cleanup_obsolete(self) -> None:
-        """After commit, remove unreferenced weights and older ephemeral aliases."""
+        """After commit, retire the replaced named version."""
         previous = self._previous_version
         versions_dir = self._version_dir.parent.resolve()
         if previous is not None and previous.parent == versions_dir:
@@ -176,22 +168,12 @@ class _CheckpointFiles:
             if not still_referenced:
                 retire_version(previous)
 
-        if self._live_alias is not None:
-            for path in self._save_dir.glob('live_*'):
-                if path != self._live_alias and path.is_symlink() and path.readlink() == Path('latest'):
-                    path.unlink()
-
-
-class BaseCheckpointManager(BaseFileManager, ABC):
-    """Checkpoint storage policy shared by Tinker and Twinkle.
-
-    Subclasses implement only protocol-specific metadata and response construction.
-    Backend calls, optimizer options and task scheduling remain in the handlers.
-    """
+class CheckpointManager:
+    """Token-scoped checkpoint storage shared by both client protocols."""
 
     path_prefix = 'twinkle://'
 
-    def __init__(self, token: str, training_run_manager: BaseTrainingRunManager):
+    def __init__(self, token: str, training_run_manager: TrainingRunManager):
         """
         Initialize the manager with a user token.
 
@@ -201,45 +183,6 @@ class BaseCheckpointManager(BaseFileManager, ABC):
         """
         self.token = token
         self.training_run_manager = training_run_manager
-
-    @abstractmethod
-    def _parse_checkpoint(self, data: dict[str, Any]) -> Any:
-        """
-        Parse checkpoint data into the appropriate model.
-
-        Args:
-            data: Raw checkpoint data
-
-        Returns:
-            Checkpoint model instance
-        """
-        pass
-
-    @abstractmethod
-    def _create_checkpoints_response(self, checkpoints: list[Any]) -> Any:
-        """
-        Create a checkpoints list response.
-
-        Args:
-            checkpoints: List of checkpoints
-
-        Returns:
-            CheckpointsListResponse model instance
-        """
-        pass
-
-    @abstractmethod
-    def _create_weights_info(self, run_info: dict[str, Any]) -> Any:
-        """
-        Create weights info from run info.
-
-        Args:
-            run_info: Training run info
-
-        Returns:
-            WeightsInfoResponse model instance
-        """
-        pass
 
     def get_ckpt_dir(self, model_id: str, checkpoint_id: str) -> Path:
         """
@@ -316,7 +259,7 @@ class BaseCheckpointManager(BaseFileManager, ABC):
             checkpoint_type=checkpoint_type,
             time=datetime.now(),
             twinkle_path=path,
-            size_bytes=self.get_dir_size(checkpoint_path),
+            size_bytes=sum(path.stat().st_size for path in checkpoint_path.rglob('*') if path.is_file()),
             base_model=run_info.get('base_model'),
             is_lora=run_info.get('is_lora', False),
             lora_rank=run_info.get('lora_rank'),
@@ -331,23 +274,17 @@ class BaseCheckpointManager(BaseFileManager, ABC):
 
     async def save_sampler(self, model_id: str, name: str | None,
                            save_weights: _CheckpointWeightSaver) -> tuple[str, str]:
-        """Save weights, publish their link, then commit the run metadata.
-
-        Named saves persist; unnamed saves replace ``latest`` and return a unique
-        live URI. Return the public URI and checkpoint path. Resolving that URI
-        yields a new physical path on overwrite, so backend caches see new weights.
-        Both client dialects share the lock and the failure rollback below.
-        """
+        """Commit sampler weights without rebinding a previously issued ephemeral URI."""
         explicit_name = self.get_ckpt_name(name) if name else None
-        if explicit_name == 'latest':
-            raise RequestRejectedError('Checkpoint name "latest" is reserved for unnamed sampler saves.')
-        return await self._save_transaction(model_id, explicit_name or 'latest', save_weights, is_sampler=True)
+        if explicit_name and (explicit_name == 'latest' or re.fullmatch(r'live_[0-9a-f]{32}', explicit_name)):
+            raise RequestRejectedError(f'Checkpoint name "{explicit_name}" is reserved for unnamed sampler saves.')
+        return await self._save_transaction(model_id, explicit_name, save_weights, is_sampler=True)
 
-    async def _save_transaction(self, model_id: str, name: str, save_weights: _CheckpointWeightSaver,
+    async def _save_transaction(self, model_id: str, name: str | None, save_weights: _CheckpointWeightSaver,
                                 *, is_sampler: bool) -> tuple[str, str | None]:
         version_id = uuid.uuid4().hex
-        live_alias_name = f'live_{version_id}' if is_sampler and name == 'latest' else None
-        uri_name = live_alias_name or name
+        ephemeral = name is None
+        name = name or f'live_{version_id}'
         save_dir = Path(await asyncio.to_thread(self.get_save_dir, model_id, is_sampler=is_sampler))
         save_dir.mkdir(parents=True, exist_ok=True)
         async with _hold_checkpoint_lock(save_dir):
@@ -357,8 +294,7 @@ class BaseCheckpointManager(BaseFileManager, ABC):
                     save_dir=save_dir,
                     staging_dir=Path(staging.name),
                     name=name,
-                    version_id=version_id,
-                    live_alias_name=live_alias_name)
+                    version_id=version_id)
                 perf = os.environ.get('TWINKLE_PERF') == '1'
                 t0 = time.perf_counter() if perf else 0.0
                 backend_path = await save_weights(name=name, output_dir=staging.name)
@@ -366,34 +302,52 @@ class BaseCheckpointManager(BaseFileManager, ABC):
                     logger.info('[server][perf] weight-save total %.3fs model=%s ckpt=%s sampler=%s',
                                 time.perf_counter() - t0, model_id, name, is_sampler)
 
-                await _commit_in_thread(self._commit_checkpoint, files, model_id, uri_name, is_sampler)
+                await _commit_in_thread(self._commit_checkpoint, files, model_id, name, is_sampler, ephemeral)
             finally:
                 await _commit_in_thread(staging.cleanup)
         directory = files.checkpoint_path.as_posix() if is_sampler or backend_path is not None else None
         weights_type = 'sampler_weights' if is_sampler else 'weights'
-        return f'{self.path_prefix}{model_id}/{weights_type}/{uri_name}', directory
+        return f'{self.path_prefix}{model_id}/{weights_type}/{name}', directory
 
-    def _commit_checkpoint(self, files: _CheckpointFiles, model_id: str, uri_name: str, is_sampler: bool) -> None:
+    def _commit_checkpoint(self, files: _CheckpointFiles, model_id: str, name: str, is_sampler: bool,
+                           ephemeral: bool) -> None:
         try:
             if not files.staged_checkpoint.is_dir():
                 kind = 'sampler' if is_sampler else 'training'
                 raise RuntimeError(f'Backend did not materialize the {kind} checkpoint.')
             metadata = self._build_checkpoint_metadata(
-                model_id=model_id, name=uri_name, checkpoint_path=files.staged_checkpoint, is_sampler=is_sampler)
+                model_id=model_id, name=name, checkpoint_path=files.staged_checkpoint, is_sampler=is_sampler)
+            if ephemeral:
+                metadata['ephemeral'] = True
             files.publish(metadata)
             # Keep the backup until the run metadata commits.
-            field = 'last_sampler_checkpoint' if is_sampler else 'last_checkpoint'
-            self.training_run_manager.update(model_id, {field: metadata})
+            self.training_run_manager.set_last_checkpoint(model_id, metadata, is_sampler=is_sampler)
         except BaseException:
             files.rollback()
             raise
         try:
             files.cleanup_obsolete()
+            if ephemeral:
+                directory = files.checkpoint_path.parent
+                for pending in directory.glob('.retiring-live_*'):
+                    if pending.is_symlink():
+                        self._discard_checkpoint(directory / pending.name.removeprefix('.retiring-'), pending)
+                        pending.unlink()
+                for previous in directory.glob('live_*'):
+                    if (previous == files.checkpoint_path or not previous.is_symlink()
+                            or previous.resolve().parent != (directory / '.versions').resolve()):
+                        continue
+                    checkpoint_id = f'sampler_weights/{previous.name}'
+                    record = self._read_ckpt_info(model_id, checkpoint_id)
+                    if record and record.get('ephemeral') and record.get('checkpoint_id') == checkpoint_id:
+                        pending = previous.with_name(f'.retiring-{previous.name}')
+                        self._discard_checkpoint(previous, pending)
+                        pending.unlink()
             reclaim_retired_versions(files.checkpoint_path.parent / '.versions')
         except OSError:
             logger.warning('Could not reclaim a superseded checkpoint after commit', exc_info=True)
 
-    def get(self, model_id: str, checkpoint_id: str) -> Any | None:
+    def get(self, model_id: str, checkpoint_id: str) -> Checkpoint | None:
         """
         Get checkpoint metadata.
 
@@ -407,7 +361,7 @@ class BaseCheckpointManager(BaseFileManager, ABC):
         data = self._read_ckpt_info(model_id, checkpoint_id)
         if not data:
             return None
-        return self._parse_checkpoint(data)
+        return Checkpoint.model_validate(data)
 
     def _checkpoint_records(self, model_id: str, weight_dir: Path) -> Iterator[dict[str, Any]]:
         if not weight_dir.is_dir():
@@ -420,18 +374,18 @@ class BaseCheckpointManager(BaseFileManager, ABC):
             if data and data.get('checkpoint_id') == checkpoint_id:
                 yield data
 
-    def list_checkpoints(self, model_id: str) -> Any | None:
+    def list_checkpoints(self, model_id: str) -> CheckpointsListResponse | None:
         """List published checkpoints in creation order, excluding internal aliases."""
         run_dir = self.training_run_manager.get_model_dir(model_id)
         if not run_dir.is_dir():
             return None
         checkpoints = [
-            self._parse_checkpoint(data)
+            Checkpoint.model_validate(data)
             for kind in ('weights', 'sampler_weights')
             for data in self._checkpoint_records(model_id, run_dir / kind)
         ]
         checkpoints.sort(key=lambda ckpt: ckpt.time)
-        return self._create_checkpoints_response(checkpoints)
+        return CheckpointsListResponse(checkpoints=checkpoints, cursor=None)
 
     def delete(self, model_id: str, checkpoint_id: str) -> bool:
         """Remove a checkpoint and refresh only its kind's last-checkpoint pointer.
@@ -453,37 +407,32 @@ class BaseCheckpointManager(BaseFileManager, ABC):
 
     def _delete_checkpoint(self, model_id: str, checkpoint_id: str, *, ckpt_dir: Path) -> bool:
         pending = ckpt_dir.with_name(f'.deleting-{ckpt_dir.name}')
-        latest = ckpt_dir.with_name('latest') if ckpt_dir.parent.name == 'sampler_weights' else None
         if not pending.is_symlink():
-            if not ckpt_dir.is_symlink():
-                return False
-            target = ckpt_dir.resolve()
-            if target.parent != (ckpt_dir.parent / '.versions').resolve():
+            if not ckpt_dir.is_symlink() or ckpt_dir.resolve().parent != (ckpt_dir.parent / '.versions').resolve():
                 return False
             metadata = self._read_ckpt_info(model_id, checkpoint_id)
             if not metadata or metadata.get('checkpoint_id') != checkpoint_id:
                 return False
-            pending.symlink_to(target, target_is_directory=True)
-        self._remove_checkpoint_version(ckpt_dir, pending, latest)
+        self._discard_checkpoint(ckpt_dir, pending)
         self._refresh_checkpoint_pointer(model_id, ckpt_dir.parent)
         pending.unlink()
         return True
 
-    def _remove_checkpoint_version(self, ckpt_dir: Path, pending: Path, latest: Path | None) -> None:
-        target = ensure_inside(ckpt_dir.parent, pending.resolve())
-        if target.parent != (ckpt_dir.parent / '.versions').resolve():
+    def _discard_checkpoint(self, public: Path, pending: Path) -> None:
+        """Unpublish the chosen version. A marker preserves the target for retries."""
+        target = ensure_inside(public.parent, (pending if pending.is_symlink() else public).resolve())
+        if target.parent != (public.parent / '.versions').resolve():
             raise ValueError('Invalid checkpoint version deletion target')
-        # A newer checkpoint may have been published under the same name since a failed attempt.
-        for link in (ckpt_dir, latest):
-            if link is not None and link.is_symlink() and link.resolve() == target:
-                link.unlink()
+        if not pending.is_symlink():
+            public.replace(pending)
+        elif public.is_symlink() and public.resolve() == target:
+            public.unlink()
         retire_version(target)
 
     def _refresh_checkpoint_pointer(self, model_id: str, weight_dir: Path) -> None:
         records = self._checkpoint_records(model_id, weight_dir)
         latest = max(records, key=lambda record: datetime.fromisoformat(record['time']), default=None)
-        field = 'last_sampler_checkpoint' if weight_dir.name == 'sampler_weights' else 'last_checkpoint'
-        self.training_run_manager.update(model_id, {field: latest})
+        self.training_run_manager.set_last_checkpoint(model_id, latest, is_sampler=weight_dir.name == 'sampler_weights')
 
     def parse_path(self, path: str) -> ParsedCheckpointTwinklePath | None:
         """
@@ -511,7 +460,7 @@ class BaseCheckpointManager(BaseFileManager, ABC):
             checkpoint_id='/'.join(parts[1:]),
         )
 
-    def get_weights_info(self, checkpoint_path: str) -> Any | None:
+    def get_weights_info(self, checkpoint_path: str) -> dict[str, Any] | None:
         """Read local or Hub checkpoint metadata; unavailable weights return None."""
         try:
             resolved = self.resolve_load_path(checkpoint_path, validate_exists=False)
@@ -524,9 +473,9 @@ class BaseCheckpointManager(BaseFileManager, ABC):
         ckpt_data = self._read_ckpt_info(resolved.training_run_id, resolved.checkpoint_id)
         if not ckpt_data or not ckpt_data.get('base_model'):
             return None
-        return self._create_weights_info(ckpt_data)
+        return ckpt_data
 
-    def _get_weights_info_from_hub(self, hub_model_id: str) -> Any | None:
+    def _get_weights_info_from_hub(self, hub_model_id: str) -> dict[str, Any] | None:
         """
         Download and parse checkpoint_metadata.json from hub.
 
@@ -552,7 +501,7 @@ class BaseCheckpointManager(BaseFileManager, ABC):
             if not ckpt_data.get('base_model'):
                 return None
 
-            return self._create_weights_info(ckpt_data)
+            return ckpt_data
 
         except Exception:
             return None
