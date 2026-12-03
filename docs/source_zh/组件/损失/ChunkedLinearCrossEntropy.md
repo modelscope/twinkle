@@ -41,7 +41,7 @@ result = model.forward_backward(inputs=batch, task="causal_lm")
 - 若输出头可训练，仍需保留完整的权重梯度累加器；若输出头冻结，则不需要。
 - Twinkle 模板已完成标签右移。该损失会忽略 `-100`（Twinkle 的填充/掩码值）及配置的 `ignore_index`。
 - `loss_scale` 会乘以每个 token 的损失，但不改变归一化分母。
-- 融合路径假设模型不会对线性输出头的结果做额外变换。
+- 融合路径假设模型不会对线性输出头的结果做额外变换。若模型配置了 `final_logit_softcapping`、`logits_scaling` 或 `logit_scale`（如 Gemma、Granite、Cohere 等），说明模型在输出头之后还会变换 logits，此时 forward 会抛出 `ValueError`，而不是算出错误的 loss。这类模型请使用 `CrossEntropyLoss`。
 - 若请求了真实 `logits` 或依赖它们的输出字段（`logits`、`logps`、`entropies`、`values` 或采样重放 sampling replay），前向会回退到普通物化路径，此时无法获得显存节省。序列并行（SP）仍会聚合损失输入，但在融合路径下聚合的是隐藏状态而非词表 logits。
 - 融合路径使用输出头权重的数据类型进行投影，仅支持一阶梯度。它不适用于**在输出头本身上**应用 LoRA 或其他自定义计算的场景，也不支持可训练的 ZeRO-3 输出头。
 

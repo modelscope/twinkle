@@ -187,6 +187,17 @@ def _prepare_sampling_replay(
     return loss_mask, masked_labels, metadata
 
 
+def _post_head_logits_transform(model):
+    """Name of the config field that makes HF transform logits after ``lm_head``, or None."""
+    config = getattr(model, 'config', None)
+    for cfg in (config, getattr(config, 'text_config', None)):
+        for name in ('final_logit_softcapping', 'logits_scaling', 'logit_scale'):
+            value = getattr(cfg, name, None)
+            if value is not None and value != 1:
+                return name
+    return None
+
+
 def _fused_lm_head_context(model, loss_instance, labels, wants_logits):
     """``TransformersFusedCEPatch`` for a forward whose only logits consumer is a fused-linear loss.
 
@@ -199,6 +210,12 @@ def _fused_lm_head_context(model, loss_instance, labels, wants_logits):
     """
     if not getattr(loss_instance, 'fused_lm_head', False) or labels is None or wants_logits:
         return contextlib.nullcontext()
+    transform = _post_head_logits_transform(model)
+    if transform is not None:
+        raise ValueError(
+            f'{type(loss_instance).__name__} skips the output-head projection, but this model rescales or caps '
+            f'logits after the head (config.{transform}). The transform would run on hidden states and silently '
+            'corrupt the loss. Use a loss that consumes materialized logits (e.g. CrossEntropyLoss) instead.')
     from twinkle.patch import apply_context
     from twinkle.patch.transformers_fused_ce import TransformersFusedCEPatch
     return apply_context(model, TransformersFusedCEPatch())

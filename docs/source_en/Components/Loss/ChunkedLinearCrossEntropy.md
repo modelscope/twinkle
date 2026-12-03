@@ -66,7 +66,10 @@ No special task flag is needed.
   (Twinkle's pad/mask value) and the configured `ignore_index`.
 - `loss_scale` multiplies each token loss without changing the denominator.
 - The fused path assumes the model passes the linear head output through
-  unchanged.
+  unchanged. A model whose config sets `final_logit_softcapping`,
+  `logits_scaling` or `logit_scale` (Gemma, Granite, Cohere and similar)
+  transforms logits after the head, so the forward raises `ValueError` instead
+  of computing a wrong loss. Use `CrossEntropyLoss` for those models.
 - Requests for real logits or channels that depend on them (`logits`, `logps`,
   `entropies`, `values`, or sampling replay) use the ordinary materialized
   forward and do not get the memory savings. Sequence parallelism continues to

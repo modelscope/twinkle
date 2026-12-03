@@ -93,3 +93,28 @@ def test_temperature_scales_logps_without_copying_unused_logits(keep_logits):
     else:
         assert outputs["logits"] is None
         torch.testing.assert_close(raw, original / 2)
+
+
+@pytest.mark.parametrize("field,value,blocked", [
+    ("final_logit_softcapping", 30.0, True),
+    ("logits_scaling", 8.0, True),
+    ("logit_scale", 0.0625, True),
+    ("final_logit_softcapping", None, False),
+    ("logits_scaling", 1.0, False),
+])
+def test_fused_head_rejects_models_that_transform_logits_after_the_head(field, value, blocked):
+    from types import SimpleNamespace
+
+    from twinkle.loss import ChunkedLinearCrossEntropyLoss
+    from twinkle.model.transformers.transformers import _fused_lm_head_context
+
+    model = SimpleNamespace(config=SimpleNamespace(text_config=SimpleNamespace(**{field: value})))
+    args = (model, ChunkedLinearCrossEntropyLoss(), torch.tensor([1]), False)
+    if blocked:
+        with pytest.raises(ValueError, match=field):
+            _fused_lm_head_context(*args)
+    else:
+        # Reaches the patch, which needs a real model; only the guard is under test.
+        with pytest.raises(Exception) as err:
+            _fused_lm_head_context(*args).__enter__()
+        assert not isinstance(err.value, ValueError) or field not in str(err.value)
