@@ -6,6 +6,7 @@
    构建损失.md
    CrossEntropy.md
    ChunkedCrossEntropy.md
+   ChunkedLinearCrossEntropy.md
    MSELoss.md
    GRPOLoss.md
    策略梯度变体.md
