@@ -381,24 +381,32 @@ class CheckpointManager:
         try:
             files.cleanup_obsolete()
             if ephemeral:
-                directory = files.checkpoint_path.parent
-                for pending in directory.glob('.retiring-live_*'):
-                    if pending.is_symlink():
-                        self._discard_checkpoint(directory / pending.name.removeprefix('.retiring-'), pending)
-                        pending.unlink()
-                for previous in directory.glob('live_*'):
-                    if (previous == files.checkpoint_path or not previous.is_symlink()
-                            or previous.resolve().parent != (directory / '.versions').resolve()):
-                        continue
-                    checkpoint_id = f'sampler_weights/{previous.name}'
-                    record = self._read_ckpt_info(model_id, checkpoint_id)
-                    if record and record.get('ephemeral') and record.get('checkpoint_id') == checkpoint_id:
-                        pending = previous.with_name(f'.retiring-{previous.name}')
-                        self._discard_checkpoint(previous, pending)
-                        pending.unlink()
+                self._retire_live_checkpoints(model_id, files.checkpoint_path)
             reclaim_retired_versions(files.checkpoint_path.parent / '.versions')
         except OSError:
             logger.warning('Could not reclaim a superseded checkpoint after commit', exc_info=True)
+
+    def _retire_live_checkpoints(self, model_id: str, current: Path) -> None:
+        directory = current.parent
+        versions = (directory / '.versions').resolve()
+        for previous in directory.glob('live_*'):
+            if previous == current or not previous.is_symlink() or previous.resolve().parent != versions:
+                continue
+            checkpoint_id = f'sampler_weights/{previous.name}'
+            record = self._read_ckpt_info(model_id, checkpoint_id)
+            if record and record.get('ephemeral') and record.get('checkpoint_id') == checkpoint_id:
+                previous.replace(previous.with_name(f'.retiring-{previous.name}'))
+
+        # Unpublish each old URI before retrying physical reclamation. An open file on
+        # shared storage may outlive a sampler request or an earlier publication.
+        for pending in directory.glob('.retiring-live_*'):
+            if not pending.is_symlink():
+                continue
+            try:
+                self._discard_checkpoint(directory / pending.name.removeprefix('.retiring-'), pending)
+                pending.unlink()
+            except OSError:
+                logger.warning('Could not reclaim retired sampler checkpoint %s', pending.name, exc_info=True)
 
     def get(self, model_id: str, checkpoint_id: str) -> Checkpoint | None:
         """

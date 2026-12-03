@@ -568,18 +568,25 @@ async def test_live_uri_cannot_be_rebound_even_when_retirement_fails(manager, mo
         await manager.save_sampler('run', Path(public).name, _writer('named'))
     named, named_path = await manager.save_sampler('run', 'live_named', _writer('named'))
 
+    retire_version = storage.retire_version
     with monkeypatch.context() as fault:
-        def fail_retire(_):
-            raise OSError('injected reclaim failure')
-        fault.setattr(storage, 'retire_version', fail_retire)
+        def fail_oldest_retirement(version):
+            if version == previous:
+                raise OSError('injected reclaim failure')
+            retire_version(version)
+        fault.setattr(storage, 'retire_version', fail_oldest_retirement)
         new_uri, new_public = await manager.save_sampler('run', None, _writer('second'))
+        assert new_uri != live and Path(new_public, 'weights').read_text() == 'second'
+        newest, _ = await manager.save_sampler('run', None, _writer('third'))
 
-    with pytest.raises(RequestRejectedError, match='does not exist'):
-        async with manager.hold_adapter_uri(live):
-            pytest.fail('the old URI was rebound')
-    assert new_uri != live and Path(new_public, 'weights').read_text() == 'second'
+    for old in (live, new_uri):
+        with pytest.raises(RequestRejectedError, match='does not exist'):
+            async with manager.hold_adapter_uri(old):
+                pytest.fail('the old URI remained published')
+    async with manager.hold_adapter_uri(newest) as (current, _):
+        assert Path(current, 'weights').read_text() == 'third'
     assert (previous / 'weights').read_text() == 'first'
-    await manager.save_sampler('run', None, _writer('third'))
+    await manager.save_sampler('run', None, _writer('fourth'))
     assert not previous.exists()
     assert manager.resolve_checkpoint_dir(named) == named_path
     assert Path(named_path, 'weights').read_text() == 'named'
