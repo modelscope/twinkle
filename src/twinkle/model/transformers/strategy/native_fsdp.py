@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Literal, Mapping, Optional, S
 
 from twinkle.utils import DeviceMesh, Platform, get_logger, torch_util
 from twinkle.utils.torch_utils import clone_state_dict_to_cpu
+from ._groups import new_node_local_group
 from .load_context import fsdp_pretrained_load_context
 
 if TYPE_CHECKING:
@@ -894,11 +895,11 @@ def _broadcast_sharded_state_dict(
 
     meta_sharded_sd = model.state_dict()
     sharded_sd = {}
-    rank, _, local_source_rank, local_ranks = _get_local_rank_info()
+    rank, world_size, local_source_rank, local_ranks = _get_local_rank_info()
     is_rank0 = (rank == 0)
     is_source_rank = rank == local_source_rank
     use_local_broadcast = Platform.device_backend() != 'hccl'
-    local_group = dist.new_group(ranks=local_ranks) if use_local_broadcast else None
+    local_group = new_node_local_group(dist, rank, world_size, len(local_ranks)) if use_local_broadcast else None
     expert_shard_specs = expert_shard_specs or {}
     rank_to_ep_rank = rank_to_ep_rank or {}
     adapter_source_sd = adapter_source_sd or {}
