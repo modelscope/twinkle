@@ -3764,7 +3764,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                                     model.merge_adapter()
                                 names = []
                                 for name, tensor in model.state_dict().items():
-                                    if is_lora_key(name) or name in _tied_duplicates:
+                                    if is_lora_key(name) or is_trainable_tokens_key(name) or name in _tied_duplicates:
                                         continue
                                     tensor = _checkpoint_tensor(tensor)
                                     name = normalize_param_name(name, keep_base_layer=False)
@@ -3806,7 +3806,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                     def buckets():
                         names = []
                         for name, tensor in state_dict.items():
-                            if is_lora_key(name) or name in _tied_duplicates:
+                            if is_lora_key(name) or is_trainable_tokens_key(name) or name in _tied_duplicates:
                                 continue
                             tensor = _checkpoint_tensor(tensor)
                             name = normalize_param_name(name, keep_base_layer=False)

@@ -19,6 +19,7 @@ from typing import Callable, Dict, Optional
 
 from twinkle.data_format import LossOutput
 from .base import Loss
+from .utils import require_whole_pairs
 
 
 def cosine_distance(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
@@ -68,6 +69,7 @@ def _extract_sentences(outputs) -> torch.Tensor:
 def _parse_pair_sentence(outputs):
     """Split an interleaved [s1_0, s2_0, s1_1, s2_1, ...] tensor into (s1, s2)."""
     sentences = _extract_sentences(outputs)
+    require_whole_pairs(sentences.shape[0], 'sentence pairs')
     return sentences[0::2], sentences[1::2]
 
 
@@ -439,6 +441,7 @@ class ContrastiveLoss(EmbeddingLoss):
         sentences = _extract_sentences(outputs)
 
         def compute(sentences: torch.Tensor) -> torch.Tensor:
+            require_whole_pairs(sentences.shape[0], 'sentence pairs')
             sentence1, sentence2 = sentences[0::2], sentences[1::2]
             distances = self.distance_metric(sentence1, sentence2)
             labels = inputs['labels'].to(sentence1.dtype).view(-1)
@@ -477,6 +480,7 @@ class OnlineContrastiveLoss(EmbeddingLoss):
         sentences = _extract_sentences(outputs)
 
         def compute(sentences: torch.Tensor) -> torch.Tensor:
+            require_whole_pairs(sentences.shape[0], 'sentence pairs')
             sentence1, sentence2 = sentences[0::2], sentences[1::2]
             distances = self.distance_metric(sentence1, sentence2)
             labels = inputs['labels'].view(-1)
