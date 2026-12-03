@@ -358,8 +358,6 @@ The Transformers backend differs from the Megatron backend only in the `backend`
 | `processor` | Data preprocessing service, which runs tokenization and template conversion on CPU. Each Processor application is pinned to one Serve replica, and the number of CPU workers is set through `ncpu_proc_per_node`. |
 | `sampler` | Inference sampling service |
 
-When upgrading an existing multi-replica Processor configuration, set `num_replicas` to `1` and remove the autoscaling configuration. To adjust the processing concurrency, configure `ncpu_proc_per_node` within that replica.
-
 ### Model backends (backend)
 
 | backend | Description |
@@ -424,7 +422,7 @@ Storage backend for ServerState (sessions, models, futures, etc.).
 export TWINKLE_TRUST_REMOTE_CODE=0       # Whether to trust remote code
 ```
 
-## Configuration validation and migration
+## Configuration validation
 
 The configuration file uses strict validation mode. The following cases raise an error before startup:
 
@@ -437,16 +435,9 @@ The configuration file uses strict validation mode. The following cases raise an
 twinkle-server check-config -c server_config.yaml
 ```
 
-**Migrating from the old configuration:**
+## Checkpoint storage
 
-| Old field | New field |
-|--------|--------|
-| `use_megatron: true` | `backend: megatron` |
-| `use_megatron: false` | `backend: transformers` |
-
-In addition, this refactor adds two top-level fields, `telemetry` and `persistence`, which did not exist in the old version. Add them as needed.
-
-### Upgrade existing checkpoint storage
+### Migrate existing checkpoint directories
 
 Run the preflight with the server's checkpoint storage mounted and the same
 `TWINKLE_TOKEN_SALT` used by the server. Omit `--save-root` to use
@@ -535,7 +526,7 @@ The example above provides at most 2 instances, and each instance holds 3 LoRA t
 
 To use full-parameter training, change `train_mode` to `full` and remove `max_loras`. Each full-parameter training run uses one instance alone. When the same weights need to serve both LoRA and full-parameter training, configure two model applications, set `train_mode` on each, and use different `name` and `route_prefix` values. Clients select the service through the model alias in the corresponding route. For Hybrid LoRA configuration, see [Hybrid LoRA training](../Hybrid-LoRA-Training.md).
 
-Release the model explicitly after training ends; the Twinkle client can call `remove_adapter()`. After the last training run is released, idle instances beyond `min_replicas` are shut down. Save checkpoints regularly during training; after the handle expires or the service restarts, you need to create the training run again and restore from the checkpoint. When upgrading the server, upgrade the Twinkle SDK as well.
+After training, call `remove_adapter()` to release the training handle. After the last handle is released, the service shuts down idle instances beyond `min_replicas`. After a service restart, create a training run and restore it from its checkpoint.
 
 For complete configurations, refer to `cookbook/client/server/transformer/server_config.yaml` and `cookbook/client/server/megatron/server_config.yaml` in the repository.
 
@@ -555,4 +546,4 @@ idle_timeout_s: 600
 
 This configuration loads 2 sampling instances at startup and scales up to at most 4 as requests increase; an extra instance is closed after it has been idle for 600 consecutive seconds, and 2 instances are kept. `target_ongoing_requests` is the target number of in-flight requests per instance; a smaller value makes scaling happen earlier. The device usage of each instance is determined by `device_group` and `device_mesh`, so reserve enough devices for both training and sampling.
 
-Clients keep using the original sampling interface and do not need to specify an instance. The LoRA checkpoint required for sampling is loaded per request; after the service restarts, set runtime configuration such as custom templates again.
+The server selects a sampling instance for each request. The LoRA checkpoint required for sampling is loaded per request; after the service restarts, set runtime configuration such as custom templates again.
