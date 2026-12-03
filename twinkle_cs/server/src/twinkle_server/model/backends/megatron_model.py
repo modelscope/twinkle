@@ -16,7 +16,7 @@ from tinker import types
 from twinkle import remote_class, remote_function
 from twinkle.data_format import InputFeature, Trajectory
 from twinkle.model.megatron import MegatronModel, MultiLoraMegatronModel
-from twinkle_server.model.backends.checkpoint_io import RankCheckpointMixin
+from twinkle_server.model.backends.checkpoint_io import CheckpointPrefetchMixin
 from twinkle_server.model.backends.common import (TwinkleCompatModelBase, clean_metrics,
                                                   collect_forward_backward_results, decision_forward_output,
                                                   to_cpu_safe_output)
@@ -136,7 +136,7 @@ class _MegatronTinkerCompatMixin(TwinkleCompatModelBase):
 
 
 @remote_class(execute='all')
-class TwinkleCompatMegatronModel(RankCheckpointMixin, _MegatronTinkerCompatMixin, MultiLoraMegatronModel):
+class TwinkleCompatMegatronModel(CheckpointPrefetchMixin, _MegatronTinkerCompatMixin, MultiLoraMegatronModel):
     """Compatibility wrapper around MultiLoraMegatronModel for Twinkle/Tinker."""
 
     def checkpoint_optimizer_files(self, checkpoint_dir):

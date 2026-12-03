@@ -9,12 +9,11 @@ import asyncio
 from collections.abc import Callable, Coroutine
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import Any
 
+from twinkle_server.lifecycle.protocols import CheckpointKind
 from twinkle_server.telemetry.correlation import BASE_MODEL, TASK_ID, TENANT_FINGERPRINT, TRAINING_ID
 from twinkle_server.telemetry.tracing import get_trace_id
-
-CheckpointKind = Literal['save', 'restore']
 
 
 @dataclass

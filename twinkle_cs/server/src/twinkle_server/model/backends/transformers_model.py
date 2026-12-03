@@ -18,7 +18,7 @@ from twinkle import DeviceMesh, remote_class, remote_function
 from twinkle.data_format import InputFeature, Trajectory
 from twinkle.model import MultiLoraTransformersModel, SpectralHybridTransformersModel
 from twinkle.model.transformers import TransformersModel
-from twinkle_server.model.backends.checkpoint_io import RankCheckpointMixin
+from twinkle_server.model.backends.checkpoint_io import CheckpointPrefetchMixin
 from twinkle_server.model.backends.common import (TwinkleCompatModelBase, clean_metrics,
                                                   collect_forward_backward_results, decision_forward_output,
                                                   to_cpu_safe_output)
@@ -137,7 +137,9 @@ class _TransformersTinkerCompatMixin(TwinkleCompatModelBase):
 
 
 @remote_class()
-class TwinkleCompatTransformersModel(RankCheckpointMixin, _TransformersTinkerCompatMixin, MultiLoraTransformersModel):
+class TwinkleCompatTransformersModel(
+    CheckpointPrefetchMixin, _TransformersTinkerCompatMixin, MultiLoraTransformersModel
+):
     """Unified multi-LoRA wrapper around MultiLoraTransformersModel."""
 
 

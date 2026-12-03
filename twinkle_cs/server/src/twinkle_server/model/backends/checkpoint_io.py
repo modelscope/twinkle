@@ -12,7 +12,7 @@ from pathlib import Path
 from twinkle import remote_function
 
 
-class RankCheckpointMixin:
+class CheckpointPrefetchMixin:
     """Prefetch managed checkpoints on each rank before applying a restore."""
 
     def checkpoint_optimizer_files(self, checkpoint_dir):

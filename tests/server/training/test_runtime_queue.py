@@ -436,8 +436,10 @@ async def test_serial_restore_partial_apply_fences_runtime(tmp_path, managed):
         assert applied == ['weights']
         with pytest.raises(BackendBusyError):
             await queue.call_backend(applied.append, 'peer')
-        await controller.wait_for_jobs()
-        assert queue._model_unhealthy and instance.state == 'QUARANTINED'
+        assert queue._model_unhealthy
+        async with asyncio.timeout(3):
+            while instance.state != 'QUARANTINED':
+                await asyncio.sleep(0.01)
     finally:
         await queue.shutdown_task_queue()
         runtime.fail_shutdown = False

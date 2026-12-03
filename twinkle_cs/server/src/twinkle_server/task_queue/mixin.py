@@ -20,12 +20,13 @@ from twinkle_server.exceptions import BatchSizeError, ConfigError, InputTokensEx
 from twinkle_server.identity import current_tenant_fingerprint
 from twinkle_server.lifecycle.envelope import envelope_from_record
 from twinkle_server.lifecycle.poll_config import long_poll_window
+from twinkle_server.lifecycle.protocols import CheckpointKind
 from twinkle_server.state.models import FutureFailureRecord
 from twinkle_server.telemetry.metrics import MetricsRegistry
 from twinkle_server.telemetry.tracing import get_trace_context
 from .backend_gate import BackendGate
 from .rate_limiter import RateLimiter
-from .types import CheckpointKind, ExecutionScope, QueuedTask
+from .types import ExecutionScope, QueuedTask
 from .worker import ComputeWorker
 
 if TYPE_CHECKING:

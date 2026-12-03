@@ -27,11 +27,10 @@ from twinkle.protocol.types.model import (
     TrainingRequest,
 )
 from twinkle_server.middleware.auth import get_session_id_from_request
-from twinkle_server.task_queue.types import CheckpointKind
 from twinkle_server.validation import assert_request_supported
 
 if TYPE_CHECKING:
-    from twinkle_server.lifecycle.protocols import DataParallelDeployment, QueuedDeployment
+    from twinkle_server.lifecycle.protocols import CheckpointKind, DataParallelDeployment, QueuedDeployment
 
 # --------------------------------------------------------------------------- #
 # Named seams shared by every queued twinkle-native handler.
