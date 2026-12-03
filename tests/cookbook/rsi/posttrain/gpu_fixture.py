@@ -19,6 +19,7 @@ def audit(request):
     parent, work = request['parent'], Path(request['work'])
     train = [json.loads(x) for x in Path(request['train']).read_text().splitlines()]
     dev = [json.loads(x) for x in Path(request['dev']).read_text().splitlines()]
+    train_prompts = {row['messages'][0]['content'] for row in train}
     template = Qwen3_5Template(parent, max_length=256, enable_thinking=False, truncation_strategy='delete')
     encoded = template.batch_encode(train, add_generation_prompt=False)
     if isinstance(encoded, dict):
@@ -55,7 +56,6 @@ def audit(request):
                 'supervised_tokens': supervised
             }]
         })
-    train_prompts = {row['messages'][0]['content'] for row in train}
     dev_prompts = {row['question'] for row in dev}
     atomic_json(
         work / 'splits.json', {
