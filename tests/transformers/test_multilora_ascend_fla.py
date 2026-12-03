@@ -90,6 +90,11 @@ def test_native_hf_forward_and_backward(tiny_model, fake_ascend, monkeypatch):
 
     _install(tiny_model)
     assert npu.apply_qwen3_5_fla(tiny_model) == 0
+    # Transformers >=5.25 re-kernelizes on train()/eval() when `kernels` is installed;
+    # the instance-level NPU FLA forward must survive mode transitions.
+    tiny_model.train()
+    tiny_model.eval()
+    tiny_model.train()
     y = layer(x, attention_mask=mask)
     torch.testing.assert_close(y, y_ref)
     g, = torch.autograd.grad(y.square().mean(), x)
@@ -118,6 +123,16 @@ def test_native_hf_forward_and_backward(tiny_model, fake_ascend, monkeypatch):
             step = layer(x[:, 2:3], cache_params=cache)
         assert step.shape == x[:, 2:3].shape
         assert fake_ascend == []
+
+        from inspect import signature, unwrap
+
+        if 'cache' in signature(unwrap(type(layer).forward)).parameters:
+            with torch.no_grad():
+                cache = DynamicCache(config=tiny_model.config)
+                layer(x[:, :2], cache=cache)
+                step = layer(x[:, 2:3], cache=cache)
+            assert step.shape == x[:, 2:3].shape
+            assert fake_ascend == []
 
     fake_ascend.clear()
     monkeypatch.setattr(npu, 'is_npu_tensor', lambda _: False)

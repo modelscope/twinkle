@@ -1,8 +1,9 @@
-import torch
 from functools import wraps
 from inspect import unwrap
-from transformers.utils.import_utils import is_flash_linear_attention_available
 from typing import Optional
+
+import torch
+from transformers.utils.import_utils import is_flash_linear_attention_available
 
 from twinkle import Platform
 from twinkle.patch import Patch
@@ -67,7 +68,7 @@ def _patch_gdn_kernels_for_cu_seqlens(
     from dis import get_instructions
 
     native_globals = any(
-        instruction.opname == 'LOAD_GLOBAL' and instruction.argval == 'causal_conv1d_fn'
+        instruction.opname == 'LOAD_GLOBAL' and instruction.argval in {'causal_conv1d_fn', 'causal_conv1d_forward'}
         for instruction in get_instructions(unwrap(origin_forward))
     )
     conv_namespace = mod.__dict__ if 'causal_conv1d_fn' in mod.__dict__ and not native_globals else modeling_globals
@@ -159,19 +160,20 @@ class GatedDeltaNetPaddingFreePatch(Patch):
                     _origin_decoder_forward=origin_decoder_forward,
                     **extra_kwargs,
                 ):
-                    if (getattr(layer, 'layer_type', None) != 'linear_attention'
-                            or extra_kwargs.get('cu_seq_lens_q') is None):
-                        return call_with_supported_kwargs(
-                            _origin_decoder_forward,
-                            layer,
-                            hidden_states=hidden_states,
-                            position_embeddings=position_embeddings,
-                            attention_mask=attention_mask,
-                            position_ids=position_ids,
-                            past_key_values=past_key_values,
-                            cache_position=cache_position,
+                    layer_type = getattr(layer, 'layer_type', None) or getattr(layer, 'block_type', None)
+                    if layer_type != 'linear_attention' or extra_kwargs.get('cu_seq_lens_q') is None:
+                        call_kwargs = {
+                            'hidden_states': hidden_states,
+                            'position_embeddings': position_embeddings,
+                            'attention_mask': attention_mask,
+                            'position_ids': position_ids,
                             **extra_kwargs,
-                        )
+                        }
+                        if past_key_values is not None:
+                            call_kwargs['past_key_values'] = past_key_values
+                        if cache_position is not None:
+                            call_kwargs['cache_position'] = cache_position
+                        return call_with_supported_kwargs(_origin_decoder_forward, layer, **call_kwargs)
                     cu_seq_lens_q = extra_kwargs.pop('cu_seq_lens_q', None)
                     extra_kwargs.pop('cu_seq_lens_k', None)
                     extra_kwargs.pop('max_length_q', None)
@@ -179,14 +181,17 @@ class GatedDeltaNetPaddingFreePatch(Patch):
 
                     residual = hidden_states
                     hidden_states = layer.input_layernorm(hidden_states)
-                    hidden_states = layer.linear_attn(
-                        hidden_states=hidden_states,
-                        cache_params=past_key_values,
-                        cache_position=cache_position,
-                        attention_mask=attention_mask,
-                        cu_seq_lens_q=cu_seq_lens_q,
+                    attn_kwargs = {
+                        'hidden_states': hidden_states,
+                        'attention_mask': attention_mask,
+                        'cu_seq_lens_q': cu_seq_lens_q,
                         **extra_kwargs,
-                    )
+                    }
+                    if past_key_values is not None:
+                        attn_kwargs['cache_params'] = past_key_values
+                    if cache_position is not None:
+                        attn_kwargs['cache_position'] = cache_position
+                    hidden_states = layer.linear_attn(**attn_kwargs)
                     hidden_states = residual + hidden_states
 
                     residual = hidden_states
@@ -207,9 +212,7 @@ class GatedDeltaNetPaddingFreePatch(Patch):
                 def forward(
                     mod,
                     hidden_states: torch.Tensor,
-                    cache_params=None,
-                    cache_position=None,
-                    attention_mask: Optional[torch.Tensor] = None,
+                    *args,
                     cu_seq_lens_q: Optional[torch.Tensor] = None,
                     _origin_forward=origin_forward,
                     **extra_kwargs,
@@ -229,20 +232,15 @@ class GatedDeltaNetPaddingFreePatch(Patch):
                             _origin_forward,
                             mod,
                             hidden_states,
-                            cache_params=cache_params,
-                            cache_position=cache_position,
-                            attention_mask=attention_mask,
+                            *args,
                             **extra_kwargs,
                         )
                     return _patch_gdn_kernels_for_cu_seqlens(
                         mod,
                         cu_seqlens=cu_seq_lens_q,
                         origin_forward=_origin_forward,
-                        forward_args=(hidden_states, ),
+                        forward_args=(hidden_states, *args),
                         forward_kwargs={
-                            'cache_params': cache_params,
-                            'cache_position': cache_position,
-                            'attention_mask': attention_mask,
                             'cu_seq_lens_q': cu_seq_lens_q,
                             **extra_kwargs,
                         },

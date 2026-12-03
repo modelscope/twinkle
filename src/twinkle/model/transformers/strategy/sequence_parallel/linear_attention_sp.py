@@ -1,15 +1,20 @@
+import warnings
+from functools import wraps
+from importlib import import_module
+from inspect import signature, unwrap
+from typing import Any, Optional, Tuple
+
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
-import warnings
-from importlib import import_module
-from functools import wraps
 from transformers.utils.import_utils import is_causal_conv1d_available, is_flash_linear_attention_available
-from typing import Any, Optional, Tuple
 
 from twinkle.kernel.ops.fla import npu
 from twinkle.model.transformers.strategy.sequence_parallel.utils import (
-    get_packed_cu_seqlens_from_sequence_parallel_context, head_to_seq_shard, seq_to_head_shard)
+    get_packed_cu_seqlens_from_sequence_parallel_context,
+    head_to_seq_shard,
+    seq_to_head_shard,
+)
 from twinkle.patch import Patch
 
 if is_flash_linear_attention_available():
@@ -342,15 +347,15 @@ class Qwen3_5GatedDeltaNetUlyssesPatch(Patch):
                 continue
 
             origin_forward = gated_delta_net_cls.forward
+            origin_param_names = tuple(signature(unwrap(origin_forward)).parameters)[2:]
 
             @wraps(origin_forward)
             def sp_linear_forward(
                 mod,
                 hidden_states: torch.Tensor,
-                cache_params=None,
-                cache_position=None,
-                attention_mask: Optional[torch.Tensor] = None,
+                *args,
                 _origin_forward=origin_forward,
+                _origin_param_names=origin_param_names,
                 **extra_kwargs,
             ):
                 from . import _attention_context
@@ -362,11 +367,16 @@ class Qwen3_5GatedDeltaNetUlyssesPatch(Patch):
                     return _origin_forward(
                         mod,
                         hidden_states,
-                        cache_params=cache_params,
-                        cache_position=cache_position,
-                        attention_mask=attention_mask,
+                        *args,
                         **extra_kwargs,
                     )
+                bound = dict(zip(_origin_param_names, args))
+                cache_params = bound.get(
+                    'cache',
+                    bound.get('cache_params', extra_kwargs.get('cache', extra_kwargs.get('cache_params'))),
+                )
+                cache_position = bound.get('cache_position', extra_kwargs.get('cache_position'))
+                attention_mask = bound.get('attention_mask', extra_kwargs.get('attention_mask'))
                 return Qwen3_5GatedDeltaNetUlyssesPatch._run_forward(
                     mod,
                     hidden_states,

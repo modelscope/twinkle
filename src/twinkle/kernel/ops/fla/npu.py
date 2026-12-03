@@ -17,7 +17,7 @@ import importlib
 import os
 from dis import get_instructions
 from functools import wraps
-from inspect import unwrap
+from inspect import signature, unwrap
 from types import FunctionType, MethodType
 
 from twinkle import get_logger
@@ -88,16 +88,39 @@ def _native_forward(layer):
     return unwrap(type(layer).forward, stop=lambda fn: not fn.__globals__["__name__"].startswith("twinkle."))
 
 
+_ALLOWED_FORWARD_WRAPPERS = {
+    "transformers.integrations.accelerate",
+    "transformers.utils.deprecation",
+    "kernels._internals.layer.layer",
+}
+
+
 def _install_layer(layer, ops):
     conv, chunk = ops
     origin = _native_forward(layer)
     native = unwrap(origin)
     global_names = {i.argval for i in get_instructions(native) if i.opname == "LOAD_GLOBAL"}
-    if {"causal_conv1d_fn", "torch_chunk_gated_delta_rule"} <= global_names:
+    has_conv_fn = "causal_conv1d_fn" in global_names
+    has_conv_forward = "causal_conv1d_forward" in global_names
+    if "torch_chunk_gated_delta_rule" in global_names and (has_conv_fn or has_conv_forward):
 
         def native_conv(x, weight, bias=None, activation=None, **kwargs):
             return causal_conv1d_channel_first(
                 conv, x, weight, bias, activation, cu_seqlens=kwargs.get("cu_seq_lens_q", kwargs.get("cu_seqlens"))
+            )
+
+        def native_conv_forward(conv1d, hidden_states, cache, layer_idx, activation=None, state_idx=0, **kwargs):
+            if cache is not None:
+                return native.__globals__["causal_conv1d_forward"](
+                    conv1d, hidden_states, cache, layer_idx, activation=activation, state_idx=state_idx, **kwargs
+                )
+            return causal_conv1d_channel_first(
+                conv,
+                hidden_states,
+                conv1d.weight.squeeze(1),
+                conv1d.bias,
+                activation,
+                cu_seqlens=kwargs.get("cu_seq_lens_q", kwargs.get("cu_seqlens")),
             )
 
         def native_chunk(
@@ -117,18 +140,36 @@ def _install_layer(layer, ops):
 
         # Keep HF's mask, projection, state and output logic, but resolve its
         # two training kernels from a private namespace instead of rewriting HF globals.
-        namespace = dict(native.__globals__, causal_conv1d_fn=native_conv, torch_chunk_gated_delta_rule=native_chunk)
+        overrides = {"torch_chunk_gated_delta_rule": native_chunk}
+        if has_conv_fn:
+            overrides["causal_conv1d_fn"] = native_conv
+        if has_conv_forward:
+            overrides["causal_conv1d_forward"] = native_conv_forward
+        namespace = dict(native.__globals__, **overrides)
         forward = FunctionType(native.__code__, namespace, native.__name__, native.__defaults__, native.__closure__)
         forward.__kwdefaults__ = native.__kwdefaults__
-        if origin is not native:
-            if origin.__globals__.get("__name__") != "transformers.integrations.accelerate":
+
+        wrappers = []
+        cur = origin
+        while cur is not native:
+            wrappers.append(cur)
+            cur = getattr(cur, "__wrapped__", None)
+            if cur is None:
                 logger.warning("[NPU] [FLA] Unsupported forward decorator for %s", type(layer).__name__)
                 return False
-            # HF's forward takes conv1d.weight directly, so invoke the child's offload hooks.
-            forward = origin.__globals__["force_accelerate_hooks"]("conv1d")(forward)
+        for wrapper in reversed(wrappers):
+            mod_name = wrapper.__globals__.get("__name__") if hasattr(wrapper, "__globals__") else None
+            if mod_name not in _ALLOWED_FORWARD_WRAPPERS:
+                logger.warning("[NPU] [FLA] Unsupported forward decorator for %s", type(layer).__name__)
+                return False
+            if mod_name == "transformers.integrations.accelerate":
+                # HF's forward takes conv1d.weight directly, so invoke the child's offload hooks.
+                forward = wrapper.__globals__["force_accelerate_hooks"]("conv1d")(forward)
+
+        native_params = signature(native).parameters
 
         @wraps(origin)
-        def dispatch(mod, hidden_states, cache_params=None, *args, **kwargs):
+        def dispatch(mod, hidden_states, *args, **kwargs):
             cls = type(mod)
             if getattr(cls, "_twinkle_sp_linear_patched", False):
                 from twinkle.model.transformers.strategy.sequence_parallel import _attention_context
@@ -140,10 +181,18 @@ def _install_layer(layer, ops):
                     else _attention_context(mod)
                 )
                 if _sp_is_enabled(context):
-                    return cls.forward(mod, hidden_states, cache_params, *args, **kwargs)
-            if cache_params is not None or not is_npu_tensor(hidden_states):
-                return cls.forward(mod, hidden_states, cache_params, *args, **kwargs)
-            return call_with_supported_kwargs(forward, mod, hidden_states, cache_params, *args, **kwargs)
+                    return cls.forward(mod, hidden_states, *args, **kwargs)
+            has_cache = (
+                (len(args) > 0 and args[0] is not None)
+                or kwargs.get("cache") is not None
+                or kwargs.get("cache_params") is not None
+            )
+            if has_cache or not is_npu_tensor(hidden_states):
+                return cls.forward(mod, hidden_states, *args, **kwargs)
+            if "cache_params" in kwargs and "cache_params" not in native_params and "cache" in native_params:
+                cache_val = kwargs.pop("cache_params")
+                kwargs.setdefault("cache", cache_val)
+            return call_with_supported_kwargs(forward, mod, hidden_states, *args, **kwargs)
 
         layer.forward = MethodType(dispatch, layer)
     elif all(hasattr(layer, name) for name in ("causal_conv1d_fn", "chunk_gated_delta_rule")):
@@ -169,6 +218,15 @@ def _install_layer(layer, ops):
         return False
 
     layer._twinkle_npu_fla_ops = ops
+    cls = type(layer)
+    if hasattr(cls, "kernel_layer_name") and not getattr(cls, "_twinkle_npu_kernel_condition_patched", False):
+        orig_cond = getattr(cls, "kernel_condition", None)
+        cls.kernel_condition = staticmethod(
+            lambda mod, _orig=orig_cond: False
+            if getattr(mod, "_twinkle_npu_fla_ops", None)
+            else (_orig(mod) if _orig else True)
+        )
+        cls._twinkle_npu_kernel_condition_patched = True
     return True
 
 
