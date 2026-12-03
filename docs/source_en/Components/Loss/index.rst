@@ -1,11 +1,12 @@
 Loss
-====
+===============
 .. toctree::
    :maxdepth: 1
 
    Building-Loss.md
    CrossEntropy.md
    ChunkedCrossEntropy.md
+   ChunkedLinearCrossEntropy.md
    MSELoss.md
    GRPOLoss.md
    Policy-Gradient-Variants.md
