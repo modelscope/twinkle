@@ -9,10 +9,16 @@ the call to the method's awaitable companion, which runs the body in a worker th
 
 Reverse-controls (flag-off / non-flagged) MUST starve: they prove the offload, not ray default
 behavior, is what frees the loop.
+
+A lazy ``offload_blocking`` call leaves a reference nobody reads, and the next call settles the
+handle's unread references first (S06). Settling must not wait for that one: its body blocks by
+declaration, and the next call is exactly what has to go through (defect88). A failed one still
+raises at the next call.
 """
 from __future__ import annotations
 
 import concurrent.futures
+import threading
 import time
 from types import SimpleNamespace
 
@@ -36,6 +42,10 @@ class _Component:
     @remote_function(dispatch='all', lazy_collect=True, offload_blocking=True)
     def receive_offload(self):
         return _block_forever()
+
+    @remote_function(dispatch='all', lazy_collect=True, offload_blocking=True)
+    def receive_offload_raise(self):
+        raise ValueError('offload transport broke')
 
     @remote_function(dispatch='all', lazy_collect=True, offload_blocking=False)
     def receive_noflag(self):
@@ -78,11 +88,29 @@ def _handle():
 
 
 def _resume_starved(h):
+    """True when the next call does not go through within its own timeout."""
     try:
         _Component.resume_generation(h)
         return False
     except ray.exceptions.GetTimeoutError:
         return True
+
+
+def _resume_starved_off_thread(h):
+    """The flag-off control, off the main thread: its next call never comes back, either because
+    the actor's loop is monopolized or because the driver is still waiting on the unread blocking
+    call. Either way the call did not go through, which is what the control has to show."""
+    outcome = {}
+
+    def run():
+        try:
+            outcome['starved'] = _resume_starved(h)
+        except Exception as exc:  # the actor is killed below: the pending reference fails
+            outcome['error'] = exc
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    return thread, outcome
 
 
 def test_offload_frees_loop():
@@ -98,9 +126,36 @@ def test_offload_frees_loop():
 def test_reverse_flag_off_starves():
     h = _handle()
     _Component.receive_noflag(h)
-    time.sleep(2)
+    thread, outcome = _resume_starved_off_thread(h)
     try:
-        assert _resume_starved(h), 'flag-off receive did not starve (control invalid)'
+        thread.join(8)
+        assert thread.is_alive() and 'starved' not in outcome, 'flag-off receive did not starve (control invalid)'
+    finally:
+        ray.kill(h._actors[0], no_restart=True)
+
+
+def _wait_until_ready(ref, seconds: float = 60.0) -> None:
+    """Block until ``ref`` has its result. A replica's first calls include its cold start (worker
+    process + imports), which is not what these tests measure."""
+    import ray
+
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        ready, _ = ray.wait([ref], num_returns=1, timeout=1.0)
+        if ready:
+            return
+    raise AssertionError(f'reference {ref} did not settle within {seconds}s')
+
+
+def test_failed_offload_raises_at_the_next_call():
+    h = _handle()
+    assert _Component.receive_value(h) == 42  # warm replica: only the failure delivery is under test
+    _Component.receive_offload_raise(h)  # nobody reads it
+    (ref, ) = h._pending_deferred
+    _wait_until_ready(ref)
+    try:
+        with pytest.raises(ValueError, match='offload transport broke'):
+            _Component.resume_generation(h)
     finally:
         ray.kill(h._actors[0], no_restart=True)
 

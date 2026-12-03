@@ -4,7 +4,7 @@
 多轮工具调用。如果进程在这些 query 完成前退出，只恢复模型参数和 dataloader 游标会丢失
 已经消费的 prompt。
 
-本方案让 `StreamingDriver` 进入模型 checkpoint 的 `component_states`，只保存原始 query
+本方案让 [StreamingDriver](StreamingDriver.md) 进入模型 checkpoint 的 `component_states`，只保存原始 query
 和调度游标。它不复用 Env 快照，也不保存半条 trajectory、工具结果或 turn journal。
 
 ## 设计边界
@@ -45,9 +45,11 @@ optimizer step 只需同步一次 adapter。示例脚本通过 `warm_policy_weig
 
 | 字段 | 含义 |
 | --- | --- |
-| `queries` | checkpoint 时仍在运行或等待消费的原始 query |
+| `queries` | checkpoint 时仍在运行、等待消费，或**已交付但训练器尚未确认**（`consumed_batches < handed`）的原始 query |
 | `pending_rows` | DataLoader 已 yield 整批、但 driver 尚未 admit 的原始行 |
-| `handed` | 已交给训练器的 batch 数 |
+| `handed` | 恢复后 driver 将持有的已交付 batch 数：mid-batch 存盘时该 batch 会被重新交付，故不计入 |
+| `replay_skip_rows` | 已交付未确认 batch 中训练器已训过的行数；等于 `batch_size` 即 batch 尾 |
+| `unacked_keys` / `unacked_live` | 已交付未确认 batch 的 query key 与其占 `active_live` 的份额，供 batch 尾恢复时剔除 |
 | `prompts_drawn` | 已 admit 的 prompt 数，不包含 `pending_rows` |
 | `policy_version` | 快照时 driver 观察到的策略版本 |
 | `base_version` | admission window 的起始策略版本 |
@@ -57,8 +59,28 @@ optimizer step 只需同步一次 adapter。示例脚本通过 `warm_policy_weig
 | `loader_state` | dataloader 自带的状态；不存在时使用 `prompts_drawn + len(pending_rows)` 恢复 plain iterable 游标 |
 
 上述状态快照不修改 admission、staleness 或采样调度状态。
-已经交给训练器的 batch 不写入下一个 checkpoint；若新 checkpoint 写入失败，从上一个
-checkpoint 恢复时仍会重放该 batch。
+**已交付但未被确认的 batch 仍写入快照**：`consumed_batches` 只在下一次拉取时补到 `handed`，
+所以「每个 optimizer step 存盘」时，一个 batch 的前若干步存下的快照必然是 mid-batch 的。
+若把该 batch 的 query 丢掉，恢复后既没有可重放的数据、也没有剩余预算，
+run 会**零更新静默结束**（`handed >= ceil(max_steps / steps_per_batch)`），
+违反下文一致性保证 ③。
+
+恢复时由 driver 自己按 `replay_skip_rows` 决定怎么处理这个 batch，调用方无需参与：
+
+- **mid-batch**（`replay_skip_rows < batch_size`）：重放该 batch 的 query，第一次交付只给出
+  未训过的行（rows / facts 四列按同一偏移裁剪），训练器的 slice 循环照常消费。
+- **batch 尾**（`replay_skip_rows >= batch_size`）：整个 batch 已训完，`unacked_keys` 中的 query
+  不重放、也不计入 `active_live`，不浪费一次生成。
+
+训练器侧在存盘时通过 `driver.state_dict(trained_rows=...)` 传入已训行数
+（ms-swift `RolloutGeometry.trained_rows(global_step)`），不传则记 0，恢复走旧语义（整 batch 重放）。
+若新 checkpoint 写入失败，从上一个 checkpoint 恢复时仍会重放该 batch。
+
+**恢复侧的 batch 预算**：driver 的 `max_steps` 以「已交付 batch 数」计，而训练器的 `--max_steps`
+以 optimizer step 计。恢复时预算必须取
+`快照中的 handed + ceil((max_steps - global_step) / steps_per_batch)`
+（ms-swift `swift/dev/recipe/utils.py::resolve_driver_batch_budget`，policy 与 distill 共用）。
+mid-batch 快照的 `handed` 已不含将被重放的那个 batch，所以无需额外修正。
 
 ### 多模态状态
 

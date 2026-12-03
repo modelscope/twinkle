@@ -18,7 +18,7 @@
 
 | 组件 | 版本 | 说明 |
 |---|---|---|
-| OS / Python | Kylin V11 / 3.10.14 | 满足 Twinkle `>=3.10` |
+| OS / Python | Kylin V11 / 3.10.14 | 厂商容器实测环境；当前 `requires-python` 为 `>=3.11,<3.14` |
 | torch | 2.9.0 | 被 `torch_xmlir` 符号重写 |
 | vllm / vllm_kunlun | 0.21.0 / 0.21.0.dev0（0.25.1 亦复验通过） | `KunlunPlatform: device_type="cuda", dist_backend="nccl"` |
 | megatron-core / transformers / triton | 0.16.1 / 5.9.0 / 3.5.0 | triton 走 xmlir 后端 |

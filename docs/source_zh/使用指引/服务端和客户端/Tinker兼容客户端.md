@@ -55,7 +55,7 @@ from twinkle_client import init_tinker_client
 from twinkle.dataloader import DataLoader
 from twinkle.dataset import Dataset, DatasetMeta
 from twinkle.preprocessor import SelfCognitionProcessor
-from twinkle_server.model.tinker_datum import input_feature_to_datum
+from twinkle_client.utils.tinker_datum import input_feature_to_datum
 
 # Step 1: 在导入 ServiceClient 之前，先初始化 Tinker 客户端
 init_tinker_client()

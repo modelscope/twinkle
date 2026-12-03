@@ -25,6 +25,10 @@ HCCLCheckpointEngine 专门用于昇腾 NPU 环境:
 - 需要在 NPU 间同步模型权重
 - 大规模 NPU 集群部署
 
+## 构造参数
+
+与 `NCCLCheckpointEngine` 相同：`bucket_size`（默认 3 GiB）、`group_name`、`rebuild_group`（默认 `True`，每次同步后销毁重建）、`rollout_dtype`（默认 bf16）。
+
 ## 环境变量
 
 - `TWINKLE_CKPT_HCCL_META_TIMEOUT_S`:

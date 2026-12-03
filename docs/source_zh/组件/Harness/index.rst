@@ -1,6 +1,6 @@
-CLI
+Harness
 ===============
 .. toctree::
    :maxdepth: 1
 
-   CLI.md
+   Harness.md

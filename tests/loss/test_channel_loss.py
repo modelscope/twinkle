@@ -6,6 +6,7 @@ import torch
 from torch import nn
 from twinkle.loss import ChannelLoss, CrossEntropyLoss, torch_loss_mapping
 from twinkle.metric import LossMetric
+from twinkle.model.transformers.strategy.base import TransformerStrategyBase
 from twinkle.model.transformers.transformers import TransformersModel
 from twinkle.processor import InputProcessor
 
@@ -145,7 +146,9 @@ def test_transformers_forward_keeps_loss_metadata_out_of_model_call():
     model = object.__new__(TransformersModel)
     nn.Module.__init__(model)
     model.model = RecordingModel()
-    model.strategy = SimpleNamespace(unwrap_model=lambda module: module)
+    model.strategy = SimpleNamespace(
+        unwrap_model=lambda module: module,
+        readout_forward=TransformerStrategyBase.readout_forward.__get__(model))
     model._model_wrapped = True
     model._router_replay_enabled = False
     model._enable_sp = False

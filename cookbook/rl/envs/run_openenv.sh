@@ -1,5 +1,7 @@
 #!/bin/sh
 set -eu
+
+# Edit the training configuration in the Python recipe.
 cd "$(dirname "$0")"
 
 export CODE_RL_BACKEND=openenv
@@ -14,21 +16,6 @@ export OPENENV_MESSAGE_TIMEOUT_S="${OPENENV_MESSAGE_TIMEOUT_S:-120}"
 export MAX_TURNS="${MAX_TURNS:-6}"
 export ENV_CONCURRENCY="${ENV_CONCURRENCY:-16}"
 
-TRAIN_ARGS="
-    --model-id ms://Qwen/Qwen3.5-4B
-    --model-gpus 4
-    --sampler-gpus 4
-    --num-generations 8
-    --max-tokens 2048
-    --batch-size 4
-    --mini-batch-size 8
-    --micro-batch-size 2
-    --max-steps 1000
-    --lr 1e-5
-    --lora-r 16
-    --save-steps 500
-    --adapter-name default
-"
 
 echo "Backend: openenv | server: $OPENENV_BASE_URL | env: $OPENENV_ENV_NAME"
-python train.py $TRAIN_ARGS "$@"
+python train.py

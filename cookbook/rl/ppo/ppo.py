@@ -13,7 +13,6 @@ import twinkle
 from twinkle import DeviceGroup, DeviceMesh, get_device_placement, get_logger
 from twinkle.advantage import GAEAdvantage
 from twinkle.checkpoint_engine import CheckpointEngineManager
-from twinkle.cli import CLI
 from twinkle.data_format import SamplingParams
 from twinkle.dataloader import DataLoader
 from twinkle.dataset import Dataset, DatasetMeta
@@ -26,26 +25,34 @@ from twinkle.sampler import vLLMSampler
 from twinkle.signals import KLEstimator, ResponseScores
 
 logger = get_logger()
-args = CLI.from_args()
 
-MODEL_ID = args.model.model_id or 'ms://Qwen/Qwen3.5-4B'
-POLICY_GPUS = args.infra.model_gpus or 4
-CRITIC_GPUS = args.infra.critic_model_gpus or 4
-SAMPLER_GPUS = args.infra.sampler_gpus or 4
+# Cookbook configuration.
+EPSILON = 0.2
+ENTROPY_COEF = 0.0
+VALUE_CLIP = 0.2
+GAMMA = 1.0
+GAE_LAMBDA = 0.95
+NORMALIZE_ADVANTAGES = True
+KL_COEF = 0.01
+
+MODEL_ID = 'ms://Qwen/Qwen3.5-4B'
+POLICY_GPUS = 4
+CRITIC_GPUS = 4
+SAMPLER_GPUS = 4
 NUM_GPUS = POLICY_GPUS + CRITIC_GPUS + SAMPLER_GPUS
-NUM_GENERATIONS = args.rl.num_generations or 4
-MAX_NEW_TOKENS = args.sampling.max_tokens or 1024
-POLICY_LR = args.optimizer.learning_rate or 1e-5
-CRITIC_LR = args.rl.critic_learning_rate
-MAX_STEPS = args.training.max_steps or 200
-BATCH_SIZE = args.training.batch_size or 4
-MINI_BATCH_SIZE = args.training.mini_batch_size or 4
-MICRO_BATCH_SIZE = args.training.micro_batch_size or 1
+NUM_GENERATIONS = 2
+MAX_NEW_TOKENS = 1024
+POLICY_LR = 1e-05
+CRITIC_LR = 1e-05
+MAX_STEPS = 200
+BATCH_SIZE = 4
+MINI_BATCH_SIZE = 4
+MICRO_BATCH_SIZE = 1
 # Number of policy/value updates over each rollout batch.  Reuse the common
 # training argument whaohile preserving PPO's historical default.
-PPO_EPOCHS = args.training.num_train_epochs if args.training.num_train_epochs is not None else 4
-SAVE_STEPS = args.training.save_steps or 50
-ADAPTER_NAME = args.lora.adapter_name or 'default'
+PPO_EPOCHS = 4
+SAVE_STEPS = 50
+ADAPTER_NAME = 'default'
 
 
 def create_gsm8k_dataset():
@@ -88,11 +95,11 @@ def main():
     policy.set_lr_scheduler('CosineAnnealingLR', T_max=MAX_STEPS, eta_min=0)
     policy.set_loss(
         'PPOLoss',
-        epsilon=args.loss.epsilon,
-        entropy_coef=args.loss.entropy_coef,
+        epsilon=EPSILON,
+        entropy_coef=ENTROPY_COEF,
         loss_agg_mode='token-mean',
     )
-    policy.add_metric(PPOMetric, epsilon=args.loss.epsilon)
+    policy.add_metric(PPOMetric, epsilon=EPSILON)
     policy.set_processor(InputProcessor)
     policy.set_template('Qwen3_5Template', model_id=MODEL_ID)
 
@@ -100,8 +107,8 @@ def main():
         model_id=MODEL_ID, device_mesh=critic_mesh, remote_group='critic')
     critic.set_optimizer('AdamW', lr=CRITIC_LR)
     critic.set_lr_scheduler('CosineAnnealingLR', T_max=MAX_STEPS, eta_min=0)
-    critic.set_loss('PPOValueLoss', epsilon=args.loss.value_clip)
-    critic.add_metric(PPOValueMetric, epsilon=args.loss.value_clip)
+    critic.set_loss('PPOValueLoss', epsilon=VALUE_CLIP)
+    critic.add_metric(PPOValueMetric, epsilon=VALUE_CLIP)
     critic.set_processor(InputProcessor)
     critic.set_template('Qwen3_5Template', model_id=MODEL_ID)
 
@@ -126,7 +133,7 @@ def main():
         device_mesh=policy_mesh,
         remote_group='policy',
     )
-    gae = GAEAdvantage(args.rl.gamma, args.rl.gae_lambda, args.rl.normalize_advantages)
+    gae = GAEAdvantage(GAMMA, GAE_LAMBDA, NORMALIZE_ADVANTAGES)
     scores, kl, reward_shape = ResponseScores(), KLEstimator(), RewardShape()
     reward_metric = CompletionRewardMetric()
     sampling_params = SamplingParams(max_tokens=MAX_NEW_TOKENS, num_samples=1, logprobs=1)
@@ -163,7 +170,7 @@ def main():
             old_values = scores(trajectories, critic_outputs, output_key='values')
             # r_t = -kl_coef * (old_logp_t - ref_logp_t), plus the sequence reward on the last token
             token_kl = kl(old_logps, ref_logps, kind='k1', reduce='none')
-            token_rewards = reward_shape(rewards, token_kl, beta=args.rl.kl_coef, profile='token')
+            token_rewards = reward_shape(rewards, token_kl, beta=KL_COEF, profile='token')
             advantages, returns = gae(token_rewards, old_values)
 
             indices = list(range(len(trajectories)))

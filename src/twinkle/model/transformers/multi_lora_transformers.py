@@ -50,6 +50,7 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
             task: Optional[str] = None,
             task_head_loader: Optional[tuple] = None,
             num_labels: Optional[int] = None,
+            max_num_labels: int = 100,
             model_loader: Optional[ModelLoaderProtocol] = None,
             gradient_checkpointing: bool = True,
             gradient_checkpointing_kwargs: Optional[Dict[str, Any]] = None,
@@ -151,19 +152,20 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
         # lower-precision dtype. Align the preallocated slots before FSDP2
         # records their parameter and gradient dtypes.
         self._ensure_lora_dtype(self.model)
-        # Head slots -- the same pre-allocation the megatron multi-LoRA host does: one task
-        # head per LoRA slot on the (still unwrapped) model, so every slot's parameters
+        # Head slots -- the same pre-allocation the megatron multi-LoRA host does: one slot
+        # module per LoRA slot on the (still unwrapped) model, so every slot's parameters
         # enter the DDP/FSDP wrap (the lazy wrap below fires on the first forward / optimizer
-        # setup, and a tenant added AFTER that could never join the reducer). A multi-tenant
-        # host serves ONE head task (fixed here); None = this host serves no head-task
-        # tenant: no slots, no memory.
-        self._head_task = task or ('decision' if task_head_loader is not None else None)
-        self._task_head_loader = task_head_loader
-        self._num_labels = num_labels
-        self.task_head_slots = MultiLoraTaskHeadSlots(max_loras) if self._head_task is not None else None
-        if self.task_head_slots is not None:
-            self._validate_task_head_config()
-            self._build_task_head_slots()
+        # setup, and a tenant added AFTER that could never join the reducer). Every slot carries
+        # the standard classifier at the deployment's label capacity; a deployment whose model
+        # loader names a family head adds that family head too. ``task`` / ``num_labels`` only
+        # DEFAULT a tenant that names none; the host itself serves every tenant whose head it
+        # pre-allocated (see ``MultiLoraTaskHeadSlots``).
+        self._default_head_task = task or ('decision' if task_head_loader is not None else None)
+        self._default_num_labels = num_labels
+        self.max_num_labels = max_num_labels
+        self.task_head_slots = MultiLoraTaskHeadSlots(
+            max_loras, max_num_labels=max_num_labels, decision_loader=task_head_loader)
+        self._build_task_head_slots()
         self.multi_adapter.save_initial_weights()
         # Active group for compatibility with single adapter
         self.active_group = None
@@ -204,6 +206,8 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
             # Reset must restore the synchronized (and possibly sharded) basis,
             # not the rank-local initialization captured before model wrapping.
             self.multi_adapter.save_initial_weights()
+            if self.task_head_slots is not None:
+                self.task_head_slots.refresh_initial_weights(self._task_head_host(), self.multi_adapter._read_param_tensor)
 
     def _install_ascend_fla(self):
         if Platform.device_prefix() != 'npu':
@@ -216,52 +220,36 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
             # default kernel replacements on the PEFT model.
             kernelize(self.model, {'fla': DEFAULT_KERNEL_CONFIG['fla']})
 
-    def _validate_task_head_config(self) -> None:
-        """Fail at construction, before any slot or memory is spent."""
-        task = self._head_task
-        spec_obj = get_task_spec_obj(task)
-        if not spec_obj.row().readout:
-            raise ValueError(f'task={task!r} carries no readout head; nothing to pre-allocate.')
-        if task == 'decision':
-            if self._task_head_loader is None:
-                raise ValueError(
-                    "task='decision' needs task_head_loader=(module, class) to rebuild its family head.")
-        elif self._task_head_loader is not None:
-            raise ValueError(
-                'task_head_loader is the decision families\' head replay; '
-                f'task={task!r} builds its standard head from the config instead.')
-        elif self._num_labels is None:
-            # Validates num_labels / hidden_size now (the actual build happens per slot).
-            spec_obj.build_head(self.hf_config, None)
-
     def _build_task_head_slots(self) -> None:
         """Pre-allocate the head slots on the unwrapped model (see ``MultiLoraTaskHeadSlots``).
 
         Building and its validation live on the shared TrainableModel lifecycle
         (``_build_task_head``); only the transformers placement (align to the host's
         device/dtype policy) is backend-specific and stays here."""
-        spec_obj = get_task_spec_obj(self._head_task)
-        host = self._task_head_host()
+        standard = get_task_spec_obj(MultiLoraTaskHeadSlots.STANDARD_HEAD)
+        loader = self.task_head_slots.decision_loader
+        builders = {MultiLoraTaskHeadSlots.STANDARD_HEAD: lambda: standard.align_head(
+            self._task_head_host(), standard.build_head(self.hf_config, self.max_num_labels))}
+        if loader is not None:
+            decision = get_task_spec_obj(MultiLoraTaskHeadSlots.DECISION_HEAD)
+            builders[MultiLoraTaskHeadSlots.DECISION_HEAD] = lambda: decision.align_head(
+                self._task_head_host(),
+                self._build_task_head('decision', loader, None))
+        self.task_head_slots.build(self._task_head_host(), builders)
 
-        def build_head():
-            head = self._build_task_head(self._head_task, self._task_head_loader, self._num_labels)
-            return spec_obj.align_head(host, head)
-        self.task_head_slots.build(host, build_head)
-
-    def _bind_task_head_slot(self, adapter_name: str) -> None:
-        """Bind the lowest free head slot to a tenant (see ``MultiLoraTaskHeadSlots.bind``)."""
-        if self.task_head_slots is None:
-            raise RuntimeError(
-                'this model was built without a head task (task= / task_head_loader=), so it carries '
-                'no task head slots; construct it with task= to serve head-task tenants.')
-        self.task_head_slots.bind(adapter_name, self._task_head_host())
+    def _bind_task_head_slot(self, adapter_name: str, task: str, num_labels: Optional[int],
+                             task_head_loader: Optional[tuple]) -> None:
+        """Bind the lowest free head slot to a tenant of ``task`` (see ``MultiLoraTaskHeadSlots.bind``)."""
+        self.task_head_slots.bind(adapter_name, self._task_head_host(), task, num_labels=num_labels,
+                                  task_head_loader=task_head_loader)
 
     def _release_task_head_slot(self, adapter_name: str) -> None:
-        """Unbind a tenant's head slot and restore its build-time weights in place."""
-        if self.task_head_slots is None:
-            return
-        self.task_head_slots.release(adapter_name, self._task_head_host(),
-                                     self.multi_adapter._write_param_tensor)
+        """Unbind a tenant's head slot and restore its build-time weights in place.
+        A subclass that overrides ``__init__`` wholesale (the sentence-transformer host) carries
+        no slot pool and releases nothing."""
+        if self.task_head_slots is not None:
+            self.task_head_slots.release(adapter_name, self._task_head_host(),
+                                         self.multi_adapter._write_param_tensor)
 
     def _maybe_apply_expert_parallel(self):
         if self._memory_efficient_init:
@@ -324,7 +312,7 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
         with self._adapter_context(adapter_name, disable_lora=disable_lora):
             return super().forward_only(inputs=inputs, **kwargs)
 
-    @remote_function(collect='mean')
+    @remote_function(dispatch='slice_dp', collect='mean')
     def calculate_loss(self, **kwargs):
         self._check_adapter_valid(kwargs.get('adapter_name'))
         with self._adapter_context(kwargs.get('adapter_name')):
@@ -360,7 +348,7 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
         with self._adapter_context(kwargs.get('adapter_name')):
             super().lr_step(**kwargs)
 
-    @remote_function()
+    @remote_function(dispatch='all')
     def set_loss(self, loss_cls: Union[Type[Loss], str], **kwargs):
         self._check_adapter_valid(kwargs.get('adapter_name'))
         super().set_loss(loss_cls, **kwargs)
@@ -400,19 +388,19 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
 
     def _register_adapter(self, adapter_name: str, config: LoraConfig, **kwargs) -> None:
         """Register an already validated LoRA configuration in a free slot."""
-        # ``task`` is an optional cross-check: the construction ``task=`` already declared this
-        # host's head, so EVERY tenant carries it (a deployment names its task once -- the
-        # yaml's ``task_type``); the forward task stays a per-call argument.
-        task = kwargs.pop('task', None)
-        if task is not None and task != self._head_task:
-            raise ValueError(
-                f'this host was built for task={self._head_task!r} head slots; '
-                f'add_adapter_to_model(task={task!r}) does not match. Construct the host with '
-                'the matching task to serve that head task.')
-        if self._head_task is not None:
-            # Bind BEFORE any state mutation below, so binding errors surface first; the
-            # failure path below rolls everything back.
-            self._bind_task_head_slot(adapter_name)
+        # ``task`` names the head this tenant trains. A tenant that names none takes the
+        # deployment's default; a head-less task (causal_lm / embedding / generative_reranker)
+        # binds no slot. Checked BEFORE any state mutation so a mismatched add leaves no
+        # half-initialized tenant behind.
+        task = kwargs.pop('task', None) or self._default_head_task
+        task_head_loader = kwargs.pop('task_head_loader', None)
+        # A tenant that names a task inherits the deployment's num_labels only when it IS the
+        # deployment's task: a reranker / value tenant must not inherit a seq_cls default.
+        num_labels = kwargs.pop('num_labels', self._default_num_labels if task == self._default_head_task else None)
+        if task is not None and get_task_spec_obj(task).row().readout:
+            self._bind_task_head_slot(adapter_name, task, num_labels, task_head_loader)
+        else:
+            kwargs.pop('num_labels', None)
         config = self.strategy.prepare_adapter_config(config, self.strategy.unwrap_model(self.model))
         # Limit the max peft version in pyproject.toml, in case any newer version opens some untested module grad.
         config.bias = 'none'
@@ -459,14 +447,19 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
                 for key, value in adapter_state.items()}
 
     def _optimizer_param_name_mapping(self, adapter_name: str, optimizer: Optimizer) -> Dict[str, str]:
-        """Map the tenant's physical LoRA slot to the PEFT ``default`` name."""
+        """Map the tenant's physical names to checkpoint-stable ones: its LoRA slot to the PEFT
+        ``default`` name, its head slot leaf to ``task_head.`` (a re-add after remove() may bind a
+        different physical slot)."""
         tenant = self.multi_adapter.find_lora_by_tenant(adapter_name)
         physical_token = f'.{tenant.adapter_name}.'
         checkpoint_token = f'.{CHECKPOINT_ADAPTER_NAME}.'
+        head_prefix = self.task_head_slots.leaf_prefix(adapter_name) if self.task_head_slots is not None else None
         mapping = {}
         for group in optimizer.param_groups:
             for name in group.get('param_names', []):
                 checkpoint_name = name.replace(physical_token, checkpoint_token)
+                if head_prefix is not None and name.startswith(head_prefix):
+                    checkpoint_name = f'task_head.{name[len(head_prefix):]}'
                 if checkpoint_name != name:
                     mapping[name] = checkpoint_name
         return mapping
@@ -475,23 +468,20 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
         """The bound tenant's head weights out of its slot, under slot-independent
         'task_head.' keys; the LoRA base writes through the peft path and never sees
         the head."""
-        if self.task_head_slots is None:
-            return {}
         return self.task_head_slots.export_state(
-            adapter_name, self._task_head_host(), self.multi_adapter._read_param_tensor)
+            adapter_name, self._task_head_host(), self.multi_adapter._read_param_tensor) if (
+                self.task_head_slots is not None) else super()._task_head_state(adapter_name)
 
     def _restore_task_head_state(self, adapter_name: Optional[str], state: Dict[str, Any]) -> None:
         """Restore a ``_task_head_state`` snapshot into the tenant's currently bound
         slot, in place. An empty snapshot passes (a rank without slots, a head-less
-        checkpoint); a non-empty snapshot on a slot-less host is a mismatched deployment
-        that would silently lose the trained head -- fail loudly instead."""
+        checkpoint); a non-empty snapshot for a tenant that bound no head is a mismatched
+        checkpoint that would silently lose the trained head -- fail loudly instead."""
         if not state:
             return
         if self.task_head_slots is None:
-            raise ValueError(
-                'task_head.safetensors exists but this model was built without task-head slots '
-                '(task= / task_head_loader=); it cannot serve the checkpoint\'s head task. Load it '
-                'on a model constructed with the same task.')
+            super()._restore_task_head_state(adapter_name, state)
+            return
         self.task_head_slots.import_state(
             adapter_name, self._task_head_host(), state, self.multi_adapter._write_param_tensor)
 
@@ -571,17 +561,17 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
         with self.multi_adapter.adapter(adapter_name) as real_adapter_name:
             params = super()._get_trainable_parameters(real_adapter_name)
         # The base pattern only matches ``.lora_<x>.<adapter>.`` names, so a bound
-        # ``task_head_slot_<i>`` would silently miss the optimizer -- the head computes
-        # gradients that never update, and every "training moved the output" signal
+        # ``task_head_slot_<i>.<kind>`` leaf would silently miss the optimizer -- the head
+        # computes gradients that never update, and every "training moved the output" signal
         # comes from the LoRA alone. Slot names stay slot-physical on purpose (the optimizer
         # references the wrapped parameter objects); checkpoints translate them back with
         # the slot-independent ``task_head.`` keys.
-        if self.task_head_slots is not None:
-            slot = self.task_head_slots.bindings.get(adapter_name)
-            head = getattr(self._task_head_host(), f'task_head_slot_{slot}', None) \
-                if slot is not None else None
-            if head is not None:
-                for name, param in head.named_parameters():
-                    if param.requires_grad:
-                        params[f'task_head_slot_{slot}.{name}'] = param
+        if self.task_head_slots is None:
+            return params
+        head = self.task_head_slots.head_of(adapter_name, self._task_head_host())
+        if head is not None:
+            prefix = self.task_head_slots.leaf_prefix(adapter_name)
+            for name, param in head.named_parameters():
+                if param.requires_grad:
+                    params[f'{prefix}.{name}'] = param
         return params

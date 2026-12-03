@@ -82,6 +82,7 @@ manager.register(calculator_tool)
 | `copy()` | 创建管理器的浅拷贝。 |
 | `tool_infos()` | 返回所有工具 schema 列表（用于 API 请求）。 |
 | `__call__(tool_call)` | 分发工具调用并返回结果字符串。 |
+| `call_many(tool_calls)` | 按输入顺序批量执行；绑定到同一 `Env` session 的 `EnvTool`（`tool.session` 相同）合并为一次 `Env.step_batch`，其余在线程池中逐个执行。 |
 
 ### 分发工具调用
 
@@ -116,4 +117,4 @@ rollout = MultiTurnRollout(
 )
 ```
 
-Rollout 引擎对模型生成的每个工具调用执行 `manager(tool_call)`，并将结果作为 `{'role': 'tool', 'content': result}` 消息追加。
+Rollout 引擎对模型每轮生成的全部工具调用执行 `manager.call_many(tool_calls)`，同一 episode session 的环境工具合并为一次 `Env.step_batch`，结果按输入顺序作为 `{'role': 'tool', 'content': result}` 消息追加，并由 token 记账模块（`rollout/ledger.py`）记录跨度、置 `labels=-100`。

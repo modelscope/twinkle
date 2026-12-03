@@ -34,9 +34,24 @@ logger = get_logger()
 __all__ = ['ModelManagement', 'build_model_app']
 
 # Ctor kwargs consumed by the MultiLora wrappers' signatures but unknown to the
-# plain (full-parameter) model classes, where **kwargs flows into HF
-# ``from_pretrained``. Dropped when constructing a full-mode backend.
-_LORA_ONLY_CTOR_KWARGS = ('max_loras', 'max_r', 'max_length', 'target_modules', 'lora_config')
+# plain model classes, where **kwargs flows into HF ``from_pretrained``. Dropped when the class
+# being constructed is not a MultiLora wrapper.
+_LORA_ONLY_CTOR_KWARGS = ('max_loras', 'max_r', 'max_length', 'target_modules', 'lora_config', 'max_num_labels')
+
+
+def _strip_lora_only_ctor_kwargs(cls: type, kw: dict[str, Any]) -> None:
+    """Drop the wrapper-only ctor kwargs when ``cls`` is not a MultiLora wrapper.
+
+    The wrappers declare ``max_loras`` in their signature; a plain class does not, and its
+    ``**kwargs`` would carry the keys into HF ``from_pretrained`` (``unexpected keyword argument
+    'max_loras'``). Read the base class before the compat mixin is composed onto it.
+    """
+    import inspect
+
+    if 'max_loras' in inspect.signature(cls.__init__).parameters:
+        return
+    for key in _LORA_ONLY_CTOR_KWARGS:
+        kw.pop(key, None)
 
 
 def _validate_model_task(kw: dict[str, Any]) -> None:
@@ -49,6 +64,11 @@ def _validate_model_task(kw: dict[str, Any]) -> None:
     instead: ``task=`` reaches the model constructor, which builds one head slot per LoRA
     slot (see ``MultiLoraTaskHeadSlots``). Either way ``task_type`` never leaks into the
     model's own construction kwargs.
+
+    ``task_type`` is optional: it only sets the DEFAULT head task for a tenant that names
+    none. The host itself pre-allocates the standard classification head for every slot and,
+    where the deployment's model loader names an attachable family head, that family head too
+    (see ``_resolve_decision_factory``), so one deployment serves tenants of different tasks.
     """
     task_type = kw.pop('task_type', None)
     if task_type is None:
@@ -96,6 +116,28 @@ def _validate_model_task(kw: dict[str, Any]) -> None:
             kw['task'] = task_type
     elif classification:
         raise ValueError('causal_lm cannot use a classification checkpoint')
+
+
+def _resolve_decision_factory(kw: dict[str, Any]) -> None:
+    """Name the family head a multi-LoRA deployment pre-allocates, when the deployment did not.
+
+    A deployment whose model loader is a decision family gets that family's head on every slot
+    without having to declare ``task_type: decision``: the factory NAME is read off the loader
+    here, the same way an explicit ``task_type=decision`` does. Families whose head is not an
+    attachable module (they replace the forward instead) say so by raising NotImplementedError
+    from ``task_head_loader``; they keep their native model path and get no decision leaf.
+    """
+    if kw.get('task_head_loader') is not None:
+        return
+    loader = kw.get('model_loader')
+    head_factory = getattr(loader, 'task_head_loader', None)
+    if getattr(loader, 'task_type', None) != 'decision' or not callable(head_factory):
+        return
+    try:
+        kw['task_head_loader'] = head_factory()
+    except NotImplementedError:
+        logger.info(f'model_loader {type(loader).__name__} serves no attachable decision head; '
+                    'the multi-LoRA host pre-allocates the standard classification head only.')
 
 
 def _make_mock_model(kw: dict[str, Any]) -> Any:
@@ -147,15 +189,23 @@ def _make_transformers_model(kw: dict[str, Any]) -> Any:
         if kw.get('task') is None:
             kw.pop('num_labels', None)
         if model_cls_spec is not None:
-            return _make_model_class(_resolve_model_cls(model_cls_spec))(**kw)
+            base = _resolve_model_cls(model_cls_spec)
+            _strip_lora_only_ctor_kwargs(base, kw)
+            return _make_model_class(base)(**kw)
         return TwinkleCompatFullTransformersModel(**kw)
     from .backends.transformers_model import (TwinkleCompatSpectralHybridTransformersModel,
                                               TwinkleCompatTransformersModel)
 
     if train_mode == 'hybrid':
+        # The hybrid host subclasses the multi-LoRA one: same slot pool, same family-head leaf.
+        _resolve_decision_factory(kw)
         return TwinkleCompatSpectralHybridTransformersModel(**kw)
     if model_cls_spec is not None:
-        return _make_model_class(_resolve_model_cls(model_cls_spec))(**kw)
+        base = _resolve_model_cls(model_cls_spec)
+        # LoRA mode reaches a plain class too: a deployment names one to serve a single adapter.
+        _strip_lora_only_ctor_kwargs(base, kw)
+        return _make_model_class(base)(**kw)
+    _resolve_decision_factory(kw)
     return TwinkleCompatTransformersModel(**kw)
 
 
@@ -167,6 +217,7 @@ def _make_megatron_model(kw: dict[str, Any]) -> Any:
             kw.pop(key, None)
         return TwinkleCompatFullMegatronModel(**kw)
     from .backends.megatron_model import TwinkleCompatMegatronModel
+    _resolve_decision_factory(kw)
     return TwinkleCompatMegatronModel(**kw)
 
 

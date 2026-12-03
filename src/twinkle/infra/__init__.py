@@ -98,6 +98,14 @@ def initialize(mode: Literal['local', 'ray'] = 'local',
     """
     global _mode, _device_group, _extra_torch_kwargs, _lazy_collect, _device_mesh, _name, _notifier
     assert mode in ('local', 'ray')
+    if mode == 'ray' and os.environ.get('TORCHELASTIC_USE_AGENT_STORE', '').lower() == 'true':
+        # torchrun sets this on the processes it launches, and the Ray workers inherit the driver's
+        # environment wholesale: their process-group rendezvous then opens no listening store and
+        # blocks to its timeout. A ray driver is ONE plain process; torchrun belongs to mode='local'.
+        raise ValueError(
+            "mode='ray' cannot be started by torchrun: the launcher's TORCHELASTIC_USE_AGENT_STORE=True "
+            "is inherited by every Ray worker and hangs their process-group initialisation. Start the "
+            "driver as a plain process, or run with mode='local' (--mode local) under torchrun.")
     _mode = mode
     _name = name
     _lazy_collect = lazy_collect
