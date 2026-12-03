@@ -20,23 +20,32 @@ class RankCheckpointMixin:
         return "optimizer.pt", ()
 
     @remote_function(dispatch="all", collect="flatten", sync=True, lazy_collect=False, timeout=3600)
-    def stage_server_checkpoint(self, name: str, checkpoint_kind: str, **kwargs):
+    def stage_server_checkpoint(self, name: str, checkpoint_kind: str, stage_id: str, **kwargs):
         """Prepare node-local files for the server to publish after all ranks succeed."""
         import ray
 
         staged = self.__dict__.setdefault("_server_checkpoint_writes", {})
         previous = staged.pop(checkpoint_kind, None)
         if previous is not None:
-            previous.cleanup()
+            previous[1].cleanup()
         local = tempfile.TemporaryDirectory(prefix="twinkle-checkpoint-", dir="/tmp")
         try:
             os.mkdir(os.path.join(local.name, name))
             self.save(name, local.name, **kwargs)
-            staged[checkpoint_kind] = local
+            staged[checkpoint_kind] = (stage_id, local)
             return [(ray.get_runtime_context().get_node_id(), local.name)]
         except BaseException:
             local.cleanup()
             raise
+
+    @remote_function(dispatch="all", sync=True, lazy_collect=False)
+    def discard_staged_checkpoint(self, checkpoint_kind: str, stage_id: str):
+        """Release this rank's snapshot after a failed staged save."""
+        staged = self.__dict__.get("_server_checkpoint_writes", {})
+        snapshot = staged.get(checkpoint_kind)
+        if snapshot is not None and snapshot[0] == stage_id:
+            snapshot[1].cleanup()
+            del staged[checkpoint_kind]
 
     @remote_function(dispatch="all", collect="flatten", sync=True, lazy_collect=False, timeout=3600)
     def prefetch_server_checkpoint(self, checkpoint_dir: str, restore_id: str):

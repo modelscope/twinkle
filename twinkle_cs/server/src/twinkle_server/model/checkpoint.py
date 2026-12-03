@@ -7,6 +7,7 @@ import os
 from functools import partial
 from uuid import uuid4
 
+from twinkle.utils.logger import get_logger
 from twinkle_server.checkpoint.checkpoint_manager import await_checkpoint_io, hold_checkpoint_for_read
 from twinkle_server.model.backends.checkpoint_io import copy_rank_checkpoints, prefetch_checkpoints
 from twinkle_server.task_queue.types import checkpoint_execution
@@ -33,17 +34,29 @@ async def save_checkpoint_weights(self, *, name: str, output_dir: str, **kwargs)
         save = self.call_backend(self.model.save, name=name, output_dir=output_dir, **kwargs)
         return await await_checkpoint_io(asyncio.create_task(save))
 
-    transfer = _transfer_checkpoint(
-        self,
-        self.model.stage_server_checkpoint,
-        partial(copy_rank_checkpoints, name=name, shared_dir=output_dir),
-        dispatch_span="checkpoint.stage",
-        io_span="checkpoint.write",
-        name=name,
-        checkpoint_kind=execution.staged_kind,
-        **kwargs,
-    )
-    await await_checkpoint_io(asyncio.create_task(transfer))
+    async def stage_and_copy():
+        try:
+            await _transfer_checkpoint(
+                self,
+                self.model.stage_server_checkpoint,
+                partial(copy_rank_checkpoints, name=name, shared_dir=output_dir),
+                dispatch_span="checkpoint.stage",
+                io_span="checkpoint.write",
+                name=name,
+                checkpoint_kind=execution.staged_kind,
+                stage_id=output_dir,
+                **kwargs,
+            )
+        except Exception:
+            # A failed rank can prevent collection of the successful ranks' local paths.
+            try:
+                await self.call_backend(
+                    self.model.discard_staged_checkpoint, checkpoint_kind=execution.staged_kind, stage_id=output_dir)
+            except Exception:
+                get_logger().exception("Failed to discard staged checkpoint %s", name)
+            raise
+
+    await await_checkpoint_io(asyncio.create_task(stage_and_copy()))
     return os.path.join(output_dir, name)
 
 

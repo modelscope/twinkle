@@ -50,7 +50,7 @@ async def test_slow_training_save_allows_peer_rollout_and_step(fail_write, tmp_p
     write = loop.create_future()
     events = []
 
-    def stage_server_checkpoint(name, checkpoint_kind):
+    def stage_server_checkpoint(name, checkpoint_kind, stage_id):
         loop.call_soon_threadsafe(staging.set)
         assert allow_stage.wait(5)
         return [('rank-node', 'local-dir')]
@@ -62,7 +62,8 @@ async def test_slow_training_save_allows_peer_rollout_and_step(fail_write, tmp_p
 
     monkeypatch.setattr('twinkle_server.model.checkpoint.copy_rank_checkpoints', copy_rank)
 
-    service = SimpleNamespace(model=SimpleNamespace(stage_server_checkpoint=stage_server_checkpoint),
+    service = SimpleNamespace(model=SimpleNamespace(stage_server_checkpoint=stage_server_checkpoint,
+                                                  discard_staged_checkpoint=lambda **kwargs: None),
                               call_backend=gate.call)
 
     async def save():
@@ -347,6 +348,10 @@ async def test_ray_rank_local_checkpoint_transfer_uses_only_the_ranks_optimizer(
             stage = Path(output_dir) / name
             optimizer = Path(self._rank_local_optimizer_path(stage))
             optimizer.write_text(str(self.rank))
+            if getattr(self, "fail_next_save", False):
+                self.fail_next_save = False
+                self.failed_dir = output_dir
+                raise OSError(errno.ENOSPC, "injected rank-stage failure")
             optimizer.with_suffix('.safetensors.json').write_text(str(self.rank))
             if self.rank == 0:
                 (stage / 'adapter_config.json').write_text('{}')
@@ -356,12 +361,19 @@ async def test_ray_rank_local_checkpoint_transfer_uses_only_the_ranks_optimizer(
 
         checkpoint_optimizer_files = model.checkpoint_optimizer_files
 
-        def stage(self, name, checkpoint_kind):
-            return model.stage_server_checkpoint.__wrapped__(self, name, checkpoint_kind)
+        def stage(self, name, checkpoint_kind, stage_id):
+            return model.stage_server_checkpoint.__wrapped__(self, name, checkpoint_kind, stage_id)
 
-        def fail_stage(self, prepared):
+        def discard(self, checkpoint_kind, stage_id):
+            model.discard_staged_checkpoint.__wrapped__(self, checkpoint_kind, stage_id)
+
+        def fail_stage(self, prepared, name, checkpoint_kind, stage_id):
             assert Path(prepared[0][1]).is_dir()
-            raise OSError('injected rank-stage failure')
+            self.fail_next_save = True
+            return self.stage(name, checkpoint_kind, stage_id)
+
+        def failed_dir_exists(self):
+            return Path(self.failed_dir).exists()
 
         def prefetch(self, source):
             return model.prefetch_server_checkpoint.__wrapped__(self, source, 'test-read')
@@ -385,11 +397,20 @@ async def test_ray_rank_local_checkpoint_transfer_uses_only_the_ranks_optimizer(
                 'twinkle_server.checkpoint.training_run_manager.TWINKLE_DEFAULT_SAVE_DIR', str(tmp_path))
             manager.training_run_manager._write_info('run', {'base_model': 'test-model'})
             launch = []
+            staged_dirs = []
 
-            async def call_backend(method, *, name, checkpoint_kind):
-                prepared = ranks[0].stage.remote(name, checkpoint_kind)
-                failed = ranks[1].fail_stage.remote(prepared)
-                return await asyncio.to_thread(collect, model.stage_server_checkpoint, [prepared, failed])
+            inject_failure = True
+
+            async def call_backend(method, *, checkpoint_kind, stage_id, name=None):
+                if method is model.discard_staged_checkpoint:
+                    return await asyncio.gather(*(actor.discard.remote(checkpoint_kind, stage_id) for actor in ranks))
+                prepared = ranks[0].stage.remote(name, checkpoint_kind, stage_id)
+                staged_dirs.append(Path((await prepared)[0][1]))
+                if inject_failure:
+                    peer = ranks[1].fail_stage.remote(prepared, name, checkpoint_kind, stage_id)
+                else:
+                    peer = ranks[1].stage.remote(name, checkpoint_kind, stage_id)
+                return await asyncio.to_thread(collect, model.stage_server_checkpoint, [prepared, peer])
 
             def copy_rank(*args, **kwargs):
                 launch.append(args)
@@ -397,19 +418,30 @@ async def test_ray_rank_local_checkpoint_transfer_uses_only_the_ranks_optimizer(
 
             monkeypatch.setattr('twinkle_server.model.checkpoint.copy_rank_checkpoints', copy_rank)
             service = SimpleNamespace(model=model, call_backend=call_backend)
+            sampler_dir = Path((await ranks[0].stage.remote('live', 'sampler', 'live-id'))[0][1])
+            await ranks[0].discard.remote('sampler', 'stale-id')
             token = checkpoint_execution.set(CheckpointExecution('training'))
             try:
                 with pytest.raises(ray.exceptions.RayTaskError, match='injected rank-stage failure'):
                     await manager.save_training('run', 'step', partial(save_checkpoint_weights, service))
+                assert launch == []
+                assert not staged_dirs[0].exists()
+                assert not await ranks[1].failed_dir_exists.remote()
+                assert (sampler_dir / 'live' / 'adapter_config.json').is_file()
+                assert not manager.get_ckpt_dir('run', 'weights/step').exists()
+                assert not list(Path(manager.get_save_dir('run')).glob('.pending-*'))
+                inject_failure = False
+                _, saved = await manager.save_training('run', 'step', partial(save_checkpoint_weights, service))
+                assert (Path(saved) / 'optimizer_rank_1.safetensors').read_text() == '1'
+                assert not staged_dirs[-1].exists()
             finally:
                 checkpoint_execution.reset(token)
-            assert launch == []
-            assert not manager.get_ckpt_dir('run', 'weights/step').exists()
-            assert not list(Path(manager.get_save_dir('run')).glob('.pending-*'))
+                await ranks[0].discard.remote('sampler', 'live-id')
             return
 
         staged = await asyncio.to_thread(
-            collect, model.stage_server_checkpoint, [actor.stage.remote('step', 'training') for actor in ranks])
+            collect, model.stage_server_checkpoint,
+            [actor.stage.remote('step', 'training', 'step-id') for actor in ranks])
         await asyncio.wait_for(asyncio.gather(
             *copy_rank_checkpoints(staged, name='step', shared_dir=str(tmp_path))), 30)
         checkpoint = tmp_path / 'step'
