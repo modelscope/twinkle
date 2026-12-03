@@ -1,6 +1,6 @@
 # Agentic Evaluation
 
-Use `Evaluator` to evaluate a deployed model or the model in your Twinkle training and sampling workflow. You can choose an EvalScope benchmark or evaluate a task using your own data.
+Use `Evaluator` to evaluate a deployed model, or to evaluate the current model during training or sampling. You can use ready-made EvalScope benchmarks, or evaluate your own task with local data.
 
 ```bash
 pip install 'twinkle-kit[eval]'
@@ -8,14 +8,14 @@ pip install 'twinkle-kit[eval]'
 
 | Model to evaluate | Entry point | Supported inputs |
 | --- | --- | --- |
-| A model on an OpenAI-compatible service | `api=OpenAI(...)` | Text, one or more images, whole videos, WAV or MP3 audio |
-| A model in a Twinkle sampler | `sampler=...` | Text and images supported by the sampler |
+| Model on an OpenAI-compatible service | `api=OpenAI(...)` | Text, one or more images, a full video, WAV or MP3 audio |
+| Model in a Twinkle sampler | `sampler=...` | Text, plus image input if the sampler supports it |
 
-Available inputs depend on the model and service. For image evaluation with a Twinkle sampler, configure a vision-capable model and its template. The vision tasks below expect text answers.
+The available modalities depend on the model and the service. When you evaluate images with a Twinkle sampler, configure a vision-capable model and the matching template. The vision evaluation example below answers in text. For the constructor arguments, the behavior of the two paths, and the error types, see [Evaluator](../Components/Evaluator/Evaluator.md).
 
-## Run a benchmark through a model API
+## Run an evaluation against a model API
 
-Set `DASHSCOPE_API_KEY` to your DashScope API key. This example uses `qwen3.8-flash` to answer two regular text recognition questions from OCRBench. The first run downloads the benchmark data.
+Set your DashScope API Key as the environment variable `DASHSCOPE_API_KEY`. The example below uses `qwen3.8-flash` to evaluate two regular text recognition questions from OCRBench. The first run downloads the evaluation data.
 
 ```python
 import os
@@ -35,37 +35,37 @@ task_config = {
 }
 evaluator = Evaluator(api=api, datasets=datasets, task_config=task_config)
 reports = evaluator.run()
-print('OCRBench score', reports['ocr_bench'].score)
-print('Results directory', evaluator.output_dir)
+print('OCRBench 得分', reports['ocr_bench'].score)
+print('保存目录', evaluator.output_dir)
 ```
 
-`run()` returns reports keyed by dataset name. Here, `score` is the result for the two questions, and `output_dir` points to the saved results. Create a new `Evaluator` for another run.
+`run()` returns reports indexed by dataset name. Here `score` is the score on the two questions, and `output_dir` points to the directory that holds the results. To run another round, create a new `Evaluator`.
 
-For text question answering, use `datasets=['gsm8k']` and remove the OCRBench `dataset_args`. For function calling, choose `bfcl_v4` and a model that supports tool calls.
+To evaluate text QA, change `datasets` to `['gsm8k']` and remove the OCRBench `dataset_args`. To evaluate function calling, choose `bfcl_v4` and a model that supports tool calling.
 
 ## Evaluate an existing Twinkle sampler
 
-If you already have a configured `sampler`, try it on two math questions from GSM8K. [vLLM sampler setup](../Components/Sampler/vLLMSampler.md)
+If you have already configured a `sampler`, try a quick run with two GSM8K math questions first. [vLLM sampler configuration](../Components/Sampler/vLLMSampler.md)
 
 ```python
 evaluator = Evaluator(sampler=sampler, datasets=['gsm8k'], task_config={'limit': 2})
 reports = evaluator.run()
-print('GSM8K score', reports['gsm8k'].score)
+print('GSM8K 得分', reports['gsm8k'].score)
 ```
 
-When using the Client/Server `HTTPSampler`, also provide `model_id` to `Evaluator`, for example `model_id='Qwen/Qwen3.5-4B'`.
+When you use the Client/Server `HTTPSampler`, also pass `model_id` to `Evaluator`, for example `model_id='Qwen/Qwen3.5-4B'`.
 
 To evaluate a saved LoRA, specify its snapshot with `sampler_kwargs={'adapter_path': ...}`. Use a local path for direct vLLM or the URI returned by a Twinkle sampler save, such as `twinkle://my-run/sampler_weights/my-adapter`, for `HTTPSampler`. To use a LoRA already deployed on the server, set `adapter_name` on `HTTPSampler`.
 
-## Evaluate questions about your own images
+## Evaluate with your own images in a QA task
 
-Save the following line as `vision-eval.jsonl`. Replace the absolute image path, question, and reference answer with your own. Put one question on each line.
+Save the following line as `vision-eval.jsonl`, replace the image with your absolute path, and fill in the question and reference answer according to the image content. Each line is one question.
 
 ```json
-{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"/path/to/image.jpg"}},{"type":"text","text":"Read the text in the image."}]}],"answer":"example"}
+{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"/path/to/image.jpg"}},{"type":"text","text":"读出图片里的文字。"}]}],"answer":"示例文字"}
 ```
 
-Replace `datasets` and `task_config` in the model API example with these values, then create and run an `Evaluator`. You can also use this data with a sampler that supports images.
+Replace `datasets` and `task_config` in the model API example with the configuration below, then create an `Evaluator` and run it. You can also use this data when you have a sampler that supports images.
 
 ```python
 datasets = ['general_vqa']
@@ -75,4 +75,4 @@ task_config = {
 }
 ```
 
-For video or audio evaluation, choose an OpenAI-compatible service that supports the input. For video, use `video_url.url` to point to the complete video. Omit `start`, `end`, and `fps`. The evaluator rejects these fields inside `video_url`. When placed alongside `video_url`, these three fields are ignored.
+To evaluate video or audio, use an OpenAI-compatible service that supports the corresponding input. For video samples, point `video_url.url` to the full video and omit `start`, `end`, and `fps`. Placing these fields inside `video_url` raises an error; placing them at the same level as `video_url` is ignored.

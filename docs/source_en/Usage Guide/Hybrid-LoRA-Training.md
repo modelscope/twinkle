@@ -1,54 +1,54 @@
 # Hybrid LoRA Training and Service Deployment
 
-Hybrid LoRA is a training approach between LoRA and full fine-tuning. It trains the full weights of a small number of selected modules while continuing to use LoRA for the remaining target modules.
+Hybrid LoRA is a training method between LoRA and full-parameter fine-tuning: a small number of specified modules train their full weights, while the remaining target modules still use LoRA.
 
-It is useful when standard LoRA does not provide enough adaptation capacity but full fine-tuning is too expensive.
+It fits the case where plain LoRA does not have enough expressive power, but full-parameter fine-tuning costs too much to train.
 
-## 1. What is Hybrid LoRA?
+## 1. What Hybrid LoRA is
 
 ### Training method
 
-Hybrid LoRA divides candidate modules into two groups:
+Hybrid LoRA splits the candidate modules into two groups:
 
-- `S_FFT`: modules whose full weights are trained (Full Fine-Tuning, or FFT).
-- Remaining target modules: modules trained with low-rank LoRA updates.
+- `S_FFT`: trained with full weights (Full Fine-Tuning, FFT).
+- The remaining target modules: trained with low-rank LoRA increments.
 
-The forward computation for the two groups can be simplified as follows:
-
-```text
-S_FFT module:  W = W_fft
-LoRA module:   W = W_base + scaling * B * A
-```
-
-LoRA and FFT parameters use independent learning rates:
+The forward computation of the two groups can be simplified to:
 
 ```text
-LoRA A/B:         lr_lora
-Full FFT weights: lr_fft
+S_FFT module:   W = W_fft
+LoRA module:    W = W_base + scaling * B * A
 ```
 
-### Comparison with LoRA and full fine-tuning
+LoRA and FFT parameters use separate learning rates:
 
-| Training method | Number of trainable parameters | Adaptation capacity | Resource cost |
+```text
+LoRA A/B:        lr_lora
+FFT full weights: lr_fft
+```
+
+### Comparison with LoRA and full-parameter fine-tuning
+
+| Training method | Number of trained parameters | Adaptation capacity | Resource cost |
 |---|---:|---|---|
-| LoRA | Low | Limited by the LoRA rank | Low |
-| Hybrid LoRA | Medium | Selected modules can train their full weights | Medium |
-| Full fine-tuning | All parameters | Every module can be updated | High |
+| LoRA | Small | Limited by the LoRA rank | Low |
+| Hybrid LoRA | Medium | Key modules can train full weights | Medium |
+| Full-parameter fine-tuning | All | All modules can be updated | High |
 
-## 2. Selecting FFT modules
+## 2. How to choose the FFT modules
 
-The central Hybrid LoRA configuration is `S_FFT`, the set of modules that train their full weights.
+The core configuration of Hybrid LoRA is `S_FFT`, that is, which modules train with full weights.
 
-You can define `S_FFT` manually or generate it with Twinkle's spectral allocation method. This method analyzes the base model weights:
+You can specify `S_FFT` by hand, or generate it with the spectral allocation method that Twinkle provides. The method analyzes the base model weights:
 
-1. Select candidate attention and MLP linear modules from the Transformer decoder.
-2. Run SVD on each candidate weight and analyze its singular-value distribution.
-3. Score each module using its effective rank, energy coverage at the LoRA rank, condition number, and spectral decay rate.
-4. Within the parameter budget specified by `fft_ratio`, assign the highest-scoring modules to `S_FFT` first.
+1. Select the candidate Linear modules in attention and MLP from the Transformer decoder.
+2. Run SVD on each candidate weight and analyze its singular value distribution.
+3. Combine the effective rank, the energy coverage of the LoRA rank, the condition number, and the spectral decay rate to compute a score for each module.
+4. Within the parameter budget given by `fft_ratio`, assign the high-scoring modules to `S_FFT` first.
 
-`fft_ratio` is the target ratio of FFT parameters to all candidate-module parameters. For example, `fft_ratio=0.1` attempts to select FFT modules within a 10% parameter budget.
+`fft_ratio` is the target ratio of FFT module parameters to the total parameters of the candidate modules. For example, `fft_ratio=0.1` means trying to select FFT modules within a 10% parameter budget.
 
-The generated allocation file looks like this:
+The generated allocation file looks like:
 
 ```json
 {
@@ -67,30 +67,30 @@ The generated allocation file looks like this:
 }
 ```
 
-The allocation is used differently by the two training modes:
+Where:
 
-- Single-adapter training uses `s_fft` as the PEFT `modules_to_save` and `s_lora` as `target_modules`.
-- The multi-tenant training service reads only `s_fft`. Modules selected by the client's `target_modules` that are not in `s_fft` automatically use LoRA.
+- Single-adapter training uses `s_fft` as the PEFT `modules_to_save` and `s_lora` as the `target_modules`.
+- The multi-tenant training service only reads `s_fft`. Modules selected by the client `target_modules` that are not in `s_fft` use LoRA automatically.
 
-Spectral allocation is a useful starting point. In practice, adjust `fft_ratio` or edit `s_fft` manually based on task quality and available GPU memory.
+Spectral allocation can serve as the default starting point; in practice, you should still adjust `fft_ratio` or edit `s_fft` by hand based on the task results and the GPU memory budget.
 
-## 3. Training with Hybrid LoRA
+## 3. How to train
 
-Twinkle supports two workflows:
+Twinkle provides two ways to use it:
 
-- **Single-adapter training** for local experiments, algorithm validation, and individual training jobs.
-- **Multi-tenant training service** for multiple clients sharing one base model.
+- **Single-adapter training**: suited to local experiments, algorithm validation, and a single training job.
+- **Multi-tenant training service**: suited to multiple clients sharing the same base model.
 
 ### 3.1 Single-adapter training
 
-The examples are located at:
+The examples are at:
 
 ```text
 cookbook/transformers/spectral_hybrid_lora.py
 cookbook/transformers/spectral_hybrid_lora.sh
 ```
 
-Single-adapter training uses the standard `TransformersModel` and PEFT `modules_to_save`. Its core configuration is equivalent to:
+Single-adapter training uses the standard `TransformersModel` and PEFT `modules_to_save`. The core configuration is equivalent to:
 
 ```python
 config = LoraConfig(
@@ -103,31 +103,24 @@ config = LoraConfig(
 model.add_adapter_to_model('default', config)
 ```
 
-`spectral_hybrid_lora.py` uses `--generate-allocation-only` to distinguish allocation generation from training:
+The configuration of `spectral_hybrid_lora.py` is in the constants at the top of the file (`MODEL_ID`, `SPECTRAL_CONFIG`, `SPECTRAL_R`, `SPECTRAL_ALPHA`, `SPECTRAL_FFT_RATIO`, etc.); change the constants as needed. `GENERATE_ALLOCATION_ONLY` separates generation from training:
 
-- With `--generate-allocation-only`, it analyzes the base model and writes the allocation without loading a dataset or starting training.
-- Without the flag, it loads the existing JSON specified by `--spectral-config` and starts training. It reports an error if the file does not exist.
+- Set to `True`: only analyzes the base weights and writes the allocation JSON; it does not load the dataset and does not train.
+- Leave at `False`: reads the existing JSON given by `SPECTRAL_CONFIG` and starts training; if the file does not exist, it raises an error directly.
 
-Generating an allocation requires a complete, unsharded copy of the base model weights, so use a single process:
+Generating the allocation for the first time requires loading the unsharded full base weights, so use a single process (the script raises an error when `WORLD_SIZE != 1`):
 
 ```bash
+# First set GENERATE_ALLOCATION_ONLY at the top of the script to True:
 CUDA_VISIBLE_DEVICES=0 torchrun --nproc_per_node=1 \
-  cookbook/transformers/spectral_hybrid_lora.py \
-  --model-id ms://Qwen/Qwen3.5-9B \
-  --output-dir ./output/spectral_hybrid_lora \
-  --spectral-config ./output/spectral_hybrid_lora/config.json \
-  --lora-r 64 \
-  --spectral-r 64 \
-  --spectral-alpha 128 \
-  --spectral-fft-ratio 0.1 \
-  --generate-allocation-only
+  cookbook/transformers/spectral_hybrid_lora.py
 ```
 
-After generating the allocation, remove `--generate-allocation-only` and supply the dataset, learning rates, and other training arguments. You can also use `spectral_hybrid_lora.sh` as a multi-GPU training example.
+After the allocation is generated, set `GENERATE_ALLOCATION_ONLY` back to `False`, adjust the training constants such as the dataset and the learning rate, and start training. You can also refer directly to the multi-GPU training command in `spectral_hybrid_lora.sh`.
 
-### 3.2 Deploying a multi-tenant training service
+### 3.2 Deploy the multi-tenant training service
 
-The service only needs an allocation containing `s_fft`:
+The server only needs an allocation that contains `s_fft`:
 
 ```json
 {
@@ -138,13 +131,13 @@ The service only needs an allocation containing `s_fft`:
 }
 ```
 
-The Qwen3.5-9B example configuration is located at:
+The example configuration for Qwen3.5-9B is at:
 
 ```text
 cookbook/client/server/transformer/server_config_hybrid_lora.yaml
 ```
 
-The relevant model configuration is:
+The key configuration is:
 
 ```yaml
 args:
@@ -161,16 +154,16 @@ args:
     default_lr_fft: 1.0e-6
 ```
 
-- `max_loras`: number of adapter slots that the service can host at the same time.
-- `max_r`: maximum rank of each preallocated LoRA slot.
-- `target_modules`: server-side LoRA preallocation scope.
-- `allocation_path`: shared `S_FFT` module set for all Hybrid adapters.
+- `max_loras`: the number of adapter slots the service can hold at the same time.
+- `max_r`: the maximum rank of the pre-allocated LoRA slots.
+- `target_modules`: the LoRA pre-allocation scope on the server.
+- `allocation_path`: the `S_FFT` module set shared by all Hybrid adapters.
 
-Each Hybrid adapter has independent LoRA parameters and FFT weights. Regular LoRA adapters are not affected by `S_FFT` and can still use LoRA on those layers.
+Each Hybrid adapter has its own LoRA parameters and FFT weights. Plain LoRA adapters are not affected by `S_FFT` and can still use LoRA on those layers.
 
-The Hybrid service must create FFT slots before FSDP/DDP wrapping, so it does not support `memory_efficient_init=True`. FFT slots contain full weights; account for the resulting GPU memory cost when configuring `max_loras` and `S_FFT`.
+The Hybrid service needs to create the FFT slots before the FSDP/DDP wrapping, so it does not support `memory_efficient_init=True`. Because the FFT slots hold full weights, take the GPU memory cost into account when you configure `max_loras` and `S_FFT`.
 
-Validate the configuration and start the service:
+Check and start the service:
 
 ```bash
 twinkle-server check-config \
@@ -180,15 +173,15 @@ twinkle-server launch \
   -c cookbook/client/server/transformer/server_config_hybrid_lora.yaml
 ```
 
-### 3.3 Starting Hybrid LoRA training from a client
+### 3.3 Start Hybrid LoRA training from the client
 
-The complete example is located at:
+The complete example is at:
 
 ```text
 cookbook/client/twinkle/hybrid_self_cognition.py
 ```
 
-Pass `adapter_mode='hybrid'` when creating the adapter:
+Pass `adapter_mode='hybrid'` explicitly when you create the adapter:
 
 ```python
 model = MultiLoraTransformersModel(model_id='ms://Qwen/Qwen3.5-9B')
@@ -212,11 +205,11 @@ model.set_optimizer(
 )
 ```
 
-The client only selects the LoRA `target_modules`. The server uses `s_fft` from its allocation to determine which modules use FFT.
+The client only needs to choose the LoRA `target_modules`; the server uses `s_fft` from the allocation to decide which modules use FFT.
 
-If `adapter_mode='hybrid'` is omitted, the service creates a regular LoRA adapter instead.
+Without `adapter_mode='hybrid'`, what gets created is a plain LoRA adapter.
 
-Run the example client:
+Start the example client:
 
 ```bash
 export TWINKLE_MODEL_ID=Qwen/Qwen3.5-9B
@@ -228,4 +221,4 @@ export TWINKLE_MAX_STEPS=20
 python cookbook/client/twinkle/hybrid_self_cognition.py
 ```
 
-To provide regular LoRA and Hybrid LoRA from the same service, select the appropriate `adapter_mode` in each adapter creation request. You do not need to deploy two copies of the base model.
+When the same service needs to offer plain LoRA and Hybrid LoRA at the same time, you only need to choose the corresponding `adapter_mode` in the creation request of each adapter; there is no need to deploy two copies of the base model.

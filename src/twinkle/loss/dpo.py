@@ -37,6 +37,14 @@ def _cap_exp(value: 'torch.Tensor', cap: float = -1) -> 'torch.Tensor':
     return torch.exp(torch.clamp(value, max=cap))
 
 
+def _require_whole_pairs(rows: int) -> None:
+    """Fail loudly when a rank received an odd row count: a chosen/rejected pair was split across ranks."""
+    assert rows % 2 == 0, (
+        f'This data-parallel rank received only {rows} rows, which cannot form whole chosen/rejected '
+        'pairs. The batch has too few records for the number of data-parallel ranks; send at least '
+        'one pair per rank.')
+
+
 class PreferenceLossBase(Loss):
     """Base class for preference optimization losses with shared utilities."""
 
@@ -403,7 +411,7 @@ class DPOLoss(PreferenceLossBase):
             labels = labels.unsqueeze(0)
 
         batch_size = labels.shape[0]
-        assert batch_size % 2 == 0, 'Batch size must be even (chosen + rejected pairs)'
+        _require_whole_pairs(batch_size)
 
         # Get log probabilities from outputs
         logps = self._get_logps_from_outputs(outputs, labels)
@@ -635,7 +643,7 @@ class SimPOLoss(PreferenceLossBase):
         if labels.dim() == 1:
             labels = labels.unsqueeze(0)
 
-        assert labels.shape[0] % 2 == 0, 'Batch size must be even (chosen + rejected pairs)'
+        _require_whole_pairs(labels.shape[0])
 
         # Get log probabilities
         logps = self._get_logps_from_outputs(outputs, labels)
@@ -698,7 +706,7 @@ class CPOLoss(PreferenceLossBase):
         if labels.dim() == 1:
             labels = labels.unsqueeze(0)
 
-        assert labels.shape[0] % 2 == 0, 'Batch size must be even'
+        _require_whole_pairs(labels.shape[0])
 
         # Get log probabilities
         logps = self._get_logps_from_outputs(outputs, labels)
@@ -764,7 +772,7 @@ class ORPOLoss(PreferenceLossBase):
         if labels.dim() == 1:
             labels = labels.unsqueeze(0)
 
-        assert labels.shape[0] % 2 == 0, 'Batch size must be even'
+        _require_whole_pairs(labels.shape[0])
 
         # Get log probabilities
         logps = self._get_logps_from_outputs(outputs, labels)

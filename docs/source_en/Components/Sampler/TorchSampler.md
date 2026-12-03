@@ -1,5 +1,7 @@
 # TorchSampler
 
-The current release does not provide `TorchSampler`. The former `from twinkle.sampler import TorchSampler` example is unavailable, and `sampler_type: torch` is rejected by server configuration validation.
+`twinkle.sampler` no longer provides `TorchSampler`, and the old `from twinkle.sampler import TorchSampler` import is no longer available.
 
-Use [vLLMSampler](vLLMSampler.md) for sampling in the {ref}`client-side GRPO examples <client-async-grpo>`.
+`sampler_type: torch` is still a valid value on the server, but it constructs [TransformersSampler](TransformersSampler.md) (the HF transformers engine). See `SAMPLER_SELECTOR` in `twinkle_server/sampler/app.py`.
+
+{ref}`client-side GRPO example <client-async-grpo>` samples with [vLLMSampler](vLLMSampler.md).

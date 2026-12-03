@@ -1,14 +1,14 @@
-# Sequence Parallel (SP)
+# Sequence parallel (SP)
 
-Sequence Parallel splits long sequences across multiple GPUs along the sequence dimension, enabling training with sequence lengths that exceed single-GPU memory. Twinkle implements Ulysses-style sequence parallel with optional derived ring attention.
+Sequence parallel splits long sequences along the sequence dimension across multiple GPUs, so that training can handle sequence lengths beyond a single card's GPU memory. Twinkle implements Ulysses-style sequence parallel, with optional support for derived ring attention.
 
 ## Overview
 
 | Concept | Description |
-|---------|-------------|
-| **SequenceParallelConfig** | Configuration dataclass for SP |
-| **SequenceParallelStrategy** | Strategy class that wraps SP lifecycle |
-| **SequenceParallel** | Core implementation handling pad/split/gather |
+|------|------|
+| **SequenceParallelConfig** | SP config dataclass |
+| **SequenceParallelStrategy** | Strategy class wrapping the SP lifecycle |
+| **SequenceParallel** | Core implementation; handles padding / splitting / gathering |
 
 ## Configuration
 
@@ -16,14 +16,14 @@ Sequence Parallel splits long sequences across multiple GPUs along the sequence 
 from twinkle.model.transformers.strategy.sequence_parallel import SequenceParallelConfig
 
 config = SequenceParallelConfig(
-    enabled=True,           # Enable sequence parallel
-    ulysses_size=None,      # Ulysses SP degree (auto-derived from DeviceMesh if None)
+    enabled=True,           # enable sequence parallel
+    ulysses_size=None,      # Ulysses SP degree (if None, derived automatically from the DeviceMesh)
 )
 ```
 
-## Usage with DeviceMesh
+## Use with DeviceMesh
 
-SP is activated by setting `ulysses_size` in `DeviceMesh.from_sizes()`:
+Setting `ulysses_size` in `DeviceMesh.from_sizes()` activates SP:
 
 ```python
 from twinkle.utils import DeviceMesh
@@ -36,36 +36,37 @@ device_mesh = DeviceMesh.from_sizes(
 )
 ```
 
-## How It Works
+## How it works
 
-1. **Pad** — input sequences are padded to a length divisible by SP world size
-2. **Split** — padded inputs are evenly split across SP ranks along the sequence dimension
-3. **Distributed Attention** — SDPA and FlashAttention 2/3 are patched to perform Ulysses all-to-all communication before/after attention computation
-4. **Gather** — collect the present logps, entropies, values and requested logits before the unchanged full-sequence loss
+1. **Padding** — input sequences are padded to a length divisible by the SP degree
+2. **Split** — the padded input is split evenly along the sequence dimension across SP ranks
+3. **Distributed attention** — SDPA and FlashAttention 2/3 are patched to perform Ulysses all-to-all communication before and after the attention computation
+4. **Gather** — collect the logps, entropies, values, and requested logits that actually exist, then hand them to the original full-sequence loss
 
-## Supported Attention Backends
+## Supported attention backends
 
 | Backend | Status |
-|---------|--------|
-| FlashAttention 2 / 3 | Ulysses and packed/padding-free paths; requires a compatible installed kernel |
+|------|------|
+| FlashAttention 2 / 3 | Supports the Ulysses and packed/padding-free paths; needs a compatible kernel |
 | SDPA | Supported (non-packed batches only) |
-| Derived Ring Attention | CUDA FlashAttention 2/3 only (`rp_world_size > 1`); incompatible platforms fail during initialization |
+| Derived ring attention | Requires CUDA FlashAttention 2/3; incompatible platforms fail explicitly at initialization |
 
-## Qwen3.5 Linear Attention
+## Qwen3.5 linear attention
 
-SP automatically detects Qwen3.5 GatedDeltaNet linear attention layers and applies the `Qwen3_5GatedDeltaNetUlyssesPatch` for correct sequence-parallel behavior on hybrid attention architectures.
+SP automatically detects Qwen3.5 GatedDeltaNet linear-attention layers and applies `Qwen3_5GatedDeltaNetUlyssesPatch`, ensuring sequence parallel is correct under the hybrid attention architecture.
 
-## MoE Auxiliary Loss
+## MoE auxiliary loss
 
-For MoE models, SP automatically installs a forward hook that gathers router logits across SP ranks before auxiliary loss computation, ensuring correct load-balancing signals.
+For MoE models, SP automatically installs a forward hook that gathers router logits across SP ranks before the auxiliary loss is computed, ensuring the load-balancing signal is correct.
 
-## Key Constraints
+## Key constraints
 
-- `num_key_value_heads` must be divisible by `ulysses_size` (for Ulysses) or use ring attention fallback
+- The Ulysses width is `gcd(num_key_value_heads, ulysses_size)`: when the KV head count is not divisible, Ulysses takes only the divisible part and the remaining degree is derived as ring attention (`ulysses × ring = ulysses_size`)
 - Packed/padding-free batches require FlashAttention 2 or 3
-- Derived ring attention requires `batch_size == 1` (packed format)
-- `torch.distributed` must be initialized
+- Derived ring attention requires `batch_size == 1` (packed format), and each packed sequence's padded length must be divisible by `2 × ring width`
+- SP for Qwen3.5 linear attention does not support derived ring attention (an error is raised when ring width > 1)
+- `torch.distributed` must already be initialized
 
-## Isolating per-model SP contexts
+## Isolating the SP context per model
 
-Each SequenceParallelStrategy owns its own SequenceParallel context, which stores that model's communication group, ranks, and current batch state, so algorithms that use multiple models, such as DPO, can enable SP training at the same time.
+Each SequenceParallelStrategy holds its own SequenceParallel context, which stores that model's communication groups, rank, and current batch state, so that algorithms with several models such as dpo can run sp training on all of them at the same time.
