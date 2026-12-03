@@ -1,0 +1,8 @@
+__pycache__/
+runs/
+private_history.json
+request.txt
+research_prompt.txt
+policy/
+harness_jobs/
+*.safetensors

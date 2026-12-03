@@ -1,0 +1,101 @@
+Post-training interfaces
+
+Paths in runtime JSON are absolute. File references use
+  {"path": "/srv/run/file.json", "sha256": "actual SHA256 of those bytes"}.
+Draft harness inputs may be path strings; submit_experiment_plan freezes their SHA.
+Do not estimate hashes. Each attempt uses a new output/result path and plan id.
+
+1. CPU audit jobs
+Submit an analysis/prepare harness plan first. Qwen writes the audit code and
+actually runs it. Declare every audit report in step.artifacts. A report enters
+complete_review only after the harness verifies a successful CPU worker receipt.
+
+2. Review JSON, passed to complete_review(path)
+  researcher_checkpoint: current active checkpoint, exactly as supplied in state.
+  findings: nonempty findings from actual paired cases.
+  proposed_changes: nonempty recipe changes with their evidence and hypotheses.
+  inputs: references to the reviewed evaluation files and actual training data.
+  case_audit: reference to an executed audit with this shape:
+    model: selected checkpoint.
+    datasets: mapping from dataset name to:
+      n_regressions: parent-correct, current-wrong count.
+      n_improvements: parent-wrong, current-correct count.
+      n_persistent_errors, n_persistent_correct, n_matched: integer counts.
+      PARENT, SFT: paired accuracy on those exact matched samples, in [0,1].
+    The four counts must sum to n_matched and reproduce the paired accuracies.
+  supervision_audit: reference to an executed audit with:
+    method: encoded_labels_mask or same_template_reencode.
+    encoding_manifest: reference to a manifest containing train.n_encoded and
+      train.supervised_tokens for the actual encoded data.
+    sources: per-source encoded_rows and supervised_tokens; their sums must equal
+      the manifest. Include source names and token shares for Qwen's diagnosis.
+  split_audit: reference to an executed audit with:
+    passed: true.
+    scanned_inputs: references to actually scanned data files.
+    train_dev_overlap, train_test_overlap, dev_test_overlap: all zero.
+
+The audit paths/hashes must match artifacts of successful CPU steps. Changing
+data, encoding or audit bytes requires the affected audit to run again.
+
+3. Harness plan JSON, passed to submit_experiment_plan(path)
+  schema_version: 1.
+  id: unique revision id using letters, digits, underscores, dots or hyphens.
+  run_root: this run's root.
+  researcher_checkpoint: current active checkpoint.
+  training_parent: same checkpoint for an SFT plan.
+  capacity: {"gpus": the declared allocation size, "cpu_slots": a positive integer}.
+  steps: a nonempty acyclic list. Each step has:
+    id, kind, cwd, gpus, result_path, artifacts, depends_on (optional).
+    kind: analysis, prepare, baseline, sft, eval, select or report.
+    argv: string list, starting with the absolute interpreter/command path.
+    inputs: nonempty list of file references or absolute draft path strings,
+      binding executable sources, specs, data/manifest and other dependencies.
+    artifacts: list containing result_path and any additional expected reports.
+      Each artifact has path and optional sha256/json checks.
+      JSON check: {"field":"/passed","op":"eq","value":true}.
+      Other ops: ge, gt, finite, length, nonempty; fields use JSON pointers.
+    evaluation_role: independent_dev or final_test for eval/baseline.
+    progress (optional): path, field JSON pointer, stale_seconds.
+      Only monotone numerical counters represent measured progress.
+    decision: mandatory for select, with path/field/op like an artifact check.
+    timeout_seconds (optional).
+  CPU steps use gpus=0. GPU steps use the entire declared allocation capacity.
+  An SFT step has --spec followed by an audited spec path in frozen inputs.
+  Its mode must be sft and model must be the current researcher. Its data file
+  must be a reviewed input, or cache_manifest must equal the reviewed encoding
+  manifest. Final-test steps depend on select; select depends on independent dev.
+  reuse_job_id can replace argv/inputs to reuse an exact existing successful job;
+  the backend verifies its kind, role, resources, cwd and output binding.
+
+4. Successful result files
+Every stage also needs its real exit_code=0 process receipt and artifact checks.
+SFT result:
+  status: succeeded; mode: sft; parent_model (or model): selected training parent;
+  checkpoint: complete exported weights; optimizer_updates (or steps): positive.
+Independent-dev result:
+  status: succeeded; model: candidate checkpoint; evaluation_role: independent_dev;
+  scores: {capability: {metric: metric name, value: finite number, n: positive count}}.
+  Loss alone does not select a model. Freeze the scoring protocol and split/source
+  identities as additional artifacts/inputs for the evaluator and selection code.
+Selection result:
+  accepted: true; selected: candidate; parent_model: current researcher;
+  dev_sha256: canonical JSON digest of the exact dev result (twinkle.harness.engine.digest).
+  Freeze the researcher-chosen executable selection rule with the plan inputs.
+
+5. Adoption
+Call adopt_checkpoint with checkpoint, training_step, dev_step, selection_step from
+the current experiment. All three steps must have successful receipts and unchanged
+artifacts. The model, data role, updates and selection binding are rechecked.
+On success the selected model is persisted before the next research call. The
+remaining actions in the old model reply are deferred. Resume loads the committed
+selection and validates its weights/evidence; there is no base fallback.
+
+6. Bundled SFT entry
+  argv: [absolute Python, "-m", "cookbook.rsi.posttrain.sft", "--spec", absolute spec].
+  Spec: mode, model, data, output, nodes, gpus_per_node, steps, batch_size,
+        micro_batch_size, max_length, learning_rate.
+  Optional: enable_thinking, fsdp_config, padding_free, weight_decay, max_grad_norm.
+  Data: JSONL records accepted by Qwen3_5Template; assistant tokens are GT targets.
+  The global batch divides nodes*gpus_per_node. Final full weights and progress
+  counters are saved; no intermediate optimizer checkpoints are created.
+  Other Twinkle SFT/LoRA recipes can implement the same result contract.
