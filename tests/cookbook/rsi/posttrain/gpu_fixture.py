@@ -305,6 +305,7 @@ def run(root, parent, nodes, per_node):
     with (root / '.coordinator.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         agent.lease = lock
+        resumed = None
         try:
             predictions = model_tool(policy, parent,
                                      'Compute the answers in this order: ' + json.dumps([r['question'] for r in dev]),
@@ -442,7 +443,8 @@ def run(root, parent, nodes, per_node):
             request_file.write_text('Inspect experiment_status once using the adopted checkpoint.')
             config['request_file'] = str(request_file)
             atomic_json(root / 'config.json', config)
-            resumed = PostTrainLoop(root, TwinklePolicy(root), backend)
+            next_policy = TwinklePolicy(root)
+            resumed = PostTrainLoop(root, next_policy, AllocationBackend(root, world, next_policy.close))
             resumed.lease = lock
             resumed.tick()
             assert resumed.checkpoints.load()['checkpoint'] == request['candidate']
@@ -462,6 +464,8 @@ def run(root, parent, nodes, per_node):
             resumed.policy.close()
             return proof
         finally:
+            if resumed is not None:
+                resumed.policy.close()
             policy.close()
 
 
