@@ -39,7 +39,7 @@ class MySkillProvider(SkillProvider):
         ...
 ```
 
-默认的 `load_skills()` 会扫描 `self.cache_dir` 中的 `.md` 文件（跳过 README、LICENSE 等），返回 `Skill` 对象。
+默认的 `await load_skills()` 扫描 `self.cache_dir` 中的 `.md` 文件（跳过文件名为 license / readme / contributing / changelog 的），返回 `Skill` 对象。扫描目录与缓存目录不同时覆盖 `_skills_root`。
 
 ## SkillManager
 

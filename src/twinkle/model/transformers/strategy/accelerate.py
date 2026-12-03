@@ -280,6 +280,28 @@ class AccelerateStrategy(TransformerStrategyBase):
         self._init_fsdp_dtype_bookkeeping(prepared[0])
         return result
 
+    def readout_forward(self, model, inputs):
+        """The forward, with torch DDP's output clone off while no gradient is being taken.
+
+        torch DDP's ``_post_forward`` clones every output tensor whenever
+        ``find_unused_parameters=True`` WITHOUT checking grad mode, then discards all of those
+        clones under no_grad (every output has ``grad_fn is None``, so the placeholder keeps the
+        original). A forward_only logits pass therefore pays a second full vocab-sized copy for
+        nothing: OPSD's self-distillation teacher died allocating an 11.96 GiB ``inp.clone()``
+        with 8.26 GiB free. Training keeps the clone -- there the loss may be modified in place.
+        """
+        import torch
+
+        clone_off = (isinstance(model, torch.nn.parallel.DistributedDataParallel) and not torch.is_grad_enabled()
+                     and getattr(model, '_ddp_sink_clone', False))
+        if clone_off:
+            model._set_ddp_sink_clone(False)
+        try:
+            return super().readout_forward(model, inputs)
+        finally:
+            if clone_off:
+                model._set_ddp_sink_clone(True)
+
     @staticmethod
     def _init_fsdp_dtype_bookkeeping(model):
         """Capture FSDP2 dtype bookkeeping while trainable adapters are ENABLED (defect78-s2).

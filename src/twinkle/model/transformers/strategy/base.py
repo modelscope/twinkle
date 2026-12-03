@@ -257,6 +257,15 @@ class TransformerStrategyBase(ABC):
         """
         return nullcontext()
 
+    def readout_forward(self, model, inputs):
+        """Run the wrapped ``model`` on ``inputs`` for a forward whose outputs are only read.
+
+        The model layer routes every forward through here so the strategy can undo, for a
+        read-only pass, whatever its wrapper does for the sake of training. The default is the
+        plain call.
+        """
+        return model(**inputs, use_cache=False)
+
     # ── layer 3: optional capabilities ─────────────────────────────────────
 
     def offload_to_cpu(self, model, optimizer=None, *, offload_model: bool = True) -> None:

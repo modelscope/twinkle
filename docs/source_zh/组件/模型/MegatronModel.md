@@ -11,8 +11,21 @@ class MegatronModel:
         self,
         model_id: str,
         config: Optional[PretrainedConfig] = None,
+        ddp_config: Optional[Dict[str, Any]] = None,
         device_mesh: Optional[DeviceMesh] = None,
         mixed_precision: Literal['no', 'fp16', 'bf16'] = 'bf16',
+        load_weights: bool = True,
+        recompute_granularity: Optional[str] = 'full',    # 激活重计算：'full' / 'selective'
+        recompute_method: Optional[str] = 'uniform',
+        recompute_num_layers: Optional[int] = 1,
+        recompute_modules: Optional[list] = None,           # 只重计算的模块列表
+        vit_gradient_checkpointing: Optional[bool] = None,
+        vit_gradient_checkpointing_kwargs: Optional[Dict[str, Any]] = None,
+        new_special_tokens: Optional[List[str]] = None,
+        bridge_backend: str = 'mcore-bridge',               # HF 权重到 mcore 的转换后端
+        align_grad_reduce: bool = True,
+        nccl_comm_warmup: bool = False,
+        attn_impl: Optional[str] = None,
         **kwargs,
     ):
         ...
@@ -24,8 +37,18 @@ class MegatronModel:
 - config: 拉起模型的配置
 - device_mesh: DeviceMesh信息
 - mixed_precision: 混合精度信息，默认`bf16`，如果有30系以上显卡建议维持不变
+- ddp_config: Megatron 的 DDP 配置；其中 `use_distributed_optimizer` 等分布式优化器选项在这里设置
+- load_weights: `False` 时不加载预训练权重，只按 config 构造模型（用于从零训练或测试）
+- recompute_granularity / recompute_method / recompute_num_layers / recompute_modules: 激活重计算，默认整层 uniform 重计算
+- vit_gradient_checkpointing / vit_gradient_checkpointing_kwargs: 单独控制视觉塔的激活重计算，`None` 不改动
+- new_special_tokens: 新增特殊 token，构造时扩展词表
+- bridge_backend: HF 权重与 mcore 之间的转换后端，`'mcore-bridge'`（默认）或 `'megatron-bridge'`，也可以直接传后端实例；名称未注册时报错
+- align_grad_reduce: 默认 `True`，梯度归约按 bucket 对齐并与计算重叠；`False` 时清掉 `grad_sync_func`，退回不对齐的归约
+- nccl_comm_warmup: 默认 `False`；开启后对每个 NCCL 通信组做一次 dummy all-reduce，使首个真实 step 不承担建连开销
+- attn_impl: 注意力实现，`None` 用 Megatron 默认
 - kwargs:
   - 所有Megatron初始化的参数，即[`TransformersConfig`](https://github.com/NVIDIA/Megatron-LM/blob/main/megatron/core/transformer/transformer_config.py#L34)的配置均可以传递到kwargs中。
+  - `variable_seq_lengths`: 默认 `True`，各 microbatch 的 token 通道按自身长度组织。设为 `False` 要求全部行等长，否则报错；`padding_free=True` 必须保持 `True`（打包后 batch 维为 1，定长切分无法进行）。
 
 MegatronModel支持`@remote_class`注解，并且支持device_mesh，这意味着它可以运行在ray的worker中。
 

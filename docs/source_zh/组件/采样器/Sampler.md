@@ -1,53 +1,52 @@
+
 # Sampler
 
-Sampler (采样器) 是 Twinkle 中用于生成模型输出的组件,主要用于 RLHF 训练中的样本生成。当前采样器实现使用 vLLM。
+`Sampler` 对一条或多条轨迹生成补全，是 rollout 的采样组件。基类定义统一接口，三个后端实现只在引擎与权重同步方式上不同：
 
-## vLLMSampler 采样接口
+| 类 | 引擎 | 适用 |
+|---|---|---|
+| `vLLMSampler` | vLLM AsyncLLM | 标准选择，PagedAttention 与连续批处理，支持 LoRA 混批 |
+| `SGLangSampler` | SGLang Engine | 与 vLLM 同等的吞吐，权重同步更简单；不支持 LoRA 增量同步 |
+| `TransformersSampler` | `AutoModelForCausalLM.generate` | 无推理引擎依赖的环境；可作为训练中 `TransformersModel` 的采样视图，不复制权重 |
 
-具体的 `vLLMSampler` 提供以下采样接口：
+ms-swift 中由 `--rollout_sampler vllm|sglang` 选择；`TransformersSampler` 用于没有 vLLM / SGLang 的部署与测试。
+
+服务端由配置里的 `sampler_type` 选择：`vllm` / `vllm_async`、`sglang` / `sglang_async`、`torch`（构造 `TransformersSampler`），`mock` 用于测试。{ref}`客户端流式 GRPO 示例 <client-async-grpo>` 使用 `vllm`，采样和训练由客户端的 `StreamingDriver` 调度。
+
+## 基类接口
 
 ```python
-class vLLMSampler:
+from twinkle.sampler import Sampler
 
-    def sample(
-        self,
-        inputs: Union[InputFeature, List[InputFeature], Trajectory, List[Trajectory]],
-        sampling_params: Optional[Union[SamplingParams, Dict[str, Any]]] = None,
-        adapter_name: str = '',
-        adapter_path: Optional[str] = None,
-        *,
-        return_encoded: bool = False,
-        use_base_model: bool = False,
-    ) -> List[SampleResponse]:
-        """对给定输入进行采样"""
-        ...
-
-    def set_template(self, template_cls: Union[Template, Type[Template], str], **kwargs):
-        """设置模板"""
-        ...
+class Sampler:
+    def sample(self, inputs, sampling_params=None, adapter_name='', *, num_samples=1) -> List[SampleResponse]: ...
+    def encode(self, inputs, pooling_params=None, adapter_name='') -> List[PoolingResponse]: ...
+    def set_template(self, template_cls, **kwargs): ...
+    def apply_patch(self, patch_cls, **kwargs): ...
+    def close(self): ...
 ```
 
-核心方法 `sample` 返回 `SampleResponse` 列表。通过 `SamplingParams(num_samples=N)` 设置每个 prompt 的生成数量，每个响应的 `sequences` 包含生成结果。
+- `inputs`：`Trajectory` 或其列表。带 `messages` 的轨迹由 `template` 编码，带 `input_ids` 的轨迹直接送引擎。
+- `sampling_params`：`SamplingParams` 或同形字典，`num_samples` 决定每个 prompt 的生成数；返回的 `SampleResponse` 与输入一一对应，每个含 `num_samples` 个 `SampledSequence`（见 [Sampling](../数据格式/Sampling.md)）。
+- `encode`：池化前向，输出 embedding、分类分数或相关性分数；只有 vLLM、SGLang 实现覆盖，其他后端抛 `NotImplementedError`。
+- `set_template(template, **kwargs)`：替换全部副本上的模板，`template` 可以是实例、类或注册名。
+- `apply_patch(patch_cls, **kwargs)`：给引擎打补丁，见 [Patch](../补丁/Patch.md)。
+- `close()`：先调子类的 `shutdown` 关闭引擎，再释放持有的副本。
 
-正常候选的 `new_input_feature` 是完整轨迹，保留 messages、tools、user_data、原始媒体和数值编码字段。`SampledSequence` 继续携带 tokens、logprobs、decoded、stop_reason、routed_experts 和 sampling_masks，不再另有 `new_state`。`max_tokens=0` 仅对 prompt 打分，不追加 assistant 消息。
+三个后端的构造函数签名一致：`(model_id, engine_args=None, device_mesh=None, template=None, template_kwargs=None)`。`device_mesh` 描述数据并行的副本布局；`engine_args` 原样传给引擎，未给 `tensor_parallel_size` 时按可见设备数自动设置，未给随机种子时按 rank 取 `42 + rank`，使各副本采样结果不同。
 
-普通 HTTP 客户端显式启用 `project_request_fields=True`，响应标出未变的请求字段，客户端无需 tokenizer 即可恢复；历史消息未变时，响应只发送生成的消息，历史由客户端恢复。未协商投影的调用方保留原有完整历史响应。改变后的历史和新编码的数值字段仍须返回。显式 `token_only=True` 只返回 tokens 与统计信息；`HTTPSampler` 使用本地模板追加实际 tokens，不重新 tokenize 回复。服务端 DataPlane 保留完整轨迹，不受 HTTP 投影影响。这减少的是响应重复，每轮媒体上传并未去重。
+## sample 的通用关键字参数
 
-## 可用的采样器
+三个实现都在 `sample` 上接受：
 
-Twinkle 提供 `vLLMSampler` 实现:
+| 参数 | 含义 |
+|---|---|
+| `adapter_name` / `adapter_path` | 本次调用统一使用的 LoRA 名与路径 |
+| `adapter_paths` | 逐输入的 LoRA 路径列表，`None` 表示用基模；与 `adapter_path` 互斥 |
+| `use_base_model` | 忽略已加载的 LoRA |
+| `session_id` | 路由键：相同 `session_id` 的调用落到同一副本，多轮 episode 的前缀缓存留在原地 |
+| `token_only`（vLLM / SGLang） | 只返回 token 与 logprobs，不做模板处理；输入须已带 `input_ids` |
+| `return_encoded`（vLLM / Transformers） | 在响应中返回编码后的 `InputFeature` |
+| `strict`（Transformers） | `False` 时单条输入编码或生成失败返回空结果，不抛错 |
 
-### vLLMSampler
-
-vLLMSampler 使用 vLLM 引擎进行高效推理,支持高吞吐量的批量采样。
-
-- 高性能: 使用 PagedAttention 和连续批处理
-- LoRA 支持: 支持动态加载和切换 LoRA 适配器
-- 多样本生成: 可以为每个 prompt 生成多个样本
-- Tensor Parallel: 支持张量并行加速大模型推理
-
-详见: [vLLMSampler](vLLMSampler.md)
-
-标准采样使用 `sampler_type: vllm`，{ref}`客户端流式 GRPO 示例 <client-async-grpo>` 也使用这一配置。采样和训练由客户端的 `StreamingDriver` 调度。`mock` 用于测试。旧的 [TorchSampler](TorchSampler.md) 示例已不可用。
-
-> 在 RLHF 训练中,采样器通常与 Actor 模型分离,使用不同的硬件资源,避免推理和训练相互干扰。
+`max_tokens=0` 只对 prompt 打分，不追加 assistant 消息。

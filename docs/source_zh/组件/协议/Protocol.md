@@ -46,7 +46,10 @@ api = OpenAI(
 | `model` | `str` | API 请求中传递的模型名称。 |
 | `api_key` | `str` | API 密钥。默认使用 `OPENAI_API_KEY` 环境变量。 |
 | `base_url` | `str` | API 端点的基础 URL（如 `http://localhost:8000/v1`）。 |
-| `client_kwargs` | `Dict` | 转发给 `openai.OpenAI` 客户端构造函数的额外关键字参数。 |
+| `concurrency` | `int` | 同时在途的请求数上限，`None` 不限制。限制按实例生效，所有持有该实例的线程共享；模块级客户端即整个进程的上限。 |
+| `timeout` | `float` | 单请求超时秒数，`None` 用 SDK 默认值。 |
+| `max_retries` | `int` | SDK 对瞬时错误（429、5xx、超时、断连）的重试次数，指数退避；`None` 用 SDK 默认值。 |
+| `client_kwargs` | `Dict` | `openai.OpenAI` 构造函数接受的其他参数。 |
 
 ### 使用方法
 
@@ -72,7 +75,27 @@ reply = api(trajectory, sp)
 - **完成原因**：在返回消息中暴露 `finish_reason`，供多轮驱动器检测长度截断。
 - **多样本**：当 `sampling_params.num_samples > 1` 时，返回消息列表（每个 choice 一条）。
 
-### 自定义 API 客户端
+### 并发上限的位置
+
+在途请求数在 `OpenAI` 对象内限流，而不是由调用方的线程池决定：调用方的线程数决定本地并行度，应该大；provider 的配额属于端点，应该小。两者由同一个对象协调，一个模块级客户端就能限制整个进程。
+
+## APISampler
+
+`APISampler` 把 `API` 的一轮对话归一成 `SampledSequence`，让外部 API 的输出可以像采样器输出一样进入训练：
+
+```python
+from twinkle.template import Template
+from twinkle_agentic.protocol.api_sampler import APISampler
+
+sampler = APISampler(api, template, tools=None, appended_as='demonstration', api_kwargs=None)
+sampled = sampler(prefix, sampling_params)
+```
+
+- appended_as：这一轮如何进入训练。`'demonstration'` 由 SFT 计损失、RL 跳过；`'context'` 不计损失。`'completion'` 被拒绝：API 不返回逐 token log-prob，不能声称有。
+- api_kwargs：转发给每次 API 调用的请求字段。
+- 调用时的 `adapter_path` / `use_base_model` 等参数被接受并忽略：API 侧没有权重集的概念。
+
+## 自定义 API 客户端
 
 要集成非 OpenAI API，请继承 `API`：
 

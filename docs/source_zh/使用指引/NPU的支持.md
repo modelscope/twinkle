@@ -8,7 +8,7 @@
 
 | 组件 | 版本要求 | 说明 |
 |------|---------|------|
-| Python | >= 3.11, < 3.13 | Twinkle 框架要求 |
+| Python | >= 3.11, < 3.14 | Twinkle 框架要求 |
 | 昇腾固件驱动（HDK） | 推荐最新版本 | 硬件驱动和固件 |
 | CANN 工具包 | 8.5.1 或更高 | 异构计算架构 |
 | PyTorch | 2.7.1 | 深度学习框架 |
@@ -156,7 +156,7 @@ export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
 先跑一个最小导入检查，确认 MindSpeed / Megatron-LM 可以被当前环境找到：
 
 ```bash
-python -c "import mindspeed.megatron_adaptor; from twinkle.model.megatron._mindspeed_runtime import ensure_mindspeed_adaptor_patched; ensure_mindspeed_adaptor_patched(); print('✓ Megatron backend imports are ready')"
+python -c "import mindspeed.megatron_adaptor; from twinkle.model.megatron.utils._mindspeed_runtime import ensure_mindspeed_adaptor_patched; ensure_mindspeed_adaptor_patched(); print('✓ Megatron backend imports are ready')"
 ```
 ### 6. Qwen3.5/3.6 FLA 与 Triton-Ascend 版本配套
 
@@ -171,7 +171,7 @@ Qwen3.5/3.6 在 transformers 后端使用 FLA（Flash Linear Attention）时，�
 pip install flash-linear-attention>=0.5.2
 ```
 
-Twinkle 将 Qwen3.5 FLA 直接委托给 fla 原生算子（`fla.modules.convolution.causal_conv1d` 与 `fla.ops.gated_delta_rule.chunk_gated_delta_rule`）。在 NPU 上 fla 的 backend dispatch 会自动路由到 `triton_ascend` 后端。这与 ms-swift 的做法一致（`swift.model.npu_patch.mindspeed.patch_mindspeed_fla_gdn_implementation` 优先使用上游 fla 而非 MindSpeed 的 GDN 实现）。
+Twinkle 将 Qwen3.5 FLA 直接委托给 fla 原生算子（`fla.modules.convolution.causal_conv1d` 与 `fla.ops.gated_delta_rule.chunk_gated_delta_rule`）。在 NPU 上 fla 的 backend dispatch 会自动路由到 `triton_ascend` 后端。这与 ms-swift 的做法一致（`swift.model.npu_patch.megatron_gdn.patch_megatron_gdn` 用上游 fla 的 `chunk_gated_delta_rule` 替换 MegatronAdaptor/MindSpeed 的 GDN 实现）。
 
 **Triton-Ascend 版本与 CANN 配套**
 
@@ -288,7 +288,7 @@ pip install torch_npu-2.7.1-cp311-cp311-linux_aarch64.whl
 | 全量微调 | ✅ | ✅ | - | 已验证可用 |
 | QLoRA | ✅ | ❌ | - | 量化算子暂不支持 |
 | DPO | ✅ | 🚧 | - | 理论支持，待验证 |
-| Megatron TP/PP | ✅ | 🚧 | - | 待适配和验证 |
+| Megatron TP/PP | ✅ | ✅ | `cookbook/megatron/ascend/tp_npu.py` | 已验证（见上文「并行策略」） |
 | Flash Attention | ✅ | ⚠️ | - | 部分算子不支持 |
 
 **图例说明**：

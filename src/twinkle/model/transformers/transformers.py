@@ -1193,17 +1193,17 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         inputs = self._strip_encoder_position_ids(unwrapped_model, inputs)
         inputs = self._clamp_padded_position_ids(inputs)
         if not spec.readout:
-            return self.model(**inputs, use_cache=False)
+            return self.strategy.readout_forward(self.model, inputs)
         spec_obj = get_task_spec_obj(task)
         if getattr(unwrapped_model, 'task_forward', None) is not None:
-            return self.model(**inputs, use_cache=False)
+            return self.strategy.readout_forward(self.model, inputs)
         if not spec_obj.carries_task_head(unwrapped_model):
             # A readout row without an attached head: decision has no other readout kind on
             # this backend, so this is the loud failure; the seq_cls family falls back to
             # its legacy in-model head (the context patch above already surfaces it).
             if task == 'decision':
                 spec_obj.head_for(unwrapped_model, adapter_name)  # raises: neither kind present
-            return self.model(**inputs, use_cache=False)
+            return self.strategy.readout_forward(self.model, inputs)
         head = spec_obj.head_for(unwrapped_model, adapter_name)
         meta = inputs.pop('decision_meta', None)
         if meta is None and task == 'decision':
@@ -1227,7 +1227,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         # on the returned tensors, so both the forward and backward see the head.
         handle = unwrapped_model.register_forward_hook(_readout, with_kwargs=True, prepend=True)
         try:
-            return self.model(**inputs, use_cache=False)
+            return self.strategy.readout_forward(self.model, inputs)
         finally:
             handle.remove()
 
@@ -1781,7 +1781,11 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             'workers and collected as a batch. Call generate() for the whole completion, or use a '
             'TransformersSampler(model_id=...) whose sample_stream runs on a single engine.')
 
-    @remote_function(collect='mean')
+    # slice_dp, like forward / forward_only: the loss INPUTS a caller hands over here (an offline
+    # preference batch's ref_logps, KTO's label / z_kl) are row-aligned with the inputs the forward
+    # recorded. The default 'slice' cuts by every rank, so under Ulysses SP each rank would get fewer
+    # rows than it recorded and the two would misalign.
+    @remote_function(dispatch='slice_dp', collect='mean')
     @timed
     def calculate_loss(self,
                        loss_key: Optional[str] = None,
@@ -2562,7 +2566,12 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         if lr_scheduler is not None:
             lr_scheduler.step(**kwargs)
 
-    @remote_function()
+    # dispatch='all', not the default 'slice': this is CONFIGURATION, so every replica must build the
+    # same loss. 'slice' load-balances every sequence kwarg across the DP ranks, and a loss knob that
+    # is legitimately a short list -- DPO's loss_type=['sigmoid'] (swift/dev/loss/configure.py) --
+    # then leaves rank 1 with no element and raises before training starts. Megatron's set_loss and
+    # this class's own set_optimizer already replicate.
+    @remote_function(dispatch='all')
     @timed
     def set_loss(self, loss_cls: Union[Loss, Type[Loss], str, Callable[[InputFeature, ModelOutput, ...], torch.Tensor]],
                  **kwargs):

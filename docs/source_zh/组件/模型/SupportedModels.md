@@ -59,21 +59,30 @@ model = TransformersModel(model_id='/path/to/model')
 
 ## 精度支持
 
+`mixed_precision` 的取值与后端有关：
+
 | 模式 | 说明 |
 |:-----|:-----|
-| `bf16` | BFloat16 混合精度（推荐 A100/H100）|
-| `fp16` | Float16 混合精度（适用于旧 GPU）|
-| `fp8` | FP8 精度（H100 + Transformer Engine）|
-| `no` | 全精度（仅用于调试）|
+| `bf16` | BFloat16 混合精度，两个后端的默认值 |
+| `fp16` | Float16 混合精度，可配 `grad_scaler_config` |
+| `no` | 不做精度转换，按参数自身 dtype 计算 |
+| `fp8` | `TransformersModel` 的签名接受该取值，但 FSDP 的精度解析与 `no` 相同（基准 dtype 为 None，跟随各参数自身 dtype）；Megatron 的 fp8 走 `fp8_param` 等 `TransformerConfig` 字段，经 kwargs 传入 |
+
+`MegatronModel` 的 `mixed_precision` 只接受 `'no'` / `'fp16'` / `'bf16'`。
 
 ## 并行策略
 
-| 策略 | 配置键 | 说明 |
-|:-----|:-------|:-----|
-| FSDP | `strategy=accelerate` | Accelerate 管理的 FSDP（默认）|
-| 原生 FSDP | `strategy=native_fsdp` | PyTorch 原生 FSDP |
-| 张量并行 | `tp_size` | 跨 GPU 切分层 |
-| 流水线并行 | `pp_size` | 切分模型阶段 |
-| 数据并行 | `dp_size` | 复制模型，切分数据 |
-| 序列并行 | `sequence_parallel` | 切分长序列 |
-| 专家并行 | `ep_size` | MoE 专家分布 |
+并行度统一在 `DeviceMesh.from_sizes(...)` 上声明，再由各后端消费：
+
+| 策略 | 配置 | 后端 |
+|:-----|:-----|:-----|
+| DDP / FSDP | `strategy='accelerate'`（默认）+ `ddp_config` / `fsdp_config` | Transformers |
+| 原生 FSDP2 | `strategy='native_fsdp'` | Transformers |
+| DeepSpeed | `strategy='deepspeed'` + `deepspeed_config` | Transformers |
+| 数据并行 | `dp_size` / `fsdp_size` | 两者 |
+| 张量并行 | `tp_size` | Megatron |
+| 流水线并行 | `pp_size` | Megatron（Transformers 下 `pp_world_size > 1` 报错）|
+| 上下文并行 | `cp_size` | 两者 |
+| Ulysses 序列并行 | `ulysses_size` | Transformers |
+| Megatron 序列并行 | `sequence_parallel=True` | Megatron（MoE + TP 时自动开启）|
+| 专家并行 | `ep_size` / `etp_size` | 两者（Transformers 侧自动切到原生 FSDP）|

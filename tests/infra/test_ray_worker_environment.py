@@ -31,3 +31,18 @@ def test_worker_uses_destination_raylet_pid(monkeypatch):
     assert 'RAY_RAYLET_PID' not in env
     assert env['TWINKLE_RAY_REGISTRY_NAME'] == 'test-registry'
     assert env['RANK'] == '0'
+
+
+def test_ray_mode_refuses_a_torchrun_driver(monkeypatch):
+    """torchrun's TORCHELASTIC_USE_AGENT_STORE reaches every Ray worker and hangs its process-group
+    rendezvous; the mismatch is refused before anything is created.
+
+    Kills: a ray driver started under torchrun (the hang instead of this error). Reverse: drop the
+    check in ``initialize`` -> the raise is gone and the row goes red.
+    """
+    import twinkle
+
+    monkeypatch.setenv('TORCHELASTIC_USE_AGENT_STORE', 'True')
+    with pytest.raises(ValueError, match='cannot be started by torchrun'):
+        twinkle.initialize(mode='ray')
+    monkeypatch.delenv('TORCHELASTIC_USE_AGENT_STORE')

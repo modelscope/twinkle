@@ -4,7 +4,6 @@ from peft import LoraConfig
 
 import twinkle
 from twinkle import DeviceMesh, get_logger
-from twinkle.cli import CLI
 from twinkle.dataloader import DataLoader
 from twinkle.dataset import Dataset, DatasetMeta
 from twinkle.model import TransformersModel
@@ -13,45 +12,72 @@ from twinkle.utils.framework import Torch
 from twinkle.kernel import kernelize
 
 logger = get_logger()
-args = CLI.from_args()
+
+# Cookbook configuration.
+DP_SIZE = 2
+FSDP_SIZE = 2
+ULYSSES_SIZE = 2
+MODE = 'local'
+LAZY_COLLECT = True
+EVAL_SAMPLES = None
+BATCH_SIZE = 4
+ADAPTER_NAME = 'default'
+TRAIN_SAMPLES = 500
+DATASET_ID = 'ms://swift/self-cognition'
+TEMPLATE_CLS = 'Qwen3_5Template'
+MODEL_ID = 'ms://Qwen/Qwen3.5-4B'
+MAX_LENGTH = 8192
+TRUNCATION_STRATEGY = 'raise'
+MODEL_NAME = 'twinkle模型'
+MODEL_AUTHOR = 'twinkle团队'
+STRATEGY = 'accelerate'
+ENABLE_LIGER = False
+ENABLE_FUSED_CE = True
+LORA_CONFIG = {'target_modules': 'all-linear', 'r': 8, 'lora_alpha': 32, 'lora_dropout': 0.05}
+GRADIENT_ACCUMULATION_STEPS = 2
+OPTIMIZER_CLS = 'AdamW'
+LEARNING_RATE = 0.0001
+SCHEDULER_CLS = 'CosineWarmupScheduler'
+NUM_WARMUP_STEPS = 0
+LOG_INTERVAL = 10
 
 # FSDP + sequence-parallel validation over 4 GPUs: dp=2, fsdp=2.
 # In Transformers route, ulysses_size is the total sequence-parallel degree.
 device_mesh = DeviceMesh.from_sizes(
-    dp_size=args.infra.dp_size,
-    fsdp_size=args.infra.fsdp_size,
-    ulysses_size=args.infra.ulysses_size,
+    dp_size=DP_SIZE,
+    fsdp_size=FSDP_SIZE,
+    ulysses_size=ULYSSES_SIZE,
 )
 
 twinkle.initialize(
-    mode=args.infra.mode,
+    mode=MODE,
     global_device_mesh=device_mesh,
-    lazy_collect=args.infra.lazy_collect,
+    lazy_collect=LAZY_COLLECT,
 )
 
 
 def eval(model):
-    eval_samples = args.training.eval_samples or 100
+    eval_samples = EVAL_SAMPLES or 100
     dataloader = DataLoader(
         dataset=partial(create_dataset, data_slice=range(eval_samples)),
-        batch_size=args.training.batch_size,
+        batch_size=BATCH_SIZE,
         device_mesh=device_mesh,
     )
     for _, batch in enumerate(dataloader):
-        model.forward_only(inputs=batch, adapter_name=args.lora.adapter_name)
-        model.calculate_loss(adapter_name=args.lora.adapter_name)
-    return model.calculate_metric(is_training=False, adapter_name=args.lora.adapter_name)
+        model.forward_only(inputs=batch, adapter_name=ADAPTER_NAME)
+        model.calculate_loss(adapter_name=ADAPTER_NAME)
+    return model.calculate_metric(is_training=False, adapter_name=ADAPTER_NAME)
 
 
 def create_dataset(data_slice=None):
-    train_samples = args.training.train_samples or 500
-    dataset = Dataset(dataset_meta=DatasetMeta(args.dataset.dataset_id, data_slice=data_slice or range(train_samples)))
-    dataset.set_template(args.template.template_cls, model_id=args.model.model_id,
-                         max_length=args.template.max_length,
-                         truncation_strategy=args.template.truncation_strategy)
+    train_samples = TRAIN_SAMPLES or 500
+    dataset = Dataset(dataset_meta=DatasetMeta(DATASET_ID, data_slice=data_slice or range(train_samples)))
+    dataset.set_template(TEMPLATE_CLS, model_id=MODEL_ID,
+                         max_length=MAX_LENGTH,
+                         truncation_strategy=TRUNCATION_STRATEGY)
     dataset.map(SelfCognitionProcessor(
-        args.extra.get('model_name', 'twinkle模型'),
-        args.extra.get('model_author', 'twinkle团队'),
+        MODEL_NAME,
+        MODEL_AUTHOR,
     ))
     dataset.encode(batched=True)
     return dataset
@@ -60,17 +86,17 @@ def create_dataset(data_slice=None):
 def train():
     dataloader = DataLoader(
         dataset=partial(create_dataset, data_slice=None),
-        batch_size=args.training.batch_size,
+        batch_size=BATCH_SIZE,
         device_mesh=device_mesh,
     )
 
     model = TransformersModel(
-        model_id=args.model.model_id,
+        model_id=MODEL_ID,
         device_mesh=device_mesh,
-        strategy=args.model.strategy,
+        strategy=STRATEGY,
     )
     # Kernel mode: torch (TWINKLE_TORCH_BASELINE=1, no fusion) | npu (default,
-    # CANN + FLA via DEFAULT_KERNEL_CONFIG). `--enable-liger` gates the fused-CE
+    # CANN + FLA via DEFAULT_KERNEL_CONFIG). `ENABLE_LIGER` gates the fused-CE
     # loss below; per-layer kernels stay on CANN on NPU (the default config's
     # npu-first chains). To force Liger per-layer kernels, pass a custom
     # mapping with liger-first KernelChoice chains — see Kernel.md.
@@ -78,24 +104,24 @@ def train():
     _torch_baseline = os.environ.get('TWINKLE_TORCH_BASELINE', '').lower() in ('1', 'true', 'yes')
     if not _torch_baseline:
         model = kernelize(model)
-    _use_fused_ce = args.model.enable_liger and not _torch_baseline and args.model.enable_fused_ce
-    lora_config = LoraConfig(**args.get_lora_args())
-    model.add_adapter_to_model(args.lora.adapter_name, lora_config,
-                               gradient_accumulation_steps=args.training.gradient_accumulation_steps)
-    model.set_optimizer(args.optimizer.optimizer_cls, lr=args.optimizer.learning_rate,
-                        adapter_name=args.lora.adapter_name)
+    _use_fused_ce = ENABLE_LIGER and not _torch_baseline and ENABLE_FUSED_CE
+    lora_config = LoraConfig(**LORA_CONFIG)
+    model.add_adapter_to_model(ADAPTER_NAME, lora_config,
+                               gradient_accumulation_steps=GRADIENT_ACCUMULATION_STEPS)
+    model.set_optimizer(OPTIMIZER_CLS, lr=LEARNING_RATE,
+                        adapter_name=ADAPTER_NAME)
     model.set_lr_scheduler(
-        scheduler_cls=args.scheduler.scheduler_cls,
-        num_warmup_steps=args.scheduler.num_warmup_steps,
+        scheduler_cls=SCHEDULER_CLS,
+        num_warmup_steps=NUM_WARMUP_STEPS,
         num_training_steps=len(dataloader),
-        adapter_name=args.lora.adapter_name,
+        adapter_name=ADAPTER_NAME,
     )
 
     if _use_fused_ce:
-        model.set_loss('LigerFusedLinearCrossEntropyLoss', adapter_name=args.lora.adapter_name,
+        model.set_loss('LigerFusedLinearCrossEntropyLoss', adapter_name=ADAPTER_NAME,
                        reduction='sum')
 
-    logger.info(model.get_train_configs(adapter_name=args.lora.adapter_name))
+    logger.info(model.get_train_configs(adapter_name=ADAPTER_NAME))
     logger.info(f'Total steps: {len(dataloader)}')
 
     if _use_fused_ce:
@@ -109,10 +135,10 @@ def train():
             torch.cuda.synchronize()
 
     for step, batch in enumerate(dataloader):
-        model.forward_backward(inputs=batch, adapter_name=args.lora.adapter_name)
-        model.clip_grad_and_step(adapter_name=args.lora.adapter_name)
-        if step % args.training.log_interval == 0:
-            metric = model.calculate_metric(is_training=True, adapter_name=args.lora.adapter_name)
+        model.forward_backward(inputs=batch, adapter_name=ADAPTER_NAME)
+        model.clip_grad_and_step(adapter_name=ADAPTER_NAME)
+        if step % LOG_INTERVAL == 0:
+            metric = model.calculate_metric(is_training=True, adapter_name=ADAPTER_NAME)
             logger.info(f'Current is step {step} of {len(dataloader)}, metric: {metric}')
     model.save('last-checkpoint', interval=1)
 
