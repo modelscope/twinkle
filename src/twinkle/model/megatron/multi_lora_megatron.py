@@ -626,6 +626,8 @@ class MultiLoraMegatronModel(MegatronModel):
         self.optimizer_group[adapter_name] = self._construct_default_optimizer_group()
         self.optimizer_group[adapter_name].adapter_name = adapter_name
         self.optimizer_group[adapter_name].adapter_config = config_or_dir
+        # No expansion on this host: the tenant's config is its request as it stands.
+        self.optimizer_group[adapter_name].adapter_target_modules = config_or_dir.target_modules
         self.optimizer_group[adapter_name].gradient_accumulation_steps = kwargs.get('gradient_accumulation_steps', 1)
         self._default_tokenizer = self.optimizer_group[adapter_name].template.processor
         try:

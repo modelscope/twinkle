@@ -2397,14 +2397,24 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
             # full weights with adapter_name='' while the model is still PeftModel-wrapped, and indexing
             # peft_config[''] there raises KeyError.
             if is_peft_format and isinstance(model[0], PeftModel):
-                config = model[0].peft_config[adapter_name]
-                target_modules = config.target_modules
-                config.target_modules = 'all-linear'
-                model[0].peft_config[adapter_name].save_pretrained(output_dir)
-                config.target_modules = target_modules
+                self._adapter_config_for_save(adapter_name, model[0].peft_config[adapter_name]).save_pretrained(
+                    output_dir)
 
         if dist.is_initialized():
             dist.barrier()
+
+    def _adapter_config_for_save(self, adapter_name: str, config: PeftConfig) -> PeftConfig:
+        """The adapter config a checkpoint records, carrying the LoRA scope its reload can act on.
+
+        The config in use holds this host's expansion of the caller's target spec (per chunk, with
+        backend-specific module names), which means nothing where the adapter is reloaded. The
+        caller's request is recorded instead; an adapter added from a directory has no request here
+        and keeps the widest keyword.
+        """
+        from dataclasses import replace
+
+        return replace(config,
+                       target_modules=self.optimizer_group[adapter_name].adapter_target_modules or 'all-linear')
 
     def _save_megatron_format(self, output_dir: str, adapter_name: str, lora_converter=None):
         """Save in Megatron checkpoint format."""
@@ -2430,7 +2440,8 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         if is_global_zero:
             self.hf_config.save_pretrained(output_dir)
             if isinstance(model[0], PeftModel):
-                model[0].peft_config[adapter_name].save_pretrained(output_dir)
+                self._adapter_config_for_save(adapter_name, model[0].peft_config[adapter_name]).save_pretrained(
+                    output_dir)
 
         # Finalize barrier: ensure all ranks finish writing model_rank*.pt
         # before the caller proceeds (e.g. uploading / loading the ckpt).
@@ -2541,6 +2552,7 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         self.optimizer_group[adapter_name] = self._construct_default_optimizer_group()
         self.optimizer_group[adapter_name].adapter_name = adapter_name
         self.optimizer_group[adapter_name].adapter_config = config  # noqa
+        self.optimizer_group[adapter_name].adapter_target_modules = original_target_modules or None
         self.optimizer_group[adapter_name].gradient_accumulation_steps = kwargs.get('gradient_accumulation_steps', 1)
         # Fix: use .processor instead of .tokenizer - Template class uses self.processor
         self._default_tokenizer = self.optimizer_group[adapter_name].template.processor
@@ -2800,6 +2812,7 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         target_modules = config.target_modules
         config.target_modules = 'all-linear'
         _peft_config = config.to_dict() if hasattr(config, 'to_dict') else dict(config)
+        config.target_modules = target_modules
         _peft_config['target_modules'] = target_modules
         return _peft_config
 
