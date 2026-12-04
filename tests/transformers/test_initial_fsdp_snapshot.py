@@ -170,6 +170,7 @@ def _start_dsv4_tenants(rank, directory, world_size, node_count):
     import torch.distributed as dist
     from peft import LoraConfig
     from twinkle import DeviceGroup, DeviceMesh, Platform, initialize
+    from twinkle.kernel.ops.ep.loop import LoopEpExpertsGmm
     from twinkle.model.transformers.multi_lora_transformers import MultiLoraTransformersModel
     from twinkle.model.transformers.strategy.native_fsdp import _detect_ep_expert_names
     from twinkle.utils.framework import Torch
@@ -185,6 +186,7 @@ def _start_dsv4_tenants(rank, directory, world_size, node_count):
         loading_source = rank % node_size == 0
         with patch.object(Platform, 'get_local_device', return_value='cpu'), \
                 patch.object(Platform, 'device_backend', return_value='gloo'), \
+                patch('twinkle.kernel.ops.ep._IMPLS', [LoopEpExpertsGmm()]), \
                 patch('twinkle.model.transformers.strategy.native_fsdp.socket.gethostname',
                       return_value=f'node-{rank // node_size}'), \
                 patch.object(Torch, '_device_module', return_value=None):

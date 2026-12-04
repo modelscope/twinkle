@@ -12,7 +12,7 @@ def main():
     dataset.set_template('DeepseekV4Template', model_id=os.environ['TOKENIZER_PATH'], max_length=2048)
     dataset.map('SelfCognitionProcessor', init_args={'model_name': 'twinkle', 'model_author': 'ModelScope'})
     dataset.encode(batched=True)
-    batch_size = 8  # One sample per FSDP rank in the single-node NPU deployment.
+    batch_size = int(os.getenv('DSV4_NPUS', '4'))  # One sample per FSDP rank.
     if len(dataset) < batch_size:
         raise ValueError(f'Need at least {batch_size} encoded samples for one training step, got {len(dataset)}')
     batches = DataLoader(dataset=dataset, batch_size=batch_size, drop_last=True)
@@ -30,10 +30,12 @@ def main():
             model.set_optimizer('AdamW', lr=1e-4)
             tenants[name] = model
 
-        for batch in batches:
-            for model in tenants.values():
+        for step, batch in enumerate(batches, start=1):
+            for name, model in tenants.items():
                 model.forward_backward(inputs=batch)
                 model.clip_grad_and_step()
+                metrics = model.calculate_metric(is_training=True).result
+                print(f'step={step} tenant={name} metrics={metrics}', flush=True)
 
         for name, model in tenants.items():
             print(name, model.save(name=f'{name}-final', save_optimizer=False).twinkle_path)

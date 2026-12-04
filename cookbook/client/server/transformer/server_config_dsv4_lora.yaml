@@ -1,4 +1,4 @@
-# Four-layer DSV4 Multi-LoRA SFT on eight Ascend NPUs on one node.
+# Four-layer DSV4 Multi-LoRA SFT on one node. DSV4_NPUS defaults to 4.
 # Set DSV4_MODEL_ID if the BF16 checkpoint is mounted elsewhere.
 proxy_location: EveryNode
 trust_remote_code: true
@@ -37,20 +37,20 @@ applications:
     min_replicas: 1
     max_replicas: 1
     max_length: 10240
-    nproc_per_node: 8
+    nproc_per_node: &npu_count ${oc.decode:${oc.env:DSV4_NPUS,4}}
     device_group:
       name: model
-      ranks: 8
+      ranks: *npu_count
       device_type: npu
     device_mesh:
       device_type: npu
-      fsdp_size: 8
+      fsdp_size: *npu_count
       dp_size: 1
-      ep_size: 8
+      ep_size: *npu_count
     queue_config:
       rps_limit: 100
       tps_limit: 100000
-      max_input_tokens: 16384  # 8 samples of up to 2048 tokens
+      max_input_tokens: 16384  # Also supports the eight-rank configuration at 2048 tokens per sample.
     adapter_config:
       adapter_timeout: 30
     max_loras: 2

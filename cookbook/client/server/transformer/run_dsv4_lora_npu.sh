@@ -4,15 +4,15 @@ set -euo pipefail
 
 config_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 config="$config_dir/server_config_dsv4_lora.yaml"
-twinkle-server check-config -c "$config"
+export DSV4_NPUS="${DSV4_NPUS:-4}"
+python -m twinkle_server check-config -c "$config"
 
 # Use the caller's cluster when specified, or reuse the local head when available.
 if [[ -z "${RAY_ADDRESS:-}" ]]; then
     if ! ray status >/dev/null 2>&1; then
-        export ASCEND_RT_VISIBLE_DEVICES="${ASCEND_RT_VISIBLE_DEVICES:-0,1,2,3,4,5,6,7}"
-        ray start --head --port=6379 --resources='{"NPU":8}' --disable-usage-stats
+        ray start --head --port=6379 --resources="{\"NPU\":$DSV4_NPUS}" --disable-usage-stats
     fi
     export RAY_ADDRESS=auto
 fi
 
-exec twinkle-server launch -c "$config"
+exec python -m twinkle_server launch -c "$config"
