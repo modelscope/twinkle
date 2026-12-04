@@ -16,10 +16,15 @@
 #   1. python cookbook/client/twinkle/prepare_seq_cls_model.py --num-labels 3 --output-dir output/Qwen3.5-4B-seq-cls
 #   2. ray start --head --num-gpus=2
 #   3. twinkle-server launch -c cookbook/client/server/transformer/server_config_seq_cls.yaml
+#
+# To train embedding, reranker, and seq_cls adapters on one base, set
+# USE_SHARED_ADAPTERS=True and run python -m cookbook.client.twinkle.seq_cls
+# against the Qwen3.5-4B Megatron trainer in server_config_h20_3x8.yaml.
 
 import dotenv
 import numpy as np
 import os
+from contextlib import closing
 from peft import LoraConfig
 
 from twinkle import get_logger
@@ -35,6 +40,7 @@ TOKENIZER_ID = 'ms://Qwen/Qwen3.5-4B'   # the prepared base keeps the original t
 NUM_LABELS = 3                          # must match num_labels in the server config
 LEARNING_RATE = 1e-4
 MAX_STEPS = 10
+USE_SHARED_ADAPTERS = False
 
 LABELS = ['animal', 'fruit', 'vehicle']
 SAMPLES = [
@@ -103,5 +109,42 @@ def train():
     logger.info(f'Saved checkpoint: {saved.twinkle_path}')
 
 
+def train_shared_adapters():
+    from cookbook.client.twinkle.embedding import build_minibatch
+    from cookbook.client.twinkle.reranker import build_batch as build_reranker_batch
+
+    tokenizer = Qwen3_5Template(model_id=TOKENIZER_ID).tokenizer
+    batches = {
+        'embedding': build_minibatch(tokenizer),
+        'reranker': build_reranker_batch(tokenizer),
+        'seq_cls': build_batch(tokenizer),
+    }
+    losses = {
+        'embedding': ('InfonceLoss', {'temperature': 0.1, 'use_batch': True}),
+        'reranker': ('PointwiseRerankerLoss', {}),
+        'seq_cls': ('SeqClsLoss', {'problem_type': 'single_label_classification', 'num_labels': NUM_LABELS}),
+    }
+    lora = {'target_modules': ['linear_qkv'], 'r': 4, 'lora_alpha': 8}
+
+    with init_twinkle_client() as client, closing(client.model('Qwen/Qwen3.5-4B')) as model:
+        for task, (loss, kwargs) in losses.items():
+            head = {'num_labels': NUM_LABELS} if task == 'seq_cls' else {}
+            model.add_adapter_to_model(task, lora, task=task, **head)
+            model.set_template('Template', adapter_name=task)
+            model.set_processor('InputProcessor', padding_side='right', adapter_name=task)
+            model.set_loss(loss, adapter_name=task, **kwargs)
+            model.set_optimizer('Adam', lr=LEARNING_RATE, adapter_name=task)
+
+        for task, batch in batches.items():
+            for row in batch:
+                row.setdefault('position_ids', list(range(len(row['input_ids']))))
+            # The 4B trainer has DP=2. Six embedding rows per rank keep whole pairs together.
+            model.forward_backward(inputs=batch, task=task, adapter_name=task, micro_batch_size=len(batch) // 2)
+            model.clip_grad_and_step(adapter_name=task)
+
+
 if __name__ == '__main__':
-    train()
+    if USE_SHARED_ADAPTERS:
+        train_shared_adapters()
+    else:
+        train()
