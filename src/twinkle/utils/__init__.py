@@ -58,7 +58,7 @@ if TYPE_CHECKING:
         stateless_init_process_group,
         to_device,
     )
-    from .transformers_utils import find_all_linears, find_layers, get_modules_to_not_convert
+    from .transformers_utils import find_all_linears, find_layers, get_modules_to_not_convert, strip_vision_modules
     from .unsafe import check_unsafe, trust_remote_code
     from .utils import collect, copy_files_by_pattern, deep_getattr, get_runtime_meta, run_sync, seed_from_env
     from .vision_tools import load_image, load_mm_file
@@ -84,7 +84,7 @@ else:
             'prepare_replayed_selective_log_softmax', 'replayed_selective_log_softmax', 'selective_log_softmax',
             'split_cp_inputs', 'stateless_init_process_group', 'to_device'
         ],
-        'transformers_utils': ['find_all_linears', 'find_layers', 'get_modules_to_not_convert'],
+        'transformers_utils': ['find_all_linears', 'find_layers', 'get_modules_to_not_convert', 'strip_vision_modules'],
         'unsafe': ['check_unsafe', 'trust_remote_code'],
         'utils': ['collect', 'copy_files_by_pattern', 'deep_getattr', 'get_runtime_meta', 'run_sync', 'seed_from_env'],
         'vision_tools': ['load_image', 'load_mm_file'],

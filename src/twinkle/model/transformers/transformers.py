@@ -63,11 +63,18 @@ from twinkle.utils.framework import Torch
 from twinkle.utils.grad_clip import normalize_and_clip_grad_norm
 from twinkle.utils.storage import Storage, is_remote_url, to_local, write_dir
 from twinkle.utils.trainer_state import dump_trainer_state, load_trainer_state
-from twinkle.utils.transformers_utils import filter_from_config_kwargs, unwrap_tokenizer
+from twinkle.utils.transformers_utils import filter_from_config_kwargs, strip_vision_modules, unwrap_tokenizer
 
 logger = get_logger()
 
 CHECKPOINT_ADAPTER_NAME = 'default'
+
+# Leaf module names that identify a vision tower on a natively multimodal backbone. Used only to tell
+# "model_arch declared no prefixes" apart from "this really is a text-only checkpoint" (see
+# TransformersModel._apply_language_model_only). Keyed on the attribute name rather than the class:
+# every model family ships its own tower class (Qwen3_5VisionModel, Qwen2_5_VisionTransformer...), so
+# an allowlist of class names silently misses the next family -- and did miss Qwen3.5.
+_VISION_MODULE_NAME_HINTS = ('visual', 'vision_tower', 'vision_model')
 
 
 def _tied_duplicate_names(config, model) -> set:
@@ -353,6 +360,8 @@ def _read_hf_state_dict(checkpoint_dir: str) -> Dict[str, torch.Tensor]:
 @remote_class()
 class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, DeltaTrainerMixin,
                        FSDP2DeltaBackend):
+    _language_model_only_log_prefix = '[TransformersModel]'
+
     """The transformers model wrapper.
 
     Args:
@@ -365,6 +374,13 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         ddp_config: The DDP config to use.
         fsdp_config: The fsdp config to use.
         grad_scaler_config: The gradient scaler config to use.
+        language_model_only: Opt-in for text-only training: remove the vision tower/aligner modules
+            right after loading so their weights are neither resident nor checkpointed. Requires a
+            text-only data pipeline AND a text-only template; the tower-less model still carries the
+            composite ``hf_config``, so a multimodal template would dereference the missing tower.
+            ``model_arch`` must name the tower prefixes or nothing is removed (this raises).
+            Compatible with sequence parallel: the stripped model is marked and SP runs its standard
+            text path.
         kwargs: Any kwargs used in `from_pretrained` or `__init__`.
 
     If model_id is passed in, `from_pretrained` will be used, else `__init__` will be used.
@@ -397,6 +413,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             vit_gradient_checkpointing: Optional[bool] = None,
             vit_gradient_checkpointing_kwargs: Optional[Dict[str, Any]] = None,
             model_arch: Optional[Dict[str, Any]] = None,
+            language_model_only: bool = False,
             neftune_noise_alpha: Optional[float] = None,
             acc_strategy: str = 'token',
             new_special_tokens: Optional[List[str]] = None,
@@ -423,6 +440,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         for _role in ('language_model', 'vision_tower', 'aligner'):
             _value = self.model_arch.get(_role)
             self.model_arch[_role] = [_value] if isinstance(_value, str) else list(_value or [])
+        self.language_model_only = bool(language_model_only)
         self._memory_efficient_init = memory_efficient_init
         self._router_replay_enabled = bool(kwargs.pop('enable_router_replay', False))
         self._router_replay_applied = False
@@ -480,6 +498,8 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             load_kwargs = {**kwargs, **self.strategy.init_kwargs()}
             with self.strategy.pretrained_load_context():
                 self.model = model_cls.from_pretrained(model_id, config=self.hf_config, **load_kwargs)
+        if self.language_model_only:
+            self._apply_language_model_only()
         # ``from_pretrained``/``from_config`` may deepcopy the supplied config before
         # applying runtime overrides such as ``attn_implementation``.  Keep Twinkle's
         # config reference aligned with the config that the model actually uses.
@@ -647,6 +667,77 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                 std = param.std()
                 if not torch.isfinite(mean_abs) or not torch.isfinite(std) or mean_abs > 1e7 or std > 1e7:
                     initialize(param)
+
+    def _apply_language_model_only(self) -> None:
+        """Remove the vision tower/aligner for the ``language_model_only`` opt-in (see the ctor doc).
+
+        Runs right after the load and before LoRA/strategy wrapping, so target expansion, freeze
+        logic and the vision keepalive hooks see a plain text model.
+
+        ``model_arch`` must name the tower prefixes. Without them nothing is removed, and the earlier
+        behavior still set the SP marker and logged "nothing to remove" -- the model kept its tower
+        while SP ran the text path, a silently inconsistent state. A model that really does carry a
+        tower under an empty ``model_arch`` now raises instead.
+
+        The template precondition (a multimodal template's ``_post_encode`` dereferences
+        ``base_model.model.visual`` on every forward, so it dies on the first step of a stripped
+        model) is enforced in ``set_template``: at construction time the groups still hold the
+        text-only default ``Template`` and a multimodal one only arrives later through that call.
+        The check here covers a subclass that pre-populates its groups before calling ``super()``.
+
+        The composite ``hf_config`` is kept as-is: the processor and the text path still key on it.
+        """
+        # Nothing here is destructive until both preconditions pass: at construction the default
+        # group still holds a text-only ``Template`` (a multimodal one is only set later through
+        # ``set_template``, which guards itself), so this call is a no-op today and closes the
+        # window for any subclass that pre-populates its groups before calling super().
+        self._assert_text_only_template()
+
+        removed = strip_vision_modules(self.model, self.model_arch)
+        if not removed:
+            # Declared-but-missing prefixes are tolerated by the helper because a text-only checkpoint
+            # may carry a multimodal ``model_arch``. Reaching that case for a model that really does
+            # carry a vision tower means ``model_arch`` was not supplied, and the opt-in is a no-op.
+            remaining = [
+                name for name, _ in self.model.named_modules()
+                if name.rsplit('.', 1)[-1].lower() in _VISION_MODULE_NAME_HINTS
+            ]
+            if remaining:
+                raise ValueError(
+                    'language_model_only=True could not remove any vision module: model_arch declared no '
+                    f'vision_tower/aligner prefixes, yet the model carries {sorted(remaining)[:4]}. '
+                    'Pass model_arch={"vision_tower": [...], "aligner": [...]} naming the tower modules, '
+                    'or drop language_model_only.'
+                )
+            logger.info_once(f'{self._language_model_only_log_prefix} language_model_only: the checkpoint '
+                            'carries no vision tower/aligner (text-only), nothing to remove')
+            return
+        # Marker for SequenceParallel: the composite config still declares a vision_config while the
+        # tower is gone, so SP's vision-isolation check would fail. With the marker it runs the
+        # standard text-SP path instead (same as a text-only checkpoint).
+        self.model._twinkle_language_model_only = True
+        logger.warning_once(
+            f'{self._language_model_only_log_prefix} language_model_only: removed unused vision modules after load: %s',
+            ', '.join(f'{prefix} ({count / 1e6:.0f}M params)' for prefix, count in removed))
+
+    def _assert_text_only_template(self, templates=None) -> None:
+        """Refuse a multimodal template over a stripped model (it dereferences the missing tower)."""
+        pool = self._iter_templates() if templates is None else templates
+        multimodal = [template for template in pool if getattr(template, 'is_multimodal', False)]
+        if multimodal:
+            names = sorted({type(item).__name__ for item in multimodal})
+            raise ValueError(
+                f'language_model_only=True removed the vision tower, but the active template(s) {names} are '
+                'multimodal: their _post_encode reads the model vision module on every forward and would '
+                'fail on the first step. Use a text-only template for this model (for Qwen3.5 that is the '
+                'plain Template rather than Qwen3_5Template), or drop language_model_only.'
+            )
+
+    def _iter_templates(self):
+        for group in getattr(self, 'optimizer_group', {}).values():
+            item = getattr(group, 'template', None)
+            if item is not None:
+                yield item
 
     def _should_init_empty_pretrained_model_on_this_rank(self) -> bool:
         use_rank0_broadcast = getattr(self.strategy, 'use_rank0_pretrained_broadcast', lambda: False)
@@ -2860,10 +2951,31 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             self._lazy_wrap_model()
         model = self.strategy.unwrap_model(self.model)
         is_peft = isinstance(model, PeftModel)
+        # What gets written is decided by ``adapter_name``, not by ``is_peft``: the default group saves
+        # the full model even when the host is a PEFT wrapper.
+        saves_full_model = adapter_name == _default_adapter_name
+        if self.language_model_only and saves_full_model:
+            # A full save writes a checkpoint whose ``vision_config`` still promises a tower that is not
+            # in the file: reloading it rebuilds the tower with random weights and HF only warns. A full
+            # checkpoint is meant to be a self-contained model, so refuse instead of writing one that is
+            # silently incomplete. Adapter-only exports carry no base weights anyway, so they stay
+            # allowed (and warn below).
+            raise ValueError(
+                'language_model_only=True cannot save a full-model checkpoint: the removed vision tower '
+                'is absent from the weights while hf_config still declares it, so the saved model would '
+                'reload with a randomly initialized tower. Save a named LoRA adapter instead, or disable '
+                'language_model_only.'
+            )
         if is_peft and max_shard_size != '5GB':
             raise NotImplementedError(
                 'max_shard_size is not supported for PEFT adapter checkpoints; remove the option or save a '
                 'full-model checkpoint.')
+        if self.language_model_only and not saves_full_model:
+            logger.warning_once(
+                '%s language_model_only: the vision tower was stripped, so this adapter only applies on a '
+                'base loaded the same way. Loading it against the original multimodal checkpoint leaves the '
+                'tower in place while the adapter has no tower weights.',
+                self._language_model_only_log_prefix)
         save_kwargs = {
             'safe_serialization': safe_serialization,
             'max_shard_size': max_shard_size,
@@ -3521,7 +3633,14 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         """
         adapter_name = kwargs.pop('adapter_name', self._get_default_group())
         optimizer_config = self.optimizer_group[adapter_name]
-        optimizer_config.template = construct_template(template_cls, _default_model_id=self.tokenizer_id, **kwargs)
+        template_instance = construct_template(template_cls, _default_model_id=self.tokenizer_id, **kwargs)
+        if getattr(self, 'language_model_only', False):
+            # The tower is gone, so a multimodal template would dereference it on the first forward.
+            # This is where the check has to live: the default group starts with a text-only
+            # ``Template`` and a multimodal one only ever arrives through this call after the model
+            # was constructed.
+            self._assert_text_only_template([template_instance])
+        optimizer_config.template = template_instance
 
     @remote_function()
     @timed

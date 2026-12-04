@@ -178,6 +178,16 @@ def _make_transformers_model(kw: dict[str, Any]) -> Any:
     # (``TWINKLE_TRUST_REMOTE_CODE=0``) or leak into every worker's constructor kwargs. The schema
     # allows it for non-hybrid transformers deployments.
     model_cls_spec = kw.pop('model_cls', None)
+    if train_mode == 'full' and kw.get('language_model_only'):
+        # The stripped tower is absent from the weights while hf_config still declares it, and a full
+        # deployment's whole contract is "save a self-contained checkpoint" -- the model layer refuses
+        # that save. Fail at deploy time instead of at the first checkpoint write, and before the
+        # tenant-reload path tries to load the original tower back into a model that no longer has it.
+        raise ValueError(
+            'language_model_only requires a LoRA deployment: a full-parameter checkpoint would omit '
+            'the removed vision tower and reload with a randomly initialized one. Set train_mode=lora '
+            '(adapters carry no base weights), or drop language_model_only.'
+        )
     if train_mode == 'full':
         from .backends.transformers_model import TwinkleCompatFullTransformersModel
         for key in _LORA_ONLY_CTOR_KWARGS:

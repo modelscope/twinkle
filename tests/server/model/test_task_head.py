@@ -264,3 +264,25 @@ def test_native_st_guard_uses_resolved_directory(tmp_path, monkeypatch, model_cl
         with pytest.raises(ValueError, match='native sentence-transformers checkpoint requires model_cls'):
             _validate_model_task(kwargs)
         assert not config_reads
+
+
+def test_full_mode_rejects_language_model_only():
+    """language_model_only strips the tower, so a full deployment could never write a self-contained
+    checkpoint (the model layer refuses that save). Reject it at deploy time instead."""
+    from twinkle_server.model import app
+
+    with pytest.raises(ValueError, match='language_model_only requires a LoRA deployment'):
+        app._make_transformers_model({'model_id': 'unused', 'train_mode': 'full',
+                                      'language_model_only': True})
+
+
+def test_lora_mode_accepts_language_model_only(monkeypatch):
+    from twinkle_server.model import app
+    from twinkle_server.model.backends import transformers_model
+
+    received = {}
+    monkeypatch.setattr(transformers_model, 'TwinkleCompatTransformersModel',
+                        lambda **kwargs: received.update(kwargs))
+    app._make_transformers_model({'model_id': 'unused', 'train_mode': 'lora',
+                                  'language_model_only': True})
+    assert received['language_model_only'] is True

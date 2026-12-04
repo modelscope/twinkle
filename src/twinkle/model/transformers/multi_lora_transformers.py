@@ -59,6 +59,7 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
             gradient_checkpointing_kwargs: Optional[Dict[str, Any]] = None,
             acc_strategy: str = 'token',
             model_arch: Optional[Dict[str, Any]] = None,
+            language_model_only: bool = False,
             **kwargs):
         new_special_tokens = kwargs.pop('new_special_tokens', None)
         if new_special_tokens:
@@ -91,6 +92,7 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
         for _role in ('language_model', 'vision_tower', 'aligner'):
             _value = self.model_arch.get(_role)
             self.model_arch[_role] = [_value] if isinstance(_value, str) else list(_value or [])
+        self.language_model_only = bool(language_model_only)
         self._decide_strategy(strategy)
         self.grad_scaler_config = grad_scaler_config
         self.lora_config = lora_config
@@ -131,6 +133,8 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
             # Trigger transformers' FSDP-aware loading: meta-device init + rank-0-only weight load.
             with self.strategy.pretrained_load_context():
                 self.model = model_cls.from_pretrained(model_id, config=self.hf_config, **kwargs)
+        if self.language_model_only:
+            self._apply_language_model_only()
         # ``from_pretrained``/``from_config`` may deepcopy the supplied config before applying runtime
         # overrides such as ``attn_implementation``. Keep Twinkle's config reference aligned with the
         # config the model actually uses -- the SAME sync the single-tenant TransformersModel does. This
@@ -253,6 +257,10 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
         if self.task_head_slots is not None:
             self.task_head_slots.release(adapter_name, self._task_head_host(),
                                          self.multi_adapter._write_param_tensor)
+
+    # The shared strip/validation reads ``self.optimizer_group``, which this host also fills; only
+    # the log prefix differs.
+    _language_model_only_log_prefix = '[MultiLoraTransformersModel]'
 
     def _maybe_apply_expert_parallel(self):
         if self._memory_efficient_init:

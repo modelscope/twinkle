@@ -23,6 +23,7 @@ class TransformersModel:
                  vit_gradient_checkpointing: Optional[bool] = None,
                  vit_gradient_checkpointing_kwargs: Optional[Dict[str, Any]] = None,
                  model_arch: Optional[Dict[str, Any]] = None,
+                 language_model_only: bool = False,
                  neftune_noise_alpha: Optional[float] = None,
                  acc_strategy: str = 'token',
                  new_special_tokens: Optional[List[str]] = None,
@@ -45,6 +46,11 @@ class TransformersModel:
 - model_loader: 自定义加载器（`ModelLoaderProtocol`：`build_config` / `build_processor` / `build_model` 及 `process_*` 钩子），接管模型构造；不传时用 `AutoConfig` 加载 config，并会以 `trust_remote_code=True` 执行 checkpoint 自带的代码，只在信任的 checkpoint 上这样做
 - gradient_checkpointing: 默认开启梯度检查点；`gradient_checkpointing_kwargs` 透传给 `model.gradient_checkpointing_enable`。`vit_gradient_checkpointing(_kwargs)` 单独控制视觉塔
 - model_arch: 模型结构角色 `{'language_model', 'vision_tower', 'aligner'}` 对应的模块名列表，供参数分组与按角色冻结使用
+- language_model_only: 在原生多模态 checkpoint（如 Qwen3.5）上做纯文本训练时开启。加载后会删除 `model_arch` 指定的 `vision_tower` / `aligner` 模块，其权重既不驻留显存也不写入 checkpoint。前置条件在真正可校验的位置强制执行：
+  - `model_arch` 必须给出视觉塔前缀；若实际没有删除任何模块而模型确实带视觉模块，构造时直接报错，而不是静默失效；
+  - `set_template` 会拒绝多模态模板——其 `_post_encode` 每次 forward 都会读取视觉模块（Qwen3.5 需使用普通 `Template` 而非 `Qwen3_5Template`）。构造时分组里仍是纯文本默认模板，因此在模板被设置时校验；
+  - 保存全量模型会报错（否则重新加载时视觉塔被随机初始化）；保存具名 LoRA adapter 允许，但会警告它只能在同样配置加载的基座上使用。服务端 `train_mode: full` 部署会在启动时被拒绝。
+  组合 `hf_config` 保持原样，视觉塔仅在模块层面被移除。支持序列并行：被裁剪的模型走标准纯文本路径。
 - neftune_noise_alpha: NEFTune 噪声系数，`None` 不启用
 - acc_strategy: 默认 `Accuracy` 指标的统计方式
 - new_special_tokens: 新增的特殊 token，构造时扩展词表与 embedding

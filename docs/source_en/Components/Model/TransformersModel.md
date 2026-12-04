@@ -23,6 +23,7 @@ class TransformersModel:
                  vit_gradient_checkpointing: Optional[bool] = None,
                  vit_gradient_checkpointing_kwargs: Optional[Dict[str, Any]] = None,
                  model_arch: Optional[Dict[str, Any]] = None,
+                 language_model_only: bool = False,
                  neftune_noise_alpha: Optional[float] = None,
                  acc_strategy: str = 'token',
                  new_special_tokens: Optional[List[str]] = None,
@@ -44,7 +45,12 @@ class TransformersModel:
 - deepspeed_config: the DeepSpeed configuration when `strategy='deepspeed'`
 - model_loader: a custom loader (`ModelLoaderProtocol`: `build_config` / `build_processor` / `build_model` plus `process_*` hooks) that takes over model construction. When not passed, config is loaded with `AutoConfig`, and the code shipped with the checkpoint is executed with `trust_remote_code=True`. Only do this with trusted checkpoints
 - gradient_checkpointing: gradient checkpointing is enabled by default; `gradient_checkpointing_kwargs` is passed through to `model.gradient_checkpointing_enable`. `vit_gradient_checkpointing(_kwargs)` controls the vision tower separately
-- model_arch: the list of module names for each model-structure role `{'language_model', 'vision_tower', 'aligner'}`, used by parameter grouping and per-role freezing
+- model_arch: the list of module names for each model-structure role `{'language_model', 'vision_tower', 'aligner'}`, used by parameter grouping and per-role freezing. Required for `language_model_only`
+- language_model_only: opt in to text-only training on a natively multimodal checkpoint (e.g. Qwen3.5). The `vision_tower` / `aligner` modules named by `model_arch` are deleted right after loading, so their weights are neither resident nor checkpointed. Preconditions are enforced where they can actually be checked:
+  - `model_arch` must name the tower prefixes. If nothing is removed while the model really does carry a vision module, construction raises instead of leaving a silent no-op;
+  - `set_template` refuses a multimodal template — its `_post_encode` reads the vision module on every forward (for Qwen3.5 use the plain `Template`, not `Qwen3_5Template`). At construction the group still holds the text-only default, so the template is checked when it is actually set;
+  - saving the full model raises (the checkpoint would reload with a randomly initialized tower); saving a named LoRA adapter is allowed and warns that it only applies on a base loaded the same way. A server deployment with `train_mode: full` is rejected at startup for the same reason.
+  The composite `hf_config` is kept, so the tower is absent at module level only. Sequence parallel is supported: the stripped model runs its standard text path.
 - neftune_noise_alpha: the NEFTune noise coefficient; `None` disables it
 - acc_strategy: how the default `Accuracy` metric is accumulated
 - new_special_tokens: new special tokens; the vocabulary and embedding are extended at construction time

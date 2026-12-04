@@ -286,3 +286,41 @@ def get_llm_model(model, *, model_meta=None, inner_backbone: bool = True):
         elif hasattr(llm_model, 'model'):
             llm_model = llm_model.model
     return llm_model
+
+
+def strip_vision_modules(model: 'nn.Module', model_arch: dict[str, list[Any]]) -> list[tuple[str, int]]:
+    """Remove the vision tower / aligner submodules for the ``language_model_only`` opt-in.
+
+    Text-only training never runs the tower, so its weights are dead ballast (resident sharded
+    copies plus checkpoint IO). Modules are removed AFTER ``from_pretrained`` (the load peak still
+    includes the tower) and BEFORE LoRA / strategy wrapping, so target expansion, freeze logic and
+    the vision keepalive hooks see a plain text model. Declared-but-missing prefixes (a text-only
+    checkpoint carrying a multimodal ``model_arch``) are tolerated; the roles are cleared either way.
+
+    Args:
+        model: The loaded (possibly meta-device) HF model.
+        model_arch: The normalized role mapping with 'vision_tower' / 'aligner' prefix lists; both
+            roles are cleared in place.
+
+    Returns:
+        List of ``(prefix, removed_param_count)`` for every module actually deleted.
+    """
+    import torch
+
+    removed: list[tuple[str, int]] = []
+    for role in ('vision_tower', 'aligner'):
+        for prefix in list(model_arch.get(role) or []):
+            parent = model
+            for part in prefix.split('.')[:-1]:
+                parent = getattr(parent, part, None)
+                if parent is None:
+                    break
+            name = prefix.rsplit('.', 1)[-1]
+            module = getattr(parent, name, None) if parent is not None else None
+            if not isinstance(module, torch.nn.Module):
+                continue
+            param_count = sum(parameter.numel() for parameter in module.parameters())
+            delattr(parent, name)
+            removed.append((prefix, param_count))
+        model_arch[role] = []
+    return removed

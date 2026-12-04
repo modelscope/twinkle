@@ -564,7 +564,20 @@ class SequenceParallel:
             for name, module in named_modules
             if name.rsplit(".", 1)[-1] in ("visual", "vision_tower", "vision_model")
         ]
-        if self._defer_inputs and (not vision or any(module in text_modules for module in vision)):
+        if self._defer_inputs and not vision:
+            if getattr(model, "_twinkle_language_model_only", False):
+                # The language_model_only opt-in stripped the tower after load, so the composite
+                # config still declares a vision_config while no vision module exists. There is
+                # nothing left to keep local: run the standard text-SP path, same as a text-only
+                # checkpoint (see transformers.py where the marker is set).
+                self._defer_inputs = False
+                logger.info_once(
+                    f"[SequenceParallel] {self.model_name}: vision tower stripped by "
+                    "language_model_only, running the text-only SP path"
+                )
+            else:
+                raise NotImplementedError(f"SP {self.model_name}: cannot isolate local vision from text")
+        elif self._defer_inputs and any(module in text_modules for module in vision):
             raise NotImplementedError(f"SP {self.model_name}: cannot isolate local vision from text")
         self._text_modules.update(text_modules)
         for name, module in named_modules:
