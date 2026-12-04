@@ -668,15 +668,9 @@ class CheckpointManager:
         Resume and upload instead consume the full checkpoint directory.
         Sampler caching uses ``parse_adapter_uri`` to resolve version symlinks.
         """
-        resolved = self.resolve_load_path(path)
-        if resolved.checkpoint_dir is None:
-            # Outside this caller's store: a filesystem path is taken as is, whether it exists yet or
-            # not; anything else is a Hub repo id, downloaded into the hub cache (a LoRA pushed from
-            # anywhere resumes here). An absolute or ./-relative path is never a repo id.
-            if os.path.exists(path) or os.path.isabs(path) or path.startswith(('./', '../', '~')):
-                return path
-            return HubOperation.download_model(path, token=self.token)
-        return resolved.managed_directory or path
+        # A hub repo id never reaches this method: the resume route downloads it itself
+        # (twinkle_handlers) and the upload holder only passes managed or filesystem paths.
+        return self.resolve_load_path(path).managed_directory or path
 
     def record_hub_upload(self, training_run_id: str, hub_model_id: str, revision: str | None) -> None:
         """Note a published checkpoint on its training run, so run listings say where it went."""

@@ -46,16 +46,6 @@ def to_wire_value(value: Any) -> Any:
     if isinstance(component_id, str):
         return component_id
     if isinstance(value, Mapping):
-        if value and set(value) <= {'bytes', 'path'}:
-            # A dataset media reference: HuggingFace image/audio columns hand out this mapping and
-            # the local templates resolve it, but media travel as strings on the wire. The path is
-            # the same reference the local side would open, so sending it loses nothing.
-            path = value.get('path')
-            if isinstance(path, str) and path:
-                return path
-            raise TwinkleClientValidationError(
-                'a media reference holding only bytes cannot cross the JSON transport; '
-                'the row needs a path or URL')
         return {str(key): to_wire_value(item) for key, item in value.items()}
     if isinstance(value, (list, tuple, set, frozenset)):
         return [to_wire_value(item) for item in value]
@@ -68,6 +58,29 @@ def to_wire_value(value: Any) -> Any:
     if isinstance(value, BaseModel):
         return value.model_dump(mode='json')
     return json_safe(value)
+
+
+def to_wire_inputs(value: Any) -> list[Any]:
+    """The wire's inline ``inputs`` field: a batch of trajectories or encoded entries.
+
+    A RAW trajectory goes through the protocol's own ``wire_trajectory``, so its media (a path,
+    URL, bytes, PIL image, or a dataset ``{'bytes', 'path'}`` reference) becomes the string the
+    wire declares -- the same conversion the sampler paths and the server's rollout handler apply.
+    Encoded entries keep the generic conversion: their media may already be tensors.
+    """
+    from twinkle.data_format.encoding import ENCODED_INPUT_KEYS
+    from twinkle.protocol.json_utils import wire_trajectory
+    from twinkle.protocol.types.data import _as_batch
+
+    if not isinstance(value, (Mapping, list, tuple)):
+        value = to_wire_value(value)
+    entries = []
+    for entry in _as_batch(value):
+        if isinstance(entry, Mapping) and not any(entry.get(key) is not None for key in ENCODED_INPUT_KEYS):
+            entries.append(wire_trajectory(entry))
+        else:
+            entries.append(to_wire_value(entry))
+    return entries
 
 
 def build_request(model_cls: type[BaseModel], /, **values: Any) -> BaseModel:
@@ -89,7 +102,14 @@ def build_request(model_cls: type[BaseModel], /, **values: Any) -> BaseModel:
     routed: dict[str, Any] = {}
     for name, value in values.items():
         if name in declared:
-            body[name] = to_wire_value(value) if value is not None else None
+            # ``inputs`` is the wire's one trajectory-typed field (WireInputBatch in types/data.py);
+            # its raw entries carry media that only the protocol's trajectory conversion resolves.
+            if value is None:
+                body[name] = None
+            elif name == 'inputs':
+                body[name] = to_wire_inputs(value)
+            else:
+                body[name] = to_wire_value(value)
         elif value is None:
             continue
         elif len(regions) == 1:
