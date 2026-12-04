@@ -61,25 +61,40 @@ def to_wire_value(value: Any) -> Any:
 
 
 def to_wire_inputs(value: Any) -> list[Any]:
-    """The wire's inline ``inputs`` field: a batch of trajectories or encoded entries.
+    """The wire's inline ``inputs`` field: a batch of raw trajectories or encoded entries.
 
-    A RAW trajectory goes through the protocol's own ``wire_trajectory``, so its media (a path,
-    URL, bytes, PIL image, or a dataset ``{'bytes', 'path'}`` reference) becomes the string the
-    wire declares -- the same conversion the sampler paths and the server's rollout handler apply.
-    Encoded entries keep the generic conversion: their media may already be tensors.
+    Media travel as strings on the wire. A raw trajectory goes through the protocol's own
+    ``wire_trajectory`` (the conversion the sampler paths and the server's rollout handler
+    apply). An encoded entry keeps its tensors, but a dataset ``{'bytes', 'path'}`` reference
+    among its media is still resolved by the protocol's ``media_ref`` (path / URL / ``data:``
+    URI); a raw bytes value cannot cross the JSON transport otherwise.
     """
     from twinkle.data_format.encoding import ENCODED_INPUT_KEYS
-    from twinkle.protocol.json_utils import wire_trajectory
+    from twinkle.protocol.json_utils import media_ref, wire_trajectory
     from twinkle.protocol.types.data import _as_batch
+
+    def dataset_reference(item: Any) -> bool:
+        return isinstance(item, Mapping) and ('bytes' in item or 'path' in item)
 
     if not isinstance(value, (Mapping, list, tuple)):
         value = to_wire_value(value)
     entries = []
     for entry in _as_batch(value):
-        if isinstance(entry, Mapping) and not any(entry.get(key) is not None for key in ENCODED_INPUT_KEYS):
-            entries.append(wire_trajectory(entry))
-        else:
+        if not isinstance(entry, Mapping):
             entries.append(to_wire_value(entry))
+            continue
+        encoded = any(entry.get(key) is not None for key in ENCODED_INPUT_KEYS)
+        if not encoded and 'messages' in entry:
+            entries.append(wire_trajectory(entry))
+            continue
+        entry = dict(entry)
+        for key in ('images', 'videos', 'audios'):
+            media = entry.get(key)
+            if media is None:
+                continue
+            items = media if isinstance(media, (list, tuple)) else [media]
+            entry[key] = [media_ref(item) if dataset_reference(item) else item for item in items]
+        entries.append(to_wire_value(entry))
     return entries
 
 
