@@ -403,6 +403,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             init_strategy: Optional[str] = None,
             use_liger_kernel: bool = False,
             liger_kernel_config: Optional[Dict[str, Any]] = None,
+            kernels: Optional[List[str]] = None,
             **kwargs):
         os.environ['TOKENIZERS_PARALLELISM'] = 'true'
         # Opt-out of the cuDNN SDPA backend (falls back to flash/mem-efficient, numerically
@@ -519,6 +520,8 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         # mirrors the legacy post-construction sequence: kernelize, then grow the vocab, then re-init.
         if use_liger_kernel:
             self._apply_liger_kernel(liger_kernel_config)
+        if kernels:
+            self._apply_kernels(kernels)
         if new_special_tokens:
             self._apply_new_special_tokens(new_special_tokens)
         if init_strategy is not None:
@@ -567,6 +570,30 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         """
         from twinkle.kernel import kernelize
         kernelize(self.model, self._liger_kernel_mapping(liger_kernel_config))
+
+    # Kernel ops this host must not install (see ``MultiLoraTransformersModel``).
+    _UNSUPPORTED_KERNELS: frozenset = frozenset()
+
+    def _apply_kernels(self, kernels: List[str]) -> None:
+        """Install the ``DEFAULT_KERNEL_CONFIG`` entries of the named ops (e.g. ``['fla']``).
+
+        Each op's own availability check decides the platform it applies to, so the host never
+        branches on the device; an op unavailable here keeps the original implementation.
+        """
+        from twinkle.kernel import kernelize
+        from twinkle.kernel.config import DEFAULT_KERNEL_CONFIG
+        known = {getattr(choice, 'op', None) for choice in DEFAULT_KERNEL_CONFIG.values()} - {None}
+        unknown = set(kernels) - known
+        if unknown:
+            raise ValueError(f'Unknown kernel ops {sorted(unknown)}; choose from {sorted(known)}.')
+        unsupported = set(kernels) & self._UNSUPPORTED_KERNELS
+        if unsupported:
+            raise ValueError(f'Kernel ops {sorted(unsupported)} are not supported on {type(self).__name__}.')
+        kernelize(self.model, {
+            target: choice
+            for target, choice in DEFAULT_KERNEL_CONFIG.items()
+            if getattr(choice, 'op', None) in kernels
+        })
 
     @staticmethod
     def _liger_kernel_mapping(liger_kernel_config: Optional[Dict[str, Any]]) -> Optional[dict]:
@@ -783,10 +810,6 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
 
     def _lazy_wrap_model(self):
         if not self._model_wrapped:
-            from twinkle.kernel import kernelize_required
-
-            # Functional kernels (e.g. Ascend FLA) must be in place before SP checks packed-kernel support.
-            kernelize_required(self.model)
             # Tuning has established requires_grad; placement must finish before EP/FSDP captures state.
             prepare = getattr(getattr(self, '_model_loader', None), 'prepare_model_for_training', None)
             if prepare is not None:

@@ -29,6 +29,7 @@ class TransformersModel:
                  init_strategy: Optional[str] = None,
                  use_liger_kernel: bool = False,
                  liger_kernel_config: Optional[Dict[str, Any]] = None,
+                 kernels: Optional[List[str]] = None,
                  **kwargs):
         ...
 
@@ -50,6 +51,7 @@ class TransformersModel:
 - new_special_tokens: new special tokens; the vocabulary and embedding are extended at construction time
 - init_strategy: re-initializes parameters that were initialized from config and have not had weights loaded (only parameters whose scale is non-finite or greater than 1e7 are processed)
 - use_liger_kernel / liger_kernel_config: replace some operators with Liger Kernel
+- kernels: `DEFAULT_KERNEL_CONFIG` op names to install, e.g. `['fla']` for Ascend FLA; ops unavailable on the current device keep the original implementation
 - ddp_config: the DDP configuration when strategy is `accelerate`; see [DDPKwargs](https://github.com/huggingface/accelerate/blob/main/src/accelerate/utils/dataclasses.py#L155)
 - fsdp_config: the FSDP configuration when strategy is `accelerate`; see [FSDPConfig](https://github.com/huggingface/accelerate/blob/main/src/accelerate/utils/dataclasses.py#L1566). When strategy is `native_fsdp`, an additional `mixed_precision` sub-configuration is supported (a separate precision configuration whose fields correspond to FSDP2's [MixedPrecisionPolicy](https://docs.pytorch.org/docs/stable/distributed.fsdp.fully_shard.html#torch.distributed.fsdp.MixedPrecisionPolicy)):
   - `param_dtype`: computation precision. Before forward/backward, FSDP casts the all-gathered full parameters to this precision for computation;

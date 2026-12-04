@@ -82,27 +82,6 @@ def test_kernelize_no_mapping_applies_default_config(monkeypatch, caplog):
     assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
 
 
-def test_kernelize_required_applies_only_required_targets_quietly(monkeypatch, caplog):
-    """kernelize_required installs REQUIRED_KERNEL_CONFIG with fallback logs kept at DEBUG."""
-    import logging
-
-    from twinkle.kernel import REQUIRED_KERNEL_CONFIG, core, kernelize_required
-
-    resolved = []
-
-    def unavailable(op, backends, **kwargs):
-        resolved.append((op.name, kwargs['warn']))
-        return None, None
-
-    monkeypatch.setattr(core, 'resolve_impl', unavailable)
-
-    parent = nn.Sequential(_SrcLayer())
-    with caplog.at_level(logging.WARNING):
-        assert kernelize_required(parent) is parent
-    assert resolved == [(choice.op, False) for choice in REQUIRED_KERNEL_CONFIG.values()]
-    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
-
-
 def test_kernelize_loads_hub_ref(monkeypatch):
     # Stand in for HF kernels: patch _load_hub_ref to return _DstLayer
     from twinkle.kernel import core as _core

@@ -6,9 +6,9 @@ import torch
 import torch.nn.functional as F
 
 from twinkle import Platform
-from twinkle.kernel import kernelize_required
 from twinkle.kernel.ops import fla
 from twinkle.kernel.ops.fla import npu
+from twinkle.model.transformers.multi_lora_transformers import MultiLoraTransformersModel
 from twinkle.model.transformers.strategy import sequence_parallel as sp
 from twinkle.model.transformers.strategy.sequence_parallel import linear_attention_sp
 from twinkle.patch.gdn_padding_free import GatedDeltaNetPaddingFreePatch
@@ -68,32 +68,28 @@ def _preserve_patches(monkeypatch, decoder):
             monkeypatch.setattr(cls, name, False, raising=False)
 
 
+def _host(model):
+    return SimpleNamespace(model=model, _UNSUPPORTED_KERNELS=MultiLoraTransformersModel._UNSUPPORTED_KERNELS)
+
+
 def _install(model):
-    kernelize_required(model)
+    MultiLoraTransformersModel._apply_kernels(_host(model), ['fla'])
 
 
-def test_lazy_wrap_installs_fla_before_sequence_parallel(tiny_model, fake_ascend, monkeypatch):
-    from twinkle.model.transformers.transformers import TransformersModel
+def test_kernels_install_only_the_named_ops(monkeypatch):
+    from twinkle import kernel
 
-    _preserve_patches(monkeypatch, tiny_model.model.layers[0])
-    layer = tiny_model.model.layers[0].linear_attn
-    seen = []
+    installed = []
+    monkeypatch.setattr(kernel, 'kernelize', lambda model, mapping: installed.append(mapping))
+    MultiLoraTransformersModel._apply_kernels(_host(None), ['fla'])
+    assert [{target: choice.op for target, choice in mapping.items()} for mapping in installed] == [{'fla': 'fla'}]
 
-    class StopWrap(Exception):
-        pass
 
-    def ensure_sp_strategy():
-        seen.append(getattr(layer, '_twinkle_npu_fla_ops', None) is not None)
-        raise StopWrap
-
-    host = SimpleNamespace(
-        model=tiny_model, _model_wrapped=False, optimizer_group={}, _enable_expert_parallel=False,
-        strategy=SimpleNamespace(unwrap_model=lambda m: m, capture_pre_ep_state_if_needed=lambda *_, **__: None),
-        _maybe_apply_expert_parallel=lambda: None, _ensure_sp_strategy=ensure_sp_strategy,
-    )
-    with pytest.raises(StopWrap):
-        TransformersModel._lazy_wrap_model(host)
-    assert seen == [True]
+@pytest.mark.parametrize(('ops', 'match'), [(['no_such_op'], 'Unknown kernel ops'),
+                                            (['fla', 'moe_experts'], 'not supported on SimpleNamespace')])
+def test_kernels_reject_unknown_and_multi_lora_unsafe_ops(ops, match):
+    with pytest.raises(ValueError, match=match):
+        MultiLoraTransformersModel._apply_kernels(_host(None), ops)
 
 
 def test_native_hf_forward_and_backward(tiny_model, fake_ascend, monkeypatch):

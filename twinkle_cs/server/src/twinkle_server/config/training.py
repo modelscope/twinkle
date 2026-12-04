@@ -78,6 +78,10 @@ class TrainingArguments(BaseModel):
     # packed/padding_free value forward fails (G43 B4).
     attn_implementation: str | None = None
     torch_dtype: str | None = None
+    # Kernel ops (``DEFAULT_KERNEL_CONFIG`` op names, e.g. ``[fla]``) installed on the served
+    # transformers model. Forwarded verbatim to the model ctor; each op's own availability check
+    # decides the platform, so listing an op another platform lacks is a no-op there.
+    kernels: list[str] | None = None
 
     @field_validator("template")
     @classmethod
@@ -125,6 +129,8 @@ class TrainingArguments(BaseModel):
             raise ValueError("attn_implementation requires the transformers backend")
         if self.torch_dtype is not None and backend != "transformers":
             raise ValueError("torch_dtype requires the transformers backend")
+        if self.kernels is not None and backend != "transformers":
+            raise ValueError("kernels requires the transformers backend")
 
 
 class LoraArguments(BaseModel):

@@ -19,6 +19,7 @@ def _find_gdn_class_pairs(module: Optional[torch.nn.Module], enable_sp: bool):
         gdn = getattr(layer, 'linear_attn', None)
         if not isinstance(gdn, torch.nn.Module):
             continue
+        # Match concrete classes without inheriting support through the MRO.
         if not is_gated_delta_net(gdn):
             continue
         # Qwen4Exp forwards varlen kwargs natively; its decoder also owns PLE and hyper-connections.

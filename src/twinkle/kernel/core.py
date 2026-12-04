@@ -213,7 +213,7 @@ def _log_all_unavailable(target: Any, choice: KernelChoice, *, warn: bool) -> No
         'keeping the original implementation', _target_name(target), choice.op, ', '.join(choice.backends))
 
 
-def kernelize(model: nn.Module, mapping: dict | None = None, *, warn: bool | None = None) -> nn.Module:
+def kernelize(model: nn.Module, mapping: dict | None = None) -> nn.Module:
     """Apply ``mapping`` to ``model`` and return it (modified in place).
 
     Keys (targets):
@@ -237,8 +237,7 @@ def kernelize(model: nn.Module, mapping: dict | None = None, *, warn: bool | Non
     default path all fallback/skip logs are DEBUG. Passing any explicit
     mapping (even a copy of the default) raises them to WARNING. The mapping
     fully *replaces* the default config — merge with
-    ``{**DEFAULT_KERNEL_CONFIG, ...}`` to customize on top of it. ``warn`` overrides that
-    log level choice.
+    ``{**DEFAULT_KERNEL_CONFIG, ...}`` to customize on top of it.
     """
     default_mapping = mapping is None
     if default_mapping:
@@ -248,8 +247,7 @@ def kernelize(model: nn.Module, mapping: dict | None = None, *, warn: bool | Non
     if not mapping:
         return model
 
-    if warn is None:
-        warn = not default_mapping
+    warn = not default_mapping
     for target, replacement in mapping.items():
         if isinstance(replacement, KernelChoice):
             op = get_op(replacement.op)  # unregistered -> ValueError
@@ -279,9 +277,3 @@ def kernelize(model: nn.Module, mapping: dict | None = None, *, warn: bool | Non
             logger.info('[kernelize] target=%s impl=%s installer=%s', _target_name(target), impl_repr,
                         _installer_name(installer))
     return model
-
-
-def kernelize_required(model: nn.Module) -> nn.Module:
-    """Install ``REQUIRED_KERNEL_CONFIG`` on ``model``; ops unavailable on this platform are skipped quietly."""
-    from .config import REQUIRED_KERNEL_CONFIG  # in-function import, avoids the core<->config cycle
-    return kernelize(model, REQUIRED_KERNEL_CONFIG, warn=False)

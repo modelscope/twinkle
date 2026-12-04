@@ -120,8 +120,3 @@ def _build() -> dict[Any, Any]:
 
 
 DEFAULT_KERNEL_CONFIG = _build()
-
-# Functional (not opt-in performance) kernels: every model host installs these via
-# ``kernelize_required`` regardless of ``use_liger_kernel``. Each op's availability check
-# decides the platform it applies to, so hosts never branch on the device themselves.
-REQUIRED_KERNEL_CONFIG = {target: DEFAULT_KERNEL_CONFIG[target] for target in ('fla', )}

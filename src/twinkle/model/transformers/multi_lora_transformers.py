@@ -28,6 +28,9 @@ logger = get_logger()
 
 @remote_class()
 class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
+    # The NPU grouped-matmul experts read the expert parameters directly and cache them
+    # whenever no grad is required, so a tenant's LoRA delta would be served stale to others.
+    _UNSUPPORTED_KERNELS = frozenset({'moe_experts'})
     # Class-level defaults: a subclass that overrides __init__ wholesale (ms-swift's sentence-
     # transformer host builds its own state without super()) still reads as a slot-less host
     # instead of hitting AttributeError on the head-slot machinery. Inherited from
@@ -59,6 +62,7 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
             gradient_checkpointing_kwargs: Optional[Dict[str, Any]] = None,
             acc_strategy: str = 'token',
             model_arch: Optional[Dict[str, Any]] = None,
+            kernels: Optional[List[str]] = None,
             **kwargs):
         new_special_tokens = kwargs.pop('new_special_tokens', None)
         if new_special_tokens:
@@ -147,6 +151,8 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
         # Initialize expert parallel attributes (required by set_optimizer in TransformersModel)
         self.optimizer_group: Dict[str, OptimizerGroup] = {}
         self.multi_adapter = MultiLora(max_loras=max_loras, max_r=max_r, max_length=max_length)
+        if kernels:
+            self._apply_kernels(kernels)
         if gradient_checkpointing:
             self.model.gradient_checkpointing_enable(
                 gradient_checkpointing_kwargs={'use_reentrant': False, **(gradient_checkpointing_kwargs or {})})
