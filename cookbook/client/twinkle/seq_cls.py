@@ -17,10 +17,11 @@
 #   2. ray start --head --num-gpus=2
 #   3. twinkle-server launch -c cookbook/client/server/transformer/server_config_seq_cls.yaml
 #
-# To train embedding, reranker, and seq_cls adapters on one base, set
-# USE_SHARED_ADAPTERS=True and run python -m cookbook.client.twinkle.seq_cls
-# against the Qwen3.5-4B Megatron trainer in server_config_h20_3x8.yaml.
+# To train embedding, reranker, and seq_cls adapters on the Qwen3.5-4B
+# Megatron trainer in server_config_h20_3x8.yaml, run:
+#   python -m cookbook.client.twinkle.seq_cls --shared-adapters
 
+import argparse
 import dotenv
 import numpy as np
 import os
@@ -40,7 +41,6 @@ TOKENIZER_ID = 'ms://Qwen/Qwen3.5-4B'   # the prepared base keeps the original t
 NUM_LABELS = 3                          # must match num_labels in the server config
 LEARNING_RATE = 1e-4
 MAX_STEPS = 10
-USE_SHARED_ADAPTERS = False
 
 LABELS = ['animal', 'fruit', 'vehicle']
 SAMPLES = [
@@ -144,7 +144,10 @@ def train_shared_adapters():
 
 
 if __name__ == '__main__':
-    if USE_SHARED_ADAPTERS:
+    parser = argparse.ArgumentParser(description='Train LoRA adapters over the Twinkle SDK.')
+    parser.add_argument('--shared-adapters', action='store_true',
+                        help='Train embedding, reranker, and seq_cls adapters on the same Qwen3.5-4B base.')
+    if parser.parse_args().shared_adapters:
         train_shared_adapters()
     else:
         train()
