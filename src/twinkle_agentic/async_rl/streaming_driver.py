@@ -417,10 +417,11 @@ class StreamingDriver:
         with self._lock:
             if self._closed:
                 return None
+            # Pulling acknowledges the previous delivery before this pull's policy version can
+            # advance admission. Open reservations still hold that batch until this point; afterward
+            # _admit() fills only the bounded lookahead.
+            self._acknowledge_delivery()
             self._version = max(self._version, version)
-            # The next pull acknowledges the last delivery, even if the trainer skipped its update.
-            self._consumed_batches = self._handed
-            self._unacked = []
             short = self._ready_rows < self.batch_size
         # the trainer waits from here on: its devices may be lent until the batch is ready
         lending = None
@@ -620,8 +621,12 @@ class StreamingDriver:
     def stats(self) -> Dict[str, Any]:
         """Counters of the run so far (small; for logging)."""
         with self._lock:
+            reservations = self._open_member_reservations()
             return dict(self._counters, version=self._version, handed=self._handed, inflight=self._inflight,
-                        live=self._live, ready_rows=self._ready_rows, train_idle_ratio=self._idle_ratio)
+                        live=self._live, reserved_members=reservations,
+                        admission_allowance=self._admission_allowance(reservations),
+                        ready_rows=self._ready_rows,
+                        train_idle_ratio=self._idle_ratio)
 
     @remote_function(execute='first', collect='first', lazy_collect=False)
     def state_dict(self, trained_rows: int = 0) -> Dict[str, Any]:
@@ -633,9 +638,10 @@ class StreamingDriver:
         and avoids a second event journal beside the model checkpoint. A plain dict, tensors
         included: the checkpoint write moves them into ``component_states.safetensors``.
 
-        ``trained_rows`` is how many rows of the delivery the trainer is currently working through
-        it had already trained; the resume replays that delivery's queries and hands out the rest.
-        Only a count of ``batch_size`` or more (the delivery trained in full) drops its queries.
+        ``trained_rows`` is how many physical rows of the current delivery the trainer had already
+        trained. A collected delivery can contain more rows than ``batch_size``; only a count that
+        covers every row in that actual delivery drops its queries, while a partial delivery is
+        replayed and hands out the untrained rows.
         """
         with self._lock:
             groups = self._snapshot_groups()
@@ -648,7 +654,8 @@ class StreamingDriver:
             # `handed` is what the restored driver will count: the replayed delivery is handed out
             # again, so it is not part of the count; a batch-tail checkpoint keeps it. A caller that
             # reports no count (`trained_rows=0`) gets the whole delivery replayed.
-            replayed = unacked and trained < self.batch_size
+            unacked_rows = self._rows_for_groups(self._unacked)
+            replayed = unacked and trained < unacked_rows
             state = {
                 'format': 'twinkle.streaming-driver.v1',
                 'handed': self._handed - int(replayed),
@@ -679,13 +686,33 @@ class StreamingDriver:
 
     @staticmethod
     def _live_for_groups(groups: Sequence[_Group]) -> int:
-        """Member rows currently represented by persisted queries."""
+        """Counted member episodes currently represented by the persisted queries."""
         return sum(
             1
             for group in groups
             for episode in group.members
             if episode.role != _BASELINE and not episode.lost
         )
+
+    @staticmethod
+    def _rows_for_groups(groups: Sequence[_Group]) -> int:
+        """Physical training rows represented by the groups' finished member episodes."""
+        return sum(len(episode.deliver) for group in groups for episode in group.members)
+
+    def _open_member_reservations(self) -> int:
+        """Non-baseline member quotas held by open, ready, or unacknowledged groups.
+
+        A collected episode is one quota unit even when its delivery has several physical rows.
+        ``_snapshot_groups`` deduplicates the existing containers by group key. Each member list
+        keeps lost slots until regeneration, so its length already includes the ``missing`` quota.
+        """
+        return sum(len(group.members) for group in self._snapshot_groups())
+
+    def _acknowledge_delivery(self) -> None:
+        """Acknowledge the previous delivery (under the lock)."""
+        # The next pull acknowledges the last delivery, even if the trainer skipped its update.
+        self._consumed_batches = self._handed
+        self._unacked = []
 
     def _snapshot_groups(self) -> List[_Group]:
         """Collect the queries a resume must replay: active, ready, and the unacknowledged delivery."""
@@ -733,7 +760,10 @@ class StreamingDriver:
             self._replay_skip_rows = _nonnegative_component_state_int(state, 'replay_skip_rows', default=0)
             self._prompt_seq = int(state.get('prompts_drawn') or 0)
             unacked = {str(key) for key in (state.get('unacked_keys') or ())}
-            replayed = self._replay_skip_rows < self.batch_size
+            # handed is reduced only for a replayed mid-batch delivery. Comparing it with the
+            # acknowledged batch count distinguishes a partial delivery even when collected rows
+            # exceed batch_size, where the old trained_rows < batch_size test was wrong.
+            replayed = bool(unacked) and self._handed <= self._consumed_batches
             if not replayed:
                 # A batch-tail checkpoint: the delivery was trained in full. Its queries are not
                 # replayed, so no generation is spent on rows the trainer must never see again.
@@ -741,9 +771,10 @@ class StreamingDriver:
             self._exhausted = self.max_steps is not None and self._handed >= self.max_steps
             saved_live = _nonnegative_component_state_int(state, 'live', default=None)
             active_live = _nonnegative_component_state_int(state, 'active_live', default=None)
+            unacked_live = _nonnegative_component_state_int(state, 'unacked_live', default=0)
             if not replayed and unacked and active_live is not None:
                 # The dropped delivery's rows are not recreated by _start_attempt() below.
-                active_live = max(0, active_live - _nonnegative_component_state_int(state, 'unacked_live', default=0))
+                active_live = max(0, active_live - unacked_live)
             if active_live is not None and saved_live is not None and active_live > saved_live:
                 raise ValueError(
                     f'StreamingDriver active_live={active_live} exceeds live={saved_live}')
@@ -1065,10 +1096,22 @@ class StreamingDriver:
 
     # ------------------------------------------------------------------ admission
 
+    def _lookahead_members(self) -> int:
+        ahead_batches = (self.max_staleness + 1) * self.sync_interval
+        return ahead_batches * self.batch_size
+
     def _capacity(self) -> int:
+        """Historical cumulative admission ceiling, measured in member episodes."""
         synced_batches = (self._version - self._base_version) * self.sync_interval
         ahead_batches = (self.max_staleness + 1) * self.sync_interval
         return (max(synced_batches, self._consumed_batches) + ahead_batches) * self.batch_size
+
+    def _admission_allowance(self, reservations: Optional[int] = None) -> int:
+        """Members this admission pass may add without exceeding either fixed allowance."""
+        if reservations is None:
+            reservations = self._open_member_reservations()
+        return min(max(0, self._capacity() - self._live),
+                   max(0, self._lookahead_members() - reservations))
 
     def _admit(self) -> None:
         """Open groups within the version window and remaining-batch budget (under the lock)."""
@@ -1078,7 +1121,11 @@ class StreamingDriver:
         elif self.max_steps is not None:
             # Each successful episode delivers at least one row, including when segments are collected.
             remaining_groups = (self.max_steps - self._handed) * (self.batch_size // self.num_generations)
-        while not self._closed and not self._exhausted and self._live + self.num_generations <= self._capacity():
+        # One scan per admission pass. Both allowances are fixed for this call: the cumulative
+        # legacy ceiling less admitted members, and the bounded lookahead less open reservations.
+        # The loop spends the smaller allowance instead of re-comparing a moving absolute ceiling.
+        remaining = self._admission_allowance()
+        while not self._closed and not self._exhausted and remaining >= self.num_generations:
             # A group with missing members keeps its reservation until the group itself is dropped.
             if remaining_groups is not None and len(self._ready) + len(self._groups) >= remaining_groups:
                 return
@@ -1093,6 +1140,7 @@ class StreamingDriver:
             group = _Group(key=key, row=row)
             self._groups[key] = group
             self._start_attempt(group, [copy.deepcopy(row) for _ in range(self.num_generations)])
+            remaining -= self.num_generations
 
     def _next_row(self) -> Any:
         if self._rows is None:
