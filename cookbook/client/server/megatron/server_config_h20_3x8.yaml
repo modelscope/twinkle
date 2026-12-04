@@ -28,8 +28,7 @@ persistence:
   redis_url: "${oc.env:TWINKLE_REDIS_URL}"
   key_prefix: "${oc.env:TWINKLE_REDIS_KEY_PREFIX,'twinkle:h20:'}"
 
-# Per-token soft budget in bytes. Persistent saves report a warning from 90%.
-checkpoint_storage_budget_bytes: 300000000000
+checkpoint_storage_limit_gb: 300
 
 telemetry:
   enabled: true
@@ -60,6 +59,8 @@ applications:
 
   # Resident 27B trainer: 4 = DP1 × TP4 × PP1 × CP1.
   # Compare this H20 memory-first layout with the previous DP2 × PP2 layout.
+  # General-purpose trainers use causal LM by default. The SDK selects the task
+  # per adapter on the three shared LoRA slots.
   - name: train-qwen38-27b
     import_path: model
     route_prefix: /api/v1/model/Qwen/Qwen3.8-27B
@@ -68,7 +69,6 @@ applications:
       node_selector: {twinkle-node: a}
       backend: megatron
       train_mode: lora
-      task_type: causal_lm
       language_model_only: true
       mixed_precision: bf16
       min_replicas: 1
@@ -98,7 +98,6 @@ applications:
       node_selector: {twinkle-node: b}
       backend: megatron
       train_mode: lora
-      task_type: causal_lm
       language_model_only: true
       mixed_precision: bf16
       min_replicas: 1
@@ -174,14 +173,13 @@ applications:
       node_selector: {twinkle-node: c}
       backend: megatron
       train_mode: lora
-      task_type: causal_lm
       language_model_only: true
       mixed_precision: bf16
       min_replicas: 0
       max_replicas: 1
       idle_timeout_s: 900
       adapter_config: *lora_lifetime
-      max_loras: 2
+      max_loras: 3
       max_r: 16
       max_length: 4096
       queue_config: *lm_queue
@@ -198,14 +196,13 @@ applications:
       node_selector: {twinkle-node: c}
       backend: megatron
       train_mode: lora
-      task_type: causal_lm
       language_model_only: true
       mixed_precision: bf16
       min_replicas: 0
       max_replicas: 1
       idle_timeout_s: 900
       adapter_config: *lora_lifetime
-      max_loras: 2
+      max_loras: 3
       max_r: 16
       max_length: 4096
       queue_config: *lm_queue

@@ -8,6 +8,7 @@ import torch
 from packaging.version import Version
 
 from twinkle.model.tasks import get_task_spec_obj
+from twinkle.model.transformers.strategy.base import TransformerStrategyBase
 from twinkle.model.transformers.transformers import TransformersModel
 from twinkle.module.head import SeqClsHead
 
@@ -33,6 +34,10 @@ def _value_forward(model, inputs):
     # through the same entry point that TransformersModel's value task uses.
     wrapper = SimpleNamespace(model=model)
     wrapper._strip_encoder_position_ids = TransformersModel._strip_encoder_position_ids.__get__(wrapper)
+    wrapper._clamp_padded_position_ids = TransformersModel._clamp_padded_position_ids.__get__(wrapper)
+    # 8913eb64 routed every forward through strategy.readout_forward; bind the REAL base method
+    # (its default body ignores self) so the double exercises product code, not a re-implementation.
+    wrapper.strategy = SimpleNamespace(readout_forward=TransformerStrategyBase.readout_forward.__get__(wrapper))
     with get_task_spec_obj('value').transformers_context(model):
         return TransformersModel._forward_with_task_readout(
             wrapper, model, 'value', {'inputs_embeds': inputs})['logits']

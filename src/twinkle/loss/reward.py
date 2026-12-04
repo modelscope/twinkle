@@ -47,8 +47,9 @@ class RewardLoss(Loss):
         import torch.nn.functional as F
 
         logits = outputs['logits']
-        # The head emits [B, 1]; flatten to [B] so the interleaved split is unambiguous.
-        scores = logits.reshape(-1)
+        # The head emits [B, 1]; flatten to [B] so the interleaved split is unambiguous. The scores
+        # are one value per sample, so the objective runs in fp32 even under a bf16 head.
+        scores = logits.reshape(-1).float()
         assert scores.numel() % 2 == 0, (
             f'RewardLoss needs an even batch (interleaved chosen/rejected pairs), got {scores.numel()} scores.')
         chosen = scores[0::2]

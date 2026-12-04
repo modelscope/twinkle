@@ -50,7 +50,12 @@ class Session:
             result = {'training_id': 'training-1', 'adapter_name': 'slot'}
         if endpoint == 'sample':
             self.sample_barrier.wait(timeout=5)
-            result = {'samples': []}
+            # 012aff34 complete-Trajectory contract: one response per input, each sequence
+            # carrying a complete new_input_feature.
+            inputs = json.loads(kwargs['data'])['inputs']
+            result = {'samples': [
+                {'sequences': [{'stop_reason': 'stop', 'tokens': [], 'new_input_feature': dict(item)}]}
+                for item in inputs]}
         if endpoint in ('forward_backward', 'calculate_metric'):
             result = {'result': {'loss': 0.1}}
         if endpoint == 'save':
@@ -247,7 +252,11 @@ def test_sampling_remains_concurrent_while_a_guarded_training_call_is_blocked():
             try:
                 assert session.step_started.wait(timeout=5)
                 samples = [pool.submit(sampler.sample, [{'input_ids': [1]}]) for _ in range(2)]
-                assert [future.result(timeout=5) for future in samples] == [[], []]
+                results = [future.result(timeout=5) for future in samples]
+                # 012aff34: one complete-Trajectory response per input; both calls must have
+                # completed (the barrier above) while the guarded step is still blocked.
+                assert [[seq.new_input_feature['input_ids'] for response in result for seq in response.sequences]
+                        for result in results] == [[[1]], [[1]]]
                 assert not train.done()
             finally:
                 session.step_release.set()
@@ -333,6 +342,76 @@ def test_a_second_scope_cannot_close_or_stop_an_already_owned_client():
         model.clip_grad_and_step()
         assert model.completed_step_calls == 1
     assert session.closed
+
+
+def test_client_checkpoint_manager_restores_version_then_republishes():
+    from twinkle_client.rollout import ClientCheckpointManager
+
+    class _Model:
+        def __init__(self):
+            self.saved = []
+
+        def save(self, name, *, is_sampler, save_optimizer):
+            self.saved.append((name, is_sampler, save_optimizer))
+            return SimpleNamespace(twinkle_path=f'twinkle://run/sampler_weights/live_{len(self.saved)}')
+
+    source_sampler = SimpleNamespace(adapter_path=None)
+    source = ClientCheckpointManager(_Model(), source_sampler)
+    source.sync_weights()
+    source.sync_weights()
+    state = source.state_dict()
+
+    restored_model = _Model()
+    restored_sampler = SimpleNamespace(adapter_path=None)
+    restored = ClientCheckpointManager(restored_model, restored_sampler)
+    restored.load_state_dict({**state, 'adapter_path': source_sampler.adapter_path})
+
+    assert restored.version() == 2
+    assert restored_sampler.adapter_path is None
+    with pytest.raises(RuntimeError, match='sync_weights'):
+        with restored_sampler.adapter_lease(None):
+            pytest.fail('No restored policy has been published')
+    assert restored_model.saved == []
+    restored.sync_weights()
+    assert restored.version() == 3
+    assert restored_sampler.adapter_path == 'twinkle://run/sampler_weights/live_1'
+    assert restored_model.saved == [(None, True, False)]
+    with pytest.raises(ValueError, match='state version'):
+        restored.load_state_dict({'format': 'twinkle.client-checkpoint-manager.v1', 'version': -1})
+
+
+
+def test_client_checkpoint_publish_waits_for_captured_adapter_uris(monkeypatch):
+    from twinkle_client.rollout import ClientCheckpointManager
+
+    saved = []
+    publishing = threading.Event()
+    sampler = SimpleNamespace(adapter_path=None)
+
+    def save(**kwargs):
+        uri = f'twinkle://run/sampler_weights/live_{len(saved)}'
+        saved.append(uri)
+        return SimpleNamespace(twinkle_path=uri)
+
+    checkpoints = ClientCheckpointManager(SimpleNamespace(save=save), sampler)
+    checkpoints.sync_weights()
+    wait_for = checkpoints._publication.wait_for
+
+    def observe_wait(predicate):
+        if checkpoints._publishing and threading.current_thread() is not threading.main_thread():
+            publishing.set()
+        return wait_for(predicate)
+
+    monkeypatch.setattr(checkpoints._publication, 'wait_for', observe_wait)
+    with ThreadPoolExecutor(2) as pool:
+        with sampler.adapter_lease(None) as first, sampler.adapter_lease(None) as concurrent:
+            assert first == concurrent == saved[0]
+            next_version = pool.submit(checkpoints.sync_weights)
+            assert publishing.wait(5)
+            assert saved == [first]
+        next_version.result(5)
+    with sampler.adapter_lease(None) as next_uri:
+        assert next_uri == saved[1] != first
 
 
 def test_recipe_trains_and_publishes_through_real_sdk_methods():
@@ -487,7 +566,9 @@ def signal_scenario(endpoint):
                 elif endpoint == 'sampler_create':
                     client.sampler('model')
                 elif endpoint == 'sampler_template':
-                    sampler.set_template('unit-template')
+                    # 8314e88d: the wire contract validates template_cls as a registered class
+                    # name (identifier), not a source path; the stub server accepts any name.
+                    sampler.set_template('UnitTemplate')
                 else:
                     model.clip_grad_and_step()
                 assert endpoint == 'legacy', 'expected KeyboardInterrupt after remote success'

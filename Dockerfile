@@ -9,11 +9,13 @@ ENV LD_LIBRARY_PATH="/usr/local/cuda-13.0/targets/x86_64-linux/lib:/usr/local/cu
 ARG PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/
 
 WORKDIR /twinkle
-COPY pyproject.toml setup.cfg README.md LICENSE ./
+COPY pyproject.toml VERSION README.md LICENSE ./
 COPY src/ ./src/
+COPY twinkle_cs/server/ ./twinkle_cs/server/
+COPY twinkle_cs/client/ ./twinkle_cs/client/
 
 # Resolve the pinned Swift revision and Twinkle together. Reuse compatible
-# packages from the base image, including Ray via Twinkle's server extra.
+# packages from the base image, including Ray via twinkle-server.
 RUN --mount=type=cache,id=twinkle-cu130-py312-pip,target=/var/cache/twinkle-pip \
     pip install --index-url "$PIP_INDEX_URL" --cache-dir /var/cache/twinkle-pip \
     --no-build-isolation --retries 5 --timeout 30 \
@@ -22,7 +24,7 @@ RUN --mount=type=cache,id=twinkle-cu130-py312-pip,target=/var/cache/twinkle-pip 
     "megatron-core==0.20.0" "mcore-bridge==1.7.0" \
     "sentence-transformers==6.3.0" \
     "ms-swift[megatron] @ https://codeload.github.com/modelscope/ms-swift/tar.gz/e1ac89d24f47cb8fd73a7245dd79df0959aec284" \
-    -e ".[server]"
+    -e . -e ./twinkle_cs/server -e ./twinkle_cs/client
 
 # Only the Qwen4 Megatron ranks need this Transformers/bridge pair. The vLLM
 # workers use the base interpreter. Both paths reuse the image's CUDA stack.

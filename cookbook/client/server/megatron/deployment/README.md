@@ -6,9 +6,7 @@
 | --- | --- | --- |
 | Gateway | `exec /sbin/tini -- /usr/local/bin/twinkle-gateway /dashscope/caches/application/runtime-config/twinkle-gateway.env` | 对外 `9000`，Redis 内网 `6380`，上游为 GPU A 内网 `8000` |
 | Observability | `exec /sbin/tini -- /usr/local/bin/twinkle-observability /dashscope/caches/application/runtime-config/twinkle-observability.env` | 对外 Grafana `3000`，Collector 内网 `4317` |
-| GPU A | `twinkle-runtime h20-a` | Ray head `6379`，Twinkle Serve `8000`，27B trainer 和 sampler |
-| GPU B | `twinkle-runtime h20-b` | Ray worker，35B trainer 和 sampler |
-| GPU C | `twinkle-runtime h20-c` | Ray worker，4B/9B/Embedding/Reranker 动态池 |
+| GPU A/B/C | 成组验收用 `twinkle-runtime spectrum-group`，支持原地更新的入口见下文 | Rank 0 运行 Ray head 和 27B，Rank 1 运行 35B，Rank 2 运行小模型。探针端口 `9000`，Serve 内网端口 `8000` |
 
 ## 在构建机打包并推送
 
@@ -32,14 +30,11 @@ bash "$build_script" observability 20261125-1
 4. 从 [Observability 配置示例](observability.runtime.env.example) 创建私有配置。使用 Gateway 的内网 Redis 地址和独立只读用户。Observability 镜像以 UID 472 运行，配置对该用户可读，`OBS_DATA_DIR` 可写。调试阶段可用临时目录。生产用可重新挂载、支持 SQLite 和后端本地文件语义的持久卷。 [SQLite 网络文件系统说明](https://www.sqlite.org/useovernet.html)
 5. Gateway 用真实或模拟上游验证鉴权头、流式响应及 Redis 重启回读。Observability 用测试 OTLP 标记验证日志、指标、trace 和快照。切出调试模式后，再验证单个关键进程退出时启动命令收尾、平台重拉和数据恢复。
 
-## GPU 和发布顺序
+## 模型与训练任务
 
-- GPU A/B/C 使用同一个计算镜像 digest。设置各自的 `NODE_IP`，并挂载同一绝对路径到 `TWINKLE_DEFAULT_SAVE_DIR`。B/C 的 `RAY_ADDRESS` 指向 A 的内网 `6379`。A 注入 `TWINKLE_REDIS_URL`、Observability 的 `TWINKLE_OTLP_ENDPOINT` 和 `TWINKLE_TELEMETRY_USER_ID_KEY`。内置 [H20 YAML](../server_config_h20_3x8.yaml) 用节点标签固定模型落点。
-- 先启动 Gateway、Observability 和 GPU A，再启动 GPU B/C。A 等到三个节点各注册 8 卡才部署 Twinkle。真实接流前用 SDK 验证鉴权、训练、采样、checkpoint 保存和跨节点读取，同时检查 Grafana 上的对应请求。
-- 更新前先停止接新训练，给在途任务留出结果轮询和保存 checkpoint 的时间。按 A、B/C 的顺序停止计算，三台切换到同一新版本后按原顺序启动。CPU 角色通过平台单独更新，保留原数据目录。重建或换机导致地址变化时，更新依赖方的私有配置。
-- 保留上一版镜像和 YAML 供回滚。直连灰度失败时，可切回已验证的 Mesh/Adapter 路径。
+[三机配置](../server_config_h20_3x8.yaml) 部署六个 trainer。27B、Qwen4-35B、4B、9B 各提供三个共享 LoRA 槽位。训练客户端在创建 adapter 时传 `task`，分类额外传 `num_labels`，调用 `forward_backward` 时使用对应任务。通用 trainer 的 YAML 只设置容量及资源。两个 0.6B 专用权重保留各自的加载方式，Embedding 使用 SentenceTransformer 池化，Reranker 对 yes/no 答案 token 做语言模型训练。
 
-[观测 Compose](../../../../observability/docker-compose.production.yaml) 用于有 Docker Compose 的开发环境。
+设置 `TWINKLE_SERVER_URL` 和 `TWINKLE_SERVER_TOKEN` 后，从仓库根目录运行 `python cookbook/client/twinkle/seq_cls.py`，即可在 4B 上创建并更新 embedding、reranker、seq_cls 三个 adapter。每个 adapter 占一个槽位。
 
 ## Spectrum GPU 成组验收
 
@@ -60,10 +55,34 @@ GPU 镜像用阿里云公网 HTTPS PyPI 镜像下载依赖。同一构建机上�
 3. 先核对平台给的 Rank、Ray 的 24 张卡和三个节点的任务落点，再通过 Head 的 `/readyz` 检查业务路由。默认 [4B 验收配置](../server_config_h20_smoke.yaml) 把 Megatron 放 A，在 B 预热一个 vLLM 实例，C 参与 Ray 组网。使用 [3×8 正式模型配置](../server_config_h20_3x8.yaml) 时显式设置 `TWINKLE_SERVER_CONFIG`，单独验收各模型。
 4. 运行客户端训练并对账。训练活跃时查 Grafana 的 **Current trainings**，打开对应 trace 的 `task_queue.execute`，通过 **Allocated GPU utilization** 或 **Allocated GPU memory** 查实际分配的卡。在同一次训练中保存训练和采样 checkpoint，让 B 从共享卷读取采样权重。上传 ModelScope 时只使用获准的私有仓库。
 
-### 复用镜像验证纯代码改动
+### 三机原地更新
 
-先核对已运行镜像的包版本满足目标提交的依赖。容器能访问 GitHub 时，保留原镜像，创建新的 Runtime 版本，给每个 Rank 使用下面同一条命令。将 `REVIEWED_COMMIT` 替换为验收过的完整 Git SHA。每个 Rank 将源码放在同一绝对路径，Ray worker 才能沿用 Head 传播的 `PYTHONPATH`。运行日志会打印提交号。依赖改变时使用上面的镜像构建脚本。
+在正式模式下由稳定入口维护三个 Rank。一次安装后，纯代码发布只改应用卷上的发布清单，三个 Rank 在原容器里协调重启 Ray 和 Twinkle。依赖改变时走镜像发布。维护窗口先停收新训练，等待在途任务完成或保存 checkpoint。保留同一应用和原业务挂载。
+
+发版命令可以在任何经确认读写**同一应用卷**的机器上执行。CPU 使用其他应用或地域的卷时，从 Spectrum 的实例管理进入 Rank 0 执行。初始化前从发布端写一个独立探针文件、从 GPU 读回，再删除探针。应用卷上的 Runtime 入口和发布目录只授权发布人员写入。
+
+镜像包含启动器和拆包后的 `twinkle-kit`、`twinkle-server`、`twinkle-client`。从旧单包镜像升级时，先用上面的脚本构建和验证新镜像。首次切换为新版在 NAS 上使用新的发布目录，保留旧 Runtime 和发布清单供回退。下面的 `BASELINE_SHA` 和 `BASELINE_YAML` 指同一版已验收的完整 Git SHA 和部署配置。
 
 ```bash
-exec bash -c 'set -eu; code="/tmp/twinkle-source/$1"; mkdir -p "$code"; cd "$code"; git init -q; timeout 90 git fetch -q --depth=1 https://github.com/modelscope/twinkle.git "$1"; git checkout -q --detach FETCH_HEAD; test "$(git rev-parse HEAD)" = "$1"; printf "Twinkle source %s\n" "$1"; export PYTHONPATH="$code/src${PYTHONPATH:+:$PYTHONPATH}"; exec bash cookbook/client/server/twinkle-runtime.sh spectrum-group' twinkle REVIEWED_COMMIT
+release_root=/dashscope/caches/application/twinkle-release-v2
+release_cli=cookbook/client/server/megatron/deployment/spectrum_release.py
+baseline=$(python3 "$release_cli" --root "$release_root" stage "$BASELINE_SHA" --repo "$PWD" --config "$BASELINE_YAML")
+python3 "$release_cli" --root "$release_root" init "$baseline"
 ```
+
+三台使用同一镜像和同一条 Runtime 命令。平台探针填 `9000/healthz`，业务就绪查 Rank 0 的 `/readyz`。发布器从 NAS 选择该轮源码和配置。
+
+```bash
+exec python3 /twinkle/cookbook/client/server/megatron/deployment/spectrum_release.py --root /dashscope/caches/application/twinkle-release-v2 run
+```
+
+后续纯代码或 YAML 更新先用同镜像、候选代码和部署环境执行 `python -m twinkle_server check-config --config "$REVIEWED_YAML"`。把候选发布到 NAS，排空业务后切换。
+
+```bash
+candidate=$(python3 "$release_cli" --root "$release_root" stage "$REVIEWED_SHA" --repo "$PWD" --config "$REVIEWED_YAML")
+python3 "$release_cli" --root "$release_root" switch "$candidate" --drained
+```
+
+`switch` 等三个 Rank 报告旧进程已停，再下发本轮发布代次。Rank 0 检查来自同一 Head 启动轮次的三个 Ray 成员及 GPU 数后才启动 Server。脚本等三个 Rank 回报和 Head `/readyz`，随后需用真实 SDK 跑训练、checkpoint 保存与恢复、采样，并确认 Redis、Grafana。Worker 替换时读取当前发布代次，Head 替换时创建新的启动轮次，Worker 重新加入。
+
+用 `python3 "$release_cli" --root "$release_root" status` 查看进度。排空后的回退命令为 `python3 "$release_cli" --root "$release_root" rollback --drained`。停止阶段超时会保留停止状态，不发布候选。排查后重跑 `switch` 可继续，或用 `rollback` 恢复停止前的版本。启动阶段超时保持停收，核对 Rank 日志后回退。控制端中断时也可从清单状态继续。

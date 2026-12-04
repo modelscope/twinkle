@@ -38,7 +38,15 @@ KLMNOPQRST
 2. 调用`encode`之后需要调用`pack_dataset`方法来进行最后的装箱
 
 ```python
+from twinkle.dataset import PackingDataset
+
+dataset = PackingDataset(DatasetMeta(...), packing_num_proc=8)   # 装箱进程数，默认 1
+dataset.set_template('Qwen3_5Template', max_length=2048)          # 装箱目标长度取 template.max_length，未设为 2048
+dataset.map(...)
+dataset.encode()                                                  # 需要数据集有 input_ids 与 length 两列
 dataset.pack_dataset()
 ```
+
+装箱算法：每 `PACKING_BATCH_SIZE=1000` 条为一个窗口，用 `binpacking.to_constant_volume` 按权重（每条样本的 token 总长）装到不超过 `max_length` 的箱中，窗口内装不完的样本留到下一个窗口；按 `packing_num_proc` 把样本连续分段，多进程并行装箱，结果按段顺序拼接。`__getitem__` 把同一箱内各行的同名字段沿序列维拼接（`position_ids`、`mm_token_type_ids` 同样拼接），`__len__` 是箱数，两者都要求先调用 `pack_dataset()`。
 
 本数据集也有`@remote_class`装饰器，可以在ray的worker中运行。

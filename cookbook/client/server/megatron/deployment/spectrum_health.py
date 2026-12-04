@@ -15,19 +15,26 @@ def head_listening():
         return False
 
 
+def serve_ready():
+    conn = HTTPConnection('127.0.0.1', 8000, timeout=2)
+    try:
+        conn.request('GET', '/api/v1/twinkle/healthz')
+        return conn.getresponse().status == 200
+    except (OSError, HTTPException):
+        return False
+    finally:
+        conn.close()
+
+
 class HealthHandler(BaseHTTPRequestHandler):
+    live = staticmethod(head_listening)
+    ready = staticmethod(serve_ready)
+
     def do_GET(self):
         if self.path == '/healthz':
-            status = 200 if head_listening() else 503
+            status = 200 if self.live() else 503
         elif self.path == '/readyz' and os.environ['RANK_ID'] == '0':
-            conn = HTTPConnection('127.0.0.1', 8000, timeout=2)
-            try:
-                conn.request('GET', '/api/v1/twinkle/healthz')
-                status = 200 if conn.getresponse().status == 200 else 503
-            except (OSError, HTTPException):
-                status = 503
-            finally:
-                conn.close()
+            status = 200 if self.ready() else 503
         else:
             status = 404
         self.send_response(status)

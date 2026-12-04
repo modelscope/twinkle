@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Dict, List, Optional, Union
 
 from twinkle.data_format import LossOutput
 from twinkle.loss.base import Loss
+from twinkle.loss.utils import require_whole_pairs
 from twinkle.utils.rl_tensor_utils import align_per_token_values
 from twinkle.utils.torch_utils import selective_log_softmax
 
@@ -403,7 +404,7 @@ class DPOLoss(PreferenceLossBase):
             labels = labels.unsqueeze(0)
 
         batch_size = labels.shape[0]
-        assert batch_size % 2 == 0, 'Batch size must be even (chosen + rejected pairs)'
+        require_whole_pairs(batch_size)
 
         # Get log probabilities from outputs
         logps = self._get_logps_from_outputs(outputs, labels)
@@ -635,7 +636,7 @@ class SimPOLoss(PreferenceLossBase):
         if labels.dim() == 1:
             labels = labels.unsqueeze(0)
 
-        assert labels.shape[0] % 2 == 0, 'Batch size must be even (chosen + rejected pairs)'
+        require_whole_pairs(labels.shape[0])
 
         # Get log probabilities
         logps = self._get_logps_from_outputs(outputs, labels)
@@ -698,7 +699,7 @@ class CPOLoss(PreferenceLossBase):
         if labels.dim() == 1:
             labels = labels.unsqueeze(0)
 
-        assert labels.shape[0] % 2 == 0, 'Batch size must be even'
+        require_whole_pairs(labels.shape[0])
 
         # Get log probabilities
         logps = self._get_logps_from_outputs(outputs, labels)
@@ -764,7 +765,7 @@ class ORPOLoss(PreferenceLossBase):
         if labels.dim() == 1:
             labels = labels.unsqueeze(0)
 
-        assert labels.shape[0] % 2 == 0, 'Batch size must be even'
+        require_whole_pairs(labels.shape[0])
 
         # Get log probabilities
         logps = self._get_logps_from_outputs(outputs, labels)

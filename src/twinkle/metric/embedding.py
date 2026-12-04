@@ -2,7 +2,7 @@
 from typing import List, Union
 
 from twinkle.data_format import InputFeature, ModelOutput
-from .base import Metric
+from .base import Metric, format_grad_norm
 
 
 class EmbeddingMetric(Metric):
@@ -116,6 +116,6 @@ class EmbeddingMetric(Metric):
         if self.total_count > 0:
             results['loss'] = f'{self.total_loss / self.total_count:.4f}'
         if self.grad_norm is not None:
-            results['grad_norm'] = f'{self.grad_norm:.6f}'
+            results['grad_norm'] = format_grad_norm(self.grad_norm)
         self.reset()
         return results

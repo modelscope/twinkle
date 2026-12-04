@@ -17,15 +17,16 @@ def release_caching_allocator(min_free_fraction: float | None = None) -> None:
     """Return unused caching-allocator blocks to the driver.
 
     Colocation can leave the parameters and optimizer resident. The backward peak is still
-    reserved by this process, and a separate vLLM process only observes it through
-    ``cudaMemGetInfo`` when it maps the KV cache. ``gc.collect`` drops tensors that are
+    reserved by this process, and a separate vLLM process only observes it through the device's
+    ``mem_getInfo`` when it maps the KV cache. ``gc.collect`` drops tensors that are
     unreachable but not yet collected, which is what makes the following release see them.
     """
     import gc
 
+    from twinkle import Platform
     from twinkle.utils.framework import Torch
 
-    if min_free_fraction is None or not torch.cuda.is_available():
+    if min_free_fraction is None:
         gc.collect()
         Torch.empty_cache()
         return
@@ -35,8 +36,10 @@ def release_caching_allocator(min_free_fraction: float | None = None) -> None:
     _CACHE_RELEASE_COUNT += 1
     gc.collect(0)
     Torch.empty_cache()
-    free, total = torch.cuda.mem_get_info()
-    if _CACHE_RELEASE_COUNT % 16 == 1 or free < total * min_free_fraction:
+    # Through Platform: the free/total figures come from this process's accelerator (CUDA or NPU);
+    # ``None`` means no accelerator to query, so the age-only cadence decides.
+    memory = Platform.mem_get_info()
+    if memory is None or _CACHE_RELEASE_COUNT % 16 == 1 or memory[0] < memory[1] * min_free_fraction:
         gc.collect()
         Torch.empty_cache()
 

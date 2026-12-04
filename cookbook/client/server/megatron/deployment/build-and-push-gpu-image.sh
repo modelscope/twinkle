@@ -42,7 +42,7 @@ if [[ $mode != build ]]; then
 fi
 
 printf 'Building %s from Git commit %s\n' "$candidate" "$revision"
-git archive "$revision" -- .dockerignore Dockerfile pyproject.toml setup.cfg README.md LICENSE src cookbook | \
+git archive "$revision" -- .dockerignore Dockerfile pyproject.toml VERSION README.md LICENSE src twinkle_cs/server twinkle_cs/client cookbook | \
     sudo env DOCKER_BUILDKIT=1 docker build "${build_args[@]}" \
     --label "org.opencontainers.image.revision=$revision" -t "$candidate" -
 
@@ -62,7 +62,7 @@ expected = {
     'sentence-transformers': '6.3.0',
 }
 for name in (*expected, 'ray', 'transformer-engine', 'twinkle-kit', 'ms-swift',
-             'transformers', 'peft', 'tilelang', 'apache-tvm-ffi'):
+             'twinkle-server', 'twinkle-client', 'transformers', 'peft', 'tilelang', 'apache-tvm-ffi'):
     version = metadata.version(name)
     print(f'{name}=={version}', flush=True)
     if name in expected and version.split('+', 1)[0] != expected[name]:
@@ -75,6 +75,8 @@ if origin.get('url') != f'https://codeload.github.com/modelscope/ms-swift/tar.gz
     raise SystemExit('The installed Swift revision does not match the runtime pin.')
 print(f'ms-swift revision {commit}', flush=True)
 from ray import serve  # noqa: F401
+from twinkle_server.launcher import launch_server  # noqa: F401
+from twinkle_client import init_tinker_client  # noqa: F401
 from sentence_transformers import SentenceTransformer  # noqa: F401
 from swift.dev import template_contract  # noqa: F401
 from swift.dev.model.multi_lora_sentence_transformer_model import MultiLoraSentenceTransformerModel  # noqa: F401

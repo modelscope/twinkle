@@ -4,7 +4,7 @@
 # Launch from the repository root so the relative model paths resolve (one GPU per model):
 #   ray start --head --num-gpus=2
 #   twinkle-server launch -c cookbook/client/server/transformer/server_config_seq_cls.yaml
-# Then run cookbook/client/twinkle/reranker.py and cookbook/client/twinkle/seq_cls.py.
+# Run cookbook/client/twinkle/reranker.py to train on the prepared reranker.
 
 http_options:
   host: 0.0.0.0

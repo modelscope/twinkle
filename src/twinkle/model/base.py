@@ -5,9 +5,10 @@ import shutil
 from abc import ABC, abstractmethod
 from concurrent.futures import Future, ThreadPoolExecutor
 from itertools import chain
-from typing import TYPE_CHECKING, Any, Callable, Dict, Optional, Protocol, Type, Union
+from typing import TYPE_CHECKING, Any, Callable, Dict, Optional, Protocol, Tuple, Type, Union
 
 from twinkle import Platform, remote_function, torch_util
+from twinkle.utils.framework import Framework
 from twinkle.data_format import InputFeature, ModelOutput
 from twinkle.hub import HubOperation
 from twinkle.loss.base import Loss
@@ -140,38 +141,9 @@ def rotate_checkpoints(output_dir: str, current_checkpoint_dir: str, save_total_
 # Trajectory fields ``TrainableModel._rollout_features`` lifts into loss kwargs on training calls.
 # The names match the loss kwargs exactly; token-level fields are response-framed on both sides.
 _LIFTED_TRAJECTORY_FIELDS = (
-    'rollout_logps', 'sampling_masks', 'advantages', 'returns',
+    'rollout_logps', 'rollout_topk_ids', 'rollout_topk_logps', 'sampling_masks', 'advantages', 'returns',
     'ref_logps', 'teacher_logps', 'old_logps', 'old_values', 'truncated',
 )
-
-
-def _record_rollout_identity(rows) -> None:
-    """Append each handed-over row's rollout ids beside the trainer's own columns, if the probe is on.
-
-    The contract being measured is that the response tokens a rollout GENERATED arrive bit-identical
-    in what the trainer consumes. This is the last seam where both are in scope: the caller next
-    filters to ``InputProcessor.FEATURE_KEYS``, which drops ``response_token_ids`` and the row
-    identity, and the processor then pads/collates, after which a row can no longer be singled out.
-    """
-    import os
-    root = os.environ.get('TWINKLE_ROLLOUT_IDENTITY_PROBE')
-    if not root:
-        return
-    import json
-    os.makedirs(root, exist_ok=True)
-    path = os.path.join(root, f'identity.{os.getpid()}.jsonl')
-
-    def flat(value):
-        return value.tolist() if hasattr(value, 'tolist') else list(value)
-
-    with open(path, 'a', encoding='utf-8') as handle:
-        for row in rows:
-            record = {key: row.get(key) for key in ('episode_id', 'group_key', 'policy_version', 'role')}
-            for key in ('response_token_ids', 'input_ids', 'labels', 'completion_mask', 'response_positions'):
-                value = row.get(key)
-                if value is not None:
-                    record[key] = flat(value)
-            handle.write(json.dumps(record) + '\n')
 
 
 def _freeze_then_activate(named_params,
@@ -244,6 +216,12 @@ class ModelLoaderProtocol(Protocol):
     this Protocol structurally without inheriting it.
     """
 
+    def prepare(self, model_dir: str, *, trust_remote_code: Optional[bool] = None, revision: Optional[str] = None,
+                torch_dtype: Optional['torch.dtype'] = None, attn_implementation: Optional[str] = None) -> Tuple['PretrainedConfig', Any]:
+        """config -> processor as one sequence (``build_config``/``process_config``/``build_processor``/
+        ``process_tokenizer`` under the loader's remote-code module lock)."""
+        ...
+
     def build_config(self, model_dir: str, **kwargs) -> 'PretrainedConfig':
         ...
 
@@ -267,6 +245,18 @@ class ModelLoaderProtocol(Protocol):
 
     def process_model(self, model: 'PreTrainedModel') -> 'PreTrainedModel':
         ...
+
+    def prepare_model_for_training(self, model: 'PreTrainedModel', strategy: Any) -> None:
+        """Optional post-tuning hook, executed on the worker before strategy wrapping."""
+        ...
+
+
+def _collect_lend_headroom(results, device_mesh=None):
+    """The least headroom over the workers; ``None`` when any of them could not measure."""
+    values = [value for value in results if value is not None]
+    if not results or len(values) != len(results):
+        return None
+    return min(values)
 
 
 def _collect_temperatures(results, device_mesh):
@@ -337,22 +327,31 @@ class TrainableModel(ABC):
         return self._async_write_executor
 
     def _join_async_save(self) -> None:
-        # The deferred seal of async saves: the barrier (and marker upload
-        # behind it) can only run here, on the main thread -- never in the tail.
+        # The deferred seal of async saves: the cross-rank exchange (and marker upload behind
+        # it) can only run here, on the main thread -- never in the tail. By now every
+        # lease's files are uploaded (the tail flushed them while training went on), so
+        # the seal is one collective per lease, however long the uploads took.
         leases, self._pending_write_leases = self._pending_write_leases, None
         future = self._async_write_future
+        error = None
         if future is not None:
             self._async_write_future = None
             try:
                 future.result()
-            except BaseException:
+            except BaseException as e:
                 # A failed write must never be sealed: its markers would vouch for files
-                # that never landed. Drop the staged/partial copies, then re-raise.
-                for lease in leases or ():
-                    lease.abort()
-                raise
+                # that never landed. Carried into every seal below, which raises it after
+                # the ranks have exchanged outcomes.
+                error = e
         for lease in leases or ():
-            lease.seal()
+            # Every lease still reaches its seal: a rank that stopped at the first failure
+            # would leave its peers waiting in the next collective.
+            try:
+                lease.seal(error)
+            except BaseException as e:
+                error = error or e
+        if error is not None:
+            raise error
 
     def _defer_lease_seal(self, lease: WriteLease) -> None:
         """Queue an async save's lease for the next join's seal."""
@@ -504,8 +503,12 @@ class TrainableModel(ABC):
         ...
 
     # -- attached readout heads: one lifecycle, backend hooks -----------------------
-    _head_task: Optional[str] = None
-    task_head_slots: Optional[Any] = None  # MultiLora hosts only
+    # Multi-LoRA host defaults. A subclass that overrides __init__ wholesale (ms-swift's
+    # sentence-transformer host) keeps these: it reads as a slot-less host whose tenants
+    # bind no head, instead of hitting AttributeError inside the head-slot machinery.
+    _default_head_task: Optional[str] = None
+    _default_num_labels: Optional[int] = None
+    task_head_slots: Optional[Any] = None
 
     def _head_model_path(self) -> str:
         """Where the decision families' loader replays its build from."""
@@ -609,17 +612,12 @@ class TrainableModel(ABC):
         here. This gives head-less PP stages the same return dict as the head-owning stage
         and checks every rank's validation before any buffer is changed.
         """
-        import torch.distributed as dist
-
         error, values, writes = None, None, []
         try:
             values, writes = self._prepare_task_head_temperatures(adapter_name, update)
         except Exception as exc:
             error = str(exc)
-        states = [(error, values)]
-        if dist.is_available() and dist.is_initialized():
-            states = [None] * dist.get_world_size()
-            dist.all_gather_object(states, (error, values))
+        states = Framework.all_gather_object((error, values), self.device_mesh)
         errors = [message for message, _ in states if message is not None]
         if errors:
             raise ValueError(f'Task-head temperature validation failed: {errors[0]}')
@@ -734,7 +732,6 @@ class TrainableModel(ABC):
         rows = inputs if isinstance(inputs, list) else [inputs]
         if not rows or not isinstance(rows[0], dict) or 'response_token_ids' not in rows[0]:
             return inputs, kwargs
-        _record_rollout_identity(rows)
         if lift:
             from twinkle.utils.torch_utils import values_agree
             kwargs = dict(kwargs)
@@ -951,6 +948,34 @@ class TrainableModel(ABC):
         step cannot start on weights the workers have not finished moving back.
         """
         self.strategy.reload_to_gpu(self.model, self._colocation_optimizer())
+
+    @remote_function(dispatch='all', collect=_collect_lend_headroom, lazy_collect=False, sync=True)
+    def lend_headroom(self, engine_memory_fraction: float) -> Optional[float]:
+        """Headroom for lending this rank's device to a colocated engine, as a fraction of the card.
+
+        Called right after :meth:`offload_to_cpu`: the caching allocator's unused blocks are
+        released (they are free for the borrower, so counting them as used would refuse lends that
+        fit), then the free memory is measured and the engine's reserve -- ``engine_memory_fraction``
+        of the whole card, an engine's ``gpu_memory_utilization`` -- subtracted. A negative value
+        means the engine cannot start here. The answer is the minimum over the model's ranks, so
+        every caller sees the tightest one; ``None`` when the platform reports no free-memory
+        query, i.e. there is no budget to plan with.
+        """
+        import torch.distributed as dist
+
+        from twinkle.model.offload import release_caching_allocator
+
+        release_caching_allocator()
+        memory = Platform.mem_get_info()
+        headroom = None if memory is None else memory[0] / memory[1] - float(engine_memory_fraction)
+        if dist.is_available() and dist.is_initialized():
+            # The platform's object-collective group, as in task_head_temperatures.
+            states = Framework.all_gather_object(headroom, self.device_mesh)
+            known = [state for state in states if state is not None]
+            if len(known) != len(states):
+                return None
+            headroom = min(known)
+        return headroom
 
     def _colocation_optimizer(self) -> Optional['Optimizer']:
         """The default group's optimizer, or None before one exists.

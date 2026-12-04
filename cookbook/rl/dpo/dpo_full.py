@@ -29,27 +29,13 @@ DPO data format (after preprocessing):
 For SimPO/ORPO variants that don't require a reference model,
 set REF_MODEL_GPUS=0 to skip reference model computation.
 
-Environment variables (all optional):
-    USE_MEGATRON      – Use Megatron backend (default: 0, use Transformers)
-    MODEL_ID          – (default: ms://Qwen/Qwen3-4B)
-    DATASET_ID        – (default: ms://hjh0119/shareAI-Llama3-DPO-zh-en-emoji)
-    MODEL_GPUS        – GPUs for policy model                 (default: 4)
-    REF_MODEL_GPUS    – GPUs for reference model              (default: 4, 0 to disable)
-    BATCH_SIZE        – global batch size (preference pairs)  (default: 8)
-    MAX_STEPS         – total optimization steps              (default: 1000)
-    LR                – learning rate                         (default: 1e-5)
-    DPO_BETA          – DPO temperature parameter             (default: 0.1)
-    LOSS_TYPE         – DPO variant (sigmoid/hinge/ipo/simpo/orpo/cpo) (default: sigmoid)
-    SAVE_STEPS        – checkpoint save interval              (default: 100)
-    MAX_LENGTH        – max sequence length                   (default: 2048)
+Edit the configuration below before launching this script.
 """
 
-import os
 from typing import Any, Dict, List
 
 import twinkle
 from twinkle import DeviceGroup, DeviceMesh, get_device_placement, get_logger
-from twinkle.cli import CLI
 from twinkle.data_format import Trajectory
 from twinkle.dataloader import DataLoader
 from twinkle.dataset import Dataset, DatasetMeta
@@ -59,31 +45,33 @@ from twinkle.preprocessor import EmojiDPOProcessor
 from twinkle.processor import InputProcessor
 
 logger = get_logger()
-args = CLI.from_args()
 
 # ── Configuration ─────────────────────────────────────────────────────────────
-USE_MEGATRON = args.model.strategy != 'native_fsdp'
-MODEL_ID = args.model.model_id or 'ms://Qwen/Qwen3-4B'
-DATASET_ID = args.dataset.dataset_id or 'ms://hjh0119/shareAI-Llama3-DPO-zh-en-emoji'
+USE_MEGATRON = False
+POLICY_FSDP_SIZE = 2
+MODEL_ID = 'ms://Qwen/Qwen3-4B'
+DATASET_ID = 'ms://hjh0119/shareAI-Llama3-DPO-zh-en-emoji'
 
-MODEL_GPUS = args.infra.model_gpus or 4
-REF_MODEL_GPUS = args.infra.ref_model_gpus or 4
+MODEL_GPUS = 4
+REF_MODEL_GPUS = 4
 NUM_GPUS = MODEL_GPUS + REF_MODEL_GPUS
 
-BATCH_SIZE = args.training.batch_size or 8
-GRADIENT_ACCUMULATION_STEPS = args.training.gradient_accumulation_steps or 2
-LEARNING_RATE = args.optimizer.learning_rate or 1e-5
-DPO_BETA = args.loss.beta
-SFT_WEIGHT = args.loss.sft_weight
-LOSS_TYPE = args.loss.loss_type
-SAVE_STEPS = args.training.save_steps or 100
-MAX_LENGTH = args.template.max_length
-SYSTEM_PROMPT = args.template.default_system or 'You are a helpful assistant.'
+DEVICE_TYPE = 'GPU'
+TRAIN_SAMPLES = 6000
+BATCH_SIZE = 8
+GRADIENT_ACCUMULATION_STEPS = 2
+LEARNING_RATE = 1e-05
+DPO_BETA = 0.1
+SFT_WEIGHT = 1.0
+LOSS_TYPE = 'sigmoid'
+SAVE_STEPS = 100
+MAX_LENGTH = 2048
+SYSTEM_PROMPT = 'You are a helpful assistant.'
 
 
 def create_dpo_dataset():
     """Create DPO dataset with positive/negative format."""
-    dataset = Dataset(DatasetMeta(DATASET_ID, data_slice=range(6000)))
+    dataset = Dataset(DatasetMeta(DATASET_ID, data_slice=range(TRAIN_SAMPLES)))
     dataset.set_template('Template', model_id=MODEL_ID, max_length=MAX_LENGTH)
     dataset.map(
         EmojiDPOProcessor,
@@ -152,8 +140,8 @@ def create_loss(loss_type: str, beta: float, sft_weight: float = 0.0, reference_
 def main():
     # Set up device groups
     device_groups = [
-        DeviceGroup(name='policy', ranks=list(range(MODEL_GPUS)), device_type='GPU'),
-        DeviceGroup(name='reference', ranks=list(range(MODEL_GPUS, NUM_GPUS)), device_type='GPU'),
+        DeviceGroup(name='policy', ranks=list(range(MODEL_GPUS)), device_type=DEVICE_TYPE),
+        DeviceGroup(name='reference', ranks=list(range(MODEL_GPUS, NUM_GPUS)), device_type=DEVICE_TYPE),
     ]
 
     # Configure device mesh based on backend
@@ -161,13 +149,13 @@ def main():
         # Megatron: dp=2, pp=2 for each model
         from twinkle.model import MegatronModel
         policy_mesh = DeviceMesh.from_sizes(world_size=MODEL_GPUS, dp_size=2, pp_size=2)
-        ref_mesh = DeviceMesh.from_sizes(world_size=REF_MODEL_GPUS, dp_size=4)
+        ref_mesh = DeviceMesh.from_sizes(world_size=REF_MODEL_GPUS, dp_size=REF_MODEL_GPUS)
         ModelClass = MegatronModel
     else:
         # Transformers: fsdp=2, dp=2 for each model
         from twinkle.model import TransformersModel
-        policy_mesh = DeviceMesh.from_sizes(world_size=MODEL_GPUS, fsdp_size=2, dp_size=2)
-        ref_mesh = DeviceMesh.from_sizes(world_size=REF_MODEL_GPUS, dp_size=4)
+        policy_mesh = DeviceMesh.from_sizes(world_size=MODEL_GPUS, fsdp_size=POLICY_FSDP_SIZE, dp_size=MODEL_GPUS // POLICY_FSDP_SIZE)
+        ref_mesh = DeviceMesh.from_sizes(world_size=REF_MODEL_GPUS, dp_size=REF_MODEL_GPUS)
         ModelClass = TransformersModel
 
     twinkle.initialize(mode='ray', nproc_per_node=NUM_GPUS, groups=device_groups)

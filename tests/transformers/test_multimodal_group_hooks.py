@@ -6,6 +6,7 @@ import pytest
 import torch
 from transformers import ProcessorMixin
 
+from twinkle.model.transformers.strategy.base import TransformerStrategyBase
 from twinkle.model.transformers.transformers import TransformersModel
 from twinkle.processor import InputProcessor
 from twinkle.template.qwen3_5_vl import Qwen3_5Template
@@ -50,6 +51,10 @@ def wrapper():
     model = VisionLanguageModel()
     wrapper = object.__new__(TransformersModel)
     torch.nn.Module.__init__(wrapper)
+    # fe9174f3: forward() reads mixed_precision via _compute_precision_autocast; __init__
+    # defaults it, a __new__ shell must carry it. 'no' keeps the fp32 no-autocast behavior
+    # these hook tests had before the autocast lane existed.
+    wrapper.mixed_precision = 'no'
     wrapper.model = model
     wrapper.active_group = 'b'
     wrapper.device_mesh = None
@@ -68,6 +73,7 @@ def wrapper():
         capture_pre_ep_state_if_needed=lambda *args, **kwargs: None,
         wrap_model=lambda model, *optimizers: (model, *optimizers),
         unwrap_model=lambda model: model,
+        readout_forward=TransformerStrategyBase.readout_forward.__get__(wrapper),
     )
     groups = {}
     for name, parameter in zip(('a', 'b'), model.lm_head.parameters()):

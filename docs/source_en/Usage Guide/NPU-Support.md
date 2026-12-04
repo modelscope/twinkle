@@ -1,54 +1,54 @@
-# NPU (Ascend) Quick Start Guide
+# NPU (Ascend) Setup Guide
 
-This document describes how to install and use the Twinkle framework in Huawei Ascend NPU environments.
+This document describes how to install and use the Twinkle framework in a Huawei Ascend NPU environment.
 
-## Environment Requirements
+## Environment requirements
 
-Before getting started, please ensure your system meets the following requirements:
+Before you start, make sure your system meets the following requirements:
 
-| Component                    | Version Requirement        | Description                          |
-|------------------------------|----------------------------|--------------------------------------|
-| Python                       | >= 3.11, < 3.13            | Twinkle framework requirement        |
-| Ascend Firmware Driver (HDK) | Latest version recommended | Hardware driver and firmware         |
-| CANN Toolkit                 | 8.5.1 or higher            | Heterogeneous Computing Architecture |
-| PyTorch                      | 2.7.1                      | Deep learning framework              |
-| torch_npu                    | 2.7.1                      | Ascend PyTorch adapter plugin        |
+| Component | Version requirement | Description |
+|------|---------|------|
+| Python | >= 3.11, < 3.14 | Required by the Twinkle framework |
+| Ascend firmware and driver (HDK) | Latest version recommended | Hardware driver and firmware |
+| CANN toolkit | 8.5.1 or later | Heterogeneous computing architecture |
+| PyTorch | 2.7.1 | Deep learning framework |
+| torch_npu | 2.7.1 | PyTorch adapter plugin for Ascend |
 
-**Important Notes**:
-- torch and torch_npu versions **must be exactly the same** (e.g., both 2.7.1)
-- Python 3.11 is recommended for best compatibility
-- CANN toolkit requires approximately 10GB+ disk space
+**Important**:
+- The torch and torch_npu versions **must match exactly** (for example, both 2.7.1)
+- Python 3.11 is recommended for the best compatibility
+- The CANN toolkit needs about 10GB+ of disk space
 
-## Supported Hardware
+## Supported hardware
 
 Twinkle currently supports the following Ascend NPU devices:
 
 - Ascend 910 series
 - Other compatible Ascend accelerator cards
 
-## Installation Steps
+## Installation steps
 
-### 1. Install NPU Environment (Driver, CANN, torch_npu)
+### 1. Install the NPU environment (driver, CANN, torch_npu)
 
-NPU environment installation includes Ascend driver, CANN toolkit, PyTorch, and torch_npu.
+Installing the NPU environment covers the Ascend driver, the CANN toolkit, PyTorch, and torch_npu.
 
-**📖 Complete Installation Tutorial**: [torch_npu Official Installation Guide](https://gitcode.com/Ascend/pytorch/overview)
+**📖 Full installation tutorial**: [torch_npu official installation guide](https://gitcode.com/Ascend/pytorch/overview)
 
-This documentation includes:
+That document covers:
 - Ascend driver (HDK) installation steps
 - CANN toolkit installation steps
 - PyTorch and torch_npu installation steps
-- Version compatibility instructions
+- Version pairing notes
 
-**Recommended Version Configuration**:
+**Recommended versions**:
 - Python: 3.11
 - PyTorch: 2.7.1
 - torch_npu: 2.7.1
-- CANN: 8.5.1 or higher
+- CANN: 8.5.1 or later
 
 ### 2. Install Twinkle
 
-After NPU environment configuration is complete, install the Twinkle framework from source:
+After the NPU environment is set up, install the Twinkle framework from source:
 
 ```bash
 git clone https://github.com/modelscope/twinkle.git
@@ -56,28 +56,28 @@ cd twinkle
 pip install -e ".[transformers,ray]"
 ```
 
-### 3. Install vLLM and vLLM-Ascend (Optional)
+### 3. Install vLLM and vLLM-Ascend (optional)
 
-If you need to use vLLMSampler for efficient inference, you can install vLLM and vLLM-Ascend.
+If you need vLLMSampler for efficient inference, install vLLM and vLLM-Ascend.
 
-**Installation Steps**:
+**Installation steps**:
 
 ```bash
-# Step 1: Install vLLM
+# Step 1: install vLLM
 pip install vllm==0.14.0
 
-# Step 2: Install vLLM-Ascend
+# Step 2: install vLLM-Ascend
 pip install vllm-ascend==0.14.0rc1
 ```
 
 **Notes**:
-- Install in the above order, ignoring possible dependency conflict warnings
-- Ensure CANN environment is activated before installation: `source /usr/local/Ascend/ascend-toolkit/set_env.sh`
-- Recommended versions are vLLM 0.14.0 and vLLM-Ascend 0.14.0rc1
+- Install in the order above and ignore possible dependency conflict warnings
+- Before you install, make sure the CANN environment is activated: `source /usr/local/Ascend/ascend-toolkit/set_env.sh`
+- The recommended versions are vLLM 0.14.0 and vLLM-Ascend 0.14.0rc1
 
-### 4. Verify Installation
+### 4. Verify the installation
 
-Create test script `verify_npu.py`:
+Create a test script `verify_npu.py`:
 
 ```python
 import torch
@@ -92,58 +92,58 @@ if torch.npu.is_available():
     print(f"Current NPU device: {torch.npu.current_device()}")
     print(f"NPU device name: {torch.npu.get_device_name(0)}")
 
-    # Simple test
+    # simple test
     x = torch.randn(3, 3).npu()
     y = torch.randn(3, 3).npu()
     z = x + y
     print(f"NPU computation test passed: {z.shape}")
 ```
 
-Run verification:
+Run the check:
 
 ```bash
 python verify_npu.py
 ```
 
-If the output shows `NPU available: True` and no errors, installation is successful!
+If the output shows `NPU available: True` and no error is raised, the installation succeeded.
 
-**Note**: Twinkle does not currently provide NPU Docker images. Manual installation is recommended. For containerized deployment, please refer to official images from the Ascend community.
+**Note**: Twinkle does not provide a Docker image for NPU yet, so manual installation is recommended. For containerized deployment, refer to the official images from the Ascend community.
 
-### 5. Install Megatron Backend Dependencies
+### 5. Install the Megatron backend dependencies
 
-**Recommended versions**:
+**Recommended combination**:
 - Megatron-LM: `v0.15.3`
 - MindSpeed: `core_r0.15.3`
-- mcore-bridge: main branch or the version already validated in your Twinkle checkout
+- mcore-bridge: main branch or the version that Twinkle has currently verified
 
 **Installation steps**:
 
 ```bash
-# 1. Clone Megatron-LM and pin the compatible version
+# 1. Get Megatron-LM and switch to the Twinkle-compatible version
 git clone https://github.com/NVIDIA/Megatron-LM.git
 cd Megatron-LM
 git checkout v0.15.3
 cd ..
 
-# 2. Clone and install MindSpeed
+# 2. Get and install MindSpeed
 git clone https://gitcode.com/Ascend/MindSpeed.git
 cd MindSpeed
 git checkout core_r0.15.3
 pip install -e .
 cd ..
 
-# 3. Clone and install mcore-bridge
+# 3. Get and install mcore-bridge
 git clone https://github.com/modelscope/mcore-bridge.git
 cd mcore-bridge
 pip install -e .
 cd ..
 
-# 4. Install Twinkle if needed
+# 4. Install Twinkle (if not installed yet)
 cd twinkle
 pip install -e ".[transformers,ray]"
 ```
 
-**Runtime environment variables**:
+**Environment variables to set before running**:
 
 ```bash
 export PYTHONPATH=$PYTHONPATH:<path/to/Megatron-LM>
@@ -151,185 +151,185 @@ export MEGATRON_LM_PATH=</path/to/Megatron-LM>
 export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
 ```
 
-**Verification**:
+**How to verify**:
 
-First run a minimal import check to make sure the current environment can resolve MindSpeed and Megatron-LM:
+Run a minimal import check first to confirm that the current environment can find MindSpeed / Megatron-LM:
 
 ```bash
-python -c "import mindspeed.megatron_adaptor; from twinkle.model.megatron._mindspeed_runtime import ensure_mindspeed_adaptor_patched; ensure_mindspeed_adaptor_patched(); print('✓ Megatron backend imports are ready')"
+python -c "import mindspeed.megatron_adaptor; from twinkle.model.megatron.utils._mindspeed_runtime import ensure_mindspeed_adaptor_patched; ensure_mindspeed_adaptor_patched(); print('✓ Megatron backend imports are ready')"
 ```
+### 6. Qwen3.5/3.6 FLA and Triton-Ascend version pairing
 
-### 6. Qwen3.5/3.6 FLA and Triton-Ascend Version Compatibility
+**Conditions for enabling FLA**
 
-**FLA Enablement Conditions**
-
-To use FLA (Flash Linear Attention) with Qwen3.5/3.6 on the transformers backend, the following conditions must be met:
+Qwen3.5/3.6 need the following to use FLA (Flash Linear Attention) on the transformers backend:
 
 - Install `triton-ascend`
-- Install `flash-linear-attention` >= 0.5.2 (the fla package ships its own Ascend-backend dispatch via `fla/backends/triton_ascend`, so no MindSpeed or vendor-specific Triton kernel is required)
+- Install `flash-linear-attention` >= 0.5.2 (fla ships its own Ascend backend dispatch `fla/backends/triton_ascend`; no MindSpeed or vendor-specific Triton kernel is needed)
 
 ```bash
 pip install flash-linear-attention>=0.5.2
 ```
 
-Twinkle delegates Qwen3.5 FLA to fla's native operators (`fla.modules.convolution.causal_conv1d` and `fla.ops.gated_delta_rule.chunk_gated_delta_rule`). On NPU, fla's backend dispatch automatically routes to the `triton_ascend` backend.
+Twinkle delegates Qwen3.5 FLA directly to the native fla operators (`fla.modules.convolution.causal_conv1d` and `fla.ops.gated_delta_rule.chunk_gated_delta_rule`). On NPU, the fla backend dispatch routes to the `triton_ascend` backend automatically. This matches what ms-swift does (`swift.model.npu_patch.megatron_gdn.patch_megatron_gdn` replaces the GDN implementation of MegatronAdaptor/MindSpeed with the upstream fla `chunk_gated_delta_rule`).
 
-**Triton-Ascend Version and CANN Compatibility**
+**Triton-Ascend version and CANN pairing**
 
-| triton-ascend | CANN | Additional Dependencies |
+| triton-ascend | CANN | Extra dependency |
 | --- | --- | --- |
-| 3.2.0 | 8.5.x | Do not install `triton` |
-| 3.2.1 | 9.0.0 | `triton` must be installed |
+| 3.2.0 | 8.5.x | No need to install `triton` |
+| 3.2.1 | 9.0.0 | `triton` needs to be installed |
 
-> **Note:** If multiple fla versions are installed (e.g., a stale regular install shadowing the editable install), ensure the fla version with the `triton_ascend` backend (>= 0.5.2) takes precedence. You can verify with:
+> **Note**: If several fla versions are installed in the environment (for example, an old regular install shadows an editable install), make sure the version with the `triton_ascend` backend (>= 0.5.2) is loaded first. Verify with:
 > ```python
-> import fla; print(fla.__file__)  # should point to the 0.5.2+ install
+> import fla; print(fla.__file__)  # should point to a 0.5.2+ install
 > from fla.ops.gated_delta_rule.backends import gdr_registry
-> print([b.backend_type for b in gdr_registry._get_sorted_backends()])  # should include 'triton_ascend'
+> print([b.backend_type for b in gdr_registry._get_sorted_backends()])  # should contain 'triton_ascend'
 > ```
 
-### 7. NPU Patch Environment Variable Configuration
+### 7. NPU patch environment variables
 
-Twinkle enables model-layer patches by default in NPU environments. The following environment variables provide fine-grained control:
+Twinkle enables the model-layer patches on NPU by default. You can control them at a fine granularity with the following environment variables:
 
-| Environment Variable | Description | Default |
+| Environment variable | Description | Default |
 | --- | --- | --- |
-| `TWINKLE_NPU_FLA` | Enable Qwen3.5 Flash Linear Attention; set to `0` to force torch fallback | `1` (enabled) |
-| `TWINKLE_NPU_GATED_RMSNorm_FP32` | Force FP32 computation in Gated RMSNorm forward | `0` (disabled) |
+| `TWINKLE_NPU_FLA` | Enables Qwen3.5 Flash Linear Attention; set to `0` to force the fallback to the torch implementation | `1` (enabled) |
+| `TWINKLE_NPU_GATED_RMSNorm_FP32` | Forces Gated RMSNorm to compute in FP32 | `0` (disabled) |
 
-**Usage examples**:
+**Usage example**:
 
 ```bash
-# Disable FLA only while keeping other fused operators
+# turn off only FLA and keep the other fused operators
 export TWINKLE_NPU_FLA=0
 
-# Force FP32 in Gated RMSNorm
+# force Gated RMSNorm to run in FP32
 export TWINKLE_NPU_GATED_RMSNorm_FP32=1
 ```
 
-## Quick Start
+## Quick start
 
-The repository provides Megatron NPU smoke examples in [`cookbook/megatron/ascend/`](https://github.com/modelscope/twinkle/tree/main/cookbook/megatron/ascend). Run the dense-model example from that directory:
+The repository provides Megatron NPU smoke examples under [`cookbook/megatron/ascend/`](https://github.com/modelscope/twinkle/tree/main/cookbook/megatron/ascend). Go to that directory and run the dense model example:
 
 ```bash
 cd cookbook/megatron/ascend
 bash tp_npu.sh
 ```
 
-The script uses eight NPUs and runs a short LoRA training loop with TP/PP/DP parallelism. Dedicated GRPO and Tinker server configuration examples for NPU are not currently provided.
+The script uses eight NPUs and runs a short LoRA training loop that combines TP/PP/DP parallelism. NPU-specific GRPO and Tinker server configuration examples are not provided yet.
 
-### More Examples
+### More examples
 
 For MoE training smoke examples, see `cookbook/megatron/ascend/tp_moe_npu.py` and `cookbook/megatron/ascend/tp_moe_cp_npu.py`.
 
-## Parallelization Strategies
+## Parallel strategies
 
-Twinkle currently supports the following **verified** parallelization strategies on NPU:
+Twinkle currently supports the following **verified** parallel strategies on NPU:
 
-| Parallel Type | Description | NPU Support | Verification Status |
+| Parallel type | Description | NPU support | Verification status |
 |---------|------|---------|---------|
-| DP (Data Parallel) | Data parallelism | ✅ | No corresponding cookbook example |
-| FSDP (Fully Sharded Data Parallel) | Fully sharded data parallelism | ✅ | No corresponding cookbook example |
-| TP (Tensor Parallel) | Tensor parallelism (Megatron) | ✅ | Verified (see `cookbook/megatron/ascend/tp_npu.py`) |
-| PP (Pipeline Parallel) | Pipeline parallelism (Megatron) | ✅ | Verified (see `cookbook/megatron/ascend/tp_npu.py`) |
-| CP (Context Parallel) | Context parallelism | ✅ | Verified (see `cookbook/megatron/ascend/tp_moe_cp_npu.py`) |
-| EP (Expert Parallel) | Expert parallelism (MoE) | ✅ | Verified (see `cookbook/megatron/ascend/tp_moe_npu.py`) |
+| DP (Data Parallel) | Data parallel | ✅ | No cookbook example yet |
+| FSDP (Fully Sharded Data Parallel) | Fully sharded data parallel | ✅ | No cookbook example yet |
+| TP (Tensor Parallel) | Tensor parallel (Megatron) | ✅ | Verified (see `cookbook/megatron/ascend/tp_npu.py`) |
+| PP (Pipeline Parallel) | Pipeline parallel (Megatron) | ✅ | Verified (see `cookbook/megatron/ascend/tp_npu.py`) |
+| CP (Context Parallel) | Context parallel | ✅ | Verified (see `cookbook/megatron/ascend/tp_moe_cp_npu.py`) |
+| EP (Expert Parallel) | Expert parallel (MoE) | ✅ | Verified (see `cookbook/megatron/ascend/tp_moe_npu.py`) |
 
 **Legend**:
-- ✅ Verified: Has actual running example code
-- 🚧 To be verified: Theoretically supported but no NPU verification example yet
-- ❌ Not supported: Not available in current version
+- ✅ Verified: runnable example code exists
+- 🚧 Pending verification: supported in theory but no NPU verification example yet
+- ❌ Not supported: not available in the current version
 
-### DP + FSDP Example
+### DP + FSDP example
 
-The NPU document currently does not provide a corresponding cookbook code snippet.
+The NPU documentation does not provide a corresponding cookbook code snippet yet.
 
-**Megatron backend note**: Twinkle now provides runnable NPU smoke scripts for the Megatron backend. Please follow the installation section above before running the cookbook examples, and start with `cookbook/megatron/ascend/tp_npu.py` before moving on to `cookbook/megatron/ascend/tp_moe_npu.py` and `cookbook/megatron/ascend/tp_moe_cp_npu.py`.
+**Megatron backend notes**: Twinkle's Megatron NPU path already provides runnable smoke examples; for installation and runtime dependencies, see the "Install the Megatron backend dependencies" section above. The current recommendation is to verify `cookbook/megatron/ascend/tp_npu.py` first, then move step by step to `cookbook/megatron/ascend/tp_moe_npu.py` and `cookbook/megatron/ascend/tp_moe_cp_npu.py`.
 
-## Common Issues
+## FAQ
 
-### 1. torch_npu Version Mismatch
+### 1. torch_npu version mismatch
 
-**Problem**: Version incompatibility warnings or errors after installing torch_npu.
+**Problem**: A version incompatibility warning or error appears after torch_npu is installed.
 
 **Solution**:
-- Ensure torch and torch_npu versions are exactly the same
-- Check if CANN version is compatible with torch_npu
+- Make sure the torch and torch_npu versions match exactly
+- Check that the CANN version is compatible with torch_npu
 
 ```bash
-# Check current versions
+# show the current versions
 python -c "import torch; import torch_npu; print(torch.__version__, torch_npu.__version__)"
 
-# Reinstall matching versions
+# reinstall the matching versions
 pip uninstall torch torch_npu -y
 pip install torch==2.7.1
 pip install torch_npu-2.7.1-cp311-cp311-linux_aarch64.whl
 ```
 
-### 2. CANN Toolkit Version Issue
+### 2. CANN toolkit version issues
 
-**Problem**: CANN version incompatible with torch_npu.
+**Problem**: The CANN version is incompatible with torch_npu.
 
 **Solution**:
-- Refer to [Ascend Community Version Compatibility Table](https://www.hiascend.com/document/detail/zh/CANNCommunityEdition/80RC1alpha002/softwareinstall/instg/atlasdeploy_03_0015.html)
-- Install corresponding CANN toolkit version
+- Refer to the [Ascend community version pairing table](https://www.hiascend.com/document/detail/zh/CANNCommunityEdition/80RC1alpha002/softwareinstall/instg/atlasdeploy_03_0015.html)
+- Install the matching CANN toolkit version
 
-## Feature Support Status
+## Feature support
 
-Feature support matrix based on actual code verification:
+Feature support matrix based on verification against the actual code:
 
-| Feature | GPU | NPU | Verification Example | Description |
+| Feature | GPU | NPU | Verification example | Notes |
 |------|-----|-----|---------|------|
-| SFT + LoRA | ✅ | ✅ | - | No corresponding cookbook example |
-| GRPO | ✅ | ✅ | - | No corresponding cookbook example |
-| DP Parallelism | ✅ | ✅ | - | No corresponding cookbook example |
-| FSDP Parallelism | ✅ | ✅ | - | No corresponding cookbook example |
-| Ray Distributed | ✅ | ✅ | - | No corresponding cookbook example |
-| vLLMSampler | ✅ | ✅ | - | No corresponding cookbook example |
-| Full Fine-tuning | ✅ | ✅ | - | Verified available |
-| QLoRA | ✅ | ❌ | - | Quantization operators not yet supported |
-| DPO | ✅ | 🚧 | - | Theoretically supported, to be verified |
-| Megatron TP/PP | ✅ | 🚧 | - | To be adapted and verified |
+| SFT + LoRA | ✅ | ✅ | - | No cookbook example yet |
+| GRPO | ✅ | ✅ | - | No cookbook example yet |
+| DP parallelism | ✅ | ✅ | - | No cookbook example yet |
+| FSDP parallelism | ✅ | ✅ | - | No cookbook example yet |
+| Ray distributed | ✅ | ✅ | - | No cookbook example yet |
+| vLLMSampler | ✅ | ✅ | - | No cookbook example yet |
+| Full-parameter fine-tuning | ✅ | ✅ | - | Verified usable |
+| QLoRA | ✅ | ❌ | - | Quantization operators not supported yet |
+| DPO | ✅ | 🚧 | - | Supported in theory, pending verification |
+| Megatron TP/PP | ✅ | ✅ | `cookbook/megatron/ascend/tp_npu.py` | Verified (see "Parallel strategies" above) |
 | Flash Attention | ✅ | ⚠️ | - | Some operators not supported |
 
 **Legend**:
-- ✅ **Verified**: Has actual running example, confirmed available
-- 🚧 **To be verified**: Theoretically supported but no NPU environment verification yet
-- ⚠️ **Partial support**: Available but with limitations or performance differences
-- ❌ **Not supported**: Not available in current version
+- ✅ **Verified**: a runnable example exists and is confirmed usable
+- 🚧 **Pending verification**: supported in theory but not verified on an NPU environment yet
+- ⚠️ **Partially supported**: usable with limitations or performance differences
+- ❌ **Not supported**: not available in the current version
 
-**Usage Recommendations**:
-1. Prioritize features marked as "Verified" for guaranteed stability
-2. "To be verified" features can be attempted but may encounter compatibility issues
-3. Refer to corresponding example code when encountering problems
+**Usage advice**:
+1. Prefer features marked "Verified"; their stability is guaranteed
+2. "Pending verification" features can be tried, but you may run into compatibility issues
+3. When you hit a problem, refer to the corresponding example code for configuration
 
-## Example Code
+## Example code
 
-Available NPU smoke examples:
+NPU smoke examples currently available:
 
 - [Dense model: `tp_npu.py`](https://github.com/modelscope/twinkle/blob/main/cookbook/megatron/ascend/tp_npu.py)
 - [MoE model: `tp_moe_npu.py`](https://github.com/modelscope/twinkle/blob/main/cookbook/megatron/ascend/tp_moe_npu.py)
-- [MoE with context parallelism: `tp_moe_cp_npu.py`](https://github.com/modelscope/twinkle/blob/main/cookbook/megatron/ascend/tp_moe_cp_npu.py)
+- [MoE with context parallel: `tp_moe_cp_npu.py`](https://github.com/modelscope/twinkle/blob/main/cookbook/megatron/ascend/tp_moe_cp_npu.py)
 
-## Reference Resources
 
-- [Ascend Community Official Website](https://www.hiascend.com/)
-- [CANN Software Installation Guide](https://www.hiascend.com/document/detail/zh/CANNCommunityEdition/80RC1alpha002/softwareinstall/instg/atlasdeploy_03_0001.html)
+## References
+
+- [Ascend community website](https://www.hiascend.com/)
+- [CANN software installation guide](https://www.hiascend.com/document/detail/zh/CANNCommunityEdition/80RC1alpha002/softwareinstall/instg/atlasdeploy_03_0001.html)
 - [torch_npu GitHub](https://github.com/Ascend/pytorch)
 - [Twinkle GitHub](https://github.com/modelscope/twinkle)
-- [Twinkle Documentation](https://twinkle.readthedocs.io/)
+- [Twinkle documentation](https://twinkle.readthedocs.io/)
 
-## Getting Help
+## Getting help
 
-If you encounter issues during use:
+If you run into problems:
 
-1. **Check Logs**: Set environment variable `ASCEND_GLOBAL_LOG_LEVEL=1` for detailed logs
-2. **Submit Issue**: [Twinkle GitHub Issues](https://github.com/modelscope/twinkle/issues)
-3. **Community Discussion**: [Ascend Community Forum](https://www.hiascend.com/forum)
+1. **Check the logs**: set the environment variable `ASCEND_GLOBAL_LOG_LEVEL=1` for detailed logs
+2. **Open an issue**: [Twinkle GitHub Issues](https://github.com/modelscope/twinkle/issues)
+3. **Community discussion**: [Ascend community forum](https://www.hiascend.com/forum)
 
-## Next Steps
+## Next steps
 
 - 📖 Read [Quick Start](Quick-Start.md) for more training examples
-- 📖 Read [Installation Guide](Installation.md) for other platform installations
-- 🚀 Browse the `cookbook/` directory for complete example code
-- 💡 Check [Twinkle Documentation](https://twinkle.readthedocs.io/) for advanced features
+- 📖 Read the [Installation Guide](Installation.md) for installation on other platforms
+- 🚀 Browse the `cookbook/` directory for the complete example code
+- 💡 Check the [Twinkle documentation](https://twinkle.readthedocs.io/) for advanced features

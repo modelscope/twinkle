@@ -22,6 +22,7 @@ it starts the micro-batch loop.
 from __future__ import annotations
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+from itertools import accumulate
 from typing import Any
 
 from .micro_batch import MicroBatchConfig, _batch_cost, _kk_partition, plan_micro_batches_for_lengths, sequence_length
@@ -144,6 +145,76 @@ class DPBalancePlan:
         raise TypeError(f"cannot reorder a field of type {type(values).__name__}")
 
 
+def _block_rows(group_rows: Sequence[int] | None, total: int, group_size: int) -> list[int]:
+    """The row count of every block that must stay on one rank, in delivery order.
+
+    Without ``group_rows`` every block is ``group_size`` rows; with it the caller states the blocks itself
+    (an episode delivered as several rows makes a prompt group a variable number of rows) and
+    ``group_size`` is not read.
+    """
+    if group_rows is None:
+        if group_size <= 0 or total % group_size:
+            raise ValueError(f"batch size {total} must be a positive multiple of group_size={group_size}")
+        return [group_size] * (total // group_size)
+    rows = [int(count) for count in group_rows]
+    if not rows or min(rows) <= 0:
+        raise ValueError(f"group_rows must be positive row counts, got {rows}")
+    if sum(rows) != total:
+        raise ValueError(f"group_rows covers {sum(rows)} rows for a batch of {total}")
+    return rows
+
+
+def _delivery_ranks(rows: Sequence[int], dp_size: int, rank_rows: int) -> list[list[int]]:
+    """The blocks each rank receives in the delivery order; valid only when every rank boundary falls
+    between blocks."""
+    ranks: list[list[int]] = []
+    block, start = 0, 0
+    for rank in range(dp_size):
+        owned = []
+        while start < (rank + 1) * rank_rows:
+            owned.append(block)
+            start += rows[block]
+            block += 1
+        ranks.append(owned)
+    return ranks
+
+
+def _boundary_aligned(rows: Sequence[int], dp_size: int, rank_rows: int) -> bool:
+    prefixes = set(accumulate(rows, initial=0))
+    return all(rank * rank_rows in prefixes for rank in range(1, dp_size))
+
+
+def _fill_boundaries(
+    group_workloads: Sequence[int], group_rows: Sequence[int], dp_size: int, *, anchor: bool
+) -> list[list[int]] | None:
+    """Assign whole blocks to ranks of equal row count, tightest fit first (heaviest among equal fits).
+
+    ``anchor`` starts every rank with its heaviest fitting block instead, which spreads the heavy
+    blocks over the ranks but can strand a rank where the plain greedy does not.
+    Returns ``None`` when the greedy strands a rank (nothing left fits its remaining rows).
+    """
+    rows = list(group_rows)
+    rank_rows = sum(rows) // dp_size
+    remaining = set(range(len(rows)))
+    ranks: list[list[int]] = []
+    for rank in range(dp_size):
+        budget = rank_rows if rank < dp_size - 1 else sum(rows[block] for block in remaining)
+        chosen: list[int] = []
+        while budget:
+            fitting = [block for block in remaining if rows[block] <= budget]
+            if not fitting:
+                return None
+            if anchor and not chosen:
+                block = max(fitting, key=lambda block: (group_workloads[block], -block))
+            else:
+                block = min(fitting, key=lambda block: (budget - rows[block], -group_workloads[block], block))
+            chosen.append(block)
+            remaining.remove(block)
+            budget -= rows[block]
+        ranks.append(sorted(chosen))
+    return ranks
+
+
 def plan_dp_balance_for_lengths(
     lengths: Sequence[int],
     dp_size: int,
@@ -151,6 +222,7 @@ def plan_dp_balance_for_lengths(
     padding_free: bool,
     micro_batch_config: MicroBatchConfig | None = None,
     group_size: int = 1,
+    group_rows: Sequence[int] | None = None,
     workload_fn: WorkloadFn = estimate_workload,
 ) -> DPBalancePlan:
     """Same as :func:`plan_dp_balance`, for samples given by their sequence lengths."""
@@ -158,34 +230,49 @@ def plan_dp_balance_for_lengths(
     total = len(lengths)
     if dp_size <= 0:
         raise ValueError(f"dp_size must be positive, got {dp_size}")
-    if group_size <= 0 or total % group_size:
-        raise ValueError(f"batch size {total} must be a positive multiple of group_size={group_size}")
-    group_count = total // group_size
+    rows = _block_rows(group_rows, total, group_size)
     identity = list(range(total))
-    if dp_size == 1 or group_count < dp_size:
+    if dp_size == 1 or len(rows) < dp_size:
         return DPBalancePlan(order=identity)
     if total % dp_size:
         # Uneven rank sizes give samples rank-dependent loss weights; see the module docstring.
         return DPBalancePlan(order=identity)
-    if group_size > 1 and group_count % dp_size:
-        raise ValueError(
-            f"keeping groups of {group_size} together needs the group count ({group_count}) "
-            f"to be divisible by dp_size={dp_size}"
-        )
     sample_workloads = [workload_fn(length) for length in lengths]
     if min(sample_workloads) < 0:
         raise ValueError(f"workload_fn must return non-negative values, got {min(sample_workloads)}")
 
-    def members(group: int) -> range:
-        return range(group * group_size, (group + 1) * group_size)
+    starts = list(accumulate(rows, initial=0))
 
-    group_workloads = [sum(sample_workloads[index] for index in members(group)) for group in range(group_count)]
-    group_longest = [max(lengths[index] for index in members(group)) for group in range(group_count)]
-    candidates = {
-        "identity": _contiguous(group_count, dp_size),
-        "karmarkar_karp": _karmarkar_karp(group_workloads, dp_size),
-        "snake": _snake(list(zip(group_longest, group_workloads, strict=True)), dp_size),
-    }
+    def members(block: int) -> range:
+        return range(starts[block], starts[block + 1])
+
+    block_count = len(rows)
+    block_workloads = [sum(sample_workloads[index] for index in members(block)) for block in range(block_count)]
+    block_longest = [max(lengths[index] for index in members(block)) for block in range(block_count)]
+    if len(set(rows)) == 1:
+        # Equal blocks: any whole-block-per-rank split is boundary-aligned, so the workload decides.
+        if block_count % dp_size:
+            if group_rows is None:
+                raise ValueError(
+                    f"keeping groups of {group_size} together needs the group count ({block_count}) "
+                    f"to be divisible by dp_size={dp_size}"
+                )
+            return DPBalancePlan(order=identity)
+        candidates = {
+            "identity": _contiguous(block_count, dp_size),
+            "karmarkar_karp": _karmarkar_karp(block_workloads, dp_size),
+            "snake": _snake(list(zip(block_longest, block_workloads, strict=True)), dp_size),
+        }
+    else:
+        # Variable blocks: a rank boundary has to fall between blocks, which constrains the block order
+        # as much as the workload does, so only orders built block-boundary-aware are candidates.
+        candidates = {}
+        if _boundary_aligned(rows, dp_size, total // dp_size):
+            candidates["identity"] = _delivery_ranks(rows, dp_size, total // dp_size)
+        for name, anchor in (("boundary_fill", True), ("boundary_pack", False)):
+            filled = _fill_boundaries(block_workloads, rows, dp_size, anchor=anchor)
+            if filled is not None and filled not in candidates.values():
+                candidates[name] = filled
 
     estimates: dict[str, tuple[list[int], _RankEstimate]] = {}
     for name, rank_groups in candidates.items():
@@ -226,6 +313,7 @@ def plan_dp_balance(
     padding_free: bool,
     micro_batch_config: MicroBatchConfig | None = None,
     group_size: int = 1,
+    group_rows: Sequence[int] | None = None,
     workload_fn: WorkloadFn = estimate_workload,
 ) -> DPBalancePlan:
     """Plan a DP-balanced order for encoded ``inputs`` that will be dispatched with ``slice_dp``.
@@ -238,6 +326,12 @@ def plan_dp_balance(
     Every rank keeps the sample count ``get_slice`` gives it, and ``group_size`` consecutive samples stay on
     one rank (for example chosen/rejected pairs). Within a rank, samples keep their original relative order.
     A batch whose size is not a multiple of ``dp_size`` keeps its order (see the module docstring).
+
+    Groups of a variable row count (``group_rows``) are supported too: under ``segment_policy='collect'`` an
+    episode arrives as several rows, so a prompt group covers a variable number of rows. The rank boundaries
+    then have to land on group boundaries, which constrains the group ORDER, so such a batch is planned by
+    the greedy :func:`_fill_boundaries` and keeps its delivery order when no ordering keeps whole groups on
+    every rank.
     """
     return plan_dp_balance_for_lengths(
         [sequence_length(model_input) for model_input in inputs],
@@ -245,5 +339,6 @@ def plan_dp_balance(
         padding_free=padding_free,
         micro_batch_config=micro_batch_config,
         group_size=group_size,
+        group_rows=group_rows,
         workload_fn=workload_fn,
     )

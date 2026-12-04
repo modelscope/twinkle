@@ -1,30 +1,30 @@
-# Qwen3.5 Training Best Practices
+# Qwen3.5 training best practices
 
-Using Qwen3.5-4B as an example, this guide demonstrates the core capability of the Twinkle framework: **one component-based code, used from single GPU training to Client-Server mode**.
+This page uses Qwen3.5-4B as an example to demonstrate the core capabilities of the Twinkle framework: **one codebase built from plugins, from single-GPU training to a Client-Server environment**.
 
 ---
 
 ## 1. What is Twinkle
 
-Twinkle is a production-oriented large model training framework. Its core design is straightforward: **training logic is expressed in Python code, and the runtime mode is switched via initialization parameters**.
+Twinkle is a production-oriented LLM training framework. Its core design is easy to understand: **training logic is expressed in Python code, and the run mode is switched through initialization parameters**.
 
 This means:
-- A training script written in the lab can be used to ray and server training by changing a single line
-- Open to customize your training algorithm
-- No need to maintain separate codebases to support different modes like torchrun, Ray, or HTTP
-- Algorithm engineers focus on training logic; the framework handles distributed communication automatically
+- A training script written in the lab can run in multiple modes after a one-line change
+- Fully open algorithm customization
+- No need to maintain several codebases to support different modes such as torchrun, Ray, and HTTP
+- Algorithm engineers focus on writing training logic, and the framework handles distributed communication automatically
 
-Twinkle supports both **Transformers** and **Megatron** backends, as well as **multi-tenant LoRA training** — multiple users share a single base model while each trains their own adapter.
+Twinkle supports both the **Transformers** and **Megatron** backends, as well as **multi-tenant LoRA training**: multiple users share one base model and each trains their own adapter.
 
 ---
 
-## 2. Local Multi-GPU Training
+## 2. Local multi-GPU training
 
-### Overview
+### Scenario
 
-Training on 1–8 local GPUs or NPUs. Twinkle is built on PyTorch native interfaces and supports parallel strategies such as FSDP2 and DDP.
+A training scenario with 1 to 8 local GPUs/NPUs. Twinkle is built on native PyTorch interfaces and supports parallel strategies such as FSDP2 and DDP.
 
-### Full Code
+### Full code
 
 ```python
 from peft import LoraConfig
@@ -37,7 +37,7 @@ from twinkle.dataset import Dataset, DatasetMeta
 from twinkle.model import TransformersModel
 from twinkle.preprocessor import SelfCognitionProcessor
 
-# Build device_mesh: fsdp=4, dp=2, using 8 GPUs in total
+# Build the device_mesh: fsdp=4, dp=2, 8 GPUs in total
 device_mesh = DeviceMesh.from_sizes(fsdp_size=4, dp_size=2)
 # Use torchrun mode
 twinkle.initialize(mode='local', global_device_mesh=device_mesh)
@@ -49,7 +49,7 @@ def eval(model):
     # Validation set: 100 samples
     dataset = Dataset(dataset_meta=DatasetMeta('ms://swift/self-cognition', data_slice=range(100)))
     dataset.set_template('Qwen3_5Template', model_id='ms://Qwen/Qwen3.5-4B')
-    dataset.map(SelfCognitionProcessor('twinkle LLM', 'ModelScope Community'))
+    dataset.map(SelfCognitionProcessor('twinkle大模型', 'ModelScope社区'))
     dataset.encode()
     dataloader = DataLoader(dataset=dataset, batch_size=8)
     for step, batch in tqdm(enumerate(dataloader)):
@@ -62,50 +62,50 @@ def eval(model):
 def train():
     # Training set: 1000 samples
     dataset = Dataset(dataset_meta=DatasetMeta('ms://swift/self-cognition', data_slice=range(1000)))
-    # Set template to prepare encoding
+    # Set the template to prepare encoding
     dataset.set_template('Qwen3_5Template', model_id='ms://Qwen/Qwen3.5-4B')
-    # Preprocess: replace placeholders in self-cognition data
-    dataset.map(SelfCognitionProcessor('twinkle LLM', 'ModelScope Community'))
-    # Encode dataset
+    # Preprocess the data: replace the placeholders in the self-cognition data
+    dataset.map(SelfCognitionProcessor('twinkle大模型', 'ModelScope社区'))
+    # Encode the dataset
     dataset.encode()
-    # Global batch size = 8; each of the 8 GPUs processes 1 sample
+    # Global batch size = 8, so each of the 8 GPUs processes 1 sample
     dataloader = DataLoader(dataset=dataset, batch_size=8)
-    # Load model
+    # Load the model
     model = TransformersModel(model_id='ms://Qwen/Qwen3.5-4B')
     model.model._no_split_modules = {'Qwen3_5DecoderLayer'}
 
     lora_config = LoraConfig(r=8, lora_alpha=32, target_modules='all-linear')
 
-    # Add LoRA adapter named 'default'
-    # Comment this out to switch to full-parameter training
+    # Add a LoRA adapter named 'default'
+    # Comment this line out to switch to full-parameter training
     model.add_adapter_to_model('default', lora_config, gradient_accumulation_steps=2)
-    # Configure optimizer for LoRA
+    # Configure the optimizer for the LoRA adapter
     model.set_optimizer(optimizer_cls='AdamW', lr=1e-4)
-    # Configure learning rate scheduler
+    # Configure the learning rate scheduler
     model.set_lr_scheduler(
         scheduler_cls='CosineWarmupScheduler', num_warmup_steps=5, num_training_steps=len(dataloader))
     logger.info(get_device_placement())
-    # Print training config
+    # Print the training config
     logger.info(model.get_train_configs())
     logger.info(f'Total steps: {len(dataloader)}')
     loss_metric = 99.0
-    # LoRA training: ~8G * 8 GPU memory
-    # Full-parameter training: ~18G * 8 GPU memory
+    # LoRA training: about 8G * 8 of GPU memory
+    # Full-parameter training: about 18G * 8 of GPU memory
     for step, batch in enumerate(dataloader):
-        # Forward + backward pass
+        # Forward + backward
         model.forward_backward(inputs=batch)
         # Gradient clipping + optimizer step
         model.clip_grad_and_step()
         if step % 20 == 0:
-            # Print training metrics
+            # Print the training metric
             metric = model.calculate_metric(is_training=True)
             logger.info(f'Current is step {step} of {len(dataloader)}, metric: {metric}')
         if step > 0 and step % 40 == 0:
-            # Periodic evaluation
+            # Evaluate periodically
             metrics = eval(model)
             logger.info(f'Eval metric: {metrics}')
             metrics['step'] = step
-            # Save best checkpoint
+            # Save the best checkpoint
             if loss_metric > float(metrics['loss']):
                 model.save(f'checkpoint-{step}')
                 loss_metric = float(metrics['loss'])
@@ -116,41 +116,41 @@ if __name__ == '__main__':
     train()
 ```
 
-### Launch Command
+### Launch command
 
 ```bash
 CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 torchrun --nproc_per_node=8 fsdp2.py
 ```
 
-### Key Design Notes
+### Key design notes
 
-**DeviceMesh Parallelism Strategy**
+**DeviceMesh parallel strategy**
 
 ```python
 device_mesh = DeviceMesh.from_sizes(fsdp_size=4, dp_size=2)
 ```
 
-A hybrid parallel strategy with 4-way FSDP sharding + 2-way data parallelism. Qwen3.5-4B weights occupy ~8GB in bf16 precision. In LoRA mode, single-GPU memory usage is around 18GB — 8× A100/H100 handles it comfortably.
+Mixed parallelism with 4-way FSDP sharding + 2-way data parallel. The Qwen3.5-4B weights take about 8GB in bf16. In LoRA mode the per-GPU memory footprint is about 8GB, and about 18GB for full-parameter training. It runs smoothly on 8 A100/H100 GPUs.
 
-**Gradient Accumulation**
+**Gradient accumulation**
 
 ```python
 model.add_adapter_to_model('default', lora_config, gradient_accumulation_steps=2)
 ```
 
-`gradient_accumulation_steps=2` updates parameters every 2 micro-batches, effectively doubling the batch size. Useful when GPU memory is constrained but a larger effective batch is desired.
+`gradient_accumulation_steps=2` updates the parameters once every 2 micro-batches, which is equivalent to doubling the batch size. This is useful when GPU memory is limited but you want a larger batch.
 
-**Algorithm Transparency**
+**Exposed algorithm steps**
 
-All key training steps — forward pass, backward pass, gradient clipping, checkpoint saving — are written directly in the main loop. Developers retain full control over the training process. The underlying distributed communication is handled by Twinkle's infra layer; switching between Ray and torchrun has no impact on the main loop.
+All key training steps (forward, backward, gradient clipping, checkpoint saving) are written directly in the main loop, so developers have full control over the training process. The underlying distributed communication is handled by Twinkle infra, and switching between Ray and torchrun does not affect the main loop.
 
-For complex algorithms, this transparency is especially important.
+For complex algorithms, this matters even more.
 
-### RL Training: Reinforcement Learning with Ray
+### RL training: reinforcement learning in Ray mode
 
-Twinkle supports multiple RL algorithms, including GRPO, RLOO, GSPO, and more. Here we use GRPO (Group Relative Policy Optimization) as an example — the core RL algorithm used in DeepSeek-R1 — to show how RL training works in Ray mode.
+Twinkle supports several RL algorithms, including GRPO, RLOO, and GSPO. This section uses GRPO (Group Relative Policy Optimization), the core RL algorithm used in DeepSeek-R1, as an example to show how to complete RL training in Ray mode.
 
-Unlike PPO, GRPO does not require training a separate value model. Instead, it estimates the advantage function using relative rewards within a sampled group, simplifying the training pipeline and reducing memory overhead. Twinkle's Ray mode is particularly well-suited for RL algorithms that require **model and sampler to run on separate devices**. In the example below, 4 GPUs run model training while another 4 run vLLM sampling, coordinated through a Ray cluster:
+Unlike PPO, GRPO does not need a separately trained value model. It estimates the advantage function from the relative rewards of the samples within a group, which simplifies the training flow and reduces GPU memory overhead. Twinkle's Ray mode is a good fit for RL algorithms of this kind, which need **the model and the sampler deployed separately**. In the example below, we use 4 GPUs for model training and another 4 GPUs for vLLM sampling, with the two coordinated through a Ray cluster:
 
 ```python
 from typing import List, Dict, Any
@@ -202,7 +202,7 @@ def compute_rewards(trajectories: List[Dict[str, Any]]):
     return total_rewards, format_rewards, accuracy_rewards
 
 def main():
-    # Assign model and sampler to separate GPU groups
+    # Put the model and the sampler in different GPU groups
     device_groups = [
         DeviceGroup(name='model', ranks=list(range(MODEL_GPUS)), device_type='GPU'),
         DeviceGroup(name='sampler', ranks=list(range(MODEL_GPUS, NUM_GPUS)), device_type='GPU'),
@@ -215,7 +215,7 @@ def main():
 
     lora_config = LoraConfig(target_modules='all-linear', r=32, lora_alpha=64, lora_dropout=0.05)
 
-    # Model deployed in the 'model' group
+    # Deploy the model on the 'model' group
     model = TransformersModel(model_id=MODEL_ID, device_mesh=model_mesh, remote_group='model')
     model.add_adapter_to_model(ADAPTER_NAME, lora_config, gradient_accumulation_steps=1)
     model.set_optimizer('AdamW', lr=LEARNING_RATE)
@@ -224,7 +224,7 @@ def main():
     model.set_processor(InputProcessor)
     model.set_template('Qwen3_5Template', model_id=MODEL_ID)
 
-    # Sampler deployed in the 'sampler' group
+    # Deploy the sampler on the 'sampler' group
     sampler = vLLMSampler(
         model_id=MODEL_ID,
         engine_args={
@@ -261,11 +261,11 @@ def main():
         metrics.reset()
         global_prompts = batch if isinstance(batch, list) else [batch]
 
-        # Sync weights to sampler
+        # Sync the weights to the sampler
         ckpt_manager.sync_weights(merge_and_sync=True)
         sampler.reset_prefix_cache()
 
-        # Group sampling: sample NUM_GENERATIONS completions per prompt
+        # Group sampling: NUM_GENERATIONS results per prompt
         sample_responses = sampler.sample(
             global_prompts * NUM_GENERATIONS,
             sampling_params,
@@ -292,7 +292,7 @@ def main():
             },
         )
 
-        # GRPO advantage estimation: group-level normalization
+        # GRPO advantage estimation: normalized within the group
         advantages = advantage_fn(total_rewards, num_generations=NUM_GENERATIONS, scale='group').tolist()
 
         # Mini-batch training
@@ -326,39 +326,39 @@ if __name__ == '__main__':
     main()
 ```
 
-Since this runs on a Ray cluster, launching is simply:
+Because this runs on a Ray cluster, launching it only takes:
 
 ```shell
 python train.py
 ```
 
-**Key Design Points for GRPO Training:**
+**Key design points of GRPO training:**
 
-1. **Model-sampler separation**: `DeviceGroup` splits 8 GPUs into two groups. Training and sampling run independently, allowing the sampling pipeline to fully leverage vLLM's high throughput.
+1. **Separate model and sampler**: `DeviceGroup` splits the 8 GPUs into two groups. Training and sampling do not interfere with each other, and the sampling flow can make full use of the high throughput of vLLM
 
-2. **Group sampling strategy**: `global_prompts * NUM_GENERATIONS` produces multiple completions per prompt, enabling advantage estimation via intra-group relative rewards — no separate value model needed.
+2. **Group sampling strategy**: `global_prompts * NUM_GENERATIONS` samples multiple results for each question and estimates the advantage from the relative rewards within the group. No separately trained value model is needed
 
-3. **Weight synchronization**: `ckpt_manager.sync_weights()` syncs the training model weights to vLLM before each sampling step, ensuring the sampler always uses the latest policy.
+3. **Weight sync**: `ckpt_manager.sync_weights()` syncs the training model weights to vLLM before each sampling round, so sampling always uses the latest policy
 
-4. **Algorithm components exposed**: `GRPOAdvantage` and `GRPOLoss` are registered directly on the model and can be swapped for other RL algorithm components without modifying any other code.
+4. **Exposed algorithm components**: `GRPOAdvantage` and `GRPOLoss` are registered directly on the model and can be replaced with other RL algorithm components without changing any other code
 
-The core value of this pattern: the entire RL training loop — sampling, reward computation, advantage estimation, gradient update — is laid out in a visible Python main loop with no hidden magic. Differences between RL algorithms typically amount to swapping a few components.
+The core value of this style is that the whole RL training flow (sampling, reward computation, advantage estimation, gradient update) is laid out in a visible Python main loop, with no hidden magic. The difference between RL algorithms often comes down to swapping a few components.
 
 ---
 
-## 3. Remote Training: Client-Server Architecture
+## 3. Remote training: Client-Server architecture
 
-When compute resources and service consumers are separated — enterprise training platforms, cloud Serverless training services — training capabilities need to be exposed as an API.
+When compute resources and service consumers are separated, for example an in-house training and inference platform or a Serverless training service from a cloud provider, training capability needs to be exposed as an API.
 
-Twinkle supports two client integration modes:
-- **Twinkle Client**: API identical to local training, suitable for scenarios requiring fine-grained control
-- **Tinker Client**: Compatible with the [Tinker](https://github.com/thinking-machines-lab/tinker) ecosystem, with a simpler calling style
+Twinkle supports two client access methods:
+- **Twinkle Client**: identical to the local training API, suited to scenarios that need fine-grained control
+- **Tinker Client**: compatible with the [Tinker](https://github.com/thinking-machines-lab/tinker) ecosystem, with a simpler calling convention
 
-The server maintains a single base model; multiple clients can train their own LoRA adapters in parallel.
+The server keeps only one copy of the base model, and multiple clients can train their own LoRA adapters in parallel.
 
-### 3.1 Twinkle Client: Fine-Grained Control
+### 3.1 Twinkle Client: fine-grained control
 
-Twinkle Client provides an API nearly identical to local training, ideal for scenarios that require fine-grained control over the training process.
+Twinkle Client provides an API that is almost identical to local training, suited to scenarios that need fine-grained control of the training flow.
 
 ```python
 import dotenv
@@ -368,7 +368,7 @@ from peft import LoraConfig
 
 from twinkle import get_logger
 from twinkle.dataset import DatasetMeta
-from twinkle import init_twinkle_client
+from twinkle_client import init_twinkle_client
 from twinkle_client.dataloader import DataLoader
 from twinkle_client.dataset import Dataset
 from twinkle_client.model import MultiLoraTransformersModel
@@ -386,19 +386,19 @@ for run in runs:
     checkpoints = client.list_checkpoints(run.training_run_id)
     for checkpoint in checkpoints:
         logger.info(checkpoint.model_dump_json(indent=2))
-        # Uncomment to resume from a specific checkpoint:
+        # To resume training, uncomment the line below
         # resume_path = checkpoint.twinkle_path
 
 
 def train():
-    # Prepare dataset
+    # Prepare the dataset
     dataset = Dataset(dataset_meta=DatasetMeta('ms://swift/self-cognition', data_slice=range(500)))
     dataset.set_template('Qwen3_5Template', model_id='ms://Qwen/Qwen3.5-4B', max_length=512)
-    dataset.map('SelfCognitionProcessor', init_args={'model_name': 'twinkle model', 'model_author': 'ModelScope Community'})
+    dataset.map('SelfCognitionProcessor', init_args={'model_name': 'twinkle模型', 'model_author': 'ModelScope社区'})
     dataset.encode(batched=True)
     dataloader = DataLoader(dataset=dataset, batch_size=4)
 
-    # Configure model
+    # Configure the model
     model = MultiLoraTransformersModel(model_id='ms://Qwen/Qwen3.5-4B')
 
     lora_config = LoraConfig(target_modules='all-linear')
@@ -409,7 +409,7 @@ def train():
     model.set_optimizer('AdamW', lr=1e-4)
     model.set_lr_scheduler('LinearLR')
 
-    # Resume from checkpoint if available
+    # Resume training (if a checkpoint exists)
     if resume_path:
         logger.info(f'Resuming training from {resume_path}')
         model.load(resume_path, load_optimizer=True)
@@ -430,7 +430,7 @@ def train():
             model.zero_grad()
             model.lr_step()
 
-        # Save checkpoint
+        # Save a checkpoint
         twinkle_path = model.save(name=f'twinkle-epoch-{epoch}', save_optimizer=True)
         logger.info(f'Saved checkpoint: {twinkle_path}')
 
@@ -439,46 +439,46 @@ if __name__ == '__main__':
     train()
 ```
 
-**Twinkle Client highlights:**
+**Features of Twinkle Client:**
 
-- API identical to local training — no additional learning curve
-- Supports checkpoint management and resume from checkpoint
-- Dynamically swap LoRA adapters, loss functions, and optimizer components
+- The API is identical to local training, with no extra learning cost
+- Supports resuming from a checkpoint and checkpoint management
+- Components such as LoRA adapters, loss functions, and optimizers can be switched dynamically
 
-### 3.2 Tinker Client: Simple and Ready to Use
+### 3.2 Tinker Client: simple and ready to use
 
-Tinker is a lightweight training API. Twinkle provides full support for the Tinker client — a few lines of code is all it takes to start training. Existing Tinker-based projects can be migrated directly to a Twinkle server.
+Tinker is a lightweight training API. Twinkle fully supports the Tinker client, and a few lines of code are enough to start training. Projects that already have Tinker code can migrate directly to the Twinkle server.
 
 ```python
 import os
 from tinker import types
 from tqdm import tqdm
 
-from twinkle import init_tinker_client
+from twinkle_client import init_tinker_client
 from twinkle.dataloader import DataLoader
 from twinkle.dataset import Dataset, DatasetMeta
 from twinkle.preprocessor import SelfCognitionProcessor
-from twinkle.server.model.tinker_datum import input_feature_to_datum
+from twinkle_client.utils.tinker_datum import input_feature_to_datum
 
-# Initialize Tinker client (must be called before importing ServiceClient)
+# Initialize the Tinker client (must run before importing ServiceClient)
 init_tinker_client()
 
 from tinker import ServiceClient
 
-# Base model (currently deployed in the ModelScope official environment)
+# Base model (the model currently deployed in the official ModelScope environment)
 base_model = 'Qwen/Qwen3.8-27B'
 base_url = 'https://www.modelscope.cn/twinkle'
 
 
 def train():
-    # Prepare dataset
+    # Prepare the dataset
     dataset = Dataset(dataset_meta=DatasetMeta('ms://swift/self-cognition', data_slice=range(500)))
     dataset.set_template('Qwen3_5Template', model_id=f'ms://{base_model}', max_length=256)
-    dataset.map(SelfCognitionProcessor('Twinkle Model', 'ModelScope Team'), load_from_cache_file=False)
+    dataset.map(SelfCognitionProcessor('Twinkle模型', 'ModelScope团队'), load_from_cache_file=False)
     dataset.encode(batched=True, load_from_cache_file=False)
     dataloader = DataLoader(dataset=dataset, batch_size=8)
 
-    # Initialize training client
+    # Initialize the training client
     service_client = ServiceClient(
         base_url=base_url,
         api_key=os.environ.get('MODELSCOPE_TOKEN')
@@ -489,7 +489,7 @@ def train():
     for epoch in range(3):
         print(f'Epoch {epoch}')
         for step, batch in tqdm(enumerate(dataloader)):
-            # Convert input format
+            # Convert the input format
             input_datum = [input_feature_to_datum(input_feature) for input_feature in batch]
 
             # Remote forward + backward
@@ -497,12 +497,12 @@ def train():
             # Remote optimizer step
             optim_future = training_client.optim_step(types.AdamParams(learning_rate=1e-4))
 
-            # Wait for results
+            # Wait for the results
             fwdbwd_result = fwdbwd_future.result()
             optim_result = optim_future.result()
             print(f'Training Metrics: {optim_result}')
 
-        # Save checkpoint
+        # Save a checkpoint
         save_future = training_client.save_state(f'twinkle-lora-{epoch}')
         save_result = save_future.result()
         print(f'Saved checkpoint to {save_result.path}')
@@ -512,50 +512,50 @@ if __name__ == '__main__':
     train()
 ```
 
-**Tinker Client highlights:**
+**Features of Tinker Client:**
 
-- Minimal API surface, easy to get started
-- Fully compatible with the Tinker ecosystem — existing code migrates seamlessly
-- Supports ModelScope's official training environment (see below)
+- Minimal calling convention, good for getting started quickly
+- Fully compatible with the Tinker ecosystem, so existing code can migrate as is
+- Supports the official ModelScope training environment (see below)
 
-### 3.3 ModelScope Official Training Environment
+### 3.3 Official ModelScope training environment
 
-Alongside the open-source release of Twinkle, ModelScope provides a hosted model training service (Training as a Service, TaaS) powered by its own compute infrastructure. Developers can access Twinkle's training capabilities for free via API, without provisioning any GPUs.
+Along with open-sourcing the Twinkle framework, the ModelScope community provides a hosted model training service (Training as a Service) on its own compute infrastructure. Developers do not need to prepare GPU resources; they can try Twinkle's training capability for free through API calls.
 
-**How to use:**
+**How to use it:**
 
-1. Register a ModelScope account at [modelscope.cn](https://www.modelscope.cn/)
-2. Obtain your API Key on the [Token Management page](https://www.modelscope.cn/my/access/token)
-3. Use the Tinker Client code above with the following endpoint:
+1. Register a ModelScope account: [modelscope.cn](https://www.modelscope.cn/)
+2. Get an API Key from the [Token management page](https://www.modelscope.cn/my/access/token)
+3. Use the Tinker Client code above and change the endpoint:
 
 ```python
 base_url = 'https://www.modelscope.cn/twinkle'
-base_model = 'Qwen/Qwen3.8-27B'  # Model currently deployed in the official environment
+base_model = 'Qwen/Qwen3.8-27B'  # the model currently deployed in the official environment
 ```
 
 ---
 
-## 4. Choosing the Right Training Mode
+## 4. How to choose the right training method
 
-| Scenario | Recommended Approach | Key Advantage |
-|----------|----------------------|---------------|
-| Local experimentation | Single GPU / torchrun | Code-as-config, high debugging efficiency |
+| Scenario | Recommended solution | Core advantage |
+|------|----------|----------|
+| Local experimentation and debugging | Single GPU / torchrun | Code is configuration, high debugging efficiency |
 | Large-scale distributed training | torchrun + FSDP2 / Ray | Native parallel performance, production-ready |
-| Enterprise training platform | Twinkle Client + self-hosted server | Multi-tenant isolation, fine-grained control |
-| Rapid prototyping | Tinker Client + ModelScope TaaS | Zero resource setup, instant access |
-| Existing Tinker codebase | Tinker Client | Seamless migration, ecosystem compatibility |
+| In-house training and inference platform | Twinkle Client + self-hosted server | Multi-tenant isolation, fine-grained control |
+| Quick validation of an idea | Tinker Client + official ModelScope environment | No resource preparation, ready to use out of the box |
+| Existing Tinker ecosystem | Tinker Client | Migrates as is, ecosystem-compatible |
 
-**Recommendations:**
+**Selection advice:**
 
-- If you are an algorithm researcher who frequently iterates on the training pipeline, start with torchrun mode and consider moving to a service-based setup once experiments are validated.
-- If you are a platform engineer building an internal training service, deploy Twinkle Server and offer both Twinkle Client and Tinker Client based on your users' preferences.
-- If you just want to try Twinkle quickly, use the ModelScope official environment — get your first training run done in 5 minutes.
+- If you are an algorithm researcher who adjusts the training flow frequently, start with torchrun mode and consider serving it only after validation is done
+- If you are a platform developer who needs to provide training services inside an enterprise, deploy Twinkle Server and offer both Twinkle Client and Tinker Client access methods depending on user habits
+- If you just want to try Twinkle's capabilities quickly, use the official ModelScope environment directly and get your first training task running in 5 minutes
 
-Twinkle's design philosophy is **to give you the building blocks, not make the decisions for you**. Whether you need maximum performance at scale or maximum convenience via API, there's a solution that fits.
+Twinkle's design philosophy is **not to make decisions for you, but to give you enough room to choose**. Whether it is large-scale training that pursues maximum performance or API calls that pursue maximum convenience, you can find a suitable solution.
 
 
-## Colocated vLLM full-weight publication
+## Full-weight publishing to vLLM in same-device deployments
 
-On CUDA and Ascend NPU, colocated full-weight synchronization pairs each vLLM worker with a training worker by physical device UUID. With device IPC, the receiver finishes loading bucket views and synchronizes device reads before acknowledging reuse of the bucket. Device tensors larger than the transfer bucket can be mapped directly through IPC; CPU initial weights still stage through the device bucket. When the NPU runtime does not support device IPC, the same per-worker pairing uses shared-memory buckets instead. LoRA accumulation and the non-colocated transport keep their existing ownership rules.
+In same-device deployments on CUDA and Ascend NPU, full-weight sync pairs each vLLM worker with a training worker by physical device UUID. When device IPC is used, the receiver loads weights from the transport bucket's view and marks the bucket as reusable only after the device read completes. Device tensors larger than the bucket size can be mapped directly through IPC; CPU-side initial weights are still copied to the device bucket first. When the NPU runtime does not support device IPC, workers are still paired one by one in the same way, and the transfer falls back to shared-memory buckets. LoRA accumulation loading and cross-device transfers keep their existing tensor ownership rules.
 
-`offload_to_cpu(offload_model=False, offload_optimizer=False)` releases allocator caches without moving parameters. Its optional `gc_min_free_fraction` allows a colocated caller to specify the required free-memory fraction: young cycles are collected each call, while a full collection runs on the first call, every 16 calls, or whenever free CUDA memory is below the reservation. Omitting this argument retains full collection on every call.
+`offload_to_cpu(offload_model=False, offload_optimizer=False)` only frees the caching allocator; it does not move parameters. The optional `gc_min_free_fraction` lets same-device callers specify the fraction of free GPU memory to keep: each call collects young-generation cyclic references, and a full collection runs on the first call, every 16 calls, and whenever free CUDA memory falls below the reserved fraction. If the argument is not passed, a full collection still runs on every call.

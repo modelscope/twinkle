@@ -2,12 +2,12 @@
 """Single-turn GSM8K GRPO with sampling and training overlapped by StreamingDriver."""
 
 import os
-import uuid
 
 import dotenv
 from peft import LoraConfig
 
-from twinkle import get_logger, init_twinkle_client
+from twinkle import get_logger
+from twinkle_client import init_twinkle_client
 from twinkle.advantage import GRPOAdvantage
 from twinkle.data_format import SamplingParams
 from twinkle.dataloader import DataLoader
@@ -57,7 +57,7 @@ def train():
         rollout = resources.own_rollout(MultiTurnRollout(
             sampler=sampler, template=template, max_turns=1, max_trajectory_tokens=2048,
             sampling_params=SamplingParams(max_tokens=512, num_samples=1, logprobs=1, temperature=1.0, top_p=1.0)))
-        checkpoints = ClientCheckpointManager(model, sampler, name_prefix=f'gsm8k-{uuid.uuid4().hex[:12]}')
+        checkpoints = ClientCheckpointManager(model, sampler)
         checkpoints.sync_weights()
 
         # The driver generates and scores complete groups while the client trains on the previous batch.

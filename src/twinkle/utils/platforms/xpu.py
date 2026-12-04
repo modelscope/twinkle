@@ -117,8 +117,15 @@ class XPU(GPU):
 
     @staticmethod
     def get_vllm_device_uuid(device_id: int = 0) -> str:
-        from vllm.platforms import current_platform
         try:
+            from vllm.platforms import current_platform
+        except ImportError:
+            # A SGLang-only deployment has no vllm; treat it like a vllm that does not
+            # implement get_device_uuid so the xpu-smi fallback chain below still runs.
+            current_platform = None
+        try:
+            if current_platform is None:
+                raise NotImplementedError
             return current_platform.get_device_uuid(device_id)
         except NotImplementedError:
             bus_id = _get_xpu_bus_id_from_xpu_smi(device_id)

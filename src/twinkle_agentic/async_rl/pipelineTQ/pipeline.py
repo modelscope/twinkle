@@ -116,7 +116,7 @@ class AsyncMultiLoraGRPOPipeline:
                 gpus_per_worker=sampler_tp,
             ),
         ]
-        twinkle.initialize(mode='ray', nproc_per_node=total_gpus, groups=device_groups, lazy_collect=False)
+        twinkle.initialize(mode='ray', groups=device_groups, lazy_collect=False)
         tq.init(
             OmegaConf.create(
                 {

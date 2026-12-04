@@ -4,7 +4,7 @@
 These models are the *declared* type of the ``inputs`` request field, so FastAPI
 validates a batch during body parsing -- before the handler runs, before a future
 record exists, and before anything reaches a GPU. The seam that hands data to the
-backend (``twinkle.server.lifecycle.submit.to_backend_inputs``) therefore only
+backend (``twinkle_server.lifecycle.submit.to_backend_inputs``) therefore only
 exports an already-valid object; it is not the first place a malformed batch is
 noticed.
 
@@ -132,7 +132,12 @@ class WireInputFeature(_WireConversation):
     position_ids: Ints1to3 | None = None
     # Exactly ``[seq_len, num_layers, topk]``.
     routed_experts: Ints3 | None = None
-    length: StrictInt | None = None
+    # Mirrors input_ids' dimensionality: a multi-document row (reranker training folds one encoded
+    # entry per positive/negative) carries one length per document, exactly as Ints1to2 carries 2-D ids.
+    length: StrictInt | list[StrictInt] | None = None
+
+    # Some training templates use images for encoded tensors. Raw trajectories still use media references.
+    images: MediaList | Numbers1to4 | None = None
 
     # VLM tensors: float values are normal here, so no strict-int leaves.
     pixel_values: Numbers1to4 | None = None

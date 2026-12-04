@@ -1,11 +1,14 @@
 import threading
 from contextlib import nullcontext
-from typing import Any, ContextManager, Dict, List, Optional, Union
+from typing import TYPE_CHECKING, Any, ContextManager, Dict, List, Optional, Union
 
 from twinkle.data_format import Trajectory
 from twinkle.data_format.message import Message
 from twinkle.data_format.sampling import SamplingParams
 from .base import API
+
+if TYPE_CHECKING:
+    from openai.types.chat import ChatCompletion
 
 
 class OpenAI(API):
@@ -74,11 +77,23 @@ class OpenAI(API):
         sampling_params: SamplingParams,
         **kwargs,
     ) -> Union[Message, List[Message]]:
-        request = self._build_request(trajectory, sampling_params, kwargs)
-        with self._slots:
-            response = self._client.chat.completions.create(**request)
+        response = self._create_completion(trajectory, sampling_params, kwargs)
         messages = [self._choice_to_message(c) for c in response.choices]
         return messages[0] if sampling_params.num_samples == 1 else messages
+
+    @property
+    def _base_url(self) -> str:
+        return str(self._client.base_url)
+
+    def _create_completion(
+        self,
+        trajectory: Trajectory,
+        sampling_params: SamplingParams,
+        overrides: dict[str, Any],
+    ) -> 'ChatCompletion':
+        request = self._build_request(trajectory, sampling_params, overrides)
+        with self._slots:
+            return self._client.chat.completions.create(**request)
 
     def _build_request(
         self,

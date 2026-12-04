@@ -326,241 +326,256 @@ class TwinkleWorkerExtension:
         socket = None
         zmq_timeout_s = get_timeout_s_from_env('TWINKLE_VLLM_IPC_TIMEOUT_S', 300)
         endpoint = zmq_handle or self._get_zmq_handle()
-        if is_driver:
-            if not hasattr(self, '_zmq_ctx') or self._zmq_ctx is None:
-                self._zmq_ctx = zmq.Context()
-            socket = self._zmq_ctx.socket(zmq.REP)
-            configure_zmq_socket(socket, timeout_ms=zmq_timeout_s * 1000, linger=0)
-            socket.connect(endpoint)
-
-        # ── Step 2: Receive and broadcast IPC/SHM handle ──
-        buffer, shm = None, None
-
-        if not use_shm:
-            # Register the platform's tensor reducer before recv_pyobj() unpickles
-            # its callable (e.g. torch_npu registers the NPU reducer).
-            Platform.get_platform().ensure_ipc_reducer()
-
-        if is_driver:
-            try:
-                comm_metadata = recv_auth_pyobj(socket, auth_key)
-            except zmq.error.Again as e:
-                raise RuntimeError(f'IPC timeout ({zmq_timeout_s}s) waiting handle on {endpoint}') from e
-        else:
-            comm_metadata = None
-
-        if tp_size > 1:
-            comm_metadata = _broadcast_obj(comm_metadata)
-
-        if isinstance(comm_metadata, dict) and comm_metadata.get('empty') is True:
+        try:
             if is_driver:
-                socket.send(b'')
-                socket.close()
-            return
+                if not hasattr(self, '_zmq_ctx') or self._zmq_ctx is None:
+                    self._zmq_ctx = zmq.Context()
+                socket = self._zmq_ctx.socket(zmq.REP)
+                configure_zmq_socket(socket, timeout_ms=zmq_timeout_s * 1000, linger=0)
+                socket.connect(endpoint)
 
-        if not use_shm:
-            handle = comm_metadata
-            # All TP ranks rebuild the IPC buffer from the same handle.
-            # Device IPC allows any process on the same node to map the memory.
-            # Reuse a cached buffer across syncs when the sender reuses the
-            # same IPC handle: this avoids creating a fresh device IPC mapping
-            # per sync, which the driver releases lazily and is the root
-            # cause of the apparent GPU memory growth under frequent syncs.
-            handle_signature = _ipc_handle_signature(handle)
-            cached_buffer = getattr(self, '_twinkle_ipc_buffer', None)
-            cached_signature = getattr(self, '_twinkle_ipc_handle_signature', None)
-            if cached_buffer is not None and cached_signature == handle_signature:
-                buffer = cached_buffer
-            else:
-                # Drop the previous mapping before creating a new one so the
-                # driver can reclaim the old shared memory region.
-                if cached_buffer is not None:
-                    self._twinkle_ipc_buffer = None
-                    self._twinkle_ipc_handle_signature = None
-                    del cached_buffer
-                    gc.collect()
-                    Torch.ipc_collect()
-                buffer = _rebuild_ipc(handle, self.device.index)
-                self._twinkle_ipc_buffer = buffer
-                self._twinkle_ipc_handle_signature = handle_signature
-        else:
-            from multiprocessing import shared_memory
-            buffer, shm = _rebuild_shared_memory(
-                comm_metadata['name'],
-                comm_metadata['size'],
-            )
+            # ── Step 2: Receive and broadcast IPC/SHM handle ──
+            buffer, shm = None, None
 
-        if is_driver:
-            socket.send(b'')  # Ready
+            if not use_shm:
+                # Register the platform's tensor reducer before recv_pyobj() unpickles
+                # its callable (e.g. torch_npu registers the NPU reducer).
+                Platform.get_platform().ensure_ipc_reducer()
 
-        # ── Step 3: Receive and process weight buckets ──
-        partial_tensors: dict = {}
-        lora_bucket_accum: list[tuple[str, torch.Tensor]] = []
-        lora_mode = bool(peft_config and base_sync_done)
-        while True:
-            # Only the driver receives bucket metadata from VLLMEngine.
             if is_driver:
                 try:
-                    metadata = recv_auth_pyobj(socket, auth_key)
+                    comm_metadata = recv_auth_pyobj(socket, auth_key)
                 except zmq.error.Again as e:
-                    raise RuntimeError(f'IPC timeout ({zmq_timeout_s}s) waiting bucket metadata on {endpoint}') from e
+                    raise RuntimeError(f'IPC timeout ({zmq_timeout_s}s) waiting handle on {endpoint}') from e
             else:
-                metadata = None
+                comm_metadata = None
 
             if tp_size > 1:
-                metadata = _broadcast_obj(metadata)
+                comm_metadata = _broadcast_obj(comm_metadata)
 
-            weights = []
-            bucket_meta = metadata.get('bucket_meta', [])
-            if isinstance(bucket_meta, dict):
-                entries = list(bucket_meta.values())
+            if isinstance(comm_metadata, dict) and comm_metadata.get('empty') is True:
+                if is_driver:
+                    socket.send(b'')
+                    socket.close()
+                return
+
+            if not use_shm:
+                handle = comm_metadata
+                # All TP ranks rebuild the IPC buffer from the same handle.
+                # Device IPC allows any process on the same node to map the memory.
+                # Reuse a cached buffer across syncs when the sender reuses the
+                # same IPC handle: this avoids creating a fresh device IPC mapping
+                # per sync, which the driver releases lazily and is the root
+                # cause of the apparent GPU memory growth under frequent syncs.
+                handle_signature = _ipc_handle_signature(handle)
+                cached_buffer = getattr(self, '_twinkle_ipc_buffer', None)
+                cached_signature = getattr(self, '_twinkle_ipc_handle_signature', None)
+                if cached_buffer is not None and cached_signature == handle_signature:
+                    buffer = cached_buffer
+                else:
+                    # Drop the previous mapping before creating a new one so the
+                    # driver can reclaim the old shared memory region.
+                    if cached_buffer is not None:
+                        self._twinkle_ipc_buffer = None
+                        self._twinkle_ipc_handle_signature = None
+                        del cached_buffer
+                        gc.collect()
+                        Torch.ipc_collect()
+                    buffer = _rebuild_ipc(handle, self.device.index)
+                    self._twinkle_ipc_buffer = buffer
+                    self._twinkle_ipc_handle_signature = handle_signature
             else:
-                entries = list(bucket_meta)
+                from multiprocessing import shared_memory
+                buffer, shm = _rebuild_shared_memory(
+                    comm_metadata['name'],
+                    comm_metadata['size'],
+                )
 
-            # Drop old slice refs before creating new views into shared memory.
+            if is_driver:
+                socket.send(b'')  # Ready
+
+            # ── Step 3: Receive and process weight buckets ──
+            partial_tensors: dict = {}
+            lora_bucket_accum: list[tuple[str, torch.Tensor]] = []
+            lora_mode = bool(peft_config and base_sync_done)
+            while True:
+                # Only the driver receives bucket metadata from VLLMEngine.
+                if is_driver:
+                    try:
+                        metadata = recv_auth_pyobj(socket, auth_key)
+                    except zmq.error.Again as e:
+                        raise RuntimeError(
+                            f'IPC timeout ({zmq_timeout_s}s) waiting bucket metadata on {endpoint}') from e
+                else:
+                    metadata = None
+
+                if tp_size > 1:
+                    metadata = _broadcast_obj(metadata)
+
+                weights = []
+                bucket_meta = metadata.get('bucket_meta', [])
+                if isinstance(bucket_meta, dict):
+                    entries = list(bucket_meta.values())
+                else:
+                    entries = list(bucket_meta)
+
+                # Drop old slice refs before creating new views into shared memory.
+                raw_u8 = None
+                cpu_u8 = None
+                tensor = None
+                assembled = None
+                state = None
+                for meta in entries:
+                    name = meta['name']
+                    dtype = meta['dtype']
+                    shape = meta['shape']
+                    shape = shape if isinstance(shape, torch.Size) else torch.Size(shape)
+                    if meta.get('handle') is not None:
+                        tensor = _rebuild_ipc(meta['handle'], self.device.index)
+                        if getattr(self, '_moe_reload_active', False):
+                            # Layerwise loaders may retain this tensor across buckets.
+                            tensor = tensor.clone()
+                        weights.append((name, tensor))
+                        continue
+                    offset = int(meta['offset'])
+                    full_size = int(dtype.itemsize * shape.numel())
+                    nbytes = int(meta.get('nbytes', full_size))
+                    chunk_offset = int(meta.get('chunk_offset', 0))
+                    total_nbytes = int(meta.get('total_nbytes', full_size))
+
+                    raw_u8 = buffer[offset:offset + nbytes]
+
+                    if nbytes == total_nbytes and chunk_offset == 0:
+                        if use_shm:
+                            cpu_u8 = raw_u8.clone()
+                            tensor = cpu_u8.view(dtype=dtype).view(shape)
+                        else:
+                            tensor = raw_u8.view(dtype=dtype).view(shape)
+                            if not borrow_bucket:
+                                try:
+                                    tensor = tensor.clone()
+                                except torch.OutOfMemoryError:
+                                    logger.warning(f'cloning received weight {name!r} ({full_size} bytes) '
+                                                   'ran out of device memory; staging it on the CPU instead, '
+                                                   'which makes this sync slower.')
+                                    tensor = tensor.to('cpu', copy=True)
+                        weights.append((name, tensor))
+                        continue
+
+                    state = partial_tensors.get(name)
+                    if state is None:
+                        # Colocated low-headroom sync: the full-tensor assembly buffer can exceed the
+                        # free GPU memory left after the trainer + engine weights (defect117). Fall back
+                        # to CPU so the receive completes instead of crashing the EngineCore; the bucket
+                        # copy_ below already crosses devices, and _load_weights stages onto the target.
+                        try:
+                            assembly = torch.empty(total_nbytes, dtype=torch.uint8, device=buffer.device)
+                        except torch.OutOfMemoryError:
+                            logger.warning(f'the {total_nbytes}-byte assembly buffer for received weight {name!r} '
+                                           'does not fit in free device memory; assembling it on the CPU instead, '
+                                           'which makes this sync slower.')
+                            assembly = torch.empty(total_nbytes, dtype=torch.uint8, device='cpu')
+                        state = {
+                            'buffer': assembly,
+                            'dtype': dtype,
+                            'shape': shape,
+                            'total': total_nbytes,
+                            'received': 0,
+                        }
+                        partial_tensors[name] = state
+                    else:
+                        if state['total'] != total_nbytes or state['dtype'] != dtype or state['shape'] != shape:
+                            raise RuntimeError(
+                                f'Inconsistent chunk metadata for {name}: '
+                                f'expected(total={state["total"]}, dtype={state["dtype"]}, shape={state["shape"]}), '
+                                f'got(total={total_nbytes}, dtype={dtype}, shape={shape})')
+
+                    if nbytes > 0:
+                        state['buffer'][chunk_offset:chunk_offset + nbytes].copy_(raw_u8)
+                    state['received'] += nbytes
+
+                    if state['received'] > state['total']:
+                        raise RuntimeError(
+                            f'Chunk overrun for {name}: received={state["received"]}, total={state["total"]}')
+
+                    if state['received'] == state['total']:
+                        assembled = state['buffer'].view(dtype=state['dtype']).view(state['shape'])
+                        if use_shm:
+                            tensor = assembled
+                        elif borrow_bucket:
+                            tensor = assembled
+                        else:
+                            try:
+                                tensor = assembled.clone()
+                            except torch.OutOfMemoryError:
+                                logger.warning(f'cloning assembled weight {name!r} ({state["total"]} bytes) '
+                                               'ran out of device memory; staging it on the CPU instead, '
+                                               'which makes this sync slower.')
+                                tensor = assembled.to('cpu', copy=True)
+                        weights.append((name, tensor))
+                        del partial_tensors[name]
+
+                if borrow_bucket:
+                    # The sender may overwrite its bucket as soon as it gets the ACK.
+                    # Finish loading views (including asynchronous copies) BEFORE that ACK.
+                    self._load_weights(weights, peft_config=peft_config, base_sync_done=base_sync_done)
+
+                # Wait for this worker's own clones out of the shared buffer. Pass the device
+                # explicitly: TP workers inherit the actor's LOCAL_RANK, so the default would
+                # point at the wrong card.
+                Torch.synchronize(self.device)
+                if borrow_bucket:
+                    # Keep direct IPC mappings alive until queued device copies finish.
+                    weights.clear()
+                    tensor = assembled = raw_u8 = state = None
+
+                # Every rank must finish reading before the driver acks: the ack lets the
+                # sender overwrite the buffer with the next bucket.
+                if tp_size > 1:
+                    dist.barrier(group=cpu_group)
+
+                if is_driver:
+                    socket.send(b'')
+
+                if lora_mode:
+                    lora_bucket_accum.extend(weights)
+                elif not borrow_bucket:
+                    self._load_weights(weights, peft_config=peft_config, base_sync_done=base_sync_done)
+                    if independent:
+                        # Quantized loaders may enqueue reads of direct IPC tensors.
+                        # Keep those mappings alive until their reads have completed.
+                        Torch.synchronize(self.device)
+                del weights
+
+                if metadata['is_last']:
+                    if partial_tensors:
+                        pending = ', '.join(sorted(partial_tensors.keys())[:8])
+                        raise RuntimeError(
+                            f'Incomplete chunked weights at stream end: pending {len(partial_tensors)} ({pending})')
+                    if lora_mode:
+                        self._load_weights(
+                            lora_bucket_accum,
+                            peft_config=peft_config,
+                            base_sync_done=base_sync_done,
+                        )
+                        if independent:
+                            Torch.synchronize(self.device)
+                    break
+
+            partial_tensors.clear()
+            lora_bucket_accum.clear()
+            metadata = None
             raw_u8 = None
             cpu_u8 = None
             tensor = None
             assembled = None
             state = None
-            for meta in entries:
-                name = meta['name']
-                dtype = meta['dtype']
-                shape = meta['shape']
-                shape = shape if isinstance(shape, torch.Size) else torch.Size(shape)
-                if meta.get('handle') is not None:
-                    tensor = _rebuild_ipc(meta['handle'], self.device.index)
-                    if getattr(self, '_moe_reload_active', False):
-                        # Layerwise loaders may retain this tensor across buckets.
-                        tensor = tensor.clone()
-                    weights.append((name, tensor))
-                    continue
-                offset = int(meta['offset'])
-                full_size = int(dtype.itemsize * shape.numel())
-                nbytes = int(meta.get('nbytes', full_size))
-                chunk_offset = int(meta.get('chunk_offset', 0))
-                total_nbytes = int(meta.get('total_nbytes', full_size))
-
-                raw_u8 = buffer[offset:offset + nbytes]
-
-                if nbytes == total_nbytes and chunk_offset == 0:
-                    if use_shm:
-                        cpu_u8 = raw_u8.clone()
-                        tensor = cpu_u8.view(dtype=dtype).view(shape)
-                    else:
-                        tensor = raw_u8.view(dtype=dtype).view(shape)
-                        if not borrow_bucket:
-                            try:
-                                tensor = tensor.clone()
-                            except torch.OutOfMemoryError:
-                                tensor = tensor.to('cpu', copy=True)
-                    weights.append((name, tensor))
-                    continue
-
-                state = partial_tensors.get(name)
-                if state is None:
-                    # Colocated low-headroom sync: the full-tensor assembly buffer can exceed the
-                    # free GPU memory left after the trainer + engine weights (defect117). Fall back
-                    # to CPU so the receive completes instead of crashing the EngineCore; the bucket
-                    # copy_ below already crosses devices, and _load_weights stages onto the target.
-                    try:
-                        assembly = torch.empty(total_nbytes, dtype=torch.uint8, device=buffer.device)
-                    except torch.OutOfMemoryError:
-                        assembly = torch.empty(total_nbytes, dtype=torch.uint8, device='cpu')
-                    state = {
-                        'buffer': assembly,
-                        'dtype': dtype,
-                        'shape': shape,
-                        'total': total_nbytes,
-                        'received': 0,
-                    }
-                    partial_tensors[name] = state
-                else:
-                    if state['total'] != total_nbytes or state['dtype'] != dtype or state['shape'] != shape:
-                        raise RuntimeError(
-                            f'Inconsistent chunk metadata for {name}: '
-                            f'expected(total={state["total"]}, dtype={state["dtype"]}, shape={state["shape"]}), '
-                            f'got(total={total_nbytes}, dtype={dtype}, shape={shape})')
-
-                if nbytes > 0:
-                    state['buffer'][chunk_offset:chunk_offset + nbytes].copy_(raw_u8)
-                state['received'] += nbytes
-
-                if state['received'] > state['total']:
-                    raise RuntimeError(
-                        f'Chunk overrun for {name}: received={state["received"]}, total={state["total"]}')
-
-                if state['received'] == state['total']:
-                    assembled = state['buffer'].view(dtype=state['dtype']).view(state['shape'])
-                    if use_shm:
-                        tensor = assembled
-                    elif borrow_bucket:
-                        tensor = assembled
-                    else:
-                        try:
-                            tensor = assembled.clone()
-                        except torch.OutOfMemoryError:
-                            tensor = assembled.to('cpu', copy=True)
-                    weights.append((name, tensor))
-                    del partial_tensors[name]
-
-            if borrow_bucket:
-                # The sender may overwrite its bucket as soon as it gets the ACK.
-                # Finish loading views (including asynchronous copies) BEFORE that ACK.
-                self._load_weights(weights, peft_config=peft_config, base_sync_done=base_sync_done)
-
-            # Wait for this worker's own clones out of the shared buffer. Pass the device
-            # explicitly: TP workers inherit the actor's LOCAL_RANK, so the default would
-            # point at the wrong card.
-            Torch.synchronize(self.device)
-            if borrow_bucket:
-                # Keep direct IPC mappings alive until queued device copies finish.
-                weights.clear()
-                tensor = assembled = raw_u8 = state = None
-
-            # Every rank must finish reading before the driver acks: the ack lets the
-            # sender overwrite the buffer with the next bucket.
-            if tp_size > 1:
-                dist.barrier(group=cpu_group)
-
-            if is_driver:
-                socket.send(b'')
-
-            if lora_mode:
-                lora_bucket_accum.extend(weights)
-            elif not borrow_bucket:
-                self._load_weights(weights, peft_config=peft_config, base_sync_done=base_sync_done)
-                if independent:
-                    # Quantized loaders may enqueue reads of direct IPC tensors.
-                    # Keep those mappings alive until their reads have completed.
-                    Torch.synchronize(self.device)
-            del weights
-
-            if metadata['is_last']:
-                if partial_tensors:
-                    pending = ', '.join(sorted(partial_tensors.keys())[:8])
-                    raise RuntimeError(
-                        f'Incomplete chunked weights at stream end: pending {len(partial_tensors)} ({pending})')
-                if lora_mode:
-                    self._load_weights(
-                        lora_bucket_accum,
-                        peft_config=peft_config,
-                        base_sync_done=base_sync_done,
-                    )
-                    if independent:
-                        Torch.synchronize(self.device)
-                break
-
-        partial_tensors.clear()
-        lora_bucket_accum.clear()
-        metadata = None
-        raw_u8 = None
-        cpu_u8 = None
-        tensor = None
-        assembled = None
-        state = None
-        if is_driver and socket is not None:
-            socket.close()
+        finally:
+            # Close the REP socket on EVERY exit (timeout/metadata raises and the
+            # empty-sync return included): a leaked open socket makes a later GC of
+            # the cached context block forever in __del__ -> destroy -> term().
+            if is_driver and socket is not None:
+                socket.close()
         del buffer
         if shm is not None:
             try:
@@ -722,10 +737,65 @@ class TwinkleWorkerExtension:
             if not converted:
                 return
 
-            self.model_runner.model.load_weights(converted)
+            # vLLM's LoRA MoE wrapper (FusedMoEWithLoRA) exposes no load_weights, so the
+            # model-level AutoWeightsLoader cannot resolve expert tensors against it.
+            # Dispatch that slice straight to the wrapped runner's fused/per-expert loader.
+            remaining = self._load_lora_wrapped_moe_experts(converted)
+            self.model_runner.model.load_weights(remaining)
             self._load_drafter_weights(converted)
             self._repack_derived_weights(self.model_runner.model)
             logger.info(f'Loaded {len(converted)} base weights')
+
+    def _load_lora_wrapped_moe_experts(self, weights: List[Tuple[str, torch.Tensor]]) -> List[Tuple[str, torch.Tensor]]:
+        """Load expert tensors of LoRA-wrapped MoE layers via the wrapped runner.
+
+        vLLM 0.27.1 wraps ``experts`` as ``FusedMoEWithLoRA`` when ``enable_lora`` is on.
+        The wrapper has no ``load_weights``, so ``AutoWeightsLoader`` recurses into its
+        children and rejects every expert name (fused HF ``experts.gate_up_proj`` /
+        ``experts.down_proj`` 3-D tensors from transformers>=5 fused-MoE checkpoints, or
+        per-expert ``experts.{i}.gate_proj.weight`` from Megatron) with ValueError — the
+        only child is ``base_layer``. The wrapped ``MoERunner`` DOES carry the proper
+        loader (``RoutedExperts.load_weights``: fused-3D orientation, per-expert mapping,
+        TP/EP sharding), so route the expert slice of the stream to it directly.
+
+        ``routed_experts.lora_base_layer_prefix`` ('base_layer.', set by the wrapper)
+        targets the legacy full-checkpoint-name mapping; in this runner-relative dispatch
+        it would bake 'base_layer.' into the resolved param attribute and break the
+        getattr lookup, so it is cleared for the load and restored afterwards.
+
+        Returns the weights NOT consumed here (everything outside the wrapped experts),
+        which continue through the normal model-level loader. Non-LoRA engines and
+        non-MoE models are untouched (no wrapped modules -> identity).
+        """
+        try:
+            from vllm.lora.layers.fused_moe import FusedMoEWithLoRA
+        except ImportError:
+            return weights
+        wrapped = {
+            name: module
+            for name, module in self.model_runner.model.named_modules()
+            if isinstance(module, FusedMoEWithLoRA)
+        }
+        if not wrapped:
+            return weights
+        groups: Dict[str, List[Tuple[str, torch.Tensor]]] = {}
+        remaining: List[Tuple[str, torch.Tensor]] = []
+        for name, tensor in weights:
+            for prefix in wrapped:
+                if name.startswith(prefix + '.'):
+                    groups.setdefault(prefix, []).append((name[len(prefix) + 1:], tensor))
+                    break
+            else:
+                remaining.append((name, tensor))
+        for prefix, items in groups.items():
+            routed_experts = wrapped[prefix].base_layer.routed_experts
+            saved_prefix = routed_experts.lora_base_layer_prefix
+            routed_experts.lora_base_layer_prefix = ''
+            try:
+                list(wrapped[prefix].base_layer.load_weights(items))
+            finally:
+                routed_experts.lora_base_layer_prefix = saved_prefix
+        return remaining
 
     @staticmethod
     def _repack_derived_weights(root: torch.nn.Module) -> int:
@@ -790,21 +860,38 @@ class TwinkleWorkerExtension:
             return None
         return model
 
+    @classmethod
+    def feed_drafter(cls, drafter_model, weights: list[tuple[str, torch.Tensor]]) -> None:
+        """The drafter handoff, shared by the plain and the quantized loader: the drafter keeps only what
+        it owns from ``weights``, then gets the same post-load hooks as the main model."""
+        if drafter_model is None:
+            return
+        drafter_model.load_weights(weights)
+        cls._repack_derived_weights(drafter_model)
+
     def _load_drafter_weights(self, weights: list[tuple[str, torch.Tensor]]) -> None:
         """Feed the same weight stream to the drafter, which keeps only what it owns.
 
-        The full stream is passed rather than a filtered subset because the key -> draft-parameter
-        mapping is the drafter's business, not ours: ``Qwen3NextMTP.load_weights`` rewrites ``mtp.``
-        to ``model.``, ``DeepSeekMTP.load_weights`` filters by spec-layer index, and both also need
-        the shared embedding / lm_head that live under main-model names. This mirrors sglang, whose
-        ``EAGLEWorkerV2.update_weights_from_tensor`` hands one ``named_tensors`` to the draft runner
-        and then to the target runner.
+        The whole stream is handed over (not a filtered subset) because the key -> draft-parameter
+        mapping belongs to the drafter: ``Qwen3NextMTP`` rewrites ``mtp.`` to ``model.``,
+        ``DeepSeekMTP`` filters by spec-layer index, and both also need the shared embedding under
+        main-model names.
+
+        Logged because a name mismatch here is invisible: vLLM's target loader drops the draft keys
+        silently, so the draft would keep its launch-time head until the acceptance rate collapses.
         """
         drafter_model = self._drafter_model()
         if drafter_model is None:
             return
-        drafter_model.load_weights(weights)
-        self._repack_derived_weights(drafter_model)
+        mtp_tensors = [name for name, _ in weights if 'mtp.' in name]
+        before = float(next(
+            (p for n, p in drafter_model.named_parameters() if n.endswith('fc.weight')), torch.zeros(())).sum())
+        self.feed_drafter(drafter_model, weights)
+        after = float(next(
+            (p for n, p in drafter_model.named_parameters() if n.endswith('fc.weight')), torch.zeros(())).sum())
+        # One call per bucket: most buckets carry no MTP tensors, so keep those off the info level.
+        log = logger.info if mtp_tensors else logger.debug
+        log(f'Drafter sync: {len(mtp_tensors)} MTP tensors, fc.weight {before} -> {after}')
 
     def get_state_keys(self):
         """Return internal parameter names; each loader adapts its own input names."""

@@ -1,6 +1,6 @@
-from twinkle.server.config.task_queue import TaskQueueConfig
-from twinkle.server.task_queue.mixin import TaskQueueMixin
-from twinkle.server.task_queue.worker import ComputeWorker
+from twinkle_server.config.task_queue import TaskQueueConfig
+from twinkle_server.task_queue.mixin import TaskQueueMixin
+from twinkle_server.task_queue.worker import ComputeWorker
 
 
 class _DummyState:
@@ -47,6 +47,7 @@ class _DummyQueue(TaskQueueMixin):
         self._rate_limiter = _AllowingRateLimiter()
         self._task_metrics = None
         self._deployment_name = 'test'
+        self._submitting_request_ids = set()
 
     def enable_compute_worker(self):
         self._compute_worker = ComputeWorker(

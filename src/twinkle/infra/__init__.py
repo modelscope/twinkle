@@ -63,7 +63,7 @@ def _maybe_load_worker_notifier() -> None:
 
 
 def initialize(mode: Literal['local', 'ray'] = 'local',
-               nproc_per_node: int = 8,
+               nproc_per_node: Optional[int] = None,
                ncpu_proc_per_node: int = 8,
                extra_torch_kwargs: Optional[Dict[str, Any]] = None,
                groups: Optional[List[DeviceGroup]] = None,
@@ -77,7 +77,10 @@ def initialize(mode: Literal['local', 'ray'] = 'local',
         mode: The mode of twinkle works in.
             'local': Run with a single GPU, or torchrun.
             'ray': Run in ray cluster.
-        nproc_per_node: The GPU count(number of processes) per node.
+        nproc_per_node: The device stride of one node under ``'ray'``: ranks map to (node, device)
+            by ``rank // stride`` / ``rank % stride``. ``None`` (default) reads it from the Ray
+            cluster -- the smaller of the plan's rank span and the largest per-node device count an
+            alive node reports (``ResourceManager.infer_nproc_per_node``). Unused under ``'local'``.
         ncpu_proc_per_node: The CPU processes count per node.
         extra_torch_kwargs: Per-process PyTorch init knobs, bundled so a new one needs no new argument
             (see ``_torch_setup``): ``seed`` (seed everything with this), ``full_determinism`` (freeze
@@ -95,6 +98,14 @@ def initialize(mode: Literal['local', 'ray'] = 'local',
     """
     global _mode, _device_group, _extra_torch_kwargs, _lazy_collect, _device_mesh, _name, _notifier
     assert mode in ('local', 'ray')
+    if mode == 'ray' and os.environ.get('TORCHELASTIC_USE_AGENT_STORE', '').lower() == 'true':
+        # torchrun sets this on the processes it launches, and the Ray workers inherit the driver's
+        # environment wholesale: their process-group rendezvous then opens no listening store and
+        # blocks to its timeout. A ray driver is ONE plain process; torchrun belongs to mode='local'.
+        raise ValueError(
+            "mode='ray' cannot be started by torchrun: the launcher's TORCHELASTIC_USE_AGENT_STORE=True "
+            "is inherited by every Ray worker and hangs their process-group initialisation. Start the "
+            "driver as a plain process, or run with mode='local' (--mode local) under torchrun.")
     _mode = mode
     _name = name
     _lazy_collect = lazy_collect
@@ -111,7 +122,9 @@ def initialize(mode: Literal['local', 'ray'] = 'local',
     # inherit env, not this process's globals). In local/torchrun mode this process does the compute; in
     # ray mode the driver still runs its own light compute (e.g. collect), so both want it applied here.
     _extra_torch_kwargs = _torch_setup.apply(extra_torch_kwargs)
-    os.environ[_torch_setup.EXTRA_TORCH_KWARGS_ENV] = _torch_setup.to_env_value(_extra_torch_kwargs)
+    encoded = _torch_setup.to_env_value(_extra_torch_kwargs)
+    if os.environ.get(_torch_setup.EXTRA_TORCH_KWARGS_ENV) != encoded:
+        os.environ[_torch_setup.EXTRA_TORCH_KWARGS_ENV] = encoded
     if _mode == 'local':
         if groups is not None:
             _device_group = groups

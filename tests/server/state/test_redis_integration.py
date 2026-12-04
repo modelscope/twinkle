@@ -21,12 +21,13 @@ import pytest
 import pytest_asyncio
 import uuid
 
-from twinkle.server.config.persistence import PersistenceConfig
-from twinkle.server.state import ServerState
-from twinkle.server.state.backend.factory import create_backend
-from twinkle.server.state.backend.redis_backend import RedisBackend
-from twinkle.server.state.training_records import TrainingRecord
-from twinkle.server.identity import USER_ID_KEY_ENV, current_tenant_fingerprint, tenant_fingerprint
+from twinkle_server.config.persistence import PersistenceConfig
+from twinkle_server.state import ServerState
+from twinkle_server.state.models import ModelRecord
+from twinkle_server.state.backend.factory import create_backend
+from twinkle_server.state.backend.redis_backend import RedisBackend
+from twinkle_server.state.training_records import TrainingRecord
+from twinkle_server.identity import USER_ID_KEY_ENV, current_tenant_fingerprint, tenant_fingerprint
 
 REDIS_URL = os.environ.get('TWINKLE_TEST_REDIS_URL', 'redis://localhost:6379/0')
 
@@ -176,7 +177,7 @@ async def test_replica_write_via_a_visible_via_b(make_state) -> None:
 
     cap = await b.get_capacity_info()
     assert cap['max_loras'] >= 4
-    assert rid in await b.get_available_replica_ids([rid])
+    assert cap['free_loras'] >= 4
 
 
 @pytest.mark.asyncio
@@ -185,7 +186,8 @@ async def test_model_write_visible(make_state) -> None:
     b = make_state()
     rid = f'r-{uuid.uuid4().hex[:6]}'
     await a.register_replica(rid, max_loras=2)
-    mid = await a.register_model({'base_model': 'mock'}, token='tok-A', model_id='mid-A', replica_id=rid)
+    mid = 'mid-A'
+    await a._model_mgr.add(mid, ModelRecord(base_model='mock', token='tok-A', replica_id=rid))
 
     meta = await b.get_model_metadata(mid)
     assert meta is not None

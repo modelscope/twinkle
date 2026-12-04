@@ -130,7 +130,7 @@ CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 torchrun --nproc_per_node=8 fsdp2.py
 device_mesh = DeviceMesh.from_sizes(fsdp_size=4, dp_size=2)
 ```
 
-4 路 FSDP 分片 + 2 路数据并行的混合并行。Qwen3.5-4B 在 bf16 精度下权重占用约8GB，LoRA 模式下单卡显存占用大约 18GB，8 张 A100/H100 流畅跑。
+4 路 FSDP 分片 + 2 路数据并行的混合并行。Qwen3.5-4B 在 bf16 精度下权重占用约 8GB，LoRA 模式下单卡显存占用大约 8GB，全参数约 18GB，8 张 A100/H100 流畅跑。
 
 **梯度累积**
 
@@ -142,7 +142,7 @@ model.add_adapter_to_model('default', lora_config, gradient_accumulation_steps=2
 
 **算法过程外露**
 
-所有训练关键过程——前向、反向、梯度裁剪、检简点保存——都直接写在主循环里，开发者对训练过程有完整的控制权。底层的分布式通信由 Twinkle infra 负责，切换 Ray 还是 torchrun 对主循环并无影响。
+所有训练关键过程——前向、反向、梯度裁剪、检查点保存——都直接写在主循环里，开发者对训练过程有完整的控制权。底层的分布式通信由 Twinkle infra 负责，切换 Ray 还是 torchrun 对主循环并无影响。
 
 对于复杂算法而言，这一点尤为关键。
 
@@ -368,7 +368,7 @@ from peft import LoraConfig
 
 from twinkle import get_logger
 from twinkle.dataset import DatasetMeta
-from twinkle import init_twinkle_client
+from twinkle_client import init_twinkle_client
 from twinkle_client.dataloader import DataLoader
 from twinkle_client.dataset import Dataset
 from twinkle_client.model import MultiLoraTransformersModel
@@ -447,18 +447,18 @@ if __name__ == '__main__':
 
 ### 3.2 Tinker Client：简洁即用
 
-Tinker 是一个轻量级训练 API。Twinkle 对 Tinker 客户端提供完整支持，几行代码就能拉起训练。已有 Tinker 代码的项目可以直接迎移到 Twinkle 服务端。
+Tinker 是一个轻量级训练 API。Twinkle 对 Tinker 客户端提供完整支持，几行代码就能拉起训练。已有 Tinker 代码的项目可以直接迁移到 Twinkle 服务端。
 
 ```python
 import os
 from tinker import types
 from tqdm import tqdm
 
-from twinkle import init_tinker_client
+from twinkle_client import init_tinker_client
 from twinkle.dataloader import DataLoader
 from twinkle.dataset import Dataset, DatasetMeta
 from twinkle.preprocessor import SelfCognitionProcessor
-from twinkle.server.model.tinker_datum import input_feature_to_datum
+from twinkle_client.utils.tinker_datum import input_feature_to_datum
 
 # 初始化 Tinker 客户端（必须在导入 ServiceClient 之前）
 init_tinker_client()

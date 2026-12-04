@@ -21,15 +21,18 @@ _FINISH_REASONS: Dict[str, StopReason] = {
 }
 
 
-def _sglang_engine_arg_names() -> Optional[set]:
-    """Engine argument names the installed sglang accepts, or None when it cannot be probed.
+def sglang_engine_arg_names() -> Optional[set]:
+    """Names of the engine arguments the installed sglang accepts, or ``None`` when it cannot be probed.
 
-    Shared by the engine's warn-and-drop filter (twinkle-injected keys) and the sampler's
-    fail-loud guard (user-set keys), so both lanes judge against one source of truth.
+    Public so the config side can drop its own default-valued knobs before they reach the sampler:
+    both lanes (this module's warn-and-drop filter for twinkle-injected keys, the sampler's
+    fail-loud guard for user-set keys, the config's default filter) judge against one source of
+    truth. ``None`` only when sglang is not importable -- a probe that errors for any other reason
+    must raise, not disable every check downstream.
     """
     try:
         from sglang.srt.server_args import ServerArgs
-    except Exception:
+    except ImportError:
         return None
     accepted = set(getattr(ServerArgs, '__annotations__', {}) or {})
     try:
@@ -124,7 +127,7 @@ class SGLangEngine(BaseSamplerEngine):
         set are validated fail-loud by SGLangSampler before the merge (same contract as vLLM's
         engine_kwargs guard), so a purpose-set knob is never silently discarded here.
         """
-        accepted = _sglang_engine_arg_names()
+        accepted = sglang_engine_arg_names()
         if accepted is None:
             return dict(engine_kwargs)
         unknown = sorted(key for key in engine_kwargs if key not in accepted)
@@ -331,6 +334,45 @@ class SGLangEngine(BaseSamplerEngine):
             meta = output.get('meta_info') or {}
             prompt_token_ids = meta.get('prompt_token_ids')
         return PoolingResponse(data=data, task=task, prompt_token_ids=prompt_token_ids)
+
+    async def encode_decision(
+        self,
+        input_ids: List[List[int]],
+        layouts: List[List[int]],
+    ) -> List[List[float]]:
+        """Score the options of every record in one decision (System-1 scoring) request batch.
+
+        SGLang's decision pooler reads pre-tokenised input plus the packed ``decision_layout`` of each
+        record, so like :meth:`encode` this goes to ``tokenizer_manager.generate_request``. The
+        per-request ``embedding`` is the flat per-option logit list of that record, in layout order.
+
+        Args:
+            input_ids: Token ids of each record.
+            layouts: The packed decision layout of each record, one per ``input_ids`` entry.
+
+        Returns:
+            One flat per-option logit list per record, in input order.
+        """
+        from sglang.srt.managers.io_struct import EmbeddingReqInput
+
+        if len(input_ids) != len(layouts):
+            raise ValueError(f'encode_decision got {len(input_ids)} records but {len(layouts)} layouts')
+        request = EmbeddingReqInput(input_ids=[list(ids) for ids in input_ids], decision_layout=[list(l) for l in layouts])
+        generator = self._manager.generate_request(request, None)
+        output = await generator.__anext__()
+        rets = output if isinstance(output, list) else [output]
+        if len(rets) != len(input_ids):
+            raise RuntimeError(f'the sglang engine returned {len(rets)} decision results for a '
+                               f'{len(input_ids)}-request batch.')
+        logits: List[List[float]] = []
+        for index, ret in enumerate(rets):
+            scores = ret.get('embedding') if isinstance(ret, dict) else None
+            if not scores:
+                raise RuntimeError(
+                    f'the sglang decision pooler scored no options for record {index}; the decision '
+                    'layout did not match the prompt it read.')
+            logits.append([float(value) for value in scores])
+        return logits
 
     async def generate_stream(self,
                               prompt: Union[List[int], str],

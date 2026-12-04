@@ -11,8 +11,8 @@ Contract with the model forward
 Like :class:`~twinkle.loss.liger_fused_linear_cross_entropy.LigerFusedLinearCrossEntropyLoss`
 this loss sets ``require_logits = True`` / ``require_logps = False`` so
 ``TransformersModel.forward`` keeps ``outputs['logits']`` and skips the
-``selective_log_softmax`` pass. Under ``TransformersFusedCEPatch`` (applied via
-``task='fused_lm_ce'``) the lm_head is replaced by identity, so
+``selective_log_softmax`` pass, and ``fused_lm_head = True`` so the forward runs
+under ``TransformersFusedCEPatch``: the lm_head is replaced by identity, so
 ``outputs['logits']`` is actually the last hidden state ``[B, T, H]`` and the
 patch stashes the lm_head module under ``outputs['lm_head']``. This loss then
 reads both and calls Liger's fused GRPO kernel
@@ -25,9 +25,9 @@ This class subclasses :class:`~twinkle.loss.grpo.GRPOLoss`, so whenever the
 fused path is unusable it degrades transparently to the pure-torch GRPO family
 loss (same objective, just without the fusion). The fused path is skipped when:
 
-  * ``outputs['lm_head']`` is absent — the forward did not run under
-    ``TransformersFusedCEPatch`` (e.g. an eval / ref-logps forward). Here
-    ``outputs['logits']`` already holds real logits, so the base ``GRPOLoss``
+  * ``outputs['lm_head']`` is absent — the forward ran unpatched because it had to
+    return real logits (``return_logits``, sampling replay). Here
+    ``outputs['logits']`` already holds them, so the base ``GRPOLoss``
     consumes them directly.
   * ``advantages is None`` — an ill-defined GRPO step (ref-logps-only / eval);
     the base loss returns a zero loss that still flows through autograd.
@@ -98,9 +98,11 @@ class LigerFusedLinearGRPOLoss(GRPOLoss):
         ignore_index: Label id treated as padding (excluded from the objective).
     """
 
-    # Keep outputs['logits'] (hidden states under the fused-CE patch); skip logps.
+    # Keep outputs['logits'] (hidden states under the patch); skip logps; ask the forward to
+    # skip the lm_head GEMM (Loss.fused_lm_head).
     require_logits = True
     require_logps = False
+    fused_lm_head = True
 
     def __init__(self,
                  beta: float = 0.0,

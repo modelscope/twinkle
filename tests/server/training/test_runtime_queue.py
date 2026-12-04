@@ -7,10 +7,10 @@ from tests.server.training.helpers import RPC, RuntimeQueue, settle
 
 import pytest
 
-from twinkle.server.config.task_queue import TaskQueueConfig
-from twinkle.server.task_queue import TaskQueueMixin
-from twinkle.server.model.runtime import TrainingRuntime
-from twinkle.server.lifecycle.submit import submit_training_task
+from twinkle_server.config.task_queue import TaskQueueConfig
+from twinkle_server.task_queue import TaskQueueMixin
+from twinkle_server.model.runtime import TrainingRuntime
+from twinkle_server.lifecycle.submit import submit_training_task
 from tests.server.training.helpers import create, setup
 
 
@@ -79,7 +79,7 @@ async def test_cancelled_queued_operation_releases_ticket_without_business_renew
     import time
     # Freeze wall time as well as the injected business clock; RPC latency is not activity.
     now = time.time()
-    monkeypatch.setattr('twinkle.server.task_queue.worker.time.time', lambda: now)
+    monkeypatch.setattr('twinkle_server.task_queue.worker.time.time', lambda: now)
     controller, state, runtime, clock = await setup()
     identity = await create(controller, state, 1)
     instance = controller.instances[controller.trainings[identity].instance_id]
@@ -190,6 +190,49 @@ async def test_adapter_expiry_preserves_already_queued_work(reason):
         assert training.state == 'EXPIRED' and not runtime.allocations
     finally:
         resume.set()
+        await queue.shutdown_task_queue()
+        await controller.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_reconciliation_waits_for_admitted_task_to_enter_compute_queue(monkeypatch):
+    controller, state, runtime, clock = await setup()
+    identity = await create(controller, state, 'slow-queue-commit')
+    training = controller.trainings[identity]
+    queue = RuntimeQueue(controller, state, controller.instances[training.instance_id])
+    runtime.verify_operation = lambda instance, request_id: queue.verify_operation(request_id)
+    staged, resume = asyncio.Event(), asyncio.Event()
+    original_enqueue = queue._enqueue_prepared_task
+    executed = []
+
+    async def slow_enqueue(task):
+        staged.set()
+        await resume.wait()
+        await original_enqueue(task)
+
+    async def step():
+        executed.append(True)
+
+    monkeypatch.setattr(queue, '_enqueue_prepared_task', slow_enqueue)
+    request_id = 'slow-queue-commit'
+    submission = asyncio.create_task(
+        queue.schedule_task(step, model_id=identity, token='owner', request_id=request_id, task_type='step')
+    )
+    try:
+        await asyncio.wait_for(staged.wait(), timeout=5)
+        clock.now += controller.config.sweep_interval_s + 1
+        await controller.sweep()
+        await controller.wait_for_jobs()
+        assert request_id in training.pending_operation_ids
+        assert await state.get_future(request_id) is None
+
+        resume.set()
+        assert (await submission)['request_id'] == request_id
+        assert (await settle(state, request_id))['status'] == 'completed'
+        assert executed == [True]
+    finally:
+        resume.set()
+        await asyncio.gather(submission, return_exceptions=True)
         await queue.shutdown_task_queue()
         await controller.shutdown()
 
@@ -307,7 +350,7 @@ async def test_execution_facts_expire_without_future_status_guessing(monkeypatch
             await asyncio.sleep(0.01)
         outcome = worker.get_task_outcome(ref['request_id'])
         assert outcome['executed']
-        monkeypatch.setattr('twinkle.server.task_queue.worker.time.time',
+        monkeypatch.setattr('twinkle_server.task_queue.worker.time.time',
                             lambda: outcome['finished_at'] + worker._config.absolute_future_ttl(1) + 1)
         assert (await queue.verify_operation(ref['request_id']))['state'] == 'missing'
         assert not worker._task_outcomes
@@ -364,4 +407,41 @@ async def test_completion_write_failure_retains_ticket_and_execution_fact(monkey
         assert queue._compute_worker.get_task_outcome(followup['request_id']) is None
     finally:
         await queue.shutdown_task_queue()
+        await controller.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('managed', [True, False], ids=['managed', 'external'])
+async def test_serial_restore_partial_apply_fences_runtime(tmp_path, managed):
+    from functools import partial
+    from twinkle_server.exceptions import BackendBusyError
+    from twinkle_server.model.checkpoint import restore_checkpoint_weights
+
+    controller, state, runtime, _ = await setup()
+    identity = await create(controller, state, 'partial-restore')
+    instance = controller.instances[controller.trainings[identity].instance_id]
+    queue = RuntimeQueue(controller, state, instance)
+    applied = []
+    runtime.fail_shutdown = True
+
+    def load():
+        applied.append('weights')
+        raise ValueError('optimizer failed after weights changed')
+
+    try:
+        queue.model = SimpleNamespace(checkpoint_io=lambda op: load())
+        restore = partial(restore_checkpoint_weights, queue, 'load',
+                          managed_directory=tmp_path if managed else None)
+        task = await queue.schedule_task(restore, model_id=identity, token='owner', checkpoint_kind='restore')
+        assert (await settle(state, task['request_id']))['status'] == 'failed'
+        assert applied == ['weights']
+        with pytest.raises(BackendBusyError):
+            await queue.call_backend(applied.append, 'peer')
+        assert queue._model_unhealthy
+        async with asyncio.timeout(3):
+            while instance.state != 'QUARANTINED':
+                await asyncio.sleep(0.01)
+    finally:
+        await queue.shutdown_task_queue()
+        runtime.fail_shutdown = False
         await controller.shutdown()

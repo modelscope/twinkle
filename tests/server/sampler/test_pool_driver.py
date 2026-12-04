@@ -6,11 +6,12 @@ from types import SimpleNamespace
 import pytest
 
 from tests.server.state.fake_backend import FakeBackend
-from twinkle.server.sampler.concurrency import SamplerConcurrency
-from twinkle.server.sampler.pool import driver as driver_module
-from twinkle.server.sampler.runtime import SamplerRuntime, SamplingOperation
-from twinkle.server.state.future_manager import FutureManager
-from twinkle.server.task_queue.types import ExecutionScope
+from twinkle_server.sampler.concurrency import SamplerConcurrency
+from twinkle_server.sampler.pool import driver as driver_module
+from twinkle_server.sampler.runtime import SamplerRuntime, SamplingOperation
+from twinkle_server.state.future_manager import FutureManager
+from twinkle_server.state.models import FutureFailureRecord
+from twinkle_server.task_queue.types import ExecutionScope
 
 
 @pytest.fixture(scope='session', autouse=True)
@@ -58,8 +59,13 @@ async def test_generation_waits_leave_serve_slots_available_for_health(monkeypat
 
 
 @pytest.mark.asyncio
-async def test_shutdown_settles_only_nonterminal_futures_of_the_dead_replica(monkeypatch):
+async def test_shutdown_settles_futures_of_the_dead_replica(monkeypatch):
     futures = FutureManager(FakeBackend(), expiration_timeout=300)
+    await futures.create_pending(
+        'timed-out', submission_fingerprint='sample', replica_id='sampler-1', execution_finished=False)
+    timeout = FutureFailureRecord(reason_code='execution_timeout', message='slow sampler', attribution='server')
+    await futures.store_status('timed-out', 'failed', None, failure=timeout)
+    assert await futures.cleanup_expired(cutoff_time=float('inf')) == 0
     await futures.store_status('running', 'running', None, replica_id='sampler-1', owner_token='owner')
     await futures.store_status('pending', 'pending', None, replica_id='sampler-1')
     await futures.store_status('completed', 'completed', None, result={'sample': 1}, replica_id='sampler-1')
@@ -75,10 +81,14 @@ async def test_shutdown_settles_only_nonterminal_futures_of_the_dead_replica(mon
         assert (identity, name) == ('sampler-1', 'sampler-instance')
         # Never settle failed work before the underlying runtime confirms shutdown.
         assert (await futures.get('running')).status == 'running'
+        assert (await futures.get('timed-out')).execution_finished is False
 
     monkeypatch.setattr(driver, 'handle', unreachable)
     monkeypatch.setattr(driver.runtime, 'shutdown', shutdown)
-    await driver.shutdown(SimpleNamespace(identity='sampler-1', application='sampler-instance'))
+    await driver.shutdown(SimpleNamespace(identity='sampler-1', application='sampler-instance', requests=0))
+    timed_out = await futures.get('timed-out')
+    assert timed_out.status == 'failed' and timed_out.failure == timeout
+    assert timed_out.execution_finished is True
 
     for request_id in ('running', 'pending'):
         record = await futures.get(request_id)

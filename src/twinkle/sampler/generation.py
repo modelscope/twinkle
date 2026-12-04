@@ -47,7 +47,10 @@ def error_response(feat: dict[str, Any]) -> SampleResponse:
     """
     return SampleResponse(
         sequences=[SampledSequence(stop_reason="error", tokens=[], decoded="", new_input_feature=copy_trajectory(feat))],
-        prompt_token_ids=list(feat.get("input_ids", [])),
+        # ``is_encoded`` classifies by key presence, so a raw row carrying ``input_ids=None`` lands
+        # on this failure placeholder via encode_all's non-strict path. The placeholder must never
+        # raise: tolerate None exactly like a missing key, or one bad row ends the whole run.
+        prompt_token_ids=list(feat.get("input_ids") or []),
     )
 
 
@@ -171,7 +174,12 @@ def attach_features(template, results, encoded, *, logprobs_only=False, token_on
                     raise ValueError('normal sampling requires a template; use token_only for engine primitives')
                 seq.new_input_feature = template.append_completion(feat, list(seq.tokens or ()))
                 if seq.decoded is None:
-                    seq.decoded = template.decode(seq.tokens)
+                    # Decode the visible completion WITHOUT special tokens (e.g. the EOS
+                    # ``<|im_end|>``), matching the streaming surface (vLLM generate_stream decodes
+                    # deltas with skip_special_tokens=True) and the transformers engine. The default
+                    # tokenizer.decode keeps special tokens, which leaked the EOS into the
+                    # non-streaming OpenAI chat content while the stream correctly excluded it.
+                    seq.decoded = template.decode(seq.tokens, skip_special_tokens=True)
             seq.new_input_feature.pop('routed_experts', None)
             if seq.routed_experts is not None:
                 seq.new_input_feature['routed_experts'] = seq.routed_experts

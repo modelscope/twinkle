@@ -5,6 +5,7 @@ import asyncio
 import json
 import threading
 from concurrent.futures import Future
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -16,15 +17,17 @@ from tinker import types as tinker_types
 
 from twinkle.data_format import SampledSequence, SampleResponse
 from twinkle.protocol.types import EncodeRequest, SampleRequest
-from twinkle.server.sampler.app import SamplerManagement
-from twinkle.server.sampler.concurrency import SamplerConcurrency
-from twinkle.server.sampler.tinker_handlers import _register_tinker_sampler_routes
-from twinkle.server.sampler.twinkle_handlers import _register_twinkle_sampler_routes
+from twinkle_server.checkpoint import create_checkpoint_manager
+from twinkle_server.checkpoint import checkpoint_manager as storage
+from twinkle_server.sampler.app import SamplerManagement
+from twinkle_server.sampler.concurrency import SamplerConcurrency
+from twinkle_server.sampler.tinker_handlers import _register_tinker_sampler_routes
+from twinkle_server.sampler.twinkle_handlers import _register_twinkle_sampler_routes
 from twinkle.utils import FullWeightLoadError
-from twinkle.server.task_queue.backend_gate import BackendGate
-from twinkle.server.config.task_queue import TaskQueueConfig
-from twinkle.server.exceptions import BackendBusyError, RequestRejectedError, ResourceNotFoundError
-from twinkle.server.task_queue.worker import ComputeWorker
+from twinkle_server.task_queue.backend_gate import BackendGate
+from twinkle_server.config.task_queue import TaskQueueConfig
+from twinkle_server.exceptions import BackendBusyError, RequestRejectedError, ResourceNotFoundError
+from twinkle_server.task_queue.worker import ComputeWorker
 
 
 async def _until(predicate):
@@ -178,7 +181,7 @@ async def make_service():
 
 @pytest.mark.asyncio
 async def test_standalone_checkpoint_load_waits_for_ordinary_sampling(make_service, tmp_path):
-    from twinkle.server.sampler.weights import resolve_sampler_weights
+    from twinkle_server.sampler.weights import resolve_sampler_weights
     checkpoint = tmp_path / '2'
     checkpoint.mkdir()
     (checkpoint / 'model.safetensors').touch()
@@ -461,7 +464,7 @@ async def test_partial_checkpoint_failure_quarantines_changed_weights(make_servi
 
 @pytest.mark.asyncio
 async def test_timeout_keeps_job_capacity_and_does_not_overwrite_failed_future(make_service):
-    from twinkle.server.exceptions import ResourceExhaustedError
+    from twinkle_server.exceptions import ResourceExhaustedError
     service = make_service(timeout=0.05, limit=1)
     service.sampler.release.clear()
     ref = await service.submit('tinker')
@@ -548,6 +551,56 @@ async def test_invalid_checkpoint_rejects_request_without_disabling_sampling(mak
     assert failed['failure'].reason_code == 'request_rejected'
     assert failed['failure'].attribution == 'user'
     assert _tokens(await service.result(await service.submit(dialect)), dialect) == [7]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('dialect', ['twinkle', 'tinker'])
+async def test_direct_sampling_can_read_its_version_during_overwrite(make_service, tmp_path, monkeypatch, dialect):
+    monkeypatch.setattr('twinkle_server.checkpoint.training_run_manager.TWINKLE_DEFAULT_SAVE_DIR', str(tmp_path))
+    manager = create_checkpoint_manager('token')
+    manager.training_run_manager._write_info('run', {'base_model': 'mock-model'})
+    service = make_service()
+    service.sampler.release.clear()
+    seen = []
+    sample = service.sampler.sample
+    blocked = asyncio.Event()
+    acquire = storage.acquire_lock
+
+    def observe_lock(lock, blocking):
+        acquired = acquire(lock, blocking)
+        if not acquired:
+            blocked.set()
+        return acquired
+
+    def sample_after_release(*args, adapter_path, **kwargs):
+        service.sampler.entered.set()
+        assert service.sampler.release.wait(5)
+        seen.append(Path(adapter_path, 'adapter_config.json').read_text())
+        return sample(*args, adapter_path=adapter_path, **kwargs)
+
+    def writer(value):
+        async def save(name, output_dir):
+            directory = Path(output_dir, name)
+            directory.mkdir()
+            (directory / 'adapter_config.json').write_text(value)
+            return str(directory)
+        return save
+
+    uri, public = await manager.save_sampler('run', 'step', writer('old'))
+    monkeypatch.setattr(storage, 'acquire_lock', observe_lock)
+    monkeypatch.setattr(service.sampler, 'sample', sample_after_release)
+    ref = await service.submit(dialect, path=uri)
+    await _until(service.sampler.entered.is_set)
+    overwrite = asyncio.create_task(manager.save_sampler('run', 'step', writer('new')))
+    try:
+        await asyncio.wait_for(blocked.wait(), 3)
+        assert not overwrite.done()
+    finally:
+        service.sampler.release.set()
+        await asyncio.wait_for(overwrite, 3)
+    assert _tokens(await service.result(ref), dialect) == [7]
+    assert seen == ['old']
+    assert Path(public, 'adapter_config.json').read_text() == 'new'
 
 
 @pytest.mark.asyncio

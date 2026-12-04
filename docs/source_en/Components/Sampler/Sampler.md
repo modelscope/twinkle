@@ -1,53 +1,52 @@
+
 # Sampler
 
-Sampler is a component in Twinkle for generating model outputs, primarily used for sample generation in RLHF training. The current sampler implementation uses vLLM.
+`Sampler` generates completions for one or more trajectories and is the sampling component of rollout. The base class defines a unified interface, and the three backend implementations differ only in the engine and the way weights are synchronized:
 
-## vLLMSampler Sampling Interface
+| Class | Engine | Use case |
+|---|---|---|
+| `vLLMSampler` | vLLM AsyncLLM | The standard choice; PagedAttention and continuous batching, with LoRA mixed batching |
+| `SGLangSampler` | SGLang Engine | Throughput comparable to vLLM with simpler weight sync; no LoRA incremental sync |
+| `TransformersSampler` | `AutoModelForCausalLM.generate` | Environments without an inference engine dependency; can serve as the sampling view of a `TransformersModel` during training without copying weights |
 
-The concrete `vLLMSampler` exposes the following sampling interface:
+In ms-swift, the backend is selected with `--rollout_sampler vllm|sglang`; `TransformersSampler` is for deployments and tests without vLLM / SGLang.
+
+On the server, the backend is selected by `sampler_type` in the configuration: `vllm` / `vllm_async`, `sglang` / `sglang_async`, `torch` (constructs `TransformersSampler`), and `mock` for testing. {ref}`client-side streaming GRPO example <client-async-grpo>` uses `vllm`, and sampling and training are scheduled by the client's `StreamingDriver`.
+
+## Base class interface
 
 ```python
-class vLLMSampler:
+from twinkle.sampler import Sampler
 
-    def sample(
-        self,
-        inputs: Union[InputFeature, List[InputFeature], Trajectory, List[Trajectory]],
-        sampling_params: Optional[Union[SamplingParams, Dict[str, Any]]] = None,
-        adapter_name: str = '',
-        adapter_path: Optional[str] = None,
-        *,
-        return_encoded: bool = False,
-        use_base_model: bool = False,
-    ) -> List[SampleResponse]:
-        """Sample from given inputs"""
-        ...
-
-    def set_template(self, template_cls: Union[Template, Type[Template], str], **kwargs):
-        """Set template"""
-        ...
+class Sampler:
+    def sample(self, inputs, sampling_params=None, adapter_name='', *, num_samples=1) -> List[SampleResponse]: ...
+    def encode(self, inputs, pooling_params=None, adapter_name='') -> List[PoolingResponse]: ...
+    def set_template(self, template_cls, **kwargs): ...
+    def apply_patch(self, patch_cls, **kwargs): ...
+    def close(self): ...
 ```
 
-The core method is `sample`, which returns a list of `SampleResponse` objects. Set `SamplingParams(num_samples=N)` to generate multiple sequences per prompt; each response contains `sequences`.
+- `inputs`: a `Trajectory` or a list of them. A trajectory with `messages` is encoded by `template`; a trajectory with `input_ids` is sent to the engine directly.
+- `sampling_params`: a `SamplingParams` or a dict of the same shape; `num_samples` decides the number of generations per prompt. The returned `SampleResponse` objects correspond one to one with the inputs, and each contains `num_samples` `SampledSequence` objects (see [Sampling](../Data%20Format/Sampling.md)).
+- `encode`: pooling forward that outputs embeddings, classification scores, or relevance scores. Only the vLLM and SGLang implementations override it; other backends raise `NotImplementedError`.
+- `set_template(template, **kwargs)`: replaces the template on all replicas; `template` can be an instance, a class, or a registered name.
+- `apply_patch(patch_cls, **kwargs)`: applies a patch to the engine; see [Patch](../Patch/Patch.md).
+- `close()`: first calls the subclass's `shutdown` to close the engine, then releases the replicas it holds.
 
-Each normal candidate's `new_input_feature` is the complete trajectory: messages, tools, user_data, original media and numerical encoding fields. `SampledSequence` still carries tokens, logprobs, decoded text, stop_reason, routed_experts and sampling_masks; there is no separate `new_state`. `max_tokens=0` scores the prompt without adding an assistant message.
+The three backends share the same constructor signature: `(model_id, engine_args=None, device_mesh=None, template=None, template_kwargs=None)`. `device_mesh` describes the data-parallel replica layout; `engine_args` is passed to the engine as is. When `tensor_parallel_size` is not given, it is set automatically from the number of visible devices; when the random seed is not given, it is `42 + rank` by rank so that the replicas sample differently.
 
-The materialized HTTP client opts into `project_request_fields=True`: the response identifies unchanged request fields for the client to restore without a tokenizer. An unchanged message history is restored locally; the response sends only its generated extension. Callers that do not negotiate projection retain the existing complete-history response. Changed histories and newly encoded numerical fields remain in the response. Explicit `token_only=True` returns tokens and statistics; `HTTPSampler` uses its local template to append the actual tokens without retokenizing the reply. Server-side DataPlane storage keeps the complete trajectory independently of HTTP projection. This reduces response duplication, not per-turn media uploads.
+## Common keyword arguments of sample
 
-## Available Samplers
+All three implementations accept the following on `sample`:
 
-Twinkle provides the `vLLMSampler` implementation:
+| Argument | Meaning |
+|---|---|
+| `adapter_name` / `adapter_path` | The LoRA name and path used uniformly for this call |
+| `adapter_paths` | A per-input list of LoRA paths; `None` means the base model. Mutually exclusive with `adapter_path` |
+| `use_base_model` | Ignore loaded LoRAs |
+| `session_id` | Routing key: calls with the same `session_id` land on the same replica, so the prefix cache of a multi-turn episode stays in place |
+| `token_only` (vLLM / SGLang) | Return tokens and logprobs only, with no template processing; the inputs must already carry `input_ids` |
+| `return_encoded` (vLLM / Transformers) | Return the encoded `InputFeature` in the response |
+| `strict` (Transformers) | When `False`, an input whose encoding or generation fails returns an empty result instead of raising |
 
-### vLLMSampler
-
-vLLMSampler uses the vLLM engine for efficient inference, supporting high-throughput batch sampling.
-
-- High Performance: Uses PagedAttention and continuous batching
-- LoRA Support: Supports dynamic loading and switching of LoRA adapters
-- Multi-Sample Generation: Can generate multiple samples per prompt
-- Tensor Parallel: Supports tensor parallelism to accelerate large model inference
-
-See: [vLLMSampler](vLLMSampler.md)
-
-Use `sampler_type: vllm` for standard sampling, including the {ref}`client-side streaming GRPO examples <client-async-grpo>`. The client-side `StreamingDriver` schedules rollouts and training. `mock` is for tests. The former [TorchSampler](TorchSampler.md) example is unavailable.
-
-> In RLHF training, samplers are typically separated from the Actor model, using different hardware resources to avoid interference between inference and training.
+`max_tokens=0` scores the prompt only and appends no assistant message.

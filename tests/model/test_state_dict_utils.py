@@ -7,6 +7,7 @@ from twinkle.model.state_dict_utils import (
     collect_local_state,
     is_lora_state_key,
     is_saveable_adapter_key,
+    key_belongs_to_adapter,
     normalize_adapter_keys,
     remap_optimizer_state_names,
     with_tied_weight_aliases,
@@ -40,6 +41,51 @@ class TestAdapterKeyPredicates:
 
     def test_saveable_adapter_key_rejects_plain_parameter(self):
         assert not is_saveable_adapter_key('model.layers.0.mlp.q_proj.weight')
+
+
+class TestKeyBelongsToAdapter:
+    """The single adapter-ownership predicate shared by all three strategies (R1).
+
+    Three PEFT key shapes: lora infix, modules_to_save infix, trainable_tokens suffix.
+    """
+
+    def test_lora_infix_shape(self):
+        assert key_belongs_to_adapter('model.layers.0.q_proj.lora_A.default.weight', 'default')
+        assert key_belongs_to_adapter('model.lora_embedding_A.decision', 'decision')
+
+    def test_modules_to_save_infix_shape(self):
+        assert key_belongs_to_adapter('model.head.modules_to_save.default.weight', 'default')
+        assert key_belongs_to_adapter('model.head.modules_to_save.decision.temperature', 'decision')
+
+    def test_trainable_tokens_suffix_shape(self):
+        # ParameterDict key: the adapter name is the LAST component, no trailing dot.
+        assert key_belongs_to_adapter('model.embed_tokens.trainable_tokens_delta.default', 'default')
+        assert key_belongs_to_adapter('model.embed_tokens.trainable_tokens_delta.decision', 'decision')
+
+    def test_other_adapter_is_excluded_in_every_shape(self):
+        assert not key_belongs_to_adapter('model.q_proj.lora_A.other.weight', 'default')
+        assert not key_belongs_to_adapter('model.head.modules_to_save.other.weight', 'default')
+        assert not key_belongs_to_adapter('model.embed_tokens.trainable_tokens_delta.other', 'default')
+
+    def test_non_saveable_key_is_excluded_even_with_matching_segment(self):
+        assert not key_belongs_to_adapter('model.layers.0.mlp.q_proj.weight', 'default')
+        assert not key_belongs_to_adapter('model.decoder.default', 'default')
+
+    def test_lora_and_modules_to_save_behaviour_matches_legacy_infix_test(self):
+        # Byte-identical behaviour for the two infix shapes: the converged predicate must
+        # agree with the old `is_saveable_adapter_key and '.<adapter>.' in name` test.
+        names = [
+            'model.q_proj.lora_A.default.weight',
+            'model.q_proj.lora_B.other.weight',
+            'model.head.modules_to_save.default.weight',
+            'model.head.modules_to_save.other.weight',
+            'model.layers.0.mlp.q_proj.weight',
+            'x.default.a.default.b',
+            'xxlora_Ayy.default.weight',
+        ]
+        for name in names:
+            legacy = is_saveable_adapter_key(name) and '.default.' in name
+            assert key_belongs_to_adapter(name, 'default') == legacy, name
 
 
 class TestCollectLocalState:

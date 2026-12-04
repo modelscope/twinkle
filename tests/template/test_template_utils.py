@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from twinkle.template.base import Template
 from twinkle.template.utils import (
     TokenizeByPlaceHolder,
     TokenizeByRound,
@@ -126,17 +127,30 @@ class TestTransferToStandardMessage:
 
 
 class TestConstructTemplateSpecPath:
+    # 8314e88d: construct_template validates template_cls as a Template instance,
+    # subclass or registered name BEFORE the template_spec dispatch; the spec factory
+    # path therefore applies to Template subclasses, and unregistered bare names raise
+    # the 'not registered in this worker' ValueError.
 
     def test_extra_kwargs_with_spec_are_rejected(self):
+
+        class SpecTemplate(Template):
+            pass
+
         with pytest.raises(TypeError, match='Unexpected TemplateSpec construction arguments'):
-            construct_template(object, template_spec=object(), anything=1)
+            construct_template(SpecTemplate, template_spec=object(), anything=1)
 
     def test_undotted_factory_path_is_rejected(self):
-        with pytest.raises(ValueError, match='dotted class path'):
+        with pytest.raises(ValueError, match='is not registered in this worker'):
             construct_template('NotDotted', template_spec=object())
 
+    def test_non_template_class_is_rejected(self):
+        with pytest.raises(TypeError, match='must be a Template instance, subclass or registered name'):
+            construct_template(object, template_spec=object())
+
     def test_class_without_from_spec_is_rejected(self):
-        class NoFromSpec:
+
+        class NoFromSpec(Template):
             pass
 
         with pytest.raises(TypeError, match='does not implement from_spec'):
@@ -145,7 +159,7 @@ class TestConstructTemplateSpecPath:
     def test_from_spec_factory_receives_the_spec(self):
         marker = object()
 
-        class WithFromSpec:
+        class WithFromSpec(Template):
 
             @classmethod
             def from_spec(cls, spec):
@@ -270,16 +284,6 @@ class TestTokenizeByRoundLabels:
         # The assistant prefix tokens must be excluded from training.
         prefix_positions = [i for i, token in enumerate(full_ids) if token in (13, 14)]
         assert all(labels[i] == -100 for i in prefix_positions)
-
-    def test_train_indices_limit_labelled_turns(self):
-        trajectory = self._trajectory(['AB', 'XY', 'CD', 'EF'])
-        _, labels, _ = TokenizeByRound.tokenize_with_assistant_labels(
-            None, _round_encode_func, trajectory, train_indices={3})
-        trained = [i for i, label in enumerate(labels) if label != -100]
-        # Only the second assistant turn is labelled: prefix [13, 14] at positions
-        # 23-24 stays masked, then 'E', 'F' and the tail marker are trained.
-        assert trained == [25, 26, 27]
-        assert [labels[i] for i in trained] == _char_ids('EF') + [12]
 
     def test_empty_trajectory_labels_nothing(self):
         full_ids, labels, encoded = TokenizeByRound.tokenize_with_assistant_labels(

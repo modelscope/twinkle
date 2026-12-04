@@ -21,7 +21,6 @@ queue when it finishes, and the driver's thread only reads that queue, so its co
 with the number of episodes in flight.
 """
 from __future__ import annotations
-
 import copy
 import math
 import queue
@@ -38,6 +37,7 @@ from twinkle import remote_class, remote_function
 from twinkle.data_format import user_data_get
 from twinkle.utils import get_logger
 from twinkle_agentic.rollout.multi_turn import EpisodeError, RolloutStatus
+from twinkle.utils.probe import append_probe
 
 logger = get_logger()
 
@@ -48,6 +48,20 @@ __all__ = ['StreamingDriver', 'PRM_SEGMENT_TURNS']
 PRM_SEGMENT_TURNS = 'prm_segment_turns'
 
 _BASELINE = 'baseline'
+
+
+def _nonnegative_component_state_int(
+    state: dict[str, Any],
+    key: str,
+    *,
+    default: int | None,
+) -> int | None:
+    value = state.get(key)
+    if value is None:
+        return default
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f'StreamingDriver state field {key!r} must be a non-negative integer')
+    return value
 
 
 def _record_driver_probe(event: str, episode_id: str = '', **fields: Any) -> None:
@@ -66,16 +80,9 @@ def _record_driver_probe(event: str, episode_id: str = '', **fields: Any) -> Non
     ordering the slow-injection efficiency oracles assert on, with ``t`` stamps from the same
     monotonic clock.
     """
-    import json
     import os
-    root = os.environ.get('TWINKLE_DRIVER_PROBE')
-    if not root:
-        return
-    os.makedirs(root, exist_ok=True)
-    path = os.path.join(root, f'driver.{os.getpid()}.jsonl')
-    with open(path, 'a', encoding='utf-8') as handle:
-        handle.write(json.dumps({'t': time.monotonic(), 'event': event, 'episode_id': episode_id,
-                                 **fields}, default=str) + '\n')
+    append_probe('TWINKLE_DRIVER_PROBE', f'driver.{os.getpid()}.jsonl',
+                 {'t': time.monotonic(), 'event': event, 'episode_id': episode_id, **fields})
 
 
 def _is_episode_error(exc: BaseException) -> bool:
@@ -311,8 +318,15 @@ class StreamingDriver:
         self._close_waiting_on = ''
         self._closing_episodes: dict[str, _Episode] = {}
         self._pending: dict[Any, tuple[str, _Episode]] = {}
-        self._events: 'queue.Queue[Tuple[Any, ...]]' = queue.Queue()
+        self._events: 'queue.Queue[tuple[Any, ...]]' = queue.Queue()
         self._ready: deque = deque()
+        #: Groups of the delivery the trainer has not acknowledged yet (consumed_batches < handed).
+        #: A checkpoint taken mid-batch must still be able to replay them: the trainer restored only
+        #: part of that batch's optimizer steps, so dropping them here would silently skip the rest.
+        self._unacked: List[_Group] = []
+        #: Rows of the replayed, unacknowledged delivery the trainer had already trained when the
+        #: checkpoint was taken; the next delivery hands out the rest only.
+        self._replay_skip_rows: int = 0
         self._stale_groups: deque[_Group] = deque()
         self._ready_rows = 0
         self._thread: Optional[threading.Thread] = None
@@ -320,7 +334,11 @@ class StreamingDriver:
         self._exhausted = False
         self._error: Optional[BaseException] = None
         self._rows: Optional[Iterator[Any]] = None
+        self._pending_rows: deque[Any] = deque()
         self._prompt_seq = 0
+        self._skip_prompts = 0
+        self._start_epoch = 0
+        self._loader_resumed = False
         self._groups: Dict[str, _Group] = {}
         #: Member rows admitted and not dropped (baselines excluded): what the version bound caps.
         self._live = 0
@@ -329,11 +347,14 @@ class StreamingDriver:
         self._consumed_batches = 0
         self._version = 0
         self._base_version = 0
+        #: Set by load_state_dict so the first _start keeps the original admission epoch.
+        self._resume_base_version: Optional[int] = None
         self._failures: deque = deque(maxlen=self.FAILURE_WINDOW)
         self._consecutive_failures = 0
         self._counters: Dict[str, int] = {
             'admitted': 0, 'dropped_stale': 0, 'dropped_sample': 0, 'dropped_group': 0, 'episode_errors': 0,
-            'stopped': 0, 'regenerated': 0, 'no_slot': 0, 'no_slot_dropped': 0
+            'stopped': 0, 'regenerated': 0, 'no_slot': 0, 'no_slot_dropped': 0,
+            'resumed_queries': 0,
         }
         self._adjusting = False
         #: monotonic stamps: when the running ``adjust`` started, and when its being stuck was last reported.
@@ -391,15 +412,28 @@ class StreamingDriver:
             self._version = max(self._version, version)
             # The next pull acknowledges the last delivery, even if the trainer skipped its update.
             self._consumed_batches = self._handed
+            self._unacked = []
             short = self._ready_rows < self.batch_size
         # the trainer waits from here on: its devices may be lent until the batch is ready
         lending = None
         if self.cluster_adapter is not None and short:
             lending = threading.Thread(target=self._lend, args=(waited,), name='twinkle-cluster-lend', daemon=True)
-            lending.start()
         #: mirrors ``lending`` from its start until the reclaim below completes -- an ``adjust``
-        #: queued behind that cycle is not stuck, so the watchdog stays quiet while it runs
-        self._lending = lending
+        #: queued behind that cycle is not stuck, so the watchdog stays quiet while it runs.
+        #: Published under the lock BEFORE the thread starts (and cleared under it after the
+        #: reclaim) so ``close`` can never read a settled driver while a delivery is mid-cycle:
+        #: it drains this mirror before returning, and the component lifecycle release kills the
+        #: actor right after close -- a kill mid-reclaim would strand the trainer merged/offloaded.
+        with self._lock:
+            self._lending = lending
+        if lending is not None:
+            try:
+                lending.start()
+            except BaseException:
+                with self._lock:
+                    self._lending = None
+                    self._lock.notify_all()
+                raise
         try:
             with self._lock:
                 if not self._wait_for_batch():
@@ -407,11 +441,17 @@ class StreamingDriver:
         finally:
             if self.cluster_adapter is not None:
                 settle = time.monotonic()
-                if lending is not None:
-                    lending.join()
-                self.cluster_adapter.reclaim()
-                self._reclaim_cost = time.monotonic() - settle
-                self._lending = None
+                try:
+                    if lending is not None:
+                        lending.join()
+                    self.cluster_adapter.reclaim()
+                finally:
+                    # clear even when reclaim raises: reclaim's own finally restores the trainer,
+                    # and a stuck mirror would make close wait on a cycle that already settled.
+                    self._reclaim_cost = time.monotonic() - settle
+                    with self._lock:
+                        self._lending = None
+                        self._lock.notify_all()
         # ONE locked section: collect the batch and build its light facts. The rows are handed
         # out exactly as they travel (a reference under ray, a dict in-process) -- the driver
         # never opens one; the score columns ride the facts instead, aligned row for row, and
@@ -440,8 +480,10 @@ class StreamingDriver:
             samples: List[RolloutStatus] = []
             scores: List[Dict[str, Any]] = []
             version_spans: List[int] = []
+            unacked: Dict[str, _Group] = {}
             while len(trajs) < self.batch_size and self._ready:
                 for episode in self._ready.popleft():
+                    unacked[episode.group.key] = episode.group
                     episode.sample.version_span = self._version - episode.sample.policy_version
                     score = self._score_update(episode)
                     lengths = (episode.sample.extra or {}).get('row_token_lengths')
@@ -468,6 +510,18 @@ class StreamingDriver:
                         version_spans.append(row_sample.version_span)
             self._ready_rows -= len(trajs)
             self._handed += 1
+            self._unacked = list(unacked.values())
+            if self._replay_skip_rows:
+                # A checkpoint inside this delivery: the rows it had trained are not handed out
+                # again. Every column of the delivery is cut by the same offset so the facts stay
+                # row-aligned.
+                skip, self._replay_skip_rows = self._replay_skip_rows, 0
+                if skip >= len(trajs):
+                    raise RuntimeError(
+                        f'StreamingDriver replay_skip_rows={skip} exceeds the {len(trajs)} rows of the '
+                        'replayed delivery; the checkpoint does not match this driver.')
+                trajs, samples, scores = trajs[skip:], samples[skip:], scores[skip:]
+                version_spans = version_spans[skip:]
             self._lock.notify_all()
         self._returned_at = time.monotonic()
         self._wait_time = self._returned_at - started
@@ -562,16 +616,186 @@ class StreamingDriver:
                         live=self._live, ready_rows=self._ready_rows, train_idle_ratio=self._idle_ratio)
 
     @remote_function(execute='first', collect='first', lazy_collect=False)
-    def state_dict(self) -> Dict[str, Any]:
-        """What a resumed run restores: the batches handed out and the prompt rows drawn.
+    def state_dict(self, trained_rows: int = 0) -> Dict[str, Any]:
+        """Return the driver state persisted in the model's ``component_states``.
 
-        TODO: resuming re-reads the dataloader from its own saved position, which is ahead of the rows
-        that were drawn but not yet trained (in flight or buffered); up to one buffer of prompts,
-        ``(max_staleness + 1) * sync_interval * batch_size`` rows, is skipped. Keeping them would mean
-        saving the in-flight episodes, which live in the rollout and env sessions.
+        Only original query rows are persisted. Rollout trajectories, environment state and tool
+        results deliberately stay outside this state: after a crash every saved query is replayed
+        from its opening turn. This keeps the checkpoint independent of environment implementations
+        and avoids a second event journal beside the model checkpoint. A plain dict, tensors
+        included: the checkpoint write moves them into ``component_states.safetensors``.
+
+        ``trained_rows`` is how many rows of the delivery the trainer is currently working through
+        it had already trained; the resume replays that delivery's queries and hands out the rest.
+        Only a count of ``batch_size`` or more (the delivery trained in full) drops its queries.
         """
         with self._lock:
-            return {'handed': self._handed, 'prompts_drawn': self._prompt_seq}
+            groups = self._snapshot_groups()
+            loader_state = self._loader_state()
+            # Nothing to replay without an unacknowledged delivery, whatever row count the caller
+            # reports: outside a delivery it is the trainer's step offset, not rows of a delivery
+            # held here, and must neither reduce the count nor skip rows of the next delivery.
+            unacked = bool(self._unacked)
+            trained = int(trained_rows) if unacked else 0
+            # `handed` is what the restored driver will count: the replayed delivery is handed out
+            # again, so it is not part of the count; a batch-tail checkpoint keeps it. A caller that
+            # reports no count (`trained_rows=0`) gets the whole delivery replayed.
+            replayed = unacked and trained < self.batch_size
+            state = {
+                'format': 'twinkle.streaming-driver.v1',
+                'handed': self._handed - int(replayed),
+                'prompts_drawn': self._prompt_seq,
+                'policy_version': self._version,
+                'base_version': self._base_version,
+                'consumed_batches': self._consumed_batches,
+                'live': self._live,
+                'active_live': self._live_for_groups(groups),
+                # The delivery the trainer has not acknowledged yet is in `queries`, so a resume can
+                # replay it. A mid-delivery checkpoint replays it from the first untrained row; a
+                # batch-tail checkpoint drops its queries, which `unacked_keys` / `unacked_live`
+                # identify together with the share of `active_live` they account for.
+                'replay_skip_rows': trained,
+                'unacked_keys': [group.key for group in self._unacked],
+                'unacked_live': self._live_for_groups(self._unacked),
+                'loader_state': loader_state,
+                'pending_rows': list(self._pending_rows),
+                'queries': [
+                    {
+                        'key': group.key,
+                        'row': group.row,
+                    }
+                    for group in groups
+                ],
+            }
+            return state
+
+    @staticmethod
+    def _live_for_groups(groups: Sequence[_Group]) -> int:
+        """Member rows currently represented by persisted queries."""
+        return sum(
+            1
+            for group in groups
+            for episode in group.members
+            if episode.role != _BASELINE and not episode.lost
+        )
+
+    def _snapshot_groups(self) -> List[_Group]:
+        """Collect the queries a resume must replay: active, ready, and the unacknowledged delivery."""
+        by_key: Dict[str, _Group] = {}
+        for group in self._groups.values():
+            by_key[group.key] = group
+        for members in self._ready:
+            if members:
+                by_key[members[0].group.key] = members[0].group
+        for group in self._unacked:
+            by_key[group.key] = group
+        return sorted(by_key.values(), key=lambda group: int(group.key))
+
+    def _loader_state(self) -> Any:
+        getter = getattr(self.dataloader, 'state_dict', None) or getattr(self.dataloader, 'get_state', None)
+        return copy.deepcopy(getter()) if callable(getter) else None
+
+    @remote_function(execute='first', collect='first', lazy_collect=False)
+    def load_state_dict(self, state: Optional[Dict[str, Any]]) -> None:
+        """Restore queries previously returned by :meth:`state_dict`.
+
+        The caller must load the model checkpoint first. Restored groups are submitted as fresh
+        attempts from their original rows, so this method does not depend on resumable Env or
+        MultiTurnRollout internals. The snapshot also carries the last delivery the trainer had not
+        acknowledged, with the rows of it the trainer had already trained: the replayed delivery is
+        handed out from the first row the checkpoint did not cover. A checkpoint at a batch tail
+        skips the whole delivery and the trainer never sees it twice.
+        """
+        if state is None:
+            return
+        if state.get('format') != 'twinkle.streaming-driver.v1':
+            raise ValueError('unsupported StreamingDriver component state')
+        queries = list(state.get('queries') or ())
+        with self._lock:
+            if self._thread is not None or self._iter_started:
+                raise RuntimeError('load_state_dict() must run before the driver starts')
+            if self._groups:
+                raise RuntimeError('load_state_dict() requires a fresh driver')
+
+            observed_version = self._read_version()
+            self._version = max(int(state.get('policy_version') or 0), observed_version)
+            self._handed = int(state.get('handed') or 0)
+            self._consumed_batches = _nonnegative_component_state_int(
+                state, 'consumed_batches', default=0)
+            self._replay_skip_rows = _nonnegative_component_state_int(state, 'replay_skip_rows', default=0)
+            self._prompt_seq = int(state.get('prompts_drawn') or 0)
+            unacked = {str(key) for key in (state.get('unacked_keys') or ())}
+            replayed = self._replay_skip_rows < self.batch_size
+            if not replayed:
+                # A batch-tail checkpoint: the delivery was trained in full. Its queries are not
+                # replayed, so no generation is spent on rows the trainer must never see again.
+                self._replay_skip_rows = 0
+            self._exhausted = self.max_steps is not None and self._handed >= self.max_steps
+            saved_live = _nonnegative_component_state_int(state, 'live', default=None)
+            active_live = _nonnegative_component_state_int(state, 'active_live', default=None)
+            if not replayed and unacked and active_live is not None:
+                # The dropped delivery's rows are not recreated by _start_attempt() below.
+                active_live = max(0, active_live - _nonnegative_component_state_int(state, 'unacked_live', default=0))
+            if active_live is not None and saved_live is not None and active_live > saved_live:
+                raise ValueError(
+                    f'StreamingDriver active_live={active_live} exceeds live={saved_live}')
+            # Successful history is cumulative. The active part is recreated by _start_attempt()
+            # below, so restore only the history first to avoid double counting the queries.
+            self._live = max(0, (saved_live or 0) - (active_live or 0))
+            base_version = _nonnegative_component_state_int(state, 'base_version', default=None)
+            self._base_version = self._version
+            self._resume_base_version = base_version
+            pending_rows = state.get('pending_rows') or ()
+            if not isinstance(pending_rows, (list, tuple)):
+                raise ValueError('StreamingDriver pending_rows must be a list or tuple')
+            self._pending_rows = deque(pending_rows)
+
+            seen = set()
+            for query in queries:
+                key = str(query.get('key') or '')
+                if not key or key in seen:
+                    raise ValueError(f'invalid or duplicate StreamingDriver query key {key!r}')
+                seen.add(key)
+                if not replayed and key in unacked:
+                    continue
+                row = query.get('row')
+                group = _Group(key=key, row=row)
+                self._groups[key] = group
+                if not self._exhausted:
+                    # _live is derived from the restored queries; persisting it would double count.
+                    self._start_attempt(group, [copy.deepcopy(row) for _ in range(self.num_generations)])
+                    self._counters['resumed_queries'] += 1
+                    logger.info(
+                        'restored rollout query %s at policy version %s',
+                        key,
+                        self._version,
+                    )
+
+            loader_state = state.get('loader_state')
+            loader = (
+                getattr(self.dataloader, 'load_state_dict', None)
+                or getattr(self.dataloader, 'load_state', None)
+                or getattr(self.dataloader, 'set_state', None)
+            )
+            if loader_state is not None:
+                if not callable(loader):
+                    raise ValueError('component state has a dataloader snapshot, but the dataloader cannot load it')
+                loader(loader_state)
+                position = self._loader_state() or loader_state
+                if isinstance(position, dict):
+                    self._start_epoch = int(position.get('epoch') or 0)
+                self._loader_resumed = True
+            else:
+                if isinstance(self.dataloader, Sequence):
+                    # A list has no cursor, but its read order is stable: skip every row the old
+                    # iterator already consumed. An arbitrary iterable can reorder on replay, so
+                    # refusing is safer than resuming at the wrong rows.
+                    self._skip_prompts = self._prompt_seq + len(self._pending_rows)
+                else:
+                    raise ValueError(
+                        'the checkpoint carries no dataloader snapshot and this dataloader '
+                        f'({type(self.dataloader).__name__}) has no state_dict / get_state, so the resume '
+                        'position cannot be restored. Use a dataloader with a state interface (twinkle DataLoader).')
 
     @remote_function(execute='first', collect='first', lazy_collect=False)
     def close(self, timeout: float = 30.0) -> dict:
@@ -617,11 +841,22 @@ class StreamingDriver:
             self._lock.notify_all()
         if self._thread is not None:
             self._thread.join()
+        # A delivery in flight may be mid-lend: its finally joins the lend thread and reclaims the
+        # trainer (reload + unmerge). The caller's lifecycle release kills this actor as soon as
+        # close returns, so returning before that cycle settles would truncate the reclaim and
+        # leave the trainer merged and CPU-offloaded (the next forward dies on the device mix).
+        # Drain the in-flight cycle before declaring cleanup settled; the outer close(timeout)
+        # still bounds the wait and reports what it was waiting on.
+        self._close_waiting_on = 'in-flight lend/reclaim'
+        with self._lock:
+            while self._lending is not None:
+                self._lock.wait(0.5)
 
         self._drain_episode_calls()
         with self._lock:
             self._groups.clear()
             self._ready.clear()
+            self._unacked = []
             self._stale_groups.clear()
             self._ready_rows = self._live = self._inflight = 0
         while not self._events.empty():
@@ -725,9 +960,13 @@ class StreamingDriver:
         with self._lock:
             if self._closed or self._thread is not None:
                 return
-            self._version = self._read_version()
+            self._version = max(self._version, self._read_version())
             # the bound counts versions from here: a manager synced before the run starts above 0
-            self._base_version = self._version
+            if self._resume_base_version is None:
+                self._base_version = self._version
+            else:
+                self._base_version = min(self._resume_base_version, self._version)
+                self._resume_base_version = None
             self._thread = threading.Thread(target=self._run, name='twinkle-streaming-driver', daemon=True)
             self._thread.start()
 
@@ -848,21 +1087,29 @@ class StreamingDriver:
             self._start_attempt(group, [copy.deepcopy(row) for _ in range(self.num_generations)])
 
     def _next_row(self) -> Any:
-        # TODO: rows are drawn here, ahead of training; see state_dict for what a resume skips.
         if self._rows is None:
             self._rows = self._iter_rows()
         return next(self._rows, None)
 
     def _iter_rows(self) -> Iterator[Any]:
-        for epoch in range(max(1, math.ceil(self.num_epochs))):
+        while self._pending_rows:
+            yield self._pending_rows.popleft()
+        for epoch in range(self._start_epoch, max(1, math.ceil(self.num_epochs))):
             set_epoch = getattr(self.dataloader, 'set_epoch', None)
-            if set_epoch is not None:
+            if set_epoch is not None and (not self._loader_resumed or epoch != self._start_epoch):
                 set_epoch(epoch)
             for batch in self.dataloader:
                 if isinstance(batch, (list, tuple)):
-                    yield from batch
+                    rows = batch
                 else:
-                    yield batch
+                    rows = (batch,)
+                self._pending_rows.extend(rows)
+                while self._pending_rows:
+                    if self._skip_prompts:
+                        self._pending_rows.popleft()
+                        self._skip_prompts -= 1
+                        continue
+                    yield self._pending_rows.popleft()
 
     def _start_attempt(self, group: _Group, trajectories: List[Any]) -> None:
         """Submit one attempt's trajectories: the non-baseline ones replace the members (under the lock)."""

@@ -70,9 +70,10 @@ def _record_collated(inputs, padding_side: str) -> None:
     for key, value in row.items():
         if torch.is_tensor(value):
             tensors[key] = value.detach().to('cpu').contiguous()
-        elif key in ('attention_mask', 'completion_mask', 'labels', 'loss_scale', 'position_ids', 'input_ids'):
-            # A sequence column that reached the collator as a list/ndarray is still a real column;
-            # dropping it here would read as "the batch has no attention_mask" when it has one.
+        else:
+            # Any column that reached the collator as a list/ndarray is a real column, whatever
+            # its name: record every one that converts, so the probe shows the batch as the
+            # model sees it rather than a hand-picked subset of it.
             try:
                 tensors[key] = torch.as_tensor(value).detach().to('cpu').contiguous()
             except Exception:  # noqa # not numeric after all; the key list below still records it
@@ -172,6 +173,7 @@ class InputProcessor:
             self.pad_cp,
             self.align_routed_experts,
             self.collate_fn,
+            self.pad_cp_batch,
             self.to_transformers_dict,
             self.add_extra_padding_free_args,
             self.prepare_gdn_padding_free_args,
@@ -449,6 +451,43 @@ class InputProcessor:
         if divisor <= 1:
             return inputs
         return [self._pad_row_to_seq_align(row, divisor) for row in inputs]
+
+    def pad_cp_batch(self, inputs: list[InputFeature], **kwargs) -> list[InputFeature]:
+        """Pad the COLLATED token tensors to ``_seq_pad_divisor``.
+
+        ``pad_cp`` runs before ``collate_fn``, when a trajectory still carries no ``input_ids``
+        tensor, so it cannot size the padding for RL rows assembled from prompt+response ids.
+        Megatron's zigzag CP cut needs ``seq_len % (2 * cp) == 0``; extend every token column here,
+        after collate and before ``add_extra_padding_free_args`` derives ``cu_seqlens``.
+        """
+        if self.framework != "megatron":
+            return inputs
+        divisor = self._seq_pad_divisor()
+        if divisor <= 1:
+            return inputs
+        for batch in inputs:
+            ref = batch.get("input_ids")
+            if not torch.is_tensor(ref) or ref.ndim < 1:
+                continue
+            seq_len = ref.shape[-1]
+            pad = (-seq_len) % divisor
+            if not pad:
+                continue
+            for key, value in list(batch.items()):
+                if not torch.is_tensor(value) or value.shape[-1] != seq_len:
+                    continue
+                if key == "labels":
+                    batch[key] = F.pad(value, (0, pad), value=-100)
+                elif key == "position_ids":
+                    # v4's collate parity: continue the 2*cp position cycle for the pad tokens.
+                    tail = torch.arange(divisor, dtype=value.dtype, device=value.device).repeat(pad // divisor + 1)[:pad]
+                    tail = tail.view(*([1] * (value.ndim - 1)), -1).expand(*value.shape[:-1], pad)
+                    batch[key] = torch.cat([value, tail], dim=-1)
+                elif key == "attention_mask":
+                    batch[key] = F.pad(value, (0, pad), value=0)
+                else:
+                    batch[key] = F.pad(value, (0, pad), value=0)
+        return inputs
 
     def _seq_pad_divisor(self) -> int:
         """What every sequence's token count must divide: the kernel alignment combined with the CP

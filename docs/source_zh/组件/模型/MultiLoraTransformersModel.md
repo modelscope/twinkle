@@ -5,16 +5,30 @@
 ```python
 class MultiLoraTransformersModel:
 
-    def __init__(self,  # noqa
-                 model_cls = AutoModelForCausalLM,
+    def __init__(self,
+                 model_cls: Optional[Union[Type[PreTrainedModel], str, Type[_BaseAutoModelClass]]] = None,
                  model_id: Optional[str] = None,
                  config: Optional[PretrainedConfig] = None,
                  device_mesh: Optional[DeviceMesh] = None,
                  mixed_precision: Literal['no', 'fp8', 'fp16', 'bf16'] = 'bf16',
+                 strategy: Literal['accelerate', 'native_fsdp'] = 'accelerate',
+                 ddp_config: Dict[str, Any] = None,
+                 fsdp_config: Dict[str, Any] = None,
+                 lora_config: Dict[str, Any] = None,
                  grad_scaler_config: Dict[str, Any] = None,
+                 memory_efficient_init: bool = False,
                  max_loras: int = 5,
                  max_r: int = 32,
                  max_length: int = 8192,
+                 target_modules: Union[List[str], str] = 'all-linear',
+                 task: Optional[str] = None,
+                 task_head_loader: Optional[tuple] = None,
+                 num_labels: Optional[int] = None,
+                 model_loader: Optional[ModelLoaderProtocol] = None,
+                 gradient_checkpointing: bool = True,
+                 gradient_checkpointing_kwargs: Optional[Dict[str, Any]] = None,
+                 acc_strategy: str = 'token',
+                 model_arch: Optional[Dict[str, Any]] = None,
                  **kwargs):
         ...
 
@@ -24,7 +38,10 @@ class MultiLoraTransformersModel:
 除了和基类相同的参数外，本类提供了几个额外参数用于多lora配置：
 - max_loras: 最大lora的数量
 - max_r: 最大的lora rank
-- max_length: 最大的支持训练长度
+- max_length: 最大的支持训练长度，输入 `input_ids` 超过它时抛 `ValueError`
+- target_modules: LoRA 作用的模块，默认 `'all-linear'`
+- lora_config: 预分配槽位用的 LoRA 配置
+- task / task_head_loader / num_labels: 任务头配置，头槽位同样在 DDP/FSDP wrap 之前预分配，释放时原地复位权重
 
 之所以存在max_loras和max_r参数，是因为twinkle的多lora技术方案是在DDP wrap之前增加lora到`max_loras`个，防止后添加的lora无法接受DDP的管理。
 正因如此，用户的r必须要小于等于max_r的配置，在实际训练时仅会使用lora的部分rank参与计算。
@@ -33,32 +50,35 @@ MultiLoraTransformersModel支持`@remote_class`注解，并且支持device_mesh�
 
 ## 租户生命周期
 
-底层使用 `MultiLora` 管理器来处理租户 LoRA 槽位。关键 API：
+底层使用 `MultiLora` 管理器（`twinkle.model.multi_lora`）来处理租户 LoRA 槽位，模型上的属性名是 `multi_adapter`。关键 API：
 
 ### acquire_lora
 
-为租户获取一个可用的 LoRA 槽位：
+为租户获取一个可用的 LoRA 槽位，返回内部槽位名：
 
 ```python
-adapter_name = model.multi_lora.acquire_lora('tenant_a', LoraConfig(r=16, lora_alpha=32))
+adapter_name = model.multi_adapter.acquire_lora('tenant_a', LoraConfig(r=16, lora_alpha=32))
 ```
 
-- 如果所有槽位已被占用或 `config.r > max_r`，则抛出 `RuntimeError`
+- 同名租户已存在时抛 `ValueError`
+- 所有槽位已被占用或 `config.r > max_r` 时抛 `RuntimeError`
 
 ### release_lora
 
 释放租户的 LoRA 槽位，权重重置为初始状态：
 
 ```python
-model.multi_lora.release_lora('tenant_a')
+model.multi_adapter.release_lora('tenant_a')
 ```
+
+租户不存在时静默返回 `None`，不抛错。
 
 ### 上下文管理器
 
-使用 `adapter()` 进行作用域激活：
+使用 `adapter()` 进行作用域激活，退出时恢复原状；`disable_lora=True` 在该作用域内禁用 LoRA（走基模）：
 
 ```python
-with model.multi_lora.adapter('tenant_a') as name:
+with model.multi_adapter.adapter('tenant_a') as name:
     output = model.forward(inputs)
 ```
 
@@ -72,6 +92,7 @@ class LoraTenant:
     index: int                    # 槽位索引 (0..max_loras-1)
     adapter_name: str             # 内部名称（如 "lora_0"）
     config: LoraConfig            # 预分配配置（max_r）
-    tenant_adapter_name: str      # 面向用户的租户名（空闲时为 None）
-    tenant_config: LoraConfig     # 租户实际配置（空闲时为 None）
+    tenant_adapter_name: Optional[str] = None   # 面向用户的租户名（空闲时为 None）
+    tenant_config: Optional[LoraConfig] = None  # 租户实际配置（空闲时为 None）
+    lora_A_weights: Dict[str, torch.Tensor] = field(default_factory=dict)  # 释放时用于复位权重的初始 A 矩阵
 ```

@@ -1,63 +1,63 @@
 # Tinker Client
 
-The Tinker Client is suitable for scenarios with existing Tinker training code. After initializing with `init_tinker_client`, it patches the Tinker SDK to point to the Twinkle Server. Check the loss compatibility limits below before reusing a training loop.
+The Tinker Client fits the case where you already have Tinker training code. After `init_tinker_client` is initialized, it patches the Tinker SDK so that it points at the Twinkle Server. Before you reuse a training loop, confirm the loss compatibility scope below.
 
-## Loss compatibility
+## Loss compatibility scope
 
-The bridge accepts `cross_entropy` and `importance_sampling`. `ppo`, `cispo`, and `dro` are not implemented by this bridge and return HTTP 400 before enqueueing or changing gradients; they are never replaced with cross-entropy.
+The compatibility layer accepts `cross_entropy` and `importance_sampling`. It does not implement `ppo`, `cispo`, or `dro` yet. For those, it returns HTTP 400 when the task is enqueued, before any gradient is modified; it does not fall back to cross-entropy automatically.
 
-For compatibility with existing Twinkle cookbooks, `importance_sampling` retains Twinkle's **GRPO loss**: PPO-style clipping (`epsilon=0.2` by default), optional KL penalty (`beta=0` by default), and a mean over sequences. This differs from Tinker's [unclipped, token-summed IS objective](https://tinker-docs.thinkingmachines.ai/tinker/losses/importance-sampling/). It is not an exact replacement for Tinker IS.
+For compatibility with the existing Twinkle cookbook, `importance_sampling` keeps Twinkle's **GRPO loss**: PPO-style clipping (default `epsilon=0.2`), an optional KL penalty (default `beta=0`), and an average over the sequence. This differs from Tinker's [unclipped, token-summed IS objective](https://tinker-docs.thinkingmachines.ai/tinker/losses/importance-sampling/), so it is not a fully equivalent replacement for Tinker IS.
 
-Twinkle's DPO extension also uses `importance_sampling`, with `ref_logps` on **every** datum and interleaved chosen/rejected examples. Each data-parallel shard must receive complete pairs, including in single-rank training. Ordinary RL examples do not need pairs: batches of 1 or 3 are valid with one data rank, subject to the usual token and rate limits.
+Twinkle's DPO extension also uses `importance_sampling`. It requires `ref_logps` on **every** datum and a chosen/rejected alternating layout. Every data-parallel shard must receive complete pairs, including on a single card. Plain RL samples do not need pairing: with a data-parallel size of 1, a batch of 1 or 3 is both valid, but still subject to the usual token and rate limits.
 
 ## Initialization
 
-From the repository root, run `python -m pip install -e '.[client]'` to install the Tinker SDK version pinned by Twinkle.
+Run `python -m pip install -e . -e ./twinkle_cs/client` in the repository root to install the Tinker SDK version pinned by Twinkle.
 
 ```python
-# Initialize Tinker client before importing ServiceClient
-from twinkle import init_tinker_client
+# Initialize the Tinker client before importing ServiceClient
+from twinkle_client import init_tinker_client
 
 init_tinker_client()
 
-# Use ServiceClient directly from tinker
+# Use ServiceClient from tinker directly
 from tinker import ServiceClient
 
 service_client = ServiceClient(
     base_url='http://localhost:8000',                    # Server address
-    api_key=os.environ.get('MODELSCOPE_TOKEN')           # Recommended: set to ModelScope Token
+    api_key=os.environ.get('MODELSCOPE_TOKEN')           # Setting this to your ModelScope token is recommended
 )
 
-# Verify connection: List available models on Server
+# Verify the connection: list the models available on the server
 for item in service_client.get_server_capabilities().supported_models:
     print("- " + item.model_name)
 ```
 
-### What does init_tinker_client do?
+### What init_tinker_client does
 
-When calling `init_tinker_client`, the following operations are automatically executed:
+Calling `init_tinker_client` automatically does the following:
 
-1. Adapt Tinker to accept Twinkle API tokens and `twinkle://` checkpoint paths.
-2. Add the authentication and request headers that Twinkle Server expects.
+1. Lets Tinker accept Twinkle API tokens and `twinkle://` checkpoint paths.
+2. Adds the authentication information and request headers that the Twinkle Server needs.
 
-After initialization, import `from tinker import ServiceClient` to connect to Twinkle Server. Training code can reuse the supported endpoints subject to the loss compatibility limits above.
+After initialization, `from tinker import ServiceClient` connects to the Twinkle Server. Training code can reuse the supported interfaces, but it must follow the loss compatibility scope above.
 
-## Complete Training Example
+## Complete training example
 
-> **Note**: `DataLoader` and `Dataset` in Tinker compatible mode only support local `twinkle` imports; `twinkle_client` is not supported.
+> **Note**: in Tinker compatibility mode, `DataLoader` and `Dataset` only support imports from the local `twinkle`, not `twinkle_client`.
 
 ```python
 import os
 import numpy as np
 from tqdm import tqdm
 from tinker import types
-from twinkle import init_tinker_client
+from twinkle_client import init_tinker_client
 from twinkle.dataloader import DataLoader
 from twinkle.dataset import Dataset, DatasetMeta
 from twinkle.preprocessor import SelfCognitionProcessor
-from twinkle.server.model.tinker_datum import input_feature_to_datum
+from twinkle_client.utils.tinker_datum import input_feature_to_datum
 
-# Step 1: Initialize Tinker client before importing ServiceClient
+# Step 1: Initialize the Tinker client before importing ServiceClient
 init_tinker_client()
 
 from tinker import ServiceClient
@@ -66,37 +66,37 @@ base_model = 'Qwen/Qwen3.5-4B'
 base_url = 'http://localhost:8000'
 api_key = 'EMPTY_API_KEY'
 
-# Step 2: Prepare dataset
+# Step 2: Prepare the dataset
 dataset = Dataset(dataset_meta=DatasetMeta('ms://swift/self-cognition', data_slice=range(500)))
 dataset.set_template('Qwen3_5Template', model_id=f'ms://{base_model}', max_length=256)
-dataset.map(SelfCognitionProcessor('twinkle model', 'ModelScope Team'), load_from_cache_file=False)
+dataset.map(SelfCognitionProcessor('twinkle模型', 'twinkle团队'), load_from_cache_file=False)
 dataset.encode(batched=True, load_from_cache_file=False)
 dataloader = DataLoader(dataset=dataset, batch_size=8)
 
-# Step 3: Initialize training client
+# Step 3: Initialize the training client
 service_client = ServiceClient(base_url=base_url, api_key=api_key)
 
-# Create LoRA training client (rank=16 specifies the LoRA adapter rank)
+# Create the LoRA training client (rank=16 sets the LoRA adapter rank)
 training_client = service_client.create_lora_training_client(base_model=base_model, rank=16)
 
 # Step 4: Training loop
 for epoch in range(3):
     print(f'Epoch {epoch}')
     for step, batch in tqdm(enumerate(dataloader)):
-        # Convert Twinkle's InputFeature to Tinker's Datum format
+        # Convert Twinkle InputFeature objects to the Tinker Datum format
         input_datum = [input_feature_to_datum(input_feature) for input_feature in batch]
 
-        # Send data to Server: forward + backward propagation
+        # Send the data to the server: forward + backward
         fwdbwd_future = training_client.forward_backward(input_datum, 'cross_entropy')
 
-        # Optimizer step: update model weights with Adam
+        # Optimizer update: Adam updates the model weights
         optim_future = training_client.optim_step(types.AdamParams(learning_rate=1e-4))
 
-        # Wait for both operations to complete
+        # Wait for both operations to finish
         fwdbwd_result = fwdbwd_future.result()
         optim_result = optim_future.result()
 
-        # Compute weighted average log-loss per token for monitoring
+        # Compute the per-token weighted average log-loss for monitoring
         logprobs = np.concatenate([output['logprobs'].tolist() for output in fwdbwd_result.loss_fn_outputs])
         weights = np.concatenate([example.loss_fn_inputs['weights'].tolist() for example in input_datum])
         print(f'Loss per token: {-np.dot(logprobs, weights) / weights.sum():.4f}')
@@ -108,45 +108,45 @@ for epoch in range(3):
     print(f'Saved checkpoint to {save_result.path}')
 ```
 
-## Inference Sampling
+## Inference sampling
 
-Tinker compatible mode supports inference sampling functionality (Server needs to have Sampler service configured).
+Tinker compatibility mode supports inference sampling (the server must have a Sampler service configured).
 
-### Sampling from Training
+### Sample from training
 
-After training is complete, you can directly create a sampling client from the training client:
+After training, you can create a sampling client directly from the training client:
 
 ```python
-# Save current weights and create sampling client
+# Save the current weights and create a sampling client
 sampling_client = training_client.save_weights_and_get_sampling_client(name='my-model')
 
-# Prepare inference input
+# Prepare the inference input
 prompt = types.ModelInput.from_ints(tokenizer.encode("English: coffee break\nPig Latin:"))
 params = types.SamplingParams(
     max_tokens=20,       # Maximum number of tokens to generate
     temperature=0.0,     # Greedy sampling (deterministic output)
-    stop=["\n"]          # Stop when encountering newline
+    stop=["\n"]          # Stop at a newline
 )
 
-# Generate multiple completions
+# Generate several completions
 result = sampling_client.sample(prompt=prompt, sampling_params=params, num_samples=8).result()
 
 for i, seq in enumerate(result.sequences):
     print(f"{i}: {tokenizer.decode(seq.tokens)}")
 ```
 
-### Sampling from Checkpoint
+### Sample from a checkpoint
 
-You can also load saved checkpoints for inference:
+You can also load a saved checkpoint for inference:
 
 ```python
 import os
 from tinker import types
-from twinkle import init_tinker_client
+from twinkle_client import init_tinker_client
 from twinkle.data_format import Message, Trajectory
 from twinkle.template import Template
 
-# Initialize Tinker client before importing ServiceClient
+# Initialize the Tinker client before importing ServiceClient
 init_tinker_client()
 
 from tinker import ServiceClient
@@ -157,19 +157,19 @@ api_key = 'EMPTY_API_KEY'
 
 service_client = ServiceClient(base_url=base_url, api_key=api_key)
 
-# Create sampling client from saved checkpoint
+# Create a sampling client from a saved checkpoint
 sampling_client = service_client.create_sampling_client(
     model_path='twinkle://run_id/weights/checkpoint_name',  # twinkle:// path of the checkpoint
     base_model=base_model
 )
 
-# Use Twinkle's Template to build multi-turn dialogue input
+# Build the multi-turn conversation input with the Twinkle Template
 template = Template(model_id=f'ms://{base_model}')
 
 trajectory = Trajectory(
     messages=[
         Message(role='system', content='You are a helpful assistant'),
-        Message(role='user', content='What is your name?'),
+        Message(role='user', content='你是谁？'),
     ]
 )
 
@@ -179,10 +179,10 @@ input_ids = input_feature['input_ids'].tolist()
 prompt = types.ModelInput.from_ints(input_ids)
 params = types.SamplingParams(
     max_tokens=50,       # Maximum number of tokens to generate
-    temperature=0.2,     # Low temperature, more focused answers
+    temperature=0.2,     # Low temperature for more focused answers
 )
 
-# Generate multiple completions
+# Generate several completions
 print('Sampling...')
 future = sampling_client.sample(prompt=prompt, sampling_params=params, num_samples=8)
 result = future.result()
@@ -193,15 +193,15 @@ for i, seq in enumerate(result.sequences):
     print(f'{i}: {repr(template.decode(seq.tokens))}')
 ```
 
-### Publishing Checkpoint to ModelScope Hub
+### Publish a checkpoint to ModelScope Hub
 
-After training is complete, you can publish checkpoints to ModelScope Hub through the REST client:
+After training, you can publish the checkpoint to ModelScope Hub through the REST client:
 
 ```python
 rest_client = service_client.create_rest_client()
 
-# Publish checkpoint from tinker path
-# Need to set a valid ModelScope token as api_key when initializing the client
+# Publish the checkpoint from the tinker path
+# Requires a valid ModelScope token as api_key when the client is initialized
 rest_client.publish_checkpoint_from_tinker_path(save_result.path).result()
 print("Published checkpoint to ModelScope Hub")
 ```

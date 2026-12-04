@@ -1,3 +1,4 @@
+import hashlib
 import pickle
 import sys
 from types import SimpleNamespace
@@ -56,6 +57,28 @@ def test_npu_fallback_identity_matches_physical_device_across_visible_masks(monk
     assert npu.NPU.get_vllm_device_uuid(0) != trainer
     monkeypatch.setattr(npu.socket, 'gethostname', lambda: 'node-b')
     assert npu.NPU.get_vllm_device_uuid(3) != trainer
+
+
+def test_npu_missing_vllm_prefers_bus_id(monkeypatch):
+    """A SGLang-only deployment has no vllm; the Bus-Id fallback must still run."""
+    # None in sys.modules makes `from vllm.platforms import ...` raise ImportError,
+    # exactly as an absent package would.
+    monkeypatch.setitem(sys.modules, 'vllm', None)
+    monkeypatch.setitem(sys.modules, 'vllm.platforms', None)
+    monkeypatch.setattr(npu, '_get_npu_bus_id_from_npu_smi', lambda device_id: '0000:9d:00.0')
+
+    assert npu.NPU.get_vllm_device_uuid(0) == '0000:9d:00.0'
+
+
+def test_npu_missing_vllm_without_smi_uses_hash_fallback(monkeypatch):
+    monkeypatch.setitem(sys.modules, 'vllm', None)
+    monkeypatch.setitem(sys.modules, 'vllm.platforms', None)
+    monkeypatch.setattr(npu, '_get_npu_bus_id_from_npu_smi', lambda *args: None)
+    monkeypatch.setattr(npu.socket, 'gethostname', lambda: 'node-a')
+    monkeypatch.setenv('ASCEND_RT_VISIBLE_DEVICES', '6,8,9,13')
+
+    expected = hashlib.sha1(b'node-a:13').hexdigest()[:16]
+    assert npu.NPU.get_vllm_device_uuid(3) == expected
 
 
 def test_npu_native_uuid_is_a_serializable_string(monkeypatch):

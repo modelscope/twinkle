@@ -214,11 +214,10 @@ class MegatronStrategy:
             raise ValueError('Megatron-FSDP requires use_distributed_optimizer=True: it shards the '
                              'parameters, and only the distributed optimizer maintains the matching '
                              'master-weight shards. Drop use_megatron_fsdp, or enable the distributed optimizer.')
-        if self.device_mesh is not None and getattr(self.device_mesh, 'cp_world_size', 1) > 1:
-            # megatron asserts the same pairing on its own CLI; checked here so it fails at
-            # config-build time rather than part-way through wrapping on every rank.
-            raise ValueError('Megatron-FSDP does not support context parallelism '
-                             f'(cp_world_size={self.device_mesh.cp_world_size}). Use DDP for a CP run.')
+        # Megatron-FSDP with context parallelism is NOT refused: megatron asserts that pairing only
+        # for hybrid CP (training/arguments.py), and mcore's param/grad buffers reduce over the
+        # combined dp+cp group. Until the e2e gate (gap_20261129/QUEUE.md N1) signs it off, treat a
+        # failure under cp > 1 as a bug to fix, not as a refusal to restore.
         if self.device_mesh is not None:
             tp = getattr(self.device_mesh, 'tp_world_size', 1) or 1
             pp = getattr(self.device_mesh, 'pp_world_size', 1) or 1
@@ -432,6 +431,9 @@ class MegatronStrategy:
         # into the config object (which the run would silently ignore).
         if MegatronStrategy.uses_fsdp(ddp_config):
             from megatron.core.distributed import FullyShardedDataParallel as data_parallel_cls
+            # Its uneven DTensor shards break mcore's ShardedTensor factories at save time.
+            from twinkle.patch.megatron_fsdp_checkpoint import patch_megatron_fsdp_checkpoint
+            patch_megatron_fsdp_checkpoint()
         else:
             data_parallel_cls = MegatronDDP
 
@@ -463,11 +465,18 @@ class MegatronStrategy:
     def reduce_loss(self, local_loss, local_count, logits, logps):
         count = local_count.clamp(min=1).to(torch.int64)
         cp_size = self.device_mesh.cp_world_size or 1
-        grad_count = (count // cp_size).clamp(min=1) if cp_size > 1 else count
+        # Both bridge backends force calculate_per_token_loss=True, so mcore does NOT divide the
+        # loss by the returned count: DDP sums grads over the DP-with-CP group unscaled
+        # (gradient_scaling_factor=1.0) and finalize_model_grads applies 1/sum(num_tokens). The
+        # effective backward scale is thus loss_scale / (cp_size * count); scaling the loss by
+        # cp_size gives exactly 1/count for any count. The old count // cp_size denominator
+        # clamped back to count when count < cp_size, silently scaling grads by 1/cp_size
+        # (GRPO/GPG pass the count=1 sentinel).
+        backward_loss = local_loss * cp_size if cp_size > 1 else local_loss
         # The dict's 'loss' must be a real copy: mcore scales the FIRST tuple element in place for
         # gradient accumulation (output_tensor /= num_tokens; /= num_microbatches), so a bare
         # detach() shares storage and the reported loss gets silently divided too.
-        return local_loss, grad_count, {
+        return backward_loss, count, {
             'loss': local_loss.detach().clone(),
             'logits': logits.detach() if logits is not None else None,
             'logps': logps.detach() if logps is not None else None,
@@ -653,10 +662,17 @@ class MegatronStrategy:
         """The flat parameter/gradient buckets of a DDP-wrapped chunk. Cannot duck-type on the
         attribute name: nn.Module already defines ``buffers()`` as a method."""
         from megatron.core.distributed import DistributedDataParallel as MegatronDDP
-        from megatron.core.distributed import FullyShardedDataParallel as MegatronFSDP
         if isinstance(chunk, MegatronDDP):
             return [*chunk.buffers, *chunk.expert_parallel_buffers]
-        if isinstance(chunk, MegatronFSDP):
+        # FullyShardedDataParallel is a factory function on megatron-core>=0.20, not a class.
+        try:
+            from megatron.core.distributed.fsdp.mcore_fsdp_adapter import (FullyShardedDataParallelV1,
+                                                                          FullyShardedDataParallelV2)
+            fsdp_wrappers = (FullyShardedDataParallelV1, FullyShardedDataParallelV2)
+        except ImportError:  # pragma: no cover - depends on the installed megatron-core version
+            from megatron.core.distributed import FullyShardedDataParallel
+            fsdp_wrappers = (FullyShardedDataParallel, )
+        if isinstance(chunk, fsdp_wrappers):
             raise NotImplementedError(
                 'Offloading a Megatron-FSDP model is not supported: it holds its parameters in '
                 '`param_and_grad_buffer`, which is not the per-bucket structure DDP uses. Freeing '

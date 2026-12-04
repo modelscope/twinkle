@@ -45,7 +45,6 @@ from peft import LoraConfig
 
 import twinkle
 from twinkle import DeviceMesh, DeviceGroup, get_device_placement, get_logger
-from twinkle.cli import CLI
 from twinkle.data_format import SamplingParams
 from twinkle.dataloader import DataLoader
 from twinkle.dataset import Dataset, DatasetMeta
@@ -56,24 +55,23 @@ from twinkle.sampler import vLLMSampler
 from twinkle.template import Template
 
 logger = get_logger()
-args = CLI.from_args()
 
 # ── Configuration ─────────────────────────────────────────────────────────────
-STUDENT_MODEL_ID = args.rl.student_model_id or 'ms://Qwen/Qwen3-0.6B'
-TEACHER_MODEL_ID = args.rl.teacher_model_id or 'ms://Qwen/Qwen3-8B'
+STUDENT_MODEL_ID = 'ms://Qwen/Qwen3-0.6B'
+TEACHER_MODEL_ID = 'ms://Qwen/Qwen3-8B'
 
-MODEL_GPUS = args.infra.model_gpus or 4
-SAMPLER_GPUS = args.infra.sampler_gpus or 4
+MODEL_GPUS = 4
+SAMPLER_GPUS = 4
 NUM_GPUS = MODEL_GPUS + SAMPLER_GPUS
 
-BATCH_SIZE = args.training.batch_size or 16
-MAX_STEPS = args.training.max_steps or 1000
-LEARNING_RATE = args.optimizer.learning_rate or 5e-5
+BATCH_SIZE = 16
+MAX_STEPS = 1000
+LEARNING_RATE = 5e-05
 
-GKD_BETA = args.rl.gkd_beta
-GKD_TEMPERATURE = args.rl.gkd_temperature
-GKD_TOPK = args.rl.gkd_topk
-ADAPTER_NAME = args.lora.adapter_name or 'default'
+GKD_BETA = 0.5
+GKD_TEMPERATURE = 1.0
+GKD_TOPK = 64
+ADAPTER_NAME = 'default'
 SYSTEM_PROMPT = ('You are a helpful math assistant. Solve the problem step by step and put '
                  'your final answer within #### <number>')
 

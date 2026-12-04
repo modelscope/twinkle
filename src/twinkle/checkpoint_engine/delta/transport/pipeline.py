@@ -32,6 +32,7 @@ import zmq
 from .gather import gather_slot_entries_to_rank0
 from ..protocol.wire import DeltaFlush, DeltaParam
 from ..protocol.wire import checksum as _checksum
+from ...zmq_auth import send_auth_pyobj
 
 logger = logging.getLogger(__name__)
 
@@ -241,7 +242,7 @@ class DeltaSyncMixin:
         }
         self._ensure_wire()
         self.socket.send_string(self.topic, flags=zmq.SNDMORE)
-        self.socket.send_pyobj(meta)
+        send_auth_pyobj(self.socket, meta, self.auth_key, where='delta.send.flush')
         pos_u8 = flush.positions_cpu.to(self._wire_device, non_blocking=True).contiguous().view(torch.uint8)
         val_u8 = flush.values_gpu.contiguous().view(torch.uint8)
         self._broadcast_flush(pos_u8, val_u8)
@@ -272,7 +273,7 @@ class DeltaSyncMixin:
         }
         self._ensure_wire()
         self.socket.send_string(self.topic, flags=zmq.SNDMORE)
-        self.socket.send_pyobj(meta)
+        send_auth_pyobj(self.socket, meta, self.auth_key, where='delta.send.values_flush')
         self._broadcast_flush(None, values.view(torch.uint8))
 
     def _publish_terminal(self, first: bool) -> None:
@@ -280,7 +281,7 @@ class DeltaSyncMixin:
         meta = {"is_full": first, "encoding": self.encoding, "is_last": True, "terminal_empty": True}
         self._ensure_wire()
         self.socket.send_string(self.topic, flags=zmq.SNDMORE)
-        self.socket.send_pyobj(meta)
+        send_auth_pyobj(self.socket, meta, self.auth_key, where='delta.send.terminal')
 
     def __init__(
         self, *args, encoding: str = "indices", batch_gather: int = 32, **kwargs

@@ -16,7 +16,7 @@ start_worker() {
 start_head() {
     : "${RAY_ADDRESS:?Set RAY_ADDRESS to the Ray head address (host:port)}"
     : "${TWINKLE_SERVER_CONFIG:?Set TWINKLE_SERVER_CONFIG to the server YAML path}"
-    python -m twinkle.server check-config --config "$TWINKLE_SERVER_CONFIG"
+    python -m twinkle_server check-config --config "$TWINKLE_SERVER_CONFIG"
 
     local finished readiness_pid
 
@@ -32,6 +32,7 @@ expected_nodes = int(os.environ.get("TWINKLE_EXPECTED_RAY_NODES", "3"))
 gpus_per_node = int(os.environ.get("TWINKLE_EXPECTED_GPUS_PER_NODE", "8"))
 print(f"Waiting for {expected_nodes} Ray nodes with {gpus_per_node} GPUs each.")
 address = os.environ["RAY_ADDRESS"]
+epoch = os.environ.get("TWINKLE_RELEASE_EPOCH")
 while True:
     try:
         # GCS can accept connections before the local Ray node registers.
@@ -41,8 +42,15 @@ while True:
         time.sleep(2)
 try:
     while True:
-        counts = [node["Resources"].get("GPU", 0) for node in ray.nodes() if node["Alive"]]
-        if counts == [gpus_per_node] * expected_nodes:
+        resources = [node["Resources"] for node in ray.nodes() if node["Alive"]]
+        counts = [res.get("GPU", 0) for res in resources]
+        expected_ranks = set(range(expected_nodes))
+        if epoch:
+            ready_ranks = {rank for rank in expected_ranks
+                           if any(f"twinkle-release-{epoch}-{rank}" in res for res in resources)}
+        else:
+            ready_ranks = expected_ranks
+        if counts == [gpus_per_node] * expected_nodes and ready_ranks == expected_ranks:
             print(f"Ray ready: {expected_nodes} nodes, {sum(counts):g} GPUs.")
             break
         time.sleep(2)
@@ -56,7 +64,7 @@ PYTHON
     fi
     unset 'pids[readiness_index]' 'services[readiness_index]'
 
-    start_service python -m twinkle.server launch --config "$TWINKLE_SERVER_CONFIG"
+    start_service python -m twinkle_server launch --config "$TWINKLE_SERVER_CONFIG"
     wait_for_services
 }
 
@@ -70,6 +78,10 @@ case "$role" in
         config="${1:-/dashscope/caches/application/runtime-config/twinkle-gpu.env}"
         if [[ -f "$config" || $# -gt 0 ]]; then
             load_config "$config"
+        fi
+        if [[ -n "${TWINKLE_RELEASE_SOURCE:-}" ]]; then
+            # All ranks and their Ray workers import the same immutable checkout.
+            export PYTHONPATH="$TWINKLE_RELEASE_SOURCE/src:$TWINKLE_RELEASE_SOURCE/twinkle_cs/server/src:$TWINKLE_RELEASE_SOURCE/twinkle_cs/client/src${PYTHONPATH:+:$PYTHONPATH}"
         fi
         : "${RANK_ID:?Spectrum must supply the rank}"
         : "${RANK_IP:?Spectrum must supply the private node IP}"
@@ -95,7 +107,7 @@ case "$role" in
         mkdir -p -- "$TWINKLE_DEFAULT_SAVE_DIR" "$MODELSCOPE_CACHE"
         export RAY_ADDRESS="$MASTER_ADDRESS:6379"
         export TWINKLE_EXPECTED_RAY_NODES="${TWINKLE_EXPECTED_RAY_NODES:-3}" TWINKLE_EXPECTED_GPUS_PER_NODE=8
-        export TWINKLE_SERVER_CONFIG="${TWINKLE_SERVER_CONFIG:-$megatron_examples/server_config_h20_smoke.yaml}"
+        export TWINKLE_SERVER_CONFIG="${TWINKLE_RELEASE_YAML:-${TWINKLE_SERVER_CONFIG:-$megatron_examples/server_config_h20_smoke.yaml}}"
         case "$TWINKLE_EXPECTED_RAY_NODES" in
             2|3) ;;
             *) printf 'spectrum-group requires two or three nodes.\n' >&2; exit 2 ;;
@@ -112,7 +124,12 @@ case "$role" in
         fi
         options=(--node-ip-address="$RANK_IP" "--labels=twinkle-node=$node" --disable-usage-stats)
         health_script="$megatron_examples/deployment/spectrum_health.py"
-        start_service python "$health_script"
+        if [[ -n "${TWINKLE_RELEASE_EPOCH:-}" ]]; then
+            # The release supervisor owns the platform probe while the group is stopped.
+            options+=(--resources="{\"twinkle-release-${TWINKLE_RELEASE_EPOCH}-${RANK_ID}\":1}")
+        else
+            start_service python "$health_script"
+        fi
         if [[ "$node" == a ]]; then
             start_head --port=6379 --include-dashboard=false "${options[@]}"
         else
@@ -151,7 +168,7 @@ case "$role" in
         ;;
     server)
         : "${RAY_ADDRESS:?Set RAY_ADDRESS to the Ray head address (host:port)}"
-        exec python -m twinkle.server launch "$@"
+        exec python -m twinkle_server launch "$@"
         ;;
     *)
         printf 'Usage: twinkle-runtime {spectrum-group|h20-a|h20-b|h20-c|head|ray-head|ray-worker|server} [options]\n' >&2

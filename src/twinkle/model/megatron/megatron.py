@@ -30,11 +30,13 @@ from twinkle.data_format import InputFeature, ModelOutput, Trajectory, is_encode
 from twinkle.hub import HubOperation
 from twinkle.infra import remote_function
 from twinkle.utils import seed_from_env
+from twinkle.utils.transformers_utils import unwrap_tokenizer
 from twinkle.loss import CrossEntropyLoss, Loss
 from twinkle.metric import LossMetric, Metric, TrainMetric
 from twinkle.model.base import (ModelLoaderProtocol, TrainableModel, rotate_checkpoints,
                                  stage_checkpoint_args)
 from twinkle.model.micro_batch import (MicroBatchConfig, agree_micro_batch_count,
+                                       equalize_packed_micro_batch_plan,
                                        plan_micro_batches_contiguous, sequence_length)
 from twinkle.model.optimizer_group import BaseOptimizerGroup, TrainStatus
 from twinkle.model.tasks import _generative_reranker_score, get_task_spec_obj
@@ -46,9 +48,10 @@ from twinkle.template import Template
 from twinkle.template.utils import construct_template
 from twinkle.utils import construct_class, get_logger, pad_and_stack_tensors, selective_log_softmax
 from twinkle.utils.storage import Storage, is_remote_url, to_local
+from twinkle.utils.trainer_state import dump_trainer_state, load_trainer_state
 from .moe.router_replay import RouterReplay
 from .mtp.mtp import MtpTrainingState
-from .utils._mindspeed_runtime import ensure_mindspeed_adaptor_patched
+from .utils._mindspeed_runtime import ensure_mindspeed_adaptor_patched, finalize_megatron_npu_patches
 from .utils.utils import _find_embedding, _find_layers
 from .strategy import MegatronStrategy
 
@@ -223,6 +226,10 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         self._router_replay_applied = False
         if self._router_replay_enabled:
             kwargs['moe_enable_routing_replay'] = True
+        # MTP switches are consumed HERE, not by the bridge: ``mtp_freeze`` is twinkle's
+        # "carry the heads, don't train them" switch and is not an mcore-bridge ModelConfig field,
+        # so forwarding it would raise TypeError at build time. Training itself needs no switch --
+        # ``mtp_num_layers`` (a real config field) turning the heads on is the whole contract.
         torch_util.set_device()
         # mcore requires an initialised process group even at world_size==1.
         self._try_init_process_group(force=True)
@@ -230,6 +237,8 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         # mcore_bridge pulls in megatron.core/TE too early on NPU.
         ensure_mindspeed_adaptor_patched()
         requires('mcore_bridge')
+        import mcore_bridge  # noqa: F401
+        finalize_megatron_npu_patches()
         # Route batched pipeline P2P through the WORLD group to avoid subgroup-P2P PP hangs.
         from twinkle.patch.megatron_p2p import MegatronBatchedP2PGroupPatch
         apply_patch(None, MegatronBatchedP2PGroupPatch())
@@ -256,6 +265,7 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         # ``_attach_task_head``.
         task_head_loader = kwargs.pop('task_head_loader', None)
         task = kwargs.pop('task', None)
+        self._mtp_freeze_intent = bool(kwargs.pop('mtp_freeze', False))
         # Non-destructive: num_labels must stay in kwargs to reach ModelConfig for the seq_cls head
         # (popping it left num_labels=None and crashed OutputLayerLinear; defect68).
         num_labels = kwargs.get('num_labels', None)
@@ -301,6 +311,11 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         # MTP bookkeeping (pass gating, one-shot trainability warning, loss-tracker draining)
         # lives in the MtpTrainingState instance; the model keeps thin same-named shells below.
         self._mtp = MtpTrainingState()
+        self._mtp.frozen = self._mtp_freeze_intent
+        if self._mtp_freeze_intent:
+            # Before optimizer_group snapshots requires_grad below, so a frozen head costs no Adam
+            # state while still riding the HF export the rollout weight sync reads.
+            self._mtp.freeze(self.strategy.unwrap_model(self.model))
         # This correctly handles vocab sharding in Tensor Parallelism
         self.optimizer_group: Dict[str, MegatronOptimizerGroup] = {
             _default_adapter_name: self._construct_default_optimizer_group()
@@ -402,7 +417,7 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
             from transformers import AutoTokenizer
             processor = AutoTokenizer.from_pretrained(self.tokenizer_id, trust_remote_code=True)
             self._default_tokenizer = processor
-        tokenizer = getattr(processor, 'tokenizer', processor)
+        tokenizer = unwrap_tokenizer(processor)
         added = tokenizer.add_special_tokens({'additional_special_tokens': list(new_special_tokens)})
         if added:
             text_config = self.hf_config.get_text_config()
@@ -497,10 +512,11 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         return self._mtp.pop(loss_scale)
 
 
-    # sync=True orders the workers for PP's NCCL collectives; lazy_collect follows the global default
-    # (True) so the return keeps the Future protocol. Note the sync collect itself still materializes
-    # on the calling side -- the handle is a value wrapper there, resolved like any other.
-    @remote_function(dispatch='slice_dp', collect='tensor_dict', sync=True)
+    # No sync: the ranks are Ray actors fed by one caller, so each runs the calls in submission
+    # order (PP's NCCL P2P pairs up without a driver-side barrier) and the return stays a
+    # reference -- a caller that needs a value reads it, one that forwards it to the next remote
+    # call never materialises it here.
+    @remote_function(dispatch='slice_dp', collect='tensor_dict')
     @timed
     def forward_only(self,
                      *,
@@ -651,7 +667,7 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
     def backward(self, **kwargs):
         raise NotImplementedError('Megatron only supports `forward_backward` and `forward_only`')
 
-    @remote_function(dispatch='slice_dp', collect='tensor_dict', sync=True)
+    @remote_function(dispatch='slice_dp', collect='tensor_dict')
     @timed
     def forward_backward(self,
                          *,
@@ -663,8 +679,9 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
                          **kwargs):
         """Combined forward and backward pass using Megatron's scheduler.
 
-        sync=True is required in Ray mode: pipeline parallel's NCCL P2P needs all ranks to enter
-        simultaneously. ``get_forward_backward_func()`` picks the schedule (1F1B / interleaved /
+        No sync: every rank is a Ray actor fed by this one caller, so the ranks run the call in
+        submission order and PP's NCCL P2P pairs up without a driver-side barrier; the return is
+        a reference. ``get_forward_backward_func()`` picks the schedule (1F1B / interleaved /
         no-pipeline) and accumulates gradients across microbatches.
 
         Args:
@@ -755,6 +772,7 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
             if key in kwargs
         }
         micro_batch_plan = None
+        plan_batch_size = local_batch_size
         if mb_options.get('dynamic_batching'):
             if 'packing_algorithm' in mb_options:
                 logger.warning(
@@ -767,6 +785,28 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
                 max_tokens_per_micro_batch=mb_options.get('max_tokens_per_micro_batch'),
             )
             micro_batch_plan = self._build_micro_batch_plan(inputs, micro_batch_config, processor, mpu)
+        elif micro_batch_size is not None and get_task_spec(task).token_level_labels:
+            # Packing flattens a content-dependent number of rows per DP rank, so the fixed-stride
+            # micro-batch split can disagree across ranks and the per-micro-batch MoE token dispatch
+            # / grad all-reduce deadlocks. Agree on one count here -- every DP rank enters this
+            # collective (the gate is config-only, never content-dependent) -- and ride the same
+            # micro_batch_plan seam as dynamic batching. Equal counts return None and keep the
+            # fixed-stride split below byte-identical.
+            dp_group = mpu.get_data_parallel_group(with_context_parallel=True)
+            if dist.get_world_size(dp_group) > 1:
+                flat_rows = [
+                    row for item in inputs for row in (item if isinstance(item, (list, tuple)) else [item])
+                ]
+                packed = (processor.padding_free
+                          or any(isinstance(item, (list, tuple)) for item in inputs)
+                          or processor._any_packing(flat_rows))
+                micro_batch_plan = equalize_packed_micro_batch_plan(
+                    len(flat_rows), micro_batch_size, dp_group=dp_group, packed=packed,
+                    variable_length_ok=processor.padding_free or self.variable_seq_lengths)
+                if micro_batch_plan is not None:
+                    # The plan indexes the FLATTENED rows the processor's collate sees, not the
+                    # packed groups `inputs` still holds here.
+                    plan_batch_size = len(flat_rows)
         inputs = processor(
             inputs,
             micro_batch_size=micro_batch_size,
@@ -819,7 +859,7 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
             # kwargs by each plan group (contiguous, input-ordered), mirroring the fixed
             # stride split below.
             loss_extra_kwargs_per_mb = [
-                loss_instance.micro_batch_kwargs(kwargs, indices, local_batch_size)
+                loss_instance.micro_batch_kwargs(kwargs, indices, plan_batch_size)
                 for indices in micro_batch_plan
             ]
         elif num_microbatches <= 1:
@@ -835,6 +875,10 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
 
         _mb_counter = [0]  # mutable counter for closure
         feed_mtp = self._mtp_training_enabled(forward_only=forward_only, task=task, disable_lora=disable_lora)
+        if feed_mtp:
+            # megatron logs its MTP loss only when the chunk is in training mode.
+            for chunk in self.model:
+                chunk.train()
 
         def post_loss_function(output_tensor, inputs, logps, unpacked_logits=None, entropies=None, embeddings=None):
             mb_idx = _mb_counter[0]
@@ -919,15 +963,17 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
             routed_experts_mb = batch.pop('routed_experts', None)
             # Per-token mask selecting which tokens replay vs recompute natively; not a model argument.
             replay_mask_mb = batch.pop('replay_mask', None)
-            # MTP joint training: labels stay out of the model call so the main loss stays external;
-            # the MTP heads get next-token targets on a separate keyword, never left in ``batch``.
             # Decision readout metadata is model payload for the loss-side head, not an mcore
             # forward argument -- popped so model(**model_kwargs) never sees it.
             decision_meta = batch.pop('decision_meta', None)
             model_kwargs = batch
-            if feed_mtp and labels is not None:
-                model_kwargs = dict(batch)
-                model_kwargs['mtp_labels'] = labels
+            if feed_mtp:
+                # megatron takes the MTP response boundary from ``loss_mask`` (popped above).
+                mtp_loss_mask = self._mtp.loss_mask(completion_mask, labels)
+                if mtp_loss_mask is not None:
+                    model_kwargs = dict(batch)
+                    model_kwargs['loss_mask'] = mtp_loss_mask
+                    self._mtp.fed = True
             unwrapped_model = self.strategy.unwrap_model([model])[0]
             rr.pre_mb(unwrapped_model, batch, routed_experts_mb, replay_mask_mb)
             if disable_lora and isinstance(unwrapped_model, PeftModel):
@@ -1106,7 +1152,8 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
                     if unpacked_logits is not None:
                         _outputs['logits'] = unpacked_logits
                     elif getattr(_loss_instance, 'require_logits', False) or 'logits' in output_fields:
-                        _outputs['logits'] = output_tensor
+                        # Logit readers (score centering, SDAR) need the full sequence, like logps above.
+                        _outputs['logits'] = processor.postprocess_tensor_cp(output_tensor, cu_seqlens=cu_seqlens_q)
                     batch, _outputs = processor.unpack_packed_sequences(batch, _outputs, task=task)
                     logps = _outputs['logps']
                     entropies = _outputs.get('entropies')
@@ -1313,7 +1360,10 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
             if output_frame == 'response':
                 # The public return copy only; eval_status.outputs keeps the full-length tensors.
                 model_output = self._project_response_output(model_output, inputs, response_rows, optimizer_config)
-            if output_fields:
+            # Under PP > 1 only the last stage produces the payload channels, and only its return
+            # value is collected (get_collect_ranks prefers the last PP stage); the other stages'
+            # empty outputs have no reader.
+            if output_fields and mpu.is_pipeline_last_stage():
                 for field in output_fields:
                     if model_output.get(field) is None:
                         raise ValueError(f'output_fields requested {field!r} but this forward produced none')
@@ -1668,12 +1718,11 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
             raise NotImplementedError(
                 f'Unsupported scheduler: {scheduler_cls}, only support OptimizerParamScheduler currently.')
 
-    # sync=True: an optimizer step is a barrier in the training loop's semantics -- the very next
-    # remote call (weight sync, eval, save) must observe the stepped parameters. Making it declared-
-    # sync (rather than each recipe wrapping its call in collect()) also materializes worker
-    # exceptions at the call site in ray mode: a failed step surfaces immediately instead of parking
-    # inside the discarded LazyCollect and logging "Unhandled error" per rank.
-    @remote_function(dispatch='all', sync=True)
+    # No sync: an actor runs its calls in submission order, so the very next remote call (weight
+    # sync, eval, save) already observes the stepped parameters. A failed step surfaces through the
+    # caller's unread-result check at its next call (``_raise_pending_failures`` in dispatch.py)
+    # instead of parking inside the discarded LazyCollect.
+    @remote_function(dispatch='all')
     @timed
     def clip_grad_and_step(self, max_grad_norm: float = 1.0, norm_type=2, **kwargs):
         # defect44: capture the lr this update consumes before lr_step advances the schedule.
@@ -1780,8 +1829,7 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
             def _finalize_async_checkpoint() -> None:
                 rank = dist.get_rank()
                 if rank == 0:
-                    with open(state_path, 'w') as f:
-                        json.dump(trainer_state, f, indent=2)
+                    dump_trainer_state(trainer_state, state_path, indent=2)
                     tracker_path = os.path.join(checkpoint_dir, 'latest_checkpointed_iteration.txt')
                     with open(tracker_path, 'w') as f:
                         # frozen trigger-time step, not the live cur_step which training advances before
@@ -1802,8 +1850,7 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
             return lease.target
         rank = dist.get_rank() if dist.is_initialized() else 0
         if rank == 0 and save_optimizer:
-            with open(state_path, 'w') as f:
-                json.dump(trainer_state, f, indent=2)
+            dump_trainer_state(trainer_state, state_path, indent=2)
 
         # Copy the run metadata and rotate only after every checkpoint component has completed:
         # commit flushes this rank's files, and the seal inside it orders the barrier and
@@ -1865,7 +1912,7 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
             self._load_task_head_checkpoint(checkpoint_dir, adapter_name)
             optimizer_config = self.optimizer_group.get(adapter_name)
             if optimizer_config is not None and optimizer_config.optimizer is not None:
-                optimizer_config.optimizer.reload_model_params()
+                self._refresh_optimizer_weights(optimizer_config.optimizer)
 
         if dist.is_initialized():
             dist.barrier()
@@ -1914,8 +1961,7 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
 
         trainer_state_path = os.path.join(to_local(checkpoint_dir, require=('trainer_state.json',)),
                                           'trainer_state.json')
-        with open(trainer_state_path) as f:
-            trainer_state = json.load(f)
+        trainer_state = load_trainer_state(trainer_state_path)
         from twinkle.model.base import warn_cumulative_metric_state_not_restored
         warn_cumulative_metric_state_not_restored(optimizer_config, 'megatron')
         result = {
@@ -1957,8 +2003,23 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
             replica_id=mpu.get_data_parallel_rank(with_context_parallel=True),
         )
 
-    @staticmethod
+    def _refresh_optimizer_weights(self, optimizer) -> None:
+        """Make the optimizer's view of the weights match what ``load`` just wrote.
+
+        Under Megatron-FSDP the module parameters ARE the optimizer's fp32 main weights, and the
+        bf16 compute weights are refreshed from them after ``optimizer.step()`` only (mcore's
+        ``_copy_main_params_to_model_params``): a resumed run would otherwise forward its first
+        step through the stale compute weights. Every other layout keeps separate model params,
+        which ``reload_model_params`` re-reads.
+        """
+        if self.strategy.uses_fsdp(self.strategy.ddp_config):
+            for model_chunk in optimizer.model_chunks:
+                model_chunk.param_and_grad_buffer.copy_main_weights_to_model_weights()
+        else:
+            optimizer.reload_model_params()
+
     def _generate_state_dict(
+        self,
         model: list,
         optimizer=None,
         opt_param_scheduler=None,
@@ -1975,9 +2036,11 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         # DDP/FSDP/Float16Module wrappers prepend 'module.' to every sharded key. The checkpoint
         # contract (legacy save_mcore_checkpoint/load_mcore_checkpoint, mcore->HF conversion) uses
         # bare mcore names, and both this save path and the resume load template go through here,
-        # so unwrap at the single seam.
-        from megatron.core.utils import unwrap_model
-        model = unwrap_model(model)
+        # so unwrap at the single seam. mcore's own unwrap_model does not know the MegatronFSDP
+        # inner wrapper (only the mcore_fsdp_adapter around it), so it stops one level short and
+        # sharded_state_dict is then called on a wrapper that has no such method; the strategy's
+        # unwrap is the version-aware one that already handles both FSDP generations.
+        model = self.strategy.unwrap_model(model)
 
         state_dict: dict = {
             'checkpoint_version': 3.0,
@@ -2334,14 +2397,23 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
             # full weights with adapter_name='' while the model is still PeftModel-wrapped, and indexing
             # peft_config[''] there raises KeyError.
             if is_peft_format and isinstance(model[0], PeftModel):
-                config = model[0].peft_config[adapter_name]
-                target_modules = config.target_modules
-                config.target_modules = 'all-linear'
-                model[0].peft_config[adapter_name].save_pretrained(output_dir)
-                config.target_modules = target_modules
+                self._adapter_config_for_save(model[0].peft_config[adapter_name]).save_pretrained(output_dir)
 
         if dist.is_initialized():
             dist.barrier()
+
+    @staticmethod
+    def _adapter_config_for_save(config: PeftConfig) -> PeftConfig:
+        """The adapter config a checkpoint records, carrying the LoRA scope its reload can act on.
+
+        The config in use holds this host's expansion of the caller's target spec (per chunk, with
+        backend-specific module names), which means nothing where the adapter is reloaded. The
+        caller's request, kept on the config as ``_requested_target_modules``, is recorded instead;
+        an adapter added from a directory carries none and keeps the widest keyword.
+        """
+        from dataclasses import replace
+
+        return replace(config, target_modules=getattr(config, '_requested_target_modules', None) or 'all-linear')
 
     def _save_megatron_format(self, output_dir: str, adapter_name: str, lora_converter=None):
         """Save in Megatron checkpoint format."""
@@ -2367,7 +2439,7 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         if is_global_zero:
             self.hf_config.save_pretrained(output_dir)
             if isinstance(model[0], PeftModel):
-                model[0].peft_config[adapter_name].save_pretrained(output_dir)
+                self._adapter_config_for_save(model[0].peft_config[adapter_name]).save_pretrained(output_dir)
 
         # Finalize barrier: ensure all ranks finish writing model_rank*.pt
         # before the caller proceeds (e.g. uploading / loading the ckpt).
@@ -2424,7 +2496,7 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         freeze_vit = kwargs.pop('freeze_vit', True)
         freeze_aligner = kwargs.pop('freeze_aligner', True)
         model = self.strategy.unwrap_model(self.model)
-        original_target_modules: List[str] = []
+        original_target_modules: Union[str, List[str]] = []
         original_modules_to_save: List[str] = []
         if isinstance(config_or_dir, str):
             config_or_dir = HubOperation.download_model(config_or_dir)
@@ -2435,11 +2507,14 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
             # to each chunk's expansion inside it, and a virtual-PP chunk has its own module names,
             # so re-expanding a previous chunk's result would target the wrong layers and skip this
             # chunk's freeze_* filtering. modules_to_save is captured for the same reason.
-            if isinstance(config_or_dir.target_modules, str):
-                original_target_modules = [config_or_dir.target_modules]
-            else:
-                original_target_modules = list(config_or_dir.target_modules or [])
+            # A str is kept as is: a regex must reach PEFT as a str (it applies re.fullmatch to a
+            # str and suffix matching to a list, so a list would match nothing) and a keyword is
+            # wrapped by get_target_modules itself.
+            original_target_modules = config_or_dir.target_modules or []
             original_modules_to_save = list(config_or_dir.modules_to_save or [])
+            # The loop overwrites target_modules on this very object with each chunk's expansion. The
+            # request stays reachable beside it: it is what a saved adapter_config has to record.
+            config_or_dir._requested_target_modules = original_target_modules
 
         _models = []
         for _model in model:
@@ -2597,7 +2672,12 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
                 if isinstance(_model, PeftModel):
                     _model.unmerge_adapter()
 
-        if base_sync_done and adapter_name:
+        # A merged publication carries the policy and must fold the adapter in on EVERY call;
+        # base_sync_done only separates base from adapter in the LoRA-only protocol (see the
+        # transformers backend's sync_weights).
+        merged_peft = merge_and_sync and any(
+            isinstance(_model, PeftModel) for _model in self.strategy.unwrap_model(self.model))
+        if adapter_name and (base_sync_done or merged_peft):
             # The first base model synchronization finished, and is lora training
             if merge_and_sync:
 
@@ -2662,17 +2742,46 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
     # send_weights / prepare_ema_sender / receive_weights_ema are inherited from
     # CheckpointEngineMixin (transport protocol); the weight-source hooks below feed them.
 
+    @contextmanager
+    def _adapters_merged_in_place(self):
+        """Fold every chunk's LoRA into its base weights for the duration of the block, then undo it.
+
+        The merged base parameter is what a bare reference holds, so a PEFT policy's stream skips the
+        adapter tensors and spells the base weights the bare way (same rule as the transformers
+        backend's paired EMA).
+        """
+        models = self.strategy.unwrap_model(self.model)
+        for _model in models:
+            if isinstance(_model, PeftModel):
+                _model.merge_adapter()
+        try:
+            yield models
+        finally:
+            for _model in models:
+                if isinstance(_model, PeftModel):
+                    _model.unmerge_adapter()
+
     def _get_local_weight_generator(self):
         """Yield (name, local_param_data) for this rank's Megatron shard.
 
         Iterates each model chunk's named_parameters directly — no HF conversion,
         no TP allgather.  Names are prefixed with ``chunk{i}.`` to disambiguate VPP
-        chunks.  The paired reference (same parallel_spec) uses identical naming.
+        chunks.  The paired reference (same parallel_spec) uses identical naming. A PEFT chunk is
+        read with its adapter merged and spelled like the bare reference.
         """
-        models = self.strategy.unwrap_model(self.model)
-        for chunk_idx, chunk in enumerate(models):
-            for name, param in chunk.named_parameters():
-                yield f'chunk{chunk_idx}.{name}', param.data
+        with self._adapters_merged_in_place() as models:
+            for chunk_idx, chunk in enumerate(models):
+                merged = isinstance(chunk, PeftModel)
+                for name, param in chunk.named_parameters():
+                    if merged:
+                        if is_lora_key(name):
+                            continue
+                        name = normalize_param_name(name, keep_base_layer=False)
+                    yield f'chunk{chunk_idx}.{name}', param.data
+
+    def _get_local_ema_source_state(self):
+        """The in-process EMA source: the merged, bare-spelled local shards (see the generator above)."""
+        return dict(self._get_local_weight_generator())
 
     def _get_local_state_dict(self):
         """Return {name: param_data} for this rank's local Megatron shard."""
@@ -2703,16 +2812,17 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         target_modules = config.target_modules
         config.target_modules = 'all-linear'
         _peft_config = config.to_dict() if hasattr(config, 'to_dict') else dict(config)
+        config.target_modules = target_modules
         _peft_config['target_modules'] = target_modules
         return _peft_config
 
     @staticmethod
     def get_target_modules(model: 'torch.nn.Module',
-                           target_modules: List[str],
+                           target_modules: Union[str, List[str]],
                            *,
                            freeze_llm: bool = False,
                            freeze_vit: bool = True,
-                           freeze_aligner: bool = True) -> List[str]:
+                           freeze_aligner: bool = True) -> Union[str, List[str]]:
         """Expand the ``all-*`` keywords into concrete module names, honouring the freeze_* partition.
 
         On a multimodal model an ``all-*`` keyword must respect freeze_llm / freeze_vit /
@@ -2720,6 +2830,16 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         read from the live model, never hardcoded; explicit names are kept verbatim.
         """
         import torch
+
+        # A regex (str) is returned as is: PEFT matches a str with re.fullmatch itself, and nothing
+        # here can widen or filter a pattern the user wrote. It must not be wrapped in a list, which
+        # turns it into one literal module name under PEFT's suffix matching. A keyword given as a
+        # str ('all-linear') is wrapped here and takes the expansion below.
+        keywords = ('all-linear', 'all-embedding', 'all-router')
+        if isinstance(target_modules, str):
+            if target_modules not in keywords:
+                return target_modules
+            target_modules = [target_modules]
 
         def find_all_linears(model: torch.nn.Module) -> List[str]:
             from megatron.core.extensions.transformer_engine import (TEGroupedLinear, TELayerNormColumnParallelLinear,
@@ -2738,7 +2858,6 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
             from megatron.core.transformer.moe.router import TopKRouter
             return _find_layers(model, lambda name, module: isinstance(module, TopKRouter) and 'lora' not in name)
 
-        keywords = ('all-linear', 'all-embedding', 'all-router')
         # Explicit names are kept verbatim; only the all-* keywords are expanded (and, on a
         # multimodal model, filtered by tower).
         explicit = [t for t in target_modules if t not in keywords]

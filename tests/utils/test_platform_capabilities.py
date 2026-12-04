@@ -6,7 +6,9 @@ These pin the contract that replaced the scattered
 class provides the CUDA-like default and each platform overrides only what
 actually differs.
 """
+import hashlib
 import os
+import sys
 
 import pytest
 
@@ -15,6 +17,7 @@ from types import SimpleNamespace
 from twinkle.checkpoint_engine import (CheckpointEngineManager, HCCLCheckpointEngine, NCCLCheckpointEngine,
                                        XCCLCheckpointEngine)
 from twinkle.utils.platforms import GPU, HCCL_SOCKET_ENV_KEYS, Metax, MPS, NPU, Platform, XPU, hccl_socket_env_scope
+from twinkle.utils.platforms import xpu
 
 
 def test_gpu_uses_base_defaults():
@@ -108,6 +111,53 @@ def test_xpu_overrides_capabilities_explicitly():
     for capability in ('bootstrap', 'requires_unbound_default_pg', 'requires_unbound_pg_for_subgroups',
                        'ray_resources', 'checkpoint_engine'):
         assert capability in XPU.__dict__, f'XPU must override {capability} explicitly'
+
+
+def _block_vllm_import(monkeypatch):
+    # None in sys.modules makes `from vllm.platforms import ...` raise ImportError,
+    # exactly as an absent package would (SGLang-only deployment).
+    monkeypatch.setitem(sys.modules, 'vllm', None)
+    monkeypatch.setitem(sys.modules, 'vllm.platforms', None)
+
+
+def test_xpu_missing_vllm_prefers_bus_id(monkeypatch):
+    """Without vllm the xpu-smi fallback chain must run, Bus-Id first."""
+    _block_vllm_import(monkeypatch)
+    monkeypatch.setattr(xpu, '_get_xpu_bus_id_from_xpu_smi', lambda device_id: '0000:3b:00.0')
+    monkeypatch.setattr(xpu, '_get_xpu_uuid_from_xpu_smi', lambda device_id: 'XPU-smi-uuid')
+
+    assert XPU.get_vllm_device_uuid(0) == '0000:3b:00.0'
+
+
+def test_xpu_missing_vllm_falls_back_to_uuid_then_hash(monkeypatch):
+    _block_vllm_import(monkeypatch)
+    monkeypatch.setattr(xpu, '_get_xpu_bus_id_from_xpu_smi', lambda device_id: None)
+    monkeypatch.setattr(xpu, '_get_xpu_uuid_from_xpu_smi', lambda device_id: 'XPU-smi-uuid')
+    assert XPU.get_vllm_device_uuid(0) == 'XPU-smi-uuid'
+
+    monkeypatch.setattr(xpu, '_get_xpu_uuid_from_xpu_smi', lambda device_id: None)
+    monkeypatch.setattr(xpu.socket, 'gethostname', lambda: 'node-x')
+    monkeypatch.setenv('CUDA_VISIBLE_DEVICES', '2')
+    expected = hashlib.sha1(b'node-x:2:0').hexdigest()[:16]
+    assert XPU.get_vllm_device_uuid(0) == expected
+
+
+def test_xpu_vllm_not_implemented_keeps_existing_fallback(monkeypatch):
+    def unsupported(*args):
+        raise NotImplementedError
+
+    monkeypatch.setitem(sys.modules, 'vllm.platforms', SimpleNamespace(
+        current_platform=SimpleNamespace(get_device_uuid=unsupported)))
+    monkeypatch.setattr(xpu, '_get_xpu_bus_id_from_xpu_smi', lambda device_id: '0000:3b:00.0')
+
+    assert XPU.get_vllm_device_uuid(0) == '0000:3b:00.0'
+
+
+def test_xpu_vllm_uuid_passes_through(monkeypatch):
+    monkeypatch.setitem(sys.modules, 'vllm.platforms', SimpleNamespace(
+        current_platform=SimpleNamespace(get_device_uuid=lambda device_id: f'XPU-vllm-{device_id}')))
+
+    assert XPU.get_vllm_device_uuid(2) == 'XPU-vllm-2'
 
 
 def test_metax_keeps_gpu_behaviour():

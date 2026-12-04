@@ -57,6 +57,28 @@ def test_deterministic():
     assert r._derive_seed(_traj('7', 2)) == r._derive_seed(_traj('7', 2))
 
 
+def test_same_triple_replays_identical_seed():
+    """T16-2: the identity is (group, sample, attempt); an attempt stamped explicitly as 0 is the default."""
+    r = _rollout(42)
+    explicit = {'group_key': '7', 'sample_index': 2, 'group_attempt': 0}
+    assert r._derive_seed(explicit) == r._derive_seed(_traj('7', 2))
+
+
+def test_attempt_changes_seed():
+    """T16-2: a regenerated group must draw samples DIFFERENT from the ones it already produced.
+    ``group_attempt`` was left out of the identity, so ``dynamic_sample`` re-drew the per-sample seeds of
+    the trajectories it had just rejected.
+
+    Kills: the attempt dropped from the identity. Reverse: remove ``group_attempt`` from the identity
+    string -> the seeds collide.
+    """
+    r = _rollout(42)
+    first = r._derive_seed({'group_key': '7', 'sample_index': 2, 'group_attempt': 0})
+    again = r._derive_seed({'group_key': '7', 'sample_index': 2, 'group_attempt': 1})
+    assert first != again
+    assert 0 <= again < 2**31
+
+
 def test_base_seed_changes():
     assert _rollout(42)._derive_seed(_traj('7', 2)) != _rollout(43)._derive_seed(_traj('7', 2))
 

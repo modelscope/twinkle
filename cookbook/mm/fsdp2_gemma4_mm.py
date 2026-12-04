@@ -7,30 +7,50 @@ from transformers import (
 
 import twinkle
 from twinkle import DeviceMesh, Platform, get_device_placement, get_logger
-from twinkle.cli import CLI
 from twinkle.dataloader import DataLoader
 from twinkle.dataset import Dataset, DatasetMeta
 from twinkle.model import TransformersModel
 
 logger = get_logger()
-args = CLI.from_args()
+
+# Cookbook configuration.
+FSDP_SIZE = None
+DP_SIZE = 2
+EP_SIZE = None
+MODE = 'local'
+TRAIN_SAMPLES = 2000
+DATASET_ID = 'ms://AI-ModelScope/LaTeX_OCR'
+TEMPLATE_CLS = 'Gemma4Template'
+MODEL_ID = 'ms://google/gemma-4-12b-it'
+BATCH_SIZE = 2
+STRATEGY = 'accelerate'
+LORA_CONFIG = {'target_modules': 'all-linear', 'r': 8, 'lora_alpha': 32, 'lora_dropout': 0.05}
+ADAPTER_NAME = 'default'
+GRADIENT_ACCUMULATION_STEPS = 4
+OPTIMIZER_CLS = 'AdamW'
+LEARNING_RATE = 0.0001
+SCHEDULER_CLS = 'CosineWarmupScheduler'
+NUM_WARMUP_STEPS = 0
+EVAL_SAMPLES = 100
+SAVE_STEPS = 200
+LOG_INTERVAL = 10
 
 ########## Construct a device_mesh ##########
 device_mesh = DeviceMesh.from_sizes(
-    fsdp_size=args.infra.fsdp_size,
-    dp_size=args.infra.dp_size,
-    ep_size=args.infra.ep_size,
+    fsdp_size=FSDP_SIZE,
+    dp_size=DP_SIZE,
+    ep_size=EP_SIZE,
     device_type=Platform.get_platform().device_prefix(),
 )
 # use torchrun mode
-twinkle.initialize(mode=args.infra.mode, global_device_mesh=device_mesh)
+twinkle.initialize(mode=MODE, global_device_mesh=device_mesh)
 
 ########## hyperparameters ##########
-IGNORE_MISMATCHED_SIZES = args.extra.get('ignore_mismatched_sizes', True)
+IGNORE_MISMATCHED_SIZES = True
 
 ### reduce model layers for debug
-TEXT_NUM_LAYERS = args.extra.get('text_num_layers', None)
-VISION_NUM_LAYERS = args.extra.get('vision_num_layers', None)
+TEXT_NUM_LAYERS = None
+VISION_NUM_LAYERS = None
 
 
 from twinkle.preprocessor import Preprocessor
@@ -61,18 +81,18 @@ def eval(model, eval_dataloader):
 def train():
 
     ### prepare dataset and dataloader
-    train_samples = args.training.train_samples or 2000
-    dataset = Dataset(dataset_meta=DatasetMeta(args.dataset.dataset_id, data_slice=range(train_samples)))
+    train_samples = TRAIN_SAMPLES or 2000
+    dataset = Dataset(dataset_meta=DatasetMeta(DATASET_ID, data_slice=range(train_samples)))
     # Set template to prepare encoding
-    dataset.set_template(args.template.template_cls, model_id=args.model.model_id)
+    dataset.set_template(TEMPLATE_CLS, model_id=MODEL_ID)
     # Preprocess the dataset to standard format
     dataset.map(preprocess_func=LatexOCRProcessor)
     # Encode dataset
     dataset.encode()
-    dataloader = DataLoader(dataset=dataset, batch_size=args.training.batch_size)
+    dataloader = DataLoader(dataset=dataset, batch_size=BATCH_SIZE)
 
     config, kwargs = AutoConfig.from_pretrained(
-        args.model.model_id,
+        MODEL_ID,
         trust_remote_code=True,
         return_unused_kwargs=True,
     )
@@ -91,10 +111,10 @@ def train():
 
     # Use a TransformersModel
     model = TransformersModel(
-        model_id=args.model.model_id,
+        model_id=MODEL_ID,
         config=config,
         device_mesh=device_mesh,
-        strategy=args.model.strategy,
+        strategy=STRATEGY,
         ignore_mismatched_sizes=IGNORE_MISMATCHED_SIZES,
         fsdp_config={
             'reshard_after_forward': True,
@@ -109,17 +129,17 @@ def train():
         },
     )
 
-    lora_config = LoraConfig(**args.get_lora_args())
+    lora_config = LoraConfig(**LORA_CONFIG)
 
     # Add a lora to model
-    model.add_adapter_to_model(args.lora.adapter_name, lora_config,
-                               gradient_accumulation_steps=args.training.gradient_accumulation_steps)
+    model.add_adapter_to_model(ADAPTER_NAME, lora_config,
+                               gradient_accumulation_steps=GRADIENT_ACCUMULATION_STEPS)
     # Add Optimizer
-    model.set_optimizer(optimizer_cls=args.optimizer.optimizer_cls, lr=args.optimizer.learning_rate)
+    model.set_optimizer(optimizer_cls=OPTIMIZER_CLS, lr=LEARNING_RATE)
 
     # Add LRScheduler
     model.set_lr_scheduler(
-        scheduler_cls=args.scheduler.scheduler_cls, num_warmup_steps=args.scheduler.num_warmup_steps,
+        scheduler_cls=SCHEDULER_CLS, num_warmup_steps=NUM_WARMUP_STEPS,
         num_training_steps=len(dataloader))
 
     logger.info(get_device_placement())
@@ -129,20 +149,20 @@ def train():
     best_eval_loss = float('inf')
 
     ### eval dataset and dataloader
-    eval_samples = args.training.eval_samples or 100
-    eval_dataset = Dataset(dataset_meta=DatasetMeta(args.dataset.dataset_id, data_slice=range(eval_samples)))
-    eval_dataset.set_template(args.template.template_cls, model_id=args.model.model_id)
+    eval_samples = EVAL_SAMPLES or 100
+    eval_dataset = Dataset(dataset_meta=DatasetMeta(DATASET_ID, data_slice=range(eval_samples)))
+    eval_dataset.set_template(TEMPLATE_CLS, model_id=MODEL_ID)
     eval_dataset.map(preprocess_func=LatexOCRProcessor)
     eval_dataset.encode()
-    eval_dataloader = DataLoader(dataset=eval_dataset, batch_size=args.training.batch_size)
-    save_step = args.training.save_steps
+    eval_dataloader = DataLoader(dataset=eval_dataset, batch_size=BATCH_SIZE)
+    save_step = SAVE_STEPS
     for step, batch in tqdm(enumerate(dataloader), total=len(dataloader)):
         # Do forward and backward
         model.forward_backward(inputs=batch)
         # Step
         model.clip_grad_and_step()
 
-        if step % args.training.log_interval == 0:
+        if step % LOG_INTERVAL == 0:
             # Print metric
             metric = model.calculate_metric(is_training=True)
             logger.info(f'Current is step {step} of {len(dataloader)}, Train metric: {metric}')

@@ -1,27 +1,34 @@
 # Filter
 
-预处理器是用于数据 ETL 的脚本。它的作用是将杂乱、未清洗的数据转换为标准化、清洗过的数据。Twinkle 支持的预处理方式是运行在 dataset.map 方法上。
-
-Filter 的基类：
+过滤器逐行判断一条样本是否保留，通过 `dataset.filter` 运行。`filter` 固定以 `batched=False` 调用，所以过滤器收到的是**单行 dict**，返回 `bool`，`False` 的行被丢弃。
 
 ```python
-class DataFilter:
+from twinkle.preprocessor import DataFilter
+
+class MyFilter(DataFilter):
 
     def __call__(self, row) -> bool:
-        ...
+        return bool(row.get('query')) and bool(row.get('response'))
+
+dataset.filter(MyFilter)
+dataset.filter('ms://MyGroup/MyFilter')
 ```
 
-格式为传入一个原始样本，输出一个`boolean`。Filter可以发生在Preprocessor的之前或之后，组合使用：
-```python
-dataset.filter(...)
-dataset.map(...)
-dataset.filter(...)
-```
-
-Filter 包含 __call__ 方法，这意味着你可以使用 function 来代替类：
+也可以直接写普通函数：
 
 ```python
 def my_custom_filter(row):
-    ...
-    return True
+    return len(row['response']) > 0
+
+dataset.filter(my_custom_filter)
 ```
+
+过滤可以发生在预处理之前或之后，组合使用：
+
+```python
+dataset.filter(...)      # 先去掉脏数据
+dataset.map(...)         # 再标准化
+dataset.filter(...)      # 标准化后再筛一次
+```
+
+> 注意区分两个 `Filter`：`DataFilter` 是 `dataset.filter` 的逐行布尔过滤器；`twinkle.preprocessor.Filter` 是质量流水线的选行步骤（实现 `keep(row)`，返回 `(kept, dropped)`），见 [Preprocessor](Preprocessor.md)。

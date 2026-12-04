@@ -1,46 +1,39 @@
 # 模型输出
 
-模型输出的详细类型定义。
-
-## OutputType
-
-OutputType 定义了模型输出支持的数据类型:
+`ModelOutput` 是模型 `forward` 的返回，`LossOutput` 是损失函数的返回，都是 `TypedDict`。
 
 ```python
-OutputType = Union[np.ndarray, 'torch.Tensor', List[Any]]
-```
+OutputType = Union[np.ndarray, torch.Tensor, List[Any], float]
 
-支持 NumPy 数组、PyTorch 张量或任意类型的列表。
-
-## ModelOutput
-
-ModelOutput 是 Twinkle 用于表示模型输出的标准类。该类适配于 transformers/megatron 等模型结构。
-
-```python
 class ModelOutput(TypedDict, total=False):
-    logits: OutputType
-    loss: OutputType
+    logits: Optional[OutputType]
+    loss: Optional[OutputType]
+    logps: Optional[OutputType]
+    values: Optional[OutputType]
+    num_tokens: Optional[OutputType]
+    embeddings: Optional[OutputType]
+    routed_experts: Optional[OutputType]
+    channel_loss: dict[str | None, OutputType] | None
+    field_frames: Dict[str, str]
+    episode_ids: List[str]
+    response_token_ids: List[List[int]]
+    tokenizer_fingerprint: Optional[str]
+
+class LossOutput(TypedDict, total=False):
+    loss: Optional[OutputType]
+    num_tokens: Optional[OutputType]
+    channel_loss: dict[str | None, OutputType] | None
 ```
 
-ModelOutput 本质上是一个 Dict。其字段来自于模型的输出和 loss 计算。
+| 字段 | 含义 |
+|---|---|
+| `logits` | 模型输出的 logits，`[B, T, V]`，与 `labels` 配合算 loss |
+| `loss` | 模型或损失函数算出的损失；分布式训练按 `num_tokens` 做全局平均 |
+| `logps` | 每个 token 取 `labels` 对应 token 的 log 概率 |
+| `num_tokens` | `loss` 对应的 token 分母 |
+| `values` | critic 模型输出的逐 token 价值 |
+| `embeddings` | embedding 任务的池化输出 |
+| `routed_experts` | MoE 各 token 路由的专家 |
+| `channel_loss` | 按 `InputFeature.channel` 分组的损失，键为通道名，`None` 为整体 |
 
-- logits: 一般是 [BatchSize * SequenceLength * VocabSize] 尺寸,和 labels 配合计算 loss
-- loss: 实际残差
-
-ModelOutput 是 Twinkle 中所有模型输出的标准接口。
-
-使用示例:
-
-```python
-from twinkle.data_format import ModelOutput
-
-# 在模型的 forward 方法中
-def forward(self, inputs):
-    ...
-    return ModelOutput(
-        logits=logits,
-        loss=loss
-    )
-```
-
-> 注意:ModelOutput 使用 TypedDict 定义,意味着它在运行时是一个普通的 dict,但在类型检查时会提供类型提示。
+`field_frames`、`episode_ids`、`response_token_ids`、`tokenizer_fingerprint` 只在请求 `output_frame='response'` 时出现：`field_frames` 声明每个字段是 `response`（按响应 token）、`sequence`（按输入 token）还是 `row`（按样本）帧，`episode_ids` 与 `response_token_ids` 给出每个响应行所属的轨迹与对齐的 token。`select_model_output(value, indices, batch_size)` 按行下标选取这些字段并保留元信息。

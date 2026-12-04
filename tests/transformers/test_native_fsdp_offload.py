@@ -29,9 +29,15 @@ class PlacementModule:
 
 @pytest.fixture
 def strategy(monkeypatch):
+    from twinkle.utils.framework import Torch
     monkeypatch.setattr(torch.cuda, 'is_available', lambda: False)
     monkeypatch.setattr(offload, 'release_caching_allocator', lambda: None)
-    return NativeFSDPStrategy(enable_ep=False)
+    # Torch._device_module() is lru_cached per process, so a prior test's CPU resolution
+    # would otherwise mask this test's torch.cuda.synchronize patch. Clear it on both sides
+    # so each test's own is_available patch decides the device module, independent of order.
+    Torch._device_module.cache_clear()
+    yield NativeFSDPStrategy(enable_ep=False)
+    Torch._device_module.cache_clear()
 
 
 @pytest.mark.parametrize('offload_model,with_optimizer', [(True, False), (False, True), (True, True)])

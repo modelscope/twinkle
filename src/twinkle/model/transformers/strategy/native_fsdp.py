@@ -8,8 +8,9 @@ from torch.distributed.device_mesh import DeviceMesh as TorchDeviceMesh
 from torch.distributed.fsdp import FSDPModule, fully_shard
 from typing import TYPE_CHECKING, Any, Dict, List, Literal, Mapping, Optional, Set
 
-from twinkle.model.state_dict_utils import collect_local_state, is_lora_state_key, is_saveable_adapter_key
+from twinkle.model.state_dict_utils import collect_local_state, is_lora_state_key, key_belongs_to_adapter
 from twinkle.utils import DeviceMesh, Platform, get_logger, torch_util
+from twinkle.utils.framework import Torch
 from twinkle.utils.torch_utils import clone_state_dict_to_cpu
 from .base import TransformerStrategyBase
 from .base import fsdp_pretrained_load_context
@@ -81,26 +82,6 @@ class NativeFSDPStrategy(TransformerStrategyBase):
         is_source_rank = self.is_pretrained_loading_source()
         self.set_rank0_pre_ep_full_state_dict(clone_state_dict_to_cpu(model.state_dict()) if is_source_rank else {})
         self._pre_ep_state_captured = True
-
-    def prepare_adapter_config(self, config_or_dir, *, enable_ep: bool):
-        if not enable_ep:
-            return config_or_dir
-
-        from peft import LoraConfig
-
-        if not isinstance(config_or_dir, LoraConfig):
-            return config_or_dir
-
-        target_params = getattr(config_or_dir, 'target_parameters', None) or []
-        if target_params:
-            if getattr(config_or_dir, 'use_dora', False):
-                raise ValueError('PEFT ParamWrapper does not support use_dora=True with target_parameters; '
-                                 'disable DoRA when training expert parameters.')
-            if getattr(config_or_dir, 'lora_bias', False):
-                raise ValueError('PEFT ParamWrapper does not support lora_bias=True with target_parameters.')
-            if float(getattr(config_or_dir, 'lora_dropout', 0.0)) > 0.0:
-                raise ValueError('PEFT ParamWrapper does not support lora_dropout>0 with target_parameters.')
-        return config_or_dir
 
     def set_rank0_pre_ep_full_state_dict(self, state_dict: Dict[str, torch.Tensor]) -> None:
         self._rank0_pre_ep_full_state_dict = state_dict
@@ -435,8 +416,7 @@ class NativeFSDPStrategy(TransformerStrategyBase):
             move_grads(module, device)
         if moved_optimizer and optimizer is not None:
             move_optimizer_state(optimizer, device)
-        if torch.cuda.is_available():
-            torch.cuda.synchronize()
+        Torch.synchronize()
         clear_offload_record(self)
 
     def _ep_gather_context(self):
@@ -489,8 +469,12 @@ class NativeFSDPStrategy(TransformerStrategyBase):
         if self.device_mesh is not None:
             from torch.distributed.checkpoint.state_dict import StateDictOptions, set_model_state_dict
 
+            from twinkle.model.host_embedding import HostEmbedding
             from twinkle.model.state_dict_utils import with_tied_weight_aliases
-            aligned = with_tied_weight_aliases(self.unwrap_model(model), state_dict)
+
+            unwrapped = self.unwrap_model(model)
+            device_state = HostEmbedding.load_host_state(unwrapped, state_dict)
+            aligned = with_tied_weight_aliases(unwrapped, device_state)
             self._probe_load_precision(model, state_dict, after=False)
             set_model_state_dict(
                 model,
@@ -509,10 +493,9 @@ class NativeFSDPStrategy(TransformerStrategyBase):
 
         ep_group, ep_world_size = self._ep_gather_context()
         ep_expert_names = _detect_ep_expert_names(unwrapped) if ep_world_size > 1 else set()
-        adapter_suffix = f'.{adapter_name}.'
 
         for name, tensor in collect_local_state(unwrapped, include_buffers=True).items():
-            if not is_saveable_adapter_key(name) or adapter_suffix not in name:
+            if not key_belongs_to_adapter(name, adapter_name):
                 continue
 
             local_full = torch_util.to_local_tensor(tensor)

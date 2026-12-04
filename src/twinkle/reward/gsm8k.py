@@ -68,8 +68,10 @@ def _math_verify_worker_loop(conn, precision, try_extract_without_anchor, tail_c
             correct = verify(gold_parsed, answer_parsed, float_rounding=precision, timeout_seconds=None)
             conn.send((True, bool(correct)))
         except Exception:
+            # The child could not reach a verdict (a parse/verify error). That is a failed scoring,
+            # not a wrong answer: report "no verdict" so the parent leaves the row unscored.
             try:
-                conn.send((True, False))
+                conn.send((True, None))
             except (EOFError, OSError):
                 break
 
@@ -83,8 +85,9 @@ class _HardTimeoutMathScorer:
     a reward worker indefinitely. This scorer runs parse+verify in a dedicated child
     process and bounds every call by wall-clock -- on timeout it terminates the child
     (killing the sympy computation), respawns a fresh worker on the next call, logs, and
-    scores 0, matching the existing except->0 semantics. ``spawn`` avoids forking a
-    multi-threaded parent; a lock serializes concurrent reward-worker access.
+    returns ``None`` (no verdict): a scoring that did not finish says nothing about the
+    answer, so the caller leaves the row unscored rather than scoring it 0. ``spawn`` avoids
+    forking a multi-threaded parent; a lock serializes concurrent reward-worker access.
     """
 
     def __init__(self, timeout, precision, try_extract_without_anchor, tail_chars):
@@ -129,20 +132,22 @@ class _HardTimeoutMathScorer:
             self._conn = None
 
     def score(self, completion, gold):
+        """``True`` / ``False`` for a verdict, ``None`` when scoring produced none (hard timeout,
+        a worker that died, or a child-side error)."""
         with self._lock:
             self._ensure_worker()
             try:
                 self._conn.send((completion, gold))
                 if self._conn.poll(self._timeout):
                     ok, correct = self._conn.recv()
-                    return bool(correct) if ok else False
+                    return None if (ok and correct is None) else (bool(correct) if ok else False)
             except (EOFError, OSError, BrokenPipeError):
                 pass
             self._kill_worker()
             logger.warning(
-                'math_verify scoring exceeded %.1fs hard timeout (sympy equivalence check); '
-                'reward=0 for this completion.', self._timeout)
-            return False
+                'math_verify scoring exceeded %.1fs hard timeout (sympy equivalence check); the '
+                'row is left unscored (NaN, counted as no-signal).', self._timeout)
+            return None
 
     def close(self):
         with self._lock:
@@ -192,7 +197,12 @@ class GSM8KAccuracyReward(Reward):
 
 
 class MathVerifyAccuracyReward(Reward):
-    """Use the same math-verify parsing and equivalence check as AReaL."""
+    """Use the same math-verify parsing and equivalence check as AReaL.
+
+    A row is 1.0 (correct) or 0.0 (incorrect) only when the check reached a verdict; a scoring
+    that times out or fails is NaN -- the no-signal value the advantage estimator counts under
+    ``unscored_orm_rows`` and leaves out of the group's reward statistics.
+    """
 
     def __init__(self, *, precision: int = 6, try_extract_without_anchor: bool = True,
                  ground_truth_key: str = 'ground_truth', tail_chars: int = 600,
@@ -217,13 +227,15 @@ class MathVerifyAccuracyReward(Reward):
             gold = ground_truth(trajectory, self.ground_truth_key)
             gold = '' if gold is None else str(gold)
             try:
-                # parse+verify run in a dedicated child process bounded by a hard
-                # wall-clock timeout (thread-safe; signal.alarm cannot protect the
-                # background reward workers). Timeout/exception -> reward 0.
+                # parse+verify run in a dedicated child process bounded by a hard wall-clock
+                # timeout (thread-safe; signal.alarm cannot protect the background reward
+                # workers). A scoring that fails or times out is NO SIGNAL (NaN), never 0: a 0
+                # would train the row as a wrong answer and bias every group the same way.
                 correct = self._scorer.score(completion, gold)
-                rewards.append(1.0 if correct else 0.0)
             except Exception:
-                rewards.append(0.0)
+                logger.exception('math_verify scoring failed; the row is left unscored (NaN).')
+                correct = None
+            rewards.append(float('nan') if correct is None else (1.0 if correct else 0.0))
         return rewards
 
     def metric_payload(
@@ -233,7 +245,12 @@ class MathVerifyAccuracyReward(Reward):
         rewards: List[float],
         **kwargs,
     ) -> Dict[str, float]:
-        return {'accuracy_reward': sum(rewards) / len(rewards)}
+        # Unscored rows (NaN) carry no accuracy: they are reported, not averaged in as 0.
+        scored = [value for value in rewards if value == value]
+        payload = {'accuracy_reward': sum(scored) / len(scored) if scored else 0.0}
+        if len(scored) != len(rewards):
+            payload['unscored_rows'] = len(rewards) - len(scored)
+        return payload
 
 
 class GSM8KBrevityReward(Reward):

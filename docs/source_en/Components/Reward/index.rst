@@ -1,5 +1,5 @@
 Reward
-===============
+======
 .. toctree::
    :maxdepth: 1
 
@@ -7,3 +7,4 @@ Reward
    GSM8KReward.md
    MultiModalReward.md
    OlympiadBenchReward.md
+   F1Reward.md

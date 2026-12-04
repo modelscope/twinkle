@@ -56,6 +56,28 @@ def apply_delta(model: torch.nn.Module, named_tensors: Iterable[tuple[str, torch
             chunk_bytes += nbytes
         if chunk:
             model.load_weights(chunk)
+    _assert_no_nan(model, [patch.name for patch in patches])
+
+
+def _assert_no_nan(model: torch.nn.Module, names: Iterable[str]) -> None:
+    """Fail loud when a NaN reached a parameter this flush wrote: either the masked write let its
+    sentinel through (a loader writing through a path ``_masked_copy`` does not cover) or the
+    trainer sent NaN weights. A silent NaN weight surfaces much later as ``loss=nan`` on the
+    trainer (defect71), far from the write that caused it.
+
+    Only the written parameters (``names``) are read, so the cost follows the flush and not the
+    model size, and the per-parameter results are OR'ed on the device: one sync decides."""
+    params = dict(model.named_parameters())
+    written = [(name, params[name]) for name in dict.fromkeys(names)
+               if name in params and params[name].is_floating_point()]
+    hit = False
+    for _, param in written:
+        hit = hit | torch.isnan(param).any()
+    if not bool(hit):
+        return
+    spoiled = [name for name, param in written if bool(torch.isnan(param).any())]
+    raise RuntimeError(f'delta apply left NaN in {len(spoiled)} parameter(s), e.g. {spoiled[:5]}; '
+                       'the sparse update was not applied correctly')
 
 
 def _densify(encoding: str, patch: DeltaPatch) -> torch.Tensor:
@@ -106,13 +128,10 @@ def _masked_copy() -> Iterator[None]:
 
     def masked_setitem_(self: torch.Tensor, key, value) -> None:
         if isinstance(value, torch.Tensor) and value.is_floating_point():
-            try:
-                dest = self[key]
-                if isinstance(dest, torch.Tensor) and dest.shape == value.shape:
-                    cast = value.to(self.dtype)
-                    value = torch.where(torch.isnan(cast), dest, cast)
-            except Exception:  # noqa: exotic keys fall back to the unmasked assignment
-                pass
+            dest = self[key]
+            if isinstance(dest, torch.Tensor) and dest.shape == value.shape:
+                cast = value.to(self.dtype)
+                value = torch.where(torch.isnan(cast), dest, cast)
         return orig_setitem(self, key, value)
 
     torch.Tensor.copy_ = masked_copy_

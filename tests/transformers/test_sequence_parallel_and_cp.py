@@ -26,8 +26,10 @@ GRAD_ATOL = 1e-2
 
 
 def _find_free_port() -> int:
+    # TCPStore's server socket binds the wildcard address, so the probe must bind the same scope:
+    # a loopback-only probe can return a port occupied on another interface (EADDRINUSE at init).
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(('127.0.0.1', 0))
+        sock.bind(('', 0))
         return sock.getsockname()[1]
 
 
@@ -411,6 +413,7 @@ def _measure_peak_memory(
     seq_len: int,
     device: torch.device,
     device_type: str,
+    padding_free: bool = False,
 ) -> int:
     vocab_size = int(model.config.vocab_size)
     input_ids = torch.randint(low=0, high=vocab_size, size=(batch_size, seq_len), device=device)
@@ -421,8 +424,11 @@ def _measure_peak_memory(
     device_module = _get_device_module(device_type)
     device_module.empty_cache()
     device_module.reset_peak_memory_stats(device)
-    prepared = strategy.prepare_model_inputs({'input_ids': input_ids, 'position_ids': position_ids})
-    prepared.pop('_sequence_layout')
+    prepared = strategy.prepare_model_inputs({'input_ids': input_ids, 'position_ids': position_ids},
+                                             padding_free=padding_free)
+    # Disabled SP (baseline arm, ulysses_size=1) passes inputs through untouched since 88c1d480,
+    # so the layout metadata only exists on the SP-enabled arm.
+    prepared.pop('_sequence_layout', None)
     with strategy.context():
         outputs = model(**prepared, use_cache=False)
     local_logits = outputs.logits
@@ -601,6 +607,10 @@ def _run_memory_worker(rank: int, world_size: int, port: int, case_name: str, ba
         peaks = []
         for batch_size in case['batch_sizes']:
             for seq_len in case['seq_lens']:
+                # Same contract as the precision worker: derived ring (rp > 1) only accepts
+                # padding-free inputs; the dense random grid carries no attention_mask, so the
+                # ring arms enter through the product's padding_free path (cu_seqlens from
+                # position_ids) instead of a synthesized SP-alignment padding mask.
                 peak = _measure_peak_memory(
                     model,
                     strategy,
@@ -608,6 +618,7 @@ def _run_memory_worker(rank: int, world_size: int, port: int, case_name: str, ba
                     seq_len=seq_len,
                     device=device,
                     device_type=backend_config['device_type'],
+                    padding_free=case['expected_mode'] in ('cp_only', 'cp_sp'),
                 )
                 if rank == 0:
                     baseline_peak = baseline_peaks[(int(batch_size), int(seq_len))]
@@ -918,6 +929,31 @@ def _slim_cpu_worker(rank, port, checkpoint):
                 dist.all_reduce(projection.weight.grad)
                 projection.weight.grad.div_(2)
                 torch.testing.assert_close(projection.weight.grad, expected_grad, rtol=1e-5, atol=1e-6)
+
+                from twinkle.loss import ChunkedLinearCrossEntropyLoss
+
+                # The head is replicated and applied after gathering hidden states. Its
+                # gradient must not carry GatherLoss's sequence-world-size multiplier.
+                head = torch.nn.Linear(3, 11)
+                backbone = torch.nn.Linear(3, 3)
+                dense_inputs, dense = processor.postprocess_outputs(inputs, {'logits': head(backbone(full))})
+                expected = CrossEntropyLoss(reduction='sum')(dense_inputs, dense)
+                expected['loss'].backward()
+                head_grad, backbone_grad = head.weight.grad.clone(), backbone.weight.grad.clone()
+                head.zero_grad()
+                backbone.zero_grad()
+                local_hidden = backbone(local)
+                restored, gathered = processor.postprocess_outputs(
+                    prepared, {'logits': local_hidden, 'lm_head': head}, gather_fn=strategy.gather_loss_tensors)
+                assert gathered['logits'].shape[-1] == 3
+                actual = ChunkedLinearCrossEntropyLoss(chunk_size=2)(restored, gathered)
+                torch.testing.assert_close(actual['loss'], expected['loss'])
+                torch.testing.assert_close(actual['num_tokens'].float(), expected['num_tokens'])
+                actual['loss'].backward()
+                dist.all_reduce(backbone.weight.grad)
+                backbone.weight.grad.div_(2)
+                torch.testing.assert_close(backbone.weight.grad, backbone_grad, rtol=1e-5, atol=1e-6)
+                torch.testing.assert_close(head.weight.grad, head_grad, rtol=1e-5, atol=1e-6)
     finally:
         dist.destroy_process_group()
 
@@ -1115,3 +1151,66 @@ def test_disabled_strategy_context_stays_local_and_failed_registration_is_atomic
     assert model not in _MODULE_TO_CTX
     with pytest.raises(RuntimeError, match='Initialize sequence parallel'):
         SequenceParallelStrategy(sp_config={'ulysses_size': 2}).context()
+
+
+def _dist_attention_mask_worker(rank, port):
+    from torch.utils.checkpoint import DefaultDeviceType
+    from twinkle.model.transformers.strategy.sequence_parallel import DistributedAttention
+    DefaultDeviceType.set_device_type('cpu')
+    torch.set_num_threads(1)
+    dist.init_process_group('gloo', init_method=f'tcp://127.0.0.1:{port}', rank=rank, world_size=2)
+    try:
+        bs, global_seq, local_seq, heads, head_dim = 1, 8, 4, 8, 4
+        mesh = DeviceMesh.from_sizes(fsdp_size=2, dp_size=1, ulysses_size=2, device_type='cpu')
+
+        def build_ctx():
+            strategy = SequenceParallelStrategy(mesh, {'ulysses_size': 2})
+            ctx = strategy._ctx
+            ctx.seq_world_size = ctx.world_size = 2
+            ctx.sp_world_size, ctx.rp_world_size = 2, 1
+            ctx._init_device_mesh(mesh)
+            return ctx
+
+        captured = {}
+
+        def record_mask(query, key, value, attention_mask, *args, **kwargs):
+            captured['mask'] = attention_mask
+            return value
+
+        qkv = [torch.randn(bs, local_seq, heads, head_dim) for _ in range(3)]
+
+        # sp-only: a 2D padding mask arrives at the local shard length and must be gathered along
+        # the sequence dim to line up with the post-all-to-all q/k/v (same rank order, no OOB).
+        ctx = build_ctx()
+        local_mask = torch.ones(bs, local_seq, dtype=torch.long)
+        if dist.get_rank() == 1:
+            local_mask[:, -1] = 0  # padding at the tail of the second shard
+        second_shard = torch.ones(bs, local_seq, dtype=torch.long)
+        second_shard[:, -1] = 0
+        expected_mask = torch.cat([torch.ones(bs, local_seq, dtype=torch.long), second_shard], dim=-1)
+        DistributedAttention(record_mask, ctx)(qkv[0], qkv[1], qkv[2], local_mask, position_ids=None)
+        assert captured['mask'].shape == (bs, global_seq), captured['mask'].shape
+        assert torch.equal(captured['mask'], expected_mask)
+
+        # rp>1 + sp>1: gather() requires position_ids under ring attention and the rp path rebuilds
+        # masks from position_ids, so an explicit (all-ones) mask must pass through untouched.
+        def _no_mask_gather(*args, **kwargs):
+            raise AssertionError('gather() must not be called on masks under ring attention')
+
+        guard_ctx = build_ctx()
+        guard_ctx.rp_world_size = 2  # ring-on-SP stub; a real rp=2 deployment runs on world_size=4
+        guard_ctx.gather = _no_mask_gather
+        guard_ctx.pad = lambda tensor, padding_value=0, position_ids=None: tensor
+        guard_ctx.extra_kwargs = {'position_ids': torch.arange(global_seq).unsqueeze(0)}
+        ones_2d = torch.ones(bs, local_seq, dtype=torch.long)
+        DistributedAttention(record_mask, guard_ctx)(qkv[0], qkv[1], qkv[2], ones_2d, position_ids=None)
+        assert torch.equal(captured['mask'], ones_2d)
+        ones_4d = torch.ones(bs, 1, local_seq, local_seq, dtype=torch.long)
+        DistributedAttention(record_mask, guard_ctx)(qkv[0], qkv[1], qkv[2], ones_4d, position_ids=None)
+        assert torch.equal(captured['mask'], ones_4d)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_dist_attention_gathers_2d_mask_and_skips_it_under_ring_cpu():
+    mp.spawn(_dist_attention_mask_worker, args=(_find_free_port(),), nprocs=2, join=True)

@@ -6,6 +6,7 @@ import asyncio
 import sys
 from datetime import timedelta
 from types import SimpleNamespace
+from contextlib import nullcontext
 from unittest.mock import Mock
 
 import pytest
@@ -230,6 +231,15 @@ def test_full_seed_stages_dtensor_before_full_tensor(monkeypatch):
     assert calls == [('stage', 'cuda', True), ('full',)]
 
 
+class _Strategy:
+    """Strategy stand-in mirroring the base contract: parameters are readable as they are."""
+
+    unwrap_model = staticmethod(lambda model: model)
+
+    def params_for_read(self, model, params):
+        return nullcontext()
+
+
 def test_full_sync_baseline_also_stages_cpu_offloaded_dtensor(monkeypatch):
     from twinkle.model.transformers.transformers import TransformersModel
     from twinkle.utils.framework import Torch
@@ -247,16 +257,17 @@ def test_full_sync_baseline_also_stages_cpu_offloaded_dtensor(monkeypatch):
 
     monkeypatch.setattr(tensor_module, 'DTensor', HostDTensor)
     monkeypatch.setattr(Torch, 'get_device', lambda rank: 'cuda')
-    model = SimpleNamespace(state_dict=lambda: {'w': HostDTensor()})
-    owner = SimpleNamespace(model=model, strategy=SimpleNamespace(unwrap_model=lambda model: model))
+    model = SimpleNamespace(state_dict=lambda: {'w': HostDTensor()}, parameters=lambda: iter([]))
+    owner = SimpleNamespace(model=model, strategy=_Strategy())
     list(TransformersModel._get_weight_generator(owner, adapter_name='', merge_and_sync=True))
     assert calls == [('stage', 'cuda', True), ('full',)]
 
 
 def test_hf_key_conversion_matches_seed_and_steady_export():
     weights = {'internal.weight': torch.zeros(2)}
-    model = SimpleNamespace(state_dict=lambda: weights, _checkpoint_conversion_mapping={'checkpoint': 'internal'})
-    owner = SimpleNamespace(_delta_device='cpu', model=model, strategy=SimpleNamespace(unwrap_model=lambda m: m))
+    model = SimpleNamespace(state_dict=lambda: weights, _checkpoint_conversion_mapping={'checkpoint': 'internal'},
+                            parameters=lambda: iter(weights.values()))
+    owner = SimpleNamespace(_delta_device='cpu', model=model, strategy=_Strategy())
     exporter = make_delta_trainer(owner)
     full, _ = exporter.get_per_tensor_param()
     assert [name for name, _ in full] == ['checkpoint.weight']
@@ -271,8 +282,9 @@ def test_hf_key_conversion_matches_seed_and_steady_export():
 def test_full_sync_baseline_uses_same_hf_key_conversion():
     from twinkle.model.transformers.transformers import TransformersModel
     model = SimpleNamespace(state_dict=lambda: {'internal.weight': torch.ones(1)},
-                            _checkpoint_conversion_mapping={'checkpoint': 'internal'})
-    owner = SimpleNamespace(model=model, strategy=SimpleNamespace(unwrap_model=lambda m: m))
+                            _checkpoint_conversion_mapping={'checkpoint': 'internal'},
+                            parameters=lambda: iter([torch.ones(1)]))
+    owner = SimpleNamespace(model=model, strategy=_Strategy())
     weights = TransformersModel._get_weight_generator(owner, adapter_name='', merge_and_sync=True)
     assert [name for name, _ in weights] == ['checkpoint.weight']
 
@@ -290,7 +302,7 @@ def test_snapshot_pinning_can_be_disabled(monkeypatch):
 def test_seed_uses_whole_parameter_and_steady_uses_verl_schema():
     weights = {'w': torch.tensor([0., 1., 2., 3.]), 'v': torch.ones(3)}
     model = SimpleNamespace(state_dict=lambda: weights)
-    owner = SimpleNamespace(_delta_device='cpu', model=model, strategy=SimpleNamespace(unwrap_model=lambda m: m))
+    owner = SimpleNamespace(_delta_device='cpu', model=model, strategy=_Strategy())
     exporter = make_delta_trainer(owner)
     engine = DeltaShardedCheckpointEngine(bucket_size=6, batch_gather=32)
     engine.is_master, engine.rank = True, 0
@@ -314,7 +326,7 @@ def test_seed_uses_whole_parameter_and_steady_uses_verl_schema():
 def test_eval_and_same_layout_restore_keep_snapshot_and_sparse_stream():
     model = torch.nn.Linear(3, 2, bias=False).to(torch.bfloat16)
     trainer = make_delta_trainer(SimpleNamespace(
-        _delta_device='cpu', model=model, strategy=SimpleNamespace(unwrap_model=lambda m: m)))
+        _delta_device='cpu', model=model, strategy=_Strategy()))
     engine = DeltaShardedCheckpointEngine(bucket_size=64 << 20)
     engine.is_master, engine.rank = True, 0
     dense = Mock()
@@ -396,7 +408,7 @@ def exercise_fsdp_export(rank, rendezvous):
             state = {'w': param}
             model = SimpleNamespace(state_dict=lambda: state)
             owner = SimpleNamespace(_delta_device='cpu', model=model,
-                                    strategy=SimpleNamespace(unwrap_model=lambda model: model))
+                                    strategy=_Strategy())
             exporter = FSDPDeltaTrainer()
             exporter.__dict__.update(vars(owner))
             exporter.prime_delta_snapshots()

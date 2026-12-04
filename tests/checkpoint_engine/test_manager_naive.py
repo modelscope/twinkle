@@ -35,6 +35,13 @@ class _Model:
         self.peft_config_calls += 1
         return {'r': 8, 'target_modules': ['q_proj']}
 
+    def checkpoint_transfer_capabilities(self):
+        # Capability contract (58b2b979): a local object answers with the plain dict (direct-stream
+        # co-execution); a Ray actor handler answers with a pending handle (callable), whose non-dict
+        # shape is what tells the manager the role runs elsewhere. Mirror that via ``_actors``.
+        cap = {'direct_stream': True, 'device_type': 'GPU'}
+        return (lambda: cap) if getattr(self, '_actors', None) else cap
+
 
 class _Sampler:
 
@@ -51,6 +58,10 @@ class _Sampler:
 
     def get_state_keys(self):
         return ['q_proj.weight']
+
+    def checkpoint_transfer_capabilities(self):
+        cap = {'direct_stream': True, 'device_type': 'GPU'}
+        return (lambda: cap) if getattr(self, '_actors', None) else cap
 
     def pause_generation(self) -> None:
         self.gate.append('pause')
@@ -120,6 +131,34 @@ def test_local_merge_sync_generates_a_full_weight_set_each_time():
     assert sampler.loaded == [[('q_proj.weight', 'merged')], [('q_proj.weight', 'merged')]]
     assert all(call['merge_and_sync'] is True for call in model.generator_calls)
     assert [call['base_sync_done'] for call in model.generator_calls] == [False, True]
+
+
+def test_manager_component_state_restores_version_without_restoring_transport_state():
+    def weights(call):
+        return ([('q_proj.lora_A', 'adapter')]
+                if call['base_sync_done'] else [('q_proj.weight', 'base')])
+
+    source = CheckpointEngineManager(_Model(weights), _Sampler(), platform='CPU')
+    for _ in range(4):
+        source.sync_weights(merge_and_sync=False)
+    state = source.state_dict()
+
+    assert state == {'format': 'twinkle.checkpoint-engine-manager.v1', 'version': 4}
+    model = _Model(weights)
+    sampler = _Sampler()
+    restored = CheckpointEngineManager(model, sampler, platform='CPU')
+    restored.load_state_dict(state)
+    assert restored.version() == 4
+    assert restored.base_sync_done is False
+
+    restored.sync_weights(merge_and_sync=False)
+    restored.sync_weights(merge_and_sync=False)
+
+    assert restored.version() == 6
+    assert sampler.loaded == [[('q_proj.weight', 'base')], [('q_proj.lora_A', 'adapter')]]
+    assert [call['base_sync_done'] for call in model.generator_calls] == [False, True]
+    with pytest.raises(ValueError, match='state version'):
+        restored.load_state_dict({'format': 'twinkle.checkpoint-engine-manager.v1', 'version': 1.5})
 
 
 def test_local_failure_does_not_mark_base_sync_done():
@@ -238,21 +277,26 @@ def test_close_checkpoint_channel_resets_both_sides_concurrently():
     assert sorted(reset_calls) == [('default', 'nccl'), ('default', 'nccl')]
 
 
-def test_mixed_deployment_shape_fails_at_initialization():
+def test_mixed_deployment_shape_resolves_standalone(monkeypatch):
+    # 58b2b979 replaced the _actors "same deployment shape" rejection with capability-based auto
+    # resolution: a non-direct endpoint forces standalone (the local role joins the collective in
+    # process), so a mixed local/actor pair is no longer an initialization error.
     model = _Model([])
     sampler = _Sampler()
     sampler._actors = [object()]
 
-    with pytest.raises(ValueError, match='same deployment shape'):
-        CheckpointEngineManager(model, sampler, platform='CPU')
+    monkeypatch.setattr(CheckpointEngineManager, 'decide_backend_engine',
+                        staticmethod(lambda platform=None, mode='standalone': type('backend', (), {'backend_name': 'nccl'})))
+    monkeypatch.setattr(CheckpointEngineManager, '_activate_checkpoint_channel', lambda self: ())
+    manager = CheckpointEngineManager(model, sampler, platform='CPU')
+    assert manager.requested_mode == 'auto'
+    assert manager.mode == 'standalone'
 
 
 @pytest.mark.parametrize(
     ('mode', 'use_actors', 'match'),
     [
-        ('naive', True, "mode='naive' requires local"),
-        ('colocate', False, "mode='colocate' requires"),
-        ('standalone', False, "mode='standalone' requires"),
+        ('naive', True, "mode='naive' requires a shared direct-stream"),
         ('unknown', False, 'Unknown checkpoint engine mode'),
     ],
 )
@@ -265,6 +309,20 @@ def test_explicit_mode_validates_deployment_shape(mode, use_actors, match):
 
     with pytest.raises(ValueError, match=match):
         CheckpointEngineManager(model, sampler, platform='CPU', mode=mode)
+
+
+@pytest.mark.parametrize('mode', ['colocate', 'standalone'])
+def test_explicit_colocate_standalone_trust_allocation(mode, monkeypatch):
+    # 58b2b979: colocate/standalone are explicit allocation choices. The capability contract no
+    # longer rejects them for local objects -- a local role participates in the collective in
+    # process -- so the manager trusts the requested mode instead of gating on _actors.
+    model = _Model([])
+    sampler = _Sampler()
+    monkeypatch.setattr(CheckpointEngineManager, 'decide_backend_engine',
+                        staticmethod(lambda platform=None, mode='standalone': type('backend', (), {'backend_name': 'nccl'})))
+    monkeypatch.setattr(CheckpointEngineManager, '_activate_checkpoint_channel', lambda self: ())
+    manager = CheckpointEngineManager(model, sampler, platform='CPU', mode=mode)
+    assert manager.mode == mode
 
 
 def test_backend_selection_uses_resolved_mode():
@@ -433,6 +491,112 @@ def test_auto_ray_actor_sync_keeps_standalone_checkpoint_engine_lifecycle(monkey
     assert manager.base_sync_done is True
 
 
+def test_naive_sync_ema_blends_live_reference_parameters():
+    # A6: _sync_ema_naive called self.blend_ema(...), but blend_ema is a staticmethod on
+    # CheckpointEngineMixin and the manager does not inherit that mixin -> AttributeError on
+    # every naive-mode EMA sync. The fix routes through CheckpointEngineMixin.blend_ema; pin
+    # the numeric contract too: ref = alpha*ref + (1-alpha)*policy, elementwise, in place.
+    import torch
+
+    class _EmaModel(_Model):
+
+        def __init__(self, state):
+            super().__init__([])
+            self._state = state
+
+        def _get_local_state_dict(self):
+            return self._state
+
+        def _get_local_ema_source_state(self):
+            # The manager reads the policy through this hook (manager.py::_sync_ema_naive).
+            # Mirror the mixin default (CheckpointEngineMixin._get_local_ema_source_state):
+            # a plain policy answers with its raw LOCAL state -- the live parameters.
+            return self._get_local_state_dict()
+
+    class _EmaSampler(_Sampler):
+
+        def __init__(self, state):
+            super().__init__()
+            self._state = state
+
+        def _get_local_state_dict(self):
+            return self._state
+
+    torch.manual_seed(0)
+    policy_state = {
+        'q_proj.weight': torch.nn.Parameter(torch.randn(3, 4)),
+        'q_proj.bias': torch.nn.Parameter(torch.randn(3)),
+    }
+    ref_state = {
+        'q_proj.weight': torch.nn.Parameter(torch.randn(3, 4)),
+        'q_proj.bias': torch.nn.Parameter(torch.randn(3)),
+    }
+    alpha = 0.75
+    policy_before = {name: param.detach().clone() for name, param in policy_state.items()}
+    expected = {
+        name: alpha * param.detach() + (1 - alpha) * policy_before[name]
+        for name, param in ref_state.items()
+    }
+
+    manager = CheckpointEngineManager(_EmaModel(policy_state), _EmaSampler(ref_state), platform='CPU', mode='naive')
+    manager.sync_ema(alpha)
+
+    for name, param in ref_state.items():
+        # The blend must reach the LIVE parameter object (in place), not a copy.
+        torch.testing.assert_close(param.detach(), expected[name])
+    for name, param in policy_state.items():
+        # The policy side is the EMA source and must not be touched.
+        assert torch.equal(param.detach(), policy_before[name])
+
+
+def test_naive_sync_ema_reads_the_policy_in_the_reference_key_space():
+    """The in-process EMA reads the policy through ``_get_local_ema_source_state``.
+
+    A PEFT policy's raw state is spelled ``base_model.model.*`` and carries adapter tensors; the bare
+    reference blends by canonical names, so reading the raw state KeyErrors on the first weight (the
+    naive path never supported an adapter policy). The policy-side hook is the ONE seam: it answers in
+    the reference's key space, the manager must not reach for the raw state beside it.
+
+    PLAN (case | input | expected | failure it kills):
+    peft_spelled | policy whose raw state (PEFT names, adapter tensors) is UNREADABLE on purpose, source
+    state = canonical names | every reference weight is blended from the SAME-NAMED source tensor |
+    the manager blending the raw state (KeyError / wrong pairing)
+    """
+    import torch
+
+    class _PeftSpelledPolicy(_Model):
+
+        def __init__(self, source):
+            super().__init__([])
+            self._source = source
+
+        def _get_local_state_dict(self):
+            raise AssertionError('the raw policy state was read: it is spelled in the POLICY\'s key space')
+
+        def _get_local_ema_source_state(self):
+            return self._source
+
+    class _BareReference(_Sampler):
+
+        def __init__(self, state):
+            super().__init__()
+            self._state = state
+
+        def _get_local_state_dict(self):
+            return self._state
+
+    torch.manual_seed(0)
+    merged = torch.randn(3, 4)
+    source = {'model.embed_tokens.weight': merged}
+    ref_state = {'model.embed_tokens.weight': torch.nn.Parameter(torch.zeros(3, 4))}
+
+    manager = CheckpointEngineManager(_PeftSpelledPolicy(source), _BareReference(ref_state),
+                                       platform='CPU', mode='naive')
+    manager.sync_ema(0.5)
+
+    torch.testing.assert_close(ref_state['model.embed_tokens.weight'].detach(), 0.5 * merged)
+
+
 def test_colocate_mode_configures_actor_backends(monkeypatch):
     configured = []
     # A class rather than a bare sentinel: the manager reads ``backend_cls.backend_name`` to record
@@ -441,6 +605,10 @@ def test_colocate_mode_configures_actor_backends(monkeypatch):
 
     class _ActorRole:
         _actors = [object()]
+
+        def checkpoint_transfer_capabilities(self):
+            cap = {'direct_stream': True, 'device_type': 'GPU'}
+            return lambda: cap
 
         def activate_checkpoint_engine(self, backend, channel, auth_key=None):
             # This is how the manager tells each actor which engine its channel runs on; the model side

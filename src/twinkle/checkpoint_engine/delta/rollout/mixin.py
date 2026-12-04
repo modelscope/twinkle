@@ -67,7 +67,7 @@ class VLLMDeltaSamplerMixin:
         await self.engine.engine.reset_mm_cache()
         await self.engine.engine.reset_encoder_cache()
 
-    @remote_function(dispatch='all', lazy_collect=False)
+    @remote_function(dispatch='all', lazy_collect=False, offload_blocking=True)
     def begin_delta_sync(self) -> None:
         # Running requests are held (not dropped) across the update and continue on the new weights.
         self.pause_generation()
@@ -79,7 +79,7 @@ class VLLMDeltaSamplerMixin:
                 await self.engine.engine.wake_up(tags=['weights'])
         self._run_in_loop(begin())
 
-    @remote_function(dispatch='all', lazy_collect=False)
+    @remote_function(dispatch='all', lazy_collect=False, offload_blocking=True)
     def publish_delta_sampler(self) -> None:
         async def publish():
             if self._delta_config.free_cache_engine:
@@ -89,7 +89,7 @@ class VLLMDeltaSamplerMixin:
         self.engine._delta_unavailable = False
         self.resume_generation()
 
-    @remote_function(dispatch='all', lazy_collect=False)
+    @remote_function(dispatch='all', lazy_collect=False, offload_blocking=True)
     def fail_delta_sampler(self) -> None:
         # The weights may be half updated: refuse new requests and end the held ones.
         self._delta_job_failed = True
@@ -133,7 +133,7 @@ class VLLMDeltaSamplerMixin:
                      zmq_handle=item['zmq_handle'])
                 for item in metadata]
 
-    @remote_function(dispatch='all', lazy_collect=True)
+    @remote_function(dispatch='all', lazy_collect=True, offload_blocking=True)
     def init_delta_sampler_transport(self, endpoint: DeltaTransportEndpoint) -> None:
         if self._delta_is_npu:
             # No receiver actors: workers join the trainer's HCCL group on their first receive.
@@ -207,6 +207,8 @@ class VLLMDeltaSamplerMixin:
                 'topic': 'bucket_metadata', 'world_size': endpoint['world_size']}
             if endpoint.get('hccl_env'):
                 init_info['hccl_env'] = dict(endpoint['hccl_env'])
+            # The trainer signs every manifest with this key; the worker rejects anything else.
+            init_info['auth_key'] = master.auth_key
             await self._delta_rpc('init_weight_transfer_engine', {'init_info': init_info})
             self._delta_weight_transfer_initialized = True
         await self._delta_rpc('start_weight_update')
@@ -248,7 +250,7 @@ class VLLMDeltaSamplerMixin:
             return {'changed': True}
         return self._run_in_loop(receive())
 
-    @remote_function(dispatch='all', lazy_collect=False)
+    @remote_function(dispatch='all', lazy_collect=False, offload_blocking=True)
     def close_delta_sampler(self) -> None:
         # Rollout stays held until a new full seed publishes again.
         self.engine._delta_unavailable = True

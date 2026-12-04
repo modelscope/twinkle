@@ -216,3 +216,85 @@ def test_success_resets_both_retry_counters(monkeypatch):
     monkeypatch.setattr(_future, '_post_retrieve', _mixed)
     out = _future.resolve(_running(), model_cls=_Model)
     assert out.result == {'done': True}
+
+
+def test_tracked_save_replays_lost_post_without_repeating_backend_save(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+
+    from twinkle.protocol.types.model import SaveRequest
+    from twinkle_client.http import ClientContext, ClientTransport
+    from twinkle_client.model import MultiLoraTransformersModel
+    from twinkle_server.lifecycle.submit import submit_tracked_save
+
+    from tests.server.state.fake_backend import FakeBackend
+
+    class Queue:
+        def __init__(self):
+            self.claims = FakeBackend()
+            self.envelopes = {}
+            self.state = SimpleNamespace(claim_seq=self.claim)
+            self.sequence_retention_s = 10
+            self.executions = 0
+
+        async def claim(self, key, request_id, ttl):
+            if await self.claims.set_nx(key, request_id, ttl=ttl):
+                return None
+            return await self.claims.get(key)
+
+        async def submit_and_peek(self, factory, *, request_id, **kwargs):
+            self.executions += 1
+            result = await factory()
+            envelope = TaskEnvelope(request_id=request_id, status='completed', result=result)
+            self.envelopes[request_id] = envelope
+            return envelope
+
+        async def _peek_terminal(self, request_id, *, fallback_status):
+            return self.envelopes[request_id]
+
+    queue = Queue()
+    bodies = []
+    unknown = []
+    path = 'twinkle://run/sampler_weights/checkpoint'
+
+    async def save():
+        return {'twinkle_path': path}
+
+    def post(url, request):
+        replay = SaveRequest.model_validate_json(request.model_dump_json())
+        assert replay.tracked_request_id() is not None
+        result = asyncio.run(submit_tracked_save(
+            queue, save, replay.training_id, replay.tracked_request_id(), 'token', 'save'))
+        bodies.append(replay)
+        if len(bodies) == 1:
+            raise requests.ReadTimeout('save POST reply lost')
+        return SimpleNamespace(json=result.model_dump)
+
+    transport = ClientTransport(ClientContext(base_url='http://stub', api_key='synthetic'))
+    monkeypatch.setattr(transport, 'post_model', post)
+    model = MultiLoraTransformersModel('mock', transport=transport)
+    model._created = True
+    model.adapter_name = 'default'
+    model._training_ids['default'] = 'run'
+
+    saved = model.save_tracked('checkpoint', is_sampler=True, on_outcome_unknown=unknown.append)
+
+    assert saved.twinkle_path == path
+    assert model.last_checkpoint == saved
+    body, retry = bodies
+    assert body == retry
+    request_id = body.tracked_request_id()
+    assert unknown == [request_id]
+    assert queue.executions == 1
+    assert body.model_copy(update={'name': 'other'}).tracked_request_id() != request_id
+
+    async def submit_out_of_order():
+        high_id = 'req_save_' + 'f' * 64
+        low_id = 'req_save_' + '0' * 64
+        await submit_tracked_save(queue, save, 'run', high_id, 'token', 'save')
+        # Expire a receipt without retaining an ordering boundary for new snapshots.
+        await queue.claims.delete(f'tracked-save::{high_id}')
+        assert (await submit_tracked_save(queue, save, 'run', low_id, 'token', 'save')).request_id == low_id
+
+    asyncio.run(submit_out_of_order())
+    assert queue.executions == 3

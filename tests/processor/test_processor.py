@@ -145,6 +145,38 @@ class TestContextParallelMode:
         assert split['labels'].tolist() == [[1, 2, -100, -100]]
         assert split['loss_scale'].tolist() == [[1.0, 2.0, 0.0, 0.0]]
 
+    def test_pad_cp_batch_pads_collated_rows_to_the_zigzag_divisor(self):
+        """RL rows get their token tensors only after collate, so ``pad_cp_batch`` is the padding that
+        makes ``seq_len % (2 * cp) == 0`` for them. Every token-aligned column is extended (labels with
+        the ignore index, the rest with 0, position_ids continuing the cycle); a column of another
+        width and a non-tensor value are left alone. Reverse: skip the padding -> the shape asserts fail."""
+        mesh = SimpleNamespace(cp_world_size=2, cp_rank=0, tp_world_size=1, sequence_parallel=False)
+        proc = InputProcessor(device_mesh=mesh, framework='megatron')
+        proc.device_mesh = mesh
+        rows = [{
+            'input_ids': torch.arange(1, 7).unsqueeze(0),
+            'labels': torch.arange(1, 7).unsqueeze(0),
+            'position_ids': torch.arange(6).unsqueeze(0),
+            'loss_scale': torch.ones(1, 6),
+            'reward': torch.ones(1, 3),  # not token-aligned
+            'labels_scalar': 1,
+        }]
+
+        out = proc.pad_cp_batch(rows)
+
+        assert out is rows
+        row = out[0]
+        assert row['input_ids'].shape == (1, 8)
+        assert row['input_ids'].tolist() == [[1, 2, 3, 4, 5, 6, 0, 0]]
+        assert row['labels'].tolist() == [[1, 2, 3, 4, 5, 6, -100, -100]]
+        assert row['position_ids'].tolist() == [[0, 1, 2, 3, 4, 5, 0, 1]]
+        assert row['loss_scale'].tolist() == [[1.0] * 6 + [0.0, 0.0]]
+        assert row['reward'].shape == (1, 3) and row['labels_scalar'] == 1
+        # Without CP on the mesh there is no zigzag divisor, so nothing is padded.
+        untouched = [{'input_ids': torch.arange(6)}]
+        assert InputProcessor(framework='megatron').pad_cp_batch(untouched) is untouched
+        assert untouched[0]['input_ids'].shape == (6, )
+
 
 class TestMicroBatchMode:
     """micro_batch split."""

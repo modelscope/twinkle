@@ -1,23 +1,23 @@
-# Embedding Training
+# Embedding Model Training
 
-Twinkle supports contrastive embedding model training with InfoNCE loss, in-batch negatives, and cross-rank gathering. This guide demonstrates how to train embedding models using Twinkle.
+Twinkle supports contrastive Embedding model training based on the InfoNCE loss, with built-in in-batch negatives and cross-rank aggregation. This page shows how to train an Embedding model with Twinkle.
 
 ---
 
 ## Overview
 
-Embedding training in Twinkle uses the following core components:
+Embedding training uses the following core components:
 
 | Component | Role |
-|:----------|:-----|
+|:-----|:-----|
 | `InfonceLoss` | Contrastive loss with in-batch negatives |
-| `EmbeddingMetric` | Tracks pos/neg similarity and loss |
-| `TransformersModel` | Trainable embedding model (with LoRA or full) |
+| `EmbeddingMetric` | Tracks positive/negative pair similarity and loss |
+| `TransformersModel` | Trainable Embedding model (LoRA or full-parameter) |
 | `InputProcessor` | Processes anchor/positive pairs into features |
 
-### Data Format
+### Data format
 
-Each training sample consists of **(anchor, positive)** pairs. In the embedding feature tensor:
+Each training sample is an **(anchor, positive)** pair. In the Embedding feature tensors:
 
 ```
 embeddings: [anchor_0, positive_0, anchor_1, positive_1, ...]
@@ -25,13 +25,13 @@ labels:     [       1,         0,        1,          0, ...]
 ```
 
 - `labels=1` marks the start of a new group (anchor)
-- `labels=0` marks positives/negatives within the group
+- `labels=0` marks the positive/negative inside a group
 
 ---
 
-## Basic Embedding Training
+## Basic Embedding training
 
-A minimal embedding training script with DDP:
+Minimal Embedding training script that uses DDP:
 
 ```python
 import twinkle
@@ -53,7 +53,7 @@ LEARNING_RATE = 1e-5
 TEMPERATURE = 0.07
 EMB_MAX_LENGTH = 8192
 
-# --- Initialize ---
+# --- Initialization ---
 device_groups = [
     DeviceGroup(name='model', ranks=list(range(MODEL_GPUS)), device_type='GPU'),
 ]
@@ -84,9 +84,9 @@ template = Qwen3_5Template(
     enable_thinking=False,
 )
 
-# --- Training Loop ---
+# --- Training loop ---
 for step, batch in enumerate(dataloader):
-    # batch: list of features with anchor/positive pairs
+    # batch: list of features containing anchor/positive pairs
     model.forward_backward(inputs=batch, task='embedding')
     model.clip_grad_and_step(gradient_accumulation_steps=1)
 
@@ -95,24 +95,24 @@ for step, batch in enumerate(dataloader):
         logger.info(f'Step {step}: {metric}')
 ```
 
-### Key Parameters
+### Key parameters
 
-| Parameter | Recommended | Description |
-|:----------|:------------|:------------|
-| `temperature` | 0.05–0.1 | Lower = sharper contrast. 0.07 keeps gradients flowing until cosine > 0.75 |
-| `use_batch` | True | Enables cross-sample in-batch negatives for better efficiency |
-| `hard_negatives` | None or 7 | Fix negative count per sample; None uses all in-batch |
-| `find_unused_parameters` | True | Required for embedding models (only last hidden state contributes gradients) |
+| Parameter | Recommended value | Description |
+|:----|:------|:-----|
+| `temperature` | 0.05–0.1 | Lower makes the contrast sharper; 0.07 keeps gradients flowing until cosine > 0.75 |
+| `use_batch` | True | Enables cross-sample in-batch negatives for higher efficiency |
+| `hard_negatives` | None or 7 | Fixes the number of negatives per sample; None uses all in-batch negatives |
+| `find_unused_parameters` | True | Required for Embedding models (only the last hidden state produces gradients) |
 
 ---
 
-## Train via Twinkle Client
+## Train through the Twinkle Client
 
-Besides using the bare-library `TransformersModel` directly, you can also drive embedding training on the server over HTTP through `twinkle_client`'s `MultiLoraTransformersModel`. Usage is identical to the bare library — you just call the existing methods in the correct order.
+Besides using the bare library `TransformersModel` directly, you can also drive Embedding training on the server over HTTP through `MultiLoraTransformersModel` from `twinkle_client`. The usage is the same as the bare library; you only need to call the existing methods in the right order.
 
-### Call Order
+### Full call order
 
-Client-side embedding training follows the same call order as the bare library:
+Embedding training through the client follows the same call order as the bare library:
 
 ```
 set_processor('InputProcessor')
@@ -123,13 +123,13 @@ set_processor('InputProcessor')
   -> calculate_metric(is_training=True)
 ```
 
-The difference from the bare library is that the client passes **class-name strings** (e.g. `'InfonceLoss'`, `'EmbeddingMetric'`, `'InputProcessor'`), which the server resolves to the corresponding core-lib classes.
+Unlike the bare library, the client side passes in **class name strings** (such as `'InfonceLoss'`, `'EmbeddingMetric'`, `'InputProcessor'`), which the server resolves into the corresponding core library classes.
 
 ### Example
 
 ```python
 from peft import LoraConfig
-from twinkle import init_twinkle_client
+from twinkle_client import init_twinkle_client
 
 # --- Connect to the running Twinkle server ---
 client = init_twinkle_client(base_url='http://127.0.0.1:8000', api_key='EMPTY_TOKEN')
@@ -157,21 +157,21 @@ for step, mb in enumerate(minibatches):
 metric = model.calculate_metric(is_training=True)
 ```
 
-**No manual apply_patch needed.** As long as you pass `task='embedding'` to `forward_backward` (or `forward_only`), the server automatically switches to embedding mode for that single `forward` call and rolls back afterwards — you do **not** need to call `apply_patch(...)` explicitly. So after a `forward_backward(task='embedding')`, calling `forward_only` without `task` on the same adapter still returns normal vocab-dimension `logits`, unaffected.
+**No manual apply_patch is needed.** As long as you pass `task='embedding'` to `forward_backward` (or `forward_only`), the server switches to embedding mode automatically for that `forward` and rolls back automatically afterwards; you do **not** need to call `apply_patch(...)` explicitly. So after `forward_backward(task='embedding')`, calling `forward_only` without `task` on the same adapter still returns normal vocabulary-dimension `logits`; the two do not interfere with each other.
 
-After creating the adapter and configuring its template, set the processor, loss and optimizer explicitly. Metrics are optional. See `cookbook/client/twinkle/embedding.py` for a standalone example including the final save; parameter meanings and recommended values are in "Key Parameters" above.
+After you create the adapter and configure the template, you need to set the processor, loss, and optimizer explicitly; add metrics as needed. For a complete runnable example, including saving after training, see `cookbook/client/twinkle/embedding.py`. For the meaning and suggested values of each parameter, see "Key parameters" above.
 
 ---
 
-## Monitoring
+## Metrics to watch
 
-The `EmbeddingMetric` reports key training signals:
+`EmbeddingMetric` reports the key training signals:
 
-| Metric | What it means |
-|:-------|:--------------|
-| `pos_sim` | Average anchor-positive cosine similarity (target: > 0.8) |
-| `neg_sim` | Average anchor-negative similarity (target: < 0.3) |
+| Metric | Meaning |
+|:----|:-----|
+| `pos_sim` | Mean cosine similarity of anchor-positive pairs (target > 0.8) |
+| `neg_sim` | Mean similarity of anchor-negative pairs (target < 0.3) |
 | `loss` | InfoNCE loss value |
-| `grad_norm` | Gradient magnitude |
+| `grad_norm` | Gradient norm |
 
-Healthy training shows `pos_sim` rising and `neg_sim` stable or falling. If `pos_sim` saturates near 1.0, lower the temperature.
+A healthy run shows `pos_sim` rising steadily and `neg_sim` staying flat or falling. If `pos_sim` saturates near 1.0 too early, lower the temperature.

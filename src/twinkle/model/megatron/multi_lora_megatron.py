@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-import json
 import numpy as np
 import os
 import random
@@ -25,10 +24,11 @@ from twinkle.metric import Metric
 from twinkle.processor import InputProcessor
 from twinkle.utils import get_logger
 from twinkle.utils.safetensors import load_state_dict, save_state_dict
+from twinkle.utils.trainer_state import dump_trainer_state, load_trainer_state
 from ..base import ModelLoaderProtocol
 from ..multi_lora import MultiLora, MultiLoraTaskHeadSlots
 from ..tasks import get_task_spec_obj
-from .utils._mindspeed_runtime import ensure_mindspeed_adaptor_patched
+from .utils._mindspeed_runtime import ensure_mindspeed_adaptor_patched, finalize_megatron_npu_patches
 from .megatron import MegatronModel
 from .mtp.mtp import MtpTrainingState
 from .strategy import MegatronStrategy
@@ -90,6 +90,7 @@ class MultiLoraMegatronModel(MegatronModel):
         task: Optional[str] = None,
         task_head_loader: Optional[tuple] = None,
         num_labels: Optional[int] = None,
+        max_num_labels: int = 100,
         **kwargs,
     ):
         # Set before importing the backend or creating a CUDA context.
@@ -122,11 +123,16 @@ class MultiLoraMegatronModel(MegatronModel):
         self._router_replay_applied = False
         if self._router_replay_enabled:
             kwargs['moe_enable_routing_replay'] = True
+        # Same twinkle-side MTP switch the parent pops: it is not an mcore-bridge ModelConfig field,
+        # so letting it through is a TypeError at build time.
+        self._mtp_freeze_intent = bool(kwargs.pop('mtp_freeze', False))
         torch_util.set_device()
         # mcore requires an initialised process group even at world_size==1.
         self._try_init_process_group(force=True)
         ensure_mindspeed_adaptor_patched()
         requires('mcore_bridge')
+        import mcore_bridge  # noqa: F401
+        finalize_megatron_npu_patches()
 
         kwargs.update({
             'recompute_granularity': recompute_granularity,
@@ -158,29 +164,32 @@ class MultiLoraMegatronModel(MegatronModel):
         MegatronPeft().__call__()
         self.multi_adapter = MultiLora(max_loras=max_loras, max_r=max_r, max_length=max_length)
         self.model = self.multi_adapter.patch(self.model, target_modules=target_modules)
-        # Head slots -- the head-side mirror of the LoRA slot pre-allocation above: one task
-        # head per LoRA slot, built BEFORE the wrap below so every slot's parameters enter
-        # the DDP / mcore machinery (reducers only discover parameters at wrap time). A
-        # multi-tenant host serves ONE head task (the slot's head type is fixed here);
-        # ``task`` names it ('decision' rebuilds the family loader's head from the shipped
-        # NAME, the seq_cls family builds its standard head from the config). None = this
-        # host serves no head-task tenant: no slots, no memory.
-        self._head_task = task or ('decision' if task_head_loader is not None else None)
-        self._task_head_loader = task_head_loader
-        self._num_labels = num_labels
-        self.task_head_slots = MultiLoraTaskHeadSlots(max_loras) if self._head_task is not None else None
-        if self.task_head_slots is not None:
-            self._validate_task_head_config()
-            self._build_task_head_slots()
+        # Head slots -- the head-side mirror of the LoRA slot pre-allocation above: one slot
+        # module per LoRA slot on the last-PP chunk, built BEFORE the wrap below so every slot's
+        # parameters enter the DDP / mcore machinery (reducers only discover parameters at wrap
+        # time). Every slot carries the standard classifier at the deployment's label capacity;
+        # a deployment whose model loader names a family head adds that family head too.
+        # ``task`` / ``num_labels`` only DEFAULT a tenant that names none.
+        self._default_head_task = task or ('decision' if task_head_loader is not None else None)
+        self._default_num_labels = num_labels
+        self.max_num_labels = max_num_labels
+        self.task_head_slots = MultiLoraTaskHeadSlots(
+            max_loras, max_num_labels=max_num_labels, decision_loader=task_head_loader)
+        self._build_task_head_slots()
         self.model = self.strategy.wrap_model(self.model)
         self.strategy.finish_param_config(self.model, None)
         self.multi_adapter.save_initial_weights()
+        # The wrap broadcast the parameters across DP; a release must restore that basis.
+        self.task_head_slots.refresh_initial_weights(self._task_head_host(), self.multi_adapter._read_param_tensor)
         self._model_wrapped = True
         self._finish_config = True
         # Active group for compatibility with single adapter
         self.active_group = None
         # Inherited forward_backward reads this before any tenant adapter is added.
         self._mtp = MtpTrainingState()
+        self._mtp.frozen = self._mtp_freeze_intent
+        if self._mtp_freeze_intent:
+            self._mtp.freeze(self.strategy.unwrap_model(self.model))
         self.multi_adapter.reset_adapter_status()
 
     def _check_adapter_valid(self, adapter_name: str):
@@ -204,48 +213,30 @@ class MultiLoraMegatronModel(MegatronModel):
         from megatron.core import mpu
         if not mpu.is_pipeline_last_stage():
             return
-        spec_obj = get_task_spec_obj(self._head_task)
+        standard = get_task_spec_obj(MultiLoraTaskHeadSlots.STANDARD_HEAD)
+        loader = self.task_head_slots.decision_loader
 
-        def build_head():
-            head = self._build_task_head(self._head_task, self._task_head_loader, self._num_labels)
-            return spec_obj.place_megatron_head(head, self.model[-1])
-        self.task_head_slots.build(self._task_head_host(), build_head)
+        def place(head):
+            return standard.place_megatron_head(head, self.model[-1])
+        builders = {MultiLoraTaskHeadSlots.STANDARD_HEAD: lambda: place(
+            standard.build_head(self.hf_config, self.max_num_labels))}
+        if loader is not None:
+            builders[MultiLoraTaskHeadSlots.DECISION_HEAD] = lambda: place(
+                self._build_task_head('decision', loader, None))
+        self.task_head_slots.build(self._task_head_host(), builders)
 
-    def _validate_task_head_config(self) -> None:
-        """Fail at construction, on every rank, before any slot or memory is spent."""
-        task = self._head_task
-        spec_obj = get_task_spec_obj(task)
-        if not spec_obj.row().readout:
-            raise ValueError(f'task={task!r} carries no readout head; nothing to pre-allocate.')
-        if task == 'decision':
-            if self._task_head_loader is None:
-                raise ValueError(
-                    "task='decision' needs task_head_loader=(module, class) to rebuild its family head.")
-        elif self._task_head_loader is not None:
-            raise ValueError(
-                'task_head_loader is the decision families\' head replay; '
-                f'task={task!r} builds its standard head from the config instead.')
-        elif self._num_labels is None:
-            # Validates num_labels / hidden_size now (the actual build happens per slot).
-            spec_obj.build_head(self.hf_config, None)
-
-    def _bind_task_head_slot(self, adapter_name: str) -> None:
-        """Bind the lowest free head slot to a tenant (see ``MultiLoraTaskHeadSlots.bind``)."""
-        if self.task_head_slots is None:
-            raise RuntimeError(
-                'this MultiLoraMegatronModel was built without a head task (task= / task_head_loader=), '
-                'so it carries no task head slots; construct it with task= to serve head-task '
-                'tenants.')
-        self.task_head_slots.bind(adapter_name, self._task_head_host())
+    def _bind_task_head_slot(self, adapter_name: str, task: str, num_labels: Optional[int],
+                             task_head_loader: Optional[tuple]) -> None:
+        """Bind the lowest free head slot to a tenant of ``task`` (see ``MultiLoraTaskHeadSlots.bind``)."""
+        self.task_head_slots.bind(adapter_name, self._task_head_host(), task, num_labels=num_labels,
+                                  task_head_loader=task_head_loader)
 
     def _release_task_head_slot(self, adapter_name: str) -> None:
         """Unbind a tenant's head slot and restore its build-time weights in place."""
-        if self.task_head_slots is None:
-            return
         self.task_head_slots.release(adapter_name, self._task_head_host(),
                                      self.multi_adapter._write_param_tensor)
 
-    @remote_function(dispatch='slice_dp', collect='tensor_dict', sync=True)
+    @remote_function(dispatch='slice_dp', collect='tensor_dict')
     def forward_only(self, *, inputs: Union[InputFeature, List[InputFeature], List[Trajectory]], **kwargs):
         """Forward pass without gradient computation.
 
@@ -262,7 +253,7 @@ class MultiLoraMegatronModel(MegatronModel):
         with self.multi_adapter.adapter(adapter_name, disable_lora=disable_lora):
             return super().forward_only(inputs=inputs, **kwargs)
 
-    @remote_function(dispatch='slice_dp', collect='tensor_dict', sync=True)
+    @remote_function(dispatch='slice_dp', collect='tensor_dict')
     def forward_backward(self,
                          *,
                          inputs: Union[InputFeature, List[InputFeature], Trajectory, List[Trajectory]],
@@ -439,30 +430,21 @@ class MultiLoraMegatronModel(MegatronModel):
 
     def _save_task_head_checkpoint(self, checkpoint_dir: str, adapter_name: Optional[str]) -> None:
         """Slot-pool form of the shared head checkpoint (see TrainableModel)."""
-        if self.task_head_slots is None:
-            return
         super()._save_task_head_checkpoint(checkpoint_dir, adapter_name)
 
     def _task_head_state(self, adapter_name: Optional[str]) -> Dict[str, Any]:
         """The bound tenant's head weights out of its slot, under slot-independent
         'task_head.' keys; the LoRA base writes through the bridge and never sees the head."""
-        if self.task_head_slots is None:
-            return {}
         return self.task_head_slots.export_state(
             adapter_name, self._task_head_host(), self.multi_adapter._read_param_tensor)
 
     def _restore_task_head_state(self, adapter_name: Optional[str], state: Dict[str, Any]) -> None:
         """Restore a ``_task_head_state`` snapshot into the tenant's currently bound
         slot, in place. An empty snapshot passes (a rank without slots, a head-less
-        checkpoint); a non-empty snapshot on a slot-less host is a mismatched deployment
-        that would silently lose the trained head -- fail loudly instead."""
+        checkpoint); a non-empty snapshot for a tenant that bound no head is a mismatched
+        checkpoint that would silently lose the trained head -- fail loudly instead."""
         if not state:
             return
-        if self.task_head_slots is None:
-            raise ValueError(
-                'task_head.safetensors exists but this model was built without task-head slots '
-                '(task= / task_head_loader=); it cannot serve the checkpoint\'s head task. Load it '
-                'on a model constructed with the same task.')
         self.task_head_slots.import_state(
             adapter_name, self._task_head_host(), state, self.multi_adapter._write_param_tensor)
 
@@ -490,7 +472,7 @@ class MultiLoraMegatronModel(MegatronModel):
             lora_converter = partial(self.multi_adapter.save_lora_converter, adapter_name=real_adapter_name)
             # Mask non-target LoraParallelLinear modules so the bridge skips them,
             # avoiding Megatron-vs-HF key format mismatch in save_lora_converter.
-            with self.multi_adapter.save_hf_key_context(real_adapter_name):
+            with self.multi_adapter.hf_lora_key_context(real_adapter_name):
                 if save_format == 'hf':
                     self._save_hf_format(checkpoint_dir, real_adapter_name, lora_converter=lora_converter)
                 else:
@@ -515,8 +497,7 @@ class MultiLoraMegatronModel(MegatronModel):
                 rank = dist.get_rank() if dist.is_initialized() else 0
                 if rank == 0:
                     os.makedirs(checkpoint_dir, exist_ok=True)
-                    with open(os.path.join(checkpoint_dir, 'trainer_state.json'), 'w') as f:
-                        json.dump(trainer_state, f, indent=2)
+                    dump_trainer_state(trainer_state, os.path.join(checkpoint_dir, 'trainer_state.json'), indent=2)
             # Final synchronization to ensure all ranks complete save
             if dist.is_initialized():
                 dist.barrier()
@@ -536,7 +517,11 @@ class MultiLoraMegatronModel(MegatronModel):
         else:
             checkpoint_dir = os.path.join(output_dir, name)
         bridge = self.strategy.bridge
-        with self.multi_adapter.save_context(adapter_name) as real_adapter_name, _seq_cls_head_lora_load_gate(bridge):
+        with (
+            self.multi_adapter.save_context(adapter_name) as real_adapter_name,
+            self.multi_adapter.hf_lora_key_context(real_adapter_name),
+            _seq_cls_head_lora_load_gate(bridge),
+        ):
             model = self.strategy.unwrap_model(self.model)
             bridge.load_weights(
                 model,
@@ -548,7 +533,7 @@ class MultiLoraMegatronModel(MegatronModel):
 
         optimizer_config = self.optimizer_group.get(adapter_name)
         if optimizer_config is not None and optimizer_config.optimizer is not None:
-            optimizer_config.optimizer.reload_model_params()
+            self._refresh_optimizer_weights(optimizer_config.optimizer)
         if load_optimizer:
             with self.optimizer_context(adapter_name):
                 self._load_multi_lora_optimizer(checkpoint_dir, adapter_name=adapter_name, **kwargs)
@@ -577,8 +562,7 @@ class MultiLoraMegatronModel(MegatronModel):
         if not os.path.isfile(trainer_state_path):
             raise FileNotFoundError(f'trainer_state.json not found in {checkpoint_dir}. '
                                     f'Ensure the checkpoint was saved with save_optimizer=True.')
-        with open(trainer_state_path) as f:
-            trainer_state = json.load(f)
+        trainer_state = load_trainer_state(trainer_state_path)
         from twinkle.model.base import warn_cumulative_metric_state_not_restored
         warn_cumulative_metric_state_not_restored(optimizer_config, 'multi-lora megatron')
 
@@ -625,23 +609,25 @@ class MultiLoraMegatronModel(MegatronModel):
         config_or_dir.bias = 'none'
         config_or_dir.init_lora_weights = False
         config_or_dir.trainable_token_indices = None
-        # ``task`` is an optional cross-check: the construction ``task=`` already declared this
-        # host's head, so EVERY tenant carries it (a deployment names its task once -- the
-        # yaml's ``task_type``); the forward task stays a per-call argument. Checked BEFORE
-        # any state mutation so a mismatched add leaves no half-initialized tenant behind.
-        task = kwargs.pop('task', None)
-        if task is not None and task != self._head_task:
-            raise ValueError(
-                f'this host was built for task={self._head_task!r} head slots; '
-                f'add_adapter_to_model(task={task!r}) does not match. Construct the host with '
-                'the matching task to serve that head task.')
-        if self._head_task is not None:
+        # ``task`` names the head this tenant trains. A tenant that names none takes the
+        # deployment's default; a head-less task binds no slot. Checked BEFORE any state
+        # mutation so a mismatched add leaves no half-initialized tenant behind.
+        task = kwargs.pop('task', None) or self._default_head_task
+        task_head_loader = kwargs.pop('task_head_loader', None)
+        # A tenant that names a task inherits the deployment's num_labels only when it IS the
+        # deployment's task: a reranker / value tenant must not inherit a seq_cls default.
+        num_labels = kwargs.pop('num_labels', self._default_num_labels if task == self._default_head_task else None)
+        if task is not None and get_task_spec_obj(task).row().readout:
             # Bind BEFORE acquire so a host that cannot serve this tenant fails before any
             # state mutation; roll the binding back if the LoRA acquire fails.
-            self._bind_task_head_slot(adapter_name)
+            self._bind_task_head_slot(adapter_name, task, num_labels, task_head_loader)
+        else:
+            kwargs.pop('num_labels', None)
         self.optimizer_group[adapter_name] = self._construct_default_optimizer_group()
         self.optimizer_group[adapter_name].adapter_name = adapter_name
         self.optimizer_group[adapter_name].adapter_config = config_or_dir
+        # Not expanded on this host: the tenant's request is its config as it stands.
+        config_or_dir._requested_target_modules = config_or_dir.target_modules
         self.optimizer_group[adapter_name].gradient_accumulation_steps = kwargs.get('gradient_accumulation_steps', 1)
         self._default_tokenizer = self.optimizer_group[adapter_name].template.processor
         try:

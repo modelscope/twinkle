@@ -21,12 +21,15 @@ from .base import Loss
 
 
 def _extract_scores(outputs) -> torch.Tensor:
-    """Return a flat [B] score vector from the reranker head output."""
+    """Return a flat [B] fp32 score vector from the reranker head output.
+
+    One value per sample, so the objective runs in fp32 even under a bf16 head.
+    """
     logits = outputs['logits']
     # The head emits [B, 1]; squeeze only that trailing axis so a genuine [B] stays untouched.
     if logits.dim() > 1:
         logits = logits.squeeze(-1)
-    return logits
+    return logits.float()
 
 
 class PointwiseRerankerLoss(Loss):

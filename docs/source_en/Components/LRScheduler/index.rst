@@ -1,5 +1,5 @@
 LRScheduler
-===============
+===========
 .. toctree::
    :maxdepth: 1
 

@@ -5,6 +5,12 @@ from twinkle import torch_util
 from twinkle.data_format import InputFeature, ModelOutput
 
 
+def format_grad_norm(grad_norm: float) -> str:
+    """Six fixed decimals; a nonzero norm below 1e-6 in magnitude would print as 0.000000, so it is
+    shown in scientific notation instead."""
+    return f'{grad_norm:.6f}' if grad_norm == 0 or abs(grad_norm) >= 1e-6 else f'{grad_norm:.3e}'
+
+
 class Metric:
 
     def __init__(self, device_mesh, process_group, **kwargs):

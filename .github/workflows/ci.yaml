@@ -23,7 +23,7 @@ name: ci
 on:
   pull_request:
   push:
-    branches: [master, "release/**"]
+    branches: [main, "release/**"]
   schedule:
     - cron: "0 18 * * *"   # 02:00 Beijing
   workflow_dispatch:
@@ -74,11 +74,13 @@ jobs:
       # runtime dependency, rebuild the image, do not grow this file. A test that needs a specific
       # dependency version installs it itself, inside the test.
       - run: |
-          pip install --no-deps -e .
-          pip install hypothesis pytest pytest-asyncio pytest-xdist jieba nltk rouge
+          pip install --no-deps -e . -e ./twinkle_cs/client -e ./twinkle_cs/server
+          pip install hypothesis pytest pytest-asyncio pytest-xdist grimp jieba nltk rouge
       # `&&` binds tighter than `||`, so the parentheses are load-bearing: without them a PR
       # renders the literal `true` as pytest's argument.
-      - run: pytest ${{ github.event_name == 'schedule' && '' || '-m "not slow"' }}
+      # ci_pytest.sh applies the legacy-GPU exclusions (.github/ci_legacy_ignore.txt) when the
+      # box has no bf16 matmul (V100); on a modern box it is a plain pytest passthrough.
+      - run: .github/ci_pytest.sh ${{ github.event_name == 'schedule' && '' || '-m "not slow"' }}
       # The container is root, the runner is not: leave the workspace deletable or the next run
       # fails in checkout. This is what citest.yaml's ResetFileMode step was working around.
       - if: always()

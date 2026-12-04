@@ -1,32 +1,37 @@
 # Twinkle Installation
 
-## Wheel Package Installation
+| What you want to do | How to install |
+| --- | --- |
+| Train or run inference on a local GPU | `pip install twinkle-kit` |
+| Use the Python SDK to connect to a remote service | See the source installation below |
+| Deploy the HTTP service yourself | See the source installation below |
 
-You can install using pip:
-
-```shell
-pip install 'twinkle-kit'
-```
-
-## Installation from Source
+## Source installation
 
 ```shell
 git clone https://github.com/modelscope/twinkle.git
 cd twinkle
-pip install -e .
+pip install -e .                                                        # local training and inference
+pip install -e . -e ./twinkle_cs/client                                 # Python SDK, provides twinkle-auto
+pip install -e . -e ./twinkle_cs/server                                 # HTTP server, provides twinkle-server
+pip install -e '.[test]' -e ./twinkle_cs/client -e ./twinkle_cs/server  # develop all three packages
 ```
 
-## Docker Image
+If you use Swift templates or Swift model loaders, also install a matching version of `ms-swift`.
 
-You can also use our pre-built Docker image:
+
+
+## Docker image
+
+You can also use our prebuilt Docker image:
 
 ```text
-modelscope-registry.cn-hangzhou.cr.aliyuncs.com/modelscope-repo/modelscope:twinkle-0.3.0
+modelscope-registry.cn-hangzhou.cr.aliyuncs.com/modelscope-repo/modelscope:twinkle-1.0.0.dev
 ```
 
-## Client Installation
+## Client installation
 
-If you need to use Twinkle's Client for remote training, you can use our one-click installation script:
+If you need to use the Twinkle Client for remote training, you can use our one-step install script:
 
 ```shell
 # Mac or Linux
@@ -36,23 +41,23 @@ Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser
 .\INSTALL_CLIENT.ps1
 ```
 
-This script will download or utilize conda to create a virtual environment called `twinkle-client`, which can be directly used for remote training.
+The script downloads or reuses conda and creates a virtual environment named `twinkle-client`. This environment can be used for remote training directly.
 
-## Megatron Dependencies
+## Megatron dependency installation
 
-If you need to install Megatron-related dependencies, you can use the following script:
+If you need to install the Megatron-related dependencies, use the following script:
 
 ```shell
 sh INSTALL_MEGATRON.sh
 ```
 
-## Supported Hardware
+## Supported hardware
 
-| Hardware Environment            | Notes                                    |
-|-----------------------------|----------------------------------------|
-| GPU A10/A100/H100/RTX series |                                        |
-| GPU T4/V100                 | Does not support bfloat16, Flash-Attention |
-| Ascend NPU                  | Some operators not supported            |
-| Kunlunxin XPU (P800)        | Supported via the cuda-alike route; some operators fp16-only, see [XPU Support](XPU-Support.md) |
-| PPU                         | Supported                              |
-| CPU                         | Supports partial components like dataset, dataloader |
+| Hardware | Notes |
+|--------------------------|-----------------------------|
+| GPU A10/A100/H100/RTX series and similar |  |
+| GPU T4/V100 and similar | bfloat16 and Flash-Attention not supported |
+| Ascend NPU | Some operators not supported |
+| Kunlunxin XPU (P800) | Supported through the cuda-alike route; some operators are fp16 only, see [XPU Support](XPU-Support.md) |
+| PPU | Supported |
+| CPU | Supports some components, such as dataset and dataloader |

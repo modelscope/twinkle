@@ -17,6 +17,22 @@ def is_flash_attention_implementation(attn_implementation: Any) -> bool:
     return 'flash_attention' in normalized or 'flash_attn' in normalized
 
 
+def unwrap_tokenizer(processor: Any) -> Any:
+    """The tokenizer behind ``processor``; ``processor`` itself when it already is a tokenizer.
+
+    ``.tokenizer`` is unwrapped only when the processor is not a ``PreTrainedTokenizerBase``.
+    ``MistralCommonBackend`` (tekken) IS a ``PreTrainedTokenizerBase`` -- it carries the pad / eos
+    ids -- yet also exposes a ``.tokenizer`` holding the raw ``mistral_common`` object, which has
+    neither; an unconditional unwrap grabs that inner object. Every "tokenizer of whatever processor
+    was loaded" lookup goes through here, so the rule has one owner.
+    """
+    from transformers import PreTrainedTokenizerBase
+
+    if not isinstance(processor, PreTrainedTokenizerBase) and hasattr(processor, 'tokenizer'):
+        return processor.tokenizer
+    return processor
+
+
 def align_logps_to_mask(
     ragged: Any,
     mask: 'torch.Tensor',

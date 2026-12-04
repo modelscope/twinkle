@@ -1,44 +1,78 @@
-# Agentic Evaluator
+# Agentic Evaluation
 
-Install evaluation support separately:
+Use `Evaluator` to evaluate a deployed model, or to evaluate the current model during training or sampling. You can use ready-made EvalScope benchmarks, or evaluate your own task with local data.
 
 ```bash
 pip install 'twinkle-kit[eval]'
 ```
 
-`twinkle_agentic.evaluator.Evaluator` is a single-use facade for EvalScope's native runner. EvalScope owns datasets, agent loops, tools, judges, caches, metrics, and reports; Twinkle only adapts the candidate model boundary.
+| Model to evaluate | Entry point | Supported inputs |
+| --- | --- | --- |
+| Model on an OpenAI-compatible service | `api=OpenAI(...)` | Text, one or more images, a full video, WAV or MP3 audio |
+| Model in a Twinkle sampler | `sampler=...` | Text, plus image input if the sampler supports it |
 
-## Protocol API
+The available modalities depend on the model and the service. When you evaluate images with a Twinkle sampler, configure a vision-capable model and the matching template. The vision evaluation example below answers in text. For the constructor arguments, the behavior of the two paths, and the error types, see [Evaluator](../Components/Evaluator/Evaluator.md).
+
+## Run an evaluation against a model API
+
+Set your DashScope API Key as the environment variable `DASHSCOPE_API_KEY`. The example below uses `qwen3.8-flash` to evaluate two regular text recognition questions from OCRBench. The first run downloads the evaluation data.
 
 ```python
+import os
+
 from twinkle_agentic.evaluator import Evaluator
 from twinkle_agentic.protocol.openai import OpenAI
 
-reports = Evaluator(
-    api=OpenAI(model='qwen-plus', api_key='...', base_url='https://example.com/v1'),
-    datasets=['gsm8k', 'bfcl_v4'],
-    task_config={'generation_config': {'temperature': 0.0}},
-).run()
+api = OpenAI(
+    model='qwen3.8-flash',
+    api_key=os.environ['DASHSCOPE_API_KEY'],
+    base_url='https://dashscope.aliyuncs.com/compatible-mode/v1',
+)
+datasets = ['ocr_bench']
+task_config = {
+    'dataset_args': {'ocr_bench': {'subset_list': ['Regular Text Recognition']}},
+    'limit': 2,
+}
+evaluator = Evaluator(api=api, datasets=datasets, task_config=task_config)
+reports = evaluator.run()
+print('OCRBench 得分', reports['ocr_bench'].score)
+print('保存目录', evaluator.output_dir)
 ```
 
-## Sampler
+`run()` returns reports indexed by dataset name. Here `score` is the score on the two questions, and `output_dir` points to the directory that holds the results. To run another round, create a new `Evaluator`.
+
+To evaluate text QA, change `datasets` to `['gsm8k']` and remove the OCRBench `dataset_args`. To evaluate function calling, choose `bfcl_v4` and a model that supports tool calling.
+
+## Evaluate an existing Twinkle sampler
+
+If you have already configured a `sampler`, try a quick run with two GSM8K math questions first. [vLLM sampler configuration](../Components/Sampler/vLLMSampler.md)
 
 ```python
-from twinkle_agentic.evaluator import Evaluator
-
-reports = Evaluator(
-    sampler=sampler,
-    datasets=['gsm8k'],
-    template=template,
-    sampler_kwargs={'adapter_uri': 'twinkle://my-adapter'},
-    task_config={'limit': 100, 'generation_config': {'max_tokens': 2048}},
-).run()
+evaluator = Evaluator(sampler=sampler, datasets=['gsm8k'], task_config={'limit': 2})
+reports = evaluator.run()
+print('GSM8K 得分', reports['gsm8k'].score)
 ```
 
-The sampler path micro-batches compatible EvalScope requests. `template.parse_tool_call()` is required for tool benchmarks unless the sampler returns structured assistant tool calls. The HTTP sampler accepts either Twinkle `SamplingParams` or a mapping.
+When you use the Client/Server `HTTPSampler`, also pass `model_id` to `Evaluator`, for example `model_id='Qwen/Qwen3.5-4B'`.
 
-## Capability boundary
+To evaluate a saved LoRA, specify the snapshot with `sampler_kwargs={'adapter_path': ...}`. For a direct vLLM connection, fill in a local path; for `HTTPSampler`, fill in a Twinkle snapshot URI. For a LoRA already deployed on the server, select it with the `adapter_name` of `HTTPSampler`.
 
-Text/chat, function-calling, and EvalScope native AgentLoop tasks are supported. Image, audio, video, streaming, non-native EvalScope backends, and nested Twinkle rollout loops are not. Explicit generation options are mapped exactly or rejected before evaluation begins; Twinkle does not approximate unsupported parameters.
+## Evaluate with your own images in a QA task
 
-`run()` returns EvalScope's `dict[str, Report]` unchanged. `resolved_task_config` exposes the constructed EvalScope configuration, and `output_dir` becomes available after EvalScope resolves the run directory. See EvalScope `TaskConfig` for pass-through fields and install its benchmark-specific extras separately when needed.
+Save the following line as `vision-eval.jsonl`, replace the image with your absolute path, and fill in the question and reference answer according to the image content. Each line is one question.
+
+```json
+{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"/path/to/image.jpg"}},{"type":"text","text":"读出图片里的文字。"}]}],"answer":"示例文字"}
+```
+
+Replace `datasets` and `task_config` in the model API example with the configuration below, then create an `Evaluator` and run it. You can also use this data when you have a sampler that supports images.
+
+```python
+datasets = ['general_vqa']
+task_config = {
+    'dataset_hub': 'Local',
+    'dataset_args': {'general_vqa': {'local_path': 'vision-eval.jsonl'}},
+}
+```
+
+To evaluate video or audio, use an OpenAI-compatible service that supports the corresponding input. For video samples, point `video_url.url` to the full video and omit `start`, `end`, and `fps`. Placing these fields inside `video_url` raises an error; placing them at the same level as `video_url` is ignored.

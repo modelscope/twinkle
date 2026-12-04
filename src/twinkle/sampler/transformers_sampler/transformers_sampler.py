@@ -37,6 +37,7 @@ from twinkle.perf import timed
 from twinkle.sampler import generation
 from twinkle.sampler.base import Sampler
 from twinkle.data_format import copy_trajectory
+from twinkle.utils.device_mesh import data_parallel_width
 
 logger = get_logger()
 
@@ -182,8 +183,20 @@ class TransformersSampler(Sampler):
                 # slices by data rank at its own decorator boundary: a bare ``Trajectory`` dict would be
                 # recursed into and its ``messages`` split across ranks, whereas a list is sliced as the
                 # batch it is.
-                return self.model.generate(
-                    self._normalize_inputs(inputs),
+                inputs_list = self._normalize_inputs(inputs)
+                # ``generate`` dispatches ``slice_dp``: every data rank must receive an element (the
+                # dispatch guard refuses an empty shard -- a collective on the workers would hang).
+                # EvalScope submits per-sample, so a batch smaller than the model's DP width is a
+                # normal call here, not a caller error. Replicate the last input up to that width and
+                # trim the collected responses back -- the same replicate-and-trim the evaluator's
+                # ``SamplerBatcher._complete_batch`` applies for meshed samplers. ``dp_flatten``
+                # collects in input order, so the first ``len(inputs_list)`` responses are the
+                # caller's; generation is per-input, the replicated rows cannot change their results.
+                width = data_parallel_width(getattr(self.model, 'device_mesh', None))
+                padded = inputs_list + [inputs_list[-1]] * (width - len(inputs_list)) if 0 < len(inputs_list) < width \
+                    else inputs_list
+                responses = self.model.generate(
+                    padded,
                     sampling_params=sampling_params,
                     adapter_name=adapter_name,
                     adapter_path=adapter_path,
@@ -192,6 +205,8 @@ class TransformersSampler(Sampler):
                     adapter_paths=adapter_paths,
                     strict=strict,
                 )
+                # ``dp_flatten`` collects in input order, so the caller's responses are the first ones.
+                return list(responses)[:len(inputs_list)] if len(padded) != len(inputs_list) else responses
             params = self._coerce_params(sampling_params)
             inputs_list = self._normalize_inputs(inputs)
             if not inputs_list:
@@ -250,7 +265,7 @@ class TransformersSampler(Sampler):
             extra = generation.collate_extra_model_inputs([0], {0: feat}, self.template)
             yield from self._iter_in_loop(
                 self.engine.generate_stream(prompt=prompt, sampling_params=params, lora_request=adapter_uri,
-                                            extra_model_inputs=extra)
+                                            extra_model_inputs=extra, use_base_model=adapter_uri is None)
             )
 
     # ------------------------------------------------------------------ engine passthrough
@@ -273,12 +288,12 @@ class TransformersSampler(Sampler):
     def get_state_keys(self):
         return self._run_in_loop(self._own_engine().get_state_keys())
 
-    @remote_function(dispatch="all", collect="first")
+    @remote_function(dispatch="all", collect="first", lazy_collect=False)
     @timed
     def sleep(self, level: int = 1) -> None:
         self._run_in_loop(self._own_engine().sleep(level=level))
 
-    @remote_function(dispatch="all", collect="first")
+    @remote_function(dispatch="all", collect="first", lazy_collect=False)
     @timed
     def wake_up(self, tags: list[str] = None) -> None:
         self._run_in_loop(self._own_engine().wake_up(tags=tags))
@@ -343,6 +358,7 @@ class TransformersSampler(Sampler):
                     topk_prompt_logprobs=params.prompt_logprobs or 0,
                     adapter_uri=adapter_uri,
                     extra_model_inputs=extra or None,
+                    use_base_model=adapter_uri is None,
                 )
             )
 

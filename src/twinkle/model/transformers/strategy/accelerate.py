@@ -4,7 +4,7 @@ from datetime import timedelta
 from typing import Any, Dict, Literal, Mapping, Optional
 
 from twinkle import DeviceMesh
-from twinkle.model.state_dict_utils import collect_local_state, is_saveable_adapter_key
+from twinkle.model.state_dict_utils import collect_local_state, key_belongs_to_adapter
 from twinkle.utils import get_logger
 from .base import TransformerStrategyBase
 from .base import fsdp_pretrained_load_context
@@ -280,6 +280,28 @@ class AccelerateStrategy(TransformerStrategyBase):
         self._init_fsdp_dtype_bookkeeping(prepared[0])
         return result
 
+    def readout_forward(self, model, inputs):
+        """The forward, with torch DDP's output clone off while no gradient is being taken.
+
+        torch DDP's ``_post_forward`` clones every output tensor whenever
+        ``find_unused_parameters=True`` WITHOUT checking grad mode, then discards all of those
+        clones under no_grad (every output has ``grad_fn is None``, so the placeholder keeps the
+        original). A forward_only logits pass therefore pays a second full vocab-sized copy for
+        nothing: OPSD's self-distillation teacher died allocating an 11.96 GiB ``inp.clone()``
+        with 8.26 GiB free. Training keeps the clone -- there the loss may be modified in place.
+        """
+        import torch
+
+        clone_off = (isinstance(model, torch.nn.parallel.DistributedDataParallel) and not torch.is_grad_enabled()
+                     and getattr(model, '_ddp_sink_clone', False))
+        if clone_off:
+            model._set_ddp_sink_clone(False)
+        try:
+            return super().readout_forward(model, inputs)
+        finally:
+            if clone_off:
+                model._set_ddp_sink_clone(True)
+
     @staticmethod
     def _init_fsdp_dtype_bookkeeping(model):
         """Capture FSDP2 dtype bookkeeping while trainable adapters are ENABLED (defect78-s2).
@@ -476,11 +498,16 @@ class AccelerateStrategy(TransformerStrategyBase):
         from peft.utils import set_peft_model_state_dict
 
         # ``set_peft_model_state_dict`` copies into the parameters' EXISTING dtype, so a float32
-        # adapter checkpoint loaded while the LoRA modules are still bfloat16 is rounded on the way in
-        # -- the same truncation ``_match_master_weight_precision`` documents for the full-parameter
-        # path, reaching the adapter through a different entry point. Upcast first so the copy is
-        # lossless and the wrap's later upcast becomes a no-op.
-        self._match_master_weight_precision(model)
+        # adapter checkpoint loaded while the LoRA modules are still bfloat16 is rounded on the way in.
+        # Only the FSDP2 wrap trains from a float32 master, so only there does that rounding lose bits
+        # the source run had trained past bf16: ``MixedPrecisionPolicy.param_dtype`` supplies the bf16
+        # compute copy and the wrap's own upcast becomes a no-op. Plain accelerate keeps parameters in
+        # the model dtype and computes under autocast, where upcasting trainable params to fp32 leaves
+        # non-autocast ops (a modules_to_save LayerNorm) mixing fp32 weights with bf16 activations.
+        # Gate it exactly as ``load_full_state_dict`` does.
+        fsdp_plugin = self._get_fsdp_plugin()
+        if fsdp_plugin is not None and fsdp_plugin.fsdp_version == 2:
+            self._match_master_weight_precision(model)
         self._probe_load_precision(model, adapter_weights, after=False)
         load_result = set_peft_model_state_dict(model, adapter_weights, adapter_name=adapter_name)
         self._probe_load_precision(model, adapter_weights, after=True)
@@ -914,12 +941,11 @@ class AccelerateStrategy(TransformerStrategyBase):
         """Collect LoRA parameters, trained modules_to_save copies, and their buffers."""
         from twinkle.utils import torch_util
         unwrapped = self.unwrap_model(model)
-        adapter_suffix = f'.{adapter_name}.'
         state = collect_local_state(unwrapped, include_buffers=True)
         return {
             name: torch_util.to_local_tensor(tensor).cpu()
             for name, tensor in state.items()
-            if is_saveable_adapter_key(name) and adapter_suffix in name
+            if key_belongs_to_adapter(name, adapter_name)
         }
 
 

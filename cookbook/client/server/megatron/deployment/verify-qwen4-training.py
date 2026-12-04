@@ -17,7 +17,7 @@ PROFILE = Path(__file__).resolve().parents[1] / 'server_config_h20_3x8.yaml'
 
 
 def service_config(snapshot, role, *, tiny=False):
-    from twinkle.server.config import ServerConfig
+    from twinkle_server.config import ServerConfig
 
     profile = OmegaConf.load(PROFILE)
     gateway, = [app for app in profile.applications if app.import_path == 'server']
@@ -164,8 +164,8 @@ def check_sampler_config():
 
 
 def start_client(config):
-    from twinkle import init_tinker_client
-    from twinkle.server.launcher import launch_server
+    from twinkle_client import init_tinker_client
+    from twinkle_server.launcher import launch_server
 
     launch_server(config=config, ray_address='local', blocking=False)
     init_tinker_client()

@@ -1,8 +1,8 @@
 # MegatronModel
 
-This model encapsulates Megatron LLM and can start the model using TP/DP/CP/PP/EP combinations.
+This model wraps Megatron's LLM and can launch the model with any TP/DP/CP/PP/EP combination.
 
-> Note: VPP support currently has issues, please do not configure and use it for now.
+> Note: VPP support currently has problems. Do not configure it for now.
 
 ```python
 class MegatronModel:
@@ -11,8 +11,21 @@ class MegatronModel:
         self,
         model_id: str,
         config: Optional[PretrainedConfig] = None,
+        ddp_config: Optional[Dict[str, Any]] = None,
         device_mesh: Optional[DeviceMesh] = None,
         mixed_precision: Literal['no', 'fp16', 'bf16'] = 'bf16',
+        load_weights: bool = True,
+        recompute_granularity: Optional[str] = 'full',    # activation recomputation: 'full' / 'selective'
+        recompute_method: Optional[str] = 'uniform',
+        recompute_num_layers: Optional[int] = 1,
+        recompute_modules: Optional[list] = None,           # only the modules in this list are recomputed
+        vit_gradient_checkpointing: Optional[bool] = None,
+        vit_gradient_checkpointing_kwargs: Optional[Dict[str, Any]] = None,
+        new_special_tokens: Optional[List[str]] = None,
+        bridge_backend: str = 'mcore-bridge',               # backend for converting HF weights to mcore
+        align_grad_reduce: bool = True,
+        nccl_comm_warmup: bool = False,
+        attn_impl: Optional[str] = None,
         **kwargs,
     ):
         ...
@@ -20,16 +33,26 @@ class MegatronModel:
     ...
 ```
 
-- model_id: Model id
-- config: Configuration for starting the model
-- device_mesh: DeviceMesh information
-- mixed_precision: Mixed precision information, default `bf16`, recommended to keep unchanged if you have GPUs with 30 series or above
+- model_id: the model id
+- config: the configuration used to launch the model
+- device_mesh: the DeviceMesh
+- mixed_precision: the mixed-precision setting, `bf16` by default. With GPUs of the 30 series or newer, keep it unchanged
+- ddp_config: Megatron's DDP configuration; distributed-optimizer options such as `use_distributed_optimizer` are set here
+- load_weights: when `False`, pretrained weights are not loaded and the model is built from config only (for training from scratch or testing)
+- recompute_granularity / recompute_method / recompute_num_layers / recompute_modules: activation recomputation; by default whole layers are recomputed uniformly
+- vit_gradient_checkpointing / vit_gradient_checkpointing_kwargs: control activation recomputation of the vision tower separately; `None` leaves it unchanged
+- new_special_tokens: new special tokens; the vocabulary is extended at construction time
+- bridge_backend: the conversion backend between HF weights and mcore, `'mcore-bridge'` (default) or `'megatron-bridge'`; a backend instance can also be passed directly. An unregistered name raises an error
+- align_grad_reduce: `True` by default; gradient reduction is aligned per bucket and overlapped with computation. When `False`, `grad_sync_func` is cleared and reduction falls back to the unaligned form
+- nccl_comm_warmup: `False` by default. When enabled, one dummy all-reduce is run on each NCCL communication group so that the first real step does not pay the connection setup cost
+- attn_impl: the attention implementation; `None` uses the Megatron default
 - kwargs:
-  - All Megatron initialization parameters, i.e., [`TransformersConfig`](https://github.com/NVIDIA/Megatron-LM/blob/main/megatron/core/transformer/transformer_config.py#L34) configurations can be passed into kwargs.
+  - All Megatron initialization arguments, that is, every configuration item of [`TransformersConfig`](https://github.com/NVIDIA/Megatron-LM/blob/main/megatron/core/transformer/transformer_config.py#L34), can be passed through kwargs.
+  - `variable_seq_lengths`: `True` by default; the token channel of each microbatch is organized by its own length. Setting it to `False` requires all rows to have the same length, otherwise an error is raised. `padding_free=True` must stay `True` (after packing, the batch dimension is 1, so fixed-length splitting is not possible).
 
-MegatronModel supports the `@remote_class` annotation and supports device_mesh, which means it can run in Ray workers.
+MegatronModel supports the `@remote_class` annotation and device_mesh, which means it can run in a Ray worker.
 
-Usage example:
+Example:
 ```python
 from twinkle.model import MegatronModel
 from twinkle import DeviceMesh
@@ -44,6 +67,6 @@ for data in dataloader:
 ```
 
 > Note:
-> 1. Megatron models do not support using AdamW's original optimizer, only support configuring `MegatronDistributedOptimizer`, you can pass `MegatronDistributedOptimizer`, `default` to use it
-> 2. Megatron models do not support using other lr_schedulers, only support using `OptimizerParamScheduler`, you can pass `OptimizerParamScheduler`, `default` to use it
-> 3. You need to pass tp/cp/dp/ep/pp/sequence_parallel configurations into the device_mesh parameter to facilitate twinkle to manage data distribution. These parameters will be passed by device_mesh to the megatron initialization process
+> 1. The Megatron model does not support the original AdamW optimizer; only `MegatronDistributedOptimizer` is supported. You can pass `MegatronDistributedOptimizer` or `default` to use it
+> 2. The Megatron model does not support other lr_schedulers; only `OptimizerParamScheduler` is supported. You can pass `OptimizerParamScheduler` or `default` to use it
+> 3. You need to pass the tp/cp/dp/ep/pp/sequence_parallel settings into the device_mesh argument so that twinkle can manage data allocation. These settings are passed on by device_mesh to the Megatron initialization flow

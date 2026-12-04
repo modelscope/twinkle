@@ -1,5 +1,5 @@
 Template
-===============
+========
 .. toctree::
    :maxdepth: 1
 

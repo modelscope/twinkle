@@ -11,24 +11,28 @@ This mirrors the ms-swift approach (``swift.model.npu_patch.mindspeed.
 patch_mindspeed_fla_gdn_implementation``) which prefers upstream fla over
 MindSpeed's GDN implementation.
 """
-from __future__ import annotations
 
+from __future__ import annotations
 import importlib
 import os
-import torch
+from dis import get_instructions
+from functools import wraps
+from inspect import signature, unwrap
+from types import FunctionType, MethodType
 
 from twinkle import get_logger
+from twinkle.utils.utils import call_with_supported_kwargs
 
 logger = get_logger()
 
 
 def _is_env_enabled(var: str, default: bool = True) -> bool:
-    env = os.environ.get(var, '').lower().strip()
+    env = os.environ.get(var, "").lower().strip()
     if not env:
         return default
-    if env in ('1', 'true', 'on', 'yes'):
+    if env in ("1", "true", "on", "yes"):
         return True
-    if env in ('0', 'false', 'off', 'no'):
+    if env in ("0", "false", "off", "no"):
         return False
     return default
 
@@ -40,111 +44,217 @@ def _import_optional(name: str):
         return None
 
 
-def npu_causal_conv1d_fn(
-    *,
-    x: torch.Tensor,
-    weight: torch.Tensor,
-    bias: torch.Tensor | None = None,
-    activation: str | None = None,
-    seq_idx: torch.Tensor | None = None,
-    backend: str | None = None,
-    cu_seqlens: torch.Tensor | None = None,
-):
-    """Adapter for twinkle's ``causal_conv1d_fn`` call signature.
+_QWEN_GDN_CLASSES = {
+    "transformers.models.qwen3_5.modeling_qwen3_5": "Qwen3_5GatedDeltaNet",
+    "transformers.models.qwen3_5_moe.modeling_qwen3_5_moe": "Qwen3_5MoeGatedDeltaNet",
+    "transformers.models.qwen4_exp.modeling_qwen4_exp": "Qwen4ExpTextGatedDeltaNet",
+}
 
-    Delegates to fla's native ``causal_conv1d``. Handles two input layouts:
-    standard Qwen3.5 path passes ``x=[B, D, T]`` (needs transpose), SP path
-    passes ``x=[B, T, D]`` (no transpose needed). Detected via
-    ``x.shape[-1] == D and x.shape[1] != D``; when ``T == D`` (ambiguous)
-    defaults to transposing (standard path).
-    """
-    del seq_idx, backend
-    from fla.modules.convolution import causal_conv1d as fla_causal_conv1d
 
-    D, W = weight.shape[0], weight.shape[1]
-    is_bt_d_layout = (
-        x.dim() == 3 and weight.dim() == 2 and x.shape[-1] == D  # last dim is the channel dim
-        and x.shape[1] != D  # second dim is NOT D -> genuinely [B, T, D]
-        and D != W  # sanity: D != kernel_size
+def is_qwen35_gdn(layer, *, include_qwen4=False) -> bool:
+    cls = type(layer)
+    return _QWEN_GDN_CLASSES.get(cls.__module__) == cls.__name__ and (
+        include_qwen4 or cls.__name__ != "Qwen4ExpTextGatedDeltaNet"
     )
-    if is_bt_d_layout:
-        y, _ = fla_causal_conv1d(x=x, weight=weight, bias=bias, activation=activation, cu_seqlens=cu_seqlens)
-        return y
+
+
+def is_npu_tensor(tensor) -> bool:
+    return tensor.device.type == "npu"
+
+
+def load_npu_fla_ops():
+    try:
+        from fla.modules.convolution import causal_conv1d
+        from fla.ops.gated_delta_rule import chunk_gated_delta_rule
+    except (ImportError, RuntimeError, OSError) as exc:
+        logger.warning("[NPU] [FLA] fla native operators unavailable: %s", exc)
+        return None
+    return causal_conv1d, chunk_gated_delta_rule
+
+
+def causal_conv1d_channel_first(conv, x, weight, bias=None, activation=None, *, cu_seqlens=None):
+    """Adapt the native HF [B, D, T] convolution to FLA's [B, T, D] API."""
+    y, _ = conv(
+        x=x.transpose(1, 2).contiguous(), weight=weight, bias=bias, activation=activation, cu_seqlens=cu_seqlens
+    )
+    if y.ndim == 2:
+        y = y.unsqueeze(0)
+    return y.transpose(1, 2).contiguous()
+
+
+def _native_forward(layer):
+    # Twinkle's class-level SP and padding wrappers may already have been
+    # installed by another model. Stop before unwrapping the native HF decorator.
+    return unwrap(type(layer).forward, stop=lambda fn: not fn.__globals__["__name__"].startswith("twinkle."))
+
+
+_ALLOWED_FORWARD_WRAPPERS = {
+    "transformers.integrations.accelerate",
+    "transformers.utils.deprecation",
+    "kernels._internals.layer.layer",
+}
+
+
+def _install_layer(layer, ops):
+    conv, chunk = ops
+    origin = _native_forward(layer)
+    native = unwrap(origin)
+    global_names = {i.argval for i in get_instructions(native) if i.opname == "LOAD_GLOBAL"}
+    has_conv_fn = "causal_conv1d_fn" in global_names
+    has_conv_forward = "causal_conv1d_forward" in global_names
+    if "torch_chunk_gated_delta_rule" in global_names and (has_conv_fn or has_conv_forward):
+
+        def native_conv(x, weight, bias=None, activation=None, **kwargs):
+            return causal_conv1d_channel_first(
+                conv, x, weight, bias, activation, cu_seqlens=kwargs.get("cu_seq_lens_q", kwargs.get("cu_seqlens"))
+            )
+
+        def native_conv_forward(conv1d, hidden_states, cache, layer_idx, activation=None, state_idx=0, **kwargs):
+            if cache is not None:
+                return native.__globals__["causal_conv1d_forward"](
+                    conv1d, hidden_states, cache, layer_idx, activation=activation, state_idx=state_idx, **kwargs
+                )
+            return causal_conv1d_channel_first(
+                conv,
+                hidden_states,
+                conv1d.weight.squeeze(1),
+                conv1d.bias,
+                activation,
+                cu_seqlens=kwargs.get("cu_seq_lens_q", kwargs.get("cu_seqlens")),
+            )
+
+        def native_chunk(
+            q, k, v, *, g, beta, initial_state, output_final_state, use_qk_l2norm_in_kernel, cu_seqlens=None, **kwargs
+        ):
+            return chunk(
+                q,
+                k,
+                v,
+                g=g,
+                beta=beta,
+                initial_state=initial_state,
+                output_final_state=output_final_state,
+                use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+                cu_seqlens=cu_seqlens,
+            )
+
+        # Keep HF's mask, projection, state and output logic, but resolve its
+        # two training kernels from a private namespace instead of rewriting HF globals.
+        overrides = {"torch_chunk_gated_delta_rule": native_chunk}
+        if has_conv_fn:
+            overrides["causal_conv1d_fn"] = native_conv
+        if has_conv_forward:
+            overrides["causal_conv1d_forward"] = native_conv_forward
+        namespace = dict(native.__globals__, **overrides)
+        forward = FunctionType(native.__code__, namespace, native.__name__, native.__defaults__, native.__closure__)
+        forward.__kwdefaults__ = native.__kwdefaults__
+
+        wrappers = []
+        cur = origin
+        while cur is not native:
+            wrappers.append(cur)
+            cur = getattr(cur, "__wrapped__", None)
+            if cur is None:
+                logger.warning("[NPU] [FLA] Unsupported forward decorator for %s", type(layer).__name__)
+                return False
+        for wrapper in reversed(wrappers):
+            mod_name = wrapper.__globals__.get("__name__") if hasattr(wrapper, "__globals__") else None
+            if mod_name not in _ALLOWED_FORWARD_WRAPPERS:
+                logger.warning("[NPU] [FLA] Unsupported forward decorator for %s", type(layer).__name__)
+                return False
+            if mod_name == "transformers.integrations.accelerate":
+                # HF's forward takes conv1d.weight directly, so invoke the child's offload hooks.
+                forward = wrapper.__globals__["force_accelerate_hooks"]("conv1d")(forward)
+
+        native_params = signature(native).parameters
+
+        @wraps(origin)
+        def dispatch(mod, hidden_states, *args, **kwargs):
+            cls = type(mod)
+            if getattr(cls, "_twinkle_sp_linear_patched", False):
+                from twinkle.model.transformers.strategy.sequence_parallel import _attention_context
+                from twinkle.model.transformers.strategy.sequence_parallel.linear_attention_sp import _sp_is_enabled
+
+                context = (
+                    kwargs["sequence_parallel_context"]
+                    if "sequence_parallel_context" in kwargs
+                    else _attention_context(mod)
+                )
+                if _sp_is_enabled(context):
+                    return cls.forward(mod, hidden_states, *args, **kwargs)
+            has_cache = (
+                (len(args) > 0 and args[0] is not None)
+                or kwargs.get("cache") is not None
+                or kwargs.get("cache_params") is not None
+            )
+            if has_cache or not is_npu_tensor(hidden_states):
+                return cls.forward(mod, hidden_states, *args, **kwargs)
+            if "cache_params" in kwargs and "cache_params" not in native_params and "cache" in native_params:
+                cache_val = kwargs.pop("cache_params")
+                kwargs.setdefault("cache", cache_val)
+            return call_with_supported_kwargs(forward, mod, hidden_states, *args, **kwargs)
+
+        layer.forward = MethodType(dispatch, layer)
+    elif all(hasattr(layer, name) for name in ("causal_conv1d_fn", "chunk_gated_delta_rule")):
+        # Legacy HF calls instance operators, using self.conv1d when the conv
+        # callable is absent. Leave the native split between chunk and decode intact.
+        old_conv = layer.causal_conv1d_fn
+        old_chunk = layer.chunk_gated_delta_rule
+
+        def dispatch_conv(mod, x, weight, bias=None, activation=None, seq_idx=None):
+            if is_npu_tensor(x):
+                return causal_conv1d_channel_first(conv, x, weight, bias, activation)
+            if old_conv is not None:
+                return old_conv(x=x, weight=weight, bias=bias, activation=activation, seq_idx=seq_idx)
+            return mod.act(mod.conv1d(x)[..., : x.shape[-1]])
+
+        def dispatch_chunk(q, k, v, *args, **kwargs):
+            return (chunk if is_npu_tensor(q) else old_chunk)(q, k, v, *args, **kwargs)
+
+        layer.causal_conv1d_fn = MethodType(dispatch_conv, layer)
+        layer.chunk_gated_delta_rule = dispatch_chunk
     else:
-        x_t = x.transpose(1, 2).contiguous()
-        y_t, _ = fla_causal_conv1d(x=x_t, weight=weight, bias=bias, activation=activation, cu_seqlens=cu_seqlens)
-        return y_t.transpose(1, 2).contiguous()
+        logger.warning("[NPU] [FLA] Unsupported forward for %s; keeping native kernels", type(layer).__name__)
+        return False
+
+    layer._twinkle_npu_fla_ops = ops
+    cls = type(layer)
+    if hasattr(cls, "kernel_layer_name") and not getattr(cls, "_twinkle_npu_kernel_condition_patched", False):
+        orig_cond = getattr(cls, "kernel_condition", None)
+        cls.kernel_condition = staticmethod(
+            lambda mod, _orig=orig_cond: False
+            if getattr(mod, "_twinkle_npu_fla_ops", None)
+            else (_orig(mod) if _orig else True)
+        )
+        cls._twinkle_npu_kernel_condition_patched = True
+    return True
 
 
 def apply_qwen3_5_fla(model=None) -> int:
-    """Enable Flash Linear Attention fast path for Qwen3.5 on NPU.
-
-    Returns the count of patched per-layer instances (0 when disabled or when
-    prerequisites are missing). Safe to call multiple times.
-    """
-    if not _is_env_enabled('TWINKLE_NPU_FLA', default=True):
-        logger.info('[NPU] [FLA] Disabled by TWINKLE_NPU_FLA')
+    """Install Ascend FLA on the supplied model only; return newly patched layer count."""
+    if not _is_env_enabled("TWINKLE_NPU_FLA", default=True):
+        logger.info("[NPU] [FLA] Disabled by TWINKLE_NPU_FLA")
         return 0
 
-    if _import_optional('torch_npu') is None:
-        logger.info('[NPU] [FLA] Skip: torch_npu unavailable')
+    layers = (
+        []
+        if model is None
+        else [
+            layer
+            for layer in model.modules()
+            if is_qwen35_gdn(layer, include_qwen4=True) and not getattr(layer, "_twinkle_npu_fla_ops", None)
+        ]
+    )
+    if not layers:
+        return 0
+    if _import_optional("torch_npu") is None:
+        logger.info("[NPU] [FLA] Skip: torch_npu unavailable")
+        return 0
+    ops = load_npu_fla_ops()
+    if ops is None:
         return 0
 
-    # 1. Confirm the fla native operators are actually importable BEFORE
-    #    flipping any global availability flags. If we flip the flag and then
-    #    fail to install the kernel, HF transformers would route Qwen3.5 onto
-    #    a FLA fast path whose kernel is missing -> runtime failure on NPU.
-    try:
-        from fla.modules.convolution import causal_conv1d as _fla_causal_conv1d  # noqa: F401
-        from fla.ops.gated_delta_rule import chunk_gated_delta_rule as fla_chunk_gated_delta_rule
-    except ImportError as exc:
-        logger.warning('[NPU] [FLA] fla native operators unavailable: %s', exc)
-        return 0
-
-    # 2. Only now can we safely claim FLA is available: flip the global flags
-    #    and install the kernel path on Qwen3.5 modeling modules.
-    def _is_fla_available() -> bool:
-        return True
-
-    for utils_mod_name in ('transformers.utils', 'transformers.utils.import_utils'):
-        utils_mod = _import_optional(utils_mod_name)
-        if utils_mod is not None:
-            setattr(utils_mod, 'is_flash_linear_attention_available', _is_fla_available)
-
-    # 3. Patch Qwen3.5 modeling modules
-    fla_target_modules = [
-        'transformers.models.qwen3_5.modeling_qwen3_5',
-        'transformers.models.qwen3_5_moe.modeling_qwen3_5_moe',
-    ]
-    for module_name in fla_target_modules:
-        module = _import_optional(module_name)
-        if module is None:
-            continue
-        setattr(module, 'is_flash_linear_attention_available', _is_fla_available)
-        setattr(module, 'is_fast_path_available', True)
-        if hasattr(module, 'FusedRMSNormGated'):
-            setattr(module, 'FusedRMSNormGated', None)
-        setattr(module, 'chunk_gated_delta_rule', fla_chunk_gated_delta_rule)
-
-    # 4. Traverse model and patch per-layer attributes
-    if model is None:
-        return 0
-
-    root = getattr(model, 'model', getattr(model, 'module', model))
-    if not hasattr(root, 'named_modules'):
-        return 0
-
-    patched_instances = 0
-    for _name, _module in root.named_modules():
-        if hasattr(_module, 'chunk_gated_delta_rule') and callable(getattr(_module, 'chunk_gated_delta_rule')):
-            if _module.chunk_gated_delta_rule is not fla_chunk_gated_delta_rule:
-                _module.chunk_gated_delta_rule = fla_chunk_gated_delta_rule
-                _module._twinkle_npu_patched = True
-                patched_instances += 1
-        if hasattr(_module, 'causal_conv1d_fn'):
-            if getattr(_module, 'causal_conv1d_fn') is not npu_causal_conv1d_fn:
-                _module.causal_conv1d_fn = npu_causal_conv1d_fn
-
+    patched_instances = sum(_install_layer(layer, ops) for layer in layers)
     if patched_instances:
-        logger.info('[NPU] [FLA] Patched %d linear attention instance(s)', patched_instances)
+        logger.info("[NPU] [FLA] Patched %d linear attention instance(s)", patched_instances)
     return patched_instances
