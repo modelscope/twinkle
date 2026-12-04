@@ -4,7 +4,7 @@
 from __future__ import annotations
 import logging
 from contextlib import asynccontextmanager
-from typing import Any, TypedDict
+from typing import Any, NotRequired, TypedDict
 
 import httpx
 from fastapi import Request, Response
@@ -26,6 +26,7 @@ class ForwardedRequest(TypedDict):
     method: str
     headers: list[tuple[bytes, bytes]]
     query_string: bytes
+    checkpoint_path: NotRequired[str]
 
 
 class ForwardedReply(TypedDict):

@@ -28,7 +28,7 @@ async def test_configuration_deserialization_does_not_block_event_loop(monkeypat
 
     monkeypatch.setattr('twinkle_server.model.runtime.deserialize_object', deserialize)
     manager = SimpleNamespace(save=Mock())
-    monkeypatch.setattr('twinkle_server.model.runtime.create_training_run_manager', lambda *args, **kw: manager)
+    monkeypatch.setattr('twinkle_server.model.runtime.TrainingRunManager', lambda *args, **kw: manager)
 
     async def serial(factory, task_type):
         return await factory()

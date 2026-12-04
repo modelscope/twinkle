@@ -2,21 +2,20 @@ import asyncio
 from types import SimpleNamespace
 import logging
 import pytest
-from twinkle_server.resources.instances import InstanceLifecycle
+from twinkle_server.resources.instances import InstanceLifecycle, logger
 
 
 @pytest.mark.asyncio
 async def test_spawn_logs_exception_with_traceback(caplog, monkeypatch):
     # Capture one path regardless of the parent logger's runtime configuration.
-    target = logging.getLogger('twinkle_server.resources.instances')
-    monkeypatch.setattr(target, 'handlers', [caplog.handler])
-    monkeypatch.setattr(target, 'propagate', False)
+    monkeypatch.setattr(logger, 'handlers', [caplog.handler])
+    monkeypatch.setattr(logger, 'propagate', False)
     lifecycle = InstanceLifecycle('Training')
 
     async def broken():
         raise RuntimeError('background sentinel')
 
-    with caplog.at_level(logging.ERROR, logger=target.name):
+    with caplog.at_level(logging.ERROR, logger=logger.name):
         lifecycle.spawn(broken())
         await lifecycle.join()
     records = [record for record in caplog.records if record.getMessage() == 'Training background job failed']
@@ -28,10 +27,9 @@ async def test_spawn_logs_exception_with_traceback(caplog, monkeypatch):
 @pytest.mark.asyncio
 async def test_concurrent_close_shares_one_stop_and_retries_quarantine(caplog, monkeypatch):
     import asyncio
-    target = logging.getLogger('twinkle_server.resources.instances')
-    monkeypatch.setattr(target, 'handlers', [caplog.handler])
-    monkeypatch.setattr(target, 'propagate', False)
-    caplog.set_level(logging.WARNING, logger=target.name)
+    monkeypatch.setattr(logger, 'handlers', [caplog.handler])
+    monkeypatch.setattr(logger, 'propagate', False)
+    caplog.set_level(logging.WARNING, logger=logger.name)
     lifecycle = InstanceLifecycle('test')
     entered, resume = asyncio.Event(), asyncio.Event()
     calls, events = [], []

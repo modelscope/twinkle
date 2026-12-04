@@ -85,12 +85,18 @@ class FutureRecord(BaseModel):
     queue_state_reason: str | None = None
     progress: dict[str, Any] | None = None
     submission_fingerprint: str | None = None
+    awaiting_claim: bool = False
+    execution_claim: str | None = None
     execution_finished: bool | None = None
-    # Replica ownership and deadline are fixed when the record is created.
+    # A sampler receipt can exist before a replica acquires execution.
     replica_id: str | None = None
     absolute_deadline: float | None = None
     created_at: str = Field(default_factory=_now_iso)
     updated_at: str = Field(default_factory=_now_iso)
+
+    @property
+    def awaits_execution_claim(self) -> bool:
+        return self.status == 'pending' and self.awaiting_claim
 
     @model_validator(mode='after')
     def result_and_failure_match_status(self) -> FutureRecord:

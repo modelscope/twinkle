@@ -668,6 +668,8 @@ class SequenceParallel:
         return "transformers.models.qwen3_5" in model_module or "transformers.models.qwen3_5_moe" in model_module
 
     def _prepare_qwen35_linear_attention(self, model: torch.nn.Module):
+        from twinkle import Platform
+
         has_qwen35_linear_attention = self._is_qwen35_model(model)
         if not has_qwen35_linear_attention:
             gated_delta_net_classes = tuple(_iter_qwen35_gated_delta_net_classes())
@@ -683,11 +685,12 @@ class SequenceParallel:
             )
         from .linear_attention_sp import _FLA_CAUSAL_CONV1D_FN, _FLA_CHUNK_GATED_DELTA_RULE
 
-        self._packed_linear_supported = bool(_FLA_CAUSAL_CONV1D_FN and _FLA_CHUNK_GATED_DELTA_RULE) or all(
-            getattr(module, "_twinkle_npu_patched", False)
-            for module in model.modules()
-            if "GatedDeltaNet" in type(module).__name__
-        )
+        if Platform.device_prefix() == "npu":
+            linear_layers = [layer for layer in model.modules() if "GatedDeltaNet" in type(layer).__name__]
+            self._packed_linear_supported = bool(linear_layers) and all(
+                getattr(layer, "_twinkle_npu_fla_ops", None) is not None for layer in linear_layers)
+        else:
+            self._packed_linear_supported = bool(_FLA_CAUSAL_CONV1D_FN and _FLA_CHUNK_GATED_DELTA_RULE)
         apply_patch(None, Qwen3_5GatedDeltaNetUlyssesPatch, sequence_parallel=self)
 
     def _prepare_moe_aux_loss(self, base_model: torch.nn.Module):

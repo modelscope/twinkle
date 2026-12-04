@@ -9,7 +9,6 @@ endpoints.
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
 import logging
 import os
@@ -34,13 +33,16 @@ from twinkle.protocol.serialize import deserialize_object
 from twinkle.protocol.types import sampler as sampler_types
 from twinkle_server.checkpoint import create_checkpoint_manager
 from twinkle_server.exceptions import EndpointUnavailableError, RequestRejectedError, ResourceNotFoundError
+from twinkle_server.lifecycle.envelope import envelope_from_record
 from twinkle_server.lifecycle.submit import backend_kwargs, resolve_twinkle_adapter_name, to_backend_inputs
 from twinkle_server.sampler.submission import existing_sample, sample_submission
-from twinkle_server.sampler.weights import is_full_checkpoint, resolve_sampler_weights, sample_with_weights
+from twinkle_server.sampler.weights import (
+    is_full_checkpoint, resolve_sampler_weights, sample_with_checkpoint, sample_with_weights,
+)
 from twinkle_server.task_errors import task_error_payload
 from twinkle_server.telemetry.correlation import MODEL_ID
 from twinkle_server.telemetry.tracing import traced_operation
-from .runtime import request_execution_scope
+from .runtime import request_execution_scope, text_prompt_lengths, validate_prompt_lengths
 
 logger = logging.getLogger(__name__.replace('twinkle_server', 'twinkle.server', 1))
 
@@ -307,27 +309,24 @@ def _register_twinkle_sampler_routes(app: FastAPI, self_fn: Callable[[], Sampler
         Supports Trajectory or InputFeature inputs, with optional LoRA adapter.
         """
         token = await self._on_request_start(request)
-        request_id = body.tracked_request_id(token)
-        submission = None
-        if H_SAMPLE_IDEMPOTENCY_KEY in request.headers:
-            if request_id is not None:
-                raise RequestRejectedError('Use either client_sample_id or the sample idempotency header.')
-            submission = sample_submission(request, 'twinkle/sample', self._telemetry_base_model, await request.json())
-        if submission and await existing_sample(self.state, submission, token) is not None:
-            return await self._peek_terminal(submission.request_id, fallback_status='pending')
+        tracked = body.client_sample_id is not None
+        payload = await request.json() if H_SAMPLE_IDEMPOTENCY_KEY in request.headers else body
+        submission = sample_submission(request, 'twinkle/sample', self._telemetry_base_model, payload)
+        if submission is not None:
+            record = await existing_sample(self.state, submission, token)
+            if record is not None:
+                return envelope_from_record(submission.request_id, record)
 
+        validate_prompt_lengths(self, text_prompt_lengths(body.inputs, token_only=body.token_only))
         training_id = None
         deployed_uri = None
         if body.adapter_uri:
-            checkpoint_manager = create_checkpoint_manager(token, client_type='twinkle')
+            checkpoint_manager = create_checkpoint_manager(token)
             training_id = await asyncio.to_thread(checkpoint_manager.sampling_training_id, body.adapter_uri)
         else:
             deployed_uri = _deployed_adapter_uri(self, body.adapter_name, body.require_deployed_adapter)
 
         async def _task():
-            resolved_uri = deployed_uri
-            if body.adapter_uri:
-                _, resolved_uri = checkpoint_manager.parse_adapter_uri(body.adapter_uri)
             adapter_name = resolve_twinkle_adapter_name(request, body.adapter_name) or ''
 
             # Parse inputs (shared seam; batch form)
@@ -348,39 +347,28 @@ def _register_twinkle_sampler_routes(app: FastAPI, self_fn: Callable[[], Sampler
                     params,
                     adapter_name=adapter_name,
                     adapter_path=adapter_path,
-                    wait_on_cancel=request_id is not None,
+                    wait_on_cancel=tracked,
                     **extra,
                 )
 
-            responses = await sample_with_weights(
-                self, resolved_uri, generate, full_checkpoint=None if body.adapter_uri else False)
+            if body.adapter_uri:
+                responses = await sample_with_checkpoint(self, request, token, body.adapter_uri, generate)
+            else:
+                responses = await sample_with_weights(self, deployed_uri, generate, full_checkpoint=False)
             samples = _to_sample_response_models(
                 responses, prompt_token_ids_echoed=getattr(self, 'sampler_type', None) in ('sglang', 'sglang_async'))
             return types.SampleResponseModelList(samples=samples).model_dump()
 
-        # Calculate metrics for queue scheduling. The body is wire-validated, so the
-        # entries are models and ``input_ids`` is absent or a list of ints.
-        input_tokens = sum(len(getattr(entry, 'input_ids', None) or ()) for entry in body.inputs)
-        schedule = {}
-        if submission is not None:
-            schedule = dict(request_id=submission.request_id, submission_fingerprint=submission.fingerprint)
-        elif request_id is not None:
-            fingerprint = hashlib.sha256(f'{request.url.path}\n{body.model_dump_json()}'.encode()).hexdigest()
-            schedule = dict(request_id=request_id, submission_fingerprint=fingerprint, track_execution=True)
-
-        reply = await self.submit_concurrent_and_peek(
+        return await self.submit_concurrent_and_peek(
             _task,
             token=token,
-            input_tokens=input_tokens,
+            input_tokens=sum(len(getattr(entry, 'input_ids', None) or ()) for entry in body.inputs),
             task_type='sample',
             execution_scope=request_execution_scope(request),
             training_id=training_id,
-            **schedule)
-        if request_id is not None:
-            record = await self.state.get_future(request_id)
-            if record is not None and record.get('submission_fingerprint') != fingerprint:
-                raise RequestRejectedError('client_sample_id is already bound to a different sampler request')
-        return reply
+            request_id=submission.request_id if submission else None,
+            submission_fingerprint=submission.fingerprint if submission else None,
+            track_execution=tracked)
 
     @app.post('/twinkle/sample_to_data_plane', response_model=types.TaskEnvelope)
     async def sample_to_data_plane(
@@ -401,12 +389,7 @@ def _register_twinkle_sampler_routes(app: FastAPI, self_fn: Callable[[], Sampler
         if getattr(self, 'sampler_type', None) not in ('vllm_async', 'sglang_async'):
             raise EndpointUnavailableError('sampler_type must be vllm_async or sglang_async')
 
-        adapter_path = None
         full_adapter_name = resolve_twinkle_adapter_name(request, body.adapter_name) or ''
-        if body.adapter_uri:
-            from twinkle_server.checkpoint import create_checkpoint_manager
-            checkpoint_manager = create_checkpoint_manager(token, client_type='twinkle')
-            _, adapter_path = checkpoint_manager.parse_adapter_uri(body.adapter_uri)
 
         inputs = (await self.data_plane.get(body.input_ref) if body.input_ref is not None else body.inputs)
         inputs = to_backend_inputs(inputs)
@@ -446,7 +429,7 @@ def _register_twinkle_sampler_routes(app: FastAPI, self_fn: Callable[[], Sampler
                     raise
                 return await _await_futures(self, futures, request_ids)
 
-            responses = await sample_with_weights(self, adapter_path, generate)
+            responses = await sample_with_checkpoint(self, request, token, body.adapter_uri, generate)
             rows, tags = _build_rollout_rows_and_tags(
                 responses,
                 group_ids=body.group_ids,
@@ -504,7 +487,7 @@ def _register_twinkle_sampler_routes(app: FastAPI, self_fn: Callable[[], Sampler
         for adapter_path in body.adapter_paths:
             if adapter_path.startswith('twinkle://'):
                 from twinkle_server.checkpoint import create_checkpoint_manager
-                checkpoint_manager = create_checkpoint_manager(token, client_type='twinkle')
+                checkpoint_manager = create_checkpoint_manager(token)
                 _, adapter_path = checkpoint_manager.parse_adapter_uri(adapter_path)
             resolved_paths.append(adapter_path)
         unload = getattr(self.sampler, 'unload_adapter_paths', None)
@@ -601,12 +584,8 @@ def _register_twinkle_sampler_routes(app: FastAPI, self_fn: Callable[[], Sampler
         adapter_name = body.adapter_name or ''
         full_adapter_name = resolve_twinkle_adapter_name(request, adapter_name) or ''
 
-        if body.adapter_uri:
-            from twinkle_server.checkpoint import create_checkpoint_manager
-            checkpoint_manager = create_checkpoint_manager(token, client_type='twinkle')
-            _, resolved_uri = checkpoint_manager.parse_adapter_uri(body.adapter_uri)
-        else:
-            resolved_uri = _deployed_adapter_uri(self, adapter_name, body.require_deployed_adapter)
+        deployed_uri = None if body.adapter_uri else _deployed_adapter_uri(
+            self, adapter_name, body.require_deployed_adapter)
 
         # Streaming accepts exactly one input; the shared seam enforces that and
         # returns a single parsed object. Its ValueError maps to the same 400 this
@@ -615,6 +594,7 @@ def _register_twinkle_sampler_routes(app: FastAPI, self_fn: Callable[[], Sampler
             inputs_parsed = to_backend_inputs(body.inputs, single=True)
         except ValueError as e:
             raise RequestRejectedError(str(e))
+        validate_prompt_lengths(self, text_prompt_lengths(body.inputs))
 
         params = None
         if body.sampling_params:
@@ -651,8 +631,10 @@ def _register_twinkle_sampler_routes(app: FastAPI, self_fn: Callable[[], Sampler
                     raise
 
             try:
-                await sample_with_weights(
-                    self, resolved_uri, _stream_generation, full_checkpoint=None if body.adapter_uri else False)
+                if body.adapter_uri:
+                    await sample_with_checkpoint(self, request, token, body.adapter_uri, _stream_generation)
+                else:
+                    await sample_with_weights(self, deployed_uri, _stream_generation, full_checkpoint=False)
             except Exception as error:
                 try:
                     await q.put_async(error)

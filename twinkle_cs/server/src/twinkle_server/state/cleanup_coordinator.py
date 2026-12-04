@@ -20,6 +20,7 @@ import functools
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
+from contextvars import Context
 from typing import Any
 
 from twinkle.utils.logger import get_logger
@@ -192,11 +193,10 @@ class ResourceCleanupCoordinator:
         async with self._lifecycle_lock:
             if self._cleanup_running:
                 return False
-            await self._managers['models'].rebuild_indexes()
             self._cleanup_running = True
             self._leader_running = True
-            self._cleanup_task = asyncio.create_task(self._cleanup_loop())
-            self._leader_task = asyncio.create_task(self._leader_loop())
+            self._cleanup_task = asyncio.create_task(self._cleanup_loop(), context=Context())
+            self._leader_task = asyncio.create_task(self._leader_loop(), context=Context())
             return True
 
     async def stop(self) -> bool:

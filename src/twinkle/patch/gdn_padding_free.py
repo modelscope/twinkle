@@ -1,8 +1,11 @@
-import torch
+from functools import wraps
 from inspect import unwrap
-from transformers.utils.import_utils import is_flash_linear_attention_available
 from typing import Optional
 
+import torch
+from transformers.utils.import_utils import is_flash_linear_attention_available
+
+from twinkle import Platform
 from twinkle.patch import Patch
 from twinkle.utils.utils import call_with_supported_kwargs
 
@@ -48,9 +51,14 @@ def _patch_gdn_kernels_for_cu_seqlens(
     forward_args,
     forward_kwargs,
 ) -> torch.Tensor:
-    is_npu = getattr(mod, '_twinkle_npu_patched', False)
+    from twinkle.kernel.ops.fla.npu import causal_conv1d_channel_first, is_npu_tensor
+
+    is_npu = is_npu_tensor(forward_args[0])
+    npu_ops = getattr(mod, '_twinkle_npu_fla_ops', None)
     if is_npu:
-        from twinkle.kernel.ops.fla.npu import npu_causal_conv1d_fn
+        if npu_ops is None:
+            raise NotImplementedError('Packed GatedDeltaNet on Ascend requires the NPU flash-linear-attention kernels.')
+        causal_conv1d, chunk_gated_delta_rule = npu_ops
     else:
         causal_conv1d, chunk_gated_delta_rule = _get_flash_linear_attention_kernels()
 
@@ -59,8 +67,10 @@ def _patch_gdn_kernels_for_cu_seqlens(
     modeling_globals = unwrap(origin_forward).__globals__
     from dis import get_instructions
 
-    native_globals = any(instruction.opname == 'LOAD_GLOBAL' and instruction.argval == 'causal_conv1d_fn'
-                         for instruction in get_instructions(unwrap(origin_forward)))
+    native_globals = any(
+        instruction.opname == 'LOAD_GLOBAL' and instruction.argval in {'causal_conv1d_fn', 'causal_conv1d_forward'}
+        for instruction in get_instructions(unwrap(origin_forward))
+    )
     conv_namespace = mod.__dict__ if 'causal_conv1d_fn' in mod.__dict__ and not native_globals else modeling_globals
     chunk_namespace = mod.__dict__ if 'chunk_gated_delta_rule' in mod.__dict__ and not native_globals else modeling_globals
     chunk_name = 'chunk_gated_delta_rule' if chunk_namespace is mod.__dict__ else 'torch_chunk_gated_delta_rule'
@@ -74,11 +84,8 @@ def _patch_gdn_kernels_for_cu_seqlens(
                 hidden_states = kwargs.pop('x')
             kwargs.pop('seq_idx', None)
             kwargs.pop('backend', None)
-            return npu_causal_conv1d_fn(
-                x=hidden_states,
-                weight=weight,
-                bias=bias,
-                activation=activation,
+            return causal_conv1d_channel_first(
+                causal_conv1d, hidden_states, weight, bias, activation,
                 cu_seqlens=cu_seqlens.to(dtype=torch.int32, device=hidden_states.device),
             )
     else:
@@ -100,16 +107,9 @@ def _patch_gdn_kernels_for_cu_seqlens(
                 output = output[0]
             return output.transpose(1, 2).contiguous()
 
-    if is_npu:
-
-        def chunk_gated_delta_rule_wrapper(query, key, value, **kwargs):
-            kwargs['cu_seqlens'] = cu_seqlens.to(dtype=torch.int32, device=query.device)
-            return old_chunk_rule(query, key, value, **kwargs)
-    else:
-
-        def chunk_gated_delta_rule_wrapper(query, key, value, **kwargs):
-            kwargs['cu_seqlens'] = cu_seqlens.to(dtype=torch.int32, device=query.device)
-            return chunk_gated_delta_rule(query, key, value, **kwargs)
+    def chunk_gated_delta_rule_wrapper(query, key, value, **kwargs):
+        kwargs['cu_seqlens'] = cu_seqlens.to(dtype=torch.int32, device=query.device)
+        return chunk_gated_delta_rule(query, key, value, **kwargs)
 
     conv_namespace['causal_conv1d_fn'] = causal_conv1d_wrapper
     chunk_namespace[chunk_name] = chunk_gated_delta_rule_wrapper
@@ -139,9 +139,10 @@ class GatedDeltaNetPaddingFreePatch(Patch):
         if not gdn_class_pairs:
             return
         module._twinkle_gdn_padding_free_patched = True
+        on_npu = Platform.device_prefix() == 'npu'
 
         for decoder_layer_cls, gated_delta_net_cls in gdn_class_pairs:
-            if getattr(gated_delta_net_cls, '_twinkle_sp_linear_patched', False):
+            if not on_npu and getattr(gated_delta_net_cls, '_twinkle_sp_linear_patched', False):
                 continue
 
             if decoder_layer_cls is not None and not getattr(
@@ -159,19 +160,20 @@ class GatedDeltaNetPaddingFreePatch(Patch):
                     _origin_decoder_forward=origin_decoder_forward,
                     **extra_kwargs,
                 ):
-                    if (getattr(layer, 'layer_type', None) != 'linear_attention'
-                            or extra_kwargs.get('cu_seq_lens_q') is None):
-                        return call_with_supported_kwargs(
-                            _origin_decoder_forward,
-                            layer,
-                            hidden_states=hidden_states,
-                            position_embeddings=position_embeddings,
-                            attention_mask=attention_mask,
-                            position_ids=position_ids,
-                            past_key_values=past_key_values,
-                            cache_position=cache_position,
+                    layer_type = getattr(layer, 'layer_type', None) or getattr(layer, 'block_type', None)
+                    if layer_type != 'linear_attention' or extra_kwargs.get('cu_seq_lens_q') is None:
+                        call_kwargs = {
+                            'hidden_states': hidden_states,
+                            'position_embeddings': position_embeddings,
+                            'attention_mask': attention_mask,
+                            'position_ids': position_ids,
                             **extra_kwargs,
-                        )
+                        }
+                        if past_key_values is not None:
+                            call_kwargs['past_key_values'] = past_key_values
+                        if cache_position is not None:
+                            call_kwargs['cache_position'] = cache_position
+                        return call_with_supported_kwargs(_origin_decoder_forward, layer, **call_kwargs)
                     cu_seq_lens_q = extra_kwargs.pop('cu_seq_lens_q', None)
                     extra_kwargs.pop('cu_seq_lens_k', None)
                     extra_kwargs.pop('max_length_q', None)
@@ -179,14 +181,17 @@ class GatedDeltaNetPaddingFreePatch(Patch):
 
                     residual = hidden_states
                     hidden_states = layer.input_layernorm(hidden_states)
-                    hidden_states = layer.linear_attn(
-                        hidden_states=hidden_states,
-                        cache_params=past_key_values,
-                        cache_position=cache_position,
-                        attention_mask=attention_mask,
-                        cu_seq_lens_q=cu_seq_lens_q,
+                    attn_kwargs = {
+                        'hidden_states': hidden_states,
+                        'attention_mask': attention_mask,
+                        'cu_seq_lens_q': cu_seq_lens_q,
                         **extra_kwargs,
-                    )
+                    }
+                    if past_key_values is not None:
+                        attn_kwargs['cache_params'] = past_key_values
+                    if cache_position is not None:
+                        attn_kwargs['cache_position'] = cache_position
+                    hidden_states = layer.linear_attn(**attn_kwargs)
                     hidden_states = residual + hidden_states
 
                     residual = hidden_states
@@ -203,35 +208,39 @@ class GatedDeltaNetPaddingFreePatch(Patch):
             if not getattr(gated_delta_net_cls, '_twinkle_padding_free_gdn_patched', False):
                 origin_forward = gated_delta_net_cls.forward
 
+                @wraps(origin_forward)
                 def forward(
                     mod,
                     hidden_states: torch.Tensor,
-                    cache_params=None,
-                    cache_position=None,
-                    attention_mask: Optional[torch.Tensor] = None,
+                    *args,
                     cu_seq_lens_q: Optional[torch.Tensor] = None,
                     _origin_forward=origin_forward,
                     **extra_kwargs,
                 ):
+                    if cu_seq_lens_q is not None and getattr(type(mod), '_twinkle_sp_linear_patched', False):
+                        from twinkle.model.transformers.strategy.sequence_parallel import _attention_context
+                        from twinkle.model.transformers.strategy.sequence_parallel.linear_attention_sp import (
+                            _sp_is_enabled,
+                        )
+
+                        context = (extra_kwargs['sequence_parallel_context']
+                                   if 'sequence_parallel_context' in extra_kwargs else _attention_context(mod))
+                        if _sp_is_enabled(context):
+                            cu_seq_lens_q = None  # SP owns packed metadata.
                     if cu_seq_lens_q is None:
                         return call_with_supported_kwargs(
                             _origin_forward,
                             mod,
                             hidden_states,
-                            cache_params=cache_params,
-                            cache_position=cache_position,
-                            attention_mask=attention_mask,
+                            *args,
                             **extra_kwargs,
                         )
                     return _patch_gdn_kernels_for_cu_seqlens(
                         mod,
                         cu_seqlens=cu_seq_lens_q,
                         origin_forward=_origin_forward,
-                        forward_args=(hidden_states, ),
+                        forward_args=(hidden_states, *args),
                         forward_kwargs={
-                            'cache_params': cache_params,
-                            'cache_position': cache_position,
-                            'attention_mask': attention_mask,
                             'cu_seq_lens_q': cu_seq_lens_q,
                             **extra_kwargs,
                         },

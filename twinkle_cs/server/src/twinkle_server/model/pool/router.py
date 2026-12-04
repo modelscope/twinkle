@@ -14,7 +14,7 @@ from pydantic import ValidationError
 from tinker import types as tinker
 
 from twinkle.protocol.types import model as native
-from twinkle_server.checkpoint import _resolve_client_save_dir, validate_user_path
+from twinkle_server.checkpoint.paths import _resolve_client_save_dir, validate_user_path
 from twinkle_server.deployment import LazyCleanupMixin, bind_deployment, build_deployment_app
 from twinkle_server.exceptions import ProtocolMismatchError, RequestRejectedError, ResourceNotFoundError
 from twinkle_server.lifecycle.envelope import envelope_from_record

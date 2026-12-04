@@ -175,6 +175,8 @@ register_op('sdpa_attention', implementations={...}, installer=install_sdpa)
 - `TWINKLE_NPU_FLA`：Qwen3.5 FLA 开关（默认开，设为 `0`/`false` 关闭）
 - `TWINKLE_NPU_GATED_RMSNorm_FP32`：将 Gated RMSNorm 强制升到 FP32 计算（默认关）
 
+MultiLoRA Transformers worker 会在昇腾环境自动为 Qwen3.5 和 Qwen3.5-MoE 安装 `'fla'` target（无论是否开启 Ulysses 序列并行）。安装与当前 TorchNPU 及 Triton Ascend 环境配套的 `flash-linear-attention` 与 `fla-core` 后，**非 packed 与 packed 路径都会使用昇腾 FLA 算子**；仅在未安装该依赖或启动 worker 前设置了 `TWINKLE_NPU_FLA=0` 时，非 packed 路径会自动告警并回退到原生 PyTorch 实现，而 `padding_free` / packed GatedDeltaNet 没有 PyTorch 回退路径，必须依赖昇腾 FLA 算子。
+
 ## 注意事项
 
 - `m.__class__ = impl_cls` 是 Python class 替换魔法。impl 类**必须**只覆盖 `forward`（以及辅助方法），不能定义 `__init__`，否则原 instance 的 attribute 会与 impl 的预期错位

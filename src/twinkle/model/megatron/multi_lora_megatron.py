@@ -472,7 +472,7 @@ class MultiLoraMegatronModel(MegatronModel):
             lora_converter = partial(self.multi_adapter.save_lora_converter, adapter_name=real_adapter_name)
             # Mask non-target LoraParallelLinear modules so the bridge skips them,
             # avoiding Megatron-vs-HF key format mismatch in save_lora_converter.
-            with self.multi_adapter.save_hf_key_context(real_adapter_name):
+            with self.multi_adapter.hf_lora_key_context(real_adapter_name):
                 if save_format == 'hf':
                     self._save_hf_format(checkpoint_dir, real_adapter_name, lora_converter=lora_converter)
                 else:
@@ -517,7 +517,11 @@ class MultiLoraMegatronModel(MegatronModel):
         else:
             checkpoint_dir = os.path.join(output_dir, name)
         bridge = self.strategy.bridge
-        with self.multi_adapter.save_context(adapter_name) as real_adapter_name, _seq_cls_head_lora_load_gate(bridge):
+        with (
+            self.multi_adapter.save_context(adapter_name) as real_adapter_name,
+            self.multi_adapter.hf_lora_key_context(real_adapter_name),
+            _seq_cls_head_lora_load_gate(bridge),
+        ):
             model = self.strategy.unwrap_model(self.model)
             bridge.load_weights(
                 model,
@@ -622,6 +626,8 @@ class MultiLoraMegatronModel(MegatronModel):
         self.optimizer_group[adapter_name] = self._construct_default_optimizer_group()
         self.optimizer_group[adapter_name].adapter_name = adapter_name
         self.optimizer_group[adapter_name].adapter_config = config_or_dir
+        # Not expanded on this host: the tenant's request is its config as it stands.
+        config_or_dir._requested_target_modules = config_or_dir.target_modules
         self.optimizer_group[adapter_name].gradient_accumulation_steps = kwargs.get('gradient_accumulation_steps', 1)
         self._default_tokenizer = self.optimizer_group[adapter_name].template.processor
         try:

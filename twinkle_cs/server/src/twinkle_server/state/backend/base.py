@@ -15,6 +15,10 @@ class ConcurrencyError(StateBackendError):
     category = ErrorCategory.Server
 
 
+class AtomicUpdateUnconfirmedError(StateBackendError):
+    """The write may have committed, but the backend did not confirm it."""
+
+
 class StateBackend(ABC):
     """Unified interface for the Ray-actor and Redis state backends.
 

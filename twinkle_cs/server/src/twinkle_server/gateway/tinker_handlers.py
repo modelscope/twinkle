@@ -18,12 +18,11 @@ if TYPE_CHECKING:
     from .app import GatewayServer
 
 from twinkle.hub import HubOperation
-from twinkle_server.checkpoint import create_checkpoint_manager, create_training_run_manager
+from twinkle_server.checkpoint import TrainingRunManager, create_checkpoint_manager
 from twinkle_server.lifecycle.envelope import error_payload_from_failure
 from twinkle_server.lifecycle.sampling_target import resolve_tinker_sampling_target
 from twinkle_server.middleware.auth import get_token_from_request
-from .use_cases import delete_checkpoint, get_weights_info, list_checkpoints, list_training_runs, poll_future
-from .use_cases import get_training_run as get_training_run_use_case
+from .use_cases import delete_checkpoint, poll_future
 
 logger = logging.getLogger(__name__.replace('twinkle_server', 'twinkle.server', 1))
 
@@ -31,6 +30,18 @@ logger = logging.getLogger(__name__.replace('twinkle_server', 'twinkle.server', 
 def _tinker_error_from_failure(stored: Any, *, request_id: str) -> dict[str, Any]:
     """Serialize the shared failure presentation with Tinker's field names."""
     return error_payload_from_failure(stored, request_id=request_id).model_dump(mode='json', exclude_none=True)
+
+
+def _tinker_checkpoint(record: dict[str, Any]) -> types.Checkpoint:
+    return types.Checkpoint(**record, tinker_path=record['twinkle_path'])
+
+
+def _tinker_training_run(run) -> types.TrainingRun:
+    fields = run.model_dump()
+    for field in ('last_checkpoint', 'last_sampler_checkpoint'):
+        if fields.get(field) is not None:
+            fields[field] = _tinker_checkpoint(fields[field])
+    return types.TrainingRun(**fields)
 
 
 def _register_gateway_tinker_routes(app: FastAPI, self_fn: Callable[[], GatewayServer]) -> None:
@@ -117,28 +128,33 @@ def _register_gateway_tinker_routes(app: FastAPI, self_fn: Callable[[], GatewayS
     @app.get('/training_runs')
     async def get_training_runs(request: Request, limit: int = 20, offset: int = 0) -> types.TrainingRunsResponse:
         token = get_token_from_request(request)
-        return list_training_runs(token, 'tinker', limit=limit, offset=offset)
+        response = TrainingRunManager(token).list_runs(limit=limit, offset=offset)
+        return types.TrainingRunsResponse(
+            training_runs=[_tinker_training_run(run) for run in response.training_runs],
+            cursor=types.Cursor(**response.cursor.model_dump()))
 
     @app.get('/training_runs/{run_id}')
     async def get_training_run(request: Request, run_id: str) -> types.TrainingRun:
         token = get_token_from_request(request)
-        run = get_training_run_use_case(token, 'tinker', run_id)
+        run = TrainingRunManager(token).get(run_id)
         if not run:
             raise HTTPException(status_code=404, detail=f'Training run {run_id} not found')
-        return run
+        return _tinker_training_run(run)
 
     @app.get('/training_runs/{run_id}/checkpoints')
     async def get_run_checkpoints(request: Request, run_id: str) -> types.CheckpointsListResponse:
         token = get_token_from_request(request)
-        response = list_checkpoints(token, 'tinker', run_id)
+        response = create_checkpoint_manager(token).list_checkpoints(run_id)
         if not response:
             raise HTTPException(status_code=404, detail=f'Training run {run_id} not found')
-        return response
+        return types.CheckpointsListResponse(
+            checkpoints=[_tinker_checkpoint(checkpoint.model_dump()) for checkpoint in response.checkpoints],
+            cursor=None)
 
     @app.delete('/training_runs/{run_id}/checkpoints/{checkpoint_id:path}')
     async def delete_run_checkpoint(request: Request, run_id: str, checkpoint_id: str) -> Any:
         token = get_token_from_request(request)
-        success = await asyncio.to_thread(delete_checkpoint, token, 'tinker', run_id, checkpoint_id)
+        success = await asyncio.to_thread(delete_checkpoint, token, run_id, checkpoint_id)
         if not success:
             raise HTTPException(status_code=404, detail=f'Checkpoint {checkpoint_id} not found for run {run_id}')
         return None
@@ -147,10 +163,10 @@ def _register_gateway_tinker_routes(app: FastAPI, self_fn: Callable[[], GatewayS
     async def weights_info(request: Request, body: dict[str, Any]) -> types.WeightsInfoResponse:
         token = get_token_from_request(request)
         tinker_path = body.get('tinker_path')
-        response = get_weights_info(token, 'tinker', tinker_path)
+        response = create_checkpoint_manager(token).get_weights_info(tinker_path)
         if not response:
             raise HTTPException(status_code=404, detail=f'Weights at {tinker_path} not found')
-        return response
+        return types.WeightsInfoResponse(**response)
 
     @app.post('/training_runs/{run_id}/checkpoints/{checkpoint_id:path}/publish')
     async def publish_checkpoint(request: Request,
@@ -159,8 +175,8 @@ def _register_gateway_tinker_routes(app: FastAPI, self_fn: Callable[[], GatewayS
                                  self: GatewayServer = Depends(self_fn)) -> Response:
         token = get_token_from_request(request)
 
-        training_run_manager = create_training_run_manager(token, client_type='tinker')
-        checkpoint_manager = create_checkpoint_manager(token, client_type='tinker')
+        training_run_manager = TrainingRunManager(token)
+        checkpoint_manager = create_checkpoint_manager(token)
 
         run = training_run_manager.get(run_id)
         if not run:
@@ -169,8 +185,6 @@ def _register_gateway_tinker_routes(app: FastAPI, self_fn: Callable[[], GatewayS
         checkpoint = checkpoint_manager.get(run_id, checkpoint_id)
         if not checkpoint:
             raise HTTPException(status_code=404, detail=f'Checkpoint {checkpoint_id} not found')
-
-        checkpoint_dir = str(checkpoint_manager.get_ckpt_dir(run_id, checkpoint_id))
 
         async with self._modelscope_config_lock:
             try:
@@ -186,7 +200,11 @@ def _register_gateway_tinker_routes(app: FastAPI, self_fn: Callable[[], GatewayS
 
         checkpoint_name = checkpoint_id.split('/')[-1]
         hub_model_id = f'{username}/{run_id}_{checkpoint_name}'
-        HubOperation.push_to_hub(repo_id=hub_model_id, folder_path=checkpoint_dir, token=token, private=True)
+        def publish():
+            with checkpoint_manager.hold_upload_dir(checkpoint.twinkle_path) as folder:
+                HubOperation.push_to_hub(repo_id=hub_model_id, folder_path=folder, token=token, private=True)
+
+        await asyncio.to_thread(publish)
         checkpoint_manager.record_hub_upload(run_id, hub_model_id, None)
 
         return Response(status_code=204)

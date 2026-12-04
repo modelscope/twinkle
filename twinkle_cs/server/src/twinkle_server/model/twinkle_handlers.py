@@ -12,6 +12,7 @@ obtain the ModelManagement instance at request time.
 from __future__ import annotations
 
 import asyncio
+import os
 import torch
 from collections.abc import Callable
 from fastapi import Depends, FastAPI, HTTPException, Request
@@ -22,6 +23,7 @@ if TYPE_CHECKING:
     from .app import ModelManagement
 
 import twinkle.protocol.types as types
+from twinkle.hub import HubOperation
 from twinkle.protocol.serialize import deserialize_object
 from twinkle_server.checkpoint import create_checkpoint_manager
 from twinkle_server.exceptions import RequestRejectedError
@@ -30,6 +32,7 @@ from twinkle_server.model.data_plane_inputs import (data_plane_request_shape, me
                                                     resolve_data_plane_model_inputs, select_output_rows)
 from twinkle_server.validation import BackendCapability, assert_sampler_weights_supported
 from twinkle.utils.logger import get_logger
+from .checkpoint import restore_checkpoint_weights, save_checkpoint_weights
 
 logger = get_logger()
 
@@ -566,10 +569,10 @@ def _register_model_twinkle_routes(app: FastAPI, self_fn: Callable[[], ModelMana
                    self: ModelManagement = Depends(self_fn)) -> types.TaskEnvelope:
 
         async def _call(self, body, adapter_name, token):
-            checkpoint_manager = create_checkpoint_manager(token, client_type='twinkle')
+            checkpoint_manager = create_checkpoint_manager(token)
             save_weights = partial(
-                self.call_backend,
-                self.model.save,
+                save_checkpoint_weights,
+                self,
                 adapter_name=self.resolve_model_adapter_name(adapter_name),
                 save_optimizer=body.save_optimizer,
                 **backend_kwargs(body))
@@ -579,25 +582,24 @@ def _register_model_twinkle_routes(app: FastAPI, self_fn: Callable[[], ModelMana
 
         if body.is_sampler:
             assert_sampler_weights_supported(self)
-        return await run_submit(self, request, body, task_type='save', backend_call=_call)
+        return await run_submit(self, request, body, task_type='save', backend_call=_call,
+                                checkpoint_kind='save')
 
     @app.post('/twinkle/load', response_model=types.TaskEnvelope)
     async def load(request: Request, body: types.LoadRequest,
                    self: ModelManagement = Depends(self_fn)) -> types.TaskEnvelope:
 
         async def _call(self, body, adapter_name, token):
-            checkpoint_manager = create_checkpoint_manager(token, client_type='twinkle')
+            checkpoint_manager = create_checkpoint_manager(token)
             resolved = checkpoint_manager.resolve_load_path(body.name)
-            await self.call_backend(
-                self.model.load,
-                name=resolved.checkpoint_name,
-                output_dir=resolved.checkpoint_dir,
-                adapter_name=self.resolve_model_adapter_name(adapter_name),
-                load_optimizer=body.load_optimizer,
-                token=token,
-                **backend_kwargs(body))
+            model_adapter = self.resolve_model_adapter_name(adapter_name)
+            await restore_checkpoint_weights(
+                self, 'load', managed_directory=resolved.managed_directory, name=resolved.checkpoint_name,
+                output_dir=resolved.checkpoint_dir, adapter_name=model_adapter, load_optimizer=body.load_optimizer,
+                token=token, **backend_kwargs(body))
 
-        return await run_submit(self, request, body, task_type='load', backend_call=_call)
+        return await run_submit(self, request, body, task_type='load', backend_call=_call,
+                                checkpoint_kind='restore')
 
     @app.post('/twinkle/resume_from_checkpoint', response_model=types.TaskEnvelope)
     async def resume_from_checkpoint(
@@ -605,17 +607,22 @@ def _register_model_twinkle_routes(app: FastAPI, self_fn: Callable[[], ModelMana
         self: ModelManagement = Depends(self_fn)) -> types.TaskEnvelope:
 
         async def _call(self, body, adapter_name, token):
-            checkpoint_manager = create_checkpoint_manager(token, client_type='twinkle')
-            # A Hub repo id downloads here: keep the network I/O off the event loop.
-            checkpoint_dir = await asyncio.to_thread(checkpoint_manager.resolve_checkpoint_dir, body.name)
-            ret = await self.call_backend(
-                self.model.resume_from_checkpoint,
-                checkpoint_dir,
-                resume_only_model=body.resume_only_model,
-                adapter_name=self.resolve_model_adapter_name(adapter_name))
+            checkpoint_manager = create_checkpoint_manager(token)
+            resolved = checkpoint_manager.resolve_load_path(body.name)
+            model_adapter = self.resolve_model_adapter_name(adapter_name)
+            checkpoint_dir = resolved.managed_directory or resolved.checkpoint_name
+            if resolved.managed_directory is None and not os.path.isdir(checkpoint_dir):
+                # A Hub repo id: the network I/O of its download stays off the event loop.
+                checkpoint_dir = await asyncio.to_thread(HubOperation.download_model, checkpoint_dir, token=token)
+            ret = await restore_checkpoint_weights(
+                self, 'resume_from_checkpoint', checkpoint_dir,
+                managed_directory=resolved.managed_directory,
+                resume_only_model=body.resume_only_model, adapter_name=model_adapter)
             return {'result': ret}
 
-        return await run_submit(self, request, body, task_type='resume', backend_call=_call)
+        return await run_submit(
+            self, request, body, task_type='resume', backend_call=_call,
+            checkpoint_kind='restore')
 
     # ------------------------------------------------------------------ #
     # Adapter lifecycle (create / drop the adapter itself: no resource assert)
@@ -640,31 +647,3 @@ def _register_model_twinkle_routes(app: FastAPI, self_fn: Callable[[], ModelMana
         # Owner-side stop lives on the pool router (wildcard /twinkle/{endpoint} -> native_request);
         # the model app rejects lifecycle operations like its create/add_adapter siblings.
         raise RequestRejectedError('Training lifecycle operations must use the catalog endpoint')
-
-    # ------------------------------------------------------------------ #
-    # Hub upload (pure I/O -> background task; state-tracked via Retrieve_Endpoint)
-    # ------------------------------------------------------------------ #
-
-    @app.post('/twinkle/upload_to_hub', response_model=types.TaskEnvelope)
-    async def upload_to_hub(
-            request: Request,
-            body: types.UploadToHubRequest,
-            self: ModelManagement = Depends(self_fn),
-    ) -> types.TaskEnvelope:
-        token = await self._on_request_start(request)
-
-        async def _task():
-            checkpoint_manager = create_checkpoint_manager(token, client_type='twinkle')
-            await self.call_backend(
-                self.model.upload_to_hub,
-                checkpoint_dir=checkpoint_manager.resolve_upload_dir(body.checkpoint_dir),
-                hub_model_id=body.hub_model_id,
-                hub_token=body.hub_token or token,
-                async_upload=False,
-            )
-            parsed = checkpoint_manager.parse_path(body.checkpoint_dir)
-            if parsed is not None:
-                # The run listing says where its checkpoint was published.
-                checkpoint_manager.record_hub_upload(parsed.training_run_id, body.hub_model_id, None)
-
-        return await self.submit_background_and_peek(_task, task_type='upload_to_hub')

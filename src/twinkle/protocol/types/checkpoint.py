@@ -2,8 +2,10 @@
 """
 Server-specific Pydantic models for checkpoint path resolution.
 """
-from pydantic import BaseModel
+from pathlib import Path
 from typing import Optional
+
+from pydantic import BaseModel
 
 
 class ResolvedLoadPath(BaseModel):
@@ -21,3 +23,9 @@ class ResolvedLoadPath(BaseModel):
     is_twinkle_path: bool = False
     training_run_id: Optional[str] = None
     checkpoint_id: Optional[str] = None
+
+    @property
+    def managed_directory(self) -> str | None:
+        if self.checkpoint_dir is None:
+            return None
+        return str(Path(self.checkpoint_dir) / self.checkpoint_name)

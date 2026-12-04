@@ -9,7 +9,6 @@ schedule_concurrent_task() returning UntypedAPIFuture.
 from __future__ import annotations
 
 import asyncio
-import os
 from collections.abc import Callable
 from fastapi import Depends, FastAPI, Request
 from tinker import types
@@ -24,8 +23,8 @@ from twinkle_server.checkpoint import create_checkpoint_manager
 from twinkle_server.exceptions import RequestRejectedError
 from twinkle_server.lifecycle.sampling_target import resolve_tinker_sampling_target
 from twinkle_server.sampler.submission import existing_sample, sample_submission
-from twinkle_server.sampler.weights import sample_with_weights
-from .runtime import request_execution_scope
+from twinkle_server.sampler.weights import sample_with_checkpoint
+from .runtime import request_execution_scope, validate_prompt_lengths
 
 
 def _sampled_sequence(*, stop_reason, tokens, logprobs):
@@ -78,22 +77,15 @@ def _register_tinker_sampler_routes(app: FastAPI, self_fn: Callable[[], SamplerM
         if submission and await existing_sample(self.state, submission, token) is not None:
             return {'request_id': submission.request_id, 'model_id': None}
 
+        prompt_tokens = body.prompt.to_ints()
+        validate_prompt_lengths(self, (len(prompt_tokens),))
         training_id = None
         if model_path:
-            checkpoint_manager = create_checkpoint_manager(token, client_type='tinker')
+            checkpoint_manager = create_checkpoint_manager(token)
             training_id = await asyncio.to_thread(checkpoint_manager.sampling_training_id, model_path)
 
         async def _do_sample():
-            prompt_inputs = {'input_ids': body.prompt.to_ints()}
-
-            # Parse and resolve adapter URI from model_path
-            adapter_uri = None
-            if model_path:
-                _, adapter_uri = checkpoint_manager.parse_adapter_uri(model_path)
-
-            # Base-model sampling is valid when no model_path was provided.
-            if adapter_uri and not os.path.exists(adapter_uri):
-                raise RequestRejectedError(f'Adapter URI {model_path} does not exist. Please check the model_path.')
+            prompt_inputs = {'input_ids': prompt_tokens}
 
             # Convert tinker SamplingParams to twinkle SamplingParams if needed
             sampling_params = None
@@ -121,7 +113,7 @@ def _register_tinker_sampler_routes(app: FastAPI, self_fn: Callable[[], SamplerM
                     token_only=True,
                 )
 
-            responses = await sample_with_weights(self, adapter_uri, generate)
+            responses = await sample_with_checkpoint(self, request, token, model_path, generate, client_type='tinker')
             tinker_sequences = []
             for response in responses:
                 # twinkle logprobs are ``List[List[Tuple[int, float]]]``
@@ -152,12 +144,11 @@ def _register_tinker_sampler_routes(app: FastAPI, self_fn: Callable[[], SamplerM
                 topk_prompt_logprobs=responses[0].topk_prompt_logprobs,
             )
 
-        input_tokens = len(body.prompt.to_ints())
         # Not the serial compute queue: vLLM batches concurrent requests itself.
         return await self.schedule_concurrent_task(
             _do_sample,
             token=token,
-            input_tokens=input_tokens,
+            input_tokens=len(prompt_tokens),
             task_type='sample',
             execution_scope=request_execution_scope(request),
             training_id=training_id,

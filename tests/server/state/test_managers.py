@@ -200,9 +200,7 @@ class TestModelManager:
         await manager.register_replica('r1', max_loras=5)
         await manager.register_replica('r2', max_loras=5)
 
-        # Backend-derived availability reflects all persisted records.
-        avail = await manager.get_available_replica_ids(['r1', 'r2'])
-        assert avail == ['r1', 'r2']
+        assert await manager.get_capacity_info() == {'max_loras': 10, 'used_loras': 2, 'free_loras': 8}
 
         # The public add path enforces the per-token quota from persisted counts.
         await manager.add('m3', ModelRecord(token='tok1'))
@@ -228,20 +226,6 @@ class TestModelManager:
         assert removed == 1
         assert await manager.get('m1') is None
 
-    @pytest.mark.asyncio
-    async def test_get_available_replica_ids(self, manager):
-        await manager.register_replica('r1', max_loras=2)
-        await manager.register_replica('r2', max_loras=1)
-        # Fill r2
-        await manager.add('m1', ModelRecord(token='t', replica_id='r2'))
-
-        available = await manager.get_available_replica_ids(['r1', 'r2', 'r3_unknown'])
-        # r1 has capacity, r2 is full, r3 unknown (conservative include)
-        assert 'r1' in available
-        assert 'r2' not in available
-        assert 'r3_unknown' in available
-
-
 # ============================================================
 # Model Limit Race (merged from test_model_limit_race)
 # ============================================================
@@ -260,7 +244,7 @@ class TestModelLimitRace:
 
         async def try_add(i: int) -> None:
             try:
-                await state.register_model({'base_model': 'b'}, token='tok', model_id=f'm{i}')
+                await state._model_mgr.add(f'm{i}', ModelRecord(base_model='b', token='tok'))
                 results.append(True)
             except ResourceQuotaExceededError:
                 results.append(False)
@@ -278,12 +262,12 @@ class TestModelLimitRace:
         backend = RayActorBackend()
         state = ServerState(backend=backend, per_token_model_limit=1)
 
-        await state.register_model({'base_model': 'b'}, token='tok', model_id='m1')
+        await state._model_mgr.add('m1', ModelRecord(base_model='b', token='tok'))
         with pytest.raises(ResourceQuotaExceededError):
-            await state.register_model({'base_model': 'b'}, token='tok', model_id='m2')
+            await state._model_mgr.add('m2', ModelRecord(base_model='b', token='tok'))
 
         assert await state.unload_model('m1') is True
-        await state.register_model({'base_model': 'b'}, token='tok', model_id='m3')
+        await state._model_mgr.add('m3', ModelRecord(base_model='b', token='tok'))
         models = await state._model_mgr.get_all()
         assert {mid for mid in models} == {'m3'}
 
@@ -292,14 +276,15 @@ class TestModelLimitRace:
         backend = RayActorBackend()
         state = ServerState(backend=backend, per_token_model_limit=3)
 
-        await state.register_model({'base_model': 'b'}, token='tok', model_id='m1')
-        await state.register_model({'base_model': 'b'}, token='tok', model_id='m2')
+        await state._model_mgr.add('m1', ModelRecord(base_model='b', token='tok'))
+        await state._model_mgr.add('m2', ModelRecord(base_model='b', token='tok'))
 
+        await backend.delete('token_count::tok')
         await state._model_mgr.rebuild_indexes()
 
-        await state.register_model({'base_model': 'b'}, token='tok', model_id='m3')
+        await state._model_mgr.add('m3', ModelRecord(base_model='b', token='tok'))
         with pytest.raises(ResourceQuotaExceededError):
-            await state.register_model({'base_model': 'b'}, token='tok', model_id='m4')
+            await state._model_mgr.add('m4', ModelRecord(base_model='b', token='tok'))
 
 
 # ============================================================
@@ -501,7 +486,7 @@ class TestCascadeCleanup:
         backend = RayActorBackend()
         state = ServerState(backend=backend, expiration_timeout=0.0)
         sid = await state.create_session({'session_id': 's-expired'})
-        await state.register_model({'base_model': 'b'}, token='t1', model_id='m1', session_id=sid)
+        await state._model_mgr.add('m1', ModelRecord(base_model='b', token='t1', session_id=sid))
         time.sleep(0.01)
         stats = await state.cleanup_expired_resources()
         assert stats['sessions'] == 1
@@ -514,7 +499,7 @@ class TestCascadeCleanup:
         backend = RayActorBackend()
         state = ServerState(backend=backend, expiration_timeout=0.0)
         sid = await state.create_session({'session_id': 's-race'})
-        await state.register_model({'base_model': 'b'}, token='t1', model_id='m-race', session_id=sid)
+        await state._model_mgr.add('m-race', ModelRecord(base_model='b', token='t1', session_id=sid))
         time.sleep(0.01)
 
         session_mgr = state._session_mgr

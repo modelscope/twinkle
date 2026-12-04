@@ -52,10 +52,11 @@ def test_streaming_grpo_uses_sampled_tokens_and_publishes_only_after_updates(mon
     class Model:
         completed_step_calls = 0
 
-        def save(self, name, *, save_optimizer):
-            assert not save_optimizer
-            saved.append(name)
-            return SimpleNamespace(twinkle_path=name)
+        def save(self, name, *, save_optimizer, is_sampler):
+            assert name is None and is_sampler and not save_optimizer
+            uri = f'twinkle://run/sampler_weights/live_{len(saved)}'
+            saved.append(uri)
+            return SimpleNamespace(twinkle_path=uri)
 
         def forward_backward(self, *, inputs):
             trained.append(inputs)
@@ -100,7 +101,7 @@ def test_streaming_grpo_uses_sampled_tokens_and_publishes_only_after_updates(mon
     recipe.train()
 
     assert model.completed_step_calls == len(trained) == 1
-    assert len(saved) == 2 and saved[0].endswith('-0') and saved[1].endswith('-1')
+    assert len(saved) == 2 and saved[0].endswith('/live_0') and saved[1].endswith('/live_1')
     assert len(sampled) == 4 and {uri for _, uri in sampled} == {saved[0]}
     nonzero = trained[0]
     assert {row['response_token_ids'][0] for row in nonzero} == {20, 21}

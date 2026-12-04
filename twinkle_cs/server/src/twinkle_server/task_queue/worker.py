@@ -42,7 +42,7 @@ from twinkle_server.state.models import FutureFailureRecord
 from twinkle_server.task_queue.backend_gate import BACKEND_TIMEOUT_EXCEPTIONS
 from twinkle_server.telemetry.metrics import METERED_TASK_TYPES
 from twinkle_server.telemetry.tracing import get_trace_id, set_span_error, traced_operation
-from .types import QueuedTask
+from .types import CheckpointExecution, QueuedTask, checkpoint_execution
 
 if TYPE_CHECKING:
     from twinkle_server.state import ServerState
@@ -96,14 +96,8 @@ def _reason_code_for_server_error(exc: TwinkleServerError) -> str:
 class ComputeWorker:
     """Serial background worker that processes GPU compute tasks.
 
-    Implements a round-robin scheduling policy across per-adapter/per-token
-    queues so that no single user's long-running task (e.g. save/load) can
-    starve other users waiting in different queues.
-
-    Only one queued task is executed at a time to preserve serial GPU semantics;
-    :meth:`run_detached` runs a task outside that order. Upload and other
-    pure-I/O tasks should NOT be submitted here; use the background-task path
-    in TaskQueueMixin instead.
+    Round-robins over per-adapter/per-token queues. A checkpoint keeps its
+    replica's queue turn until the backend stops accessing the files.
     """
 
     def __init__(
@@ -127,7 +121,9 @@ class ComputeWorker:
         # Optional coroutine-returning callback fired on a backend timeout.
         self._on_backend_timeout = on_backend_timeout
 
-        self.task_queues: dict[str, asyncio.Queue] = {}
+        self.task_queues: dict[str, deque[QueuedTask]] = {}
+        self._queue_timers: dict[str, asyncio.TimerHandle] = {}
+        self._queue_expirations: set[asyncio.Task] = set()
         self._request_ids: set[str] = set()
         self._task_outcomes: dict[str, dict[str, Any]] = {}
         self.queue_order: Deque[str] = deque()
@@ -172,7 +168,8 @@ class ComputeWorker:
             running.cancel()
         await asyncio.gather(*(running for running, _ in detached), return_exceptions=True)
         for running, task in detached:
-            if running.cancelled() and not await self._is_record_terminal(task.request_id):
+            if (task.submission_fingerprint is None and running.cancelled()
+                    and not await self._is_record_terminal(task.request_id)):
                 logger.warning(f'[ComputeWorker] Task {task.request_id} cancelled during replica shutdown',
                                extra=task.log_fields('cancelled'))
                 await self._store_task_failed(
@@ -182,28 +179,41 @@ class ComputeWorker:
                     reason_code='orphaned_replica')
         for queue_key in list(self.task_queues):
             await self.fail_queue_tasks(queue_key, 'Replica stopped before the task could execute.')
+        await asyncio.gather(*self._queue_expirations, return_exceptions=True)
         self._worker_task = None
         self._started = False
         self._request_ids.clear()
 
-    def ensure_queue_registered(self, queue_key: str) -> None:
-        """Register a new per-key queue if it does not yet exist."""
+    def enqueue(self, queue_key: str, task: QueuedTask) -> int:
         if queue_key not in self.task_queues:
-            self.task_queues[queue_key] = asyncio.Queue()
-        if queue_key not in self.queue_order:
+            self.task_queues[queue_key] = deque()
             self.queue_order.append(queue_key)
+        queue = self.task_queues[queue_key]
+        queue.append(task)
+        self._request_ids.add(task.request_id)
+        remaining = self._config.queue_timeout - (time.monotonic() - task.created_at)
+        self._queue_timers[task.request_id] = asyncio.get_running_loop().call_later(
+            max(0, remaining), self._expire_queued, queue, task)
+        return len(queue)
 
-    def get_queue(self, queue_key: str) -> asyncio.Queue:
-        """Return the registered queue for ``queue_key``.
+    def _cancel_queue_timer(self, task: QueuedTask) -> None:
+        self._queue_timers.pop(task.request_id).cancel()
 
-        Callers must have registered it first via :meth:`ensure_queue_registered`.
-        Exposed so producers (the mixin) enqueue through a method instead of
-        indexing the worker's internal ``task_queues`` container directly.
-        """
-        return self.task_queues[queue_key]
+    def _expire_queued(self, queue: deque[QueuedTask], task: QueuedTask) -> None:
+        self._queue_timers.pop(task.request_id)
+        queue.remove(task)
+        waited = time.monotonic() - task.created_at
+        self._record_queue_metrics(task, waited)
+        self.notify_new_task()
+        expiration = asyncio.create_task(self._fail_timed_out_task(task, waited))
+        self._queue_expirations.add(expiration)
 
-    def track_task(self, request_id: str) -> None:
-        self._request_ids.add(request_id)
+        def expired(done: asyncio.Task) -> None:
+            self._queue_expirations.discard(done)
+            if not done.cancelled() and (error := done.exception()) is not None:
+                logger.error('Could not record queue timeout', exc_info=(type(error), error, error.__traceback__))
+
+        expiration.add_done_callback(expired)
 
     def has_task(self, request_id: str) -> bool:
         """True while a task is queued or executing, including a terminal-future race."""
@@ -238,7 +248,7 @@ class ComputeWorker:
 
     def total_queued(self) -> int:
         """Total number of pending tasks across all per-key queues."""
-        return sum(q.qsize() for q in self.task_queues.values())
+        return sum(map(len, self.task_queues.values()))
 
     def notify_new_task(self) -> None:
         """Wake the worker loop and refresh the queue-depth gauge.
@@ -280,7 +290,7 @@ class ComputeWorker:
     def _record_queue_depth(self) -> None:
         """Single writer of the queue-depth gauge."""
         if self._task_metrics:
-            total_depth = sum(qq.qsize() for qq in self.task_queues.values())
+            total_depth = self.total_queued()
             self._task_metrics.queue_depth.set(total_depth, attributes={'deployment': self._deployment_name})
 
     def _record_queue_metrics(self, task: QueuedTask, queue_wait: float) -> None:
@@ -318,70 +328,47 @@ class ComputeWorker:
 
     async def fail_queue_tasks(self, queue_key: str, reason: str) -> None:
         """Drain a queue and mark all pending tasks as FAILED."""
-        q = self.task_queues.get(queue_key)
+        q = self.task_queues.pop(queue_key, None)
         if q is None:
             return
 
-        drained: list[QueuedTask] = []
-        while True:
-            try:
-                drained.append(q.get_nowait())
-            except asyncio.QueueEmpty:
-                break
+        self.queue_order.remove(queue_key)
+        for task in q:
+            self._cancel_queue_timer(task)
+        self.notify_new_task()
 
-        for task in drained:
+        for task in q:
             logger.warning(f'[ComputeWorker] Task {task.request_id} failed before execution: {reason}',
                            extra=task.log_fields('failed'))
             await self._store_task_failed(task, reason, QueueState.UNKNOWN.value, queue_state_reason=reason)
-            q.task_done()
             await self.finish_task(task, False)
-
-        self.task_queues.pop(queue_key, None)
-        try:
-            while queue_key in self.queue_order:
-                self.queue_order.remove(queue_key)
-        except ValueError:
-            pass
 
     # ------------------------------------------------------------------
     # Worker loop helpers
     # ------------------------------------------------------------------
 
-    async def _wait_for_work(self) -> None:
-        """Block until at least one queue has a pending task."""
-        while True:
-            if any(q.qsize() > 0 for q in self.task_queues.values()):
-                return
-            self.new_task_event.clear()
-            await self.new_task_event.wait()
-
-    async def _fail_timed_out_task(self, task: QueuedTask, waited: float, q: asyncio.Queue) -> None:
+    async def _fail_timed_out_task(self, task: QueuedTask, waited: float) -> None:
         """Mark a queue-timed-out task as FAILED and release it from the queue."""
         error = f'Queue timeout exceeded: waited {waited:.2f}s'
         logger.warning(f'[ComputeWorker] Task {task.request_id} {error}', extra=task.log_fields('timeout'))
-        await self._store_task_failed(task, error, QueueState.PAUSED_CAPACITY.value, queue_state_reason=error)
-        self._record_tasks_total(task, 'timeout')
-        q.task_done()
-        await self.finish_task(task, False)
-
-    async def _execute_task(self, task: QueuedTask, queue_wait: float, q: asyncio.Queue) -> None:
-        """Execute a dequeued task, then release its queue slot."""
         try:
-            await self._process_task(task, queue_wait)
+            await self._store_task_failed(task, error, QueueState.PAUSED_CAPACITY.value, queue_state_reason=error)
+            self._record_tasks_total(task, 'timeout')
         finally:
-            q.task_done()
+            await self.finish_task(task, False)
 
     async def submit_detached(self, task: QueuedTask, *, replica_id: str | None,
                               absolute_deadline: float, submission_fingerprint: str | None = None,
                               track_execution: bool = False) -> bool:
         """Own admission, future persistence and startup as one lifecycle."""
         self.reserve_detached()
+        recoverable = task.task_type == 'sample' and submission_fingerprint is not None
         wrote_status = False
         try:
             fields = dict(
                 model_id=task.model_id,
                 queue_state=QueueState.ACTIVE.value,
-                replica_id=replica_id,
+                replica_id=None if recoverable else replica_id,
                 absolute_deadline=absolute_deadline,
                 owner_token=task.token)
             if track_execution:
@@ -389,11 +376,13 @@ class ComputeWorker:
             if submission_fingerprint is None:
                 await self._state.store_future_status(task.request_id, TaskStatus.PENDING.value, **fields)
             elif not await self._state.create_pending_future(
-                    task.request_id, submission_fingerprint=submission_fingerprint, **fields):
+                    task.request_id, submission_fingerprint=submission_fingerprint,
+                    awaiting_claim=recoverable, **fields):
                 self.release_detached()
                 return False
-            wrote_status = True
-            self.run_detached(task, track_execution=track_execution)
+            wrote_status = not recoverable
+            self.run_detached(replace(task, submission_fingerprint=submission_fingerprint if recoverable else None),
+                              track_execution=track_execution, replica_id=replica_id)
         except BaseException:
             self.release_detached()
             if wrote_status:
@@ -405,7 +394,8 @@ class ComputeWorker:
                     QueueState.ACTIVE.value,
                     reason_code='orphaned_replica')
             raise
-        self.record_admission(task)
+        if not recoverable:
+            self.record_admission(task)
         return True
 
     def reserve_detached(self) -> None:
@@ -418,7 +408,7 @@ class ComputeWorker:
     def release_detached(self) -> None:
         self._detached_reserved -= 1
 
-    def run_detached(self, task: QueuedTask, *, track_execution: bool = False) -> None:
+    def run_detached(self, task: QueuedTask, *, track_execution: bool = False, replica_id: str | None = None) -> None:
         """Start ``task`` now, beside the serial loop instead of in its turn.
 
         For backends that batch concurrent requests themselves (vLLM). The task
@@ -428,6 +418,7 @@ class ComputeWorker:
         if self._stopping:
             raise ResourceExhaustedError('The replica is shutting down.')
         execution = None
+        fingerprint = task.submission_fingerprint
 
         def start():
             nonlocal execution
@@ -435,10 +426,36 @@ class ComputeWorker:
             return asyncio.shield(execution)
 
         async def run():
+            claimed = False
             try:
+                if fingerprint is not None:
+                    # An unowned receipt may have multiple candidates. Only a worker
+                    # that has taken the durable claim may enter or finish execution.
+                    admission = asyncio.create_task(
+                        self._state.try_start_submission_future(task.request_id, fingerprint, replica_id))
+                    try:
+                        claimed = await asyncio.shield(admission)
+                    except asyncio.CancelledError:
+                        while not admission.done():
+                            try:
+                                await asyncio.shield(admission)
+                            except asyncio.CancelledError:
+                                continue
+                            except Exception:
+                                break
+                        if not admission.cancelled():
+                            claimed = admission.result()
+                        if claimed:
+                            await self._store_task_failed(
+                                task, 'Sampler task stopped after claiming execution.', QueueState.ACTIVE.value,
+                                reason_code='orphaned_replica')
+                        raise
+                    if not claimed:
+                        return
+                    self.record_admission(task)
                 queue_wait = time.monotonic() - task.created_at
                 self._record_queue_metrics(task, queue_wait)
-                await self._process_task(replace(task, coro_factory=start), queue_wait)
+                await self._process_task(replace(task, coro_factory=start), queue_wait, already_started=claimed)
             finally:
                 # A timeout ends the client future, not the backend operation.
                 # Retain this task's sole capacity reservation until it exits.
@@ -456,14 +473,14 @@ class ComputeWorker:
                             break
                     if not execution.cancelled():
                         execution.exception()
-                if track_execution:
+                if track_execution and (fingerprint is None or claimed):
                     await self._state.mark_future_execution_finished(task.request_id)
 
         running = asyncio.create_task(run())
         self._detached_tasks[running] = task
         scope = task.execution_scope
         if scope is not None:
-            scope.track(running, task.request_id)
+            scope.track(running)
 
         def done(completed: asyncio.Task) -> None:
             self._detached_tasks.pop(completed, None)
@@ -475,7 +492,10 @@ class ComputeWorker:
 
         running.add_done_callback(done)
 
-    async def _process_task(self, task: QueuedTask, queue_wait: float) -> None:
+    async def _process_task(
+        self, task: QueuedTask, queue_wait: float, checkpoint: CheckpointExecution | None = None, *,
+        already_started: bool = False,
+    ) -> None:
         """Run a single task: update status, run coroutine, record metrics.
 
         Handles execution timeout and general exceptions.
@@ -493,12 +513,13 @@ class ComputeWorker:
         with traced_operation('task_queue.execute', attrs=queue_attrs, parent_context=task.trace_context) as span:
             trace_id = get_trace_id()
             try:
-                if not await self._state.try_start_future(task.request_id):
+                if not already_started and not await self._state.try_start_future(task.request_id):
                     task_status = 'cancelled'
                     logger.info(f'[ComputeWorker] Task {task.request_id} was not acquired; skipping.',
                                 extra=task.log_fields(task_status))
                     return
                 binding = current_tenant_fingerprint.set(task.tenant_fingerprint)
+                checkpoint_binding = checkpoint_execution.set(checkpoint)
                 exec_start = time.monotonic()
                 try:
                     if self._compute_node:
@@ -511,6 +532,7 @@ class ComputeWorker:
                     finished_at = time.time()
                 finally:
                     exec_time = time.monotonic() - exec_start
+                    checkpoint_execution.reset(checkpoint_binding)
                     current_tenant_fingerprint.reset(binding)
                     span.set_attribute('twinkle.execution_seconds', exec_time)
                 await self._state.store_future_status(
@@ -545,7 +567,7 @@ class ComputeWorker:
                 await self._store_task_failed(task, error, QueueState.ACTIVE.value, reason_code='execution_timeout')
                 # Probe actor liveness after a timeout so an operator learns the replica's
                 # state without waiting for a second request to also time out.
-                if self._on_backend_timeout is not None:
+                if self._on_backend_timeout is not None and (checkpoint is None or checkpoint.backend_unsafe):
                     try:
                         await self._on_backend_timeout()
                     except Exception as exc:
@@ -603,8 +625,10 @@ class ComputeWorker:
                 if executed:
                     self._record_execution_time(task, exec_time)
                 self._record_tasks_total(task, task_status)
-                await self.finish_task(
-                    task, executed, executed and task_status in ('timeout', 'cancelled'), finished_at)
+                unsafe = executed and (
+                    checkpoint.backend_unsafe if checkpoint is not None else task_status in ('timeout', 'cancelled')
+                )
+                await self.finish_task(task, executed, unsafe, finished_at)
 
     async def _try_run_one(self) -> bool:
         """Round-robin: pick one runnable task and execute it.
@@ -619,13 +643,11 @@ class ComputeWorker:
             self.queue_order.rotate(-1)
 
             q = self.task_queues.get(queue_key)
-            if q is None:
+            if not q:
                 continue
 
-            try:
-                task: QueuedTask = q.get_nowait()
-            except asyncio.QueueEmpty:
-                continue
+            task = q.popleft()
+            self._cancel_queue_timer(task)
 
             # Record queue-wait metrics and check queue-level timeout
             queue_wait = time.monotonic() - task.created_at
@@ -633,11 +655,12 @@ class ComputeWorker:
             self._record_queue_depth()
 
             if queue_wait > self._config.queue_timeout:
-                await self._fail_timed_out_task(task, queue_wait, q)
-                continue  # try the next queue
+                await self._fail_timed_out_task(task, queue_wait)
+                return True
 
             # Execute the task (serial: stops after the first execution)
-            await self._execute_task(task, queue_wait, q)
+            checkpoint = CheckpointExecution() if task.checkpoint_kind is not None else None
+            await self._process_task(task, queue_wait, checkpoint)
             return True
 
         return False
@@ -661,11 +684,9 @@ class ComputeWorker:
         # completes simultaneously. Do not wait for more work after stop().
         while not self._stopping:
             try:
-                await self._wait_for_work()
-                executed = await self._try_run_one()
-                if not executed:
-                    # All dequeued tasks were timed-out; yield briefly to avoid busy spin.
-                    await asyncio.sleep(min(self._config.window_seconds, 0.1))
+                self.new_task_event.clear()
+                if not await self._try_run_one():
+                    await self.new_task_event.wait()
             except asyncio.CancelledError:
                 break
             except Exception:

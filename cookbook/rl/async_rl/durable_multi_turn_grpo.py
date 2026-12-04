@@ -5,7 +5,7 @@ The StreamingDriver persists only original prompt queries. The trainer writes th
 state and the checkpoint manager's logical version with the adapter, optimizer, scheduler and RNG:
 
     component_states = {
-        "streaming_driver": driver.state_dict(),
+        "streaming_driver": driver.state_dict(trained_rows=facts["num_rows"]),
         "checkpoint_manager": checkpoint_manager.state_dict(),
     }
     model.save(..., component_states=component_states)
@@ -18,7 +18,7 @@ one call because the base is already present.
 
 On resume, the model checkpoint is loaded first, then the manager restores its version and warms
 both weight phases before the driver loads its queries. Saved queries are submitted as fresh
-rollout attempts. No environment snapshot, turn journal or second commit protocol is involved.
+rollout attempts. The trained row count lets a batch-tail checkpoint resume from the next delivery.
 """
 
 from __future__ import annotations
@@ -270,7 +270,7 @@ def main() -> None:
             optim_step += 1
 
             component_states = {
-                "streaming_driver": driver.state_dict(),
+                "streaming_driver": driver.state_dict(trained_rows=facts["num_rows"]),
                 "checkpoint_manager": checkpoint_manager.state_dict(),
             }
             checkpoint = model.save(

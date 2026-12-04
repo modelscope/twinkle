@@ -632,11 +632,15 @@ class StreamingDriver:
         with self._lock:
             groups = self._snapshot_groups()
             loader_state = self._loader_state()
-            trained = int(trained_rows) if self._unacked else 0
+            # Nothing to replay without an unacknowledged delivery, whatever row count the caller
+            # reports: outside a delivery it is the trainer's step offset, not rows of a delivery
+            # held here, and must neither reduce the count nor skip rows of the next delivery.
+            unacked = bool(self._unacked)
+            trained = int(trained_rows) if unacked else 0
             # `handed` is what the restored driver will count: the replayed delivery is handed out
             # again, so it is not part of the count; a batch-tail checkpoint keeps it. A caller that
             # reports no count (`trained_rows=0`) gets the whole delivery replayed.
-            replayed = trained < self.batch_size
+            replayed = unacked and trained < self.batch_size
             state = {
                 'format': 'twinkle.streaming-driver.v1',
                 'handed': self._handed - int(replayed),
@@ -782,8 +786,16 @@ class StreamingDriver:
                     self._start_epoch = int(position.get('epoch') or 0)
                 self._loader_resumed = True
             else:
-                # A plain iterable has no cursor; skip every row the old iterator already consumed.
-                self._skip_prompts = self._prompt_seq + len(self._pending_rows)
+                if isinstance(self.dataloader, Sequence):
+                    # A list has no cursor, but its read order is stable: skip every row the old
+                    # iterator already consumed. An arbitrary iterable can reorder on replay, so
+                    # refusing is safer than resuming at the wrong rows.
+                    self._skip_prompts = self._prompt_seq + len(self._pending_rows)
+                else:
+                    raise ValueError(
+                        'the checkpoint carries no dataloader snapshot and this dataloader '
+                        f'({type(self.dataloader).__name__}) has no state_dict / get_state, so the resume '
+                        'position cannot be restored. Use a dataloader with a state interface (twinkle DataLoader).')
 
     @remote_function(execute='first', collect='first', lazy_collect=False)
     def close(self, timeout: float = 30.0) -> dict:

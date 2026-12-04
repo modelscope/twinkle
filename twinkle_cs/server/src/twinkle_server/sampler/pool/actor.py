@@ -3,6 +3,7 @@
 
 import asyncio
 import logging
+from contextvars import Context
 from copy import deepcopy
 
 from twinkle_server.config.application_spec import SamplerArgs
@@ -28,7 +29,7 @@ def create_controller_actor():
         async def initialize(self):
             await super().initialize()
             if not self._stopping and self._monitor_task is None:
-                self._monitor_task = asyncio.create_task(self._monitor())
+                self._monitor_task = asyncio.create_task(self._monitor(), context=Context())
 
         async def shutdown(self):
             try:

@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Dict, List, Optional, Union
 
 from twinkle.data_format import LossOutput
 from twinkle.loss.base import Loss
+from twinkle.loss.utils import require_whole_pairs
 from twinkle.utils.rl_tensor_utils import align_per_token_values
 from twinkle.utils.torch_utils import selective_log_softmax
 
@@ -35,14 +36,6 @@ def _cap_exp(value: 'torch.Tensor', cap: float = -1) -> 'torch.Tensor':
     import torch
     cap = _get_exp_cap(value) if cap < 0 else cap
     return torch.exp(torch.clamp(value, max=cap))
-
-
-def _require_whole_pairs(rows: int) -> None:
-    """Fail loudly when a rank received an odd row count: a chosen/rejected pair was split across ranks."""
-    assert rows % 2 == 0, (
-        f'This data-parallel rank received only {rows} rows, which cannot form whole chosen/rejected '
-        'pairs. The batch has too few records for the number of data-parallel ranks; send at least '
-        'one pair per rank.')
 
 
 class PreferenceLossBase(Loss):
@@ -411,7 +404,7 @@ class DPOLoss(PreferenceLossBase):
             labels = labels.unsqueeze(0)
 
         batch_size = labels.shape[0]
-        _require_whole_pairs(batch_size)
+        require_whole_pairs(batch_size)
 
         # Get log probabilities from outputs
         logps = self._get_logps_from_outputs(outputs, labels)
@@ -643,7 +636,7 @@ class SimPOLoss(PreferenceLossBase):
         if labels.dim() == 1:
             labels = labels.unsqueeze(0)
 
-        _require_whole_pairs(labels.shape[0])
+        require_whole_pairs(labels.shape[0])
 
         # Get log probabilities
         logps = self._get_logps_from_outputs(outputs, labels)
@@ -706,7 +699,7 @@ class CPOLoss(PreferenceLossBase):
         if labels.dim() == 1:
             labels = labels.unsqueeze(0)
 
-        _require_whole_pairs(labels.shape[0])
+        require_whole_pairs(labels.shape[0])
 
         # Get log probabilities
         logps = self._get_logps_from_outputs(outputs, labels)
@@ -772,7 +765,7 @@ class ORPOLoss(PreferenceLossBase):
         if labels.dim() == 1:
             labels = labels.unsqueeze(0)
 
-        _require_whole_pairs(labels.shape[0])
+        require_whole_pairs(labels.shape[0])
 
         # Get log probabilities
         logps = self._get_logps_from_outputs(outputs, labels)

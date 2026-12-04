@@ -335,6 +335,45 @@ class SGLangEngine(BaseSamplerEngine):
             prompt_token_ids = meta.get('prompt_token_ids')
         return PoolingResponse(data=data, task=task, prompt_token_ids=prompt_token_ids)
 
+    async def encode_decision(
+        self,
+        input_ids: List[List[int]],
+        layouts: List[List[int]],
+    ) -> List[List[float]]:
+        """Score the options of every record in one decision (System-1 scoring) request batch.
+
+        SGLang's decision pooler reads pre-tokenised input plus the packed ``decision_layout`` of each
+        record, so like :meth:`encode` this goes to ``tokenizer_manager.generate_request``. The
+        per-request ``embedding`` is the flat per-option logit list of that record, in layout order.
+
+        Args:
+            input_ids: Token ids of each record.
+            layouts: The packed decision layout of each record, one per ``input_ids`` entry.
+
+        Returns:
+            One flat per-option logit list per record, in input order.
+        """
+        from sglang.srt.managers.io_struct import EmbeddingReqInput
+
+        if len(input_ids) != len(layouts):
+            raise ValueError(f'encode_decision got {len(input_ids)} records but {len(layouts)} layouts')
+        request = EmbeddingReqInput(input_ids=[list(ids) for ids in input_ids], decision_layout=[list(l) for l in layouts])
+        generator = self._manager.generate_request(request, None)
+        output = await generator.__anext__()
+        rets = output if isinstance(output, list) else [output]
+        if len(rets) != len(input_ids):
+            raise RuntimeError(f'the sglang engine returned {len(rets)} decision results for a '
+                               f'{len(input_ids)}-request batch.')
+        logits: List[List[float]] = []
+        for index, ret in enumerate(rets):
+            scores = ret.get('embedding') if isinstance(ret, dict) else None
+            if not scores:
+                raise RuntimeError(
+                    f'the sglang decision pooler scored no options for record {index}; the decision '
+                    'layout did not match the prompt it read.')
+            logits.append([float(value) for value in scores])
+        return logits
+
     async def generate_stream(self,
                               prompt: Union[List[int], str],
                               sampling_params: Union[SamplingParams, Dict[str, Any]],

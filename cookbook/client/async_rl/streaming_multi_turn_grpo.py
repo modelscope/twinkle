@@ -3,7 +3,6 @@
 
 import json
 import os
-import uuid
 
 import dotenv
 from peft import LoraConfig
@@ -98,7 +97,7 @@ def setup_training(resources, env):
         sampler=sampler, template=template, env=env, max_turns=12, max_trajectory_tokens=4096,
         sampling_params=SamplingParams(max_tokens=256, num_samples=1, logprobs=1, temperature=1.0, top_p=1.0),
         on_episode_end=env.episode_outcome))
-    checkpoints = ClientCheckpointManager(model, sampler, name_prefix=f'blackjack-{uuid.uuid4().hex[:12]}')
+    checkpoints = ClientCheckpointManager(model, sampler)
     checkpoints.sync_weights()
     return model, rollout, checkpoints
 
@@ -117,9 +116,9 @@ def train_batch(model, checkpoints, advantage, rows):
 
 
 def report_training(model, groups):
+    updates = model.completed_step_calls
     checkpoint = model.last_checkpoint
     lora_uri = checkpoint.twinkle_path if checkpoint is not None else None
-    updates = model.completed_step_calls
     logger.info(f'Blackjack summary: completed_groups={groups} optimizer_updates={updates} latest_lora={lora_uri}')
     if updates == 0:
         logger.info('No training updates. Check whether games finish and rewards differ within a group.')
@@ -147,6 +146,8 @@ def train(env_factory=BlackjackEnv):
                 train_batch(model, checkpoints, advantage, rows)
                 if model.completed_step_calls == MAX_STEPS:
                     break
+            if model.completed_step_calls:
+                model.save('blackjack-final', is_sampler=True)
         finally:
             report_training(model, groups)
 

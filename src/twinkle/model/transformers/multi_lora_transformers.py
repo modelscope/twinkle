@@ -16,11 +16,14 @@ from twinkle.hub import HubOperation
 from twinkle.loss import Loss
 from twinkle.metric import Metric
 from twinkle.processor import InputProcessor
+from twinkle.utils import get_logger
 from ..base import ModelLoaderProtocol
 from ..multi_lora import MultiLora, MultiLoraTaskHeadSlots
 from ..tasks import get_task_spec_obj
 from .transformers import CHECKPOINT_ADAPTER_NAME, OptimizerGroup, TransformersModel, \
     _default_adapter_name
+
+logger = get_logger()
 
 
 @remote_class()
@@ -198,6 +201,7 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
     def _lazy_wrap_model(self):
         if self._model_wrapped:
             return
+        self._install_ascend_fla()
         # PEFT freezes inactive slots. DDP must nevertheless register all slots,
         # since a later tenant may activate any of them on this resident model.
         with self.multi_adapter.trainable_slots():
@@ -207,6 +211,17 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
             self.multi_adapter.save_initial_weights()
             if self.task_head_slots is not None:
                 self.task_head_slots.refresh_initial_weights(self._task_head_host(), self.multi_adapter._read_param_tensor)
+
+    def _install_ascend_fla(self):
+        if Platform.device_prefix() != 'npu':
+            return
+        from twinkle.kernel import DEFAULT_KERNEL_CONFIG, kernelize
+        from twinkle.kernel.ops.fla.npu import is_qwen35_gdn
+
+        if any(is_qwen35_gdn(layer) for layer in self.model.modules()):
+            # Install before SP checks packed-kernel support. Do not install the other
+            # default kernel replacements on the PEFT model.
+            kernelize(self.model, {'fla': DEFAULT_KERNEL_CONFIG['fla']})
 
     def _build_task_head_slots(self) -> None:
         """Pre-allocate the head slots on the unwrapped model (see ``MultiLoraTaskHeadSlots``).
@@ -486,6 +501,13 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
             dist.barrier()
         return checkpoint_dir
 
+    def _load_rng_state(self, rng_path):
+        # The global RNG is shared across tenants (same rule as the Megatron multi-LoRA host): a
+        # resume must not re-seed the stream the other active adapters draw their dropout from.
+        logger.warning('Skipping RNG state restoration in multi-tenant mode. The global RNG is shared '
+                       'across tenants; restoring it would change other active adapters\' dropout stream. '
+                       'Stochastic ops will not replay the source run.')
+
     @remote_function()
     def load(self, name: str, output_dir: Optional[str] = None, **kwargs):
         adapter_name = kwargs.get('adapter_name')
@@ -561,5 +583,6 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
             prefix = self.task_head_slots.leaf_prefix(adapter_name)
             for name, param in head.named_parameters():
                 if param.requires_grad:
-                    params[f'{prefix}.{name}'] = param
+                    # ``leaf_prefix`` already ends with a dot.
+                    params[f'{prefix}{name}'] = param
         return params

@@ -222,11 +222,20 @@ def test_optimizer_state_follows_the_model(strategy, make_chunk):
 def test_megatron_fsdp_is_refused_rather_than_half_offloaded(strategy):
     """FSDP keeps parameters in a different structure. Freeing only the parts this code understands
     would leave most of the memory resident while reporting success, so it must refuse instead."""
-    from megatron.core.distributed import FullyShardedDataParallel as MegatronFSDP
+    # megatron-core>=0.20 exports FullyShardedDataParallel as a factory FUNCTION, so it cannot be
+    # instantiated. Resolve the implementation classes the way _flat_buffers does.
+    try:
+        from megatron.core.distributed.fsdp.mcore_fsdp_adapter import (FullyShardedDataParallelV1,
+                                                                      FullyShardedDataParallelV2)
+        wrappers = [FullyShardedDataParallelV1, FullyShardedDataParallelV2]
+    except ImportError:  # megatron-core<0.20: the exported name is itself the class
+        from megatron.core.distributed import FullyShardedDataParallel
+        wrappers = [FullyShardedDataParallel]
 
     # isinstance is all _flat_buffers looks at; a real FSDP wrap would need a sharded world.
-    with pytest.raises(NotImplementedError, match='Megatron-FSDP'):
-        strategy._flat_buffers(object.__new__(MegatronFSDP))
+    for wrapper in wrappers:
+        with pytest.raises(NotImplementedError, match='Megatron-FSDP'):
+            strategy._flat_buffers(object.__new__(wrapper))
 
 
 def _recording_model(optimizer_group):

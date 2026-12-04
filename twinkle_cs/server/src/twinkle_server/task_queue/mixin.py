@@ -20,6 +20,7 @@ from twinkle_server.exceptions import BatchSizeError, ConfigError, InputTokensEx
 from twinkle_server.identity import current_tenant_fingerprint
 from twinkle_server.lifecycle.envelope import envelope_from_record
 from twinkle_server.lifecycle.poll_config import long_poll_window
+from twinkle_server.lifecycle.protocols import CheckpointKind
 from twinkle_server.state.models import FutureFailureRecord
 from twinkle_server.telemetry.metrics import MetricsRegistry
 from twinkle_server.telemetry.tracing import get_trace_context
@@ -228,6 +229,7 @@ class TaskQueueMixin:
         batch_size_multiple: int | None = None,
         task_type: str | None = None,
         request_id: str | None = None,
+        checkpoint_kind: CheckpointKind | None = None,
     ) -> dict[str, Any]:
         """Common enqueue path. Always persists status: the future record is the
         single delivery channel for both result and failure."""
@@ -254,7 +256,8 @@ class TaskQueueMixin:
             base_model=self._telemetry_base_model,
             trace_context=get_trace_context(),
             created_at=time.monotonic(),
-            training_id=model_id)
+            training_id=model_id,
+            checkpoint_kind=checkpoint_kind)
         # The training controller can reconcile its admission ticket before the
         # Redis future and local queue entry have been written.
         self._submitting_request_ids.add(request_id)
@@ -305,15 +308,12 @@ class TaskQueueMixin:
                 await self._compute_worker.finish_task(task, False)
             raise
         queue_key = self._queue_key(model_id=model_id, token=task.token)
-        self._compute_worker.ensure_queue_registered(queue_key)
-        q = self._compute_worker.get_queue(queue_key)
-        self._compute_worker.track_task(request_id)
-        await q.put(task)
+        depth = self._compute_worker.enqueue(queue_key, task)
         try:
             self._compute_worker.record_admission(task)
             logger.info(f'[TaskQueue] Task {request_id} queued, type={task.task_type or "unknown"}, '
                         f'model_id={model_id}, tenant_fingerprint={task.tenant_fingerprint}, '
-                        f'queue_depth={q.qsize()}, input_tokens={task.input_tokens}', extra=task.log_fields('queued'))
+                        f'queue_depth={depth}, input_tokens={task.input_tokens}', extra=task.log_fields('queued'))
             await self.state.store_future_status(
                 request_id,
                 TaskStatus.QUEUED.value,
@@ -321,7 +321,7 @@ class TaskQueueMixin:
                 queue_state=QueueState.ACTIVE.value,
             )
         finally:
-            # Once q.put succeeds the sleeping worker must always be woken, even
+            # Once enqueue succeeds the sleeping worker must always be woken, even
             # if an acknowledgement or status write fails afterwards.
             self._compute_worker.notify_new_task()
 
@@ -336,6 +336,7 @@ class TaskQueueMixin:
         batch_size_multiple: int | None = None,
         task_type: str | None = None,
         request_id: str | None = None,
+        checkpoint_kind: CheckpointKind | None = None,
     ) -> dict[str, Any]:
         """Schedule a GPU compute task through the serial compute queue.
 
@@ -365,6 +366,7 @@ class TaskQueueMixin:
             batch_size_multiple=batch_size_multiple,
             task_type=task_type,
             request_id=request_id,
+            checkpoint_kind=checkpoint_kind,
         )
 
     async def schedule_concurrent_task(
@@ -415,7 +417,7 @@ class TaskQueueMixin:
             submission_fingerprint=submission_fingerprint,
             track_execution=track_execution)
         if started:
-            logger.info(f'[TaskQueue] Task {request_id} started concurrently, type={task_type or "unknown"}, '
+            logger.info(f'[TaskQueue] Task {request_id} scheduled concurrently, type={task_type or "unknown"}, '
                         f'model_id={model_id}, input_tokens={input_tokens}', extra=task.log_fields('started'))
         return {'request_id': request_id, 'model_id': model_id}
 
@@ -476,23 +478,6 @@ class TaskQueueMixin:
         ref = await self.schedule_task(
             coro_factory, model_id=model_id, token=token, task_type=task_type, request_id=request_id, **schedule_kwargs)
         return await self._peek_terminal(ref['request_id'], fallback_status='pending')
-
-    async def submit_background_and_peek(
-        self,
-        coro_factory: Callable[[], Coroutine],
-        *,
-        model_id: str | None = None,
-        task_type: str | None = None,
-    ) -> TaskEnvelope:
-        """Fire-and-forget variant of :meth:`submit_and_peek` for pure-I/O tasks.
-
-        Uses ``schedule_background_task`` (outside the serial compute queue) but returns
-        the same Task_Envelope, so ``upload_to_hub`` shares the retrieve/future machinery
-        instead of its own status endpoint. The task is already RUNNING on return, so the
-        non-terminal fallback is ``running``.
-        """
-        ref = await self.schedule_background_task(coro_factory, model_id=model_id, task_type=task_type)
-        return await self._peek_terminal(ref['request_id'], fallback_status='running')
 
     async def schedule_background_task(
         self,

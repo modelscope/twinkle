@@ -2397,14 +2397,23 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
             # full weights with adapter_name='' while the model is still PeftModel-wrapped, and indexing
             # peft_config[''] there raises KeyError.
             if is_peft_format and isinstance(model[0], PeftModel):
-                config = model[0].peft_config[adapter_name]
-                target_modules = config.target_modules
-                config.target_modules = 'all-linear'
-                model[0].peft_config[adapter_name].save_pretrained(output_dir)
-                config.target_modules = target_modules
+                self._adapter_config_for_save(model[0].peft_config[adapter_name]).save_pretrained(output_dir)
 
         if dist.is_initialized():
             dist.barrier()
+
+    @staticmethod
+    def _adapter_config_for_save(config: PeftConfig) -> PeftConfig:
+        """The adapter config a checkpoint records, carrying the LoRA scope its reload can act on.
+
+        The config in use holds this host's expansion of the caller's target spec (per chunk, with
+        backend-specific module names), which means nothing where the adapter is reloaded. The
+        caller's request, kept on the config as ``_requested_target_modules``, is recorded instead;
+        an adapter added from a directory carries none and keeps the widest keyword.
+        """
+        from dataclasses import replace
+
+        return replace(config, target_modules=getattr(config, '_requested_target_modules', None) or 'all-linear')
 
     def _save_megatron_format(self, output_dir: str, adapter_name: str, lora_converter=None):
         """Save in Megatron checkpoint format."""
@@ -2430,7 +2439,7 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         if is_global_zero:
             self.hf_config.save_pretrained(output_dir)
             if isinstance(model[0], PeftModel):
-                model[0].peft_config[adapter_name].save_pretrained(output_dir)
+                self._adapter_config_for_save(model[0].peft_config[adapter_name]).save_pretrained(output_dir)
 
         # Finalize barrier: ensure all ranks finish writing model_rank*.pt
         # before the caller proceeds (e.g. uploading / loading the ckpt).
@@ -2487,7 +2496,7 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         freeze_vit = kwargs.pop('freeze_vit', True)
         freeze_aligner = kwargs.pop('freeze_aligner', True)
         model = self.strategy.unwrap_model(self.model)
-        original_target_modules: List[str] = []
+        original_target_modules: Union[str, List[str]] = []
         original_modules_to_save: List[str] = []
         if isinstance(config_or_dir, str):
             config_or_dir = HubOperation.download_model(config_or_dir)
@@ -2498,11 +2507,14 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
             # to each chunk's expansion inside it, and a virtual-PP chunk has its own module names,
             # so re-expanding a previous chunk's result would target the wrong layers and skip this
             # chunk's freeze_* filtering. modules_to_save is captured for the same reason.
-            if isinstance(config_or_dir.target_modules, str):
-                original_target_modules = [config_or_dir.target_modules]
-            else:
-                original_target_modules = list(config_or_dir.target_modules or [])
+            # A str is kept as is: a regex must reach PEFT as a str (it applies re.fullmatch to a
+            # str and suffix matching to a list, so a list would match nothing) and a keyword is
+            # wrapped by get_target_modules itself.
+            original_target_modules = config_or_dir.target_modules or []
             original_modules_to_save = list(config_or_dir.modules_to_save or [])
+            # The loop overwrites target_modules on this very object with each chunk's expansion. The
+            # request stays reachable beside it: it is what a saved adapter_config has to record.
+            config_or_dir._requested_target_modules = original_target_modules
 
         _models = []
         for _model in model:
@@ -2730,17 +2742,46 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
     # send_weights / prepare_ema_sender / receive_weights_ema are inherited from
     # CheckpointEngineMixin (transport protocol); the weight-source hooks below feed them.
 
+    @contextmanager
+    def _adapters_merged_in_place(self):
+        """Fold every chunk's LoRA into its base weights for the duration of the block, then undo it.
+
+        The merged base parameter is what a bare reference holds, so a PEFT policy's stream skips the
+        adapter tensors and spells the base weights the bare way (same rule as the transformers
+        backend's paired EMA).
+        """
+        models = self.strategy.unwrap_model(self.model)
+        for _model in models:
+            if isinstance(_model, PeftModel):
+                _model.merge_adapter()
+        try:
+            yield models
+        finally:
+            for _model in models:
+                if isinstance(_model, PeftModel):
+                    _model.unmerge_adapter()
+
     def _get_local_weight_generator(self):
         """Yield (name, local_param_data) for this rank's Megatron shard.
 
         Iterates each model chunk's named_parameters directly — no HF conversion,
         no TP allgather.  Names are prefixed with ``chunk{i}.`` to disambiguate VPP
-        chunks.  The paired reference (same parallel_spec) uses identical naming.
+        chunks.  The paired reference (same parallel_spec) uses identical naming. A PEFT chunk is
+        read with its adapter merged and spelled like the bare reference.
         """
-        models = self.strategy.unwrap_model(self.model)
-        for chunk_idx, chunk in enumerate(models):
-            for name, param in chunk.named_parameters():
-                yield f'chunk{chunk_idx}.{name}', param.data
+        with self._adapters_merged_in_place() as models:
+            for chunk_idx, chunk in enumerate(models):
+                merged = isinstance(chunk, PeftModel)
+                for name, param in chunk.named_parameters():
+                    if merged:
+                        if is_lora_key(name):
+                            continue
+                        name = normalize_param_name(name, keep_base_layer=False)
+                    yield f'chunk{chunk_idx}.{name}', param.data
+
+    def _get_local_ema_source_state(self):
+        """The in-process EMA source: the merged, bare-spelled local shards (see the generator above)."""
+        return dict(self._get_local_weight_generator())
 
     def _get_local_state_dict(self):
         """Return {name: param_data} for this rank's local Megatron shard."""
@@ -2771,16 +2812,17 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         target_modules = config.target_modules
         config.target_modules = 'all-linear'
         _peft_config = config.to_dict() if hasattr(config, 'to_dict') else dict(config)
+        config.target_modules = target_modules
         _peft_config['target_modules'] = target_modules
         return _peft_config
 
     @staticmethod
     def get_target_modules(model: 'torch.nn.Module',
-                           target_modules: List[str],
+                           target_modules: Union[str, List[str]],
                            *,
                            freeze_llm: bool = False,
                            freeze_vit: bool = True,
-                           freeze_aligner: bool = True) -> List[str]:
+                           freeze_aligner: bool = True) -> Union[str, List[str]]:
         """Expand the ``all-*`` keywords into concrete module names, honouring the freeze_* partition.
 
         On a multimodal model an ``all-*`` keyword must respect freeze_llm / freeze_vit /
@@ -2788,6 +2830,16 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         read from the live model, never hardcoded; explicit names are kept verbatim.
         """
         import torch
+
+        # A regex (str) is returned as is: PEFT matches a str with re.fullmatch itself, and nothing
+        # here can widen or filter a pattern the user wrote. It must not be wrapped in a list, which
+        # turns it into one literal module name under PEFT's suffix matching. A keyword given as a
+        # str ('all-linear') is wrapped here and takes the expansion below.
+        keywords = ('all-linear', 'all-embedding', 'all-router')
+        if isinstance(target_modules, str):
+            if target_modules not in keywords:
+                return target_modules
+            target_modules = [target_modules]
 
         def find_all_linears(model: torch.nn.Module) -> List[str]:
             from megatron.core.extensions.transformer_engine import (TEGroupedLinear, TELayerNormColumnParallelLinear,
@@ -2806,7 +2858,6 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
             from megatron.core.transformer.moe.router import TopKRouter
             return _find_layers(model, lambda name, module: isinstance(module, TopKRouter) and 'lora' not in name)
 
-        keywords = ('all-linear', 'all-embedding', 'all-router')
         # Explicit names are kept verbatim; only the all-* keywords are expanded (and, on a
         # multimodal model, filtered by tower).
         explicit = [t for t in target_modules if t not in keywords]

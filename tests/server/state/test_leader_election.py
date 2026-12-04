@@ -10,6 +10,7 @@ Covers:
 from __future__ import annotations
 
 import asyncio
+from contextvars import ContextVar
 import pytest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -178,8 +179,7 @@ async def test_renewal_failure_does_not_steal_other_leader_lease() -> None:
 
 
 def coordinator(backend=None):
-    models = SimpleNamespace(rebuild_indexes=AsyncMock())
-    return ResourceCleanupCoordinator(backend or FakeBackend(), {'models': models},
+    return ResourceCleanupCoordinator(backend or FakeBackend(), {},
                                       cleanup_interval=600, expiration_timeout=300,
                                       sweep_processor_quotas=AsyncMock())
 
@@ -202,36 +202,13 @@ async def test_stale_leader_renewal_failure_preserves_successor(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_cleanup_concurrent_start_rebuilds_once_and_stop_joins():
+async def test_cleanup_concurrent_start_spawns_one_pair_and_stop_joins():
     cleanup = coordinator()
-    entered, proceed = asyncio.Event(), asyncio.Event()
-
-    async def rebuild():
-        entered.set()
-        await proceed.wait()
-
-    cleanup._managers['models'].rebuild_indexes.side_effect = rebuild
-    first = asyncio.create_task(cleanup.start())
-    await entered.wait()
-    second = asyncio.create_task(cleanup.start())
-    proceed.set()
-    assert await asyncio.gather(first, second) == [True, False]
+    assert await asyncio.gather(cleanup.start(), cleanup.start()) == [True, False]
     tasks = (cleanup._cleanup_task, cleanup._leader_task)
     assert await cleanup.stop()
     assert all(task.done() for task in tasks)
     assert not await cleanup.stop()
-    cleanup._managers['models'].rebuild_indexes.assert_awaited_once()
-
-
-@pytest.mark.asyncio
-async def test_failed_cleanup_start_can_retry():
-    cleanup = coordinator()
-    cleanup._managers['models'].rebuild_indexes.side_effect = [RuntimeError('offline'), None]
-    with pytest.raises(RuntimeError, match='offline'):
-        await cleanup.start()
-    assert cleanup._cleanup_task is None and cleanup._leader_task is None
-    assert await cleanup.start()
-    await cleanup.stop()
 
 
 @pytest.mark.asyncio
@@ -244,6 +221,58 @@ async def test_lazy_cleanup_retries_after_failed_start():
     await client._ensure_state_cleanup_started()
     assert client._state_cleanup_started
     assert client.state.start_cleanup_task.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_cleanup_jobs_do_not_inherit_first_request_context(monkeypatch):
+    from twinkle_server.deployment import LazyCleanupMixin
+
+    cleanup = coordinator()
+    identity = ContextVar('request_identity', default=None)
+    observed = asyncio.get_running_loop().create_future()
+
+    async def leader():
+        observed.set_result(identity.get())
+
+    monkeypatch.setattr(cleanup, '_leader_loop', leader)
+    client = LazyCleanupMixin()
+    client.state = SimpleNamespace(start_cleanup_task=cleanup.start)
+    token = identity.set('first-http-probe')
+    try:
+        await client._ensure_state_cleanup_started()
+        assert client._state_cleanup_started
+        assert await asyncio.wait_for(observed, 1) is None
+    finally:
+        identity.reset(token)
+        await cleanup.stop()
+
+
+@pytest.mark.asyncio
+async def test_cleanup_start_does_not_rebuild_live_training_quota():
+    from twinkle_server.exceptions import ResourceQuotaExceededError
+    from twinkle_server.state.training_records import TrainingRecord
+
+    class Backend(FakeBackend):
+        async def keys(self, pattern):
+            assert pattern != 'token_count::*'
+            return await super().keys(pattern)
+
+    backend = Backend()
+    owner = ServerState(backend=backend, per_token_model_limit=2)
+    probe_worker = ServerState(backend=backend, per_token_model_limit=2)
+    store = owner.create_training_store('default')
+
+    def row(name):
+        return TrainingRecord(training_id=name, controller_epoch='active', instance_id='instance', mode='lora',
+                              token='owner', create_request_id=name, creation_deadline=10, last_activity_at=0)
+
+    await store.reserve(row('first'))
+    try:
+        await asyncio.gather(probe_worker.start_cleanup_task(), store.reserve(row('second')))
+        with pytest.raises(ResourceQuotaExceededError):
+            await store.reserve(row('third'))
+    finally:
+        await probe_worker.stop_cleanup_task()
 
 
 # ============================================================
