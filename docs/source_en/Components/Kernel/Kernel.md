@@ -177,7 +177,8 @@ Only two are kept:
 
 `TransformersModel` and `MultiLoraTransformersModel` take a `kernels` argument
 listing `DEFAULT_KERNEL_CONFIG` op names to install, e.g. `kernels=['fla']`
-(`kernels: [fla]` in a server model deployment). Each op's own availability
+(`kernels: [fla]` in a server model deployment). The entries are selected with
+`twinkle.kernel.select_kernel_ops`. Each op's own availability
 check decides the platform, so an op unavailable on the current device keeps
 the original implementation. With `kernels: [fla]`, Qwen3.5, Qwen3.5-MoE and
 Qwen4Exp GatedDeltaNet use Ascend FLA, with or without Ulysses. With

@@ -7,9 +7,9 @@ import torch
 import torch.nn.functional as F
 
 from twinkle import Platform
+from twinkle.kernel import kernelize, select_kernel_ops
 from twinkle.kernel.ops import fla
 from twinkle.kernel.ops.fla import npu
-from twinkle.model.transformers.multi_lora_transformers import MultiLoraTransformersModel
 from twinkle.model.transformers.strategy import sequence_parallel as sp
 from twinkle.model.transformers.strategy.sequence_parallel import linear_attention_sp
 from twinkle.patch.gdn_padding_free import GatedDeltaNetPaddingFreePatch
@@ -69,26 +69,17 @@ def _preserve_patches(monkeypatch, decoder):
             monkeypatch.setattr(cls, name, False, raising=False)
 
 
-def _host(model):
-    return SimpleNamespace(model=model)
-
-
 def _install(model):
-    MultiLoraTransformersModel._apply_kernels(_host(model), ['fla'])
+    kernelize(model, select_kernel_ops(['fla']))
 
 
-def test_kernels_install_only_the_named_ops(monkeypatch):
-    from twinkle import kernel
-
-    installed = []
-    monkeypatch.setattr(kernel, 'kernelize', lambda model, mapping: installed.append(mapping))
-    MultiLoraTransformersModel._apply_kernels(_host(None), ['fla'])
-    assert [{target: choice.op for target, choice in mapping.items()} for mapping in installed] == [{'fla': 'fla'}]
+def test_select_kernel_ops_keeps_only_the_named_ops():
+    assert {target: choice.op for target, choice in select_kernel_ops(['fla']).items()} == {'fla': 'fla'}
 
 
-def test_kernels_reject_unknown_ops():
+def test_select_kernel_ops_rejects_unknown_ops():
     with pytest.raises(ValueError, match='Unknown kernel ops'):
-        MultiLoraTransformersModel._apply_kernels(_host(None), ['fla', 'no_such_op'])
+        select_kernel_ops(['fla', 'no_such_op'])
 
 
 def test_native_hf_forward_and_backward(tiny_model, fake_ascend, monkeypatch):

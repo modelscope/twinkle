@@ -175,7 +175,7 @@ register_op('sdpa_attention', implementations={...}, installer=install_sdpa)
 - `TWINKLE_NPU_FLA`：Qwen3.5 FLA 开关（默认开，设为 `0`/`false` 关闭）
 - `TWINKLE_NPU_GATED_RMSNorm_FP32`：将 Gated RMSNorm 强制升到 FP32 计算（默认关）
 
-`TransformersModel` 与 `MultiLoraTransformersModel` 支持 `kernels` 参数，按 `DEFAULT_KERNEL_CONFIG` 中的 op 名选择要安装的 kernel，例如 `kernels=['fla']`（server 的 model 部署中写作 `kernels: [fla]`）。是否生效由各 op 自己的可用性检查决定，当前设备不支持的 op 保留原实现。开启 `kernels: [fla]` 后，Qwen3.5、Qwen3.5-MoE 与 Qwen4Exp 的 GatedDeltaNet 会在昇腾上使用 FLA（无论是否开启 Ulysses 序列并行）。安装与当前 TorchNPU 及 Triton Ascend 环境配套的 `flash-linear-attention` 与 `fla-core` 后，**非 packed 与 packed 路径都会使用昇腾 FLA 算子**；仅在未安装该依赖或启动 worker 前设置了 `TWINKLE_NPU_FLA=0` 时，非 packed 路径会自动告警并回退到原生 PyTorch 实现，而 `padding_free` / packed GatedDeltaNet 没有 PyTorch 回退路径，必须依赖昇腾 FLA 算子。
+`TransformersModel` 与 `MultiLoraTransformersModel` 支持 `kernels` 参数，按 `DEFAULT_KERNEL_CONFIG` 中的 op 名选择要安装的 kernel，例如 `kernels=['fla']`（server 的 model 部署中写作 `kernels: [fla]`），条目由 `twinkle.kernel.select_kernel_ops` 选出。是否生效由各 op 自己的可用性检查决定，当前设备不支持的 op 保留原实现。开启 `kernels: [fla]` 后，Qwen3.5、Qwen3.5-MoE 与 Qwen4Exp 的 GatedDeltaNet 会在昇腾上使用 FLA（无论是否开启 Ulysses 序列并行）。安装与当前 TorchNPU 及 Triton Ascend 环境配套的 `flash-linear-attention` 与 `fla-core` 后，**非 packed 与 packed 路径都会使用昇腾 FLA 算子**；仅在未安装该依赖或启动 worker 前设置了 `TWINKLE_NPU_FLA=0` 时，非 packed 路径会自动告警并回退到原生 PyTorch 实现，而 `padding_free` / packed GatedDeltaNet 没有 PyTorch 回退路径，必须依赖昇腾 FLA 算子。
 
 ## 注意事项
 

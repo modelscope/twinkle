@@ -149,7 +149,8 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
         self.optimizer_group: Dict[str, OptimizerGroup] = {}
         self.multi_adapter = MultiLora(max_loras=max_loras, max_r=max_r, max_length=max_length)
         if kernels:
-            self._apply_kernels(kernels)
+            from twinkle.kernel import kernelize, select_kernel_ops
+            kernelize(self.model, select_kernel_ops(kernels))
         if gradient_checkpointing:
             self.model.gradient_checkpointing_enable(
                 gradient_checkpointing_kwargs={'use_reentrant': False, **(gradient_checkpointing_kwargs or {})})

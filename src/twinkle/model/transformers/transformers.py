@@ -521,7 +521,8 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         if use_liger_kernel:
             self._apply_liger_kernel(liger_kernel_config)
         if kernels:
-            self._apply_kernels(kernels)
+            from twinkle.kernel import kernelize, select_kernel_ops
+            kernelize(self.model, select_kernel_ops(kernels))
         if new_special_tokens:
             self._apply_new_special_tokens(new_special_tokens)
         if init_strategy is not None:
@@ -570,24 +571,6 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         """
         from twinkle.kernel import kernelize
         kernelize(self.model, self._liger_kernel_mapping(liger_kernel_config))
-
-    def _apply_kernels(self, kernels: List[str]) -> None:
-        """Install the ``DEFAULT_KERNEL_CONFIG`` entries of the named ops (e.g. ``['fla']``).
-
-        Each op's own availability check decides the platform it applies to, so the host never
-        branches on the device; an op unavailable here keeps the original implementation.
-        """
-        from twinkle.kernel import kernelize
-        from twinkle.kernel.config import DEFAULT_KERNEL_CONFIG
-        known = {getattr(choice, 'op', None) for choice in DEFAULT_KERNEL_CONFIG.values()} - {None}
-        unknown = set(kernels) - known
-        if unknown:
-            raise ValueError(f'Unknown kernel ops {sorted(unknown)}; choose from {sorted(known)}.')
-        kernelize(self.model, {
-            target: choice
-            for target, choice in DEFAULT_KERNEL_CONFIG.items()
-            if getattr(choice, 'op', None) in kernels
-        })
 
     @staticmethod
     def _liger_kernel_mapping(liger_kernel_config: Optional[Dict[str, Any]]) -> Optional[dict]:
