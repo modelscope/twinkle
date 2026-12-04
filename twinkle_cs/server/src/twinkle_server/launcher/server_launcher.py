@@ -16,7 +16,8 @@ from twinkle import get_logger
 from twinkle.hub.model_alias import MODEL_ID_ALIASES_ENV, build_model_alias_map, extract_model_alias
 from twinkle_server.config import ServerConfig
 from twinkle_server.config.application_spec import ApplicationSpec
-from twinkle_server.config.env_propagation import build_propagated_env_vars, build_worker_env_vars
+from twinkle_server.config.env_propagation import (CHECKPOINT_STORAGE_LIMIT_ENV, build_propagated_env_vars,
+                                                  build_worker_env_vars)
 from twinkle.utils.loader import WORKER_SETUP_HOOK
 from .builder_registry import get_builders, resolve_builder
 
@@ -323,6 +324,11 @@ class ServerLauncher:
         if any(app.import_path in ('server', 'model', 'sampler') for app in self.config.applications):
             os.environ['TWINKLE_STATE_RAY_NAMESPACE'] = self.ray_namespace
         os.environ.update(self.config.persistence.to_env_vars())
+        limit_gb = self.config.checkpoint_storage_limit_gb
+        if limit_gb is None:
+            os.environ.pop(CHECKPOINT_STORAGE_LIMIT_ENV, None)
+        else:
+            os.environ[CHECKPOINT_STORAGE_LIMIT_ENV] = str(limit_gb * 10**9)
         gateways = [app for app in self.config.applications if app.import_path == 'server']
         if gateways:
             os.environ.update(gateways[0].args.server_config.to_env_vars())

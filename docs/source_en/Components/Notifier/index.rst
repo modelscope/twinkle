@@ -1,5 +1,5 @@
 Notifier
-===============
+========
 .. toctree::
    :maxdepth: 1
 

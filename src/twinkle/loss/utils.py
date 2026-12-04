@@ -17,3 +17,10 @@ def count_loss_tokens(model_input, ignore_index: int, *, loss_mask_fn=None) -> i
     if hasattr(labels, "ne"):
         return int(labels.ne(ignore_index).sum().item())
     return sum(int(token != ignore_index) for token in labels)
+
+
+def require_whole_pairs(rows: int, what: str = 'chosen/rejected pairs') -> None:
+    """Fail loudly when a rank received an odd row count: one interleaved pair was split across ranks."""
+    assert rows % 2 == 0, (
+        f'This data-parallel rank received only {rows} rows, which cannot form whole {what}. '
+        'The batch has too few records for the number of data-parallel ranks; send at least one pair per rank.')

@@ -1,5 +1,5 @@
 Hub
-===============
+===
 .. toctree::
    :maxdepth: 1
 

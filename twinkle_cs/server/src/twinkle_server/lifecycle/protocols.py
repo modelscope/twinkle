@@ -17,11 +17,13 @@ that fact visible statically instead of only via that boolean.
 from __future__ import annotations
 
 from fastapi import Request
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Literal, Protocol, runtime_checkable
 
 from twinkle_server.config.task_queue import TaskQueueConfig
 from twinkle_server.lifecycle.envelope import TaskEnvelope
 from twinkle_server.state import ServerState
+
+CheckpointKind = Literal['save', 'restore']
 
 
 @runtime_checkable

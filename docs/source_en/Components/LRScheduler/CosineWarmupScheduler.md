@@ -1,6 +1,6 @@
 # CosineWarmupScheduler
 
-This LRScheduler is used to warm up the learning rate at the beginning of training and decay the learning rate after reaching the specified learning rate.
+This LRScheduler warms up the learning rate at the start of training and decays it once the target learning rate is reached.
 
 ```python
 class CosineWarmupScheduler:
@@ -11,18 +11,21 @@ class CosineWarmupScheduler:
     ...
 ```
 
-Construction parameters:
-- optimizer: optimizer instance
-- num_warmup_steps: Number of warmup steps
-- num_training_steps: Total training steps
-- num_cycles: Cosine curve period, default 0.5 for half a cosine period, which decays from the maximum learning rate to the minimum. Adjusting to 1 will decay from the maximum learning rate to the minimum and back to the maximum.
+Constructor arguments:
+- optimizer: the optimizer instance
+- num_warmup_steps: number of warmup steps
+- num_training_steps: total number of training steps
+- num_cycles: number of cosine cycles. The default 0.5 is half a cosine period, i.e. decay from the maximum learning rate to the minimum. Set it to 1 to decay from the maximum to the minimum and back to the maximum.
+- last_epoch: starting step, default -1 (start from scratch); pass it in when resuming training.
 
-These parameters can be set through the model's `set_lr_scheduler`:
+`set_lr_scheduler` also accepts any scheduler from `torch.optim.lr_scheduler` (e.g. `'CosineAnnealingLR'`), constructed by name or by class.
+
+These arguments are set through the model's `set_lr_scheduler`:
 
 ```python
 model.set_lr_scheduler(CosineWarmupScheduler, num_warmup_steps=10, num_training_steps=100, num_cycles=0.5)
 ```
 
-The optimizer parameter does not need to be passed in; the model module will automatically add it internally.
+The optimizer argument does not need to be passed; the model module adds it internally.
 
-> Megatron models do not support this Scheduler.
+> Megatron models only support their own `OptimizerParamScheduler` (`set_lr_scheduler('OptimizerParamScheduler', ...)` or no argument). Passing any other scheduler raises `NotImplementedError`.

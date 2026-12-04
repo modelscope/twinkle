@@ -113,7 +113,9 @@ async def exercise(model, directory, namespace, evidence, *, extended=True):
                 'sampling_params': {'max_tokens': max_tokens, 'temperature': 0, 'logprobs': 1, 'ignore_eos': True}}
         if path:
             body['adapter_uri'] = path
-        reply = await target.request(payload('twinkle/sample', body), full_path=full)
+        checkpoint_path = full or path
+        checkpoint = ('pool-acceptance', checkpoint_path) if checkpoint_path else None
+        reply = await target.request(payload('twinkle/sample', body), checkpoint=checkpoint)
         assert reply['status'] == 200, reply
         result = json.loads(reply['body'])
         request_id = result['request_id']

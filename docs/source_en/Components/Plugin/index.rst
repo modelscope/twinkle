@@ -1,5 +1,5 @@
 Plugin
-===============
+======
 .. toctree::
    :maxdepth: 1
 

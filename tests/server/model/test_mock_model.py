@@ -27,7 +27,7 @@ _REQUIRED_METHODS = (
     'tinker_forward_backward',
     'tinker_step',
     'tinker_calculate_metric',
-    'tinker_load',
+    'checkpoint_io',
     'forward_only',
     'forward_backward',
     'forward',
@@ -52,7 +52,6 @@ _REQUIRED_METHODS = (
     'add_adapter_to_model',
     'remove_adapter',
     'has_adapter',
-    'upload_to_hub',
 )
 
 

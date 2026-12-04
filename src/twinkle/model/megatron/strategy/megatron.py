@@ -662,10 +662,17 @@ class MegatronStrategy:
         """The flat parameter/gradient buckets of a DDP-wrapped chunk. Cannot duck-type on the
         attribute name: nn.Module already defines ``buffers()`` as a method."""
         from megatron.core.distributed import DistributedDataParallel as MegatronDDP
-        from megatron.core.distributed import FullyShardedDataParallel as MegatronFSDP
         if isinstance(chunk, MegatronDDP):
             return [*chunk.buffers, *chunk.expert_parallel_buffers]
-        if isinstance(chunk, MegatronFSDP):
+        # FullyShardedDataParallel is a factory function on megatron-core>=0.20, not a class.
+        try:
+            from megatron.core.distributed.fsdp.mcore_fsdp_adapter import (FullyShardedDataParallelV1,
+                                                                          FullyShardedDataParallelV2)
+            fsdp_wrappers = (FullyShardedDataParallelV1, FullyShardedDataParallelV2)
+        except ImportError:  # pragma: no cover - depends on the installed megatron-core version
+            from megatron.core.distributed import FullyShardedDataParallel
+            fsdp_wrappers = (FullyShardedDataParallel, )
+        if isinstance(chunk, fsdp_wrappers):
             raise NotImplementedError(
                 'Offloading a Megatron-FSDP model is not supported: it holds its parameters in '
                 '`param_and_grad_buffer`, which is not the per-bucket structure DDP uses. Freeing '

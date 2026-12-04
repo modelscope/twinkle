@@ -782,8 +782,16 @@ class StreamingDriver:
                     self._start_epoch = int(position.get('epoch') or 0)
                 self._loader_resumed = True
             else:
-                # A plain iterable has no cursor; skip every row the old iterator already consumed.
-                self._skip_prompts = self._prompt_seq + len(self._pending_rows)
+                if isinstance(self.dataloader, Sequence):
+                    # A list has no cursor, but its read order is stable: skip every row the old
+                    # iterator already consumed. An arbitrary iterable can reorder on replay, so
+                    # refusing is safer than resuming at the wrong rows.
+                    self._skip_prompts = self._prompt_seq + len(self._pending_rows)
+                else:
+                    raise ValueError(
+                        'the checkpoint carries no dataloader snapshot and this dataloader '
+                        f'({type(self.dataloader).__name__}) has no state_dict / get_state, so the resume '
+                        'position cannot be restored. Use a dataloader with a state interface (twinkle DataLoader).')
 
     @remote_function(execute='first', collect='first', lazy_collect=False)
     def close(self, timeout: float = 30.0) -> dict:

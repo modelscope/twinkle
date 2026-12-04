@@ -15,15 +15,13 @@ if TYPE_CHECKING:
     from .app import GatewayServer
 
 import twinkle.protocol.types as types
-from twinkle_server.checkpoint import create_checkpoint_manager, create_training_run_manager, validate_user_path
+from twinkle_server.checkpoint import create_checkpoint_manager, TrainingRunManager, validate_user_path
 from twinkle_server.exceptions import RequestRejectedError, ResourceNotFoundError
 from twinkle_server.lifecycle.envelope import envelope_from_record
 from twinkle_server.lifecycle.poll_config import long_poll_window
 from twinkle_server.middleware.auth import get_token_from_request
 from twinkle.utils.logger import get_logger
-from .use_cases import delete_checkpoint
-from .use_cases import get_training_run as get_training_run_use_case
-from .use_cases import get_weights_info, list_checkpoints, list_training_runs, poll_future
+from .use_cases import delete_checkpoint, poll_future
 
 logger = get_logger()
 
@@ -169,12 +167,12 @@ def _register_gateway_twinkle_routes(app: FastAPI, self_fn: Callable[[], Gateway
     @app.get('/twinkle/training_runs', response_model=types.TrainingRunsResponse)
     async def get_training_runs(request: Request, limit: int = 20, offset: int = 0) -> types.TrainingRunsResponse:
         token = get_token_from_request(request)
-        return list_training_runs(token, 'twinkle', limit=limit, offset=offset)
+        return TrainingRunManager(token).list_runs(limit=limit, offset=offset)
 
     @app.get('/twinkle/training_runs/{run_id}', response_model=types.TrainingRun)
     async def get_training_run(request: Request, run_id: str) -> types.TrainingRun:
         token = get_token_from_request(request)
-        run = get_training_run_use_case(token, 'twinkle', run_id, check_permission=True)
+        run = TrainingRunManager(token).get_with_permission(run_id)
         if not run:
             raise ResourceNotFoundError(f'Training run {run_id} not found or access denied')
         return run
@@ -182,7 +180,7 @@ def _register_gateway_twinkle_routes(app: FastAPI, self_fn: Callable[[], Gateway
     @app.get('/twinkle/training_runs/{run_id}/checkpoints', response_model=types.CheckpointsListResponse)
     async def get_run_checkpoints(request: Request, run_id: str) -> types.CheckpointsListResponse:
         token = get_token_from_request(request)
-        response = list_checkpoints(token, 'twinkle', run_id)
+        response = create_checkpoint_manager(token).list_checkpoints(run_id)
         if response is None:
             raise ResourceNotFoundError(f'Training run {run_id} not found or access denied')
         return response
@@ -199,7 +197,7 @@ def _register_gateway_twinkle_routes(app: FastAPI, self_fn: Callable[[], Gateway
             raise RequestRejectedError('Invalid checkpoint path: path traversal not allowed')
 
         success = await asyncio.to_thread(
-            delete_checkpoint, token, 'twinkle', run_id, checkpoint_id, missing_ok=missing_ok)
+            delete_checkpoint, token, run_id, checkpoint_id, missing_ok=missing_ok)
         if not success:
             raise ResourceNotFoundError(f'Checkpoint {checkpoint_id} not found or access denied')
 
@@ -208,10 +206,15 @@ def _register_gateway_twinkle_routes(app: FastAPI, self_fn: Callable[[], Gateway
     @app.post('/twinkle/weights_info', response_model=types.WeightsInfoResponse)
     async def weights_info(request: Request, body: types.WeightsInfoRequest) -> types.WeightsInfoResponse:
         token = get_token_from_request(request)
-        response = get_weights_info(token, 'twinkle', body.twinkle_path)
+        response = create_checkpoint_manager(token).get_weights_info(body.twinkle_path)
         if response is None:
             raise ResourceNotFoundError(f'Weights at {body.twinkle_path} not found or access denied')
-        return response
+        return types.WeightsInfoResponse(
+            training_run_id=response.get('training_run_id', ''),
+            base_model=response['base_model'],
+            model_owner=response.get('model_owner', ''),
+            is_lora=response.get('is_lora', False),
+            lora_rank=response.get('lora_rank'))
 
     @app.get('/twinkle/checkpoint_path/{run_id}/{checkpoint_id:path}', response_model=types.CheckpointPathResponse)
     async def get_checkpoint_path(request: Request, run_id: str, checkpoint_id: str) -> types.CheckpointPathResponse:
@@ -220,8 +223,8 @@ def _register_gateway_twinkle_routes(app: FastAPI, self_fn: Callable[[], Gateway
         if not validate_user_path(token, checkpoint_id):
             raise RequestRejectedError('Invalid checkpoint path: path traversal not allowed')
 
-        training_run_manager = create_training_run_manager(token, client_type='twinkle')
-        checkpoint_manager = create_checkpoint_manager(token, client_type='twinkle')
+        training_run_manager = TrainingRunManager(token)
+        checkpoint_manager = create_checkpoint_manager(token)
 
         run = training_run_manager.get(run_id)
         if not run:

@@ -2,13 +2,12 @@
 """Stable CPU ingress for an owned sampling pool; existing sampler wire is forwarded intact."""
 
 from __future__ import annotations
-import asyncio
 
 import json
 from fastapi import Depends, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
+from pydantic import ValidationError
 
-from twinkle_server.checkpoint import create_checkpoint_manager
 from twinkle_server.deployment import bind_deployment, build_deployment_app
 from twinkle_server.exceptions import RequestRejectedError
 from twinkle_server.lifecycle.envelope import envelope_from_record
@@ -16,7 +15,6 @@ from twinkle_server.lifecycle.proxy import ForwardedRequest
 from twinkle_server.lifecycle.sampling_target import resolve_tinker_sampling_target
 from twinkle_server.middleware.auth import get_token_from_request, install_api_key_gate
 from twinkle_server.sampler.submission import existing_sample, sample_submission
-from twinkle_server.sampler.weights import is_full_checkpoint
 from twinkle_server.state import get_server_state
 from twinkle_server.telemetry.tracing import inject_context, record_http_status, traced_operation
 from .controller import sampler_controller_name
@@ -44,7 +42,7 @@ class SamplerRouter:
             "headers": list(request.headers.raw),
             "query_string": request.scope.get("query_string", b""),
         }
-        full_path = None
+        checkpoint = None
         submission = None
         if endpoint in ("twinkle/sample", "twinkle/sample_stream", "twinkle/sample_to_data_plane", "tinker/asample"):
             try:
@@ -64,7 +62,11 @@ class SamplerRouter:
                 if base_model and base_model != self.model_id:
                     raise RequestRejectedError("Requested base model does not match this sampler.")
             if endpoint in ("twinkle/sample", "tinker/asample"):
-                submission = sample_submission(request, endpoint, self.model_id, data)
+                try:
+                    submission = sample_submission(request, endpoint, self.model_id, data)
+                except ValidationError:
+                    # The replica owns wire validation and its error response.
+                    pass
                 if submission is not None:
                     record = await existing_sample(self.state, submission, get_token_from_request(request))
                     if record is not None:
@@ -73,14 +75,8 @@ class SamplerRouter:
                             envelope = envelope_from_record(submission.request_id, record)
                             return JSONResponse(envelope.model_dump(mode="json"))
                         return JSONResponse({"request_id": submission.request_id, "model_id": None})
-            # The existing handler remains responsible for its validation/wire errors.
-            if path:
-                client_type = "tinker" if endpoint.startswith("tinker/") else "twinkle"
-                _, resolved = create_checkpoint_manager(
-                    get_token_from_request(request), client_type=client_type
-                ).parse_adapter_uri(path)
-                if await asyncio.to_thread(is_full_checkpoint, resolved):
-                    full_path = resolved
+            if isinstance(path, str) and path:
+                checkpoint = (get_token_from_request(request), path)
         stream = endpoint == "twinkle/sample_stream"
         queue = None
         if stream:
@@ -96,7 +92,9 @@ class SamplerRouter:
                     (key, value) for key, value in payload["headers"] if key.lower() not in trace_headers
                 ] + list(trace_headers.items())
                 options = {"submission": submission} if submission is not None else {}
-                reply = await self.controller.request.remote(payload, queue, full_path, **options)
+                if checkpoint is not None:
+                    options["checkpoint"] = checkpoint
+                reply = await self.controller.request.remote(payload, queue, **options)
                 record_http_status(span, reply["status"], client=True)
         except BaseException:
             if queue is not None:

@@ -486,7 +486,7 @@ class MultiLoraTransformersModel:
     # Checkpoint I/O
     # ------------------------------------------------------------------ #
 
-    def save(self, name: str, **kwargs) -> model_types.SaveResponse:
+    def save(self, name: str | None = None, **kwargs) -> model_types.SaveResponse:
         """Save model checkpoint."""
         return self._submit('save', model_types.SaveRequest, model_types.SaveResponse, name=name, **kwargs)
 

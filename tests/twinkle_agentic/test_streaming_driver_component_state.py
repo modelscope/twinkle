@@ -53,36 +53,38 @@ def _finish_groups(driver, rollout, groups):
             driver._handle(*driver._events.get_nowait())
 
 
-def test_component_state_restores_cumulative_live_admission_history():
+def test_component_state_restores_cumulative_live_admission_history(tmp_path):
     rollout = _Rollout()
     driver = StreamingDriver(
         [_query(str(index)) for index in range(12)],
         rollout,
         batch_size=4,
         num_generations=2,
-        max_steps=2,
+        max_steps=3,
         max_staleness=1,
     )
     with driver._lock:
         driver._admit()
-    groups = list(driver._groups.values())
-    assert len(groups) == 4
-    _finish_groups(driver, rollout, groups[:2])
+        groups = list(driver._groups.values())
+        assert len(groups) == 4
+        _finish_groups(driver, rollout, groups[:2])
+        driver._next_batch()
+        _finish_groups(driver, rollout, groups[2:])
+        rows, _ = driver._next_batch()
+        assert len(rows) == 4
+        assert driver._handed == 2
+        # Compare admission budgets at the same point, before a background poll advances
+        # the source version again. The second delivery is still unacknowledged.
+        state = driver.state_dict()
+        capacity_at_snapshot = driver._capacity()
 
-    rows, _ = driver._next_batch()
-    assert len(rows) == 4
-    assert driver._handed == 1
-    assert driver._live == 8
-
-    state = driver.state_dict()
+    state = _through_checkpoint(state, tmp_path)
     assert state["live"] == 8
-    # The handed batch is not acknowledged yet (consumed_batches < handed), so its queries must stay
-    # in the snapshot: a checkpoint taken here is mid-batch, and a resume has to replay the delivery
-    # the trainer only partly trained. 4 ready members + 4 unacknowledged ones = 8.
-    assert state["consumed_batches"] == 0
-    assert state["active_live"] == 8
-    assert len(state["queries"]) == 4
-    assert state["base_version"] == driver._base_version
+    assert state["handed"] == state["consumed_batches"] == 1
+    assert state["active_live"] == 4
+    assert [query["key"] for query in state["queries"]] == [group.key for group in groups[2:]]
+    assert state["policy_version"] == 1
+    assert capacity_at_snapshot == 12
 
     restored_rollout = _Rollout()
     restored = StreamingDriver(
@@ -90,7 +92,7 @@ def test_component_state_restores_cumulative_live_admission_history():
         restored_rollout,
         batch_size=4,
         num_generations=2,
-        max_steps=2,
+        max_steps=3,
         max_staleness=1,
     )
     restored.load_state_dict(state)
@@ -98,9 +100,7 @@ def test_component_state_restores_cumulative_live_admission_history():
     assert restored._consumed_batches == state["consumed_batches"]
     restored._start()
     assert restored._base_version == state["base_version"]
-    # _start() observes the handed-driven policy version too, just like the source would.
-    driver._version = max(driver._version, driver._read_version())
-    assert restored._capacity() == driver._capacity()
+    assert restored._capacity() == capacity_at_snapshot
 
     _finish(driver, rollout)
     _finish(restored, restored_rollout)

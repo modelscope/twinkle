@@ -46,7 +46,7 @@ from twinkle.model.micro_batch import (
     select_batch,
 )
 from twinkle.model.optimizer_group import BaseOptimizerGroup, TrainStatus
-from twinkle.model.tasks import get_task_spec_obj
+from twinkle.model.tasks import HEAD_MODULE_NAMES, get_task_spec_obj
 from twinkle.model.transformers.moe import apply_expert_parallel
 from twinkle.model.transformers.strategy import AccelerateStrategy, DeepSpeedStrategy, NativeFSDPStrategy
 from twinkle.module.optimizer import (GaLoreConfig, MuonConfig, apply_param_groups_spec, create_galore_param_groups,
@@ -187,11 +187,22 @@ def _prepare_sampling_replay(
     return loss_mask, masked_labels, metadata
 
 
+def _post_head_logits_transform(model):
+    """Name of the config field that makes HF transform logits after ``lm_head``, or None."""
+    config = getattr(model, 'config', None)
+    for cfg in (config, getattr(config, 'text_config', None)):
+        for name in ('final_logit_softcapping', 'logits_scaling', 'logit_scale'):
+            value = getattr(cfg, name, None)
+            if value is not None and value != 1:
+                return name
+    return None
+
+
 def _fused_lm_head_context(model, loss_instance, labels, wants_logits):
     """``TransformersFusedCEPatch`` for a forward whose only logits consumer is a fused-linear loss.
 
     The patch (lm_head.forward -> identity, lm_head module stashed under ``outputs['lm_head']``)
-    is keyed on the active loss declaring ``fused_lm_head`` (Liger fused-linear CE / GRPO), never
+    is keyed on the active loss declaring ``fused_lm_head``, never
     on a task name: the data contract of such a forward is ``causal_lm``. A forward that must hand
     real logits to someone else -- the caller (``return_logits``, ``output_fields``), sampling
     replay -- runs unpatched and the loss falls back to materialised logits, so the caller never
@@ -199,6 +210,12 @@ def _fused_lm_head_context(model, loss_instance, labels, wants_logits):
     """
     if not getattr(loss_instance, 'fused_lm_head', False) or labels is None or wants_logits:
         return contextlib.nullcontext()
+    transform = _post_head_logits_transform(model)
+    if transform is not None:
+        raise ValueError(
+            f'{type(loss_instance).__name__} skips the output-head projection, but this model rescales or caps '
+            f'logits after the head (config.{transform}). The transform would run on hidden states and silently '
+            'corrupt the loss. Use a loss that consumes materialized logits (e.g. CrossEntropyLoss) instead.')
     from twinkle.patch import apply_context
     from twinkle.patch.transformers_fused_ce import TransformersFusedCEPatch
     return apply_context(model, TransformersFusedCEPatch())
@@ -977,7 +994,8 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         """
         loss_require_logits = getattr(loss_instance, 'require_logits', False) or 'logits' in output_fields
         loss_require_entropy = getattr(loss_instance, 'require_entropy', False) or 'entropies' in output_fields
-        loss_require_logps = getattr(loss_instance, 'require_logps', True) or 'logps' in output_fields
+        loss_require_logps = (
+            getattr(loss_instance, 'require_logps', True) or bool({'logps', 'entropies'}.intersection(output_fields)))
         loss_require_values = getattr(loss_instance, 'require_values', False) or 'values' in output_fields
         if get_task_spec(task).requires_logps and labels is not None and loss_require_logps:
             if replay is not None:
@@ -995,7 +1013,12 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                 masked_labels = labels.masked_fill(~loss_mask, 0)
                 logits = outputs['logits']
                 if temperature != 1.0:
-                    logits.div_(temperature)
+                    # Divide in place unless the raw logits outlive this block (a caller or the loss
+                    # reads them, or values are derived from them): a copy holds a second [B, T, V].
+                    if return_logits or loss_require_logits or loss_require_values:
+                        logits = logits / temperature
+                    else:
+                        logits.div_(temperature)
                 if loss_require_entropy:
                     outputs['logps'], outputs['entropies'] = selective_log_softmax(
                         logits, masked_labels, return_entropy=True, vocab_parallel=False)
@@ -1044,6 +1067,9 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             status.loss_reduction = getattr(loss_instance, 'reduction', 'mean')
         status.loss_value = outputs.get('aux_loss', 0)
         return_outputs = copy(outputs)
+        # The head is an internal loss input, not a model output or RPC payload.
+        if 'lm_head' in return_outputs:
+            del return_outputs['lm_head']
         if not return_logits and 'logits' not in (output_fields or ()):
             return_outputs['logits'] = None
         if recorded_routing is not None:
@@ -1309,7 +1335,8 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         # processes every forward with the wrong template.
         with get_task_spec_obj(task).transformers_context(unwrapped_model, template=optimizer_config.template), \
                 _fused_lm_head_context(unwrapped_model, loss_instance, labels,
-                                       return_logits or 'logits' in output_fields or enable_sampling_replay), \
+                                       return_logits or {'logits', 'logps', 'entropies', 'values'}.intersection(
+                                           output_fields) or enable_sampling_replay), \
                 _resolve_mm_graph_context(unwrapped_model, optimizer_config.template), \
                 self._mm_forward_context(optimizer_config), self._compute_precision_autocast():
             with self.sp_strategy.context() if self.sp_strategy is not None else contextlib.nullcontext():
@@ -1540,7 +1567,8 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             # selected, and the forward-only path resolves it from ``adapter_name`` just the same.
             with get_task_spec_obj(task).transformers_context(unwrapped_model, template=optimizer_config.template), \
                     _fused_lm_head_context(unwrapped_model, loss_instance, labels,
-                                           return_logits or 'logits' in output_fields or enable_sampling_replay), \
+                                           return_logits or {'logits', 'logps', 'entropies', 'values'}.intersection(
+                                               output_fields) or enable_sampling_replay), \
                     lora_ctx, self._mm_forward_context(optimizer_config), self._compute_precision_autocast():
                 with self.sp_strategy.context() if self.sp_strategy is not None else contextlib.nullcontext():
                     # In eval mode use_cache defaults to True, and Transformers skips detecting
@@ -2655,13 +2683,21 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         for name, param in model.named_parameters():
             if param.requires_grad and (pattern.search(name) or is_default):
                 params[name] = param
-        # The single-model attached readout head: heads live in the ``task_heads`` dict on
-        # the unwrapped model -- dict-held modules never show up in named_parameters, and
-        # the LoRA pattern would miss them anyway, so without this merge the head computed
-        # gradients the optimizer never updated. The multi-LoRA host is exempt: its heads
-        # ride pre-allocated slots and the MultiLora override merges them itself.
+        # The single-model attached readout head, resolved the way the readout does (head_for):
+        # the per-adapter ``task_heads`` dict first, the single mounted head as fallback. Dict-held
+        # modules never show up in named_parameters and the LoRA pattern would miss them anyway, so
+        # without this merge the head computed gradients the optimizer never updated. The fallback
+        # matters on swift.dev's local path: the family loader mounts the head on the model at build
+        # time and add_adapter_to_model is called without task=, so no dictionary ever exists and the
+        # single head is the one the forward reads. The multi-LoRA host is exempt: its heads ride
+        # pre-allocated slots and the MultiLora override merges them itself.
         if getattr(self, 'task_head_slots', None) is None:
-            head = (getattr(model, 'task_heads', None) or {}).get(adapter_name)
+            heads = getattr(model, 'task_heads', None)
+            if heads is not None:
+                head = heads.get(adapter_name)
+            else:
+                head = next((getattr(model, name) for name in HEAD_MODULE_NAMES
+                             if getattr(model, name, None) is not None), None)
             if head is not None:
                 for name, param in head.named_parameters():
                     if param.requires_grad:
@@ -3165,14 +3201,8 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
     def _load_rng_state(self, rng_path):
         try:
             rng_state = torch.load(rng_path, map_location='cpu', weights_only=True)
-        except Exception:
-            # Pre-hardening checkpoints stored numpy scalars/arrays, which the safe
-            # unpickler refuses. RNG state only affects run-to-run reproducibility, so
-            # the recovery is to drop it rather than fall back to unrestricted pickle.
-            raise ValueError(
-                f'{rng_path} is not loadable in weights-only mode (likely a pre-hardening checkpoint '
-                'carrying numpy rng objects). Delete the file and resume: only exact RNG replay is '
-                'lost, training correctness is unaffected.') from None
+        except Exception as error:
+            raise ValueError(f'Cannot load checkpoint RNG state {rng_path} in weights-only mode.') from error
         random.setstate(rng_state['python_rng_state'])
         np.random.set_state(rng_state['numpy_rng_state'])
         torch.set_rng_state(rng_state['torch_rng_state'])
@@ -3205,18 +3235,10 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             self._load_scaler_state(scaler_path, adapter_name=adapter_name)
         rank = dist.get_rank() if dist.is_initialized() else 0
         rng_path = os.path.join(checkpoint_dir, f'rng_state_rank_{rank}.pt')
-        if not os.path.exists(rng_path):
-            # A checkpoint written before RNG state became per rank carries one master-written file.
-            # Restoring it puts rank 0's stream on every rank, which is closer than no replay but not
-            # exact, so name the consequence instead of letting the resume look faithful.
-            legacy_path = os.path.join(checkpoint_dir, 'rng_state.pt')
-            if os.path.exists(legacy_path):
-                logger.warning(f'{legacy_path} is a single master-written RNG state; rank {rank} replays '
-                               'it instead of its own stream. A stochastic forward (lora_dropout, '
-                               'attention dropout) will not reproduce the source run bit for bit.')
-                rng_path = legacy_path
         if os.path.exists(rng_path):
             self._load_rng_state(rng_path)
+        else:
+            logger.warning('Missing RNG state for rank %s. Resuming with its current random stream.', rank)
         optimizer_config.cur_step = trainer_state['cur_step']
         optimizer_config.gradient_accumulation_steps = trainer_state['gradient_accumulation_steps']
 
@@ -3728,7 +3750,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                                     model.merge_adapter()
                                 names = []
                                 for name, tensor in model.state_dict().items():
-                                    if is_lora_key(name) or name in _tied_duplicates:
+                                    if is_lora_key(name) or is_trainable_tokens_key(name) or name in _tied_duplicates:
                                         continue
                                     tensor = _checkpoint_tensor(tensor)
                                     name = normalize_param_name(name, keep_base_layer=False)
@@ -3770,7 +3792,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                     def buckets():
                         names = []
                         for name, tensor in state_dict.items():
-                            if is_lora_key(name) or name in _tied_duplicates:
+                            if is_lora_key(name) or is_trainable_tokens_key(name) or name in _tied_duplicates:
                                 continue
                             tensor = _checkpoint_tensor(tensor)
                             name = normalize_param_name(name, keep_base_layer=False)

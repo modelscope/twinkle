@@ -7,7 +7,6 @@ both Tinker (/tinker/asample) and Twinkle (/twinkle/*) sampler endpoints.
 """
 from __future__ import annotations
 import asyncio
-import os
 from typing import Any
 
 from fastapi import FastAPI, Request
@@ -136,8 +135,6 @@ class SamplerManagement(LazyCleanupMixin, TaskQueueMixin):
             context = RuntimeContext.model_validate(context)
             from twinkle.infra._ray.ray_helper import RayHelper
             from twinkle.infra._ray.resource_manager import ResourceManager
-            os.environ['TWINKLE_RAY_NAMESPACE'] = context.namespace
-            os.environ['TWINKLE_RAY_REGISTRY_NAME'] = context.registry_name
             allocation_devices = kwargs.pop('allocation_devices')
             RayHelper.resource_manager = ResourceManager.from_allocation(self.device_group,
                                                                          kwargs.pop('placement_group'),
@@ -150,6 +147,11 @@ class SamplerManagement(LazyCleanupMixin, TaskQueueMixin):
         )
         self.sampler_type = sampler_type
         self.model_id = model_id
+        self.max_model_len = None
+        if sampler_type in ('vllm', 'vllm_async'):
+            limit = (engine_args or {}).get('max_model_len')
+            if isinstance(limit, int) and limit > 0:
+                self.max_model_len = limit
         # Deployed LoRA name->path mapping (SamplerArgs.adapters): /twinkle/sample* fall back
         # to it when the request carries no adapter_uri, which is the OpenAI-gateway shape --
         # clients pass only the adapter's public name as ``model``.

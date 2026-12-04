@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 from fastapi import FastAPI
 from starlette.requests import Request
@@ -67,6 +69,9 @@ class _SchedulingManagement:
         self.model_calls.append((inputs, adapter_name, kwargs))
         return {'loss': 1.0}
 
+    def checkpoint_io(self, op, *args, **kwargs):
+        return getattr(self, op)(*args, **kwargs)
+
     async def get(self, ref, *, fields=None):
         rows = self.rows[ref.ref_id]
         if fields is None:
@@ -79,7 +84,7 @@ class _SchedulingManagement:
         from twinkle.protocol.types.lifecycle import TaskEnvelope
         return TaskEnvelope(request_id='req-test', status='completed', result=result)
 
-    async def call_backend(self, fn, /, *args, admit=True, **kwargs):
+    async def call_backend(self, fn, /, *args, admit=True, fence_on_error=False, wait_on_cancel=False, **kwargs):
         return fn(*args, **kwargs)
 
 
@@ -305,7 +310,7 @@ async def test_forward_backward_binds_nested_dpo_ref_logps_without_coercion() ->
 async def test_save_forwards_backend_options_and_returns_public_path(
         monkeypatch, tmp_path, is_sampler, save_optimizer, full_mode):
     from pathlib import Path
-    from twinkle_server.checkpoint.twinkle import TwinkleCheckpointManager, TwinkleTrainingRunManager
+    from twinkle_server.checkpoint import CheckpointManager, TrainingRunManager
     from twinkle_server.model.app import ModelManagement
     import twinkle_server.model.twinkle_handlers as handlers
 
@@ -321,9 +326,9 @@ async def test_save_forwards_backend_options_and_returns_public_path(
             return str(path)
 
     monkeypatch.setattr('twinkle_server.checkpoint.training_run_manager.TWINKLE_DEFAULT_SAVE_DIR', str(tmp_path))
-    runs = TwinkleTrainingRunManager('token')
+    runs = TrainingRunManager('token')
     runs._write_info('training-a', {'base_model': 'test-model', 'is_lora': True})
-    manager = TwinkleCheckpointManager('token', runs)
+    manager = CheckpointManager('token', runs)
     monkeypatch.setattr(handlers, 'create_checkpoint_manager', lambda *args, **kwargs: manager)
     service = Management()
     service.train_mode = 'full' if full_mode else 'lora'
@@ -347,7 +352,7 @@ async def test_save_forwards_backend_options_and_returns_public_path(
 
 @pytest.mark.asyncio
 async def test_training_save_failure_does_not_publish_checkpoint(monkeypatch, tmp_path):
-    from twinkle_server.checkpoint.twinkle import TwinkleCheckpointManager, TwinkleTrainingRunManager
+    from twinkle_server.checkpoint import CheckpointManager, TrainingRunManager
     import twinkle_server.model.twinkle_handlers as handlers
 
     class Management(_SchedulingManagement):
@@ -355,9 +360,9 @@ async def test_training_save_failure_does_not_publish_checkpoint(monkeypatch, tm
             raise RuntimeError('backend save failed')
 
     monkeypatch.setattr('twinkle_server.checkpoint.training_run_manager.TWINKLE_DEFAULT_SAVE_DIR', str(tmp_path))
-    runs = TwinkleTrainingRunManager('token')
+    runs = TrainingRunManager('token')
     runs._write_info('training-a', {'base_model': 'test-model'})
-    manager = TwinkleCheckpointManager('token', runs)
+    manager = CheckpointManager('token', runs)
     before = runs._read_info('training-a')
     monkeypatch.setattr(handlers, 'create_checkpoint_manager', lambda *args, **kwargs: manager)
     service = Management()
@@ -375,22 +380,26 @@ async def test_training_save_failure_does_not_publish_checkpoint(monkeypatch, tm
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('operation', ['load', 'resume_from_checkpoint', 'upload_to_hub'])
+@pytest.mark.parametrize('operation', ['load', 'resume_from_checkpoint'])
 @pytest.mark.parametrize('local', [False, True], ids=['external', 'checkpoint-uri'])
 async def test_checkpoint_consumers_keep_backend_path_and_options(monkeypatch, tmp_path, operation, local):
     from unittest.mock import MagicMock
     import twinkle_server.model.twinkle_handlers as handlers
-    from twinkle_server.checkpoint.twinkle import TwinkleCheckpointManager, TwinkleTrainingRunManager
+    from twinkle_server.checkpoint import CheckpointManager, TrainingRunManager
 
     monkeypatch.setattr('twinkle_server.checkpoint.training_run_manager.TWINKLE_DEFAULT_SAVE_DIR', str(tmp_path))
-    manager = TwinkleCheckpointManager('token', TwinkleTrainingRunManager('token'))
-    path = manager.save('run', 'step') if local else 'org/model'
+    manager = CheckpointManager('token', TrainingRunManager('token'))
+
+    async def save(name, output_dir):
+        Path(output_dir, name).mkdir()
+
+    path = (await manager.save_training('run', 'step', save))[0] if local else 'org/model'
     directory = str(manager.get_ckpt_dir('run', 'weights/step')) if local else path
     monkeypatch.setattr(handlers, 'create_checkpoint_manager', lambda *args, **kwargs: manager)
     service = _SchedulingManagement()
     service.backend = 'transformers'
     service.model = MagicMock()
-    service.submit_background_and_peek = service.submit_and_peek
+    service.model.checkpoint_io.side_effect = lambda op, *args, **kw: getattr(service.model, op)(*args, **kw)
     app = FastAPI()
     _register_model_twinkle_routes(app, lambda: service)
     endpoint = next(r.endpoint for r in app.routes if getattr(r, 'path', '') == f'/twinkle/{operation}')
@@ -399,30 +408,19 @@ async def test_checkpoint_consumers_keep_backend_path_and_options(monkeypatch, t
 
     if operation == 'load':
         body = types.LoadRequest(adapter_name='adapter', name=path, load_optimizer=True, strict=False, training_id='training-a')
-    elif operation == 'resume_from_checkpoint':
+    else:
         body = types.ResumeFromCheckpointRequest(adapter_name='adapter', name=path, resume_only_model=True, training_id='training-a')
         service.model.resume_from_checkpoint.return_value = {'step': 7}
-    else:
-        body = types.UploadToHubRequest(checkpoint_dir=path, hub_model_id='org/output', hub_token='hub-token')
-        if not local:
-            # A hub model ID is accepted by load/resume; upload requires an owned local checkpoint.
-            with pytest.raises(ValueError, match='Path escapes the permitted directory'):
-                await endpoint(request, body, service)
-            service.model.upload_to_hub.assert_not_called()
-            return
     response = await endpoint(request, body, service)
 
     if operation == 'load':
         service.model.load.assert_called_once_with(
             name='step' if local else path, output_dir=manager.get_save_dir('run') if local else None,
             load_optimizer=True, adapter_name='training-a', token='token', strict=False)
-    elif operation == 'resume_from_checkpoint':
+    else:
         service.model.resume_from_checkpoint.assert_called_once_with(
             directory, resume_only_model=True, adapter_name='training-a')
         assert response.result == {'result': {'step': 7}}
-    else:
-        service.model.upload_to_hub.assert_called_once_with(
-            checkpoint_dir=directory, hub_model_id='org/output', hub_token='hub-token', async_upload=False)
 
 
 class _PreflightManagement(_SchedulingManagement):
@@ -557,19 +555,25 @@ async def test_forward_backward_skips_preflight_without_rl_inputs() -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize('is_sampler', [True, False], ids=['sampler', 'training'])
 async def test_hybrid_sampler_save_is_rejected_before_enqueue(monkeypatch, tmp_path, is_sampler):
-    from twinkle_server.checkpoint.twinkle import TwinkleCheckpointManager, TwinkleTrainingRunManager
+    from twinkle_server.checkpoint import CheckpointManager, TrainingRunManager
     from twinkle_server.exceptions import RequestRejectedError
     import twinkle_server.model.twinkle_handlers as handlers
 
     monkeypatch.setattr('twinkle_server.checkpoint.training_run_manager.TWINKLE_DEFAULT_SAVE_DIR', str(tmp_path))
-    runs = TwinkleTrainingRunManager('token')
+    runs = TrainingRunManager('token')
     runs._write_info('training-a', {'base_model': 'test-model', 'is_lora': True})
-    manager = TwinkleCheckpointManager('token', runs)
+    manager = CheckpointManager('token', runs)
     monkeypatch.setattr(handlers, 'create_checkpoint_manager', lambda *args, **kwargs: manager)
     service = _SchedulingManagement()
     service.train_mode = 'hybrid'
     saved = []
-    service.save = lambda name, output_dir, **kwargs: saved.append(name) or str(tmp_path / name)
+    def save(name, output_dir, **kwargs):
+        saved.append(name)
+        directory = Path(output_dir) / name
+        directory.mkdir()
+        return str(directory)
+
+    service.save = save
     app = FastAPI()
     _register_model_twinkle_routes(app, lambda: service)
     endpoint = next(r.endpoint for r in app.routes if getattr(r, 'path', '') == '/twinkle/save')

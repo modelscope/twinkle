@@ -1,42 +1,25 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Base file manager and abstract training-run manager.
-"""
+"""Token-scoped training run metadata."""
 from __future__ import annotations
 
 import json
 import os
 import tempfile
-from abc import ABC, abstractmethod
+from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any
 
 from twinkle import get_logger
+from twinkle.protocol.types.training import Cursor, TrainingRun, TrainingRunsResponse
 from twinkle.utils.parallel import FileLock, acquire_lock, release_lock
-from .paths import SAVE_DIR_POINTER_KEY, TWINKLE_DEFAULT_SAVE_DIR, _hash_token, _resolve_client_save_dir, ensure_inside
+from .paths import (SAVE_DIR_POINTER_KEY, TRAIN_RUN_INFO_FILENAME, TWINKLE_DEFAULT_SAVE_DIR, _hash_token,
+                    _resolve_client_save_dir, ensure_inside, validate_ownership)
 
 logger = get_logger()
 
 
-class BaseFileManager:
-    """Base file manager with common utilities."""
-
-    @staticmethod
-    def get_dir_size(path: Path) -> int:
-        """Calculate total size of files in a directory."""
-        total = 0
-        if path.exists():
-            for p in path.rglob('*'):
-                if p.is_file():
-                    total += p.stat().st_size
-        return total
-
-
-class BaseTrainingRunManager(BaseFileManager, ABC):
-    """Token-scoped run storage shared by both client protocols.
-
-    Concrete managers construct and parse protocol models. This class locates
-    runs (including custom save-dir pointers), writes JSON and paginates results.
-    """
+class TrainingRunManager:
+    """Read and write token-scoped run metadata."""
 
     def __init__(self, token: str):
         """
@@ -46,55 +29,6 @@ class BaseTrainingRunManager(BaseFileManager, ABC):
             token: User's authentication token for directory isolation
         """
         self.token = token
-
-    @property
-    @abstractmethod
-    def train_run_info_filename(self) -> str:
-        """Return the filename for training run metadata."""
-        pass
-
-    @abstractmethod
-    def _create_training_run(self, model_id: str, run_config: Any) -> dict[str, Any]:
-        """
-        Create training run data from model_id and run_config.
-
-        Args:
-            model_id: The model identifier
-            run_config: The run configuration
-
-        Returns:
-            Dictionary with training run data
-        """
-        pass
-
-    @abstractmethod
-    def _parse_training_run(self, data: dict[str, Any]) -> Any:
-        """
-        Parse training run data into the appropriate model.
-
-        Args:
-            data: Raw training run data
-
-        Returns:
-            TrainingRun model instance
-        """
-        pass
-
-    @abstractmethod
-    def _create_training_runs_response(self, runs: list[Any], limit: int, offset: int, total: int) -> Any:
-        """
-        Create a training runs response.
-
-        Args:
-            runs: List of training runs
-            limit: Page limit
-            offset: Page offset
-            total: Total count
-
-        Returns:
-            TrainingRunsResponse model instance
-        """
-        pass
 
     def _token_base_dir(self, save_dir: str | None = None) -> Path:
         if save_dir:
@@ -114,24 +48,9 @@ class BaseTrainingRunManager(BaseFileManager, ABC):
             return {}
 
     def _read_save_dir_pointer(self, model_id: str) -> dict[str, Any] | None:
-        data = self._read_json_file(self._default_model_dir(model_id) / self.train_run_info_filename)
+        data = self._read_json_file(self._default_model_dir(model_id) / TRAIN_RUN_INFO_FILENAME)
         if data.get(SAVE_DIR_POINTER_KEY):
             return data
-        return None
-
-    @staticmethod
-    def _extract_save_dir(run_config: Any) -> str | None:
-        save_dir = getattr(run_config, 'save_dir', None)
-        if save_dir:
-            return save_dir
-        model_extra = getattr(run_config, 'model_extra', None)
-        if isinstance(model_extra, dict):
-            save_dir = model_extra.get('save_dir')
-            if save_dir:
-                return save_dir
-        user_metadata = getattr(run_config, 'user_metadata', None)
-        if isinstance(user_metadata, dict):
-            return user_metadata.get('save_dir')
         return None
 
     def get_base_dir(self) -> Path:
@@ -178,17 +97,7 @@ class BaseTrainingRunManager(BaseFileManager, ABC):
         Returns:
             Dictionary with metadata or empty dict if not found
         """
-        metadata_path = self.get_model_dir(model_id) / self.train_run_info_filename
-        if not metadata_path.exists():
-            return {}
-        data = self._read_json_file(metadata_path)
-        if data.get(SAVE_DIR_POINTER_KEY):
-            save_dir = data.get('save_dir')
-            if not save_dir:
-                return {}
-            target_path = self.get_model_dir(model_id, save_dir=save_dir) / self.train_run_info_filename
-            return self._read_json_file(target_path)
-        return data
+        return self._read_json_file(self.get_model_dir(model_id) / TRAIN_RUN_INFO_FILENAME)
 
     def _write_info(self, model_id: str, data: dict[str, Any]):
         """
@@ -201,13 +110,13 @@ class BaseTrainingRunManager(BaseFileManager, ABC):
         save_dir = data.get('save_dir')
         model_dir = self.get_model_dir(model_id, save_dir=save_dir)
         model_dir.mkdir(parents=True, exist_ok=True)
-        metadata_path = model_dir / self.train_run_info_filename
+        metadata_path = model_dir / TRAIN_RUN_INFO_FILENAME
         self._write_json_atomic(metadata_path, data)
         if save_dir:
             pointer_dir = self._default_model_dir(model_id)
             if pointer_dir.resolve() != model_dir.resolve():
                 pointer_dir.mkdir(parents=True, exist_ok=True)
-                pointer_path = pointer_dir / self.train_run_info_filename
+                pointer_path = pointer_dir / TRAIN_RUN_INFO_FILENAME
                 pointer_data = {
                     SAVE_DIR_POINTER_KEY: True,
                     'training_run_id': model_id,
@@ -239,13 +148,24 @@ class BaseTrainingRunManager(BaseFileManager, ABC):
             model_id: Unique identifier for the model
             run_config: Configuration for the training run
         """
-        new_data = self._create_training_run(model_id, run_config)
-        save_dir = self._extract_save_dir(run_config)
+        lora = run_config.lora_config
+        new_data = TrainingRun(
+            training_run_id=model_id,
+            model_owner=self.token,
+            base_model=run_config.base_model,
+            user_metadata=run_config.user_metadata,
+            is_lora=lora is not None,
+            lora_rank=lora.rank if lora else None,
+            last_request_time=datetime.now(),
+        ).model_dump(mode='json')
+        if lora:
+            new_data.update(train_unembed=lora.train_unembed, train_mlp=lora.train_mlp, train_attn=lora.train_attn)
+        save_dir = getattr(run_config, 'save_dir', None)
         if save_dir:
             new_data['save_dir'] = _resolve_client_save_dir(save_dir).as_posix()
         self._write_info(model_id, new_data)
 
-    def get(self, model_id: str) -> Any | None:
+    def get(self, model_id: str) -> TrainingRun | None:
         """
         Get training run metadata.
 
@@ -258,35 +178,28 @@ class BaseTrainingRunManager(BaseFileManager, ABC):
         data = self._read_info(model_id)
         if not data:
             return None
-        return self._parse_training_run(data)
+        return TrainingRun.model_validate(data)
 
-    def update(self, model_id: str, updates: dict[str, Any]):
-        """Merge fields and atomically replace the run metadata.
+    def get_with_permission(self, model_id: str) -> TrainingRun | None:
+        run = self.get(model_id)
+        return run if run and validate_ownership(self.token, run.model_owner) else None
 
-        Ordinary updates keep the existing save-dir pointer; relocation delegates
-        to _write_info to update both the destination and pointer. The read-modify-write
-        runs under a per-model file lock: a concurrent delete's pointer refresh racing a
-        save's submission would otherwise lose one side's write.
-        """
+    def set_last_checkpoint(self, model_id: str, checkpoint: dict | None, *, is_sampler: bool) -> None:
+        """Commit one checkpoint pointer without rewriting the run's storage location."""
         model_dir = self.get_model_dir(model_id)
         lock = FileLock(str(model_dir / '.run.lock'))
         acquire_lock(lock, blocking=True)
         try:
-            info = self._read_info(model_id)
+            path = model_dir / TRAIN_RUN_INFO_FILENAME
+            info = self._read_json_file(path)
             if info:
-                save_dir = info.get('save_dir')
-                info.update(updates)
-                if info.get('save_dir') == save_dir:
-                    # Ordinary updates commit only the run-info file. Its existing
-                    # save-dir pointer is neither changed nor rewritten afterwards.
-                    path = model_dir / self.train_run_info_filename
-                    self._write_json_atomic(path, info)
-                else:
-                    self._write_info(model_id, info)
+                field = 'last_sampler_checkpoint' if is_sampler else 'last_checkpoint'
+                info[field] = checkpoint
+                self._write_json_atomic(path, info)
         finally:
             release_lock(lock)
 
-    def list_runs(self, limit: int = 20, offset: int = 0) -> Any:
+    def list_runs(self, limit: int = 20, offset: int = 0) -> TrainingRunsResponse:
         """
         List training runs for the current user.
 
@@ -301,10 +214,10 @@ class BaseTrainingRunManager(BaseFileManager, ABC):
         candidates = []
         if base_dir.exists():
             for d in base_dir.iterdir():
-                if d.is_dir() and (d / self.train_run_info_filename).exists():
+                if d.is_dir() and (d / TRAIN_RUN_INFO_FILENAME).exists():
                     candidates.append(d)
 
-        candidates.sort(key=lambda d: (d / self.train_run_info_filename).stat().st_mtime, reverse=True)
+        candidates.sort(key=lambda d: (d / TRAIN_RUN_INFO_FILENAME).stat().st_mtime, reverse=True)
 
         # All runs in the token directory belong to this user
         runs = []
@@ -316,4 +229,5 @@ class BaseTrainingRunManager(BaseFileManager, ABC):
         total = len(runs)
         selected = runs[offset:offset + limit]
 
-        return self._create_training_runs_response(selected, limit, offset, total)
+        return TrainingRunsResponse(
+            training_runs=selected, cursor=Cursor(limit=limit, offset=offset, total_count=total))

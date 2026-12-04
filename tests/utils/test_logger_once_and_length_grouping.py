@@ -32,6 +32,18 @@ class TestLogOnce:
         info_once(logger, message)
         assert calls == [message]
 
+    def test_once_helpers_forward_the_printf_args(self, monkeypatch):
+        """``info_once(logger, "x %s", value)`` must log the formatted text: the once-set is keyed on the
+        unformatted template (so the message logs exactly once whatever the args), and the args still
+        reach the underlying call. Reverse: drop ``*args`` from the forwarded call -> the raw ``%s`` stays."""
+        seen = []
+        monkeypatch.setattr(get_logger(), 'info', lambda msg, *args, **kwargs: seen.append(msg % args if args else msg),
+                            raising=False)
+        template = f'unique-printf-{uuid.uuid4()} value=%s'
+        info_once(get_logger(), template, 7)
+        info_once(get_logger(), template, 8)
+        assert seen == [template.replace('value=%s', 'value=7')]
+
     def test_distinct_messages_both_pass(self, monkeypatch):
         logger, calls = self._logger_with_counter(monkeypatch, 'warning')
         first = f'unique-a-{uuid.uuid4()}'

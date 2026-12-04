@@ -104,18 +104,6 @@ class _MegatronTinkerCompatMixin(TwinkleCompatModelBase):
         metric = super().calculate_metric(is_training, **kwargs)
         return clean_metrics(metric)
 
-    @remote_function(dispatch='all', sync=True, timeout=3600)
-    def tinker_load(self, *, checkpoint_name: str, output_dir: str | None = None, **kwargs):
-        """Load a checkpoint from an already-resolved location.
-
-        Path resolution (token isolation, twinkle-vs-external path shapes) belongs to the
-        handler layer: it is a server storage policy, and this class runs inside a Ray
-        actor as a compute backend.
-        """
-        if output_dir is not None:
-            return super().load(name=checkpoint_name, output_dir=output_dir, **kwargs)
-        return super().load(name=checkpoint_name, **kwargs)
-
     # ------------------------------------------------------------------
     # Twinkle-native methods (InputFeature/Trajectory-based I/O)
     # ------------------------------------------------------------------
@@ -148,7 +136,6 @@ class _MegatronTinkerCompatMixin(TwinkleCompatModelBase):
 @remote_class(execute='all')
 class TwinkleCompatMegatronModel(_MegatronTinkerCompatMixin, MultiLoraMegatronModel):
     """Compatibility wrapper around MultiLoraMegatronModel for Twinkle/Tinker."""
-
 
 @remote_class(execute='all')
 class TwinkleCompatFullMegatronModel(_MegatronTinkerCompatMixin, MegatronModel):

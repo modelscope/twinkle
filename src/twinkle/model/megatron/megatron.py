@@ -2730,17 +2730,46 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
     # send_weights / prepare_ema_sender / receive_weights_ema are inherited from
     # CheckpointEngineMixin (transport protocol); the weight-source hooks below feed them.
 
+    @contextmanager
+    def _adapters_merged_in_place(self):
+        """Fold every chunk's LoRA into its base weights for the duration of the block, then undo it.
+
+        The merged base parameter is what a bare reference holds, so a PEFT policy's stream skips the
+        adapter tensors and spells the base weights the bare way (same rule as the transformers
+        backend's paired EMA).
+        """
+        models = self.strategy.unwrap_model(self.model)
+        for _model in models:
+            if isinstance(_model, PeftModel):
+                _model.merge_adapter()
+        try:
+            yield models
+        finally:
+            for _model in models:
+                if isinstance(_model, PeftModel):
+                    _model.unmerge_adapter()
+
     def _get_local_weight_generator(self):
         """Yield (name, local_param_data) for this rank's Megatron shard.
 
         Iterates each model chunk's named_parameters directly — no HF conversion,
         no TP allgather.  Names are prefixed with ``chunk{i}.`` to disambiguate VPP
-        chunks.  The paired reference (same parallel_spec) uses identical naming.
+        chunks.  The paired reference (same parallel_spec) uses identical naming. A PEFT chunk is
+        read with its adapter merged and spelled like the bare reference.
         """
-        models = self.strategy.unwrap_model(self.model)
-        for chunk_idx, chunk in enumerate(models):
-            for name, param in chunk.named_parameters():
-                yield f'chunk{chunk_idx}.{name}', param.data
+        with self._adapters_merged_in_place() as models:
+            for chunk_idx, chunk in enumerate(models):
+                merged = isinstance(chunk, PeftModel)
+                for name, param in chunk.named_parameters():
+                    if merged:
+                        if is_lora_key(name):
+                            continue
+                        name = normalize_param_name(name, keep_base_layer=False)
+                    yield f'chunk{chunk_idx}.{name}', param.data
+
+    def _get_local_ema_source_state(self):
+        """The in-process EMA source: the merged, bare-spelled local shards (see the generator above)."""
+        return dict(self._get_local_weight_generator())
 
     def _get_local_state_dict(self):
         """Return {name: param_data} for this rank's local Megatron shard."""
