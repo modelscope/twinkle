@@ -19,13 +19,13 @@ import time
 import uuid
 from collections.abc import Awaitable, Iterator
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, nullcontext
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Protocol
 
 from twinkle import get_logger
 from twinkle.hub import HubOperation
-from twinkle.protocol.types import ResolvedLoadPath
 from twinkle.protocol.types.training import Checkpoint, CheckpointsListResponse, ParsedCheckpointTwinklePath
 from twinkle.utils.parallel import FileLock, acquire_lock, release_lock
 from twinkle.utils.storage import is_remote_url
@@ -117,6 +117,18 @@ async def hold_checkpoint_for_read(checkpoint_dir: str | Path, *, physical_path:
         return
     async with _hold_checkpoint_read_lock(path.parent):
         yield await asyncio.to_thread(source.resolve, strict=True)
+
+
+@dataclass(frozen=True)
+class _ResolvedLoadPath:
+    checkpoint_name: str
+    checkpoint_dir: str | None = None
+
+    @property
+    def managed_directory(self) -> str | None:
+        if self.checkpoint_dir is None:
+            return None
+        return str(Path(self.checkpoint_dir) / self.checkpoint_name)
 
 
 class _CheckpointWeightSaver(Protocol):
@@ -525,15 +537,17 @@ class CheckpointManager:
 
     def get_weights_info(self, checkpoint_path: str) -> dict[str, Any] | None:
         """Read local or Hub checkpoint metadata; unavailable weights return None."""
+        if is_remote_url(checkpoint_path):
+            return None
+        if not checkpoint_path.startswith(self.path_prefix):
+            return self._get_weights_info_from_hub(checkpoint_path)
+        parsed = self.parse_path(checkpoint_path)
+        if parsed is None:
+            return None
         try:
-            resolved = self.resolve_load_path(checkpoint_path, validate_exists=False)
+            ckpt_data = self._read_ckpt_info(parsed.training_run_id, parsed.checkpoint_id)
         except ValueError:
             return None
-
-        if not resolved.is_twinkle_path:
-            return self._get_weights_info_from_hub(checkpoint_path)
-
-        ckpt_data = self._read_ckpt_info(resolved.training_run_id, resolved.checkpoint_id)
         if not ckpt_data or not ckpt_data.get('base_model'):
             return None
         return ckpt_data
@@ -617,26 +631,15 @@ class CheckpointManager:
                 raise RequestRejectedError(f'Checkpoint directory does not exist for {adapter_uri}') from error
             yield str(resolved), True
 
-    def resolve_load_path(self, path: str, validate_exists: bool = True) -> ResolvedLoadPath:
-        """Resolve a service URI to the parent/name arguments expected by model.load.
-
-        External paths and Hub IDs pass through as the name, with no parent directory.
-        By default, require metadata in the caller's token-scoped run directory and
-        an existing parent. ``validate_exists=False`` skips those existence checks.
-        Malformed service URIs and unavailable checkpoints raise ValueError.
-        """
+    def resolve_load_path(self, path: str) -> _ResolvedLoadPath:
+        """Resolve a managed URI to its verified directory or pass an external model name through."""
         if not path.startswith(self.path_prefix):
             if is_remote_url(path):
                 raise ValueError(
                     f'object-store checkpoint paths are not supported server-side: {path}. '
                     'The server stores checkpoints on local disk and hands out twinkle:// URIs; '
                     'load from oss:// / s3:// in a local/ray run instead.')
-            return ResolvedLoadPath(
-                checkpoint_name=path,
-                checkpoint_dir=None,
-                is_twinkle_path=False,
-                training_run_id=None,
-                checkpoint_id=None)
+            return _ResolvedLoadPath(path)
 
         parsed = self.parse_path(path)
         if not parsed:
@@ -645,21 +648,14 @@ class CheckpointManager:
         training_run_id = parsed.training_run_id
         checkpoint_id = parsed.checkpoint_id
         checkpoint_name = checkpoint_id.split('/')[-1]
-        if validate_exists:
-            checkpoint = self.get(training_run_id, checkpoint_id)
-            if not checkpoint:
-                raise ValueError(f'Checkpoint not found or access denied: {path}')
+        if not self.get(training_run_id, checkpoint_id):
+            raise ValueError(f'Checkpoint not found or access denied: {path}')
 
         checkpoint_dir = self.get_ckpt_dir(training_run_id, checkpoint_id).parent
-        if validate_exists and not checkpoint_dir.exists():
+        if not checkpoint_dir.exists():
             raise ValueError(f'Checkpoint directory not found: {checkpoint_dir}')
 
-        return ResolvedLoadPath(
-            checkpoint_name=checkpoint_name,
-            checkpoint_dir=checkpoint_dir.as_posix(),
-            is_twinkle_path=True,
-            training_run_id=training_run_id,
-            checkpoint_id=checkpoint_id)
+        return _ResolvedLoadPath(checkpoint_name, checkpoint_dir.as_posix())
 
     def resolve_checkpoint_dir(self, path: str) -> str:
         """Resolve a full directory for resume/upload; preserve external paths.

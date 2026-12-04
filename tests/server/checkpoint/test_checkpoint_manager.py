@@ -521,8 +521,21 @@ async def test_load_and_resume_use_public_directory_while_sampler_cache_uses_ver
 def test_external_load_paths_are_preserved(manager, path):
     load = manager.resolve_load_path(path)
     assert load.checkpoint_name == path and load.checkpoint_dir is None
-    assert not load.is_twinkle_path
+    assert load.managed_directory is None
     assert manager.resolve_checkpoint_dir(path) == path
+
+
+def test_weights_metadata_routes_only_external_models_to_hub(manager, monkeypatch):
+    from unittest.mock import Mock
+
+    hub = Mock(return_value={'base_model': 'test-model'})
+    monkeypatch.setattr(manager, '_get_weights_info_from_hub', hub)
+    for path in ('twinkle://malformed', 'twinkle://missing/weights/step', 's3://bucket/step', 'oss://bucket/step'):
+        assert manager.get_weights_info(path) is None
+        with pytest.raises(ValueError):
+            manager.resolve_load_path(path)
+    assert manager.get_weights_info('org/model') == hub.return_value
+    hub.assert_called_once_with('org/model')
 
 
 @pytest.mark.asyncio

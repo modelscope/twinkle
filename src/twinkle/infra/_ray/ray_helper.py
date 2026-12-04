@@ -684,15 +684,6 @@ class RayHelper:
         return ip, port
 
     @staticmethod
-    def do_get_and_collect_func(collect_func: Callable,
-                                method: Union[str, Callable],
-                                futures,
-                                device_mesh,
-                                timeout=None):
-        """Return the Future-protocol handle over one dispatched call's refs."""
-        return LazyCollect(futures, method, collect_func, device_mesh, timeout=timeout)
-
-    @staticmethod
     def _is_handle(value) -> bool:
         ray = sys.modules.get('ray')
         return isinstance(value, LazyCollect) or (ray is not None and isinstance(value, ray.ObjectRef))

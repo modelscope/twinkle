@@ -971,7 +971,7 @@ def remote_function(dispatch: Union[Literal['slice', 'all', 'slice_dp'], Callabl
 
         def _call_replicas(self, args, kwargs):
             """Caller side of a ray handle: pick replicas, send, and collect (or hand back the handle)."""
-            from ._ray import RayHelper
+            from ._ray.ray_helper import LazyCollect, RayHelper
             infra = _infra()
             _rgt = timeout if timeout is not None else getattr(self, '_ray_get_timeout', None)
             pool = getattr(type(self), '_twinkle_pool', False)
@@ -1028,7 +1028,7 @@ def remote_function(dispatch: Union[Literal['slice', 'all', 'slice_dp'], Callabl
             _method_name = (_WORKER_ASYNC_PREFIX + func.__name__) if offload_blocking else func.__name__
             result = execute_method(_method_name, _workers_and_args)
             # This is a result future, call it to get the actual result
-            result_func = RayHelper.do_get_and_collect_func(_collect_func, collect, result, _mesh, timeout=_rgt)
+            result_func = LazyCollect(result, collect, _collect_func, _mesh, timeout=_rgt)
             if func.__name__ == '__iter__':
                 # The replica's __iter__ stores the iterator on itself and __next__ reads it back
                 # there, so the two calls are ordered by state rather than by argument. Waiting here
