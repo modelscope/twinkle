@@ -27,10 +27,11 @@ RUN --mount=type=cache,id=twinkle-cu130-py312-pip,target=/var/cache/twinkle-pip 
     -e . -e ./twinkle_cs/server -e ./twinkle_cs/client
 
 # Train and sample in the image's Python environment. Install Transformers last
-# for the shared version override. The default mirror lacks the 5.26.0 wheel.
+# for the shared version override, using a mirror with the 5.26.0 wheel.
+ARG TRANSFORMERS_PIP_INDEX_URL=https://mirrors.huaweicloud.com/repository/pypi/simple/
 RUN --mount=type=cache,id=twinkle-cu130-py312-pip,target=/var/cache/twinkle-pip \
-    python -m pip install --index-url https://pypi.org/simple \
-        --cache-dir /var/cache/twinkle-pip --retries 5 --timeout 30 \
+    python -m pip install --index-url "$TRANSFORMERS_PIP_INDEX_URL" \
+        --cache-dir /var/cache/twinkle-pip --retries 5 --timeout 30 --progress-bar raw \
         "transformers==5.26.0" "huggingface-hub==2.4.0" && \
     python -c 'from transformers import Qwen4MoeConfig; print(Qwen4MoeConfig.model_type)'
 COPY cookbook/ ./cookbook/

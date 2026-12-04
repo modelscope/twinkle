@@ -40,7 +40,7 @@ GPU C 的动态池包含 Gemma 4 E2B、E4B 和 12B Unified 的 BF16 LoRA 训练�
 
 ## Spectrum GPU 成组验收
 
-GPU 镜像基于 ModelScope 1.40.3，训练和采样共用一个 Python 环境，固定 vLLM 0.33.0 和 Transformers 5.26.0。大部分依赖走配置的镜像站，最后从官方 PyPI 安装 Transformers 5.26.0 和它要求的 Hugging Face Hub 2.4.0。构建脚本会打印 `pip check` 的输出，允许这组版本触发的 vLLM、Swift 和 Datasets 三条已知上限冲突，以及基础镜像已有的 Gradio 和 Decord 例外。其余依赖问题会阻止发布。
+GPU 镜像基于 ModelScope 1.40.3，训练和采样共用一个 Python 环境，固定 vLLM 0.33.0 和 Transformers 5.26.0。构建脚本会打印 `pip check` 的输出，允许这组版本触发的 vLLM、Swift 和 Datasets 三条已知上限冲突，以及基础镜像已有的 Gradio 和 Decord 例外。其余依赖问题会阻止发布。
 
 ```bash
 bash cookbook/client/server/megatron/deployment/build-and-push-gpu-image.sh
@@ -54,7 +54,7 @@ bash cookbook/client/server/megatron/deployment/build-and-push-gpu-image.sh
 
 Qwen4 训练进程使用 Transformers 5.26、固定版本的 mcore-bridge 和 FLA 0.5.2。35B sampler 使用官方 vLLM 包及模型自带的分词器。两者读同一份 Qwen4 权重，验收覆盖纯文本 BF16 采样和 LoRA rollout。
 
-GPU 镜像用阿里云公网 HTTPS PyPI 镜像下载依赖。同一构建机上的 BuildKit 会复用已下载的包和构建出来的 wheel。构建环境需要切换源时，给脚本设置 `PIP_INDEX_URL`。基础镜像中的 Ray 满足 Twinkle 要求时直接复用。三台 GPU 使用同一个镜像，Ray Client 诊断环境使用脚本打印的 Ray 版本。
+基础依赖默认用阿里云 PyPI 镜像，可以通过 `PIP_INDEX_URL` 切换。Transformers 5.26.0 和 Hugging Face Hub 2.4.0 默认从华为云 PyPI 镜像下载，构建日志会显示已下载字节数。可设置 `TRANSFORMERS_PIP_INDEX_URL` 切换这一层的源，例如 `https://pypi.org/simple`。同一构建机上的 BuildKit 会复用已下载的包和构建出来的 wheel。基础镜像中的 Ray 满足 Twinkle 要求时直接复用。三台 GPU 使用同一个镜像，Ray Client 诊断环境使用脚本打印的 Ray 版本。
 
 1. GPU 镜像构建一次。为三实例成组部署创建一个 GPU Runtime，三个实例使用同一个已验收镜像 digest。每台都有 Qwen4 的 Megatron 训练环境和官方 vLLM 包。运行命令填 `exec /usr/local/bin/twinkle-runtime spectrum-group`，平台端口填 `9000`，探针填 `/healthz`。只将此探针交给平台。把 Serve `8000`、Ray 和 OTLP 留在授权的内网。
 2. 创建一个成组部署，基数选 3，组数填 1。扩展配置开启 `{"cache_volume":{"enabled":true,"scope":"application"}}`。[GPU 私有配置模板](gpu-group.runtime.env.example) 中的变量可以填到部署环境变量，也可以放在应用卷的 `runtime-config/twinkle-gpu.env`。Redis URL 和 Grafana 必须指向同一个 Redis 和 key prefix，Grafana 使用独立的快照只读账户。验双机时同时把基数和 `TWINKLE_EXPECTED_RAY_NODES` 改为 2。

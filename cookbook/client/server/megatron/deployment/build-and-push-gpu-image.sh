@@ -16,6 +16,9 @@ build_args=(--platform linux/amd64 --progress=plain)
 if [[ -n "${PIP_INDEX_URL:-}" ]]; then
     build_args+=(--build-arg "PIP_INDEX_URL=$PIP_INDEX_URL")
 fi
+if [[ -n "${TRANSFORMERS_PIP_INDEX_URL:-}" ]]; then
+    build_args+=(--build-arg "TRANSFORMERS_PIP_INDEX_URL=$TRANSFORMERS_PIP_INDEX_URL")
+fi
 
 sudo -v
 sudo docker login "$registry"
