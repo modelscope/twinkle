@@ -278,14 +278,17 @@ class NativeFSDPStrategy(TransformerStrategyBase):
     def needs_wrapped_optimizer_state(self) -> bool:
         return self.device_mesh is not None
 
-    def save_optimizer_checkpoint(self, model, optimizer, output_path: str, *, param_name_mapping=None):
+    def save_optimizer_checkpoint(self, model, optimizer, output_path: str, *, param_name_mapping=None,
+                                  param_state_transform=None):
         import torch
 
-        from twinkle.model.state_dict_utils import remap_optimizer_state_names
+        from twinkle.model.state_dict_utils import remap_optimizer_state_names, transform_optimizer_state_tensors
         if not self.needs_wrapped_optimizer_state():
             if Platform.is_master():
                 optim_state = optimizer.state_dict()
                 remap_optimizer_state_names(optim_state, param_name_mapping or {})
+            if param_state_transform is not None:
+                transform_optimizer_state_tensors(optim_state, param_state_transform)
                 torch.save(optim_state, output_path)
             return
 
@@ -304,15 +307,18 @@ class NativeFSDPStrategy(TransformerStrategyBase):
             remap_optimizer_state_names(optim_state, param_name_mapping or {})
             torch.save(optim_state, output_path)
 
-    def load_optimizer_checkpoint(self, model, optimizer, input_path: str, *, param_name_mapping=None):
+    def load_optimizer_checkpoint(self, model, optimizer, input_path: str, *, param_name_mapping=None,
+                                  param_state_transform=None):
         import torch
 
-        from twinkle.model.state_dict_utils import remap_optimizer_state_names
+        from twinkle.model.state_dict_utils import remap_optimizer_state_names, transform_optimizer_state_tensors
         if not self.needs_wrapped_optimizer_state():
             # weights_only=True: optimizer state is tensors + plain containers (verified), so a
             # hostile checkpoint's pickle payload never reaches an unrestricted unpickler.
             optim_state = torch.load(input_path, map_location='cpu', weights_only=True)
             remap_optimizer_state_names(optim_state, param_name_mapping or {})
+        if param_state_transform is not None:
+            transform_optimizer_state_tensors(optim_state, param_state_transform)
             optimizer.load_state_dict(optim_state)
             return
 
@@ -323,6 +329,8 @@ class NativeFSDPStrategy(TransformerStrategyBase):
         if Platform.is_master():
             optim_state = torch.load(input_path, map_location='cpu', weights_only=True)
             remap_optimizer_state_names(optim_state, param_name_mapping or {})
+        if param_state_transform is not None:
+            transform_optimizer_state_tensors(optim_state, param_state_transform)
             empty_states = {name for name, value in optim_state['state'].items() if not value}
         if dist.is_initialized():
             payload = [empty_states]

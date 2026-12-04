@@ -32,7 +32,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from contextlib import contextmanager, nullcontext
 import os
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, Optional
 
 from twinkle.utils import get_logger
 
@@ -180,15 +180,20 @@ class TransformerStrategyBase(ABC):
         ...
 
     @abstractmethod
-    def save_optimizer_checkpoint(self, model, optimizer, output_path: str, *,
-                                  param_name_mapping: Optional[Dict[str, str]] = None) -> None:
-        """Persist optimizer state under ``output_path``."""
+    def save_optimizer_checkpoint(self, model, optimizer, output_path: str, *, param_name_mapping: Optional[Dict[str, str]] = None,
+                                  param_state_transform: Optional[Callable[[str, Any], Any]] = None) -> None:
+        """Persist optimizer state under ``output_path``.
+
+        ``param_state_transform(name, tensor)`` receives every per-parameter state entry at
+        checkpoint time and returns the tensor to store, for parameters whose live shape
+        differs from their checkpoint shape."""
         ...
 
     @abstractmethod
-    def load_optimizer_checkpoint(self, model, optimizer, input_path: str, *,
-                                  param_name_mapping: Optional[Dict[str, str]] = None) -> None:
-        """Restore optimizer state from ``input_path``."""
+    def load_optimizer_checkpoint(self, model, optimizer, input_path: str, *, param_name_mapping: Optional[Dict[str, str]] = None,
+                                  param_state_transform: Optional[Callable[[str, Any], Any]] = None) -> None:
+        """Restore optimizer state from ``input_path`` (same ``param_state_transform`` contract, applied
+        to the checkpoint entries before they reach the optimizer)."""
         ...
 
     # ── layer 2: required, with a universal default ────────────────────────

@@ -863,6 +863,7 @@ class DeepSpeedStrategy(TransformerStrategyBase):
         output_path: str,
         *,
         param_name_mapping=None,
+        param_state_transform=None,
     ) -> None:
         """Save optimizer state via DeepSpeed engine checkpoint.
 
@@ -873,8 +874,9 @@ class DeepSpeedStrategy(TransformerStrategyBase):
         """
         # Engine checkpoints round-trip optimizer state under DeepSpeed's internal
         # parameter names, so a caller-side renaming map has no meaning here.
-        if param_name_mapping:
-            raise ValueError('DeepSpeed engine checkpoints do not support param_name_mapping.')
+        if param_name_mapping or param_state_transform is not None:
+            raise ValueError(
+                'DeepSpeed engine checkpoints do not support param_name_mapping or param_state_transform.')
         engine = _resolve_engine(model)
         save_dir = os.path.dirname(output_path)
         engine.save_checkpoint(save_dir)
@@ -1066,13 +1068,15 @@ class DeepSpeedStrategy(TransformerStrategyBase):
         input_path: str,
         *,
         param_name_mapping=None,
+        param_state_transform=None,
     ) -> None:
         """Load optimizer state from a DeepSpeed engine checkpoint."""
         from twinkle.utils import get_logger
 
         logger = get_logger()
-        if param_name_mapping:
-            raise ValueError('DeepSpeed engine checkpoints do not support param_name_mapping.')
+        if param_name_mapping or param_state_transform is not None:
+            raise ValueError(
+                'DeepSpeed engine checkpoints do not support param_name_mapping or param_state_transform.')
         engine = _resolve_engine(model)
         load_dir = os.path.dirname(input_path)
         try:

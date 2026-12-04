@@ -310,34 +310,67 @@ class MultiLora:
             torch_util.copy_tensor_(parameter, value)
 
     @staticmethod
-    def _slice_rank_tensor(name: str, tensor, rank: int):
+    def _rank_dim(name: str, ndim: int) -> Optional[int]:
+        """The axis a LoRA tensor keeps its rank on: A matrices along the first axis and B
+        matrices along the last (embeddings the other way round); None for any other tensor.
+        Expert-parallel target-parameter slots lead with the expert axis, so their rank axis
+        moves one to the right."""
+        if 'embedding_A' in name:
+            return 1
+        if 'embedding_B' in name:
+            return 0
+        if '_A' in name:
+            return 0 if ndim == 2 else 1
+        if '_B' in name:
+            return 1 if ndim == 2 else ndim - 1
+        return None
+
+    @classmethod
+    def _slice_rank_tensor(cls, name: str, tensor, rank: int):
         if tensor is None:
             return None
-        if 'embedding_A' in name:
-            return tensor[:, :rank]
-        if 'embedding_B' in name:
-            return tensor[:rank, :]
-        if '_A' in name:
-            return tensor[:rank, :]
-        if '_B' in name:
-            return tensor[:, :rank]
-        return tensor
+        dim = cls._rank_dim(name, tensor.ndim)
+        if dim is None:
+            return tensor
+        index = [slice(None)] * tensor.ndim
+        index[dim] = slice(0, rank)
+        return tensor[tuple(index)]
 
-    @staticmethod
-    def _copy_rank_tensor(name: str, target, value):
+    @classmethod
+    def _copy_rank_tensor(cls, name: str, target, value):
         if target is None or value is None:
             return None
-        if 'embedding_A' in name:
-            target[:, :value.shape[1]].copy_(value)
-        elif 'embedding_B' in name:
-            target[:value.shape[0], :].copy_(value)
-        elif '_A' in name:
-            target[:value.shape[0], :].copy_(value)
-        elif '_B' in name:
-            target[:, :value.shape[1]].copy_(value)
-        else:
+        dim = cls._rank_dim(name, target.ndim)
+        if dim is None:
             target.copy_(value)
+            return target
+        index = [slice(None)] * target.ndim
+        index[dim] = slice(0, value.shape[dim])
+        target[tuple(index)].copy_(value)
         return target
+
+    def optimizer_state_transform(self, tenant_adapter_name: str, for_load: bool):
+        """A ``(name, tensor) -> tensor`` reshape of the tenant's optimizer state for the
+        checkpoint side of a save (``for_load=False``) or the live side of a load.
+
+        The slots hold ``max_r`` rows whatever rank the tenant asked for: the forward reads
+        the first ``r``, and the adapter checkpoint is written at ``r``. The optimizer state
+        follows the adapter -- written at ``r`` so the checkpoint is the one a single-tenant
+        run of that adapter would have written, and read back zero-padded into the slot the
+        same way the weights are (``_copy_rank_tensor``)."""
+        rank = self.max_r if for_load else self.find_lora_by_tenant(tenant_adapter_name).tenant_config.r
+
+        def transform(name, tensor):
+            dim = self._rank_dim(name, tensor.ndim)
+            if dim is None:
+                return tensor
+            if for_load:
+                shape = list(tensor.shape)
+                shape[dim] = rank
+                return self._copy_rank_tensor(name, tensor.new_zeros(shape), tensor)
+            return self._slice_rank_tensor(name, tensor, rank).clone()
+
+        return transform
 
     def _count_available_loras(self):
         return len([_lora for _lora in self.loras if _lora.tenant_adapter_name is None])

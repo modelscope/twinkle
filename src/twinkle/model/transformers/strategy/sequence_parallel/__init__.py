@@ -1384,20 +1384,26 @@ class SequenceParallelStrategy:
     def needs_wrapped_optimizer_state(self) -> bool:
         return False
 
-    def save_optimizer_checkpoint(self, model, optimizer, output_path: str, *, param_name_mapping=None):
-        from twinkle.model.state_dict_utils import remap_optimizer_state_names
+    def save_optimizer_checkpoint(self, model, optimizer, output_path: str, *, param_name_mapping=None,
+                                  param_state_transform=None):
+        from twinkle.model.state_dict_utils import remap_optimizer_state_names, transform_optimizer_state_tensors
         from twinkle.utils.platforms import Platform
 
         if Platform.is_master():
             optim_state = optimizer.state_dict()
             remap_optimizer_state_names(optim_state, param_name_mapping or {})
+        if param_state_transform is not None:
+            transform_optimizer_state_tensors(optim_state, param_state_transform)
             torch.save(optim_state, output_path)
 
-    def load_optimizer_checkpoint(self, model, optimizer, input_path: str, *, param_name_mapping=None):
-        from twinkle.model.state_dict_utils import remap_optimizer_state_names
+    def load_optimizer_checkpoint(self, model, optimizer, input_path: str, *, param_name_mapping=None,
+                                  param_state_transform=None):
+        from twinkle.model.state_dict_utils import remap_optimizer_state_names, transform_optimizer_state_tensors
 
         # weights_only=True: optimizer state is tensors + plain containers (verified), so a
         # hostile checkpoint's pickle payload never reaches an unrestricted unpickler.
         optim_state = torch.load(input_path, map_location="cpu", weights_only=True)
         remap_optimizer_state_names(optim_state, param_name_mapping or {})
+        if param_state_transform is not None:
+            transform_optimizer_state_tensors(optim_state, param_state_transform)
         optimizer.load_state_dict(optim_state)

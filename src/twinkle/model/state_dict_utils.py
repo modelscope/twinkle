@@ -18,12 +18,14 @@ how identifiers remap when a checkpoint crosses name conventions):
 - ``remap_optimizer_state_names`` -- renames the parameter identifiers inside an optimizer
   state dict (regular optimizers use numeric IDs, full FSDP states use FQNs; only string
   identifiers are remapped, so both formats share this path).
+- ``transform_optimizer_state_tensors`` -- hands every per-parameter entry of an optimizer
+  state dict to a caller's reshape, for parameters whose live and checkpoint shapes differ.
 - ``with_tied_weight_aliases`` -- re-expands the checkpoint names omitted for parameters
   shared by identity (tied weights).
 """
 from __future__ import annotations
 
-from typing import Any, Dict, Mapping
+from typing import Any, Callable, Dict, Mapping
 
 import torch
 
@@ -144,6 +146,30 @@ def remap_optimizer_state_names(state_dict: dict[str, Any], name_mapping: Mappin
             values = group.get(field)
             if isinstance(values, (list, tuple)):
                 group[field] = _remap_names(values, name_mapping)
+
+
+def transform_optimizer_state_tensors(state_dict: dict[str, Any],
+                                      transform: Callable[[str, Any], Any]) -> None:
+    """Reshape every per-parameter state entry in place through ``transform(name, tensor)``.
+
+    An entry is addressed by its checkpoint name whichever way the optimizer keyed it: torch's
+    ``state_dict()`` keys ``state`` by position and carries the names in ``param_names``, the
+    DCP helpers key it by name directly. Scalars (Adam's ``step``) are left alone.
+    """
+    state = state_dict.get('state')
+    if not isinstance(state, dict):
+        return
+
+    for group in state_dict.get('param_groups', []):
+        names = group.get('param_names') or []
+        for index, key in enumerate(group.get('params', [])):
+            name = key if isinstance(key, str) else (names[index] if index < len(names) else None)
+            entry = state.get(key)
+            if name is None or not isinstance(entry, dict):
+                continue
+            for field, value in entry.items():
+                if hasattr(value, 'ndim') and value.ndim >= 2:
+                    entry[field] = transform(name, value)
 
 
 def with_tied_weight_aliases(model, state_dict: dict) -> dict:

@@ -2946,6 +2946,22 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         """Map runtime optimizer parameter names to checkpoint names."""
         return {}
 
+    def _optimizer_state_transform(self, adapter_name: str, for_load: bool) -> Optional[Callable[[str, torch.Tensor], torch.Tensor]]:
+        """A ``(name, tensor) -> tensor`` reshape of every per-parameter optimizer state entry,
+        for parameters whose live shape differs from their checkpoint shape (``for_load=False``
+        at save time, ``True`` on the checkpoint entries at load time). None when both match."""
+        return None
+
+    def _optimizer_checkpoint_kwargs(self, adapter_name: str, optimizer: Optimizer, for_load: bool) -> Dict[str, Any]:
+        save_mapping = self._optimizer_param_name_mapping(adapter_name, optimizer)
+        kwargs: Dict[str, Any] = {
+            'param_name_mapping': {v: k for k, v in save_mapping.items()} if for_load else save_mapping,
+        }
+        transform = self._optimizer_state_transform(adapter_name, for_load)
+        if transform is not None:
+            kwargs['param_state_transform'] = transform
+        return kwargs
+
     def _save_optimizer(self, output_dir, **kwargs):
         adapter_name = kwargs.pop('adapter_name', _default_adapter_name)
         optimizer_config = self.optimizer_group[adapter_name]
@@ -2954,12 +2970,11 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
 
         if optimizer is not None:
             optimizer_path = os.path.join(output_dir, 'optimizer.pt')
-            name_mapping = self._optimizer_param_name_mapping(adapter_name, optimizer)
             self.strategy.save_optimizer_checkpoint(
                 self.model,
                 optimizer,
                 optimizer_path,
-                param_name_mapping=name_mapping,
+                **self._optimizer_checkpoint_kwargs(adapter_name, optimizer, for_load=False),
             )
         if Platform.is_master():
             if lr_scheduler is not None:
@@ -3136,13 +3151,11 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             if self.strategy.needs_wrapped_optimizer_state() and not self._model_wrapped:
                 self._lazy_wrap_model()
             optimizer = optimizer_config.optimizer
-            save_mapping = self._optimizer_param_name_mapping(adapter_name, optimizer)
-            load_mapping = {logical_name: physical_name for physical_name, logical_name in save_mapping.items()}
             self.strategy.load_optimizer_checkpoint(
                 self.model,
                 optimizer,
                 optimizer_path,
-                param_name_mapping=load_mapping,
+                **self._optimizer_checkpoint_kwargs(adapter_name, optimizer, for_load=True),
             )
 
         if os.path.exists(scheduler_path) and optimizer_config.lr_scheduler is not None:
