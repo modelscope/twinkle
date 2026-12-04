@@ -38,13 +38,15 @@ bash "$build_script" observability 20261125-1
 
 ## Spectrum GPU 成组验收
 
-发布 GPU 候选镜像需要原生支持 Qwen4-35B-A3B 的官方 vLLM 包，并与镜像的 CUDA 13.0 和 Torch 2.14.0 兼容。当前 PyPI 的 vLLM 0.33.0 和 0.34.0 缺少 Qwen4 的原生入口。官方发布的 [Qwen4 推理镜像](https://recipes.vllm.ai/Qwen/Qwen4-35B-A3B) 使用另一套 CUDA 和 Python 版本。等有适用的官方发行包后，在 Linux 构建机设置 `VLLM_VERSION` 再运行构建脚本。
+GPU 镜像基于 ModelScope 1.40.3，训练和采样共用一个 Python 环境，固定 vLLM 0.33.0 和 Transformers 5.26.0。大部分依赖走配置的镜像站，最后从官方 PyPI 安装 Transformers 5.26.0 和它要求的 Hugging Face Hub 2.4.0。构建脚本会打印 `pip check` 的输出，允许这组版本触发的 vLLM、Swift 和 Datasets 三条已知上限冲突，以及基础镜像已有的 Gradio 和 Decord 例外。其余依赖问题会阻止发布。
 
 ```bash
 bash cookbook/client/server/megatron/deployment/build-and-push-gpu-image.sh
 ```
 
-构建机只用 CPU。脚本从当前 Git 提交构建，打印依赖版本，检查官方 vLLM 能按 Qwen4 原生架构名加载配置和分词器，再用微型 Qwen4 验证一次参数更新。两项都通过后推送带 `-candidate` 的候选标签。
+构建机只用 CPU。脚本从当前 Git 提交构建，打印依赖版本，检查 vLLM 能为正式 Qwen4 配置找到已注册的模型实现并加载分词器，再用微型 Qwen4 验证一次参数更新。两项都通过后才推送 `-candidate` 标签。
+
+用官方 vLLM 0.33.0 源码实测，Transformers 5.26.0 能读取正式 Qwen4 权重配置，但 vLLM 注册表缺少 `Qwen4MoeForConditionalGeneration`，当前采样预检会在这里退出。
 
 使用同一 Git 提交，在有两张空闲 H20 的测试机运行 `bash cookbook/client/server/megatron/deployment/build-and-push-gpu-image.sh --verify`。微型模型保留 Qwen4 的线性注意力、稀疏注意力、MoE 和 N-gram embedding。脚本在同两张卡上依次训练并保存 LoRA、用 vLLM 加载基础模型和训练出的 LoRA 采样、用 Megatron 复算生成 token 的 logprob。逐 token 绝对误差阈值为 0.15，同一段 LoRA 输出与训练后权重的误差还须小于与基础模型的误差。全部通过才会推正式标签。此模式验证算子和客户端链路。要验真实权重和生产四卡布局，用 `--verify-full`。默认分别使用 0、1 或 0 到 3 号卡，可通过 `QWEN4_GPU_DEVICES` 指定。通过 `MODELSCOPE_CACHE` 复用下载。部署时用 `TWINKLE_QWEN4_MODEL_PATH` 让训练和采样读取同一份已验收快照。
 

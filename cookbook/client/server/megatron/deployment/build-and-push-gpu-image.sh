@@ -13,10 +13,6 @@ case "$mode" in
     *) echo 'Usage: build-and-push-gpu-image.sh [--verify | --verify-full]' >&2; exit 2 ;;
 esac
 build_args=(--platform linux/amd64 --progress=plain)
-if [[ $mode == build ]]; then
-    : "${VLLM_VERSION:?Set VLLM_VERSION to an official release with native Qwen4 support for this CUDA stack}"
-    build_args+=(--build-arg "VLLM_VERSION=$VLLM_VERSION")
-fi
 if [[ -n "${PIP_INDEX_URL:-}" ]]; then
     build_args+=(--build-arg "PIP_INDEX_URL=$PIP_INDEX_URL")
 fi
@@ -50,11 +46,10 @@ git archive "$revision" -- .dockerignore Dockerfile pyproject.toml VERSION READM
     sudo env DOCKER_BUILDKIT=1 docker build "${build_args[@]}" \
     --label "org.opencontainers.image.revision=$revision" -t "$candidate" -
 
-sudo docker run --rm -i --platform linux/amd64 -e "VLLM_VERSION=$VLLM_VERSION" \
+sudo docker run --rm -i --platform linux/amd64 \
     --entrypoint python "$candidate" - <<'PYTHON'
 import json
 from importlib import metadata
-import os
 import re
 import subprocess
 import sys
@@ -62,24 +57,28 @@ import sys
 expected = {
     'modelscope': '1.40.3',
     'torch': '2.14.0',
-    'vllm': os.environ['VLLM_VERSION'],
+    'vllm': '0.33.0',
+    'transformers': '5.26.0',
+    'huggingface-hub': '2.4.0',
+    'datasets': '4.8.4',
     'megatron-core': '0.20.0',
-    'mcore-bridge': '1.7.0',
     'sentence-transformers': '6.3.0',
 }
-for name in (*expected, 'ray', 'transformer-engine', 'twinkle-kit', 'ms-swift',
-             'twinkle-server', 'twinkle-client', 'transformers', 'peft', 'tilelang', 'apache-tvm-ffi'):
+for name in (*expected, 'mcore-bridge', 'ray', 'transformer-engine', 'twinkle-kit', 'ms-swift',
+             'twinkle-server', 'twinkle-client', 'peft', 'tilelang', 'apache-tvm-ffi'):
     version = metadata.version(name)
     print(f'{name}=={version}', flush=True)
     if name in expected and version.split('+', 1)[0] != expected[name]:
         raise SystemExit(f'Expected {name}=={expected[name]}, got {version}')
 
-swift = metadata.distribution('ms-swift')
-origin = json.loads(swift.read_text('direct_url.json') or '{}')
-commit = 'e1ac89d24f47cb8fd73a7245dd79df0959aec284'
-if origin.get('url') != f'https://codeload.github.com/modelscope/ms-swift/tar.gz/{commit}':
-    raise SystemExit('The installed Swift revision does not match the runtime pin.')
-print(f'ms-swift revision {commit}', flush=True)
+for name, commit in (
+    ('ms-swift', 'e1ac89d24f47cb8fd73a7245dd79df0959aec284'),
+    ('mcore-bridge', 'a5597f095ec0e4bb6ebb6ac2cbf61241fdfaee96'),
+):
+    origin = json.loads(metadata.distribution(name).read_text('direct_url.json') or '{}')
+    if origin.get('url') != f'https://codeload.github.com/modelscope/{name}/tar.gz/{commit}':
+        raise SystemExit(f'The installed {name} revision does not match the runtime pin.')
+    print(f'{name} revision {commit}', flush=True)
 from ray import serve  # noqa: F401
 from twinkle_server.launcher import launch_server  # noqa: F401
 from twinkle_client import init_tinker_client  # noqa: F401
@@ -91,19 +90,23 @@ check = subprocess.run(
 )
 print(check.stdout, end='', flush=True)
 if check.returncode:
+    # Only allow the declared bounds exceeded by the pinned Transformers and Hub.
     known = re.compile(
         r'(?:gradio 5\.32\.1 has requirement (?:pillow|pydantic|starlette)[^,]*.*, but you have .*'
-        r'|decord 0\.6\.0 is not supported on this platform)'
+        r'|decord 0\.6\.0 is not supported on this platform'
+        r'|datasets 4\.8\.4 has requirement huggingface-hub[^ ]*<2\.0[^ ]*, but you have huggingface-hub 2\.4\.0\.'
+        r'|vllm 0\.33\.0 has requirement transformers[^ ]*<5\.21\.0[^ ]*, but you have transformers 5\.26\.0\.'
+        r'|ms-swift [^ ]+ has requirement transformers[^ ]*<5\.23\.0[^ ]*, but you have transformers 5\.26\.0\.)'
     )
     issues = check.stdout.splitlines()
     if check.returncode != 1 or not issues or not all(known.fullmatch(line) for line in issues):
         raise SystemExit(check.returncode)
-    print('Only the known Gradio/Decord base-image exceptions were reported.', flush=True)
+    print('Only the documented dependency exceptions were reported.', flush=True)
 PYTHON
 
 sudo docker run --rm --init --platform linux/amd64 --mount "$mount_cache" -e MODELSCOPE_CACHE=/model-cache \
     --entrypoint timeout "$candidate" --kill-after=30s 5m python -u "$test_script" --sampler-config
 sudo docker run --rm --init --platform linux/amd64 --mount "$mount_cache" -e MODELSCOPE_CACHE=/model-cache \
-    --entrypoint timeout "$candidate" --kill-after=30s 15m /opt/twinkle-qwen4/bin/python -u "$test_script" --cpu
+    --entrypoint timeout "$candidate" --kill-after=30s 15m python -u "$test_script" --cpu
 sudo docker push "$candidate"
 printf '\nPublished CPU-checked candidate\n%s\n' "$candidate"

@@ -146,13 +146,11 @@ def check_sampler_config():
     from vllm.model_executor.models import ModelRegistry
     from vllm.transformers_utils.config import get_config
 
-    expected = 'Qwen4MoeForConditionalGeneration'
-    if expected not in ModelRegistry.get_supported_archs():
-        raise RuntimeError(f'vLLM {version("vllm")} has no native registration for {expected}.')
     snapshot = model_metadata()
     config = get_config(str(snapshot), trust_remote_code=True)
-    if config.architectures != [expected]:
-        raise RuntimeError(f'vLLM cannot dispatch the Qwen4 snapshot: {config.architectures}')
+    if not set(config.architectures or ()) & set(ModelRegistry.get_supported_archs()):
+        raise RuntimeError(f'vLLM {version("vllm")} has no native registration for the Qwen4 snapshot: '
+                           f'{config.architectures}')
     raw = json.loads((snapshot / 'config.json').read_text())['text_config']
     for key in ('hidden_size', 'num_hidden_layers', 'num_experts', 'ple_layer_ids', 'indexer_budget'):
         if getattr(config.text_config, key) != raw[key]:
@@ -160,7 +158,7 @@ def check_sampler_config():
     tokenizer = AutoProcessor.from_pretrained(snapshot, trust_remote_code=True).tokenizer
     if tokenizer.encode('Qwen4', add_special_tokens=False) != [48, 16451, 19]:
         raise RuntimeError('The sampler did not load the release tokenizer')
-    print(f'vLLM {version("vllm")} can dispatch the official Qwen4 config to {expected}.')
+    print(f'vLLM {version("vllm")} resolved the official Qwen4 config to {config.architectures}.')
 
 
 def start_client(config):

@@ -7,7 +7,6 @@ FROM modelscope-registry.cn-hangzhou.cr.aliyuncs.com/modelscope-repo/modelscope:
 ENV LD_LIBRARY_PATH="/usr/local/cuda-13.0/targets/x86_64-linux/lib:/usr/local/cuda/lib64:/usr/local/lib/python3.12/site-packages/nvidia/cu13/lib:/usr/local/cuda/compat:/usr/local/lib/python3.12/dist-packages/nvidia/cudnn/lib:${LD_LIBRARY_PATH}"
 
 ARG PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/
-ARG VLLM_VERSION=0.33.0
 
 WORKDIR /twinkle
 COPY pyproject.toml VERSION README.md LICENSE ./
@@ -18,25 +17,22 @@ COPY twinkle_cs/client/ ./twinkle_cs/client/
 # Resolve the pinned Swift revision and Twinkle together. Reuse compatible
 # packages from the base image, including Ray via twinkle-server.
 RUN --mount=type=cache,id=twinkle-cu130-py312-pip,target=/var/cache/twinkle-pip \
-    pip install --index-url "$PIP_INDEX_URL" --cache-dir /var/cache/twinkle-pip \
+    python -m pip install --index-url "$PIP_INDEX_URL" --cache-dir /var/cache/twinkle-pip \
     --no-build-isolation --retries 5 --timeout 30 \
-    --only-binary=torch,vllm,ray,megatron-core,mcore-bridge,sentence-transformers \
-    "torch==2.14.0" "vllm==$VLLM_VERSION" \
-    "megatron-core==0.20.0" "mcore-bridge==1.7.0" \
-    "sentence-transformers==6.3.0" \
+    --only-binary=torch,vllm,ray,megatron-core,sentence-transformers \
+    "torch==2.14.0" "vllm==0.33.0" "megatron-core==0.20.0" \
+    "datasets==4.8.4" "sentence-transformers==6.3.0" "flash-linear-attention==0.5.2" \
+    "mcore-bridge @ https://codeload.github.com/modelscope/mcore-bridge/tar.gz/a5597f095ec0e4bb6ebb6ac2cbf61241fdfaee96" \
     "ms-swift[megatron] @ https://codeload.github.com/modelscope/ms-swift/tar.gz/e1ac89d24f47cb8fd73a7245dd79df0959aec284" \
     -e . -e ./twinkle_cs/server -e ./twinkle_cs/client
 
-# The Qwen4 Megatron workers use the Transformers and bridge versions below.
-# vLLM workers use the official package in the base Python environment.
+# Train and sample in the image's Python environment. Install Transformers last
+# for the shared version override. The default mirror lacks the 5.26.0 wheel.
 RUN --mount=type=cache,id=twinkle-cu130-py312-pip,target=/var/cache/twinkle-pip \
-    python -m venv --system-site-packages /opt/twinkle-qwen4 && \
-    /opt/twinkle-qwen4/bin/python -m pip install --index-url "$PIP_INDEX_URL" \
+    python -m pip install --index-url https://pypi.org/simple \
         --cache-dir /var/cache/twinkle-pip --retries 5 --timeout 30 \
-        "torch==2.14.0" "megatron-core==0.20.0" "transformers==5.26.0" tiktoken "xgrammar==0.2.8" \
-        "flash-linear-attention==0.5.2" \
-        "mcore-bridge @ https://codeload.github.com/modelscope/mcore-bridge/tar.gz/a5597f095ec0e4bb6ebb6ac2cbf61241fdfaee96" && \
-    /opt/twinkle-qwen4/bin/python -c 'from transformers.models.auto.configuration_auto import CONFIG_MAPPING; print(CONFIG_MAPPING["qwen4_moe"])'
+        "transformers==5.26.0" "huggingface-hub==2.4.0" && \
+    python -c 'from transformers import Qwen4MoeConfig; print(Qwen4MoeConfig.model_type)'
 COPY cookbook/ ./cookbook/
 COPY cookbook/client/server/twinkle-runtime.sh /usr/local/bin/twinkle-runtime
 COPY cookbook/client/server/twinkle-runtime-common.sh /usr/local/bin/
