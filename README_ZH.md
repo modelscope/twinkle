@@ -124,6 +124,13 @@ sh INSTALL_MEGATRON.sh
 Twinkle✨支持相同的算法接口运行在单GPU、torchrun多机、Ray、Client等各场景下。其算法过程是外露的，非常便于修改和调试。完整的框架介绍请查看[快速开始](https://modelscope.github.io/twinkle-web/zh/docs/usage-guide/quick-start/)
 
 ## 更新日志
+- 🎉2026-12-12 发布 1.0 版本，主要更新：
+  - **RL 算法**：支持标准 PPO（GAE + value critic）、异步 RL、Challenger 训练与连续采样；新增 `DISLoss` 和长度自适应 GAE lambda。
+  - **Agentic**：Client-Server 模式下的异步多轮 rollout 与流式多轮 GRPO；新增 RSI cookbook（基于知识卡片的沙箱课程学习）。
+  - **训练能力**：DeepSpeed 训练策略、Hybrid LoRA、任务头（分类 / Reranker / Value / Decision）、序列并行支持 FlashAttention-3、增量权重同步。
+  - **训练服务**：独占全参训练、按需训练、SentenceTransformer 训练、多租户可观测性与运维。
+  - **评测**：基于 EvalScope 的 Agentic 评测器，支持多模态评测。
+  - **硬件**：支持昆仑芯 XPU、沐曦 MACA GPU。
 - 🎉2026-08-12 ModelScope的训练服务部署为[Qwen/Qwen3.8-27B](https://www.modelscope.cn/models/Qwen/Qwen3.8-27B)。
 - 🎉2026-08-04 支持沙箱环境下的多轮RL训练：模型生成的代码可在隔离的 [AgentENV](https://github.com/kvcache-ai/AgentENV) Firecracker microVM 或 OpenEnv 服务中执行，两个后端共用同一份 `train.py`。参考 [cookbook](cookbook/rl/envs) 和[部署文档](docs/source_zh/使用指引/Agentic%20RL部署与训练.md)。
 - 🎉2026-05-20 支持DeepSeek-V4-Flash and DeepSeek-V4-Pro系列模型。
