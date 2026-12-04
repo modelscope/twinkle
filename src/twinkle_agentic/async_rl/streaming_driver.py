@@ -1106,7 +1106,7 @@ class StreamingDriver:
         ahead_batches = (self.max_staleness + 1) * self.sync_interval
         return (max(synced_batches, self._consumed_batches) + ahead_batches) * self.batch_size
 
-    def _admission_allowance(self, reservations: Optional[int] = None) -> int:
+    def _admission_allowance(self, reservations: int | None = None) -> int:
         """Members this admission pass may add without exceeding either fixed allowance."""
         if reservations is None:
             reservations = self._open_member_reservations()

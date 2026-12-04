@@ -1,19 +1,20 @@
 """测量多段工具训练的采样窗口。请求读取分片寄存器，回合结束时将历史压缩成观测序列。"""
 
 import argparse
+import logging
+import random
+import threading
+import time
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import json
-import random
-import threading
-import time
-
 import torch
 import torch_npu  # noqa: F401
 from peft import LoraConfig, get_peft_model
 from transformers import AutoModelForCausalLM, AutoTokenizer
+
 from twinkle.loss.grpo import GRPOLoss
 from twinkle_agentic.async_rl.streaming_driver import StreamingDriver
 from twinkle_agentic.rollout.multi_turn import RolloutStatus
@@ -119,6 +120,7 @@ def load_model(path):
 
 
 def main():
+    logging.basicConfig(level=logging.INFO)
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", required=True)
     ap.add_argument("--out", type=Path, required=True)
@@ -163,9 +165,7 @@ def main():
             assert all(sorted(members) == [0, 1] for members in groups.values())
             adv = [(r["reward"] - sum(groups[r["task"]].values()) / 2) * 2 for r in rows]
             width = max(len(r["ids"]) for r in rows)
-            ids = torch.tensor(
-                [[tok.pad_token_id] * (width - len(r["ids"])) + r["ids"] for r in rows], device="npu"
-            )
+            ids = torch.tensor([[tok.pad_token_id] * (width - len(r["ids"])) + r["ids"] for r in rows], device="npu")
             mask = torch.tensor([[0] * (width - len(r["ids"])) + [1] * len(r["ids"]) for r in rows], device="npu")
             position = (mask.cumsum(1) - 1).clamp_min(0)
             idx = torch.tensor([r["action"] for r in rows], device="npu").unsqueeze(1)
@@ -181,9 +181,7 @@ def main():
                     .float()
                 )
                 chosen = scores.log_softmax(-1).gather(1, idx)
-                loss = objective({"labels": labels}, {"logps": chosen}, old_logps=old, advantages=advantages)[
-                    "loss"
-                ]
+                loss = objective({"labels": labels}, {"logps": chosen}, old_logps=old, advantages=advantages)["loss"]
                 opt.zero_grad()
                 loss.backward()
                 norms.append(float(torch.nn.utils.clip_grad_norm_(update, 1)))
@@ -201,9 +199,7 @@ def main():
                     reward=sum(sum(d.values()) for d in groups.values()) / (2 * len(groups)),
                     loss=losses,
                     grad_norm=norms,
-                    clipped_version_span=max(facts["version_spans"], default=0)
-                    if "version_spans" in facts
-                    else None,
+                    clipped_version_span=max(facts["version_spans"], default=0) if "version_spans" in facts else None,
                     policy_mismatch=sum(r["sampled_version"] != sampler.version_id - 1 for r in rows),
                     groups=list(groups),
                     stats=stats,
@@ -212,7 +208,13 @@ def main():
                 )
             )
             (args.out / "curve.json").write_text(json.dumps(trace))
-            print(step + 1, stats["dropped_stale"], sampler.generated, trace[-1]["seconds"], flush=True)
+            logging.info(
+                "第 %d 批，过期 %d 局，已采样 %d 局，耗时 %.2f 秒",
+                step + 1,
+                stats["dropped_stale"],
+                sampler.generated,
+                trace[-1]["seconds"],
+            )
             if step + 1 >= args.steps:
                 break
     finally:
@@ -222,7 +224,7 @@ def main():
     trace[-1]["drained_episodes"] = sampler.generated
     (args.out / "curve.json").write_text(json.dumps(trace))
     learner.save_pretrained(args.out / "adapter")
-    print("DONE", flush=True)
+    logging.info("训练完成，LoRA 权重已保存到 %s", args.out / "adapter")
 
 
 if __name__ == "__main__":

@@ -27,27 +27,26 @@ def _finish_groups(driver, rollout, groups, rows_per_episode):
         for group in groups:
             for episode in group.members:
                 trajectory = rollout.trajectories_by_episode[episode.episode_id]
-                rollout.futures_by_episode[episode.episode_id].set_result((
-                    [copy.deepcopy(trajectory) for _ in range(rows_per_episode)],
-                    RolloutStatus(episode_id=episode.episode_id, done=True, turns=1,
-                                  token_lengths=(4, 6)),
-                ))
+                rollout.futures_by_episode[episode.episode_id].set_result(
+                    (
+                        [copy.deepcopy(trajectory) for _ in range(rows_per_episode)],
+                        RolloutStatus(episode_id=episode.episode_id, done=True, turns=1, token_lengths=(4, 6)),
+                    )
+                )
                 driver._handle(*driver._events.get_nowait())
 
 
 def _group(key, *, members=4, role=""):
     group = _Group(key=str(key), row={"prompt": key})
     group.members = [
-        _Episode(episode_id=f"{key}:{index}", group=group, role=role, version=0)
-        for index in range(members)
+        _Episode(episode_id=f"{key}:{index}", group=group, role=role, version=0) for index in range(members)
     ]
     return group
 
 
 def test_collected_rows_do_not_credit_episode_reservations():
     rollout = _Rollout()
-    driver = StreamingDriver([{"prompt": 0}], rollout, batch_size=8, num_generations=4,
-                             max_steps=1, max_staleness=1)
+    driver = StreamingDriver([{"prompt": 0}], rollout, batch_size=8, num_generations=4, max_steps=1, max_staleness=1)
     try:
         with driver._lock:
             driver._admit()
@@ -71,8 +70,9 @@ def test_collected_rows_do_not_credit_episode_reservations():
 
 def test_single_row_delivery_uses_one_episode_per_row():
     rollout = _Rollout()
-    driver = StreamingDriver([{"prompt": 0}, {"prompt": 1}], rollout, batch_size=8,
-                             num_generations=4, max_steps=1, max_staleness=1)
+    driver = StreamingDriver(
+        [{"prompt": 0}, {"prompt": 1}], rollout, batch_size=8, num_generations=4, max_steps=1, max_staleness=1
+    )
     try:
         with driver._lock:
             driver._admit()
@@ -150,8 +150,9 @@ def test_policy_version_cannot_exceed_open_reservation_capacity():
 
 def test_repeated_admit_spends_the_lookahead_once():
     rollout = _Rollout()
-    driver = StreamingDriver([{"prompt": index} for index in range(20)], rollout,
-                             batch_size=8, num_generations=4, max_staleness=1)
+    driver = StreamingDriver(
+        [{"prompt": index} for index in range(20)], rollout, batch_size=8, num_generations=4, max_staleness=1
+    )
     try:
         with driver._lock:
             driver._admit()
@@ -170,8 +171,9 @@ def test_repeated_admit_spends_the_lookahead_once():
 
 def test_unacked_ready_and_version_do_not_refill_the_window():
     rollout = _Rollout()
-    driver = StreamingDriver([{"prompt": index} for index in range(20)], rollout,
-                             batch_size=8, num_generations=4, max_staleness=1)
+    driver = StreamingDriver(
+        [{"prompt": index} for index in range(20)], rollout, batch_size=8, num_generations=4, max_staleness=1
+    )
     try:
         with driver._lock:
             driver._admit()
