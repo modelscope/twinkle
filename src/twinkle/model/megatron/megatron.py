@@ -2487,7 +2487,7 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         freeze_vit = kwargs.pop('freeze_vit', True)
         freeze_aligner = kwargs.pop('freeze_aligner', True)
         model = self.strategy.unwrap_model(self.model)
-        original_target_modules: List[str] = []
+        original_target_modules: Union[str, List[str]] = []
         original_modules_to_save: List[str] = []
         if isinstance(config_or_dir, str):
             config_or_dir = HubOperation.download_model(config_or_dir)
@@ -2498,10 +2498,10 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
             # to each chunk's expansion inside it, and a virtual-PP chunk has its own module names,
             # so re-expanding a previous chunk's result would target the wrong layers and skip this
             # chunk's freeze_* filtering. modules_to_save is captured for the same reason.
-            if isinstance(config_or_dir.target_modules, str):
-                original_target_modules = [config_or_dir.target_modules]
-            else:
-                original_target_modules = list(config_or_dir.target_modules or [])
+            # A str is kept as is: a regex must reach PEFT as a str (it applies re.fullmatch to a
+            # str and suffix matching to a list, so a list would match nothing) and a keyword is
+            # wrapped by get_target_modules itself.
+            original_target_modules = config_or_dir.target_modules or []
             original_modules_to_save = list(config_or_dir.modules_to_save or [])
 
         _models = []
@@ -2805,11 +2805,11 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
 
     @staticmethod
     def get_target_modules(model: 'torch.nn.Module',
-                           target_modules: List[str],
+                           target_modules: Union[str, List[str]],
                            *,
                            freeze_llm: bool = False,
                            freeze_vit: bool = True,
-                           freeze_aligner: bool = True) -> List[str]:
+                           freeze_aligner: bool = True) -> Union[str, List[str]]:
         """Expand the ``all-*`` keywords into concrete module names, honouring the freeze_* partition.
 
         On a multimodal model an ``all-*`` keyword must respect freeze_llm / freeze_vit /
@@ -2817,6 +2817,16 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         read from the live model, never hardcoded; explicit names are kept verbatim.
         """
         import torch
+
+        # A regex (str) is returned as is: PEFT matches a str with re.fullmatch itself, and nothing
+        # here can widen or filter a pattern the user wrote. It must not be wrapped in a list, which
+        # turns it into one literal module name under PEFT's suffix matching. A keyword given as a
+        # str ('all-linear') is wrapped here and takes the expansion below.
+        keywords = ('all-linear', 'all-embedding', 'all-router')
+        if isinstance(target_modules, str):
+            if target_modules not in keywords:
+                return target_modules
+            target_modules = [target_modules]
 
         def find_all_linears(model: torch.nn.Module) -> List[str]:
             from megatron.core.extensions.transformer_engine import (TEGroupedLinear, TELayerNormColumnParallelLinear,
@@ -2835,7 +2845,6 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
             from megatron.core.transformer.moe.router import TopKRouter
             return _find_layers(model, lambda name, module: isinstance(module, TopKRouter) and 'lora' not in name)
 
-        keywords = ('all-linear', 'all-embedding', 'all-router')
         # Explicit names are kept verbatim; only the all-* keywords are expanded (and, on a
         # multimodal model, filtered by tower).
         explicit = [t for t in target_modules if t not in keywords]
