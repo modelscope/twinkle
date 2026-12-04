@@ -160,6 +160,9 @@ applications:
         <<: *resident_sampler_engine
         trust_remote_code: true
         max_model_len: 16384
+        # ms-swift #10680 selects this implementation on vLLM 0.33.0.
+        hf_overrides:
+          architectures: [Qwen4ExpForConditionalGeneration]
 
   # Dynamic pool: trainers acquire cards on demand alongside the resident 4B sampler.
   - name: train-qwen35-4b

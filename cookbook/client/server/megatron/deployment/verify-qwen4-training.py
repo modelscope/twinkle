@@ -147,7 +147,11 @@ def check_sampler_config():
     from vllm.transformers_utils.config import get_config
 
     snapshot = model_metadata()
-    config = get_config(str(snapshot), trust_remote_code=True)
+    sampler, = (app for app in service_config(snapshot, 'sampler').applications if app.import_path == 'sampler')
+    engine_args = sampler.args.engine_args
+    trust_remote_code = engine_args['trust_remote_code']
+    config = get_config(str(snapshot), trust_remote_code=trust_remote_code,
+                        hf_overrides_kw=engine_args.get('hf_overrides'))
     if not set(config.architectures or ()) & set(ModelRegistry.get_supported_archs()):
         raise RuntimeError(f'vLLM {version("vllm")} has no native registration for the Qwen4 snapshot: '
                            f'{config.architectures}')
@@ -155,7 +159,7 @@ def check_sampler_config():
     for key in ('hidden_size', 'num_hidden_layers', 'num_experts', 'ple_layer_ids', 'indexer_budget'):
         if getattr(config.text_config, key) != raw[key]:
             raise RuntimeError(f'Qwen4 sampler configuration changed {key}')
-    tokenizer = AutoProcessor.from_pretrained(snapshot, trust_remote_code=True).tokenizer
+    tokenizer = AutoProcessor.from_pretrained(snapshot, trust_remote_code=trust_remote_code).tokenizer
     if tokenizer.encode('Qwen4', add_special_tokens=False) != [48, 16451, 19]:
         raise RuntimeError('The sampler did not load the release tokenizer')
     print(f'vLLM {version("vllm")} resolved the official Qwen4 config to {config.architectures}.')

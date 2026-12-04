@@ -48,7 +48,7 @@ bash cookbook/client/server/megatron/deployment/build-and-push-gpu-image.sh
 
 构建机只用 CPU。脚本从当前 Git 提交构建，打印依赖版本，检查 vLLM 能为正式 Qwen4 配置找到已注册的模型实现并加载分词器，再用微型 Qwen4 验证一次参数更新。两项都通过后才推送 `-candidate` 标签。
 
-用官方 vLLM 0.33.0 源码实测，Transformers 5.26.0 能读取正式 Qwen4 权重配置，但 vLLM 注册表缺少 `Qwen4MoeForConditionalGeneration`，当前采样预检会在这里退出。
+Qwen4 sampler 按 [ms-swift #10680](https://github.com/modelscope/ms-swift/pull/10680) 的方式，在部署 YAML 中通过 `hf_overrides` 让 vLLM 0.33.0 选择已注册的 `Qwen4ExpForConditionalGeneration`。采样预检和服务使用同一份配置。
 
 使用同一 Git 提交，在有两张空闲 H20 的测试机运行 `bash cookbook/client/server/megatron/deployment/build-and-push-gpu-image.sh --verify`。微型模型保留 Qwen4 的线性注意力、稀疏注意力、MoE 和 N-gram embedding。脚本在同两张卡上依次训练并保存 LoRA、用 vLLM 加载基础模型和训练出的 LoRA 采样、用 Megatron 复算生成 token 的 logprob。逐 token 绝对误差阈值为 0.15，同一段 LoRA 输出与训练后权重的误差还须小于与基础模型的误差。全部通过才会推正式标签。此模式验证算子和客户端链路。要验真实权重和生产四卡布局，用 `--verify-full`。默认分别使用 0、1 或 0 到 3 号卡，可通过 `QWEN4_GPU_DEVICES` 指定。通过 `MODELSCOPE_CACHE` 复用下载。部署时用 `TWINKLE_QWEN4_MODEL_PATH` 让训练和采样读取同一份已验收快照。
 
