@@ -37,10 +37,6 @@ class BaseOptimizerGroup:
     """
     adapter_name: str = None
     adapter_config: Any = None
-    #: The LoRA target spec as the caller requested it, before the backend expanded it against the
-    #: module graph (Megatron expands per chunk). A saved adapter_config records this request: the
-    #: expansion's names are the training host's own, and dropping the request widens the scope.
-    adapter_target_modules: Any = None
     optimizer: Optimizer = None
     lr_scheduler: LRScheduler = None
     loss_instance: Loss = None
