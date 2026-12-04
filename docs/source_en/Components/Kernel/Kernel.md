@@ -2,7 +2,7 @@
 
 `twinkle.kernel` provides a mapping-driven kernel replacement interface that reduces "replace one implementation in a model with another" to a single `kernelize(model, mapping)` call. Three things are completely separated: **what to replace** (the mapping key), **which implementation to choose** (`KernelChoice`), and **how to install it** (the installer).
 
-There are only four public symbols:
+There are only five public symbols:
 
 | Symbol | Purpose |
 | --- | --- |
@@ -10,6 +10,7 @@ There are only four public symbols:
 | `KernelChoice(op, backends, installer=None)` | Mapping value: which op this replacement uses and in what priority backends are chosen |
 | `DEFAULT_KERNEL_CONFIG` | Built-in default mapping (target → `KernelChoice`); copy, merge, or override it to customize |
 | `hub(ref, *, revision=None, version=None, backend=None)` | Build a `HubRef` for use as a mapping value; the actual download is deferred until `kernelize` runs |
+| `select_kernel_ops(ops)` | The `DEFAULT_KERNEL_CONFIG` entries whose op is in `ops` (e.g. `['fla']`); raises `ValueError` for an unknown op name |
 
 ## Mapping semantics
 
@@ -32,7 +33,7 @@ model = kernelize(model)
 model = kernelize(model, DEFAULT_KERNEL_CONFIG)
 ```
 
-`DEFAULT_KERNEL_CONFIG` covers: RMSNorm / RoPE / SwiGLU / MoE for Qwen2 / Qwen3 / Qwen3-MoE / Qwen2.5-VL / Qwen3.5 / Qwen3.5-MoE (chain `('npu', 'liger')`, CANN first on NPU); 8 llama-family and 4 gemma-family targets (chain `('liger',)`); plus the logical targets `'sdpa'` (global SDPA installation) and `'fla'` (per-instance patch of Qwen3.5 Flash Linear Attention).
+`DEFAULT_KERNEL_CONFIG` covers: RMSNorm / RoPE / SwiGLU / MoE for Qwen2 / Qwen3 / Qwen3-MoE / Qwen2.5-VL / Qwen3.5 / Qwen3.5-MoE (chain `('npu', 'liger')`, CANN first on NPU); 8 llama-family and 4 gemma-family targets (chain `('liger',)`); plus the logical targets `'sdpa'` (global SDPA installation) and `'fla'` (Qwen3.5 Flash Linear Attention operators on NPU: on Transformers >= 5.15 it swaps only the `causal_conv1d_fn` modeling global, since HF already runs the gated delta rule on fla; older releases swap the layer's operator attributes. The layer forward is never replaced).
 
 **The mapping replaces the default config wholesale rather than incrementing it**: passing only your own few entries means none of the default entries are applied. To tweak the default, copy and merge:
 
@@ -175,8 +176,13 @@ Only two are kept:
 - `TWINKLE_NPU_FLA`: Qwen3.5 FLA switch (on by default; set to `0`/`false` to turn off)
 - `TWINKLE_NPU_GATED_RMSNorm_FP32`: force Gated RMSNorm to compute in FP32 (off by default)
 
-MultiLoRA Transformers workers automatically install the `'fla'` target for
-Qwen3.5 and Qwen3.5-MoE on Ascend, with or without Ulysses. With
+`TransformersModel` and `MultiLoraTransformersModel` take a `kernels` argument
+listing `DEFAULT_KERNEL_CONFIG` op names to install, e.g. `kernels=['fla']`
+(`kernels: [fla]` in a server model deployment). The entries are selected with
+`twinkle.kernel.select_kernel_ops`. Each op's own availability
+check decides the platform, so an op unavailable on the current device keeps
+the original implementation. With `kernels: [fla]`, Qwen3.5, Qwen3.5-MoE and
+Qwen4Exp GatedDeltaNet use Ascend FLA, with or without Ulysses. With
 `flash-linear-attention` (and matching `fla-core` for the worker's TorchNPU
 and Triton Ascend environment) installed, both non-packed and packed paths use
 Ascend FLA operators. If it is not installed, or if `TWINKLE_NPU_FLA=0` is set
