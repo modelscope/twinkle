@@ -57,6 +57,8 @@ applications:
 
   # Resident 27B trainer: 4 = DP1 × TP4 × PP1 × CP1.
   # Compare this H20 memory-first layout with the previous DP2 × PP2 layout.
+  # General-purpose trainers use causal LM by default. The SDK selects the task
+  # per adapter on the three shared LoRA slots.
   - name: train-qwen38-27b
     import_path: model
     route_prefix: /api/v1/model/Qwen/Qwen3.8-27B
@@ -65,7 +67,6 @@ applications:
       node_selector: {twinkle-node: a}
       backend: megatron
       train_mode: lora
-      task_type: causal_lm
       language_model_only: true
       mixed_precision: bf16
       min_replicas: 1
@@ -92,7 +93,6 @@ applications:
       node_selector: {twinkle-node: b}
       backend: megatron
       train_mode: lora
-      task_type: causal_lm
       language_model_only: true
       mixed_precision: bf16
       min_replicas: 1
@@ -157,8 +157,6 @@ applications:
         max_model_len: 16384
 
   # Dynamic pool: 2 + 2 + 1 + 2 training GPUs, plus 1 GPU for 4B rollouts.
-  # Each general-purpose trainer has three shared LoRA slots. The native SDK
-  # selects the task and, for classification, the label count when adding an adapter.
   - name: train-qwen35-4b
     import_path: model
     route_prefix: /api/v1/model/Qwen/Qwen3.5-4B
@@ -167,7 +165,6 @@ applications:
       node_selector: {twinkle-node: c}
       backend: megatron
       train_mode: lora
-      task_type: causal_lm
       language_model_only: true
       mixed_precision: bf16
       min_replicas: 0
@@ -191,7 +188,6 @@ applications:
       node_selector: {twinkle-node: c}
       backend: megatron
       train_mode: lora
-      task_type: causal_lm
       language_model_only: true
       mixed_precision: bf16
       min_replicas: 0

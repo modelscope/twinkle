@@ -1,6 +1,6 @@
 # 多任务 LoRA 三机验收
 
-四个通用 trainer 各有三个共享 LoRA 槽位。Twinkle 原生 SDK 在创建 adapter 时传入 `task`，分类另外传 `num_labels`，上限默认为 100。每个会话自行设置任务对应的 loss，并在训练请求里传同一个 `task`。两个官方 0.6B 模型继续使用各自的权重与训练入口。
+四个通用 trainer 各有三个共享 LoRA 槽位。通用底座的 YAML 省略 `task_type`，原有调用默认走 causal LM。Twinkle 原生 SDK 在创建 adapter 时传入 `task`，分类另外传 `num_labels`，上限默认为 100。每个会话自行设置任务对应的 loss，并在训练请求里传同一个 `task`。两个官方 0.6B 模型继续使用各自的权重、加载配置与训练入口。
 
 ## 准备候选
 
