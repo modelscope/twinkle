@@ -680,12 +680,10 @@ class CheckpointManager:
 
     def record_hub_upload(self, training_run_id: str, hub_model_id: str, revision: str | None) -> None:
         """Note a published checkpoint on its training run, so run listings say where it went."""
-        run = self.training_run_manager.get(training_run_id)
-        metadata = dict(getattr(run, 'user_metadata', None) or {})
-        metadata['hub_model_id'] = HubOperation.remove_source_type(hub_model_id)
+        metadata = {'hub_model_id': HubOperation.remove_source_type(hub_model_id)}
         if revision:
             metadata['hub_revision'] = revision
-        self.training_run_manager.update(training_run_id, {'user_metadata': metadata})
+        self.training_run_manager.update_user_metadata(training_run_id, metadata)
 
     @contextmanager
     def hold_upload_dir(self, path: str):
