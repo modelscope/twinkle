@@ -19,7 +19,7 @@ COPY twinkle_cs/server/ ./twinkle_cs/server/
 RUN pip install --no-cache-dir --no-build-isolation \
     --only-binary=torch,vllm,ray,megatron-core,mcore-bridge \
     "torch==2.14.0" "vllm==0.33.0" \
-    "ray[serve]==2.55.1" "megatron-core==0.20.0" "mcore-bridge==1.7.0" "sentence-transformers==6.3.0" \
+    "ray[serve]==2.55.1" "megatron-core==0.20.0" "mcore-bridge==1.7.0" \
     "ms-swift[megatron] @ https://codeload.github.com/modelscope/ms-swift/tar.gz/e1ac89d24f47cb8fd73a7245dd79df0959aec284" \
     -e . -e ./twinkle_cs/server
 COPY cookbook/ ./cookbook/

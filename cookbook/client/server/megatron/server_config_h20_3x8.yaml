@@ -26,7 +26,7 @@ http_options:
 persistence:
   mode: redis
   redis_url: "${oc.env:TWINKLE_REDIS_URL}"
-  key_prefix: "${oc.env:TWINKLE_REDIS_KEY_PREFIX,'twinkle:h20:'}"
+  key_prefix: "twinkle:h20:"
 
 telemetry:
   enabled: true
@@ -84,12 +84,11 @@ applications:
       device_mesh: {device_type: cuda, dp_size: 1, tp_size: 4, pp_size: 1, cp_size: 1, sequence_parallel: true}
 
   # Resident 35B trainer: attention DP2 × TP2. Experts use EP4 × ETP1.
-  # Roll out after the runtime supports qwen4_moe in Transformers, mcore-bridge and vLLM.
-  - name: train-qwen4-35b-a3b
+  - name: train-qwen36-35b-a3b
     import_path: model
-    route_prefix: /api/v1/model/Qwen/Qwen4-35B-A3B
+    route_prefix: /api/v1/model/Qwen/Qwen3.6-35B-A3B
     args:
-      model_id: ms://Qwen/Qwen4-35B-A3B
+      model_id: ms://Qwen/Qwen3.6-35B-A3B
       node_selector: {twinkle-node: b}
       backend: megatron
       train_mode: lora
@@ -126,7 +125,6 @@ applications:
       queue_config: {rps_limit: 20, max_input_tokens: 32768, tps_limit: 65536, concurrent_task_limit: 8}
       engine_args: &resident_sampler_engine
         tensor_parallel_size: 2
-        safetensors_load_strategy: prefetch
         dtype: bfloat16
         language_model_only: true
         # Includes prompt and generated tokens in each sequence.
@@ -139,11 +137,11 @@ applications:
         logprobs_mode: processed_logprobs
         trust_remote_code: false
 
-  - name: sample-qwen4-35b-a3b
+  - name: sample-qwen36-35b-a3b
     import_path: sampler
-    route_prefix: /api/v1/sampler/Qwen/Qwen4-35B-A3B
+    route_prefix: /api/v1/sampler/Qwen/Qwen3.6-35B-A3B
     args:
-      model_id: ms://Qwen/Qwen4-35B-A3B
+      model_id: ms://Qwen/Qwen3.6-35B-A3B
       node_selector: {twinkle-node: b}
       sampler_type: vllm
       min_replicas: 1
@@ -257,7 +255,7 @@ applications:
       device_group: {name: model, ranks: 2, device_type: cuda}
       device_mesh: {device_type: cuda, dp_size: 2}
 
-  # One resident vLLM sampler for the 4B model, including LoRA GRPO rollouts.
+  # One on-demand vLLM sampler for the 4B model, including LoRA GRPO rollouts.
   - name: sample-qwen35-4b
     import_path: sampler
     route_prefix: /api/v1/sampler/Qwen/Qwen3.5-4B
@@ -265,8 +263,9 @@ applications:
       model_id: ms://Qwen/Qwen3.5-4B
       node_selector: {twinkle-node: c}
       sampler_type: vllm
-      min_replicas: 1
+      min_replicas: 0
       max_replicas: 1
+      idle_timeout_s: 600
       target_ongoing_requests: 8
       queue_config: *sampler_queue
       nproc_per_node: 1
@@ -274,7 +273,6 @@ applications:
       device_mesh: {device_type: cuda, dp_size: 1}
       engine_args:
         tensor_parallel_size: 1
-        safetensors_load_strategy: prefetch
         dtype: bfloat16
         language_model_only: true
         max_model_len: 8192
