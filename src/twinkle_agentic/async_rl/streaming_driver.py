@@ -331,6 +331,10 @@ class StreamingDriver:
         #: Rows of the replayed, unacknowledged delivery the trainer had already trained when the
         #: checkpoint was taken; the next delivery hands out the rest only.
         self._replay_skip_rows: int = 0
+        #: Absolute rows already covered by the checkpoint that produced the current replayed
+        #: delivery. The trainer reports rows relative to what this incarnation returned, so a
+        #: second checkpoint adds this prefix before persisting replay_skip_rows.
+        self._delivery_skip_rows: int = 0
         self._stale_groups: deque[_Group] = deque()
         self._ready_rows = 0
         self._thread: Optional[threading.Thread] = None
@@ -529,6 +533,7 @@ class StreamingDriver:
                     raise RuntimeError(
                         f'StreamingDriver replay_skip_rows={skip} exceeds the {len(trajs)} rows of the '
                         'replayed delivery; the checkpoint does not match this driver.')
+                self._delivery_skip_rows = skip
                 trajs, samples, scores = trajs[skip:], samples[skip:], scores[skip:]
                 version_spans = version_spans[skip:]
             self._lock.notify_all()
@@ -638,10 +643,12 @@ class StreamingDriver:
         and avoids a second event journal beside the model checkpoint. A plain dict, tensors
         included: the checkpoint write moves them into ``component_states.safetensors``.
 
-        ``trained_rows`` is how many physical rows of the current delivery the trainer had already
-        trained. A collected delivery can contain more rows than ``batch_size``; only a count that
-        covers every row in that actual delivery drops its queries, while a partial delivery is
-        replayed and hands out the untrained rows.
+        ``trained_rows`` is how many physical rows returned by this driver incarnation the trainer
+        has already trained. A resumed driver returns only the remaining rows, so ``state_dict``
+        adds the rows covered by the checkpoint that produced that replay. A collected delivery can
+        contain more rows than ``batch_size``; only a count that covers every row in that actual
+        delivery drops its queries, while a partial delivery is replayed and hands out the untrained
+        rows.
         """
         with self._lock:
             groups = self._snapshot_groups()
@@ -650,11 +657,13 @@ class StreamingDriver:
             # reports: outside a delivery it is the trainer's step offset, not rows of a delivery
             # held here, and must neither reduce the count nor skip rows of the next delivery.
             unacked = bool(self._unacked)
-            trained = int(trained_rows) if unacked else 0
+            unacked_rows = self._rows_for_groups(self._unacked)
+            # The trainer sees only the rows returned after a resume. Re-add the old checkpoint's
+            # absolute prefix so a second checkpoint still drops a fully trained original delivery.
+            trained = min(unacked_rows, self._delivery_skip_rows + max(0, int(trained_rows))) if unacked else 0
             # `handed` is what the restored driver will count: the replayed delivery is handed out
             # again, so it is not part of the count; a batch-tail checkpoint keeps it. A caller that
             # reports no count (`trained_rows=0`) gets the whole delivery replayed.
-            unacked_rows = self._rows_for_groups(self._unacked)
             replayed = unacked and trained < unacked_rows
             state = {
                 'format': 'twinkle.streaming-driver.v1',
@@ -713,6 +722,7 @@ class StreamingDriver:
         # The next pull acknowledges the last delivery, even if the trainer skipped its update.
         self._consumed_batches = self._handed
         self._unacked = []
+        self._delivery_skip_rows = 0
 
     def _snapshot_groups(self) -> List[_Group]:
         """Collect the queries a resume must replay: active, ready, and the unacknowledged delivery."""
@@ -768,6 +778,7 @@ class StreamingDriver:
                 # A batch-tail checkpoint: the delivery was trained in full. Its queries are not
                 # replayed, so no generation is spent on rows the trainer must never see again.
                 self._replay_skip_rows = 0
+                self._delivery_skip_rows = 0
             self._exhausted = self.max_steps is not None and self._handed >= self.max_steps
             saved_live = _nonnegative_component_state_int(state, 'live', default=None)
             active_live = _nonnegative_component_state_int(state, 'active_live', default=None)
@@ -896,6 +907,7 @@ class StreamingDriver:
             self._groups.clear()
             self._ready.clear()
             self._unacked = []
+            self._delivery_skip_rows = 0
             self._stale_groups.clear()
             self._ready_rows = self._live = self._inflight = 0
         while not self._events.empty():

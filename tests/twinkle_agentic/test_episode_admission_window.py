@@ -270,3 +270,60 @@ def test_mid_batch_checkpoint_replays_overshoot_rows_after_batch_size():
     finally:
         restored._pending.clear()
         restored.close()
+
+
+def test_second_checkpoint_adds_the_replayed_prefix_to_the_remaining_rows():
+    source_rollout = _Rollout()
+    source = StreamingDriver(
+        [{"prompt": 0}, {"prompt": 1}],
+        source_rollout,
+        batch_size=8,
+        num_generations=4,
+        max_steps=3,
+        max_staleness=1,
+    )
+    try:
+        with source._lock:
+            source._admit()
+            groups = [source._groups["0"], source._groups["1"]]
+        _finish_groups(source, source_rollout, groups[:1], rows_per_episode=1)
+        _finish_groups(source, source_rollout, groups[1:], rows_per_episode=2)
+        rows, _ = source._next_batch()
+        assert len(rows) == 12
+
+        first = source.state_dict(trained_rows=4)
+        assert first["replay_skip_rows"] == 4
+    finally:
+        source.close()
+
+    restored_rollout = _Rollout()
+    restored = StreamingDriver([], restored_rollout, batch_size=8, num_generations=4, max_steps=3, max_staleness=1)
+    try:
+        restored.load_state_dict(first)
+        restored_groups = [restored._groups["0"], restored._groups["1"]]
+        _finish_groups(restored, restored_rollout, restored_groups[:1], rows_per_episode=1)
+        _finish_groups(restored, restored_rollout, restored_groups[1:], rows_per_episode=2)
+        remaining, facts = restored._next_batch()
+        assert len(remaining) == facts["num_rows"] == 8
+
+        # The trainer reports the rows of this (remaining) delivery, not the four rows that the
+        # first checkpoint already covered. A partial second checkpoint must persist 4 + 2 = 6.
+        partial = restored.state_dict(trained_rows=2)
+        assert partial["replay_skip_rows"] == 6
+        assert partial["handed"] == 0
+
+        # After all remaining rows, 4 + 8 covers the original 12-row delivery.
+        complete = restored.state_dict(trained_rows=facts["num_rows"])
+        assert complete["replay_skip_rows"] == 12
+        assert complete["handed"] == 1
+    finally:
+        restored.close()
+
+    rollout = _Rollout()
+    resumed = StreamingDriver([], rollout, batch_size=8, num_generations=4, max_steps=3, max_staleness=1)
+    try:
+        resumed.load_state_dict(complete)
+        assert resumed._groups == {}
+        assert not rollout.futures_by_episode
+    finally:
+        resumed.close()
