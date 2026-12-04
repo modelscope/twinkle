@@ -5,6 +5,8 @@ import asyncio
 import hashlib
 import hmac
 import logging
+import os
+import time
 import uuid
 
 import json
@@ -58,13 +60,29 @@ async def submit_upload(router, token: str, body: UploadToHubRequest) -> TaskEnv
                 write.cancel()
                 logger.warning("Could not finish recording progress for %s", request_id, exc_info=True)
 
-        def transfer():
-            with manager.hold_upload_dir(body.checkpoint_dir) as folder:
-                return HubOperation.upload_checkpoint(
-                    repo_id=body.hub_model_id, folder_path=folder, token=body.hub_token or token, report=report)
+        def transfer(folder):
+            parsed = manager.parse_path(body.checkpoint_dir)
+            hub_model_id = HubOperation.remove_source_type(body.hub_model_id)
+            if not hub_model_id:
+                # Unnamed destination: the caller's own namespace, the trained base, the upload time.
+                run = manager.training_run_manager.get(parsed.training_run_id) if parsed is not None else None
+                name = ((run.base_model if run is not None and run.base_model else os.path.basename(folder))
+                        or 'checkpoint').replace('/', '_')
+                hub_model_id = f'{HubOperation.user_name(body.hub_token or token)}/{name}-{time.strftime("%Y%m%d%H%M%S")}'
+                logger.info('upload destination not given, using %s', hub_model_id)
+            return hub_model_id, HubOperation.upload_checkpoint(
+                repo_id=hub_model_id, folder_path=folder, token=body.hub_token or token, report=report)
 
-        revision = await router.call_backend(transfer)
-        return UploadToHubResponse(repo_id=HubOperation.remove_source_type(body.hub_model_id), revision=revision)
+        def pinned_transfer():
+            with manager.hold_upload_dir(body.checkpoint_dir) as folder:
+                return transfer(folder)
+
+        hub_model_id, revision = await router.call_backend(pinned_transfer)
+        parsed = manager.parse_path(body.checkpoint_dir)
+        if parsed is not None:
+            # The run listing says where its checkpoint was published.
+            manager.record_hub_upload(parsed.training_run_id, hub_model_id, revision)
+        return UploadToHubResponse(repo_id=hub_model_id, revision=revision)
 
     record = await router.state.get_future(request_id) if fingerprint is not None else None
     if record is None:

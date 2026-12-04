@@ -199,6 +199,20 @@ class TrainingRunManager:
         finally:
             release_lock(lock)
 
+    def update_user_metadata(self, model_id: str, metadata: dict[str, Any]) -> None:
+        """Merge metadata into the run's record without rewriting its storage location."""
+        model_dir = self.get_model_dir(model_id)
+        lock = FileLock(str(model_dir / '.run.lock'))
+        acquire_lock(lock, blocking=True)
+        try:
+            path = model_dir / TRAIN_RUN_INFO_FILENAME
+            info = self._read_json_file(path)
+            if info:
+                info['user_metadata'] = {**(info.get('user_metadata') or {}), **metadata}
+                self._write_json_atomic(path, info)
+        finally:
+            release_lock(lock)
+
     def list_runs(self, limit: int = 20, offset: int = 0) -> TrainingRunsResponse:
         """
         List training runs for the current user.

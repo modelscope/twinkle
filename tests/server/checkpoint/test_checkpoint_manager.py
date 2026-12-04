@@ -517,7 +517,7 @@ async def test_load_and_resume_use_public_directory_while_sampler_cache_uses_ver
         other.resolve_checkpoint_dir(uri)
 
 
-@pytest.mark.parametrize('path', ['org/model', '/external/checkpoint', './relative/checkpoint'])
+@pytest.mark.parametrize('path', ['/external/checkpoint', './relative/checkpoint'])
 def test_external_load_paths_are_preserved(manager, path):
     load = manager.resolve_load_path(path)
     assert load.checkpoint_name == path and load.checkpoint_dir is None
@@ -536,6 +536,19 @@ def test_weights_metadata_routes_only_external_models_to_hub(manager, monkeypatc
             manager.resolve_load_path(path)
     assert manager.get_weights_info('org/model') == hub.return_value
     hub.assert_called_once_with('org/model')
+
+
+def test_external_hub_id_is_downloaded_for_resume(manager, monkeypatch):
+    """A repo id is not a directory: resume fetches it into the hub cache."""
+    downloaded = []
+
+    def download(path, token=None):
+        downloaded.append((path, token))
+        return '/hub/cache/org/model'
+
+    monkeypatch.setattr('twinkle_server.checkpoint.checkpoint_manager.HubOperation.download_model', download)
+    assert manager.resolve_checkpoint_dir('org/model') == '/hub/cache/org/model'
+    assert downloaded == [('org/model', manager.token)]
 
 
 @pytest.mark.asyncio

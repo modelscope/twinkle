@@ -12,6 +12,7 @@ obtain the ModelManagement instance at request time.
 from __future__ import annotations
 
 import asyncio
+import os
 import torch
 from collections.abc import Callable
 from fastapi import Depends, FastAPI, HTTPException, Request
@@ -22,6 +23,7 @@ if TYPE_CHECKING:
     from .app import ModelManagement
 
 import twinkle.protocol.types as types
+from twinkle.hub import HubOperation
 from twinkle.protocol.serialize import deserialize_object
 from twinkle_server.checkpoint import create_checkpoint_manager
 from twinkle_server.exceptions import RequestRejectedError
@@ -608,8 +610,12 @@ def _register_model_twinkle_routes(app: FastAPI, self_fn: Callable[[], ModelMana
             checkpoint_manager = create_checkpoint_manager(token)
             resolved = checkpoint_manager.resolve_load_path(body.name)
             model_adapter = self.resolve_model_adapter_name(adapter_name)
+            checkpoint_dir = resolved.managed_directory or resolved.checkpoint_name
+            if resolved.managed_directory is None and not os.path.isdir(checkpoint_dir):
+                # A Hub repo id: the network I/O of its download stays off the event loop.
+                checkpoint_dir = await asyncio.to_thread(HubOperation.download_model, checkpoint_dir, token=token)
             ret = await restore_checkpoint_weights(
-                self, 'resume_from_checkpoint', resolved.managed_directory or resolved.checkpoint_name,
+                self, 'resume_from_checkpoint', checkpoint_dir,
                 managed_directory=resolved.managed_directory,
                 resume_only_model=body.resume_only_model, adapter_name=model_adapter)
             return {'result': ret}

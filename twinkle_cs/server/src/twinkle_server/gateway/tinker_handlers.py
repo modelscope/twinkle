@@ -205,6 +205,7 @@ def _register_gateway_tinker_routes(app: FastAPI, self_fn: Callable[[], GatewayS
                 HubOperation.push_to_hub(repo_id=hub_model_id, folder_path=folder, token=token, private=True)
 
         await asyncio.to_thread(publish)
+        checkpoint_manager.record_hub_upload(run_id, hub_model_id, None)
 
         return Response(status_code=204)
 

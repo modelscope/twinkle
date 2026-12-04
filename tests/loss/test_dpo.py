@@ -117,7 +117,7 @@ class TestDPOLoss:
         loss_fn = DPOLoss(beta=0.1)
         labels = torch.randint(0, 10, (3, 5))
         logps = torch.randn(3, 5)
-        with pytest.raises(AssertionError, match='even'):
+        with pytest.raises(AssertionError, match=r'only 3 rows, which cannot form whole chosen/rejected pairs'):
             loss_fn({'labels': labels}, {'logps': logps})
 
     def test_dpo_from_logits(self):

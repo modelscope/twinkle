@@ -403,6 +403,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             init_strategy: Optional[str] = None,
             use_liger_kernel: bool = False,
             liger_kernel_config: Optional[Dict[str, Any]] = None,
+            kernels: Optional[List[str]] = None,
             **kwargs):
         os.environ['TOKENIZERS_PARALLELISM'] = 'true'
         # Opt-out of the cuDNN SDPA backend (falls back to flash/mem-efficient, numerically
@@ -512,13 +513,16 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
 
         if neftune_noise_alpha:
             self._activate_neftune(neftune_noise_alpha)
-        # Post-load module surgery (Liger op kernels, token-vocab growth, weight re-init) is gated
-        # worker-side for the same reason as gradient_checkpointing above: under Ray the driver holds a
-        # proxy stub, so reaching into ``model.model`` there only mutates the stub and silently no-ops.
-        # All three run before the optimizer group is built so it sees the final parameters. The order
+        # Post-load module surgery (Liger op kernels, opt-in kernels, token-vocab growth, weight re-init) is
+        # gated worker-side for the same reason as gradient_checkpointing above: under Ray the driver holds
+        # a proxy stub, so reaching into ``model.model`` there only mutates the stub and silently no-ops.
+        # All four run before the optimizer group is built so it sees the final parameters. The order
         # mirrors the legacy post-construction sequence: kernelize, then grow the vocab, then re-init.
         if use_liger_kernel:
             self._apply_liger_kernel(liger_kernel_config)
+        if kernels:
+            from twinkle.kernel import kernelize, select_kernel_ops
+            kernelize(self.model, select_kernel_ops(kernels))
         if new_special_tokens:
             self._apply_new_special_tokens(new_special_tokens)
         if init_strategy is not None:

@@ -1,4 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
+import importlib.util
 from types import SimpleNamespace
 
 import pytest
@@ -6,9 +7,9 @@ import torch
 import torch.nn.functional as F
 
 from twinkle import Platform
+from twinkle.kernel import kernelize, select_kernel_ops
 from twinkle.kernel.ops import fla
 from twinkle.kernel.ops.fla import npu
-from twinkle.model.transformers.multi_lora_transformers import MultiLoraTransformersModel
 from twinkle.model.transformers.strategy import sequence_parallel as sp
 from twinkle.model.transformers.strategy.sequence_parallel import linear_attention_sp
 from twinkle.patch.gdn_padding_free import GatedDeltaNetPaddingFreePatch
@@ -69,7 +70,7 @@ def _preserve_patches(monkeypatch, decoder):
 
 
 def _install(model):
-    MultiLoraTransformersModel._install_ascend_fla(SimpleNamespace(model=model))
+    kernelize(model, select_kernel_ops(['fla']))
 
 
 def test_native_hf_forward_and_backward(tiny_model, fake_ascend, monkeypatch):
@@ -86,12 +87,14 @@ def test_native_hf_forward_and_backward(tiny_model, fake_ascend, monkeypatch):
     mask[0, -2:] = 0
     y_ref = other(x, attention_mask=mask)
     g_ref, = torch.autograd.grad(y_ref.square().mean(), x)
-    globals_before = hf.torch_chunk_gated_delta_rule, getattr(hf, 'causal_conv1d_fn', None)
+    global_api = not hasattr(layer, 'causal_conv1d_fn')
+    conv_before, chunk_before = getattr(hf, 'causal_conv1d_fn', None), hf.torch_chunk_gated_delta_rule
+    monkeypatch.setattr(hf, 'causal_conv1d_fn', conv_before, raising=False)  # restore the global swap
 
     _install(tiny_model)
     assert npu.apply_qwen3_5_fla(tiny_model) == 0
     # Transformers >=5.25 re-kernelizes on train()/eval() when `kernels` is installed;
-    # the instance-level NPU FLA forward must survive mode transitions.
+    # the NPU FLA operators must survive mode transitions.
     tiny_model.train()
     tiny_model.eval()
     tiny_model.train()
@@ -99,11 +102,15 @@ def test_native_hf_forward_and_backward(tiny_model, fake_ascend, monkeypatch):
     torch.testing.assert_close(y, y_ref)
     g, = torch.autograd.grad(y.square().mean(), x)
     torch.testing.assert_close(g, g_ref)
-    assert [call[0] for call in fake_ascend] == ['conv', 'chunk']
+    # The module-global API only needs the convolution: HF routes the delta rule to fla itself.
+    assert [call[0] for call in fake_ascend] == (['conv'] if global_api else ['conv', 'chunk'])
     assert not hasattr(other, '_twinkle_npu_fla_ops')
-    assert globals_before == (hf.torch_chunk_gated_delta_rule, getattr(hf, 'causal_conv1d_fn', None))
+    assert 'forward' not in vars(layer)  # class-level wrappers such as Ulysses SP keep running
+    assert hf.torch_chunk_gated_delta_rule is chunk_before
+    if global_api:
+        assert hf.causal_conv1d_fn.__wrapped__ is conv_before
 
-    if not hasattr(layer, 'causal_conv1d_fn'):  # HF's module-global API
+    if global_api:
         from transformers.cache_utils import DynamicCache
 
         hook_calls = []
@@ -116,23 +123,25 @@ def test_native_hf_forward_and_backward(tiny_model, fake_ascend, monkeypatch):
         layer(x, attention_mask=mask)
         assert hook_calls == ['pre', 'post']
         fake_ascend.clear()
-        # The cache prefill and step both stay on the native HF path.
+        # The cache prefill convolves the cached and new states with FLA; the single-token step
+        # keeps HF's causal_conv1d_update.
         with torch.no_grad():
             cache = DynamicCache(config=tiny_model.config)
             layer(x[:, :2], cache_params=cache)
             step = layer(x[:, 2:3], cache_params=cache)
         assert step.shape == x[:, 2:3].shape
-        assert fake_ascend == []
+        assert [call[0] for call in fake_ascend] == ['conv']
 
         from inspect import signature, unwrap
 
         if 'cache' in signature(unwrap(type(layer).forward)).parameters:
+            fake_ascend.clear()
             with torch.no_grad():
                 cache = DynamicCache(config=tiny_model.config)
                 layer(x[:, :2], cache=cache)
                 step = layer(x[:, 2:3], cache=cache)
             assert step.shape == x[:, 2:3].shape
-            assert fake_ascend == []
+            assert [call[0] for call in fake_ascend] == ['conv']
 
     fake_ascend.clear()
     monkeypatch.setattr(npu, 'is_npu_tensor', lambda _: False)
@@ -159,7 +168,7 @@ def test_legacy_instance_callables(fake_ascend, monkeypatch):
             return self.chunk_gated_delta_rule(qkv, qkv, qkv)[0]
 
     # Test the legacy API without requiring two Transformers versions in one environment.
-    monkeypatch.setattr(npu, 'is_qwen35_gdn', lambda layer, **_: type(layer) is LegacyLayer)
+    monkeypatch.setattr(npu, 'is_gated_delta_net', lambda layer: type(layer) is LegacyLayer)
     layer = LegacyLayer()
     assert npu.apply_qwen3_5_fla(layer) == 1
     x = torch.randn(1, 2, 4)
@@ -176,7 +185,7 @@ def test_packed_native_and_ulysses_routes(tiny_model, fake_ascend, monkeypatch):
     decoder = tiny_model.model.layers[0]
     layer = decoder.linear_attn
     _preserve_patches(monkeypatch, decoder)
-    monkeypatch.setattr(linear_attention_sp, '_iter_qwen35_gated_delta_net_classes', lambda: iter([type(layer)]))
+    monkeypatch.setattr(linear_attention_sp, 'iter_gated_delta_net_classes', lambda: iter([type(layer)]))
     # Simulate another host in the same worker installing the SP class wrapper first.
     sp.Qwen3_5GatedDeltaNetUlyssesPatch()(None, sequence_parallel=SimpleNamespace(rp_world_size=1))
     _install(tiny_model)
@@ -235,3 +244,36 @@ def test_npu_fallback_does_not_use_cuda_kernels(tiny_model, fake_ascend, monkeyp
     with pytest.raises(NotImplementedError, match='Packed GatedDeltaNet on Ascend'):
         layer(x, cu_seq_lens_q=torch.tensor([0, 1, 2], dtype=torch.int32))
     assert fake_ascend == []
+
+
+@pytest.mark.skipif(importlib.util.find_spec('torch_npu') is None, reason='requires Ascend NPU (torch_npu)')
+def test_npu_packed_sequences_stay_apart(monkeypatch):
+    """With real FLA on NPU, a packed sequence must match the same sequence run on its own."""
+    import torch_npu  # noqa: F401
+    pytest.importorskip('fla')
+    from transformers import Qwen3_5ForCausalLM, Qwen3_5TextConfig
+    from transformers.models.qwen3_5 import modeling_qwen3_5 as hf
+
+    monkeypatch.setenv('TWINKLE_NPU_FLA', '1')
+    monkeypatch.setattr(hf, 'causal_conv1d_fn', getattr(hf, 'causal_conv1d_fn', None), raising=False)
+    config = Qwen3_5TextConfig(
+        vocab_size=64, hidden_size=256, intermediate_size=512, num_hidden_layers=1,
+        num_attention_heads=4, num_key_value_heads=2, head_dim=64,
+        linear_key_head_dim=64, linear_value_head_dim=64, linear_num_key_heads=2,
+        linear_num_value_heads=4, linear_conv_kernel_dim=4, layer_types=['linear_attention'],
+    )
+    torch.manual_seed(0)
+    model = Qwen3_5ForCausalLM(config).to('npu', torch.bfloat16)
+    decoder = model.model.layers[0]
+    _preserve_patches(monkeypatch, decoder)
+    _install(model)
+    assert npu.installed_fla_ops(decoder.linear_attn) is not None
+    GatedDeltaNetPaddingFreePatch()(model)
+
+    first, second = 48, 80
+    x = torch.randn(1, first + second, config.hidden_size, device='npu', dtype=torch.bfloat16)
+    cu = torch.tensor([0, first, first + second], dtype=torch.int32, device='npu')
+    with torch.no_grad():
+        packed = decoder(x, position_embeddings=None, cu_seq_lens_q=cu)
+        alone = decoder(x[:, first:].contiguous(), position_embeddings=None)
+    torch.testing.assert_close(packed[:, first:].float(), alone.float(), rtol=0, atol=1e-2)

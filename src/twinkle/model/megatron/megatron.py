@@ -2397,14 +2397,23 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
             # full weights with adapter_name='' while the model is still PeftModel-wrapped, and indexing
             # peft_config[''] there raises KeyError.
             if is_peft_format and isinstance(model[0], PeftModel):
-                config = model[0].peft_config[adapter_name]
-                target_modules = config.target_modules
-                config.target_modules = 'all-linear'
-                model[0].peft_config[adapter_name].save_pretrained(output_dir)
-                config.target_modules = target_modules
+                self._adapter_config_for_save(model[0].peft_config[adapter_name]).save_pretrained(output_dir)
 
         if dist.is_initialized():
             dist.barrier()
+
+    @staticmethod
+    def _adapter_config_for_save(config: PeftConfig) -> PeftConfig:
+        """The adapter config a checkpoint records, carrying the LoRA scope its reload can act on.
+
+        The config in use holds this host's expansion of the caller's target spec (per chunk, with
+        backend-specific module names), which means nothing where the adapter is reloaded. The
+        caller's request, kept on the config as ``_requested_target_modules``, is recorded instead;
+        an adapter added from a directory carries none and keeps the widest keyword.
+        """
+        from dataclasses import replace
+
+        return replace(config, target_modules=getattr(config, '_requested_target_modules', None) or 'all-linear')
 
     def _save_megatron_format(self, output_dir: str, adapter_name: str, lora_converter=None):
         """Save in Megatron checkpoint format."""
@@ -2430,7 +2439,7 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         if is_global_zero:
             self.hf_config.save_pretrained(output_dir)
             if isinstance(model[0], PeftModel):
-                model[0].peft_config[adapter_name].save_pretrained(output_dir)
+                self._adapter_config_for_save(model[0].peft_config[adapter_name]).save_pretrained(output_dir)
 
         # Finalize barrier: ensure all ranks finish writing model_rank*.pt
         # before the caller proceeds (e.g. uploading / loading the ckpt).
@@ -2503,6 +2512,9 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
             # wrapped by get_target_modules itself.
             original_target_modules = config_or_dir.target_modules or []
             original_modules_to_save = list(config_or_dir.modules_to_save or [])
+            # The loop overwrites target_modules on this very object with each chunk's expansion. The
+            # request stays reachable beside it: it is what a saved adapter_config has to record.
+            config_or_dir._requested_target_modules = original_target_modules
 
         _models = []
         for _model in model:
@@ -2800,6 +2812,7 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         target_modules = config.target_modules
         config.target_modules = 'all-linear'
         _peft_config = config.to_dict() if hasattr(config, 'to_dict') else dict(config)
+        config.target_modules = target_modules
         _peft_config['target_modules'] = target_modules
         return _peft_config
 

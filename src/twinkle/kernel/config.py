@@ -11,7 +11,7 @@ the mapping fully replaces the default config, it is not incremental. This dict 
 """
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Iterable
 
 from .registry import KernelChoice
 
@@ -120,3 +120,18 @@ def _build() -> dict[Any, Any]:
 
 
 DEFAULT_KERNEL_CONFIG = _build()
+
+
+def select_kernel_ops(ops: Iterable[str]) -> dict[Any, KernelChoice]:
+    """The ``DEFAULT_KERNEL_CONFIG`` entries whose op is in ``ops`` (e.g. ``['fla']``).
+
+    Each op's own availability check decides the platform it applies to, so an op unavailable
+    on the current device keeps the original implementation when the result is kernelized.
+    Raises ``ValueError`` for an op name no default entry uses.
+    """
+    ops = set(ops)
+    known = {choice.op for choice in DEFAULT_KERNEL_CONFIG.values()}
+    unknown = ops - known
+    if unknown:
+        raise ValueError(f'Unknown kernel ops {sorted(unknown)}; choose from {sorted(known)}.')
+    return {target: choice for target, choice in DEFAULT_KERNEL_CONFIG.items() if choice.op in ops}

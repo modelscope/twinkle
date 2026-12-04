@@ -393,7 +393,10 @@ async def test_checkpoint_consumers_keep_backend_path_and_options(monkeypatch, t
     async def save(name, output_dir):
         Path(output_dir, name).mkdir()
 
-    path = (await manager.save_training('run', 'step', save))[0] if local else 'org/model'
+    # An external filesystem path, not a repo id: a bare id is downloaded by the resume route.
+    external = tmp_path / 'external' / 'checkpoint'
+    external.mkdir(parents=True)
+    path = (await manager.save_training('run', 'step', save))[0] if local else str(external)
     directory = str(manager.get_ckpt_dir('run', 'weights/step')) if local else path
     monkeypatch.setattr(handlers, 'create_checkpoint_manager', lambda *args, **kwargs: manager)
     service = _SchedulingManagement()

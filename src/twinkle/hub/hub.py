@@ -177,6 +177,11 @@ class HubOperation:
         return hub.load_dataset(cls.remove_source_type(dataset_id), subset_name, split, streaming, revision, **kwargs)
 
     @classmethod
+    def user_name(cls, token: Optional[str] = None) -> str:
+        """The hub namespace of the account behind ``token`` (``MODELSCOPE_API_TOKEN`` when None)."""
+        return MSHub.user_name(token)
+
+    @classmethod
     def download_model(cls,
                        model_id_or_path: Optional[str] = None,
                        revision: Optional[str] = None,
@@ -231,6 +236,16 @@ class HubOperation:
 
 
 class MSHub(HubOperation):
+    
+    @classmethod
+    def user_name(cls, token: Optional[str] = None) -> str:
+        requires('modelscope-hub')
+        from modelscope_hub import HubApi
+        name = HubApi(token=token).whoami().username
+        if not name:
+            raise RuntimeError('ModelScope returned no username for this token.')
+        return name
+
     @staticmethod
     def _ensure_configuration(folder_path):
         config = Path(folder_path) / 'configuration.json'
