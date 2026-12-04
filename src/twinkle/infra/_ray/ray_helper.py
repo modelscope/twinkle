@@ -547,10 +547,17 @@ class RayHelper:
 
     @staticmethod
     def execute_all_sync(method_name: str, workers_and_args: List[Tuple[Any, List[Any], Dict[str, Any]]], *,
-                         timeout=None):
-        """Execute method and return results; ``timeout`` bounds the whole ``ray.get``."""
+                         timeout=None, wait_for_all: bool = False):
+        """Collect results, optionally retaining ownership until every task exits."""
         import ray
-        return ray.get(RayHelper.execute_all_async(method_name, workers_and_args), timeout=timeout)
+        refs = RayHelper.execute_all_async(method_name, workers_and_args)
+        try:
+            return ray.get(refs, timeout=timeout)
+        except Exception:
+            if wait_for_all and refs:
+                # A failed or timed-out get does not stop the other tasks.
+                ray.wait(refs, num_returns=len(refs), fetch_local=False)
+            raise
 
     @staticmethod
     def execute_all_async(method_name: str, workers_and_args: List[Tuple[Any, List[Any], Dict[str, Any]]]):

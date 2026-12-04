@@ -42,6 +42,32 @@ def test_full_resume_restores_weights_and_optional_training_state(tmp_path, weig
         assert wrapper.optimizer_group[''].gradient_accumulation_steps == 2
 
 
+@pytest.mark.parametrize('has_rank_state', [True, False])
+def test_resume_uses_only_its_own_rank_rng(tmp_path, monkeypatch, has_rank_state):
+    from unittest.mock import Mock
+    from twinkle.model.transformers import transformers
+
+    wrapper = object.__new__(TransformersModel)
+    wrapper.optimizer_group = {'adapter': SimpleNamespace(scaler=None)}
+    wrapper._load_optimizer = Mock()
+    wrapper._load_rng_state = Mock()
+    monkeypatch.setattr(transformers.dist, 'is_initialized', lambda: True)
+    monkeypatch.setattr(transformers.dist, 'get_rank', lambda: 1)
+    (tmp_path / 'trainer_state.json').write_text(json.dumps({'cur_step': 4, 'gradient_accumulation_steps': 2}))
+    (tmp_path / 'rng_state_rank_0.pt').touch()
+    (tmp_path / 'rng_state.pt').touch()
+    own_state = tmp_path / 'rng_state_rank_1.pt'
+    if has_rank_state:
+        own_state.touch()
+
+    wrapper._restore_training_state(str(tmp_path), adapter_name='adapter')
+    if has_rank_state:
+        wrapper._load_rng_state.assert_called_once_with(str(own_state))
+    else:
+        wrapper._load_rng_state.assert_not_called()
+    assert wrapper.optimizer_group['adapter'].cur_step == 4
+
+
 @pytest.mark.parametrize('offload_model', [False, True])
 @pytest.mark.parametrize('offload_optimizer', [False, True])
 def test_offload_handle_selects_model_and_optimizer_independently(offload_model, offload_optimizer):

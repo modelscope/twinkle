@@ -82,20 +82,6 @@ class _TransformersTinkerCompatMixin(TwinkleCompatModelBase):
         metric = super().calculate_metric(is_training, **kwargs)
         return clean_metrics(metric)
 
-    @remote_function()
-    def tinker_load(self, *, checkpoint_name: str, output_dir: str | None = None, **kwargs):
-        """Load a checkpoint from an already-resolved location.
-
-        Path resolution (token isolation, twinkle-vs-external path shapes) belongs to the
-        handler layer: it is a server storage policy, and this class runs inside a Ray
-        actor as a compute backend. Keeping it here meant a checkpoint-layout change had
-        to touch GPU-side code -- the hardest layer to test -- and the resolution block
-        was duplicated verbatim in the megatron backend.
-        """
-        if output_dir is not None:
-            return super().load(name=checkpoint_name, output_dir=output_dir, **kwargs)
-        return super().load(name=checkpoint_name, **kwargs)
-
     # ------------------------------------------------------------------
     # Twinkle-native methods (InputFeature/Trajectory-based I/O)
     # ------------------------------------------------------------------

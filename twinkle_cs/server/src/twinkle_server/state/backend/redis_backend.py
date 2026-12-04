@@ -7,7 +7,7 @@ from collections.abc import Callable
 from typing import Any
 
 from twinkle_server.telemetry.metrics import MetricsRegistry
-from .base import ConcurrencyError, StateBackend
+from .base import AtomicUpdateUnconfirmedError, ConcurrencyError, StateBackend
 
 try:
     import redis.asyncio as aioredis
@@ -161,28 +161,31 @@ class RedisBackend(StateBackend):
                     await pipe.execute()
                     self._metrics.redis_update_atomic_retries.record(attempt)
                     return True if return_changed else new_value
-                except WatchError as exc:
-                    # redis-py also wraps a lost watched connection as WatchError.
-                    # Once EXEC was sent, its outcome may be unknown, not aborted.
-                    transport_failure = isinstance(exc.__context__,
-                                                   (RedisConnectionError, RedisTimeoutError)) or (str(exc).startswith(
-                                                       ('A ConnectionError occurred', 'A TimeoutError occurred')))
-                    if executing and transport_failure:
-                        raise RedisConnectionError('Atomic update outcome could not be confirmed') from exc
-                    self._metrics.redis_update_atomic_conflicts.add(1)
-                    backoff = min(
-                        _UPDATE_ATOMIC_BASE_BACKOFF_SECONDS * (2**attempt),
-                        _UPDATE_ATOMIC_MAX_BACKOFF_SECONDS,
+                except (WatchError, RedisConnectionError, RedisTimeoutError) as exc:
+                    # redis-py can wrap a lost watched connection as WatchError.
+                    conflict = (
+                        isinstance(exc, WatchError)
+                        and not isinstance(exc.__context__, (RedisConnectionError, RedisTimeoutError))
+                        and not str(exc).startswith(('A ConnectionError occurred', 'A TimeoutError occurred'))
                     )
-                    await asyncio.sleep(backoff * random.random())
-                    continue
-                except (RedisConnectionError, RedisTimeoutError):
-                    self._metrics.redis_health.set(0)
-                    connection_failures += 1
-                    if executing or connection_failures >= 3:
-                        raise
-                    # Before EXEC there was no mutation, so reconnecting is safe.
-                    await asyncio.sleep(0.05 * connection_failures)
+                    if conflict:
+                        self._metrics.redis_update_atomic_conflicts.add(1)
+                        delay = random.random() * min(
+                            _UPDATE_ATOMIC_BASE_BACKOFF_SECONDS * (2**attempt),
+                            _UPDATE_ATOMIC_MAX_BACKOFF_SECONDS,
+                        )
+                    else:
+                        self._metrics.redis_health.set(0)
+                        if executing:
+                            raise AtomicUpdateUnconfirmedError('Atomic update outcome could not be confirmed') from exc
+                        connection_failures += 1
+                        if connection_failures >= 3:
+                            if isinstance(exc, WatchError):
+                                raise RedisConnectionError('Redis connection unavailable before atomic update') from exc
+                            raise
+                        # Before EXEC there was no mutation, so reconnecting is safe.
+                        delay = 0.05 * connection_failures
+            await asyncio.sleep(delay)
         self._metrics.redis_update_atomic_retries.record(_UPDATE_ATOMIC_MAX_RETRIES)
         raise ConcurrencyError(f'update_atomic exhausted {_UPDATE_ATOMIC_MAX_RETRIES} retries on key {key!r}')
 

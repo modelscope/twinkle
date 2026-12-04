@@ -1,7 +1,7 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 """Typer-based operations CLI.
 
-Provides four subcommands:
+Provides these subcommands:
 
 - ``launch``           — start the Twinkle Server from a YAML config.
 - ``check-config``     — validate a config file; exit 0 on success, non-zero
@@ -10,6 +10,7 @@ Provides four subcommands:
                         as YAML or JSON.
 - ``clear persistence``— delete persisted state for the namespace derived
                         from a config file.
+- ``migrate-checkpoints`` — inspect or migrate checkpoint storage offline.
 """
 from __future__ import annotations
 
@@ -20,6 +21,7 @@ import sys
 import typer
 import yaml
 from pathlib import Path
+from typing import Annotated
 
 from twinkle_server.config import ServerConfig
 from twinkle_server.exceptions import ConfigParseError
@@ -125,6 +127,33 @@ def clear_persistence_cmd(config: Path = CONFIG_OPTION) -> None:
 
     n = asyncio.run(_clear())
     typer.echo(f'cleared {n} keys from persistence backend (mode={cfg.persistence.mode})')
+
+
+@app.command('migrate-checkpoints')
+def migrate_checkpoints_cmd(
+    save_roots: Annotated[list[Path] | None, typer.Option(
+        '--save-root', help='Checkpoint save root. Repeat for additional roots.')] = None,
+    apply: Annotated[bool, typer.Option('--apply', help='Write changes with the server stopped.')] = False,
+) -> None:
+    """Plan an offline migration to versioned checkpoint storage."""
+    from filelock import Timeout
+
+    from twinkle_server.checkpoint.migration import migrate_checkpoints
+    from twinkle_server.checkpoint.paths import TWINKLE_DEFAULT_SAVE_DIR
+
+    try:
+        moved, updated, aliases = migrate_checkpoints(save_roots or [Path(TWINKLE_DEFAULT_SAVE_DIR)], apply=apply)
+    except (OSError, ValueError, Timeout) as exc:
+        typer.echo(f'error: {exc}', err=True)
+        raise typer.Exit(code=2) from None
+    if apply:
+        typer.echo(
+            f'Migrated {moved} checkpoint directories and updated {updated} metadata files; '
+            f'converted {aliases} legacy sampler aliases.')
+    else:
+        typer.echo(
+            f'Dry run: {moved} checkpoint directories and {updated} metadata files to migrate; '
+            f'{aliases} legacy sampler aliases to convert.')
 
 
 def main(argv: list[str] | None = None) -> int:

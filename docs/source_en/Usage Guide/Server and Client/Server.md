@@ -356,9 +356,7 @@ The Transformers backend differs from the Megatron backend only in the `backend`
 | `server` | Central management service, which handles training runs and checkpoints |
 | `model` | Model service, which hosts the base model for training |
 | `processor` | Data preprocessing service, which runs tokenization and template conversion on CPU. Each Processor application is pinned to one Serve replica, and the number of CPU workers is set through `ncpu_proc_per_node`. |
-| `sampler` | Inference sampling service |
-
-When upgrading an existing multi-replica Processor configuration, set `num_replicas` to `1` and remove the autoscaling configuration. To adjust the processing concurrency, configure `ncpu_proc_per_node` within that replica.
+| `sampler` | Inference sampling service. Set `args.sampler_type` to `torch` to use [TransformersSampler](../../Components/Sampler/TransformersSampler.md). |
 
 ### Model backends (backend)
 
@@ -424,7 +422,7 @@ Storage backend for ServerState (sessions, models, futures, etc.).
 export TWINKLE_TRUST_REMOTE_CODE=0       # Whether to trust remote code
 ```
 
-## Configuration validation and migration
+## Configuration validation
 
 The configuration file uses strict validation mode. The following cases raise an error before startup:
 
@@ -437,35 +435,53 @@ The configuration file uses strict validation mode. The following cases raise an
 twinkle-server check-config -c server_config.yaml
 ```
 
-**Migrating from the old configuration:**
+## Checkpoint storage
 
-| Old field | New field |
-|--------|--------|
-| `use_megatron: true` | `backend: megatron` |
-| `use_megatron: false` | `backend: transformers` |
+### Migrate existing checkpoint directories
 
-In addition, this refactor adds two top-level fields, `telemetry` and `persistence`, which did not exist in the old version. Add them as needed.
+Run the preflight with the server's checkpoint storage mounted and the same
+`TWINKLE_TOKEN_SALT` used by the server. Omit `--save-root` to use
+`TWINKLE_DEFAULT_SAVE_DIR` (default `./outputs`). If runs use custom
+`save_dir` values, pass the default root and each custom root explicitly.
 
-## Execution time upper bounds
+```bash
+twinkle-server migrate-checkpoints --save-root /srv/twinkle/outputs --save-root /mnt/custom
+```
 
-Every backend call has a finite upper bound on its duration. `T` is the effective execution timeout of a task: it equals `execution_timeout` from the task-queue configuration, and takes `3600` seconds when that setting is `0`. `asyncio.wait_for` uses `T`. Ray waits use `R`: this constant is used when a method explicitly declares a timeout, otherwise `T` is used. The default value of `T` is `1800` seconds.
+Stop every Twinkle deployment that accesses these roots, then rerun the
+command as the server user with `--apply`. The command moves checkpoint
+directories in place and preserves their `twinkle://` URIs. If it is
+interrupted, run the same command again with the same roots before restarting
+the server. Verify that the preflight reports zero remaining directories and
+metadata files before reopening the service.
 
-Two **different** upper bounds follow from this, and the two must not be combined into one number:
+### Persistent checkpoint quota
 
-| Upper bound | Expression | Meaning |
-|------|--------|------|
-| Record terminal-state bound | `queue_timeout + T` | After this point, the future record of the task is guaranteed to be in a terminal state (`completed`/`failed`). Use it to set alert thresholds and the total polling timeout on the client. |
-| Resource release bound | `Collect_Width × R` from the start of execution; `queue_timeout + Collect_Width × R` from submission | After this point, the executor thread occupied by the task and the in-flight call on the model actor are guaranteed to have finished. Use it for capacity planning. |
+Set the per-token quota as a positive integer in GB (1 GB = 1,000,000,000 bytes). Omit the field to disable the quota.
 
-`Collect_Width = len(self._actors) = world_size = tp × pp × dp`, that is, the number of futures that each `remote_function` result collection waits for. Evidence: the `self._futures` that `LazyCollect._get_result` (`infra/_ray/ray_helper.py`) iterates over come from `_get_workers(self._actors, execute)` (called in `infra/dispatch.py`, defined in `infra/continuous_work.py`), and with `execute='all'` they cover all actors rather than the data-parallel width. Therefore, on a deployment with `tp=8`, the resource release bound counted from the start of execution is `8 × R`, not `R`.
+```yaml
+checkpoint_storage_limit_gb: 300
+```
 
-After a task record reaches a terminal state, the per-replica admission gate stays closed for at most an additional `max(0, Collect_Width × R − T)`: at this point the record is already in a terminal state, but a leaked executor thread may still hold the gate until its `ray.get` returns or raises. Tasks that arrive within this window fail fast with a `server`/503 error.
+The training backend writes directly to a temporary directory on shared storage. The server publishes the checkpoint once the write completes.
 
-Each persisted future is written with an immutable `absolute_deadline` at creation, so the cleanup result is determined by the task's own contract regardless of which deployment process holds the cleanup lease.
+Training checkpoints and named sampler checkpoints share the quota. The server checks the net increase against the currently published checkpoints. Even when a save exceeds the quota, clients can read, resume from, upload, and delete existing checkpoints. Use the same quota configuration for all writers sharing a storage root.
+
+Twinkle `ClientCheckpointManager.sync_weights()` and Tinker's unnamed sampler saves publish temporary rollout weights. These saves and staging files are outside the quota. Each temporary URI identifies one version and can expire after the next publication. To resume training, load a training checkpoint and publish its policy before sampling. Save a named checkpoint when you need to retain a policy or export it later.
+
+Training scripts control the save schedule. Save after a chosen number of optimizer updates and at the end of training. Choose the interval based on how much work can be replayed, the cost of each save, and how many versions to retain.
+
+## Request timeouts and resource release
+
+`queue_timeout` limits how long a request can wait for admission. `execution_timeout` applies after execution starts and defaults to 1800 seconds. A value of `0` uses 3600 seconds. A Ray call can declare its own deadline for waiting for results.
+
+Saving and restoring checkpoints use shared storage directly. Training requests on the same replica wait during checkpoint I/O. If a checkpoint call fails or reaches its execution deadline, the service holds the files until the ranks stop using them. A restore that times out after it starts fences the training replica. An execution deadline can therefore be reached before the operation has released its files or the server can reuse the replica.
+
+Future records carry an absolute deadline for state cleanup.
 
 ## On-demand training and device reclamation
 
-The training service can load the model when a request arrives and release the device automatically after use. Keep the original `applications` configuration and set the following in the `args` of `import_path: model`:
+The training service can load the model when a request arrives and release the device automatically after use. Configure on-demand loading in the `args` of an `import_path: model` application:
 
 ```yaml
 - name: training-qwen
@@ -503,7 +519,7 @@ The example above provides at most 2 instances, and each instance holds 3 LoRA t
 
 To use full-parameter training, change `train_mode` to `full` and remove `max_loras`. Each full-parameter training run uses one instance alone. When the same weights need to serve both LoRA and full-parameter training, configure two model applications, set `train_mode` on each, and use different `name` and `route_prefix` values. Clients select the service through the model alias in the corresponding route. For Hybrid LoRA configuration, see [Hybrid LoRA training](../Hybrid-LoRA-Training.md).
 
-Release the model explicitly after training ends; the Twinkle client can call `remove_adapter()`. After the last training run is released, idle instances beyond `min_replicas` are shut down. Save checkpoints regularly during training; after the handle expires or the service restarts, you need to create the training run again and restore from the checkpoint. When upgrading the server, upgrade the Twinkle SDK as well.
+After training, call `remove_adapter()` to release the training handle. After the last handle is released, the service shuts down idle instances beyond `min_replicas`. After a service restart, create a training run and restore it from its checkpoint.
 
 For complete configurations, refer to `cookbook/client/server/transformer/server_config.yaml` and `cookbook/client/server/megatron/server_config.yaml` in the repository.
 
@@ -523,4 +539,4 @@ idle_timeout_s: 600
 
 This configuration loads 2 sampling instances at startup and scales up to at most 4 as requests increase; an extra instance is closed after it has been idle for 600 consecutive seconds, and 2 instances are kept. `target_ongoing_requests` is the target number of in-flight requests per instance; a smaller value makes scaling happen earlier. The device usage of each instance is determined by `device_group` and `device_mesh`, so reserve enough devices for both training and sampling.
 
-Clients keep using the original sampling interface and do not need to specify an instance. The LoRA checkpoint required for sampling is loaded per request; after the service restarts, set runtime configuration such as custom templates again.
+The server selects a sampling instance for each request. The LoRA checkpoint required for sampling is loaded per request; after the service restarts, set runtime configuration such as custom templates again.

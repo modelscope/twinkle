@@ -344,16 +344,16 @@ def test_a_second_scope_cannot_close_or_stop_an_already_owned_client():
     assert session.closed
 
 
-def test_client_checkpoint_manager_restores_version_and_adapter_path():
+def test_client_checkpoint_manager_restores_version_then_republishes():
     from twinkle_client.rollout import ClientCheckpointManager
 
     class _Model:
         def __init__(self):
             self.saved = []
 
-        def save(self, name, save_optimizer=False):
-            self.saved.append((name, save_optimizer))
-            return SimpleNamespace(twinkle_path=f'twinkle://{name}')
+        def save(self, name, *, is_sampler, save_optimizer):
+            self.saved.append((name, is_sampler, save_optimizer))
+            return SimpleNamespace(twinkle_path=f'twinkle://run/sampler_weights/live_{len(self.saved)}')
 
     source_sampler = SimpleNamespace(adapter_path=None)
     source = ClientCheckpointManager(_Model(), source_sampler)
@@ -364,17 +364,54 @@ def test_client_checkpoint_manager_restores_version_and_adapter_path():
     restored_model = _Model()
     restored_sampler = SimpleNamespace(adapter_path=None)
     restored = ClientCheckpointManager(restored_model, restored_sampler)
-    restored.load_state_dict(state)
+    restored.load_state_dict({**state, 'adapter_path': source_sampler.adapter_path})
 
     assert restored.version() == 2
-    assert restored_sampler.adapter_path == 'twinkle://policy-1'
+    assert restored_sampler.adapter_path is None
+    with pytest.raises(RuntimeError, match='sync_weights'):
+        with restored_sampler.adapter_lease(None):
+            pytest.fail('No restored policy has been published')
     assert restored_model.saved == []
     restored.sync_weights()
     assert restored.version() == 3
-    assert restored_sampler.adapter_path == 'twinkle://policy-2'
-    assert restored_model.saved == [('policy-2', False)]
+    assert restored_sampler.adapter_path == 'twinkle://run/sampler_weights/live_1'
+    assert restored_model.saved == [(None, True, False)]
     with pytest.raises(ValueError, match='state version'):
         restored.load_state_dict({'format': 'twinkle.client-checkpoint-manager.v1', 'version': -1})
+
+
+
+def test_client_checkpoint_publish_waits_for_captured_adapter_uris(monkeypatch):
+    from twinkle_client.rollout import ClientCheckpointManager
+
+    saved = []
+    publishing = threading.Event()
+    sampler = SimpleNamespace(adapter_path=None)
+
+    def save(**kwargs):
+        uri = f'twinkle://run/sampler_weights/live_{len(saved)}'
+        saved.append(uri)
+        return SimpleNamespace(twinkle_path=uri)
+
+    checkpoints = ClientCheckpointManager(SimpleNamespace(save=save), sampler)
+    checkpoints.sync_weights()
+    wait_for = checkpoints._publication.wait_for
+
+    def observe_wait(predicate):
+        if checkpoints._publishing and threading.current_thread() is not threading.main_thread():
+            publishing.set()
+        return wait_for(predicate)
+
+    monkeypatch.setattr(checkpoints._publication, 'wait_for', observe_wait)
+    with ThreadPoolExecutor(2) as pool:
+        with sampler.adapter_lease(None) as first, sampler.adapter_lease(None) as concurrent:
+            assert first == concurrent == saved[0]
+            next_version = pool.submit(checkpoints.sync_weights)
+            assert publishing.wait(5)
+            assert saved == [first]
+        next_version.result(5)
+    with sampler.adapter_lease(None) as next_uri:
+        assert next_uri == saved[1] != first
 
 
 def test_recipe_trains_and_publishes_through_real_sdk_methods():

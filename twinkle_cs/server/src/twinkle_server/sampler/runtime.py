@@ -3,10 +3,13 @@
 
 from __future__ import annotations
 import asyncio
+from collections.abc import Iterator
 from dataclasses import dataclass
 
+from twinkle.protocol.types.data import WireInputFeature, WireInputs
+from twinkle.template.contract import feature_has_media
 from twinkle_server.deployment import build_deployment_app
-from twinkle_server.exceptions import ResourceNotFoundError
+from twinkle_server.exceptions import InputTokensExceededError, ResourceNotFoundError
 from twinkle_server.lifecycle.proxy import ForwardedReply, ForwardedRequest
 from twinkle_server.task_queue.types import ExecutionScope
 
@@ -14,6 +17,30 @@ from twinkle_server.task_queue.types import ExecutionScope
 def request_execution_scope(request) -> ExecutionScope | None:
     """Internal ASGI metadata, absent for direct standalone endpoint calls."""
     return request.scope.get("state", {}).get("execution_scope")
+
+
+def validate_prompt_lengths(owner, lengths) -> None:
+    limit = getattr(owner, 'max_model_len', None)
+    if limit is not None:
+        longest = max(lengths, default=0)
+        if longest >= limit:
+            raise InputTokensExceededError(
+                f'Prompt has {longest} tokens. The model context of {limit} tokens must leave room for generation.')
+
+
+def text_prompt_lengths(entries: WireInputs, *, token_only: bool = False) -> Iterator[int]:
+    """Use the vLLM input sequence when its final length is known at admission."""
+    for entry in entries:
+        if not isinstance(entry, WireInputFeature) or not entry.input_ids:
+            continue  # The backend encodes unencoded inputs.
+        ids = entry.input_ids
+        if not token_only and entry.engine_input_ids is not None:
+            ids = entry.engine_input_ids
+        if not ids or isinstance(ids[0], list):
+            continue
+        # The engine's multimodal processor can change the prompt length.
+        if not feature_has_media({**dict(entry), 'messages': [dict(msg) for msg in entry.messages or ()]}):
+            yield len(ids)
 
 
 @dataclass
@@ -106,6 +133,8 @@ class SamplerRuntime:
                 "server": ("sampler", 80),
                 "client": ("controller", 0),
             }
+            if "checkpoint_path" in payload:
+                scope["state"]["checkpoint_path"] = payload["checkpoint_path"]
             try:
                 await self._rpc_app(scope, receive, send)
                 if not reply.done():

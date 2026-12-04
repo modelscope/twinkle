@@ -39,6 +39,26 @@ async def _store(manager, request_id, status, *, replica_id=None, absolute_deadl
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('operation', ['cleanup', 'fail_replica'])
+async def test_maintenance_reads_future_payloads_in_bounded_batches(manager, monkeypatch, operation):
+    for index in range(260):
+        await _store(manager, str(index), 'completed', replica_id='replica-A')
+    read = mock.AsyncMock(wraps=manager._backend.mget)
+    monkeypatch.setattr(manager._backend, 'mget', read)
+
+    if operation == 'cleanup':
+        assert await manager.cleanup_expired(cutoff_time=time.time() + 10) == 260
+    else:
+        await manager.fail_replica(
+            'replica-A', FutureFailureRecord(reason_code='orphaned_replica', message='replica stopped',
+                                             attribution='server'))
+
+    sizes = [len(call.args[0]) for call in read.await_args_list]
+    assert sum(sizes) == 260
+    assert max(sizes) <= 128
+
+
+@pytest.mark.asyncio
 async def test_non_terminal_with_live_replica_is_kept(manager):
     await _store(manager, 'r1', 'running', replica_id='replica-A')
     removed = await manager.cleanup_expired(
@@ -166,6 +186,21 @@ async def test_cancel_drops_pending_but_never_running():
     assert await state.cancel_future('rr') == {'cancelled': False, 'state': 'running'}
     # unknown request_id -> not_found.
     assert await state.cancel_future('nope') == {'cancelled': False, 'state': 'not_found'}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('reason', ['cancelled', 'deadline_exceeded'])
+async def test_unclaimed_sampler_receipt_settles_without_running(manager, reason):
+    deadline = time.time() + (60 if reason == 'cancelled' else -1)
+    await manager.create_pending('sample', submission_fingerprint='body', absolute_deadline=deadline,
+                                 awaiting_claim=True, execution_finished=False)
+    if reason == 'cancelled':
+        assert await manager.cancel_if_pending('sample') == 'cancelled'
+
+    assert not await manager.try_start_submission('sample', 'body', 'replica')
+    record = await manager.get('sample')
+    assert record.failure.reason_code == reason
+    assert record.replica_id is None and record.execution_finished is True
 
 
 def test_cancelled_record_maps_to_error_envelope():

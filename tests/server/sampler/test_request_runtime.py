@@ -46,7 +46,7 @@ async def test_encode_retains_execution_ownership_and_blocks_weight_mutation():
         assert reply['status'] == 200, reply['body']
         await asyncio.wait_for(entered.wait(), 1)
         scope = runtime._operations['encode'].scope
-        assert scope.request_ids and scope.jobs
+        assert scope.jobs
         assert not await runtime.operation_done('encode')
 
         async def update():
@@ -59,7 +59,7 @@ async def test_encode_retains_execution_ownership_and_blocks_weight_mutation():
         await asyncio.wait_for(mutation, 1)
         await asyncio.wait_for(runtime._operations['encode'].task, 1)
         assert await runtime.operation_done('encode')
-        result = await owner.state.get_future(next(iter(scope.request_ids)))
+        result = await owner.state.get_future(json.loads(reply['body'])['request_id'])
         assert result['status'] == 'completed'
         assert result['result'] == {'data': [[0.25, 0.75]]}
         assert mutated.is_set()
@@ -131,7 +131,7 @@ async def test_worker_exports_actual_completion_handle_without_private_task_look
             await asyncio.sleep(0.01)
         assert record['status'] == 'failed'
         assert not completion.done() and guard._readers == 1
-        assert scope.request_ids == {ref['request_id']} and len(scope.jobs) == 1
+        assert len(scope.jobs) == 1
         exit_gate.set()
         await asyncio.wait_for(completion, 1)
         assert guard._readers == 0

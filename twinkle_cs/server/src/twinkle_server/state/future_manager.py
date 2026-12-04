@@ -3,16 +3,27 @@ from __future__ import annotations
 import functools
 import hmac
 import time
+from collections.abc import AsyncIterator
 from typing import Any
+from uuid import uuid4
 
 from twinkle.protocol.types.lifecycle import TERMINAL_STATUSES
 from twinkle_server.exceptions import RequestRejectedError, ResourceNotFoundError
 from twinkle.utils.logger import get_logger
-from .backend.base import StateBackend
+from .backend.base import AtomicUpdateUnconfirmedError, StateBackend
 from .base import BaseManager
 from .models import FutureFailureRecord, FutureRecord, _now_iso
 
 logger = get_logger()
+_FUTURE_READ_BATCH = 128
+
+
+def _deadline_failure() -> FutureFailureRecord:
+    return FutureFailureRecord(
+        reason_code='deadline_exceeded',
+        message='Task exceeded the absolute survival bound without reaching a terminal state.',
+        attribution='server',
+    )
 
 
 class FutureTransitions:
@@ -21,6 +32,10 @@ class FutureTransitions:
     terminal = TERMINAL_STATUSES
     cancellable = frozenset({'pending', 'queued'})
     order = {'pending': 0, 'queued': 1, 'running': 2}
+
+    @staticmethod
+    def awaits_execution_claim(existing: dict) -> bool:
+        return existing.get('status') == 'pending' and bool(existing.get('awaiting_claim'))
 
     @staticmethod
     def update(
@@ -81,10 +96,14 @@ class FutureTransitions:
         updated['status'] = new_status
         updated['model_id'] = model_id
         updated['updated_at'] = now
-        # replica_id is set at creation and is deliberately NOT overwritten here.
+        # Ownership is assigned at admission or by start_submission, never here.
         if reason is not None:
             updated['reason'] = reason
         if new_status in FutureTransitions.terminal:
+            if FutureTransitions.awaits_execution_claim(existing):
+                updated['awaiting_claim'] = False
+                if updated.get('execution_finished') is False:
+                    updated['execution_finished'] = True
             if new_status in ('failed', 'cancelled'):
                 updated['result'] = None
                 updated['failure'] = failure
@@ -105,6 +124,24 @@ class FutureTransitions:
         if existing is None or existing.get('status') not in FutureTransitions.cancellable:
             return None
         return {**existing, 'status': 'running', 'queue_state': 'active', 'updated_at': now}
+
+    @staticmethod
+    def start_submission(existing, *, fingerprint, replica_id, claim, now, claim_time):
+        if existing is None or not FutureTransitions.awaits_execution_claim(existing):
+            return None
+        if not hmac.compare_digest(existing['submission_fingerprint'], fingerprint):
+            return None
+        deadline = existing.get('absolute_deadline')
+        if deadline is not None and claim_time >= deadline:
+            settled = FutureTransitions.finish_execution(existing, now=now) or existing
+            return {
+                **settled, 'status': 'failed', 'result': None, 'updated_at': now, 'awaiting_claim': False,
+                'failure': _deadline_failure().model_dump(),
+            }
+        return {
+            **existing, 'status': 'running', 'queue_state': 'active', 'updated_at': now,
+            'awaiting_claim': False, 'replica_id': replica_id, 'execution_claim': claim,
+        }
 
     @staticmethod
     def fail_replica(existing: dict | None, *, replica_id: str, failure: dict, now: str) -> dict | None:
@@ -146,6 +183,10 @@ class FutureTransitions:
         updated['result'] = None
         updated['failure'] = failure
         updated['updated_at'] = now
+        if FutureTransitions.awaits_execution_claim(existing):
+            updated['awaiting_claim'] = False
+            if updated.get('execution_finished') is False:
+                updated['execution_finished'] = True
         return updated
 
 
@@ -162,9 +203,10 @@ class FutureManager(BaseManager[FutureRecord]):
         record = FutureRecord(status='pending', submission_fingerprint=submission_fingerprint, **fields)
         if await self._backend.set_nx(self._make_key(request_id), record.model_dump()):
             return True
-        if await self.get_submission(request_id, submission_fingerprint, record.owner_token) is None:
+        existing = await self.get_submission(request_id, submission_fingerprint, record.owner_token)
+        if existing is None:
             raise ResourceNotFoundError('Submission receipt expired')
-        return False
+        return existing.awaits_execution_claim
 
     async def get_submission(self, request_id: str, fingerprint: str, token: str | None) -> FutureRecord | None:
         """A retained receipt can only replay the same payload for its owner."""
@@ -211,26 +253,30 @@ class FutureManager(BaseManager[FutureRecord]):
             result = result.model_dump()
         failure_data = failure.model_dump() if failure is not None else None
 
-        now = _now_iso()
-        return await self._backend.update_atomic(
-            self._make_key(request_id),
-            functools.partial(
-                FutureTransitions.update,
-                request_id=request_id,
-                new_status=status,
-                model_id=model_id,
-                reason=reason,
-                result=result,
-                failure=failure_data,
-                queue_state=queue_state,
-                queue_state_reason=queue_state_reason,
-                replica_id=replica_id,
-                absolute_deadline=absolute_deadline,
-                owner_token=owner_token,
-                now=now,
-            ),
-            return_changed=True,
+        key = self._make_key(request_id)
+        update = functools.partial(
+            FutureTransitions.update,
+            request_id=request_id,
+            new_status=status,
+            model_id=model_id,
+            reason=reason,
+            result=result,
+            failure=failure_data,
+            queue_state=queue_state,
+            queue_state_reason=queue_state_reason,
+            replica_id=replica_id,
+            absolute_deadline=absolute_deadline,
+            owner_token=owner_token,
+            now=_now_iso(),
         )
+        try:
+            return await self._backend.update_atomic(key, update, return_changed=True)
+        except AtomicUpdateUnconfirmedError:
+            if status != 'pending':
+                raise
+            # Admission has not enqueued the operation. Reasserting the same
+            # receipt is a no-op if EXEC committed; it cannot acquire execution.
+            return await self._backend.update_atomic(key, update, return_changed=True)
 
     async def try_start(self, request_id: str) -> bool:
         """True only when this attempt atomically acquired execution rights."""
@@ -240,14 +286,35 @@ class FutureManager(BaseManager[FutureRecord]):
             return_changed=True,
         )
 
+    async def try_start_submission(self, request_id: str, fingerprint: str, replica_id: str | None) -> bool:
+        """Only the claimant identified by this attempt may start the engine."""
+        claim = uuid4().hex
+        key = self._make_key(request_id)
+        update = functools.partial(FutureTransitions.start_submission, fingerprint=fingerprint,
+                                   replica_id=replica_id, claim=claim, now=_now_iso(), claim_time=time.time())
+        try:
+            record = await self._backend.update_atomic(key, update)
+        except AtomicUpdateUnconfirmedError:
+            # The same claim can be checked or retried without adopting another worker's result.
+            record = await self._backend.update_atomic(key, update)
+        return bool(record and record.get('status') == 'running' and record.get('execution_claim') == claim)
+
     async def fail_replica(self, replica_id: str, failure: FutureFailureRecord) -> None:
         """Settle work after its replica is confirmed stopped, without contacting it."""
         transform = functools.partial(
             FutureTransitions.fail_replica, replica_id=replica_id, failure=failure.model_dump(), now=_now_iso())
-        for request_id, record in (await self.get_all()).items():
+        async for request_id, record in self._iter_records():
             if record.replica_id == replica_id and (
                     record.status not in TERMINAL_STATUSES or record.execution_finished is False):
                 await self._backend.update_atomic(self._make_key(request_id), transform)
+
+    async def _iter_records(self) -> AsyncIterator[tuple[str, FutureRecord]]:
+        # Bound each batch of potentially large Future results and model decoding work.
+        ids = list(dict.fromkeys(await self.keys()))
+        for start in range(0, len(ids), _FUTURE_READ_BATCH):
+            records = await self.get_all(resource_ids=ids[start:start + _FUTURE_READ_BATCH])
+            for entry in records.items():
+                yield entry
 
     async def report_progress(self, request_id: str, progress: dict[str, Any]) -> None:
         await self._backend.update_atomic(
@@ -304,10 +371,9 @@ class FutureManager(BaseManager[FutureRecord]):
             Number of terminal records removed (records written ``failed`` are not
             counted here; they are removed on a later pass once terminal).
         """
-        all_records = await self.get_all()
         now = time.time()
         expired_ids: list[str] = []
-        for request_id, record in all_records.items():
+        async for request_id, record in self._iter_records():
             if record.status in FutureTransitions.terminal:
                 timestamp = self._parse_timestamp(record.updated_at or record.created_at)
                 # Keep the receipt while a tracked request may still be reading a snapshot.
@@ -340,11 +406,7 @@ class FutureManager(BaseManager[FutureRecord]):
                     request_id,
                     'failed',
                     record.model_id,
-                    failure=FutureFailureRecord(
-                        reason_code='deadline_exceeded',
-                        message='Task exceeded the absolute survival bound without reaching a terminal state.',
-                        attribution='server',
-                    ),
+                    failure=_deadline_failure(),
                     replica_id=replica_id,
                 )
 

@@ -2,18 +2,15 @@
 from __future__ import annotations
 import functools
 import math
-import re
 import time
 import uuid
-from datetime import datetime
 from typing import Any
 
 from twinkle_server.config.persistence import PersistenceConfig
 from twinkle_server.exceptions import ResourceNotFoundError, ResourceQuotaExceededError
-from twinkle_server.identity import current_tenant_fingerprint, tenant_fingerprint, user_id_key
+from twinkle_server.identity import current_tenant_fingerprint, user_id_key
 from twinkle_server.telemetry.correlation import (
     BASE_MODEL,
-    MODEL_ID,
     REPLICA_ID,
     SAMPLING_SESSION_ID,
     SESSION_ID,
@@ -27,7 +24,7 @@ from .backend.redis_backend import RedisBackend
 from .cleanup_coordinator import ResourceCleanupCoordinator
 from .future_manager import FutureManager
 from .model_manager import ModelManager
-from .models import FutureFailureRecord, ModelRecord, SamplingSessionRecord, SessionRecord
+from .models import FutureFailureRecord, SamplingSessionRecord, SessionRecord
 from .resource_snapshot_publisher import ResourceSnapshotPublisher
 from .sampling_manager import SamplingSessionManager
 from .session_manager import SessionManager
@@ -248,52 +245,6 @@ class ServerState:
 
     # ----- Model Registration -----
 
-    async def register_model(self,
-                             payload: dict[str, Any],
-                             token: str,
-                             model_id: str | None = None,
-                             replica_id: str | None = None,
-                             session_id: str | None = None) -> str:
-        """Register a new model with the server state.
-
-        Args:
-            payload: Model configuration containing base_model, lora_config, etc.
-            token: User token that owns this model. Required.
-            model_id: Optional explicit model_id; otherwise auto-generated.
-            replica_id: Optional replica that is hosting this model.
-            session_id: Optional owning session; enables cascade cleanup when
-                the session expires. Falls back to ``payload['session_id']``.
-
-        Returns:
-            The model_id for the registered model.
-        """
-        _time = datetime.now().strftime('%Y%m%d_%H%M%S')
-        _model_id: str = model_id or payload.get(
-            'model_id') or f"{_time}-{payload.get('base_model', 'model')}-{uuid.uuid4().hex[:8]}"
-        _model_id = re.sub(r'[^\w\-]', '_', _model_id)
-
-        with traced_operation(
-                'server_state.register_model',
-                attrs={
-                    MODEL_ID: _model_id,
-                    BASE_MODEL: payload.get('base_model'),
-                    REPLICA_ID: replica_id,
-                    TENANT_FINGERPRINT: tenant_fingerprint(token) if token else current_tenant_fingerprint.get(),
-                    SESSION_ID: session_id or payload.get('session_id'),
-                },
-        ):
-            record = ModelRecord(
-                session_id=session_id or payload.get('session_id'),
-                model_seq_id=payload.get('model_seq_id'),
-                base_model=payload.get('base_model'),
-                user_metadata=payload.get('user_metadata') or {},
-                lora_config=payload.get('lora_config'),
-                token=token,
-                replica_id=replica_id,
-            )
-            await self._model_mgr.add(_model_id, record)
-            return _model_id
-
     async def unload_model(self, model_id: str) -> bool:
         """Remove a model from the registry.
 
@@ -329,17 +280,6 @@ class ServerState:
             replica_id: Unique identifier for the replica to remove.
         """
         await self._model_mgr.unregister_replica(replica_id)
-
-    async def get_available_replica_ids(self, candidate_ids: list[str]) -> list[str]:
-        """Return candidate replica IDs that have not reached their max_loras limit.
-
-        Args:
-            candidate_ids: Replica IDs to evaluate.
-
-        Returns:
-            Filtered list of replica IDs with remaining capacity.
-        """
-        return await self._model_mgr.get_available_replica_ids(candidate_ids)
 
     # ----- Processor Quota Management -----
 
@@ -506,6 +446,9 @@ class ServerState:
     async def try_start_future(self, request_id: str) -> bool:
         """Acquire task execution atomically, without inferring ownership from reads."""
         return await self._future_mgr.try_start(request_id)
+
+    async def try_start_submission_future(self, request_id: str, fingerprint: str, replica_id: str | None) -> bool:
+        return await self._future_mgr.try_start_submission(request_id, fingerprint, replica_id)
 
     async def cancel_future(self, request_id: str) -> dict[str, Any]:
         """Best-effort cancel: drop the task iff it has not started running.

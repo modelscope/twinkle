@@ -575,13 +575,6 @@
       "response": "TaskEnvelope",
       "statusCode": 200
     },
-    "POST /twinkle/upload_to_hub": {
-      "body": [
-        "UploadToHubRequest"
-      ],
-      "response": "TaskEnvelope",
-      "statusCode": 200
-    },
     "POST /twinkle/zero_grad": {
       "body": [
         "AdapterRequest"

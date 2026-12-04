@@ -11,7 +11,7 @@ from twinkle.protocol.serialize import deserialize_object
 from twinkle.protocol.types import model as native
 from twinkle.protocol.types.training import CreateModelRequest
 from twinkle.protocol.types.training import LoraConfig as RunLoraConfig
-from twinkle_server.checkpoint import create_training_run_manager
+from twinkle_server.checkpoint import TrainingRunManager
 from twinkle_server.exceptions import ResourceNotFoundError
 from twinkle_server.lifecycle.submit import backend_kwargs
 from twinkle_server.middleware.auth import get_session_id_from_request, get_token_from_request
@@ -59,8 +59,6 @@ class TrainingRuntime:
 
         self._training_controller = ray.get_actor(context.controller_name, namespace=context.namespace)
         await self._training_controller.register_runtime.remote(context.instance_id, context.epoch, uuid.uuid4().hex)
-        os.environ["TWINKLE_RAY_REGISTRY_NAME"] = context.registry_name
-        os.environ["TWINKLE_RAY_NAMESPACE"] = context.namespace
         RayHelper.resource_manager = ResourceManager.from_allocation(self.device_group, placement_group, devices)
 
     async def training_request_start(self, request):
@@ -92,12 +90,13 @@ class TrainingRuntime:
         async def finished(executed, unsafe):
             if unsafe:
                 self._model_unhealthy = True
+                reason = "backend_state_unknown" if task.checkpoint_kind == "restore" else "execution_timeout"
                 self._training_controller.fail_instance.remote(
                     context.instance_id,
                     FutureFailureRecord(
-                        reason_code="execution_timeout",
+                        reason_code=reason,
                         attribution="server",
-                        message="Backend execution timed out; runtime is being terminated.",
+                        message="Backend state is uncertain; runtime is being terminated.",
                     ),
                 )
             else:
@@ -181,7 +180,7 @@ class TrainingRuntime:
                 await self.call_backend(self.model.set_optimizer, "Adam", adapter_name=backend_adapter)
 
             def save_training_metadata():
-                create_training_run_manager(training.token, client_type=request.client_type).save(adapter, run_config)
+                TrainingRunManager(training.token).save(adapter, run_config)
 
             await asyncio.to_thread(save_training_metadata)
 

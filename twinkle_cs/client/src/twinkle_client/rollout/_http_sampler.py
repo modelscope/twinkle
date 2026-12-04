@@ -2,7 +2,7 @@
 """A served sampler and its weight sync, behind the interfaces the local rollout and driver use."""
 from __future__ import annotations
 import threading
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from functools import partial
 from typing import Any, Dict, List, Optional
 
@@ -122,34 +122,60 @@ class HTTPSampler:
 
 
 class ClientCheckpointManager:
-    """The client's weight sync, with the ``sync_weights()`` / ``version()`` of CheckpointEngineManager.
+    """Publish temporary rollout weights after each policy update.
 
-    ``sync_weights`` saves the trained adapter on the server and points ``sampler`` at it, so every
-    generation after it samples the new policy; ``version`` counts the syncs. Everything lives in
-    this process, so the rollout and the driver never see an adapter path. Call ``sync_weights``
-    once before training to publish the starting adapter.
+    After restoring a trainer and this manager's version, call :meth:`sync_weights`
+    before starting the driver. The prior publication may have expired.
     """
 
-    def __init__(self, model, sampler: HTTPSampler, *, name_prefix: str = 'policy'):
+    def __init__(self, model, sampler: HTTPSampler):
         self.model = model
         self.sampler = sampler
-        self.name_prefix = name_prefix
         self._version = 0
         self._lock = threading.Lock()
+        self._publication = threading.Condition()
+        self._publishing = False
+        self._readers = 0
+        sampler.adapter_lease = self._lease_adapter
+
+    @contextmanager
+    def _lease_adapter(self, requested: str | None):
+        with self._publication:
+            self._publication.wait_for(lambda: not self._publishing)
+            uri = requested or self.sampler.adapter_path
+            if uri is None:
+                raise RuntimeError('Call sync_weights() before sampling with the training policy.')
+            uses_current = uri == self.sampler.adapter_path
+            if uses_current:
+                self._readers += 1
+        try:
+            yield uri
+        finally:
+            if uses_current:
+                with self._publication:
+                    self._readers -= 1
+                    if self._readers == 0:
+                        self._publication.notify_all()
 
     def sync_weights(self) -> None:
         with self._lock:
-            saved = self.model.save(f'{self.name_prefix}-{self._version}', save_optimizer=False)
-            self.sampler.adapter_path = saved.twinkle_path
-            self._version += 1
+            # The server protects work once it resolves the URI. Drain local readers
+            # before publishing so requests that have only captured it cannot race retirement.
+            try:
+                with self._publication:
+                    self._publishing = True
+                    self._publication.wait_for(lambda: self._readers == 0)
+                saved = self.model.save(name=None, is_sampler=True, save_optimizer=False)
+                self.sampler.adapter_path = saved.twinkle_path
+                self._version += 1
+            finally:
+                with self._publication:
+                    self._publishing = False
+                    self._publication.notify_all()
 
     def state_dict(self) -> Dict[str, Any]:
         with self._lock:
-            return {
-                'format': 'twinkle.client-checkpoint-manager.v1',
-                'version': self._version,
-                'adapter_path': self.sampler.adapter_path,
-            }
+            return {'format': 'twinkle.client-checkpoint-manager.v1', 'version': self._version}
 
     def load_state_dict(self, state: Optional[Dict[str, Any]]) -> None:
         if state is None:
@@ -159,13 +185,9 @@ class ClientCheckpointManager:
         version = state.get('version')
         if isinstance(version, bool) or not isinstance(version, int) or version < 0:
             raise ValueError('ClientCheckpointManager state version must be a non-negative integer')
-        adapter_path = state.get('adapter_path')
-        if adapter_path is not None and not isinstance(adapter_path, str):
-            raise ValueError('ClientCheckpointManager adapter_path must be a string or None')
-        with self._lock:
+        with self._lock, self._publication:
             self._version = version
-            if 'adapter_path' in state:
-                self.sampler.adapter_path = adapter_path
+            self.sampler.adapter_path = None
 
     def version(self) -> int:
         return self._version

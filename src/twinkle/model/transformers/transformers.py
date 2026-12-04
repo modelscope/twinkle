@@ -3201,14 +3201,8 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
     def _load_rng_state(self, rng_path):
         try:
             rng_state = torch.load(rng_path, map_location='cpu', weights_only=True)
-        except Exception:
-            # Pre-hardening checkpoints stored numpy scalars/arrays, which the safe
-            # unpickler refuses. RNG state only affects run-to-run reproducibility, so
-            # the recovery is to drop it rather than fall back to unrestricted pickle.
-            raise ValueError(
-                f'{rng_path} is not loadable in weights-only mode (likely a pre-hardening checkpoint '
-                'carrying numpy rng objects). Delete the file and resume: only exact RNG replay is '
-                'lost, training correctness is unaffected.') from None
+        except Exception as error:
+            raise ValueError(f'Cannot load checkpoint RNG state {rng_path} in weights-only mode.') from error
         random.setstate(rng_state['python_rng_state'])
         np.random.set_state(rng_state['numpy_rng_state'])
         torch.set_rng_state(rng_state['torch_rng_state'])
@@ -3241,18 +3235,10 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             self._load_scaler_state(scaler_path, adapter_name=adapter_name)
         rank = dist.get_rank() if dist.is_initialized() else 0
         rng_path = os.path.join(checkpoint_dir, f'rng_state_rank_{rank}.pt')
-        if not os.path.exists(rng_path):
-            # A checkpoint written before RNG state became per rank carries one master-written file.
-            # Restoring it puts rank 0's stream on every rank, which is closer than no replay but not
-            # exact, so name the consequence instead of letting the resume look faithful.
-            legacy_path = os.path.join(checkpoint_dir, 'rng_state.pt')
-            if os.path.exists(legacy_path):
-                logger.warning(f'{legacy_path} is a single master-written RNG state; rank {rank} replays '
-                               'it instead of its own stream. A stochastic forward (lora_dropout, '
-                               'attention dropout) will not reproduce the source run bit for bit.')
-                rng_path = legacy_path
         if os.path.exists(rng_path):
             self._load_rng_state(rng_path)
+        else:
+            logger.warning('Missing RNG state for rank %s. Resuming with its current random stream.', rank)
         optimizer_config.cur_step = trainer_state['cur_step']
         optimizer_config.gradient_accumulation_steps = trainer_state['gradient_accumulation_steps']
 
