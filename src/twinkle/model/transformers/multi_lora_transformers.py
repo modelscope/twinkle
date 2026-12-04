@@ -10,7 +10,7 @@ from torch.optim.lr_scheduler import LRScheduler
 from transformers import AutoModelForCausalLM, PretrainedConfig, PreTrainedModel
 from typing import Any, Callable, Dict, List, Literal, Optional, Type, Union
 
-from twinkle import DeviceMesh, Platform, remote_class, remote_function, template, torch_util
+from twinkle import DeviceMesh, remote_class, remote_function, template, torch_util
 from twinkle.data_format import InputFeature, Trajectory
 from twinkle.hub import HubOperation
 from twinkle.loss import Loss
@@ -59,6 +59,7 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
             gradient_checkpointing_kwargs: Optional[Dict[str, Any]] = None,
             acc_strategy: str = 'token',
             model_arch: Optional[Dict[str, Any]] = None,
+            kernels: Optional[List[str]] = None,
             **kwargs):
         new_special_tokens = kwargs.pop('new_special_tokens', None)
         if new_special_tokens:
@@ -147,6 +148,9 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
         # Initialize expert parallel attributes (required by set_optimizer in TransformersModel)
         self.optimizer_group: Dict[str, OptimizerGroup] = {}
         self.multi_adapter = MultiLora(max_loras=max_loras, max_r=max_r, max_length=max_length)
+        if kernels:
+            from twinkle.kernel import kernelize, select_kernel_ops
+            kernelize(self.model, select_kernel_ops(kernels))
         if gradient_checkpointing:
             self.model.gradient_checkpointing_enable(
                 gradient_checkpointing_kwargs={'use_reentrant': False, **(gradient_checkpointing_kwargs or {})})
@@ -201,7 +205,6 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
     def _lazy_wrap_model(self):
         if self._model_wrapped:
             return
-        self._install_ascend_fla()
         # PEFT freezes inactive slots. DDP must nevertheless register all slots,
         # since a later tenant may activate any of them on this resident model.
         with self.multi_adapter.trainable_slots():
@@ -211,17 +214,6 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
             self.multi_adapter.save_initial_weights()
             if self.task_head_slots is not None:
                 self.task_head_slots.refresh_initial_weights(self._task_head_host(), self.multi_adapter._read_param_tensor)
-
-    def _install_ascend_fla(self):
-        if Platform.device_prefix() != 'npu':
-            return
-        from twinkle.kernel import DEFAULT_KERNEL_CONFIG, kernelize
-        from twinkle.kernel.ops.fla.npu import is_qwen35_gdn
-
-        if any(is_qwen35_gdn(layer) for layer in self.model.modules()):
-            # Install before SP checks packed-kernel support. Do not install the other
-            # default kernel replacements on the PEFT model.
-            kernelize(self.model, {'fla': DEFAULT_KERNEL_CONFIG['fla']})
 
     def _build_task_head_slots(self) -> None:
         """Pre-allocate the head slots on the unwrapped model (see ``MultiLoraTaskHeadSlots``).

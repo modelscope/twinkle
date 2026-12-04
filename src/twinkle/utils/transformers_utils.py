@@ -1,4 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
+import importlib
 import re
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
 
@@ -15,6 +16,31 @@ def is_flash_attention_implementation(attn_implementation: Any) -> bool:
         return False
     normalized = attn_implementation.strip().lower().replace('-', '_')
     return 'flash_attention' in normalized or 'flash_attn' in normalized
+
+
+# The GatedDeltaNet (linear attention) classes twinkle patches. Single source for the
+# kernel, sequence-parallel and padding-free GDN detection; matched on the exact
+# (module, class name) so user subclasses do not inherit support through the MRO.
+GATED_DELTA_NET_CLASSES = (
+    ('transformers.models.qwen3_5.modeling_qwen3_5', 'Qwen3_5GatedDeltaNet'),
+    ('transformers.models.qwen3_5_moe.modeling_qwen3_5_moe', 'Qwen3_5MoeGatedDeltaNet'),
+    ('transformers.models.qwen4_exp.modeling_qwen4_exp', 'Qwen4ExpTextGatedDeltaNet'),
+)
+
+
+def is_gated_delta_net(module: Any) -> bool:
+    """Whether ``module`` is exactly one of :data:`GATED_DELTA_NET_CLASSES`."""
+    cls = type(module)
+    return (cls.__module__, cls.__name__) in GATED_DELTA_NET_CLASSES
+
+
+def iter_gated_delta_net_classes():
+    """Yield the :data:`GATED_DELTA_NET_CLASSES` importable with the installed transformers."""
+    for module_name, class_name in GATED_DELTA_NET_CLASSES:
+        try:
+            yield getattr(importlib.import_module(module_name), class_name)
+        except Exception:
+            continue
 
 
 def unwrap_tokenizer(processor: Any) -> Any:
