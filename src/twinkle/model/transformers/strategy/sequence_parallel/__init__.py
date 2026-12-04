@@ -684,12 +684,13 @@ class SequenceParallel:
                 "SequenceParallel: Qwen3.5 linear attention sequence parallel does not support rp_world_size > 1 "
                 "(derived ring attention)."
             )
+        from twinkle.kernel.ops.fla.npu import installed_fla_ops
         from .linear_attention_sp import _FLA_CAUSAL_CONV1D_FN, _FLA_CHUNK_GATED_DELTA_RULE
 
         if Platform.device_prefix() == "npu":
             linear_layers = [layer for layer in model.modules() if is_gated_delta_net(layer)]
             self._packed_linear_supported = bool(linear_layers) and all(
-                getattr(layer, "_twinkle_npu_fla_ops", None) is not None for layer in linear_layers)
+                installed_fla_ops(layer) is not None for layer in linear_layers)
         else:
             self._packed_linear_supported = bool(_FLA_CAUSAL_CONV1D_FN and _FLA_CHUNK_GATED_DELTA_RULE)
         apply_patch(None, Qwen3_5GatedDeltaNetUlyssesPatch, sequence_parallel=self)

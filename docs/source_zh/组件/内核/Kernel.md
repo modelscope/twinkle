@@ -32,7 +32,7 @@ model = kernelize(model)
 model = kernelize(model, DEFAULT_KERNEL_CONFIG)
 ```
 
-`DEFAULT_KERNEL_CONFIG` 覆盖：Qwen2 / Qwen3 / Qwen3-MoE / Qwen2.5-VL / Qwen3.5 / Qwen3.5-MoE 的 RMSNorm / RoPE / SwiGLU / MoE（链 `('npu', 'liger')`，NPU 上 CANN 优先）；llama 系 8 族、gemma 系 4 族（链 `('liger',)`）；以及逻辑 target `'sdpa'`（全局 SDPA 安装）与 `'fla'`（Qwen3.5 Flash Linear Attention 逐实例 patch）。
+`DEFAULT_KERNEL_CONFIG` 覆盖：Qwen2 / Qwen3 / Qwen3-MoE / Qwen2.5-VL / Qwen3.5 / Qwen3.5-MoE 的 RMSNorm / RoPE / SwiGLU / MoE（链 `('npu', 'liger')`，NPU 上 CANN 优先）；llama 系 8 族、gemma 系 4 族（链 `('liger',)`）；以及逻辑 target `'sdpa'`（全局 SDPA 安装）与 `'fla'`（NPU 上的 Qwen3.5 Flash Linear Attention 算子：Transformers >= 5.15 只替换建模模块的全局函数 `causal_conv1d_fn`，因为 HF 已经会让 gated delta rule 走 fla；更早的版本替换层上的算子属性。两种方式都不替换层的 forward）。
 
 **mapping 是全量替换默认配置而非增量**——只传自己那几条就意味着默认条目全部不应用。在默认基础上微调用复制合并：
 

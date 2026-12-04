@@ -50,10 +50,10 @@ def _patch_gdn_kernels_for_cu_seqlens(
     forward_args,
     forward_kwargs,
 ) -> torch.Tensor:
-    from twinkle.kernel.ops.fla.npu import causal_conv1d_channel_first, is_npu_tensor
+    from twinkle.kernel.ops.fla.npu import causal_conv1d_channel_first, installed_fla_ops, is_npu_tensor
 
     is_npu = is_npu_tensor(forward_args[0])
-    npu_ops = getattr(mod, '_twinkle_npu_fla_ops', None)
+    npu_ops = installed_fla_ops(mod)
     if is_npu:
         if npu_ops is None:
             raise NotImplementedError('Packed GatedDeltaNet on Ascend requires the NPU flash-linear-attention kernels.')

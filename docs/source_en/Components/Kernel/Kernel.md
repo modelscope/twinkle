@@ -32,7 +32,7 @@ model = kernelize(model)
 model = kernelize(model, DEFAULT_KERNEL_CONFIG)
 ```
 
-`DEFAULT_KERNEL_CONFIG` covers: RMSNorm / RoPE / SwiGLU / MoE for Qwen2 / Qwen3 / Qwen3-MoE / Qwen2.5-VL / Qwen3.5 / Qwen3.5-MoE (chain `('npu', 'liger')`, CANN first on NPU); 8 llama-family and 4 gemma-family targets (chain `('liger',)`); plus the logical targets `'sdpa'` (global SDPA installation) and `'fla'` (per-instance patch of Qwen3.5 Flash Linear Attention).
+`DEFAULT_KERNEL_CONFIG` covers: RMSNorm / RoPE / SwiGLU / MoE for Qwen2 / Qwen3 / Qwen3-MoE / Qwen2.5-VL / Qwen3.5 / Qwen3.5-MoE (chain `('npu', 'liger')`, CANN first on NPU); 8 llama-family and 4 gemma-family targets (chain `('liger',)`); plus the logical targets `'sdpa'` (global SDPA installation) and `'fla'` (Qwen3.5 Flash Linear Attention operators on NPU: on Transformers >= 5.15 it swaps only the `causal_conv1d_fn` modeling global, since HF already runs the gated delta rule on fla; older releases swap the layer's operator attributes. The layer forward is never replaced).
 
 **The mapping replaces the default config wholesale rather than incrementing it**: passing only your own few entries means none of the default entries are applied. To tweak the default, copy and merge:
 

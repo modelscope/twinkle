@@ -77,7 +77,7 @@ def _apply_conv_activation(x: torch.Tensor, activation) -> torch.Tensor:
 def _linear_attention_kernels(mod: torch.nn.Module, hidden_states: torch.Tensor):
     """Choose SP kernels without replacing the native HF layer's operators."""
     on_npu = npu.is_npu_tensor(hidden_states)
-    npu_ops = getattr(mod, '_twinkle_npu_fla_ops', None)
+    npu_ops = npu.installed_fla_ops(mod)
     if on_npu and npu_ops is not None:
         return *npu_ops, False
 
