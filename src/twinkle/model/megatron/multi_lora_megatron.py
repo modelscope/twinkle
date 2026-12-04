@@ -294,9 +294,12 @@ class MultiLoraMegatronModel(MegatronModel):
         adapter_name = kwargs.get('adapter_name')
         self._check_adapter_valid(adapter_name)
         with self.multi_adapter.adapter(adapter_name):
-            self._select_gradient_tenant(adapter_name)
+            training = not kwargs.get('forward_only', False)
+            if training:
+                self._select_gradient_tenant(adapter_name)
             result = super().forward_backward(inputs=inputs, **kwargs)
-            self._gradient_pending = bool(self._shared_grad_chunks)
+            if training:
+                self._gradient_pending = bool(self._shared_grad_chunks)
             return result
 
     @remote_function(dispatch='all')

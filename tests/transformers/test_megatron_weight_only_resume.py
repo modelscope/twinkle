@@ -57,7 +57,12 @@ def test_weights_only_load_refreshes_target_master_params_and_preserves_adam_sta
                                             hf_lora_key_context=lambda slot: nullcontext(), load_lora_converter=None)
     wrapper._get_default_group = lambda: 'target'
     wrapper._load_task_head_checkpoint = lambda *args, **kwargs: None
+    if model_class is MultiLoraMegatronModel:
+        wrapper._gradient_tenant = None
+        wrapper._parked_gradients = {'target': [], 'other': []}
     wrapper.load(str(tmp_path), adapter_name='target', load_optimizer=False)
+    if model_class is MultiLoraMegatronModel:
+        assert wrapper._parked_gradients == {'other': []}
     assert parameter.item() == 2.
     assert optimizer.adam.state_dict()['state'][0]['step'] == before['state'][0]['step']
     optimizer.step()
@@ -87,7 +92,8 @@ def test_multi_lora_load_uses_the_same_target_modules_as_save(tmp_path, monkeypa
                              config=SimpleNamespace(task_type='causal_lm'))
     wrapper = SimpleNamespace(model=[model], strategy=SimpleNamespace(unwrap_model=lambda layers: layers, bridge=bridge),
                               optimizer_group={}, multi_adapter=adapters,
-                              _load_task_head_checkpoint=lambda *args: None)
+                              _load_task_head_checkpoint=lambda *args: None,
+                              _discard_tenant_gradients=lambda _: None)
 
     original_proj = model['linear_proj'].weight.detach().clone()
     MultiLoraMegatronModel.load(wrapper, str(tmp_path), adapter_name='target')

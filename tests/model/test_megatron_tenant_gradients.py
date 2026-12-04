@@ -1,8 +1,10 @@
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import torch
 from torch import nn
 
+from twinkle.model.megatron.megatron import MegatronModel
 from twinkle.model.megatron.multi_lora_megatron import MultiLoraMegatronModel
 
 
@@ -55,3 +57,17 @@ def test_interleaved_tenants_keep_their_gradients_across_a_peer_step():
     model._select_gradient_tenant('right')
     assert right.main_grad.item() == 0
     assert not model._parked_gradients
+
+
+def test_forward_only_leaves_a_peers_pending_gradients_in_place(monkeypatch):
+    model = MultiLoraMegatronModel.__new__(MultiLoraMegatronModel)
+    nn.Module.__init__(model)
+    model.optimizer_group = {'right': object()}
+    model.multi_adapter = SimpleNamespace(adapter=lambda name: nullcontext())
+    model._gradient_tenant = 'left'
+    model._gradient_pending = True
+    monkeypatch.setattr(MegatronModel, 'forward_backward', lambda self, **kwargs: 'output')
+
+    assert model.forward_backward(inputs=[], adapter_name='right', forward_only=True) == 'output'
+    assert model._gradient_tenant == 'left'
+    assert model._gradient_pending
