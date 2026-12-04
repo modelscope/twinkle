@@ -69,3 +69,15 @@ python cookbook/rl/async_rl/admission_window/train_window.py \
 ![按批记录的训练曲线](results/training-curve.svg)
 
 完整的逐批训练与调度计数在 [measurements.csv](results/measurements.csv)。三种子的全部 288 个优化子步在 [training-steps.csv](results/training-steps.csv)。
+
+## 跨进程恢复实测
+
+Qwen3-4B 在 A3 上对同一任务采样 4 局。每局有 2 次寄存器读取和 1 次回答，共产生 12 个动作行。实验按固定顺序选择首个组内奖励有差异的任务，四局奖励为 `[1, 1, 1, 0]`。每 4 行做一次 AdamW 更新。保存进程在第 8 行写入 LoRA 参数、优化器及 `StreamingDriver` 状态，并继续训练得到完整的三步参照。另一个进程从磁盘加载这份检查点，采样副本使用原始版本重放该组。
+
+| 恢复结果 | 基线 | 本修复 |
+|---|---:|---:|
+| 重新交付的剩余行 | 0 / 4 | 4 / 4 |
+| 最终 AdamW 步数 | 2 | 3 |
+| 最终 LoRA 参数哈希与连续训练一致 | 否 | 是 |
+
+修复版交付的四行，其组成员、段序号、token、动作、旧 logprob 和奖励均与连续训练对应行吻合。恢复后的最后一步梯度范数为 0.626193。该对照覆盖单组、固定版本重放。多个组重放时的完成顺序仍受上游 checkpoint 总行偏移语义限制。[逐行结果与参数哈希](results/checkpoint-restart.json)

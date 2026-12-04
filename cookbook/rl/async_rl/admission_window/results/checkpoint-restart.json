@@ -1,0 +1,364 @@
+{
+  "source": {
+    "before_restart": {
+      "all_keys": [
+        [
+          1,
+          0,
+          0,
+          "7bd364c5c48bb02c5ccb76abe2729ce8d1997e33876cdc6edde5a750aad4f31a"
+        ],
+        [
+          1,
+          0,
+          1,
+          "c19e88f201fcb56f1da53006b03feed3aebad532760ed0204a3abb7752e9896f"
+        ],
+        [
+          1,
+          0,
+          2,
+          "844431f64bde44e14b83cba0284158ffc8fe98201a14eae4d1b18e7e7d7beb94"
+        ],
+        [
+          1,
+          1,
+          0,
+          "725e8200c60f1f5fd831eec7e52ae20026700944b02cd1eb01ec3b1ad034f313"
+        ],
+        [
+          1,
+          1,
+          1,
+          "34cb8eb64955428fa804851ed7fc403e252f2d8eb158af1ca86fea2c5b083ba8"
+        ],
+        [
+          1,
+          1,
+          2,
+          "5af8885fc3a7aa647846f1072bb178b0fb8819edce8bb56acb8dc5eee3a4ae24"
+        ],
+        [
+          1,
+          2,
+          0,
+          "725e8200c60f1f5fd831eec7e52ae20026700944b02cd1eb01ec3b1ad034f313"
+        ],
+        [
+          1,
+          2,
+          1,
+          "34cb8eb64955428fa804851ed7fc403e252f2d8eb158af1ca86fea2c5b083ba8"
+        ],
+        [
+          1,
+          2,
+          2,
+          "5af8885fc3a7aa647846f1072bb178b0fb8819edce8bb56acb8dc5eee3a4ae24"
+        ],
+        [
+          1,
+          3,
+          0,
+          "9e43659666d7aa4eded7f25d978ac32270b94f0249ca3f4b85aff488ff6718a1"
+        ],
+        [
+          1,
+          3,
+          1,
+          "d74ed437caf698db09708bf8479a5757d60cdbe4e2a670d0e6426f72476ff0df"
+        ],
+        [
+          1,
+          3,
+          2,
+          "7ebdb3e82738f700e95375a5693a91f6f0961bdead84103dccafdf90d82702ab"
+        ]
+      ],
+      "expected": [
+        [
+          1,
+          2,
+          2,
+          "5af8885fc3a7aa647846f1072bb178b0fb8819edce8bb56acb8dc5eee3a4ae24"
+        ],
+        [
+          1,
+          3,
+          0,
+          "9e43659666d7aa4eded7f25d978ac32270b94f0249ca3f4b85aff488ff6718a1"
+        ],
+        [
+          1,
+          3,
+          1,
+          "d74ed437caf698db09708bf8479a5757d60cdbe4e2a670d0e6426f72476ff0df"
+        ],
+        [
+          1,
+          3,
+          2,
+          "7ebdb3e82738f700e95375a5693a91f6f0961bdead84103dccafdf90d82702ab"
+        ]
+      ],
+      "reward": {
+        "0": 1,
+        "1": 1,
+        "2": 1,
+        "3": 0
+      },
+      "curve": [
+        [
+          -0.25185105204582214,
+          0.5168733596801758
+        ],
+        [
+          -0.2526080906391144,
+          0.8231615424156189
+        ],
+        [
+          0.49631574749946594,
+          0.6261929869651794
+        ]
+      ],
+      "initial_hash": "d29457f15a47efd3f3bb7f56ff1df4fb21f789fcc90a79daeae1826b6c14fe9f",
+      "checkpoint_hash": "499e46a65a8b4ae404164851167cb44f91dc89b3711d03514c1e4664356399f4",
+      "final_hash": "d440fcba112f66c067fa6e3c2d1366e9535595ec13f122d6d2d17c3526615453",
+      "optimizer_steps": 3,
+      "handed": 1,
+      "skip": 8
+    },
+    "after_restart": {
+      "rows": 0,
+      "keys": [],
+      "expected_keys": [
+        [
+          1,
+          2,
+          2,
+          "5af8885fc3a7aa647846f1072bb178b0fb8819edce8bb56acb8dc5eee3a4ae24"
+        ],
+        [
+          1,
+          3,
+          0,
+          "9e43659666d7aa4eded7f25d978ac32270b94f0249ca3f4b85aff488ff6718a1"
+        ],
+        [
+          1,
+          3,
+          1,
+          "d74ed437caf698db09708bf8479a5757d60cdbe4e2a670d0e6426f72476ff0df"
+        ],
+        [
+          1,
+          3,
+          2,
+          "7ebdb3e82738f700e95375a5693a91f6f0961bdead84103dccafdf90d82702ab"
+        ]
+      ],
+      "exact_rows": false,
+      "restored_parameter_hash_ok": true,
+      "matches_uninterrupted": false,
+      "restored_final_hash": "499e46a65a8b4ae404164851167cb44f91dc89b3711d03514c1e4664356399f4",
+      "optimizer_steps": 2,
+      "curve": []
+    }
+  },
+  "candidate": {
+    "before_restart": {
+      "all_keys": [
+        [
+          1,
+          0,
+          0,
+          "7bd364c5c48bb02c5ccb76abe2729ce8d1997e33876cdc6edde5a750aad4f31a"
+        ],
+        [
+          1,
+          0,
+          1,
+          "c19e88f201fcb56f1da53006b03feed3aebad532760ed0204a3abb7752e9896f"
+        ],
+        [
+          1,
+          0,
+          2,
+          "844431f64bde44e14b83cba0284158ffc8fe98201a14eae4d1b18e7e7d7beb94"
+        ],
+        [
+          1,
+          1,
+          0,
+          "725e8200c60f1f5fd831eec7e52ae20026700944b02cd1eb01ec3b1ad034f313"
+        ],
+        [
+          1,
+          1,
+          1,
+          "34cb8eb64955428fa804851ed7fc403e252f2d8eb158af1ca86fea2c5b083ba8"
+        ],
+        [
+          1,
+          1,
+          2,
+          "5af8885fc3a7aa647846f1072bb178b0fb8819edce8bb56acb8dc5eee3a4ae24"
+        ],
+        [
+          1,
+          2,
+          0,
+          "725e8200c60f1f5fd831eec7e52ae20026700944b02cd1eb01ec3b1ad034f313"
+        ],
+        [
+          1,
+          2,
+          1,
+          "34cb8eb64955428fa804851ed7fc403e252f2d8eb158af1ca86fea2c5b083ba8"
+        ],
+        [
+          1,
+          2,
+          2,
+          "5af8885fc3a7aa647846f1072bb178b0fb8819edce8bb56acb8dc5eee3a4ae24"
+        ],
+        [
+          1,
+          3,
+          0,
+          "9e43659666d7aa4eded7f25d978ac32270b94f0249ca3f4b85aff488ff6718a1"
+        ],
+        [
+          1,
+          3,
+          1,
+          "d74ed437caf698db09708bf8479a5757d60cdbe4e2a670d0e6426f72476ff0df"
+        ],
+        [
+          1,
+          3,
+          2,
+          "7ebdb3e82738f700e95375a5693a91f6f0961bdead84103dccafdf90d82702ab"
+        ]
+      ],
+      "expected": [
+        [
+          1,
+          2,
+          2,
+          "5af8885fc3a7aa647846f1072bb178b0fb8819edce8bb56acb8dc5eee3a4ae24"
+        ],
+        [
+          1,
+          3,
+          0,
+          "9e43659666d7aa4eded7f25d978ac32270b94f0249ca3f4b85aff488ff6718a1"
+        ],
+        [
+          1,
+          3,
+          1,
+          "d74ed437caf698db09708bf8479a5757d60cdbe4e2a670d0e6426f72476ff0df"
+        ],
+        [
+          1,
+          3,
+          2,
+          "7ebdb3e82738f700e95375a5693a91f6f0961bdead84103dccafdf90d82702ab"
+        ]
+      ],
+      "reward": {
+        "0": 1,
+        "1": 1,
+        "2": 1,
+        "3": 0
+      },
+      "curve": [
+        [
+          -0.25185105204582214,
+          0.5168733596801758
+        ],
+        [
+          -0.2526080906391144,
+          0.8231615424156189
+        ],
+        [
+          0.49631574749946594,
+          0.6261929869651794
+        ]
+      ],
+      "initial_hash": "d29457f15a47efd3f3bb7f56ff1df4fb21f789fcc90a79daeae1826b6c14fe9f",
+      "checkpoint_hash": "499e46a65a8b4ae404164851167cb44f91dc89b3711d03514c1e4664356399f4",
+      "final_hash": "d440fcba112f66c067fa6e3c2d1366e9535595ec13f122d6d2d17c3526615453",
+      "optimizer_steps": 3,
+      "handed": 0,
+      "skip": 8
+    },
+    "after_restart": {
+      "rows": 4,
+      "keys": [
+        [
+          1,
+          2,
+          2,
+          "5af8885fc3a7aa647846f1072bb178b0fb8819edce8bb56acb8dc5eee3a4ae24"
+        ],
+        [
+          1,
+          3,
+          0,
+          "9e43659666d7aa4eded7f25d978ac32270b94f0249ca3f4b85aff488ff6718a1"
+        ],
+        [
+          1,
+          3,
+          1,
+          "d74ed437caf698db09708bf8479a5757d60cdbe4e2a670d0e6426f72476ff0df"
+        ],
+        [
+          1,
+          3,
+          2,
+          "7ebdb3e82738f700e95375a5693a91f6f0961bdead84103dccafdf90d82702ab"
+        ]
+      ],
+      "expected_keys": [
+        [
+          1,
+          2,
+          2,
+          "5af8885fc3a7aa647846f1072bb178b0fb8819edce8bb56acb8dc5eee3a4ae24"
+        ],
+        [
+          1,
+          3,
+          0,
+          "9e43659666d7aa4eded7f25d978ac32270b94f0249ca3f4b85aff488ff6718a1"
+        ],
+        [
+          1,
+          3,
+          1,
+          "d74ed437caf698db09708bf8479a5757d60cdbe4e2a670d0e6426f72476ff0df"
+        ],
+        [
+          1,
+          3,
+          2,
+          "7ebdb3e82738f700e95375a5693a91f6f0961bdead84103dccafdf90d82702ab"
+        ]
+      ],
+      "exact_rows": true,
+      "restored_parameter_hash_ok": true,
+      "matches_uninterrupted": true,
+      "restored_final_hash": "d440fcba112f66c067fa6e3c2d1366e9535595ec13f122d6d2d17c3526615453",
+      "optimizer_steps": 3,
+      "curve": [
+        [
+          0.49631574749946594,
+          0.6261929869651794
+        ]
+      ]
+    }
+  }
+}
