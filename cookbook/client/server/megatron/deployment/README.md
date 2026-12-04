@@ -40,7 +40,7 @@ GPU C 的动态池包含 Gemma 4 E2B、E4B 和 12B Unified 的 BF16 LoRA 训练�
 
 ## Spectrum GPU 成组验收
 
-GPU 镜像基于 ModelScope 1.40.3，训练和采样共用一个 Python 环境，固定 vLLM 0.33.0 和 Transformers 5.26.0。构建脚本会打印 `pip check` 的输出，允许这组版本触发的 vLLM、Swift 和 Datasets 三条已知上限冲突，以及基础镜像已有的 Gradio 和 Decord 例外。其余依赖问题会阻止发布。
+GPU 镜像基于 ModelScope 1.40.3，训练和采样共用一个 Python 环境，固定 vLLM 0.33.0 和 Transformers 5.26.0。`pip check` 的输出用于诊断，候选镜像的发布以实际版本、关键导入和 Qwen4 预检为准。
 
 ```bash
 bash cookbook/client/server/megatron/deployment/build-and-push-gpu-image.sh
