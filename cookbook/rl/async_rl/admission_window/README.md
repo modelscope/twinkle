@@ -81,3 +81,17 @@ Qwen3-4B 在 A3 上对同一任务采样 4 局。每局有 2 次寄存器读取�
 | 最终 LoRA 参数哈希与连续训练一致 | 否 | 是 |
 
 修复版交付的四行，其组成员、段序号、token、动作、旧 logprob 和奖励均与连续训练对应行吻合。恢复后的最后一步梯度范数为 0.626193。该对照覆盖单组、固定版本重放。多个组重放时的完成顺序仍受上游 checkpoint 总行偏移语义限制。[逐行结果与参数哈希](results/checkpoint-restart.json)
+
+### 复现跨进程恢复
+
+在仓库根目录使用同一份示例、相同的模型路径和上述 A3 环境。第一条命令写入第 8 行的检查点，并计算不中断训练的参考结果；第二条命令启动独立进程，从磁盘重载检查点。
+
+```bash
+MODEL=/path/to/Qwen3-4B-Instruct-2507
+OUT=/tmp/twinkle-restart-candidate
+PROOF=cookbook/rl/async_rl/admission_window/verify_restart.py
+python "$PROOF" save --model "$MODEL" --out "$OUT"
+python "$PROOF" resume --model "$MODEL" --out "$OUT"
+```
+
+检查 `$OUT/resume.json` 中 `rows`（应为 4）、`exact_rows`、`restored_parameter_hash_ok`、`matches_uninterrupted`（三者均应为 `true`）和 `optimizer_steps`（应为 3）。核对基线时，保留本分支的示例，改用父提交 `1f8bbb63` 的 `src` 作为 `PYTHONPATH`，在另一个空输出目录重跑这两条命令。示例只读取自己生成的检查点。本对照刻意选择有非零梯度的单个完整组，不检验跨组异步乱序，也不用于估计任务成功率。
