@@ -177,6 +177,11 @@ class HubOperation:
         return hub.load_dataset(cls.remove_source_type(dataset_id), subset_name, split, streaming, revision, **kwargs)
 
     @classmethod
+    def user_name(cls, token: Optional[str] = None) -> str:
+        """The hub namespace of the account behind ``token`` (``MODELSCOPE_API_TOKEN`` when None)."""
+        return MSHub.user_name(token)
+
+    @classmethod
     def download_model(cls,
                        model_id_or_path: Optional[str] = None,
                        revision: Optional[str] = None,

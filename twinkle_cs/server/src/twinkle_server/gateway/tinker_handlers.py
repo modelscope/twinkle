@@ -187,6 +187,7 @@ def _register_gateway_tinker_routes(app: FastAPI, self_fn: Callable[[], GatewayS
         checkpoint_name = checkpoint_id.split('/')[-1]
         hub_model_id = f'{username}/{run_id}_{checkpoint_name}'
         HubOperation.push_to_hub(repo_id=hub_model_id, folder_path=checkpoint_dir, token=token, private=True)
+        checkpoint_manager.record_hub_upload(run_id, hub_model_id, None)
 
         return Response(status_code=204)
 

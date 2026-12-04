@@ -606,7 +606,8 @@ def _register_model_twinkle_routes(app: FastAPI, self_fn: Callable[[], ModelMana
 
         async def _call(self, body, adapter_name, token):
             checkpoint_manager = create_checkpoint_manager(token, client_type='twinkle')
-            checkpoint_dir = checkpoint_manager.resolve_checkpoint_dir(body.name)
+            # A Hub repo id downloads here: keep the network I/O off the event loop.
+            checkpoint_dir = await asyncio.to_thread(checkpoint_manager.resolve_checkpoint_dir, body.name)
             ret = await self.call_backend(
                 self.model.resume_from_checkpoint,
                 checkpoint_dir,
@@ -661,5 +662,9 @@ def _register_model_twinkle_routes(app: FastAPI, self_fn: Callable[[], ModelMana
                 hub_token=body.hub_token or token,
                 async_upload=False,
             )
+            parsed = checkpoint_manager.parse_path(body.checkpoint_dir)
+            if parsed is not None:
+                # The run listing says where its checkpoint was published.
+                checkpoint_manager.record_hub_upload(parsed.training_run_id, body.hub_model_id, None)
 
         return await self.submit_background_and_peek(_task, task_type='upload_to_hub')
