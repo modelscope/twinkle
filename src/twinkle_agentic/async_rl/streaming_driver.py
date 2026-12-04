@@ -632,11 +632,15 @@ class StreamingDriver:
         with self._lock:
             groups = self._snapshot_groups()
             loader_state = self._loader_state()
-            trained = int(trained_rows) if self._unacked else 0
+            # Nothing to replay without an unacknowledged delivery, whatever row count the caller
+            # reports: outside a delivery it is the trainer's step offset, not rows of a delivery
+            # held here, and must neither reduce the count nor skip rows of the next delivery.
+            unacked = bool(self._unacked)
+            trained = int(trained_rows) if unacked else 0
             # `handed` is what the restored driver will count: the replayed delivery is handed out
             # again, so it is not part of the count; a batch-tail checkpoint keeps it. A caller that
             # reports no count (`trained_rows=0`) gets the whole delivery replayed.
-            replayed = trained < self.batch_size
+            replayed = unacked and trained < self.batch_size
             state = {
                 'format': 'twinkle.streaming-driver.v1',
                 'handed': self._handed - int(replayed),
