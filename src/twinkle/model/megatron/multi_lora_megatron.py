@@ -177,6 +177,10 @@ class MultiLoraMegatronModel(MegatronModel):
             max_loras, max_num_labels=max_num_labels, decision_loader=task_head_loader)
         self._build_task_head_slots()
         self.model = self.strategy.wrap_model(self.model)
+        self._shared_grad_chunks = tuple(chunk for chunk in self.model if hasattr(chunk, 'zero_grad_buffer'))
+        self._gradient_tenant = None
+        self._gradient_pending = False
+        self._parked_gradients = {}
         self.strategy.finish_param_config(self.model, None)
         self.multi_adapter.save_initial_weights()
         # The wrap broadcast the parameters across DP; a release must restore that basis.
@@ -236,6 +240,35 @@ class MultiLoraMegatronModel(MegatronModel):
         self.task_head_slots.release(adapter_name, self._task_head_host(),
                                      self.multi_adapter._write_param_tensor)
 
+    def _select_gradient_tenant(self, adapter_name: str) -> None:
+        """Keep only the current tenant in mcore's shared reduce and zero buffers."""
+        previous = self._gradient_tenant
+        if not self._shared_grad_chunks or previous == adapter_name:
+            return
+        if self._gradient_pending:
+            with self.optimizer_context(previous):
+                self._parked_gradients[previous] = [
+                    (param, param.main_grad.detach().clone(), param.grad_added_to_main_grad)
+                    for chunk in self.model for param in chunk.parameters() if hasattr(param, 'main_grad')
+                ]
+            for chunk in self._shared_grad_chunks:
+                chunk.zero_grad_buffer()
+        pending = self._parked_gradients.pop(adapter_name, ())
+        for param, gradient, added in pending:
+            param.main_grad.copy_(gradient)
+            param.grad_added_to_main_grad = added
+        self._gradient_tenant = adapter_name
+        self._gradient_pending = bool(pending)
+
+    def _discard_tenant_gradients(self, adapter_name: str) -> None:
+        self._parked_gradients.pop(adapter_name, None)
+        if self._gradient_tenant == adapter_name:
+            if self._gradient_pending:
+                for chunk in self._shared_grad_chunks:
+                    chunk.zero_grad_buffer()
+            self._gradient_tenant = None
+            self._gradient_pending = False
+
     @remote_function(dispatch='slice_dp', collect='tensor_dict')
     def forward_only(self, *, inputs: Union[InputFeature, List[InputFeature], List[Trajectory]], **kwargs):
         """Forward pass without gradient computation.
@@ -258,21 +291,31 @@ class MultiLoraMegatronModel(MegatronModel):
                          *,
                          inputs: Union[InputFeature, List[InputFeature], Trajectory, List[Trajectory]],
                          **kwargs):
-        self._check_adapter_valid(kwargs.get('adapter_name'))
-        with self.multi_adapter.adapter(kwargs.get('adapter_name')):
-            return super().forward_backward(inputs=inputs, **kwargs)
+        adapter_name = kwargs.get('adapter_name')
+        self._check_adapter_valid(adapter_name)
+        with self.multi_adapter.adapter(adapter_name):
+            self._select_gradient_tenant(adapter_name)
+            result = super().forward_backward(inputs=inputs, **kwargs)
+            self._gradient_pending = bool(self._shared_grad_chunks)
+            return result
 
     @remote_function(dispatch='all')
     def step(self, **kwargs):
-        self._check_adapter_valid(kwargs.get('adapter_name'))
-        with self.multi_adapter.adapter(kwargs.get('adapter_name')):
+        adapter_name = kwargs.get('adapter_name')
+        self._check_adapter_valid(adapter_name)
+        with self.multi_adapter.adapter(adapter_name):
+            self._select_gradient_tenant(adapter_name)
             return super().step(**kwargs)
 
     @remote_function(dispatch='all')
     def zero_grad(self, **kwargs):
-        self._check_adapter_valid(kwargs.get('adapter_name'))
-        with self.multi_adapter.adapter(kwargs.get('adapter_name')):
-            return super().zero_grad(**kwargs)
+        adapter_name = kwargs.get('adapter_name')
+        self._check_adapter_valid(adapter_name)
+        with self.multi_adapter.adapter(adapter_name):
+            self._select_gradient_tenant(adapter_name)
+            result = super().zero_grad(**kwargs)
+            self._gradient_pending = False
+            return result
 
     @remote_function()
     def lr_step(self, **kwargs):
@@ -538,6 +581,7 @@ class MultiLoraMegatronModel(MegatronModel):
             with self.optimizer_context(adapter_name):
                 self._load_multi_lora_optimizer(checkpoint_dir, adapter_name=adapter_name, **kwargs)
 
+        self._discard_tenant_gradients(adapter_name)
         if dist.is_initialized():
             dist.barrier()
 
@@ -654,6 +698,7 @@ class MultiLoraMegatronModel(MegatronModel):
 
     @remote_function()
     def remove_adapter(self, adapter_name: str):
+        self._discard_tenant_gradients(adapter_name)
         if adapter_name in self.optimizer_group:
             self.optimizer_group.pop(adapter_name)
         self.multi_adapter.release_lora(adapter_name)
