@@ -3,6 +3,8 @@
 import copy
 from concurrent.futures import Future
 
+import pytest
+
 from twinkle_agentic.async_rl.streaming_driver import StreamingDriver, _Episode, _Group
 from twinkle_agentic.rollout.multi_turn import RolloutStatus
 
@@ -29,7 +31,14 @@ def _finish_groups(driver, rollout, groups, rows_per_episode):
                 trajectory = rollout.trajectories_by_episode[episode.episode_id]
                 rollout.futures_by_episode[episode.episode_id].set_result(
                     (
-                        [copy.deepcopy(trajectory) for _ in range(rows_per_episode)],
+                        [
+                            dict(trajectory, segment_index=index)
+                            for index in range(
+                                rows_per_episode[trajectory["sample_index"]]
+                                if isinstance(rows_per_episode, list)
+                                else rows_per_episode
+                            )
+                        ],
                         RolloutStatus(episode_id=episode.episode_id, done=True, turns=1, token_lengths=(4, 6)),
                     )
                 )
@@ -325,5 +334,79 @@ def test_second_checkpoint_adds_the_replayed_prefix_to_the_remaining_rows():
         resumed.load_state_dict(complete)
         assert resumed._groups == {}
         assert not rollout.futures_by_episode
+    finally:
+        resumed.close()
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_partial_restore_keeps_original_delivery_order_across_another_save(legacy):
+    def driver(rollout):
+        return StreamingDriver(
+            [{"prompt": i} for i in range(3)], rollout, batch_size=4, num_generations=2, max_staleness=1
+        )
+
+    rollout = _Rollout()
+    source = driver(rollout)
+    try:
+        source._admit()
+        groups = list(source._groups.values())
+        _finish_groups(source, rollout, groups, rows_per_episode=1)
+        original, _ = source._next_batch()
+        state = source.state_dict(trained_rows=1)
+        if legacy:
+            state.pop("unacked_member_rows")
+    finally:
+        source.close()
+
+    rollout = _Rollout()
+    replay = driver(rollout)
+    try:
+        replay.load_state_dict(state)
+        groups = replay._groups.copy()
+        # B and unrelated C both beat A. A second save happens in this interval.
+        _finish_groups(replay, rollout, [groups["1"], groups["2"]], rows_per_episode=1)
+        interim = replay.state_dict()
+        assert interim["unacked_keys"] == ["0", "1"]
+        assert interim["replay_skip_rows"] == 1
+        assert interim.get("unacked_member_rows") == state.get("unacked_member_rows")
+        _finish_groups(replay, rollout, [groups["0"]], rows_per_episode=1)
+    finally:
+        replay.close()
+
+    rollout = _Rollout()
+    resumed = driver(rollout)
+    try:
+        resumed.load_state_dict(interim)
+        groups = resumed._groups.copy()
+        _finish_groups(resumed, rollout, [groups[k] for k in ("1", "2", "0")], rows_per_episode=1)
+        remaining, facts = resumed._next_batch()
+
+        def identities(rows):
+            return [(r["group_key"], r["sample_index"], r["segment_index"]) for r in rows]
+
+        assert identities(remaining) == identities(original[1:])
+        assert facts["num_rows"] == 3
+        assert [members[0].group.key for members in resumed._ready] == ["2"]
+    finally:
+        resumed.close()
+
+
+def test_partial_restore_rejects_changed_member_counts_even_if_total_matches():
+    rollout = _Rollout()
+    source = StreamingDriver([{"prompt": 0}], rollout, batch_size=4, num_generations=2)
+    try:
+        source._admit()
+        _finish_groups(source, rollout, list(source._groups.values()), rows_per_episode=[2, 2])
+        source._next_batch()
+        state = source.state_dict(trained_rows=2)
+    finally:
+        source.close()
+    rollout = _Rollout()
+    resumed = StreamingDriver([], rollout, batch_size=4, num_generations=2)
+    try:
+        resumed.load_state_dict(state)
+        _finish_groups(resumed, rollout, list(resumed._groups.values()), rows_per_episode=[1, 3])
+        with pytest.raises(RuntimeError, match="changed its member row counts"):
+            resumed._next_batch()
     finally:
         resumed.close()
