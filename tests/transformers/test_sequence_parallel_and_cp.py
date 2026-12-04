@@ -1068,7 +1068,7 @@ def test_sp_rejects_unsupported_backend_before_building_groups(backend):
 def test_single_local_token_value_keeps_its_sequence_axis():
     from twinkle.model.transformers.transformers import TransformersModel
     outputs = {'logits': torch.ones(2, 1)}
-    TransformersModel._postprocess_forward_outputs(
+    outputs = TransformersModel._postprocess_forward_outputs(
         None, outputs, labels=None, task='value', temperature=1., sampling_masks=None,
         return_logits=False, loss_instance=SimpleNamespace(require_values=True))
     assert outputs['values'].shape == (2, 1)

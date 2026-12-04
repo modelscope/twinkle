@@ -996,6 +996,8 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         when sampling replay is enabled. ``output_fields`` is the caller's explicit channel
         request: it widens the derivation gates beyond the loss's own require_* flags.
         """
+        # HF ModelOutput can expose read-only properties that its item assignment sets as attributes.
+        outputs = dict(outputs)
         loss_require_logits = getattr(loss_instance, 'require_logits', False) or 'logits' in output_fields
         loss_require_entropy = getattr(loss_instance, 'require_entropy', False) or 'entropies' in output_fields
         loss_require_logps = (
@@ -1043,11 +1045,12 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         # matching the plan"). No twinkle consumer reads them (the declared ModelOutput channels
         # do not include them); reclaim them here like past_key_values. Unconditional so every
         # micro-batch's output key set agrees even when only some micro-batches contain media
-        # (HF ModelOutput drops None fields).
+        # after conversion to a plain dict.
         outputs['image_hidden_states'] = None
         outputs['audio_hidden_states'] = None
         if not (return_logits or loss_require_logits):
             outputs['logits'] = None
+        return outputs
 
     def _finalize_forward_outputs(self, inputs, outputs, *, processor, task, optimizer_config, is_training,
                                   forward_kwargs, loss_instance, return_logits, recorded_routing,
@@ -1353,7 +1356,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         self._restore_loss_inputs(inputs, labels, loss_scale, channel, completion_mask)
         if sequence_layout is not None:
             inputs['_sequence_layout'] = sequence_layout
-        self._postprocess_forward_outputs(
+        outputs = self._postprocess_forward_outputs(
             outputs,
             labels=labels,
             task=task,
@@ -1584,7 +1587,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             self._restore_loss_inputs(inputs, labels, loss_scale, channel, completion_mask)
             if sequence_layout is not None:
                 inputs['_sequence_layout'] = sequence_layout
-            self._postprocess_forward_outputs(
+            outputs = self._postprocess_forward_outputs(
                 outputs,
                 labels=labels,
                 task=task,
