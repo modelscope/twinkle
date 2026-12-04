@@ -175,6 +175,15 @@ Only two are kept:
 - `TWINKLE_NPU_FLA`: Qwen3.5 FLA switch (on by default; set to `0`/`false` to turn off)
 - `TWINKLE_NPU_GATED_RMSNorm_FP32`: force Gated RMSNorm to compute in FP32 (off by default)
 
+MultiLoRA Transformers workers automatically install the `'fla'` target for
+Qwen3.5 and Qwen3.5-MoE on Ascend, with or without Ulysses. With
+`flash-linear-attention` (and matching `fla-core` for the worker's TorchNPU
+and Triton Ascend environment) installed, both non-packed and packed paths use
+Ascend FLA operators. If it is not installed, or if `TWINKLE_NPU_FLA=0` is set
+before starting the workers, non-packed paths automatically fall back to the
+native PyTorch implementation with a warning, whereas `padding_free`/packed
+GatedDeltaNet has no PyTorch fallback and requires the Ascend FLA operators.
+
 ## Notes
 
 - `m.__class__ = impl_cls` is Python class-replacement magic. The impl class **must** override only `forward` (and helper methods) and must not define `__init__`, otherwise the original instance's attributes get out of step with the impl's expectations
