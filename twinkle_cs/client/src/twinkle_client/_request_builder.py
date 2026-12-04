@@ -46,6 +46,16 @@ def to_wire_value(value: Any) -> Any:
     if isinstance(component_id, str):
         return component_id
     if isinstance(value, Mapping):
+        if value and set(value) <= {'bytes', 'path'}:
+            # A dataset media reference: HuggingFace image/audio columns hand out this mapping and
+            # the local templates resolve it, but media travel as strings on the wire. The path is
+            # the same reference the local side would open, so sending it loses nothing.
+            path = value.get('path')
+            if isinstance(path, str) and path:
+                return path
+            raise TwinkleClientValidationError(
+                'a media reference holding only bytes cannot cross the JSON transport; '
+                'the row needs a path or URL')
         return {str(key): to_wire_value(item) for key, item in value.items()}
     if isinstance(value, (list, tuple, set, frozenset)):
         return [to_wire_value(item) for item in value]
