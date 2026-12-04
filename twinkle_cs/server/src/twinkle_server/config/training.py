@@ -56,6 +56,8 @@ class TrainingArguments(BaseModel):
     template: dict[str, Any] | None = None
     model_cls: str | None = None
     model_loader: str | None = None
+    fsdp_config: dict[str, Any] | None = None
+    memory_efficient_init: bool | None = Field(default=None, strict=True)
     gradient_checkpointing: bool | None = Field(default=None, strict=True)
     mixed_precision: Literal["no", "fp8", "fp16", "bf16"] | None = None
     # The readout family names the head task this deployment serves (see
@@ -102,6 +104,12 @@ class TrainingArguments(BaseModel):
     def validate_backend(self, backend: str, *, mode: str, hybrid=None) -> None:
         if self.strategy is not None and backend != "transformers":
             raise ValueError("strategy requires the transformers backend")
+        if self.fsdp_config is not None and backend != "transformers":
+            raise ValueError("fsdp_config requires the transformers backend")
+        if self.memory_efficient_init is not None and backend != "transformers":
+            raise ValueError("memory_efficient_init requires the transformers backend")
+        if getattr(self, "target_parameters", None) and (backend != "transformers" or mode != "lora" or hybrid):
+            raise ValueError("target_parameters requires a transformers multi-LoRA deployment")
         if self.gradient_checkpointing is not None and backend != "transformers":
             raise ValueError("gradient_checkpointing requires the transformers backend")
         if self.mixed_precision is not None and backend == "mock":
@@ -130,6 +138,7 @@ class LoraArguments(BaseModel):
     max_loras: int = Field(default=5, gt=0, strict=True)
     max_r: int = Field(default=32, gt=0, strict=True)
     target_modules: str | list[str] = "all-linear"
+    target_parameters: list[str] | None = None
     # Label capacity of the pre-allocated head on each multi-LoRA slot; tenants with more
     # labels are refused at bind time (raise the capacity and redeploy to serve them).
     max_num_labels: int = Field(default=100, gt=0, strict=True)

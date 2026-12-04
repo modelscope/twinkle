@@ -31,7 +31,8 @@ __all__ = ['ModelManagement', 'build_model_app']
 
 # Ctor kwargs consumed only by the MultiLora wrappers; dropped for plain classes whose
 # **kwargs flows into HF ``from_pretrained``.
-_LORA_ONLY_CTOR_KWARGS = ('max_loras', 'max_r', 'max_length', 'target_modules', 'lora_config', 'max_num_labels')
+_LORA_ONLY_CTOR_KWARGS = ('max_loras', 'max_r', 'max_length', 'target_modules', 'target_parameters', 'lora_config',
+                          'max_num_labels')
 
 
 def _strip_lora_only_ctor_kwargs(cls: type, kw: dict[str, Any]) -> None:

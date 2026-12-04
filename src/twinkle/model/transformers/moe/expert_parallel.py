@@ -41,6 +41,8 @@ def apply_expert_parallel(
     device_mesh: DeviceMesh,
     config: dict[str, Any] | None = None,
     ep_fsdp_device_mesh: torch.distributed.DeviceMesh | None = None,
+    *,
+    clone_tensor_expert_weights: bool = True,
 ) -> list[ExpertShardingSpec]:
     """Apply expert parallelism to all MoE blocks in the model."""
     cfg = _merge_config(config)
@@ -64,7 +66,8 @@ def apply_expert_parallel(
 
     specs = []
     for block_name, block in find_moe_blocks_with_names(model):
-        spec = shard_experts(block, ep_world_size, ep_rank, cfg)
+        spec = shard_experts(block, ep_world_size, ep_rank, cfg,
+                             clone_tensor_expert_weights=clone_tensor_expert_weights)
         patch_forward(block, ep_group, ep_world_size, cfg, block_name)
         specs.append(spec)
 
@@ -101,6 +104,8 @@ def shard_experts(
     ep_world_size: int,
     ep_rank: int,
     cfg: ExpertParallelConfig,
+    *,
+    clone_tensor_expert_weights: bool = True,
 ) -> ExpertShardingSpec:
     """Shard experts in a MoE block across EP ranks.
 
@@ -126,7 +131,7 @@ def shard_experts(
         block.experts = local_experts
         is_tensor_experts = False
     else:
-        _shard_tensor_experts(block.experts, local_start, local_end)
+        _shard_tensor_experts(block.experts, local_start, local_end, clone=clone_tensor_expert_weights)
         is_tensor_experts = True
 
     block._ep_num_experts = num_experts
@@ -318,7 +323,21 @@ def _install_ep_forward(experts_mod: nn.Module, experts_per_rank: int) -> None:
         return
 
     import types
-    experts_mod.forward = types.MethodType(ep_forward, experts_mod)
+    from contextlib import ExitStack
+    from twinkle.model.multi_lora_target_parameters import TargetParameterLoraWrapper
+
+    wrappers = [child for child in experts_mod.children() if isinstance(child, TargetParameterLoraWrapper)]
+    if wrappers:
+        # FSDP swaps the original parameters before/after forward. Keep their
+        # registered names intact until its pre-forward hook has unsharded them.
+        def forward_with_lora(module, *args, **kwargs):
+            with ExitStack() as stack:
+                for wrapper in wrappers:
+                    stack.enter_context(wrapper.parametrize_slot(wrapper.active_adapter))
+                return ep_forward(module, *args, **kwargs)
+        experts_mod.forward = types.MethodType(forward_with_lora, experts_mod)
+    else:
+        experts_mod.forward = types.MethodType(ep_forward, experts_mod)
     experts_mod._ep_forward_installed = True
 
 
@@ -417,9 +436,13 @@ def _is_moe_experts(experts: Any) -> bool:
     return False
 
 
-def _shard_tensor_experts(experts: nn.Module, start: int, end: int) -> None:
-    experts.gate_up_proj = nn.Parameter(experts.gate_up_proj.data[start:end].clone())
-    experts.down_proj = nn.Parameter(experts.down_proj.data[start:end].clone())
+def _shard_tensor_experts(experts: nn.Module, start: int, end: int, *, clone: bool = True) -> None:
+    def local_shard(parameter: nn.Parameter) -> nn.Parameter:
+        shard = parameter.detach()[start:end]
+        return nn.Parameter(shard.clone() if clone else shard, requires_grad=parameter.requires_grad)
+
+    experts.gate_up_proj = local_shard(experts.gate_up_proj)
+    experts.down_proj = local_shard(experts.down_proj)
     if hasattr(experts, 'num_experts'):
         experts.num_experts = end - start
 
@@ -428,9 +451,9 @@ def _shard_tensor_experts(experts: nn.Module, start: int, end: int) -> None:
         if not isinstance(target_param_wrapper, TargetParameterLoraWrapper):
             continue
         for tenant_name, tenant_tensor in target_param_wrapper.lora_A.items():
-            target_param_wrapper.lora_A[tenant_name] = nn.Parameter(tenant_tensor.data[start:end].clone())
+            target_param_wrapper.lora_A[tenant_name] = local_shard(tenant_tensor)
         for tenant_name, tenant_tensor in target_param_wrapper.lora_B.items():
-            target_param_wrapper.lora_B[tenant_name] = nn.Parameter(tenant_tensor.data[start:end].clone())
+            target_param_wrapper.lora_B[tenant_name] = local_shard(tenant_tensor)
 
 
 def _run_local_experts(

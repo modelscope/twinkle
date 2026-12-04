@@ -1,0 +1,77 @@
+# Four-layer DSV4 Multi-LoRA SFT on eight Ascend NPUs on one node.
+# Set DSV4_MODEL_ID if the BF16 checkpoint is mounted elsewhere.
+proxy_location: EveryNode
+trust_remote_code: true
+http_options:
+  host: 0.0.0.0
+  port: 8000
+telemetry:
+  enabled: false
+  otlp_endpoint: http://localhost:4317
+persistence:
+  mode: memory
+applications:
+- name: server
+  route_prefix: /api/v1
+  import_path: server
+  args:
+    server_config:
+      per_token_model_limit: 3
+    supported_models:
+    - dsv4
+  deployments:
+  - name: GatewayServer
+    max_ongoing_requests: 50
+    autoscaling_config:
+      min_replicas: 1
+      max_replicas: 1
+      target_ongoing_requests: 128
+    ray_actor_options:
+      num_cpus: 0.1
+- name: models-dsv4
+  route_prefix: /api/v1/model/dsv4
+  import_path: model
+  args:
+    backend: transformers
+    model_id: ${oc.env:DSV4_MODEL_ID,/nas/disk1/DeepSeek-V4-Flash-0731-4layers-bf16}
+    min_replicas: 1
+    max_replicas: 1
+    max_length: 10240
+    nproc_per_node: 8
+    device_group:
+      name: model
+      ranks: 8
+      device_type: npu
+    device_mesh:
+      device_type: npu
+      fsdp_size: 8
+      dp_size: 1
+      ep_size: 8
+    queue_config:
+      rps_limit: 100
+      tps_limit: 100000
+      max_input_tokens: 16384  # 8 samples of up to 2048 tokens
+    adapter_config:
+      adapter_timeout: 30
+    max_loras: 2
+    max_r: 8
+    target_modules:
+    - q_a_proj
+    target_parameters:
+    - mlp.experts.gate_up_proj
+    - mlp.experts.down_proj
+    strategy: native_fsdp
+    memory_efficient_init: true
+    fsdp_config:
+      expert_parallel:
+        enabled: true
+        router_dtype: fp32
+    mixed_precision: bf16
+  deployments:
+  - name: ModelManagement
+    autoscaling_config:
+      min_replicas: 1
+      max_replicas: 1
+      target_ongoing_requests: 16
+    ray_actor_options:
+      num_cpus: 0.1

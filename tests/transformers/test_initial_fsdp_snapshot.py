@@ -164,3 +164,153 @@ def test_initial_adapter_snapshot_materializes_all_ranks(tmp_path, ep_size, expo
             if process.is_alive():
                 process.terminate()
             process.join(timeout=5)
+
+
+def _start_dsv4_tenants(rank, directory, world_size, node_count):
+    import torch.distributed as dist
+    from peft import LoraConfig
+    from twinkle import DeviceGroup, DeviceMesh, Platform, initialize
+    from twinkle.model.transformers.multi_lora_transformers import MultiLoraTransformersModel
+    from twinkle.model.transformers.strategy.native_fsdp import _detect_ep_expert_names
+    from twinkle.utils.framework import Torch
+
+    os.environ.update(RANK=str(rank), LOCAL_RANK='0', WORLD_SIZE=str(world_size))
+    dist.init_process_group('gloo', init_method=(directory / 'pg').as_uri(), rank=rank, world_size=world_size,
+                            timeout=timedelta(seconds=60))
+    try:
+        mesh = DeviceMesh.from_sizes(world_size=world_size, fsdp_size=world_size, device_type='cpu',
+                                     ep_size=2, ep_fsdp_size=world_size // 2)
+        targets = ['mlp.experts.gate_up_proj', 'mlp.experts.down_proj']
+        node_size = world_size // node_count
+        loading_source = rank % node_size == 0
+        with patch.object(Platform, 'get_local_device', return_value='cpu'), \
+                patch.object(Platform, 'device_backend', return_value='gloo'), \
+                patch('twinkle.model.transformers.strategy.native_fsdp.socket.gethostname',
+                      return_value=f'node-{rank // node_size}'), \
+                patch.object(Torch, '_device_module', return_value=None):
+            initialize(mode='local', global_device_mesh=mesh,
+                       groups=[DeviceGroup(name='default', ranks=list(range(world_size)), device_type='cpu')])
+            os.environ['TWINKLE_MODE'] = 'ray'
+            torch.manual_seed(41)
+            host = MultiLoraTransformersModel(
+                model_id=str(directory), device_mesh=mesh, strategy='native_fsdp', memory_efficient_init=True,
+                mixed_precision='no', dtype=torch.float32, gradient_checkpointing=False, max_loras=2, max_r=2,
+                target_modules=['q_a_proj'], target_parameters=targets if world_size == 2 else None,
+                fsdp_config={'expert_parallel': {'enabled': True}})
+            expert_config = LoraConfig(r=2, lora_alpha=4, target_modules=['q_a_proj'], target_parameters=targets)
+            host.add_adapter_to_model('a', expert_config)
+            manager = host.multi_adapter
+            assert not host._model_wrapped
+            assert all(p.is_meta == (not loading_source) for p in host.model.parameters())
+            assert not manager.loras[0].lora_A_weights and not host.task_head_slots._initial_weights
+            for wrapper in manager.target_parameter_manager.wrappers:
+                assert not wrapper._initial_lora_A
+                if loading_source:
+                    with torch.no_grad():
+                        for i, a in enumerate(wrapper.lora_A.values()):
+                            for expert, row in enumerate(a):
+                                row.fill_(10 * i + expert + 1)
+            source = [host.model.state_dict() if rank == 0 else None]
+            dist.broadcast_object_list(source, src=0)
+            # Public entry point materializes both slots, including the unassigned one.
+            if node_count > 1:
+                host.remove_adapter('a')
+                host.add_adapter_to_model('a', expert_config)
+            host.set_optimizer('AdamW', lr=.001, adapter_name='a')
+            assert host._model_wrapped and host.strategy._rank0_pre_ep_full_state_dict is None
+            ep_rank = host.strategy.ep_fsdp_device_mesh['ep'].get_local_rank()
+            experts = _detect_ep_expert_names(host.model)
+            for name, param in host.model.state_dict().items():
+                expected = source[0][name]
+                if name in experts:
+                    expected = expected.chunk(2, dim=0)[ep_rank]
+                actual = param.full_tensor() if hasattr(param, 'full_tensor') else param
+                torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+            host.add_adapter_to_model('b', expert_config)
+            host.set_optimizer('AdamW', lr=.001, adapter_name='b')
+            with host._adapter_context('a'):
+                ids = torch.tensor([[0, 1, 2, 3]])
+                logits = host.model(input_ids=ids, use_cache=False).logits
+                torch.testing.assert_close(logits.detach(), torch.load(directory / 'reference.pt', weights_only=True))
+                logits.sum().backward()
+            optimizer = host.optimizer_group['a'].optimizer
+            optimizer.step()
+            targets_a = manager.target_parameter_manager.parameters_for_tenant('a')
+            targets_b = manager.target_parameter_manager.parameters_for_tenant('b')
+            assert all(p in optimizer.state for p in targets_a)
+            assert all(p.grad is None for p in targets_b)
+            slot = manager.target_parameter_manager.tenant_to_slot['a']
+            updated = manager.target_parameter_manager.wrappers[0].lora_B[slot]
+            updated = updated.full_tensor() if hasattr(updated, 'full_tensor') else updated
+            assert torch.count_nonzero(updated) > 0
+            optimizer.zero_grad()
+            host.remove_adapter('a')
+            for name, param in host.model.named_parameters():
+                if 'lora_' not in name:
+                    continue
+                expected = source[0][name]
+                if name in experts:
+                    expected = expected.chunk(2, dim=0)[ep_rank]
+                actual = param.full_tensor() if hasattr(param, 'full_tensor') else param
+                torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+            if world_size == 2:
+                host.add_adapter_to_model('a', expert_config)
+                _train_and_save_dsv4_tenants(host, directory)
+    finally:
+        dist.destroy_process_group()
+
+
+def _train_and_save_dsv4_tenants(host, directory):
+    from safetensors.torch import load_file
+
+    checkpoints = {}
+    for tenant, labels in [('a', [1, 2, 3, 4]), ('b', [4, 3, 2, 1])]:
+        host.set_processor('InputProcessor', padding_side='right', adapter_name=tenant)
+        host.set_loss('CrossEntropyLoss', adapter_name=tenant)
+        host.set_optimizer('AdamW', lr=.001, adapter_name=tenant)
+        inputs = [{'input_ids': [0, 1, 2, 3], 'labels': labels}]
+        host.forward_backward(inputs=inputs, adapter_name=tenant)
+        host.clip_grad_and_step(adapter_name=tenant)
+        path = Path(host.save(tenant, output_dir=str(directory / 'adapters'), adapter_name=tenant, save_optimizer=False))
+        assert not (path / 'optimizer.pt').exists()
+        state = load_file(path / 'adapter_model.safetensors')
+        assert all(key.startswith('base_model.model.model.layers.') for key in state)
+        expert_factors = [value for name, value in state.items() if '.experts.' in name]
+        assert len(expert_factors) == 4
+        assert all(value.size(0) == 4 for value in expert_factors)
+        assert all(value.count_nonzero() for value in expert_factors)
+        checkpoints[tenant] = state
+
+    # Load each file into the other tenant's slot and compare every dense and expert weight.
+    assert checkpoints['a'].keys() == checkpoints['b'].keys()
+    for key in checkpoints['a']:
+        if '.experts.' in key and '.lora_B.' in key:
+            assert not torch.equal(checkpoints['a'][key], checkpoints['b'][key])
+    for source, destination in [('a', 'b'), ('b', 'a')]:
+        host.load(source, output_dir=str(directory / 'adapters'), adapter_name=destination)
+        actual = host.get_state_dict(adapter_name=destination)
+        assert actual.keys() == checkpoints[source].keys()
+        for key, expected in checkpoints[source].items():
+            torch.testing.assert_close(actual[key], expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize('world_size,node_count', [(2, 1), (4, 1), (4, 2)],
+                         ids=['ep2', 'ep2-fsdp2', 'ep2-fsdp2-two-nodes'])
+def test_memory_efficient_dsv4_multilora_startup(tmp_path, world_size, node_count):
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from transformers import AutoModelForCausalLM, PreTrainedTokenizerFast
+    config_cls = pytest.importorskip('transformers.models.deepseek_v4.configuration_deepseek_v4').DeepseekV4Config
+    config = config_cls(vocab_size=32, hidden_size=8, moe_intermediate_size=4, num_hidden_layers=1,
+                        num_attention_heads=2, head_dim=8, q_lora_rank=4, o_lora_rank=4, o_groups=1,
+                        n_routed_experts=4, num_experts_per_tok=2, num_nextn_predict_layers=0,
+                        partial_rotary_factor=.5, layer_types=['sliding_attention'])
+    model = AutoModelForCausalLM.from_config(config).eval()
+    with torch.no_grad():
+        model.model.layers[0].mlp.gate.tid2eid.copy_(torch.arange(64).reshape(32, 2) % 4)
+        logits = model(input_ids=torch.tensor([[0, 1, 2, 3]]), use_cache=False).logits
+    torch.save(logits, tmp_path / 'reference.pt')
+    model.save_pretrained(tmp_path)
+    tokenizer = Tokenizer(WordLevel({f'w{i}': i for i in range(32)}, unk_token='w0'))
+    PreTrainedTokenizerFast(tokenizer_object=tokenizer, unk_token='w0', pad_token='w0').save_pretrained(tmp_path)
+    torch.multiprocessing.spawn(_start_dsv4_tenants, args=(tmp_path, world_size, node_count), nprocs=world_size)

@@ -910,11 +910,14 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         self._ensure_optimizer_dp_groups()
         model = self.strategy.unwrap_model(self.model)
         ep_fsdp_mesh = getattr(self.strategy, 'ep_fsdp_device_mesh', None)
+        reuse_source_storage = (isinstance(self.strategy, NativeFSDPStrategy)
+                                and self.strategy.can_reuse_pre_ep_tensor_storage())
         apply_expert_parallel(
             model,
             self.device_mesh,
             config=self._expert_parallel_config,
             ep_fsdp_device_mesh=ep_fsdp_mesh,
+            clone_tensor_expert_weights=not reuse_source_storage,
         )
         self._expert_parallel_applied = True
 

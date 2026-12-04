@@ -28,6 +28,41 @@ def test_gradient_checkpointing_option_reaches_the_backbone(enabled, monkeypatch
     assert model.model.base_model.model.is_gradient_checkpointing is enabled
 
 
+def test_dsv4_deployment_accepts_dense_tenant_before_expert_tenant(monkeypatch):
+    from transformers import AutoModelForCausalLM
+    from twinkle import DeviceMesh, Platform, initialize
+
+    config_cls = pytest.importorskip('transformers.models.deepseek_v4.configuration_deepseek_v4').DeepseekV4Config
+    monkeypatch.setenv('ACCELERATE_USE_CPU', 'true')
+    monkeypatch.setattr(Platform, 'get_local_device', lambda *args, **kwargs: 'cpu')
+    initialize(mode='local')
+    targets = ['mlp.experts.gate_up_proj', 'mlp.experts.down_proj']
+    config = config_cls(vocab_size=32, hidden_size=8, moe_intermediate_size=4, num_hidden_layers=1,
+                        num_attention_heads=2, head_dim=8, q_lora_rank=4, o_lora_rank=4, o_groups=1,
+                        n_routed_experts=2, num_experts_per_tok=1, num_nextn_predict_layers=0)
+    host = MultiLoraTransformersModel(
+        model_cls=AutoModelForCausalLM, config=config, device_mesh=DeviceMesh.from_sizes(device_type='cpu', dp_size=1),
+        strategy='native_fsdp', mixed_precision='no', max_loras=2, max_r=2, target_modules=['q_a_proj'],
+        target_parameters=targets, gradient_checkpointing=False)
+    dense = LoraConfig(r=2, target_modules=['q_a_proj'])
+    host.multi_adapter.acquire_lora('dense', dense)
+    host._lazy_wrap_model()
+    expert = LoraConfig(r=2, target_modules=['q_a_proj'], target_parameters=list(reversed(targets)))
+    host._ensure_target_parameter_lora_installed(expert)
+    host.multi_adapter.acquire_lora('expert', expert)
+    dense_params = host._get_trainable_parameters('dense')
+    expert_params = host._get_trainable_parameters('expert')
+    assert dense_params and all('_twinkle_lora_' not in name for name in dense_params)
+    assert sum('_twinkle_lora_' in name for name in expert_params) == 4
+    manager = host.multi_adapter.target_parameter_manager
+    weights = manager.get_state_dict('expert')
+    legacy_weights = {f'base_model.model.{key}': torch.ones_like(value) for key, value in weights.items()}
+    manager.validate_checkpoint('expert', legacy_weights)
+    assert manager.set_state_dict('expert', legacy_weights) == legacy_weights.keys()
+    for value in manager.get_state_dict('expert').values():
+        torch.testing.assert_close(value, torch.ones_like(value))
+
+
 def _wrapper(module, manager, wrap_model):
     wrapper = object.__new__(MultiLoraTransformersModel)
     # ``_lazy_wrap_model`` reads ``model_arch['aligner']`` by subscript. ``__init__`` normalizes

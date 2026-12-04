@@ -43,6 +43,10 @@ async def test_custom_model_specs_survive_catalog_roundtrip_and_worker_construct
     # These modules deliberately do not exist on the gateway. Resolution belongs to workers.
     app['args'].update(model_cls='worker_only.encoder:Model', model_loader='worker_only.loader:load',
                        gradient_checkpointing=False, mixed_precision='no', train_mode=mode)
+    if mode == 'lora':
+        app['args'].update(strategy='native_fsdp', memory_efficient_init=True,
+                           fsdp_config={'expert_parallel': {'enabled': True}},
+                           target_parameters=['mlp.experts.gate_up_proj', 'mlp.experts.down_proj'])
     catalog = ServerConfig(applications=[app]).training_config
     spec = TrainingModelConfig.model_validate_json(catalog.models[0].model_dump_json())
     captured = Mock(return_value=object())
@@ -58,7 +62,21 @@ async def test_custom_model_specs_survive_catalog_roundtrip_and_worker_construct
     assert captured.call_args.kwargs['model_loader'] == app['args']['model_loader']
     assert captured.call_args.kwargs['gradient_checkpointing'] is False
     assert captured.call_args.kwargs['mixed_precision'] == 'no'
+    if mode == 'lora':
+        assert captured.call_args.kwargs['memory_efficient_init'] is True
+        assert captured.call_args.kwargs['target_parameters'] == app['args']['target_parameters']
+        assert captured.call_args.kwargs['fsdp_config'] == app['args']['fsdp_config']
     driver.runtime.deploy.assert_awaited_once()
+
+
+def test_dsv4_server_can_select_native_fsdp_from_expert_parallel_config():
+    app = model_application()
+    app['args'].update(device_mesh={'fsdp_size': 2, 'ep_size': 2},
+                       target_parameters=['mlp.experts.down_proj'],
+                       fsdp_config={'expert_parallel': {'enabled': True}})
+    config = ServerConfig(applications=[app]).training_config.models[0].config
+    assert config.strategy is None
+    assert config.fsdp_config == app['args']['fsdp_config']
 
 
 @pytest.mark.parametrize('mutation,mode', [('hybrid', 'lora'), ('megatron', 'lora'), ('megatron', 'full')])
