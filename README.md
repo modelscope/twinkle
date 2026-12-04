@@ -21,6 +21,21 @@
         <a href="https://modelscope.github.io/twinkle-web/docs/">English Documentation</a> &nbsp ｜ &nbsp <a href="https://modelscope.github.io/twinkle-web/zh/docs/">中文文档</a> &nbsp ｜ &nbsp <a href="https://modelscope.github.io/twinkle-web/">Twinkle Web</a> &nbsp
 </p>
 
+## 📖 Table of Contents
+
+- [What is Twinkle?](#-what-is-twinkle)
+- [Installation](#installation)
+- [Tutorials](#tutorials)
+- [Changelog](#changelog)
+- [Training as a Service on ModelScope](#training-as-a-service-on-modelscope)
+- [Supported Hardware](#supported-hardware)
+- [Supported Models](#supported-models)
+- [Sample Code](#sample-code)
+- [Architecture Design](#architecture-design)
+- [Multi-Tenancy](#multi-tenancy)
+- [Twinkle Modular Ecosystem](#%EF%B8%8F-twinkle-modular-ecosystem)
+- [License](#license)
+
 ## ✨ What is Twinkle?
 
 Twinkle✨ is a lightweight, client-server training framework engineered
@@ -105,7 +120,7 @@ sh INSTALL_MEGATRON.sh
 | GRPO Math RL training                | megatron        | [Script](cookbook/rl/grpo/short_math_grpo.py)               |
 | DPO full-parameter training          | transformers    | [Script](cookbook/rl/dpo/dpo_full.py)                      |
 | DPO LoRA training                    | transformers    | [Script](cookbook/rl/dpo/dpo_lora.py)                      |
-| DPO multi-LoRA training              | transformers    | [Script](cookbook/rl/dpo/dpo_multi_lora.py)                |
+| DPO multi-LoRA training              | megatron        | [Script](cookbook/rl/dpo/dpo_multi_lora.py)                |
 | GKD on-policy distillation           | megatron        | [Script](cookbook/rl/gkd/gkd_on_policy.py)                 |
 | GKD off-policy distillation          | megatron        | [Script](cookbook/rl/gkd/gkd_off_policy.py)                |
 | Tinker client finetuning             | transformers    | [Script](cookbook/client/tinker)                       |
@@ -431,3 +446,7 @@ including [Transformers](https://github.com/huggingface/transformers),
 
 We welcome
 open contributions via [issues](https://github.com/modelscope/twinkle/issues) and [pull-requests](https://github.com/modelscope/twinkle/pulls).
+
+## License
+
+Twinkle is available under the [Apache 2.0 license](https://github.com/modelscope/twinkle/blob/dev-swift-v5/LICENSE). For models and datasets, consult the original resource pages and follow their respective licenses.

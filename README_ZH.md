@@ -22,6 +22,21 @@ by <a href="https://modelscope.cn/home">ModelScope</a> & <a href="https://www.cm
         <a href="https://modelscope.github.io/twinkle-web/docs/">英文文档</a> &nbsp ｜ &nbsp <a href="https://modelscope.github.io/twinkle-web/zh/docs/">中文文档</a> &nbsp ｜ &nbsp <a href="https://modelscope.github.io/twinkle-web/">Twinkle 站点</a> &nbsp
 </p>
 
+## 📖 目录
+
+- [Twinkle 是什么？](#-twinkle-%E6%98%AF%E4%BB%80%E4%B9%88)
+- [安装](#%E5%AE%89%E8%A3%85)
+- [教程](#%E6%95%99%E7%A8%8B)
+- [更新日志](#%E6%9B%B4%E6%96%B0%E6%97%A5%E5%BF%97)
+- [ModelScope 的训练服务](#modelscope-%E7%9A%84%E8%AE%AD%E7%BB%83%E6%9C%8D%E5%8A%A1)
+- [支持的硬件](#%E6%94%AF%E6%8C%81%E7%9A%84%E7%A1%AC%E4%BB%B6)
+- [支持的模型](#%E6%94%AF%E6%8C%81%E7%9A%84%E6%A8%A1%E5%9E%8B)
+- [示例代码](#%E7%A4%BA%E4%BE%8B%E4%BB%A3%E7%A0%81)
+- [架构设计](#%E6%9E%B6%E6%9E%84%E8%AE%BE%E8%AE%A1)
+- [多租户](#%E5%A4%9A%E7%A7%9F%E6%88%B7)
+- [Twinkle 模块化生态系统](#%EF%B8%8F-twinkle-%E6%A8%A1%E5%9D%97%E5%8C%96%E7%94%9F%E6%80%81%E7%B3%BB%E7%BB%9F)
+- [许可证](#%E8%AE%B8%E5%8F%AF%E8%AF%81)
+
 ## ✨ Twinkle 是什么？
 
 Twinkle✨ 是一个轻量级的客户端-服务端训练框架，采用模块化、高内聚的接口设计。无论你是使用 `torchrun` 在本地执行，还是跨 Ray 集群扩展训练，Twinkle✨ 通过将训练逻辑封装成标准化 API 来消除基础设施层面的摩擦。除了简单的抽象之外，Twinkle✨ 还作为强大的后端和网关，实现无服务器训练即服务（TaaS）。它提供的接口是 [Tinker](https://thinkingmachines.ai/tinker/) API 的_超集_，因此可以通过 Tinker 客户端或原生 Twinkle✨ 客户端（提供更多功能）来访问 Twinkle✨ 训练服务。
@@ -99,7 +114,7 @@ sh INSTALL_MEGATRON.sh
 | GRPO 数学强化学习训练               | megatron              | [脚本](cookbook/rl/grpo/short_math_grpo.py)                 |
 | DPO 全参数训练                      | transformers          | [脚本](cookbook/rl/dpo/dpo_full.py)                        |
 | DPO LoRA 训练                       | transformers          | [脚本](cookbook/rl/dpo/dpo_lora.py)                        |
-| DPO 多 LoRA 训练                    | transformers          | [脚本](cookbook/rl/dpo/dpo_multi_lora.py)                  |
+| DPO 多 LoRA 训练                    | megatron              | [脚本](cookbook/rl/dpo/dpo_multi_lora.py)                  |
 | GKD 在线蒸馏                        | megatron              | [脚本](cookbook/rl/gkd/gkd_on_policy.py)                   |
 | GKD 离线蒸馏                        | megatron              | [脚本](cookbook/rl/gkd/gkd_off_policy.py)                  |
 | Tinker 客户端微调                   | transformers          | [脚本](cookbook/client/tinker)                         |
@@ -409,3 +424,7 @@ for epoch in range(3):
 此外，衷心感谢开源社区，特别是为我们提供灵感的项目，包括 [Transformers](https://github.com/huggingface/transformers)、[MS-SWIFT](https://github.com/modelscope/swift)、[veRL](https://github.com/verl-project/verl) 及 [Tinker](https://github.com/thinking-machines-lab/tinker) 等。
 
 我们欢迎通过 [Issues](https://github.com/modelscope/twinkle/issues) 和 [Pull Requests](https://github.com/modelscope/twinkle/pulls) 参与开源贡献。
+
+## 许可证
+
+Twinkle 采用 Apache 2.0 许可证。 [许可证原文](https://github.com/modelscope/twinkle/blob/dev-swift-v5/LICENSE) 模型与数据集请参考其原始资源页面并遵循对应许可证。
