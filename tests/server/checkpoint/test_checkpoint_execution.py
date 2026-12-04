@@ -2,18 +2,18 @@
 import asyncio
 import errno
 import threading
-from functools import partial
+from functools import partial, partialmethod
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-
-from tests.server.task_queue.helpers import _DummyQueue
 from twinkle_server.checkpoint import create_checkpoint_manager
 from twinkle_server.config.task_queue import TaskQueueConfig
 from twinkle_server.model.checkpoint import restore_checkpoint_weights, save_checkpoint_weights
 from twinkle_server.task_queue.backend_gate import BackendGate
 from twinkle_server.task_queue.types import CheckpointExecution, checkpoint_execution
+
+from tests.server.task_queue.helpers import _DummyQueue
 
 
 async def _terminal(queue, request_id):
@@ -185,7 +185,10 @@ async def test_restore_deadline_fences_only_after_dispatch(tmp_path, apply_start
 @pytest.mark.parametrize('rank_error', [True, False], ids=['rank-error', 'ray-deadline'])
 async def test_nas_save_retains_staging_until_last_ray_writer_exits(tmp_path, monkeypatch, rank_error):
     import ray
-    from twinkle.infra._ray.ray_helper import RayHelper
+    from twinkle_server.model.backends.checkpoint_io import CheckpointIOMixin
+
+    import twinkle.infra as infra
+    from twinkle.infra._ray.ray_helper import LazyCollect
 
     monkeypatch.setattr('twinkle_server.checkpoint.training_run_manager.TWINKLE_DEFAULT_SAVE_DIR', str(tmp_path))
     manager = create_checkpoint_manager('one-token')
@@ -195,15 +198,19 @@ async def test_nas_save_retains_staging_until_last_ray_writer_exits(tmp_path, mo
     draining = asyncio.Event()
 
     @ray.remote(num_cpus=0)
-    class Writer:
-        def save(self, directory, fail=None):
+    class Writer(CheckpointIOMixin):
+        def __init__(self, fail):
+            self.fail = fail
+
+        def save(self, *, name, output_dir):
             import time
 
+            directory = Path(output_dir, name)
             directory.mkdir(exist_ok=True)
             start = time.monotonic()
-            if fail is None:
+            if self.fail is None:
                 return
-            if fail:
+            if self.fail:
                 while not marker.exists() and time.monotonic() - start < 10:
                     time.sleep(0.01)
                 assert marker.exists()
@@ -215,7 +222,12 @@ async def test_nas_save_retains_staging_until_last_ray_writer_exits(tmp_path, mo
             assert release.exists()
             (directory / 'rank-one').write_text('complete')
 
-    first, second = Writer.remote(), Writer.remote()
+    first, second = Writer.remote(True if rank_error else None), Writer.remote(False)
+    driver = CheckpointIOMixin()
+    driver._actors = [first, second]
+    monkeypatch.setattr(infra, '_mode', 'ray')
+    if not rank_error:
+        monkeypatch.setattr(LazyCollect, 'result', partialmethod(LazyCollect.result, timeout=0.1))
     wait = ray.wait
 
     def observe_wait(*args, **kwargs):
@@ -226,12 +238,7 @@ async def test_nas_save_retains_staging_until_last_ray_writer_exits(tmp_path, mo
     monkeypatch.setattr(ray, 'wait', observe_wait)
     gate = BackendGate(enable_admission_gate=True)
 
-    def checkpoint_io(operation, *, name, output_dir):
-        directory = Path(output_dir, name)
-        RayHelper.execute_all_sync(operation, [(first, [directory, True if rank_error else None], {}), (second, [directory, False], {})],
-                                   timeout=10 if rank_error else 0.1, wait_for_all=True)
-
-    service = SimpleNamespace(model=SimpleNamespace(checkpoint_io=checkpoint_io), call_backend=gate.call)
+    service = SimpleNamespace(model=driver, call_backend=gate.call)
     saving = asyncio.create_task(manager.save_training('run', 'step', partial(save_checkpoint_weights, service)))
     try:
         await asyncio.wait_for(draining.wait(), 20)
