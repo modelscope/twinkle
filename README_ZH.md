@@ -310,7 +310,7 @@ for epoch in range(3):
 
 ## 架构设计
 
-<img src="assets/framework.jpg" style="max-width: 500px; width: 100%;" />
+<img src="assets/framework.png" style="max-width: 800px; width: 100%;" />
 
 **Twinkle✨** 采用解耦的**客户端-服务端架构**设计，以实现最大的灵活性。客户端提供两种不同的集成路径：
 

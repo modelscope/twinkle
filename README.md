@@ -321,7 +321,7 @@ for epoch in range(3):
 
 ## Architecture Design
 
-<img src="assets/framework.jpg" style="max-width: 500px; width: 100%;" />
+<img src="assets/framework.png" style="max-width: 800px; width: 100%;" />
 
  **Twinkle✨** features a decoupled **Client-Server architecture** designed for maximum flexibility.
  The client-side provides two distinct integration paths:
