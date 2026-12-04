@@ -119,6 +119,17 @@ def load_model(path):
     ).eval()
 
 
+def training_batches(driver, row_target):
+    """Yield an optimizer batch once complete deliveries supply the requested rows."""
+    rows, spans = [], []
+    for group_rows, facts in driver:
+        rows.extend(group_rows)
+        spans.extend(facts["version_spans"])
+        if len(rows) >= row_target:
+            yield rows, {"version_spans": spans}
+            rows, spans = [], []
+
+
 def main():
     logging.basicConfig(level=logging.INFO)
     ap = argparse.ArgumentParser()
@@ -128,6 +139,7 @@ def main():
     ap.add_argument("--epochs", type=int, default=4)
     ap.add_argument("--seed", type=int, default=716)
     ap.add_argument("--batch", type=int, default=8)
+    ap.add_argument("--group-delivery", action="store_true", help="按完整组交付，在训练端按行数合批")
     args = ap.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     torch.manual_seed(args.seed)
@@ -145,10 +157,10 @@ def main():
     driver = StreamingDriver(
         data,
         sampler,
-        batch_size=args.batch,
+        batch_size=2 if args.group_delivery else args.batch,
         num_generations=2,
         checkpoint_manager=sampler,
-        max_steps=args.steps,
+        max_steps=args.steps * ((args.batch + 1) // 2) if args.group_delivery else args.steps,
         max_staleness=0,
         sync_interval=1,
         max_group_regenerations=2,
@@ -158,7 +170,8 @@ def main():
     start = time.perf_counter()
     trace = []
     try:
-        for step, (rows, facts) in enumerate(driver):
+        batches = training_batches(driver, args.batch) if args.group_delivery else driver
+        for step, (rows, facts) in enumerate(batches):
             groups = defaultdict(dict)
             for row in rows:
                 groups[row["task"]][row["member"]] = row["reward"]
