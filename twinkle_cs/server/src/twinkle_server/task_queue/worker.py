@@ -11,10 +11,10 @@ import asyncio
 import logging
 import time
 import traceback
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Sequence
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any, Callable, Deque
+from typing import TYPE_CHECKING, Any, Callable
 
 from ray.exceptions import RayTaskError
 
@@ -121,12 +121,11 @@ class ComputeWorker:
         # Optional coroutine-returning callback fired on a backend timeout.
         self._on_backend_timeout = on_backend_timeout
 
-        self.task_queues: dict[str, deque[QueuedTask]] = {}
+        self.task_queues: OrderedDict[str, deque[QueuedTask]] = OrderedDict()
         self._queue_timers: dict[str, asyncio.TimerHandle] = {}
         self._queue_expirations: set[asyncio.Task] = set()
         self._request_ids: set[str] = set()
         self._task_outcomes: dict[str, dict[str, Any]] = {}
-        self.queue_order: Deque[str] = deque()
         self.new_task_event: asyncio.Event = asyncio.Event()
 
         self._worker_task: asyncio.Task | None = None
@@ -187,21 +186,23 @@ class ComputeWorker:
     def enqueue(self, queue_key: str, task: QueuedTask) -> int:
         if queue_key not in self.task_queues:
             self.task_queues[queue_key] = deque()
-            self.queue_order.append(queue_key)
         queue = self.task_queues[queue_key]
         queue.append(task)
         self._request_ids.add(task.request_id)
         remaining = self._config.queue_timeout - (time.monotonic() - task.created_at)
         self._queue_timers[task.request_id] = asyncio.get_running_loop().call_later(
-            max(0, remaining), self._expire_queued, queue, task)
+            max(0, remaining), self._expire_queued, queue_key, task)
         return len(queue)
 
     def _cancel_queue_timer(self, task: QueuedTask) -> None:
         self._queue_timers.pop(task.request_id).cancel()
 
-    def _expire_queued(self, queue: deque[QueuedTask], task: QueuedTask) -> None:
+    def _expire_queued(self, queue_key: str, task: QueuedTask) -> None:
         self._queue_timers.pop(task.request_id)
+        queue = self.task_queues[queue_key]
         queue.remove(task)
+        if not queue:
+            del self.task_queues[queue_key]
         waited = time.monotonic() - task.created_at
         self._record_queue_metrics(task, waited)
         self.notify_new_task()
@@ -332,7 +333,6 @@ class ComputeWorker:
         if q is None:
             return
 
-        self.queue_order.remove(queue_key)
         for task in q:
             self._cancel_queue_timer(task)
         self.notify_new_task()
@@ -631,39 +631,26 @@ class ComputeWorker:
                 await self.finish_task(task, executed, unsafe, finished_at)
 
     async def _try_run_one(self) -> bool:
-        """Round-robin: pick one runnable task and execute it.
+        """Take one task from the first nonempty queue and rotate any remaining work."""
+        if not self.task_queues:
+            return False
 
-        Iterates queues in round-robin order (at most once each).
-        - Queue-timed-out tasks are failed and skipped; the next queue is tried.
-        - The first runnable task is executed and the method returns True.
-        - Returns False if all queues were empty or every dequeued task had timed out.
-        """
-        for _ in range(len(self.queue_order)):
-            queue_key = self.queue_order[0]
-            self.queue_order.rotate(-1)
+        queue_key, queue = self.task_queues.popitem(last=False)
+        task = queue.popleft()
+        if queue:
+            self.task_queues[queue_key] = queue
+        self._cancel_queue_timer(task)
+        queue_wait = time.monotonic() - task.created_at
+        self._record_queue_metrics(task, queue_wait)
+        self._record_queue_depth()
 
-            q = self.task_queues.get(queue_key)
-            if not q:
-                continue
-
-            task = q.popleft()
-            self._cancel_queue_timer(task)
-
-            # Record queue-wait metrics and check queue-level timeout
-            queue_wait = time.monotonic() - task.created_at
-            self._record_queue_metrics(task, queue_wait)
-            self._record_queue_depth()
-
-            if queue_wait > self._config.queue_timeout:
-                await self._fail_timed_out_task(task, queue_wait)
-                return True
-
-            # Execute the task (serial: stops after the first execution)
-            checkpoint = CheckpointExecution() if task.checkpoint_kind is not None else None
-            await self._process_task(task, queue_wait, checkpoint)
+        if queue_wait > self._config.queue_timeout:
+            await self._fail_timed_out_task(task, queue_wait)
             return True
 
-        return False
+        checkpoint = CheckpointExecution() if task.checkpoint_kind is not None else None
+        await self._process_task(task, queue_wait, checkpoint)
+        return True
 
     async def _is_record_terminal(self, request_id: str) -> bool:
         """True if the future record already holds a Terminal_State."""
