@@ -3,7 +3,9 @@
 import argparse
 import hashlib
 import logging
+from concurrent.futures import Future
 from pathlib import Path
+from threading import Event
 
 import json
 import torch
@@ -31,11 +33,50 @@ def keys(rows):
     ]
 
 
+class TrackedFuture(Future):
+    def __init__(self):
+        super().__init__()
+        self.tracked = Event()
+
+    def add_done_callback(self, fn):
+        super().add_done_callback(fn)
+        self.tracked.set()
+
+
+class GroupBarrier:
+    """等驱动订阅八个 future，再按预设顺序交付两组。"""
+
+    def __init__(self, sampler, order):
+        self.sampler, self.order = sampler, order
+        self.waiting = {}
+
+    def step(self, row, episode_id, **kwargs):
+        future = TrackedFuture()
+        self.waiting.setdefault(row["task"], []).append((row, episode_id, future))
+        if all(len(self.waiting.get(task, [])) == 4 for task in self.order):
+            calls = [call for task in self.order for call in self.waiting.pop(task)]
+            self.sampler.pool.submit(self._release, calls)
+        return future
+
+    def _release(self, calls):
+        for _, _, reply in calls:
+            reply.tracked.wait()
+        for inputs, eid, reply in calls:
+            try:
+                reply.set_result(self.sampler.sample(inputs, eid))
+            except Exception as exc:
+                reply.set_exception(exc)
+
+    def stop(self, row, episode_id=None):
+        return self.sampler.stop(row, episode_id)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("phase", choices=["save", "resume"])
     ap.add_argument("--model", required=True, help="本地 Qwen3-4B-Instruct-2507 权重目录")
     ap.add_argument("--out", required=True, type=Path, help="该实验的独立输出目录")
+    ap.add_argument("--reverse-groups", action="store_true", help="先训练 A 组，恢复时让 B 组先完成")
     args = ap.parse_args()
     args.out.mkdir(exist_ok=True, parents=True)
     if args.phase == "save" and any((args.out / f).exists() for f in ("checkpoint.pt", "save.json", "resume.json")):
@@ -62,23 +103,27 @@ def main():
     trainable = {k: v for k, v in net.named_parameters() if v.requires_grad}
     opt = torch.optim.AdamW(list(trainable.values()), lr=2e-5)
     obj = ex.GRPOLoss(beta=0, epsilon=0.2, enable_sampling_replay=True)
-    # 恢复正确性实验专门选取有真实组内差异的一组。排序和入选条件在两臂完全一致。
-    case_index = None
-    for index in range(32):
-        outcomes = [
-            sampler.sample({"task": index, "sample_index": m}, f"calibrate-{index}-{m}")[0][0]["reward"]
-            for m in range(4)
-        ]
-        if min(outcomes) != max(outcomes):
-            case_index = index
-            break
-    if case_index is None:
-        raise RuntimeError("32 组均无组内奖励差异")
-    data = [[{"task": case_index}]]
+    if args.reverse_groups:
+        # 固定任务 4、5 各有四个成员，每局两个读取动作和一个回答。
+        tasks = [4, 5]
+        rollout = GroupBarrier(sampler, tasks if args.phase == "save" else list(reversed(tasks)))
+    else:
+        tasks = []
+        for index in range(32):
+            rewards = [
+                sampler.sample({"task": index, "sample_index": m}, f"calibrate-{index}-{m}")[0][0]["reward"]
+                for m in range(4)
+            ]
+            if min(rewards) < max(rewards):
+                tasks.append(index)
+                break
+        if not tasks:
+            raise RuntimeError("32 组均无组内奖励差异")
+        rollout = sampler
     driver = ex.StreamingDriver(
-        data,
-        sampler,
-        batch_size=8,
+        [[{"task": task}] for task in tasks],
+        rollout,
+        batch_size=24 if args.reverse_groups else 8,
         num_generations=4,
         checkpoint_manager=sampler,
         max_steps=1,
@@ -93,7 +138,7 @@ def main():
         pos = (mask.cumsum(1) - 1).clamp_min(0)
         actions = torch.tensor([[r["action"]] for r in rows], device="npu")
         old = torch.tensor([[r["old"]] for r in rows], device="npu")
-        adv = torch.tensor([[adv[r["member"]]] for r in rows], device="npu")
+        adv = torch.tensor([[adv[r["task"]][r["member"]]] for r in rows], device="npu")
         logits = (
             net(ids, attention_mask=mask, position_ids=pos, use_cache=False, logits_to_keep=1)
             .logits[:, -1, letters]
@@ -112,27 +157,37 @@ def main():
     try:
         if args.phase == "save":
             rows, _ = next(iter(driver))
-            assert len(rows) == 12
-            reward = {r["member"]: r["reward"] for r in rows}
-            avg = sum(reward.values()) / len(reward)
-            adv = {k: v - avg for k, v in reward.items()}
+            assert len(rows) == len(tasks) * 12
+            reward = {task: {r["member"]: r["reward"] for r in rows if r["task"] == task} for task in tasks}
+            if any(len(set(member.values())) < 2 for member in reward.values()):
+                raise RuntimeError("组内没有奖励差异")
+            adv = {
+                task: {m: v - sum(members.values()) / len(members) for m, v in members.items()}
+                for task, members in reward.items()
+            }
             starts = weight_digest(net)
-            metrics = [train(rows[:4], adv), train(rows[4:8], adv)]
-            state = driver.state_dict(trained_rows=8)
+            trained = 12 if args.reverse_groups else 8
+            if args.reverse_groups:
+                assert all(r["task"] == tasks[0] for r in rows[:trained])
+                metrics = [train(rows[:trained], adv)]
+            else:
+                metrics = [train(rows[:4], adv), train(rows[4:8], adv)]
+            state = driver.state_dict(trained_rows=trained)
             torch.save(
                 dict(
                     adapter={k: t.detach().cpu() for k, t in trainable.items()},
                     optimizer=opt.state_dict(),
                     driver=state,
+                    tasks=tasks,
                     adv=adv,
                 ),
                 ck,
             )
             mid = weight_digest(net)
-            metrics.append(train(rows[8:], adv))
+            metrics.append(train(rows[trained:], adv))
             report = dict(
                 all_keys=keys(rows),
-                expected=keys(rows[8:]),
+                expected=keys(rows[trained:]),
                 reward=reward,
                 curve=metrics,
                 initial_hash=starts,
@@ -144,6 +199,10 @@ def main():
             )
         else:
             snapshot = torch.load(ck, map_location="cpu", weights_only=True)
+            if snapshot.get("tasks", tasks) != tasks:
+                raise ValueError("save 与 resume 的任务配置不一致")
+            if "tasks" not in snapshot:
+                snapshot["adv"] = {tasks[0]: snapshot["adv"]}
             with torch.no_grad():
                 for name, t in trainable.items():
                     t.copy_(snapshot["adapter"][name])

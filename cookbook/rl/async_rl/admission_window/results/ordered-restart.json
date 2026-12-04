@@ -1,0 +1,526 @@
+{
+  "before_order_fix": {
+    "driver_sha256": "db8730fdd096e2ae79a4fc456a1736535671e5407114b4d8fcf2c3f6faed7f0b",
+    "tasks": [
+      4,
+      5
+    ],
+    "seed": 716,
+    "temperature": 1.0,
+    "rewards": {
+      "0": {
+        "member_rewards": {
+          "0": 0.0,
+          "1": 1.0,
+          "2": 1.0,
+          "3": 0.0
+        },
+        "min_reward": 0.0,
+        "max_reward": 1.0,
+        "has_group_variation": true
+      },
+      "1": {
+        "member_rewards": {
+          "0": 0.0,
+          "1": 1.0,
+          "2": 0.0,
+          "3": 1.0
+        },
+        "min_reward": 0.0,
+        "max_reward": 1.0,
+        "has_group_variation": true
+      }
+    },
+    "uninterrupted": {
+      "groups": [
+        "0",
+        "1"
+      ],
+      "curve": [
+        {
+          "loss": 0.0032485127449035645,
+          "grad_norm": 0.39294204115867615,
+          "rows": 12,
+          "groups": [
+            "0"
+          ],
+          "nonzero_gradient": true
+        },
+        {
+          "loss": 0.004872153513133526,
+          "grad_norm": 0.85741126537323,
+          "rows": 12,
+          "groups": [
+            "1"
+          ],
+          "nonzero_gradient": true
+        }
+      ],
+      "initial_weight_sha256": "d29457f15a47efd3f3bb7f56ff1df4fb21f789fcc90a79daeae1826b6c14fe9f",
+      "checkpoint_weight_sha256": "228e85385004a6bc25775e196739d3696fa497cab2b5099243868a0faaa17858",
+      "final_weight_sha256": "f431ac708a5e5fdc248de19be665781abd0c1757b89b4185cc371e3bd35b1b3f"
+    },
+    "resumed": {
+      "resume_completion_order": [
+        "1",
+        "0"
+      ],
+      "expected_remaining_groups": [
+        "1"
+      ],
+      "resume_row_group_order": [
+        "0"
+      ],
+      "expected_remaining_keys": [
+        {
+          "group_key": "1",
+          "task": 5,
+          "member": 0,
+          "segment_index": 0,
+          "row_hash": "9fa4434a27112800b39f1f3912b687db45ca8f87fcc34749694b7a2aa28be802"
+        },
+        {
+          "group_key": "1",
+          "task": 5,
+          "member": 0,
+          "segment_index": 1,
+          "row_hash": "071eb244b37ebf67fff81df34be3d59b179dc3bda2e2aff536d7108770987cea"
+        },
+        {
+          "group_key": "1",
+          "task": 5,
+          "member": 0,
+          "segment_index": 2,
+          "row_hash": "b3421be762b07d44cbb0ee552f9c78cfb05c02ec780c7d0b72f936da79d7e10e"
+        },
+        {
+          "group_key": "1",
+          "task": 5,
+          "member": 1,
+          "segment_index": 0,
+          "row_hash": "533c77cde7e4c2f370d83b76d187a7cf42e799599222b50e8c3df99c2d64309d"
+        },
+        {
+          "group_key": "1",
+          "task": 5,
+          "member": 1,
+          "segment_index": 1,
+          "row_hash": "0ec3b9905edbc0449dc9b7450cf0a579ee2b17374e0968f250497ed512c92d66"
+        },
+        {
+          "group_key": "1",
+          "task": 5,
+          "member": 1,
+          "segment_index": 2,
+          "row_hash": "771b1437a3c2b65eaa60ce0d5239705d13f0f336c6a4594b3033923df7dfa41b"
+        },
+        {
+          "group_key": "1",
+          "task": 5,
+          "member": 2,
+          "segment_index": 0,
+          "row_hash": "56838cf57c2253def22404514dd1ebcbf06db7a54c5093f3f0f544b22d697b26"
+        },
+        {
+          "group_key": "1",
+          "task": 5,
+          "member": 2,
+          "segment_index": 1,
+          "row_hash": "b9e7e40a794c94ae33cc9cefebfe2e83f1d9b3b7101746a8a2e04bbec94e5dfb"
+        },
+        {
+          "group_key": "1",
+          "task": 5,
+          "member": 2,
+          "segment_index": 2,
+          "row_hash": "3dd1e7360c82cb0b2017060e012ae7e66dfa617feb23afef42fe2a015aa8150b"
+        },
+        {
+          "group_key": "1",
+          "task": 5,
+          "member": 3,
+          "segment_index": 0,
+          "row_hash": "050e7e02853770224e41f1fe832215d1b67f218d747f51c25ef8c9ce95584c7a"
+        },
+        {
+          "group_key": "1",
+          "task": 5,
+          "member": 3,
+          "segment_index": 1,
+          "row_hash": "2dd336c6b7c23c8230092588fb98457987fc12cd61a47dcafc6e7b470033b604"
+        },
+        {
+          "group_key": "1",
+          "task": 5,
+          "member": 3,
+          "segment_index": 2,
+          "row_hash": "17f0f7eb44872259d8b054e00ec70a334a1597c58754f426a8fc0ca1afe08a82"
+        }
+      ],
+      "actual_keys": [
+        {
+          "group_key": "0",
+          "task": 4,
+          "member": 0,
+          "segment_index": 0,
+          "row_hash": "2e5d519ff0d20507ed0727750f466cee9e7321800f240140ce0ff8845ae0bef9"
+        },
+        {
+          "group_key": "0",
+          "task": 4,
+          "member": 0,
+          "segment_index": 1,
+          "row_hash": "ff79523d676af02ca02d6650b0c5e615d26334c41936ce998c602f2d42e9783f"
+        },
+        {
+          "group_key": "0",
+          "task": 4,
+          "member": 0,
+          "segment_index": 2,
+          "row_hash": "937906e21d5c7ea952661f0accf6db47fe2725dc9cb9d9e6a70a6850fbbaee91"
+        },
+        {
+          "group_key": "0",
+          "task": 4,
+          "member": 1,
+          "segment_index": 0,
+          "row_hash": "943620ead15c9503e7c380bd3a43527db38421b02796d451d734ed24512d3948"
+        },
+        {
+          "group_key": "0",
+          "task": 4,
+          "member": 1,
+          "segment_index": 1,
+          "row_hash": "d0dcd10c9319c7e01c04b87065ad25336e15d23d979f4e2b71799fbfbdfb45ac"
+        },
+        {
+          "group_key": "0",
+          "task": 4,
+          "member": 1,
+          "segment_index": 2,
+          "row_hash": "c2ca4c74cbacbf47cbad5d6d0d774ba1d10c03ea3d1951080a512be972837260"
+        },
+        {
+          "group_key": "0",
+          "task": 4,
+          "member": 2,
+          "segment_index": 0,
+          "row_hash": "6a64a7f71122393c9f4a0997e79cf4f22ebdcdab728733aadabaec10d825adea"
+        },
+        {
+          "group_key": "0",
+          "task": 4,
+          "member": 2,
+          "segment_index": 1,
+          "row_hash": "55b2b1f05f051a3de39d9b520992c2188179963611e54f2123d33723731e42e9"
+        },
+        {
+          "group_key": "0",
+          "task": 4,
+          "member": 2,
+          "segment_index": 2,
+          "row_hash": "5b9d709532d4013af28416dcd91b4992c51e07b64da3192e5aeb9ef8efe26790"
+        },
+        {
+          "group_key": "0",
+          "task": 4,
+          "member": 3,
+          "segment_index": 0,
+          "row_hash": "5983f67ae783ff98ed63cc1fa30554f58ec5ce6448dc9a6f6d748486b10035c8"
+        },
+        {
+          "group_key": "0",
+          "task": 4,
+          "member": 3,
+          "segment_index": 1,
+          "row_hash": "ac8bc5b5eec3207ae7162f68a737f56c111be5cabc89033233da0c80e998f176"
+        },
+        {
+          "group_key": "0",
+          "task": 4,
+          "member": 3,
+          "segment_index": 2,
+          "row_hash": "7608102bd55c5c7c3a8ff158b3eaad62354253dd9a064e764235b541e4df29d0"
+        }
+      ],
+      "exact_rows": false,
+      "curve": [
+        {
+          "loss": -7.957220077514648e-05,
+          "grad_norm": 0.39022913575172424,
+          "rows": 12,
+          "groups": [
+            "0"
+          ],
+          "nonzero_gradient": true
+        }
+      ],
+      "sampling_hash_ok": true,
+      "restored_checkpoint_hash_ok": true,
+      "final_hash": "a3f3784162764a7ac461a4606216da34cd8f3e66dc13442a2d48b6bc6963ddbf",
+      "matches_uninterrupted": false
+    }
+  },
+  "with_order_fix": {
+    "driver_sha256": "59b11fcea9688ebce103da1d298863cf18b95938be4c805741d2bf851db8bb13",
+    "tasks": [
+      4,
+      5
+    ],
+    "seed": 716,
+    "temperature": 1.0,
+    "rewards": {
+      "0": {
+        "member_rewards": {
+          "0": 0.0,
+          "1": 1.0,
+          "2": 1.0,
+          "3": 0.0
+        },
+        "min_reward": 0.0,
+        "max_reward": 1.0,
+        "has_group_variation": true
+      },
+      "1": {
+        "member_rewards": {
+          "0": 0.0,
+          "1": 1.0,
+          "2": 0.0,
+          "3": 1.0
+        },
+        "min_reward": 0.0,
+        "max_reward": 1.0,
+        "has_group_variation": true
+      }
+    },
+    "uninterrupted": {
+      "groups": [
+        "0",
+        "1"
+      ],
+      "curve": [
+        {
+          "loss": 0.0032485127449035645,
+          "grad_norm": 0.39294204115867615,
+          "rows": 12,
+          "groups": [
+            "0"
+          ],
+          "nonzero_gradient": true
+        },
+        {
+          "loss": 0.004872153513133526,
+          "grad_norm": 0.85741126537323,
+          "rows": 12,
+          "groups": [
+            "1"
+          ],
+          "nonzero_gradient": true
+        }
+      ],
+      "initial_weight_sha256": "d29457f15a47efd3f3bb7f56ff1df4fb21f789fcc90a79daeae1826b6c14fe9f",
+      "checkpoint_weight_sha256": "228e85385004a6bc25775e196739d3696fa497cab2b5099243868a0faaa17858",
+      "final_weight_sha256": "f431ac708a5e5fdc248de19be665781abd0c1757b89b4185cc371e3bd35b1b3f"
+    },
+    "resumed": {
+      "resume_completion_order": [
+        "1",
+        "0"
+      ],
+      "expected_remaining_groups": [
+        "1"
+      ],
+      "resume_row_group_order": [
+        "1"
+      ],
+      "expected_remaining_keys": [
+        {
+          "group_key": "1",
+          "task": 5,
+          "member": 0,
+          "segment_index": 0,
+          "row_hash": "9fa4434a27112800b39f1f3912b687db45ca8f87fcc34749694b7a2aa28be802"
+        },
+        {
+          "group_key": "1",
+          "task": 5,
+          "member": 0,
+          "segment_index": 1,
+          "row_hash": "071eb244b37ebf67fff81df34be3d59b179dc3bda2e2aff536d7108770987cea"
+        },
+        {
+          "group_key": "1",
+          "task": 5,
+          "member": 0,
+          "segment_index": 2,
+          "row_hash": "b3421be762b07d44cbb0ee552f9c78cfb05c02ec780c7d0b72f936da79d7e10e"
+        },
+        {
+          "group_key": "1",
+          "task": 5,
+          "member": 1,
+          "segment_index": 0,
+          "row_hash": "533c77cde7e4c2f370d83b76d187a7cf42e799599222b50e8c3df99c2d64309d"
+        },
+        {
+          "group_key": "1",
+          "task": 5,
+          "member": 1,
+          "segment_index": 1,
+          "row_hash": "0ec3b9905edbc0449dc9b7450cf0a579ee2b17374e0968f250497ed512c92d66"
+        },
+        {
+          "group_key": "1",
+          "task": 5,
+          "member": 1,
+          "segment_index": 2,
+          "row_hash": "771b1437a3c2b65eaa60ce0d5239705d13f0f336c6a4594b3033923df7dfa41b"
+        },
+        {
+          "group_key": "1",
+          "task": 5,
+          "member": 2,
+          "segment_index": 0,
+          "row_hash": "56838cf57c2253def22404514dd1ebcbf06db7a54c5093f3f0f544b22d697b26"
+        },
+        {
+          "group_key": "1",
+          "task": 5,
+          "member": 2,
+          "segment_index": 1,
+          "row_hash": "b9e7e40a794c94ae33cc9cefebfe2e83f1d9b3b7101746a8a2e04bbec94e5dfb"
+        },
+        {
+          "group_key": "1",
+          "task": 5,
+          "member": 2,
+          "segment_index": 2,
+          "row_hash": "3dd1e7360c82cb0b2017060e012ae7e66dfa617feb23afef42fe2a015aa8150b"
+        },
+        {
+          "group_key": "1",
+          "task": 5,
+          "member": 3,
+          "segment_index": 0,
+          "row_hash": "050e7e02853770224e41f1fe832215d1b67f218d747f51c25ef8c9ce95584c7a"
+        },
+        {
+          "group_key": "1",
+          "task": 5,
+          "member": 3,
+          "segment_index": 1,
+          "row_hash": "2dd336c6b7c23c8230092588fb98457987fc12cd61a47dcafc6e7b470033b604"
+        },
+        {
+          "group_key": "1",
+          "task": 5,
+          "member": 3,
+          "segment_index": 2,
+          "row_hash": "17f0f7eb44872259d8b054e00ec70a334a1597c58754f426a8fc0ca1afe08a82"
+        }
+      ],
+      "actual_keys": [
+        {
+          "group_key": "1",
+          "task": 5,
+          "member": 0,
+          "segment_index": 0,
+          "row_hash": "9fa4434a27112800b39f1f3912b687db45ca8f87fcc34749694b7a2aa28be802"
+        },
+        {
+          "group_key": "1",
+          "task": 5,
+          "member": 0,
+          "segment_index": 1,
+          "row_hash": "071eb244b37ebf67fff81df34be3d59b179dc3bda2e2aff536d7108770987cea"
+        },
+        {
+          "group_key": "1",
+          "task": 5,
+          "member": 0,
+          "segment_index": 2,
+          "row_hash": "b3421be762b07d44cbb0ee552f9c78cfb05c02ec780c7d0b72f936da79d7e10e"
+        },
+        {
+          "group_key": "1",
+          "task": 5,
+          "member": 1,
+          "segment_index": 0,
+          "row_hash": "533c77cde7e4c2f370d83b76d187a7cf42e799599222b50e8c3df99c2d64309d"
+        },
+        {
+          "group_key": "1",
+          "task": 5,
+          "member": 1,
+          "segment_index": 1,
+          "row_hash": "0ec3b9905edbc0449dc9b7450cf0a579ee2b17374e0968f250497ed512c92d66"
+        },
+        {
+          "group_key": "1",
+          "task": 5,
+          "member": 1,
+          "segment_index": 2,
+          "row_hash": "771b1437a3c2b65eaa60ce0d5239705d13f0f336c6a4594b3033923df7dfa41b"
+        },
+        {
+          "group_key": "1",
+          "task": 5,
+          "member": 2,
+          "segment_index": 0,
+          "row_hash": "56838cf57c2253def22404514dd1ebcbf06db7a54c5093f3f0f544b22d697b26"
+        },
+        {
+          "group_key": "1",
+          "task": 5,
+          "member": 2,
+          "segment_index": 1,
+          "row_hash": "b9e7e40a794c94ae33cc9cefebfe2e83f1d9b3b7101746a8a2e04bbec94e5dfb"
+        },
+        {
+          "group_key": "1",
+          "task": 5,
+          "member": 2,
+          "segment_index": 2,
+          "row_hash": "3dd1e7360c82cb0b2017060e012ae7e66dfa617feb23afef42fe2a015aa8150b"
+        },
+        {
+          "group_key": "1",
+          "task": 5,
+          "member": 3,
+          "segment_index": 0,
+          "row_hash": "050e7e02853770224e41f1fe832215d1b67f218d747f51c25ef8c9ce95584c7a"
+        },
+        {
+          "group_key": "1",
+          "task": 5,
+          "member": 3,
+          "segment_index": 1,
+          "row_hash": "2dd336c6b7c23c8230092588fb98457987fc12cd61a47dcafc6e7b470033b604"
+        },
+        {
+          "group_key": "1",
+          "task": 5,
+          "member": 3,
+          "segment_index": 2,
+          "row_hash": "17f0f7eb44872259d8b054e00ec70a334a1597c58754f426a8fc0ca1afe08a82"
+        }
+      ],
+      "exact_rows": true,
+      "curve": [
+        {
+          "loss": 0.004872153513133526,
+          "grad_norm": 0.85741126537323,
+          "rows": 12,
+          "groups": [
+            "1"
+          ],
+          "nonzero_gradient": true
+        }
+      ],
+      "sampling_hash_ok": true,
+      "restored_checkpoint_hash_ok": true,
+      "final_hash": "f431ac708a5e5fdc248de19be665781abd0c1757b89b4185cc371e3bd35b1b3f",
+      "matches_uninterrupted": true
+    }
+  }
+}
