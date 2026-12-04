@@ -2,7 +2,7 @@
 
 `twinkle.kernel` 提供一个 mapping 驱动的内核替换接口，把"用一种实现替换模型里的另一种实现"压缩为一次 `kernelize(model, mapping)` 调用。三件事被彻底拆开：**替换什么**（mapping 的 key）、**选什么实现**（`KernelChoice`）、**怎么安装**（installer）。
 
-公开符号只有四个：
+公开符号只有五个：
 
 | 符号 | 作用 |
 | --- | --- |
@@ -10,6 +10,7 @@
 | `KernelChoice(op, backends, installer=None)` | mapping value：本次替换用哪个 op、按什么优先级选 backend |
 | `DEFAULT_KERNEL_CONFIG` | 内置默认 mapping（target → `KernelChoice`），复制/合并/覆盖即可自定义 |
 | `hub(ref, *, revision=None, version=None, backend=None)` | 构造一个 `HubRef`，用作 mapping value；真实下载推迟到 `kernelize` 执行 |
+| `select_kernel_ops(ops)` | 返回 `DEFAULT_KERNEL_CONFIG` 中 op 属于 `ops` 的条目（例如 `['fla']`）；op 名不存在时抛 `ValueError` |
 
 ## Mapping 语义
 

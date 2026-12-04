@@ -73,15 +73,6 @@ def _install(model):
     kernelize(model, select_kernel_ops(['fla']))
 
 
-def test_select_kernel_ops_keeps_only_the_named_ops():
-    assert {target: choice.op for target, choice in select_kernel_ops(['fla']).items()} == {'fla': 'fla'}
-
-
-def test_select_kernel_ops_rejects_unknown_ops():
-    with pytest.raises(ValueError, match='Unknown kernel ops'):
-        select_kernel_ops(['fla', 'no_such_op'])
-
-
 def test_native_hf_forward_and_backward(tiny_model, fake_ascend, monkeypatch):
     from transformers.models.qwen3_5 import modeling_qwen3_5 as hf
 

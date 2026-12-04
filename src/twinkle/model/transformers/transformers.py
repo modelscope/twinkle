@@ -513,10 +513,10 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
 
         if neftune_noise_alpha:
             self._activate_neftune(neftune_noise_alpha)
-        # Post-load module surgery (Liger op kernels, token-vocab growth, weight re-init) is gated
-        # worker-side for the same reason as gradient_checkpointing above: under Ray the driver holds a
-        # proxy stub, so reaching into ``model.model`` there only mutates the stub and silently no-ops.
-        # All three run before the optimizer group is built so it sees the final parameters. The order
+        # Post-load module surgery (Liger op kernels, opt-in kernels, token-vocab growth, weight re-init) is
+        # gated worker-side for the same reason as gradient_checkpointing above: under Ray the driver holds
+        # a proxy stub, so reaching into ``model.model`` there only mutates the stub and silently no-ops.
+        # All four run before the optimizer group is built so it sees the final parameters. The order
         # mirrors the legacy post-construction sequence: kernelize, then grow the vocab, then re-init.
         if use_liger_kernel:
             self._apply_liger_kernel(liger_kernel_config)

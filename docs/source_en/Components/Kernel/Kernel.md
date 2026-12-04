@@ -2,7 +2,7 @@
 
 `twinkle.kernel` provides a mapping-driven kernel replacement interface that reduces "replace one implementation in a model with another" to a single `kernelize(model, mapping)` call. Three things are completely separated: **what to replace** (the mapping key), **which implementation to choose** (`KernelChoice`), and **how to install it** (the installer).
 
-There are only four public symbols:
+There are only five public symbols:
 
 | Symbol | Purpose |
 | --- | --- |
@@ -10,6 +10,7 @@ There are only four public symbols:
 | `KernelChoice(op, backends, installer=None)` | Mapping value: which op this replacement uses and in what priority backends are chosen |
 | `DEFAULT_KERNEL_CONFIG` | Built-in default mapping (target → `KernelChoice`); copy, merge, or override it to customize |
 | `hub(ref, *, revision=None, version=None, backend=None)` | Build a `HubRef` for use as a mapping value; the actual download is deferred until `kernelize` runs |
+| `select_kernel_ops(ops)` | The `DEFAULT_KERNEL_CONFIG` entries whose op is in `ops` (e.g. `['fla']`); raises `ValueError` for an unknown op name |
 
 ## Mapping semantics
 
