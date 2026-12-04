@@ -1,0 +1,14 @@
+[build-system]
+requires = ["setuptools"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "twinkle-h20-qwen4-vllm"
+version = "0.1.0"
+dependencies = ["vllm==0.33.0"]
+
+[project.entry-points."vllm.general_plugins"]
+twinkle_h20_qwen4 = "h20_qwen4:register"
+
+[tool.setuptools]
+py-modules = ["h20_qwen4"]

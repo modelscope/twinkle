@@ -29,8 +29,8 @@ if [[ $mode != build ]]; then
     source_revision=$(sudo docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$id")
     [[ $source_revision == "$revision" ]] || { echo 'Candidate revision mismatch' >&2; exit 1; }
     devices=0,1
-    limit=30m
-    if [[ $mode == --verify-full ]]; then devices=0,1,2,3; limit=2h; fi
+    limit=60m
+    if [[ $mode == --verify-full ]]; then devices=0,1,2,3; limit=3h; fi
     sudo docker run --rm --init --platform linux/amd64 --gpus "\"device=${QWEN4_GPU_DEVICES:-$devices}\"" \
         --shm-size=16g --mount "$mount_cache" -e MODELSCOPE_CACHE=/model-cache \
         -e TWINKLE_DEFAULT_SAVE_DIR=/tmp/qwen4-checkpoints \
@@ -95,5 +95,7 @@ PYTHON
 
 sudo docker run --rm --init --platform linux/amd64 --mount "$mount_cache" -e MODELSCOPE_CACHE=/model-cache \
     --entrypoint timeout "$candidate" --kill-after=30s 15m /opt/twinkle-qwen4/bin/python -u "$test_script" --cpu
+sudo docker run --rm --init --platform linux/amd64 --mount "$mount_cache" -e MODELSCOPE_CACHE=/model-cache \
+    --entrypoint timeout "$candidate" --kill-after=30s 5m python -u "$test_script" --sampler-config
 sudo docker push "$candidate"
 printf '\nPublished CPU-checked candidate\n%s\n' "$candidate"

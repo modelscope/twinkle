@@ -34,6 +34,8 @@ RUN --mount=type=cache,id=twinkle-cu130-py312-pip,target=/var/cache/twinkle-pip 
         "flash-linear-attention==0.5.2" \
         "mcore-bridge @ https://codeload.github.com/modelscope/mcore-bridge/tar.gz/a5597f095ec0e4bb6ebb6ac2cbf61241fdfaee96" && \
     /opt/twinkle-qwen4/bin/python -c 'from transformers.models.auto.configuration_auto import CONFIG_MAPPING; print(CONFIG_MAPPING["qwen4_moe"])'
+COPY cookbook/client/server/megatron/deployment/qwen4-vllm/ /tmp/qwen4-vllm/
+RUN python -m pip install --no-deps --no-build-isolation /tmp/qwen4-vllm && rm -rf /tmp/qwen4-vllm
 COPY cookbook/ ./cookbook/
 COPY cookbook/client/server/twinkle-runtime.sh /usr/local/bin/twinkle-runtime
 COPY cookbook/client/server/twinkle-runtime-common.sh /usr/local/bin/

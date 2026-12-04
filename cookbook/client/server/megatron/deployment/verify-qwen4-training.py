@@ -1,4 +1,4 @@
-"""Exercise the H20 service's Qwen4 Megatron trainer in the candidate image."""
+"""Validate Qwen4 Megatron training and BF16 vLLM rollouts in the H20 image."""
 import json
 import math
 import os
@@ -16,22 +16,29 @@ REVISION = '04cbdb17f3178938b2528c7056c7115056fa285c'
 PROFILE = Path(__file__).resolve().parents[1] / 'server_config_h20_3x8.yaml'
 
 
-def training_config(snapshot, *, tiny=False):
+def service_config(snapshot, role, *, tiny=False):
     from twinkle.server.config import ServerConfig
 
     profile = OmegaConf.load(PROFILE)
     gateway, = [app for app in profile.applications if app.import_path == 'server']
-    trainer, = [app for app in profile.applications if app.route_prefix == f'/api/v1/model/{MODEL}']
-    if trainer.args.backend != 'megatron' or trainer.args.train_mode != 'lora':
+    app, = [app for app in profile.applications if app.route_prefix == f'/api/v1/{role}/{MODEL}']
+    args = app.args
+    if role == 'model' and (args.backend != 'megatron' or args.train_mode != 'lora'):
         raise ValueError('The H20 Qwen4 profile must select Megatron LoRA training.')
-    trainer.args.model_id = str(snapshot)
-    del trainer.args.node_selector
+    if role == 'sampler' and (args.sampler_type != 'vllm' or not args.engine_args.enable_lora):
+        raise ValueError('The H20 Qwen4 profile must select vLLM LoRA sampling.')
+    args.model_id = str(snapshot)
+    del args.node_selector
     if tiny:
-        trainer.args.nproc_per_node = trainer.args.device_group.ranks = 2
-        trainer.args.device_mesh.dp_size = 1
-        trainer.args.device_mesh.ep_size = 2
+        args.nproc_per_node = args.device_group.ranks = 2
+        args.device_mesh.dp_size = 1
+        if role == 'model':
+            args.device_mesh.ep_size = 2
+        else:
+            args.engine_args.max_model_len = 512
+            args.engine_args.max_num_seqs = 2
     return ServerConfig.model_validate({
-        'applications': [OmegaConf.to_container(app, resolve=True) for app in (gateway, trainer)],
+        'applications': [OmegaConf.to_container(item, resolve=True) for item in (gateway, app)],
         'resources': OmegaConf.to_container(profile.resources),
         'trust_remote_code': profile.trust_remote_code,
         'http_options': {'host': '127.0.0.1', 'port': 8000},
@@ -134,16 +141,42 @@ def check_training_kernels():
             raise RuntimeError(f'{Qwen4ExpGDN.__name__} could not load FLA kernel {name}')
 
 
-def train(config):
+def check_sampler_config():
+    from transformers import AutoProcessor
+    from vllm.model_executor.models import ModelRegistry
+    from vllm.plugins import load_general_plugins
+    from vllm.transformers_utils.config import get_config
+
+    snapshot = model_metadata()
+    load_general_plugins()
+    config = get_config(str(snapshot), trust_remote_code=True)
+    expected = 'Qwen4ExpForConditionalGeneration'
+    if config.architectures != [expected] or expected not in ModelRegistry.get_supported_archs():
+        raise RuntimeError(f'vLLM cannot dispatch the Qwen4 snapshot: {config.architectures}')
+    raw = json.loads((snapshot / 'config.json').read_text())['text_config']
+    for key in ('hidden_size', 'num_hidden_layers', 'num_experts', 'ple_layer_ids', 'indexer_budget'):
+        if getattr(config.text_config, key) != raw[key]:
+            raise RuntimeError(f'Qwen4 sampler configuration changed {key}')
+    tokenizer = AutoProcessor.from_pretrained(snapshot, trust_remote_code=True).tokenizer
+    if tokenizer.encode('Qwen4', add_special_tokens=False) != [48, 16451, 19]:
+        raise RuntimeError('The sampler did not load the release tokenizer')
+    print(f'vLLM {version("vllm")} can dispatch the official Qwen4 config to {expected}.')
+
+
+def start_client(config):
     from twinkle import init_tinker_client
     from twinkle.server.launcher import launch_server
 
     launch_server(config=config, ray_address='local', blocking=False)
-
     init_tinker_client()
-    from tinker import ServiceClient, types
+    from tinker import ServiceClient
 
-    client = ServiceClient(base_url='http://127.0.0.1:8000', api_key='build-smoke')
+    return ServiceClient(base_url='http://127.0.0.1:8000', api_key='build-smoke')
+
+
+def train(client):
+    from tinker import types
+
     trainer = client.create_lora_training_client(base_model=MODEL, rank=8)
     # Repeat the same supervised batch to measure the effect of two updates.
     batch = []
@@ -168,31 +201,105 @@ def train(config):
     trainer.load_state(checkpoint).result()
     print(f'Qwen4 Megatron training passed: loss {before:.6f} -> {after:.6f}, checkpoint {checkpoint}')
 
+    adapter = trainer.save_weights_for_sampler('build-smoke').result().path
+    if not adapter:
+        raise RuntimeError('Megatron did not return a sampler checkpoint')
+    return {'training': checkpoint, 'adapter': adapter}
+
+
+def sample(client, state):
+    from tinker import types
+
+    prompt = list(range(1000, 1008)) * 4
+    params = types.SamplingParams(max_tokens=8, temperature=1.0, top_p=1.0, top_k=-1)
+    records = []
+    for name, path in [('base', None), ('trained', state['adapter'])]:
+        sampler = client.create_sampling_client(base_model=MODEL, model_path=path)
+        seq, = sampler.sample(prompt=types.ModelInput.from_ints(prompt), sampling_params=params,
+                              num_samples=1).result().sequences
+        if not seq.tokens or not seq.logprobs or len(seq.tokens) != len(seq.logprobs):
+            raise RuntimeError(f'{name} sampler returned incomplete rollout tokens or logprobs')
+        if not all(map(math.isfinite, seq.logprobs)):
+            raise RuntimeError(f'{name} sampler returned non-finite logprobs')
+        records.append({'prompt': prompt, 'tokens': list(seq.tokens), 'logprobs': list(seq.logprobs)})
+    print('Qwen4 base and training adapter both sampled tokens with logprobs.')
+    return records
+
+
+def score(client, state):
+    from tinker import types
+
+    trainer = client.create_lora_training_client(base_model=MODEL, rank=8)
+    def errors(record):
+        tokens = record['prompt'] + record['tokens']
+        datum = types.Datum(model_input=types.ModelInput.from_ints(tokens[:-1]),
+                            loss_fn_inputs={'target_tokens': tokens[1:], 'weights': [1.] * (len(tokens) - 1)})
+        result = trainer.forward([datum], 'cross_entropy').result()
+        expected = result.loss_fn_outputs[0]['logprobs'].tolist()[-len(record['tokens']):]
+        return [abs(a - b) for a, b in zip(expected, record['logprobs'], strict=True)]
+
+    base, adapter = state['rollouts']
+    base_errors = errors(base)
+    # Score the very same adapter rollout before and after loading the training
+    # checkpoint. A base-model fallback must not pass as an applied adapter.
+    unadapted = errors(adapter)
+    trainer.load_state(state['training']).result()
+    adapted = errors(adapter)
+    for name, values in [('base', base_errors), ('adapter', adapted)]:
+        if not all(math.isfinite(x) and x <= 0.15 for x in values):
+            raise RuntimeError(f'{name} rollout disagrees with Megatron: {values}')
+        print(f'{name} rollout max absolute logprob error: {max(values):.5f}')
+    if not math.fsum(adapted) < math.fsum(unadapted):
+        raise RuntimeError('The sampled logprobs do not distinguish the trained adapter from the base model')
+
 
 if __name__ == '__main__':
     if sys.argv[1:] == ['--cpu']:
         check_cpu(model_metadata())
+    elif sys.argv[1:] == ['--sampler-config']:
+        check_sampler_config()
     elif sys.argv[1:] == ['--check-kernels']:
         check_training_kernels()
     elif sys.argv[1:2] == ['--write-tiny']:
         write_tiny_snapshot(Path(sys.argv[2]), Path(sys.argv[3]))
+    elif sys.argv[1:2] in (['--train'], ['--sample'], ['--score']):
+        phase, snapshot, mode, state_file = sys.argv[1:]
+        client = start_client(service_config(snapshot, 'sampler' if phase == '--sample' else 'model',
+                                             tiny=mode == '--verify'))
+        state_path = Path(state_file)
+        if phase == '--train':
+            state_path.write_text(json.dumps(train(client)))
+        else:
+            state = json.loads(state_path.read_text())
+            if phase == '--score':
+                score(client, state)
+            else:
+                state['rollouts'] = sample(client, state)
+                state_path.write_text(json.dumps(state))
     elif sys.argv[1:] in (['--verify'], ['--verify-full']):
         import torch
         from modelscope import snapshot_download
 
-        tiny = sys.argv[1] == '--verify'
+        mode = sys.argv[1]
+        tiny = mode == '--verify'
         devices = 2 if tiny else 4
         if torch.cuda.device_count() != devices:
             raise RuntimeError(f'This check requires {devices} visible CUDA GPUs.')
         print('CUDA devices:', [torch.cuda.get_device_name(i) for i in range(devices)])
         with TemporaryDirectory() as temp:
-            config = training_config(temp if tiny else snapshot_download(MODEL, revision=REVISION), tiny=tiny)
-            spec, = config.training_config.models
+            snapshot = Path(temp) / 'model'
+            spec, = service_config(snapshot, 'model', tiny=tiny).training_config.models
             env = {**os.environ, **spec.env_vars}
             subprocess.run([sys.executable, '-u', __file__, '--check-kernels'], env=env, check=True)
             if tiny:
-                subprocess.run([sys.executable, '-u', __file__, '--write-tiny', model_metadata(), temp],
+                subprocess.run([sys.executable, '-u', __file__, '--write-tiny', model_metadata(), snapshot],
                                env=env, check=True)
-            train(config)
+            else:
+                snapshot = Path(snapshot_download(MODEL, revision=REVISION))
+            # Each process owns a local Ray cluster and releases its GPUs on exit.
+            # Keep only the checkpoints and test results between phases.
+            for phase in ('--train', '--sample', '--score'):
+                subprocess.run([sys.executable, '-u', __file__, phase, snapshot, mode, Path(temp) / 'state.json'],
+                               check=True)
     else:
-        raise SystemExit('Expected --cpu, --verify or --verify-full')
+        raise SystemExit('Expected --cpu, --sampler-config, --verify or --verify-full')

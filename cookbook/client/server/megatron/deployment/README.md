@@ -43,13 +43,15 @@ bash "$build_script" observability 20261125-1
 
 ## Spectrum GPU 成组验收
 
-在 Linux 构建机用部署分支打包 GPU 镜像。默认命令只用 CPU，从当前 Git 提交构建并实时打印依赖版本。它下载固定版本的 Qwen4 配置和分词器，用随机初始化的微型 Qwen4 做一次参数更新。通过依赖检查和 loss 检查后推送带 `-candidate` 的候选标签。
+在 Linux 构建机用部署分支打包 GPU 镜像。默认命令只用 CPU，从当前 Git 提交构建并实时打印依赖版本。它下载固定版本的 Qwen4 配置和分词器，用随机初始化的微型 Qwen4 做一次参数更新。同时用基础环境的 vLLM 读取同一快照的配置和分词器。两项通过后推送带 `-candidate` 的候选标签。
 
 ```bash
 git fetch origin server-runtime-deployment:refs/remotes/origin/server-runtime-deployment && git checkout server-runtime-deployment && git pull --ff-only origin server-runtime-deployment && bash cookbook/client/server/megatron/deployment/build-and-push-gpu-image.sh
 ```
 
-使用同一 Git 提交，在有两张空闲 CUDA 卡的 Linux 测试机执行 `bash cookbook/client/server/megatron/deployment/build-and-push-gpu-image.sh --verify`。脚本拉取候选镜像，在临时容器里用 Twinkle 客户端验证微型 Qwen4 的 Megatron LoRA 训练、loss 下降和 checkpoint 保存、读取，成功后把实际受测的镜像 ID 推为正式标签。默认选择卡 0、1，可用 `QWEN4_GPU_DEVICES` 指定。需验证真实 35B 权重或四卡布局时，改用 `--verify-full`，默认选择卡 0 至 3。ModelScope 缓存可通过 `MODELSCOPE_CACHE` 复用。部署时可将 `TWINKLE_QWEN4_MODEL_PATH` 指向与验收相同的共享快照。此版本的 Qwen4 提供训练，35B 采样路由提供 Qwen3.6。
+使用同一 Git 提交，在有两张空闲 H20 的测试机运行 `bash cookbook/client/server/megatron/deployment/build-and-push-gpu-image.sh --verify`。微型模型保留 Qwen4 的线性注意力、稀疏注意力、MoE 和 N-gram embedding。脚本在同两张卡上依次训练并保存 LoRA、用 vLLM 加载基础模型和训练出的 LoRA 采样、用 Megatron 复算生成 token 的 logprob。逐 token 绝对误差阈值为 0.15，同一段 LoRA 输出与训练后权重的误差还须小于与基础模型的误差。全部通过才会推正式标签。此模式验证算子和客户端链路。要验真实权重和生产四卡布局，用 `--verify-full`。默认分别使用 0、1 或 0 到 3 号卡，可通过 `QWEN4_GPU_DEVICES` 指定。通过 `MODELSCOPE_CACHE` 复用下载。部署时用 `TWINKLE_QWEN4_MODEL_PATH` 让训练和采样读取同一份已验收快照。
+
+当前镜像在 Qwen4 训练进程中使用 Transformers 5.26、固定版本的 mcore-bridge 和 FLA 0.5.2。35B sampler 用基础镜像的 vLLM 0.33 和 Qwen4 官方分词器。镜像内的 vLLM 插件将发布版 Qwen4 的配置映射到已有的 Qwen4Exp 实现，保留原始权重、层数及并行维度。此配方覆盖纯文本 BF16 采样和 LoRA rollout。升级到原生支持该模型的 vLLM 后可移除插件。
 
 GPU 镜像用阿里云公网 HTTPS PyPI 镜像下载依赖。同一构建机上的 BuildKit 会复用已下载的包和构建出来的 wheel。构建环境需要切换源时，给脚本设置 `PIP_INDEX_URL`。基础镜像中的 Ray 满足 Twinkle 要求时直接复用。三台 GPU 使用同一个镜像，Ray Client 诊断环境使用脚本打印的 Ray 版本。
 
