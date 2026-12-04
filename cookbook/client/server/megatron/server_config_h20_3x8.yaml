@@ -86,11 +86,12 @@ applications:
       device_mesh: {device_type: cuda, dp_size: 1, tp_size: 4, pp_size: 1, cp_size: 1, sequence_parallel: true}
 
   # Resident 35B trainer: attention DP2 × TP2. Experts use EP4 × ETP1.
-  - name: train-qwen36-35b-a3b
+  # Roll out after the runtime supports qwen4_moe in Transformers, mcore-bridge and vLLM.
+  - name: train-qwen4-35b-a3b
     import_path: model
-    route_prefix: /api/v1/model/Qwen/Qwen3.6-35B-A3B
+    route_prefix: /api/v1/model/Qwen/Qwen4-35B-A3B
     args:
-      model_id: ms://Qwen/Qwen3.6-35B-A3B
+      model_id: ms://Qwen/Qwen4-35B-A3B
       node_selector: {twinkle-node: b}
       backend: megatron
       train_mode: lora
@@ -141,11 +142,11 @@ applications:
         logprobs_mode: processed_logprobs
         trust_remote_code: false
 
-  - name: sample-qwen36-35b-a3b
+  - name: sample-qwen4-35b-a3b
     import_path: sampler
-    route_prefix: /api/v1/sampler/Qwen/Qwen3.6-35B-A3B
+    route_prefix: /api/v1/sampler/Qwen/Qwen4-35B-A3B
     args:
-      model_id: ms://Qwen/Qwen3.6-35B-A3B
+      model_id: ms://Qwen/Qwen4-35B-A3B
       node_selector: {twinkle-node: b}
       sampler_type: vllm
       min_replicas: 1
