@@ -130,7 +130,7 @@ Twinkle✨支持相同的算法接口运行在单GPU、torchrun多机、Ray、Cl
   - **训练能力**：DeepSpeed 训练策略、Hybrid LoRA、任务头（分类 / Reranker / Value / Decision）、序列并行支持 FlashAttention-3、增量权重同步。
   - **训练服务**：独占全参训练、按需训练、SentenceTransformer 训练、多租户可观测性与运维。
   - **评测**：基于 EvalScope 的 Agentic 评测器，支持多模态评测。
-  - **硬件**：支持昆仑芯 XPU、沐曦 MACA GPU。
+  - **硬件**：支持昇腾 Ascend NPU、昆仑芯 XPU、沐曦 MACA GPU。
 - 🎉2026-08-12 ModelScope的训练服务部署为[Qwen/Qwen3.8-27B](https://www.modelscope.cn/models/Qwen/Qwen3.8-27B)。
 - 🎉2026-08-04 支持沙箱环境下的多轮RL训练：模型生成的代码可在隔离的 [AgentENV](https://github.com/kvcache-ai/AgentENV) Firecracker microVM 或 OpenEnv 服务中执行，两个后端共用同一份 `train.py`。参考 [cookbook](cookbook/rl/envs) 和[部署文档](docs/source_zh/使用指引/Agentic%20RL部署与训练.md)。
 - 🎉2026-05-20 支持DeepSeek-V4-Flash and DeepSeek-V4-Pro系列模型。

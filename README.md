@@ -134,7 +134,7 @@ sh INSTALL_MEGATRON.sh
   - **Training**: DeepSpeed strategy, Hybrid LoRA, task heads (classification / reranker / value / decision), FlashAttention-3 in sequence parallelism, and delta weight sync.
   - **Training service**: exclusive full-parameter training, on-demand training, SentenceTransformer training, and multi-tenant observability and operations.
   - **Evaluation**: an EvalScope-based Agentic Evaluator with multimodal evaluation.
-  - **Hardware**: Kunlunxin XPU and Metax MACA GPU support.
+  - **Hardware**: Ascend NPU, Kunlunxin XPU and Metax MACA GPU support.
 - 🎉2026-08-12 The ModelScope training service has been deployed to [Qwen/Qwen3.8-27B](https://www.modelscope.cn/models/Qwen/Qwen3.8-27B).
 - 🎉2026-08-04 Sandboxed multi-turn RL is now supported: run model-generated code in isolated [AgentENV](https://github.com/kvcache-ai/AgentENV) Firecracker microVMs, or in an OpenEnv server, with the same `train.py`. See the [cookbook](cookbook/rl/envs) and the [deployment guide](docs/source_en/Usage%20Guide/Agentic-RL-Deployment-and-Training.md).
 - 🎉2026-05-20 Support DeepSeek-V4-Flash and DeepSeek-V4-Pro models.
