@@ -160,8 +160,8 @@ class ModelArgs(TrainingArguments, LoraArguments):
     @model_validator(mode="after")
     def _validate_spectral_backend(self):
         self.validate_backend(self.backend, mode=self.train_mode, hybrid=self.hybrid)
-        if self.language_model_only is not None and self.backend != "megatron":
-            raise ValueError("language_model_only requires the megatron backend")
+        if self.language_model_only is not None and self.backend not in ("megatron", "transformers"):
+            raise ValueError("language_model_only requires the transformers or megatron backend")
         return self
 
 

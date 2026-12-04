@@ -1035,6 +1035,35 @@ def test_sp_weak_registry_does_not_retain_the_model():
     assert ctx.causal_mask_func is None
 
 
+def test_sp_runs_text_path_for_language_model_only_stripped_tower():
+    """language_model_only strips the vision tower while the composite config keeps declaring a
+    vision_config. SP must run the standard text path (marker set by the model layer) instead of
+    failing its vision-isolation check -- and must still fail for an unrecognized tower-less layout."""
+    from twinkle.model.transformers.strategy.sequence_parallel import SequenceParallel
+
+    model = LlamaForCausalLM(
+        LlamaConfig(
+            vocab_size=16,
+            hidden_size=8,
+            intermediate_size=16,
+            num_hidden_layers=1,
+            num_attention_heads=2,
+            num_key_value_heads=2,
+        )
+    )
+    # The composite declares vision_config; language_model_only removed the tower modules.
+    model.config.vision_config = SimpleNamespace(hidden_size=8)
+
+    unmarked = SequenceParallel()
+    with pytest.raises(NotImplementedError, match="cannot isolate local vision from text"):
+        unmarked._prepare_forward_boundaries(model, model.model)
+
+    model._twinkle_language_model_only = True
+    marked = SequenceParallel()
+    marked._prepare_forward_boundaries(model, model.model)
+    assert marked._defer_inputs is False
+
+
 @pytest.mark.parametrize('backend', ['eager', 'flash_attention_2', 'flash_attention_3'])
 def test_sp_rejects_unsupported_backend_before_building_groups(backend):
     from transformers.modeling_flash_attention_utils import is_flash_attn_available
