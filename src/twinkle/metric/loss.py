@@ -2,7 +2,7 @@
 from typing import List, Union
 
 from twinkle.data_format import InputFeature, ModelOutput
-from .base import Metric
+from .base import Metric, format_grad_norm
 
 
 class LossMetric(Metric):
@@ -97,7 +97,7 @@ class LossMetric(Metric):
         if avg_loss is not None:
             results['loss'] = f'{avg_loss:.5f}'
         if grad_norm is not None:
-            results['grad_norm'] = f'{grad_norm:.6f}'
+            results['grad_norm'] = format_grad_norm(grad_norm)
         if num_tokens > 0 and self.is_training:
             # Same channel name as the GRPO metric's; a recipe metric added later (add_metric
             # appends) overwrites this in calculate_metrics' in-order merge, so the algorithm's

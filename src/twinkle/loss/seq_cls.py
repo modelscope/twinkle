@@ -64,9 +64,12 @@ class SeqClsLoss(Loss):
                 loss = loss_fct(logits, labels)
         elif self.problem_type == 'single_label_classification':
             loss_fct = nn.CrossEntropyLoss()
-            loss = loss_fct(logits.view(-1, self.num_labels), labels.view(-1))
+            # The head's logits are bf16 outside autocast. The objective runs in fp32, as it does under
+            # autocast in HF/legacy: a bf16 softmax rounds a trailing class's loss and gradient to 0.
+            # The cast is free here: the logits are [N, num_labels].
+            loss = loss_fct(logits.view(-1, self.num_labels).float(), labels.view(-1))
         else:  # multi_label_classification
             loss_fct = nn.BCEWithLogitsLoss()
-            loss = loss_fct(logits, labels.to(logits.dtype))
+            loss = loss_fct(logits.float(), labels.float())
 
         return LossOutput(loss=loss, num_tokens=0)
