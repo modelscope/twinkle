@@ -21,6 +21,7 @@ from inspect import signature, unwrap
 from types import FunctionType, MethodType
 
 from twinkle import get_logger
+from twinkle.utils.transformers_utils import is_gated_delta_net
 from twinkle.utils.utils import call_with_supported_kwargs
 
 logger = get_logger()
@@ -42,20 +43,6 @@ def _import_optional(name: str):
         return importlib.import_module(name)
     except ImportError:
         return None
-
-
-_QWEN_GDN_CLASSES = {
-    "transformers.models.qwen3_5.modeling_qwen3_5": "Qwen3_5GatedDeltaNet",
-    "transformers.models.qwen3_5_moe.modeling_qwen3_5_moe": "Qwen3_5MoeGatedDeltaNet",
-    "transformers.models.qwen4_exp.modeling_qwen4_exp": "Qwen4ExpTextGatedDeltaNet",
-}
-
-
-def is_qwen35_gdn(layer, *, include_qwen4=False) -> bool:
-    cls = type(layer)
-    return _QWEN_GDN_CLASSES.get(cls.__module__) == cls.__name__ and (
-        include_qwen4 or cls.__name__ != "Qwen4ExpTextGatedDeltaNet"
-    )
 
 
 def is_npu_tensor(tensor) -> bool:
@@ -242,7 +229,7 @@ def apply_qwen3_5_fla(model=None) -> int:
         else [
             layer
             for layer in model.modules()
-            if is_qwen35_gdn(layer, include_qwen4=True) and not getattr(layer, "_twinkle_npu_fla_ops", None)
+            if is_gated_delta_net(layer) and not getattr(layer, "_twinkle_npu_fla_ops", None)
         ]
     )
     if not layers:

@@ -175,8 +175,11 @@ Only two are kept:
 - `TWINKLE_NPU_FLA`: Qwen3.5 FLA switch (on by default; set to `0`/`false` to turn off)
 - `TWINKLE_NPU_GATED_RMSNorm_FP32`: force Gated RMSNorm to compute in FP32 (off by default)
 
-MultiLoRA Transformers workers automatically install the `'fla'` target for
-Qwen3.5 and Qwen3.5-MoE on Ascend, with or without Ulysses. With
+Transformers workers (single-model and MultiLoRA) install `REQUIRED_KERNEL_CONFIG`
+through `kernelize_required(model)` before wrapping the model, independent of
+`use_liger_kernel`. It currently holds the `'fla'` target, which takes effect for
+Qwen3.5, Qwen3.5-MoE and Qwen4Exp GatedDeltaNet on Ascend, with or without
+Ulysses, and is skipped on other platforms. With
 `flash-linear-attention` (and matching `fla-core` for the worker's TorchNPU
 and Triton Ascend environment) installed, both non-packed and packed paths use
 Ascend FLA operators. If it is not installed, or if `TWINKLE_NPU_FLA=0` is set

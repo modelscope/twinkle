@@ -6,9 +6,9 @@ import torch
 import torch.nn.functional as F
 
 from twinkle import Platform
+from twinkle.kernel import kernelize_required
 from twinkle.kernel.ops import fla
 from twinkle.kernel.ops.fla import npu
-from twinkle.model.transformers.multi_lora_transformers import MultiLoraTransformersModel
 from twinkle.model.transformers.strategy import sequence_parallel as sp
 from twinkle.model.transformers.strategy.sequence_parallel import linear_attention_sp
 from twinkle.patch.gdn_padding_free import GatedDeltaNetPaddingFreePatch
@@ -69,7 +69,31 @@ def _preserve_patches(monkeypatch, decoder):
 
 
 def _install(model):
-    MultiLoraTransformersModel._install_ascend_fla(SimpleNamespace(model=model))
+    kernelize_required(model)
+
+
+def test_lazy_wrap_installs_fla_before_sequence_parallel(tiny_model, fake_ascend, monkeypatch):
+    from twinkle.model.transformers.transformers import TransformersModel
+
+    _preserve_patches(monkeypatch, tiny_model.model.layers[0])
+    layer = tiny_model.model.layers[0].linear_attn
+    seen = []
+
+    class StopWrap(Exception):
+        pass
+
+    def ensure_sp_strategy():
+        seen.append(getattr(layer, '_twinkle_npu_fla_ops', None) is not None)
+        raise StopWrap
+
+    host = SimpleNamespace(
+        model=tiny_model, _model_wrapped=False, optimizer_group={}, _enable_expert_parallel=False,
+        strategy=SimpleNamespace(unwrap_model=lambda m: m, capture_pre_ep_state_if_needed=lambda *_, **__: None),
+        _maybe_apply_expert_parallel=lambda: None, _ensure_sp_strategy=ensure_sp_strategy,
+    )
+    with pytest.raises(StopWrap):
+        TransformersModel._lazy_wrap_model(host)
+    assert seen == [True]
 
 
 def test_native_hf_forward_and_backward(tiny_model, fake_ascend, monkeypatch):
@@ -159,7 +183,7 @@ def test_legacy_instance_callables(fake_ascend, monkeypatch):
             return self.chunk_gated_delta_rule(qkv, qkv, qkv)[0]
 
     # Test the legacy API without requiring two Transformers versions in one environment.
-    monkeypatch.setattr(npu, 'is_qwen35_gdn', lambda layer, **_: type(layer) is LegacyLayer)
+    monkeypatch.setattr(npu, 'is_gated_delta_net', lambda layer: type(layer) is LegacyLayer)
     layer = LegacyLayer()
     assert npu.apply_qwen3_5_fla(layer) == 1
     x = torch.randn(1, 2, 4)
@@ -176,7 +200,7 @@ def test_packed_native_and_ulysses_routes(tiny_model, fake_ascend, monkeypatch):
     decoder = tiny_model.model.layers[0]
     layer = decoder.linear_attn
     _preserve_patches(monkeypatch, decoder)
-    monkeypatch.setattr(linear_attention_sp, '_iter_qwen35_gated_delta_net_classes', lambda: iter([type(layer)]))
+    monkeypatch.setattr(linear_attention_sp, 'iter_gated_delta_net_classes', lambda: iter([type(layer)]))
     # Simulate another host in the same worker installing the SP class wrapper first.
     sp.Qwen3_5GatedDeltaNetUlyssesPatch()(None, sequence_parallel=SimpleNamespace(rp_world_size=1))
     _install(tiny_model)

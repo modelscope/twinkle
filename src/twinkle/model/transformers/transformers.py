@@ -783,6 +783,10 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
 
     def _lazy_wrap_model(self):
         if not self._model_wrapped:
+            from twinkle.kernel import kernelize_required
+
+            # Functional kernels (e.g. Ascend FLA) must be in place before SP checks packed-kernel support.
+            kernelize_required(self.model)
             # Tuning has established requires_grad; placement must finish before EP/FSDP captures state.
             prepare = getattr(getattr(self, '_model_loader', None), 'prepare_model_for_training', None)
             if prepare is not None:

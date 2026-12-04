@@ -12,8 +12,8 @@ before and after balancing.
 
 Packed inputs (`--padding-free`) of linear-attention models such as Qwen3.5 need flash-linear-attention:
 the native GatedDeltaNet does not reset its state between packed sequences. On NPU that means
-flash-linear-attention >= 0.5.2, which ships the Ascend Triton backend; the script installs its kernels on
-the model workers.
+flash-linear-attention >= 0.5.2, which ships the Ascend Triton backend; the model workers install its kernels
+automatically.
 
 Usage:
     sh dp_balance_grpo.sh                         # padded inputs, dynamic batching, FSDP2
@@ -38,7 +38,6 @@ from twinkle.hub import HubOperation
 from twinkle.metric import CompletionRewardMetric
 from twinkle.model import MicroBatchConfig, TransformersModel, plan_dp_balance
 from twinkle.model.dp_balance import estimate_workload
-from twinkle.patch import Patch
 from twinkle.preprocessor.llm import GSM8KProcessor
 from twinkle.processor import InputProcessor
 from twinkle.reward import GSM8KAccuracyReward
@@ -71,19 +70,6 @@ def parse_args():
     parser.add_argument('--lora-r', type=int, default=16)
     parser.add_argument('--attn-implementation', default='flash_attention_2')
     return parser.parse_args()
-
-
-class NPULinearAttentionKernel(Patch):
-    """Install the flash-linear-attention GatedDeltaNet kernels on NPU.
-
-    Transformers reports them as available only on CUDA-like devices; the twinkle 'fla' kernel op installs
-    them on NPU. Under Ray the model lives on the workers, so this runs there through `apply_patch`.
-    """
-
-    def __call__(self, module, *args, **kwargs):
-        from twinkle.kernel import kernelize
-        from twinkle.kernel.config import DEFAULT_KERNEL_CONFIG
-        kernelize(module, {'fla': DEFAULT_KERNEL_CONFIG['fla']})
 
 
 def main():
@@ -126,8 +112,6 @@ def main():
         model_kwargs['model_cls'] = Qwen3_5ForConditionalGeneration
     model = TransformersModel(
         model_id=args.model_id, device_mesh=model_mesh, remote_group='model', strategy=args.strategy, **model_kwargs)
-    if device_type == 'NPU' and args.padding_free:
-        model.apply_patch(NPULinearAttentionKernel)
     # Language-model projections only (full and linear attention, MLP); 'all-linear' would add the vision tower.
     lora_config = LoraConfig(
         target_modules=[

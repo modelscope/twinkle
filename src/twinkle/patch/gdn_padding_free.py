@@ -7,22 +7,20 @@ from transformers.utils.import_utils import is_flash_linear_attention_available
 
 from twinkle import Platform
 from twinkle.patch import Patch
+from twinkle.utils.transformers_utils import is_gated_delta_net
 from twinkle.utils.utils import call_with_supported_kwargs
 
 
 def _find_gdn_class_pairs(module: Optional[torch.nn.Module], enable_sp: bool):
     if module is None or enable_sp:
         return ()
-    supported_names = {'Qwen3_5GatedDeltaNet', 'Qwen3_5MoeGatedDeltaNet', 'Qwen4ExpTextGatedDeltaNet'}
     class_pairs = []
     for layer in module.modules():
         gdn = getattr(layer, 'linear_attn', None)
         if not isinstance(gdn, torch.nn.Module):
             continue
-        if type(gdn).__name__ not in supported_names:
+        if not is_gated_delta_net(gdn):
             continue
-        # Match concrete class names without inheriting support through the MRO.
-        # No Transformers internal import path is needed.
         # Qwen4Exp forwards varlen kwargs natively; its decoder also owns PLE and hyper-connections.
         decoder_cls = None if type(gdn).__name__ == 'Qwen4ExpTextGatedDeltaNet' else type(layer)
         pair = (decoder_cls, type(gdn))

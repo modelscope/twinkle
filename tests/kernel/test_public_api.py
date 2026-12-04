@@ -1,6 +1,8 @@
-def test_public_exports_exactly_four_symbols():
+def test_public_exports_exact_symbols():
     import twinkle.kernel as k
-    assert sorted(k.__all__) == ['DEFAULT_KERNEL_CONFIG', 'KernelChoice', 'hub', 'kernelize']
+    assert sorted(k.__all__) == [
+        'DEFAULT_KERNEL_CONFIG', 'KernelChoice', 'REQUIRED_KERNEL_CONFIG', 'hub', 'kernelize', 'kernelize_required'
+    ]
     assert callable(k.kernelize)
     assert callable(k.hub)
     assert isinstance(k.DEFAULT_KERNEL_CONFIG, dict)
