@@ -86,12 +86,15 @@ applications:
       device_mesh: {device_type: cuda, dp_size: 1, tp_size: 4, pp_size: 1, cp_size: 1, sequence_parallel: true}
 
   # Resident 35B trainer: attention DP2 × TP2. Experts use EP4 × ETP1.
-  # Roll out after the runtime supports qwen4_moe in Transformers, mcore-bridge and vLLM.
+  # Keep the Qwen4 Transformers/bridge pair local to this training service.
   - name: train-qwen4-35b-a3b
     import_path: model
     route_prefix: /api/v1/model/Qwen/Qwen4-35B-A3B
     args:
-      model_id: ms://Qwen/Qwen4-35B-A3B
+      model_id: "${oc.env:TWINKLE_QWEN4_MODEL_PATH,ms://Qwen/Qwen4-35B-A3B}"
+      env_vars:
+        PYTHONPATH: "/opt/twinkle-qwen4/lib/python3.12/site-packages:${oc.env:PYTHONPATH,/twinkle/src}"
+      template: {template_cls: Template, trust_remote_code: true}
       node_selector: {twinkle-node: b}
       backend: megatron
       train_mode: lora
@@ -106,8 +109,8 @@ applications:
       # Two full-length samples fit the 32768-token request budget, one on each DP rank.
       max_length: 16384
       queue_config: *lm_queue
-      # Preallocate supported text linear layers. Twinkle clients can select a subset.
-      target_modules: all-linear
+      # Qwen4's upstream LoRA recipe targets the GDN and attention projections.
+      target_modules: [in_proj, out_proj, linear_proj, linear_qkv]
       nproc_per_node: 4
       device_group: {name: model, ranks: 4, device_type: cuda}
       device_mesh: {device_type: cuda, dp_size: 2, tp_size: 2, pp_size: 1, cp_size: 1, ep_size: 4, etp_size: 1, sequence_parallel: true}
@@ -142,11 +145,12 @@ applications:
         logprobs_mode: processed_logprobs
         trust_remote_code: false
 
-  - name: sample-qwen4-35b-a3b
+  # vLLM in the base image serves the previous MoE under its own model ID.
+  - name: sample-qwen36-35b-a3b
     import_path: sampler
-    route_prefix: /api/v1/sampler/Qwen/Qwen4-35B-A3B
+    route_prefix: /api/v1/sampler/Qwen/Qwen3.6-35B-A3B
     args:
-      model_id: ms://Qwen/Qwen4-35B-A3B
+      model_id: ms://Qwen/Qwen3.6-35B-A3B
       node_selector: {twinkle-node: b}
       sampler_type: vllm
       min_replicas: 1

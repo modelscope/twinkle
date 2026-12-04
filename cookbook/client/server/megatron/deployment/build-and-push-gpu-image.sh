@@ -6,20 +6,47 @@ cd -- "$script_dir/../../../../.."
 revision=$(git rev-parse HEAD)
 registry=${REGISTRY:-openmind-registry.cn-hangzhou.cr.aliyuncs.com}
 image="$registry/openmind/modelscope:twinkle-h20-group-${revision:0:12}"
-build_args=()
+candidate="$image-candidate"
+mode=${1:-build}
+case "$mode" in
+    build|--verify|--verify-full) ;;
+    *) echo 'Usage: build-and-push-gpu-image.sh [--verify | --verify-full]' >&2; exit 2 ;;
+esac
+build_args=(--platform linux/amd64 --progress=plain)
 if [[ -n "${PIP_INDEX_URL:-}" ]]; then
     build_args+=(--build-arg "PIP_INDEX_URL=$PIP_INDEX_URL")
 fi
 
 sudo -v
 sudo docker login "$registry"
-printf 'Building %s from Git commit %s\n' "$image" "$revision"
-git archive "$revision" -- .dockerignore Dockerfile pyproject.toml setup.cfg README.md LICENSE src cookbook | \
-    sudo env DOCKER_BUILDKIT=1 docker build --platform linux/amd64 --progress=plain \
-    "${build_args[@]}" \
-    --label "org.opencontainers.image.revision=$revision" -t "$image" -
+model_cache=${MODELSCOPE_CACHE:-$HOME/.cache/modelscope}
+mkdir -p -- "$model_cache"
+mount_cache="type=bind,src=$(cd -- "$model_cache" && pwd),dst=/model-cache"
+test_script=/twinkle/cookbook/client/server/megatron/deployment/verify-qwen4-training.py
+if [[ $mode != build ]]; then
+    sudo docker pull "$candidate"
+    id=$(sudo docker image inspect --format '{{.Id}}' "$candidate")
+    source_revision=$(sudo docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$id")
+    [[ $source_revision == "$revision" ]] || { echo 'Candidate revision mismatch' >&2; exit 1; }
+    devices=0,1
+    limit=30m
+    if [[ $mode == --verify-full ]]; then devices=0,1,2,3; limit=2h; fi
+    sudo docker run --rm --init --platform linux/amd64 --gpus "\"device=${QWEN4_GPU_DEVICES:-$devices}\"" \
+        --shm-size=16g --mount "$mount_cache" -e MODELSCOPE_CACHE=/model-cache \
+        -e TWINKLE_DEFAULT_SAVE_DIR=/tmp/qwen4-checkpoints \
+        --entrypoint timeout "$id" --kill-after=30s "$limit" python -u "$test_script" "$mode"
+    sudo docker tag "$id" "$image"
+    sudo docker push "$image"
+    printf '\nPublished GPU-verified image\n%s\n' "$image"
+    exit 0
+fi
 
-sudo docker run --rm -i --platform linux/amd64 --entrypoint python "$image" - <<'PYTHON'
+printf 'Building %s from Git commit %s\n' "$candidate" "$revision"
+git archive "$revision" -- .dockerignore Dockerfile pyproject.toml setup.cfg README.md LICENSE src cookbook | \
+    sudo env DOCKER_BUILDKIT=1 docker build "${build_args[@]}" \
+    --label "org.opencontainers.image.revision=$revision" -t "$candidate" -
+
+sudo docker run --rm -i --platform linux/amd64 --entrypoint python "$candidate" - <<'PYTHON'
 import json
 from importlib import metadata
 import re
@@ -66,5 +93,7 @@ if check.returncode:
     print('Only the known Gradio/Decord base-image exceptions were reported.', flush=True)
 PYTHON
 
-sudo docker push "$image"
-printf '\nPublished image\n%s\n' "$image"
+sudo docker run --rm --init --platform linux/amd64 --mount "$mount_cache" -e MODELSCOPE_CACHE=/model-cache \
+    --entrypoint timeout "$candidate" --kill-after=30s 15m /opt/twinkle-qwen4/bin/python -u "$test_script" --cpu
+sudo docker push "$candidate"
+printf '\nPublished CPU-checked candidate\n%s\n' "$candidate"

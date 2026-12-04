@@ -23,6 +23,16 @@ RUN --mount=type=cache,id=twinkle-cu130-py312-pip,target=/var/cache/twinkle-pip 
     "sentence-transformers==6.3.0" \
     "ms-swift[megatron] @ https://codeload.github.com/modelscope/ms-swift/tar.gz/e1ac89d24f47cb8fd73a7245dd79df0959aec284" \
     -e ".[server]"
+
+# Only the Qwen4 Megatron ranks need this Transformers/bridge pair. The vLLM
+# workers use the base interpreter. Both paths reuse the image's CUDA stack.
+RUN --mount=type=cache,id=twinkle-cu130-py312-pip,target=/var/cache/twinkle-pip \
+    python -m venv --system-site-packages /opt/twinkle-qwen4 && \
+    /opt/twinkle-qwen4/bin/python -m pip install --index-url "$PIP_INDEX_URL" \
+        --cache-dir /var/cache/twinkle-pip --retries 5 --timeout 30 \
+        "torch==2.14.0" "megatron-core==0.20.0" "transformers==5.26.0" tiktoken "xgrammar==0.2.8" \
+        "mcore-bridge @ https://codeload.github.com/modelscope/mcore-bridge/tar.gz/a5597f095ec0e4bb6ebb6ac2cbf61241fdfaee96" && \
+    /opt/twinkle-qwen4/bin/python -c 'from transformers.models.auto.configuration_auto import CONFIG_MAPPING; print(CONFIG_MAPPING["qwen4_moe"])'
 COPY cookbook/ ./cookbook/
 COPY cookbook/client/server/twinkle-runtime.sh /usr/local/bin/twinkle-runtime
 COPY cookbook/client/server/twinkle-runtime-common.sh /usr/local/bin/
