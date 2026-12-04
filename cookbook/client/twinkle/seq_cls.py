@@ -1,46 +1,21 @@
-# Twinkle Client - Sequence Classification Training Example
-#
-# Trains a three-class text classifier (animal / fruit / vehicle) over HTTP:
-#
-#   add_adapter_to_model(LoRA on the backbone + the 'score' head)
-#     -> set_processor('InputProcessor')
-#     -> set_loss('SeqClsLoss', problem_type='single_label_classification', num_labels=3)
-#     -> set_optimizer('Adam', ...)
-#     -> loop: forward_backward(inputs=batch, task='seq_cls') + clip_grad_and_step
-#     -> save(...)
-#
-# Data format: one text per sample, ``labels`` = [class_id] with an int class_id
-# in [0, num_labels).
-#
-# Before running (from the repository root):
-#   1. python cookbook/client/twinkle/prepare_seq_cls_model.py --num-labels 3 --output-dir output/Qwen3.5-4B-seq-cls
-#   2. ray start --head --num-gpus=2
-#   3. twinkle-server launch -c cookbook/client/server/transformer/server_config_seq_cls.yaml
-#
-# To train embedding, reranker, and seq_cls adapters on one base, set
-# USE_SHARED_ADAPTERS=True and run python -m cookbook.client.twinkle.seq_cls
-# against the Qwen3.5-4B Megatron trainer in server_config_h20_3x8.yaml.
+# Train embedding, reranker, and seq_cls adapters on the same Qwen3.5-4B
+# Megatron trainer using server_config_h20_3x8.yaml.
+# Set TWINKLE_SERVER_URL and TWINKLE_SERVER_TOKEN, then run from the repo root.
+#   python cookbook/client/twinkle/seq_cls.py
+
+from contextlib import closing
 
 import dotenv
-import numpy as np
-import os
-from contextlib import closing
-from peft import LoraConfig
-
-from twinkle import get_logger
 from twinkle_client import init_twinkle_client
+
 from twinkle.template import Qwen3_5Template
 
 dotenv.load_dotenv('.env')
-logger = get_logger()
 
 # ========== Configuration ==========
-MODEL = 'Qwen3.5-4B-seq-cls'            # the model route in server_config_seq_cls.yaml
-TOKENIZER_ID = 'ms://Qwen/Qwen3.5-4B'   # the prepared base keeps the original tokenizer
-NUM_LABELS = 3                          # must match num_labels in the server config
+MODEL = 'Qwen/Qwen3.5-4B'
+NUM_LABELS = 3
 LEARNING_RATE = 1e-4
-MAX_STEPS = 10
-USE_SHARED_ADAPTERS = False
 
 LABELS = ['animal', 'fruit', 'vehicle']
 SAMPLES = [
@@ -73,47 +48,14 @@ def build_batch(tokenizer):
 
 
 def train():
-    # Step 1: connect to the running Twinkle server.
-    client = init_twinkle_client(
-        base_url=os.environ.get('TWINKLE_SERVER_URL', 'http://localhost:8000'),
-        api_key=os.environ.get('TWINKLE_SERVER_TOKEN', 'EMPTY_TOKEN'),
-    )
+    if __package__:
+        from .embedding import build_minibatch
+        from .reranker import build_batch as build_reranker_batch
+    else:
+        from embedding import build_minibatch
+        from reranker import build_batch as build_reranker_batch
 
-    # Step 2: create a LoRA adapter. 'score' is the classification head: give it its
-    # own LoRA too, otherwise the head stays at its random initialization.
-    model = client.model(MODEL)
-    model.add_adapter_to_model('seq_cls', LoraConfig(target_modules=['q_proj', 'v_proj', 'score']))
-    model.set_template('Template')
-
-    # Step 3: configure processor, loss and optimizer.
-    model.set_processor('InputProcessor')
-    model.set_loss('SeqClsLoss', problem_type='single_label_classification', num_labels=NUM_LABELS)
-    model.set_optimizer('Adam', lr=LEARNING_RATE)
-
-    # Step 4: tokenize the samples locally.
-    tokenizer = Qwen3_5Template(model_id=TOKENIZER_ID).tokenizer
-    batch = build_batch(tokenizer)
-
-    # Step 5: training loop. task='seq_cls' returns one [num_labels] score row per text.
-    for step in range(MAX_STEPS):
-        model.forward_backward(inputs=batch, task='seq_cls')
-        model.clip_grad_and_step(max_grad_norm=1.0)
-        metric = model.calculate_metric(is_training=True)
-        logger.info(f'Step {step}: {metric.result}')
-
-    # Step 6: check the predictions, then save the adapter and optimizer state.
-    logits = model.forward_only(inputs=batch, task='seq_cls', return_logits=True).result['logits']
-    for (text, label), row in zip(SAMPLES, logits):
-        logger.info(f'{text!r}: predicted={LABELS[int(np.argmax(row))]}, expected={label}')
-    saved = model.save('seq-cls-final', save_optimizer=True)
-    logger.info(f'Saved checkpoint: {saved.twinkle_path}')
-
-
-def train_shared_adapters():
-    from cookbook.client.twinkle.embedding import build_minibatch
-    from cookbook.client.twinkle.reranker import build_batch as build_reranker_batch
-
-    tokenizer = Qwen3_5Template(model_id=TOKENIZER_ID).tokenizer
+    tokenizer = Qwen3_5Template(model_id=f'ms://{MODEL}').tokenizer
     batches = {
         'embedding': build_minibatch(tokenizer),
         'reranker': build_reranker_batch(tokenizer),
@@ -126,7 +68,7 @@ def train_shared_adapters():
     }
     lora = {'target_modules': ['linear_qkv'], 'r': 4, 'lora_alpha': 8}
 
-    with init_twinkle_client() as client, closing(client.model('Qwen/Qwen3.5-4B')) as model:
+    with init_twinkle_client() as client, closing(client.model(MODEL)) as model:
         for task, (loss, kwargs) in losses.items():
             head = {'num_labels': NUM_LABELS} if task == 'seq_cls' else {}
             model.add_adapter_to_model(task, lora, task=task, **head)
@@ -144,7 +86,4 @@ def train_shared_adapters():
 
 
 if __name__ == '__main__':
-    if USE_SHARED_ADAPTERS:
-        train_shared_adapters()
-    else:
-        train()
+    train()
