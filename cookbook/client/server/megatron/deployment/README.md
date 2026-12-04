@@ -32,7 +32,9 @@ bash "$build_script" observability 20261125-1
 
 ## 模型与训练任务
 
-[三机配置](../server_config_h20_3x8.yaml) 部署六个 trainer。27B、Qwen4-35B、4B、9B 各提供三个共享 LoRA 槽位。训练客户端在创建 adapter 时传 `task`，分类额外传 `num_labels`，调用 `forward_backward` 时使用对应任务。通用 trainer 的 YAML 只设置容量及资源。两个 0.6B 专用权重保留各自的加载方式，Embedding 使用 SentenceTransformer 池化，Reranker 对 yes/no 答案 token 做语言模型训练。
+[三机配置](../server_config_h20_3x8.yaml) 为每个通用 trainer 配置三个共享 LoRA 槽位。训练客户端在创建 adapter 时传 `task`，分类额外传 `num_labels`，调用 `forward_backward` 时使用对应任务。两个 0.6B 专用权重保留各自的加载方式，Embedding 使用 SentenceTransformer 池化，Reranker 对 yes/no 答案 token 做语言模型训练。
+
+GPU C 的动态池包含 Gemma 4 E2B、E4B 和 12B Unified 的 BF16 LoRA 训练路由。每个模型用 Transformers 单卡按需启动，单条样本上限为 4096 token，空闲 900 秒后释放资源。C 上的 4B sampler 常驻占一张卡，其余七张由所有动态 trainer 共享。
 
 设置 `TWINKLE_SERVER_URL` 和 `TWINKLE_SERVER_TOKEN` 后，从仓库根目录运行 `python cookbook/client/twinkle/seq_cls.py`，即可在 4B 上创建并更新 embedding、reranker、seq_cls 三个 adapter。每个 adapter 占一个槽位。
 

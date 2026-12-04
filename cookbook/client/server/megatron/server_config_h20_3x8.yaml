@@ -12,7 +12,7 @@
 # Each resident trainer or sampler reserves a single-node 4-GPU group.
 # Node selectors place 27B on A, 35B on B and dynamic models on C.
 # The three GPU nodes share the same checkpoint mount.
-# Resident budget: 8 training GPUs + 8 sampling GPUs. Dynamic budget: 7 + 1.
+# A/B reserve 16 GPUs. C reserves one sampler GPU and shares seven for on-demand training.
 ray_namespace: twinkle-h20
 # Routers forward via localhost. Each node with a Serve replica needs a proxy.
 proxy_location: EveryNode
@@ -161,7 +161,7 @@ applications:
         trust_remote_code: true
         max_model_len: 16384
 
-  # Dynamic pool: 2 + 2 + 1 + 2 training GPUs, plus 1 GPU for 4B rollouts.
+  # Dynamic pool: trainers acquire cards on demand alongside the resident 4B sampler.
   - name: train-qwen35-4b
     import_path: model
     route_prefix: /api/v1/model/Qwen/Qwen3.5-4B
@@ -261,6 +261,45 @@ applications:
       nproc_per_node: 2
       device_group: {name: model, ranks: 2, device_type: cuda}
       device_mesh: {device_type: cuda, dp_size: 2}
+
+  # Gemma 4 uses its native Transformers architectures (including 12B Unified).
+  - name: train-gemma4-e2b
+    import_path: model
+    route_prefix: /api/v1/model/google/gemma-4-E2B-it
+    args: &gemma4_trainer
+      model_id: ms://google/gemma-4-E2B-it
+      node_selector: {twinkle-node: c}
+      backend: transformers
+      train_mode: lora
+      mixed_precision: bf16
+      torch_dtype: bfloat16
+      min_replicas: 0
+      max_replicas: 1
+      idle_timeout_s: 900
+      adapter_config: *lora_lifetime
+      max_loras: 3
+      max_r: 16
+      max_length: 4096
+      queue_config: {rps_limit: 20, max_input_tokens: 8192, tps_limit: 32768}
+      # Audio and vision use wrapped projections. Adapt only the text layers.
+      target_modules: 'model\.language_model\.layers\.\d+\.self_attn\.(q_proj|v_proj)'
+      nproc_per_node: 1
+      device_group: {name: model, ranks: 1, device_type: cuda}
+      device_mesh: {device_type: cuda, dp_size: 1}
+
+  - name: train-gemma4-e4b
+    import_path: model
+    route_prefix: /api/v1/model/google/gemma-4-E4B-it
+    args:
+      <<: *gemma4_trainer
+      model_id: ms://google/gemma-4-E4B-it
+
+  - name: train-gemma4-12b
+    import_path: model
+    route_prefix: /api/v1/model/google/gemma-4-12B-it
+    args:
+      <<: *gemma4_trainer
+      model_id: ms://google/gemma-4-12B-it
 
   # One resident vLLM sampler for the 4B model, including LoRA GRPO rollouts.
   - name: sample-qwen35-4b

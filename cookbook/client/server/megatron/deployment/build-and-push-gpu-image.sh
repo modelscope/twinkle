@@ -85,6 +85,7 @@ from twinkle_client import init_tinker_client  # noqa: F401
 from sentence_transformers import SentenceTransformer  # noqa: F401
 from swift.dev import template_contract  # noqa: F401
 from swift.dev.model.multi_lora_sentence_transformer_model import MultiLoraSentenceTransformerModel  # noqa: F401
+from transformers import Gemma4ForConditionalGeneration, Gemma4UnifiedForConditionalGeneration  # noqa: F401
 check = subprocess.run(
     [sys.executable, '-m', 'pip', 'check'], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
 )
