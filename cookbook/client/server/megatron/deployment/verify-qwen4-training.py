@@ -85,7 +85,8 @@ def check_cpu(snapshot):
     from transformers import AutoConfig, AutoProcessor
 
     print('Qwen4 packages:', ', '.join(f'{n}=={version(n)}' for n in
-          ('torch', 'megatron-core', 'mcore-bridge', 'transformers', 'peft', 'tiktoken', 'xgrammar')))
+          ('torch', 'megatron-core', 'mcore-bridge', 'transformers', 'peft', 'tiktoken', 'xgrammar',
+           'flash-linear-attention', 'fla-core')))
     if AutoConfig.from_pretrained(snapshot).model_type != 'qwen4_moe':
         raise ValueError('Expected a Qwen4 MoE checkpoint.')
     processor = AutoProcessor.from_pretrained(snapshot, trust_remote_code=True)
@@ -122,6 +123,15 @@ def write_tiny_snapshot(snapshot, destination):
     for pattern in ('*.py', '*.model', '*processor_config.json', 'tokenizer_config.json'):
         for asset in snapshot.glob(pattern):
             shutil.copy2(asset, destination / asset.name)
+
+
+def check_training_kernels():
+    from mcore_bridge.model.gpts.qwen4_exp import Qwen4ExpGDN
+    from mcore_bridge.model.modules import gated_delta_net
+
+    for name in ('causal_conv1d', 'l2norm', 'chunk_gated_delta_rule'):
+        if not callable(getattr(gated_delta_net, name)):
+            raise RuntimeError(f'{Qwen4ExpGDN.__name__} could not load FLA kernel {name}')
 
 
 def train(config):
@@ -162,6 +172,8 @@ def train(config):
 if __name__ == '__main__':
     if sys.argv[1:] == ['--cpu']:
         check_cpu(model_metadata())
+    elif sys.argv[1:] == ['--check-kernels']:
+        check_training_kernels()
     elif sys.argv[1:2] == ['--write-tiny']:
         write_tiny_snapshot(Path(sys.argv[2]), Path(sys.argv[3]))
     elif sys.argv[1:] in (['--verify'], ['--verify-full']):
@@ -174,13 +186,13 @@ if __name__ == '__main__':
             raise RuntimeError(f'This check requires {devices} visible CUDA GPUs.')
         print('CUDA devices:', [torch.cuda.get_device_name(i) for i in range(devices)])
         with TemporaryDirectory() as temp:
+            config = training_config(temp if tiny else snapshot_download(MODEL, revision=REVISION), tiny=tiny)
+            spec, = config.training_config.models
+            env = {**os.environ, **spec.env_vars}
+            subprocess.run([sys.executable, '-u', __file__, '--check-kernels'], env=env, check=True)
             if tiny:
-                config = training_config(temp, tiny=True)
-                spec, = config.training_config.models
                 subprocess.run([sys.executable, '-u', __file__, '--write-tiny', model_metadata(), temp],
-                               env={**os.environ, **spec.env_vars}, check=True)
-            else:
-                config = training_config(snapshot_download(MODEL, revision=REVISION))
+                               env=env, check=True)
             train(config)
     else:
         raise SystemExit('Expected --cpu, --verify or --verify-full')

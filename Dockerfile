@@ -31,6 +31,7 @@ RUN --mount=type=cache,id=twinkle-cu130-py312-pip,target=/var/cache/twinkle-pip 
     /opt/twinkle-qwen4/bin/python -m pip install --index-url "$PIP_INDEX_URL" \
         --cache-dir /var/cache/twinkle-pip --retries 5 --timeout 30 \
         "torch==2.14.0" "megatron-core==0.20.0" "transformers==5.26.0" tiktoken "xgrammar==0.2.8" \
+        "flash-linear-attention==0.5.2" \
         "mcore-bridge @ https://codeload.github.com/modelscope/mcore-bridge/tar.gz/a5597f095ec0e4bb6ebb6ac2cbf61241fdfaee96" && \
     /opt/twinkle-qwen4/bin/python -c 'from transformers.models.auto.configuration_auto import CONFIG_MAPPING; print(CONFIG_MAPPING["qwen4_moe"])'
 COPY cookbook/ ./cookbook/
