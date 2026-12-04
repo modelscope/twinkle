@@ -39,7 +39,6 @@ class MultiLoraTransformersModel:
 Besides the arguments shared with the base class, this class provides a few extra arguments for the multi-LoRA configuration:
 - max_loras: the maximum number of LoRAs
 - max_r: the maximum LoRA rank
-- kernels: same as `TransformersModel`, except `moe_experts` is rejected (its NPU impl caches expert weights across tenants)
 - max_length: the maximum supported training length; an `input_ids` input longer than this raises `ValueError`
 - target_modules: the modules LoRA applies to, `'all-linear'` by default
 - lora_config: the LoRA configuration used to pre-allocate slots

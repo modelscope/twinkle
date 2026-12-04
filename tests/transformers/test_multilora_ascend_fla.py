@@ -69,7 +69,7 @@ def _preserve_patches(monkeypatch, decoder):
 
 
 def _host(model):
-    return SimpleNamespace(model=model, _UNSUPPORTED_KERNELS=MultiLoraTransformersModel._UNSUPPORTED_KERNELS)
+    return SimpleNamespace(model=model)
 
 
 def _install(model):
@@ -85,11 +85,9 @@ def test_kernels_install_only_the_named_ops(monkeypatch):
     assert [{target: choice.op for target, choice in mapping.items()} for mapping in installed] == [{'fla': 'fla'}]
 
 
-@pytest.mark.parametrize(('ops', 'match'), [(['no_such_op'], 'Unknown kernel ops'),
-                                            (['fla', 'moe_experts'], 'not supported on SimpleNamespace')])
-def test_kernels_reject_unknown_and_multi_lora_unsafe_ops(ops, match):
-    with pytest.raises(ValueError, match=match):
-        MultiLoraTransformersModel._apply_kernels(_host(None), ops)
+def test_kernels_reject_unknown_ops():
+    with pytest.raises(ValueError, match='Unknown kernel ops'):
+        MultiLoraTransformersModel._apply_kernels(_host(None), ['fla', 'no_such_op'])
 
 
 def test_native_hf_forward_and_backward(tiny_model, fake_ascend, monkeypatch):

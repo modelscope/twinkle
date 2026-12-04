@@ -179,9 +179,7 @@ Only two are kept:
 listing `DEFAULT_KERNEL_CONFIG` op names to install, e.g. `kernels=['fla']`
 (`kernels: [fla]` in a server model deployment). Each op's own availability
 check decides the platform, so an op unavailable on the current device keeps
-the original implementation. `MultiLoraTransformersModel` rejects
-`moe_experts`: its NPU impl caches expert weights, which would serve one
-tenant's LoRA delta to another. With `kernels: [fla]`, Qwen3.5, Qwen3.5-MoE and
+the original implementation. With `kernels: [fla]`, Qwen3.5, Qwen3.5-MoE and
 Qwen4Exp GatedDeltaNet use Ascend FLA, with or without Ulysses. With
 `flash-linear-attention` (and matching `fla-core` for the worker's TorchNPU
 and Triton Ascend environment) installed, both non-packed and packed paths use

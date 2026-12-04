@@ -571,9 +571,6 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         from twinkle.kernel import kernelize
         kernelize(self.model, self._liger_kernel_mapping(liger_kernel_config))
 
-    # Kernel ops this host must not install (see ``MultiLoraTransformersModel``).
-    _UNSUPPORTED_KERNELS: frozenset = frozenset()
-
     def _apply_kernels(self, kernels: List[str]) -> None:
         """Install the ``DEFAULT_KERNEL_CONFIG`` entries of the named ops (e.g. ``['fla']``).
 
@@ -586,9 +583,6 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         unknown = set(kernels) - known
         if unknown:
             raise ValueError(f'Unknown kernel ops {sorted(unknown)}; choose from {sorted(known)}.')
-        unsupported = set(kernels) & self._UNSUPPORTED_KERNELS
-        if unsupported:
-            raise ValueError(f'Kernel ops {sorted(unsupported)} are not supported on {type(self).__name__}.')
         kernelize(self.model, {
             target: choice
             for target, choice in DEFAULT_KERNEL_CONFIG.items()

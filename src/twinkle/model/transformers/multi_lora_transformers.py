@@ -28,9 +28,6 @@ logger = get_logger()
 
 @remote_class()
 class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
-    # The NPU grouped-matmul experts read the expert parameters directly and cache them
-    # whenever no grad is required, so a tenant's LoRA delta would be served stale to others.
-    _UNSUPPORTED_KERNELS = frozenset({'moe_experts'})
     # Class-level defaults: a subclass that overrides __init__ wholesale (ms-swift's sentence-
     # transformer host builds its own state without super()) still reads as a slot-less host
     # instead of hitting AttributeError on the head-slot machinery. Inherited from

@@ -39,7 +39,6 @@ class MultiLoraTransformersModel:
 除了和基类相同的参数外，本类提供了几个额外参数用于多lora配置：
 - max_loras: 最大lora的数量
 - max_r: 最大的lora rank
-- kernels: 与 `TransformersModel` 相同，但不支持 `moe_experts`（其 NPU 实现会跨租户缓存专家权重）
 - max_length: 最大的支持训练长度，输入 `input_ids` 超过它时抛 `ValueError`
 - target_modules: LoRA 作用的模块，默认 `'all-linear'`
 - lora_config: 预分配槽位用的 LoRA 配置
