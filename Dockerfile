@@ -7,6 +7,7 @@ FROM modelscope-registry.cn-hangzhou.cr.aliyuncs.com/modelscope-repo/modelscope:
 ENV LD_LIBRARY_PATH="/usr/local/cuda-13.0/targets/x86_64-linux/lib:/usr/local/cuda/lib64:/usr/local/lib/python3.12/site-packages/nvidia/cu13/lib:/usr/local/cuda/compat:/usr/local/lib/python3.12/dist-packages/nvidia/cudnn/lib:${LD_LIBRARY_PATH}"
 
 ARG PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/
+ARG VLLM_VERSION=0.33.0
 
 WORKDIR /twinkle
 COPY pyproject.toml VERSION README.md LICENSE ./
@@ -20,15 +21,14 @@ RUN --mount=type=cache,id=twinkle-cu130-py312-pip,target=/var/cache/twinkle-pip 
     pip install --index-url "$PIP_INDEX_URL" --cache-dir /var/cache/twinkle-pip \
     --no-build-isolation --retries 5 --timeout 30 \
     --only-binary=torch,vllm,ray,megatron-core,mcore-bridge,sentence-transformers \
-    "torch==2.14.0" "vllm==0.33.0" \
+    "torch==2.14.0" "vllm==$VLLM_VERSION" \
     "megatron-core==0.20.0" "mcore-bridge==1.7.0" \
     "sentence-transformers==6.3.0" \
     "ms-swift[megatron] @ https://codeload.github.com/modelscope/ms-swift/tar.gz/e1ac89d24f47cb8fd73a7245dd79df0959aec284" \
     -e . -e ./twinkle_cs/server -e ./twinkle_cs/client
 
-# Every H20 node runs this image with both Qwen4 training and sampling dependencies.
-# Megatron workers select the environment below. vLLM workers use the base
-# Python environment and the Qwen4 plugin installed below.
+# The Qwen4 Megatron workers use the Transformers and bridge versions below.
+# vLLM workers use the official package in the base Python environment.
 RUN --mount=type=cache,id=twinkle-cu130-py312-pip,target=/var/cache/twinkle-pip \
     python -m venv --system-site-packages /opt/twinkle-qwen4 && \
     /opt/twinkle-qwen4/bin/python -m pip install --index-url "$PIP_INDEX_URL" \
@@ -37,8 +37,6 @@ RUN --mount=type=cache,id=twinkle-cu130-py312-pip,target=/var/cache/twinkle-pip 
         "flash-linear-attention==0.5.2" \
         "mcore-bridge @ https://codeload.github.com/modelscope/mcore-bridge/tar.gz/a5597f095ec0e4bb6ebb6ac2cbf61241fdfaee96" && \
     /opt/twinkle-qwen4/bin/python -c 'from transformers.models.auto.configuration_auto import CONFIG_MAPPING; print(CONFIG_MAPPING["qwen4_moe"])'
-COPY cookbook/client/server/megatron/deployment/qwen4-vllm/ /tmp/qwen4-vllm/
-RUN python -m pip install --no-deps --no-build-isolation /tmp/qwen4-vllm && rm -rf /tmp/qwen4-vllm
 COPY cookbook/ ./cookbook/
 COPY cookbook/client/server/twinkle-runtime.sh /usr/local/bin/twinkle-runtime
 COPY cookbook/client/server/twinkle-runtime-common.sh /usr/local/bin/

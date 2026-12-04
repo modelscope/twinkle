@@ -38,19 +38,21 @@ bash "$build_script" observability 20261125-1
 
 ## Spectrum GPU 成组验收
 
-在 Linux 构建机用部署分支打包 GPU 镜像。默认命令只用 CPU，从当前 Git 提交构建并实时打印依赖版本。它下载固定版本的 Qwen4 配置和分词器，用随机初始化的微型 Qwen4 做一次参数更新。同时用基础环境的 vLLM 读取同一快照的配置和分词器。两项通过后推送带 `-candidate` 的候选标签。
+发布 GPU 候选镜像需要原生支持 Qwen4-35B-A3B 的官方 vLLM 包，并与镜像的 CUDA 13.0 和 Torch 2.14.0 兼容。当前 PyPI 的 vLLM 0.33.0 和 0.34.0 缺少 Qwen4 的原生入口。官方发布的 [Qwen4 推理镜像](https://recipes.vllm.ai/Qwen/Qwen4-35B-A3B) 使用另一套 CUDA 和 Python 版本。等有适用的官方发行包后，在 Linux 构建机设置 `VLLM_VERSION` 再运行构建脚本。
 
 ```bash
-git fetch origin server-runtime-deployment:refs/remotes/origin/server-runtime-deployment && git checkout server-runtime-deployment && git pull --ff-only origin server-runtime-deployment && bash cookbook/client/server/megatron/deployment/build-and-push-gpu-image.sh
+bash cookbook/client/server/megatron/deployment/build-and-push-gpu-image.sh
 ```
+
+构建机只用 CPU。脚本从当前 Git 提交构建，打印依赖版本，检查官方 vLLM 能按 Qwen4 原生架构名加载配置和分词器，再用微型 Qwen4 验证一次参数更新。两项都通过后推送带 `-candidate` 的候选标签。
 
 使用同一 Git 提交，在有两张空闲 H20 的测试机运行 `bash cookbook/client/server/megatron/deployment/build-and-push-gpu-image.sh --verify`。微型模型保留 Qwen4 的线性注意力、稀疏注意力、MoE 和 N-gram embedding。脚本在同两张卡上依次训练并保存 LoRA、用 vLLM 加载基础模型和训练出的 LoRA 采样、用 Megatron 复算生成 token 的 logprob。逐 token 绝对误差阈值为 0.15，同一段 LoRA 输出与训练后权重的误差还须小于与基础模型的误差。全部通过才会推正式标签。此模式验证算子和客户端链路。要验真实权重和生产四卡布局，用 `--verify-full`。默认分别使用 0、1 或 0 到 3 号卡，可通过 `QWEN4_GPU_DEVICES` 指定。通过 `MODELSCOPE_CACHE` 复用下载。部署时用 `TWINKLE_QWEN4_MODEL_PATH` 让训练和采样读取同一份已验收快照。
 
-当前镜像在 Qwen4 训练进程中使用 Transformers 5.26、固定版本的 mcore-bridge 和 FLA 0.5.2。35B sampler 用基础镜像的 vLLM 0.33 和 Qwen4 官方分词器。镜像内的 vLLM 插件将发布版 Qwen4 的配置映射到已有的 Qwen4Exp 实现，保留原始权重、层数及并行维度。此配方覆盖纯文本 BF16 采样和 LoRA rollout。升级到原生支持该模型的 vLLM 后可移除插件。
+Qwen4 训练进程使用 Transformers 5.26、固定版本的 mcore-bridge 和 FLA 0.5.2。35B sampler 使用官方 vLLM 包及模型自带的分词器。两者读同一份 Qwen4 权重，验收覆盖纯文本 BF16 采样和 LoRA rollout。
 
 GPU 镜像用阿里云公网 HTTPS PyPI 镜像下载依赖。同一构建机上的 BuildKit 会复用已下载的包和构建出来的 wheel。构建环境需要切换源时，给脚本设置 `PIP_INDEX_URL`。基础镜像中的 Ray 满足 Twinkle 要求时直接复用。三台 GPU 使用同一个镜像，Ray Client 诊断环境使用脚本打印的 Ray 版本。
 
-1. GPU 镜像构建一次。为三实例成组部署创建一个 GPU Runtime，三个实例使用同一个已验收镜像 digest。每台都有 Qwen4 的 Megatron 训练环境和 vLLM 采样插件。运行命令填 `exec /usr/local/bin/twinkle-runtime spectrum-group`，平台端口填 `9000`，探针填 `/healthz`。只将此探针交给平台。把 Serve `8000`、Ray 和 OTLP 留在授权的内网。
+1. GPU 镜像构建一次。为三实例成组部署创建一个 GPU Runtime，三个实例使用同一个已验收镜像 digest。每台都有 Qwen4 的 Megatron 训练环境和官方 vLLM 包。运行命令填 `exec /usr/local/bin/twinkle-runtime spectrum-group`，平台端口填 `9000`，探针填 `/healthz`。只将此探针交给平台。把 Serve `8000`、Ray 和 OTLP 留在授权的内网。
 2. 创建一个成组部署，基数选 3，组数填 1。扩展配置开启 `{"cache_volume":{"enabled":true,"scope":"application"}}`。[GPU 私有配置模板](gpu-group.runtime.env.example) 中的变量可以填到部署环境变量，也可以放在应用卷的 `runtime-config/twinkle-gpu.env`。Redis URL 和 Grafana 必须指向同一个 Redis 和 key prefix，Grafana 使用独立的快照只读账户。验双机时同时把基数和 `TWINKLE_EXPECTED_RAY_NODES` 改为 2。
 3. 先核对平台给的 Rank、Ray 的 24 张卡和三个节点的任务落点，再通过 Head 的 `/readyz` 检查业务路由。默认 [4B 验收配置](../server_config_h20_smoke.yaml) 把 Megatron 放 A，在 B 预热一个 vLLM 实例，C 参与 Ray 组网。使用 [3×8 正式模型配置](../server_config_h20_3x8.yaml) 时显式设置 `TWINKLE_SERVER_CONFIG`，单独验收各模型。
 4. 运行客户端训练并对账。训练活跃时查 Grafana 的 **Current trainings**，打开对应 trace 的 `task_queue.execute`，通过 **Allocated GPU utilization** 或 **Allocated GPU memory** 查实际分配的卡。在同一次训练中保存训练和采样 checkpoint，让 B 从共享卷读取采样权重。上传 ModelScope 时只使用获准的私有仓库。

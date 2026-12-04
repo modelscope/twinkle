@@ -13,6 +13,10 @@ case "$mode" in
     *) echo 'Usage: build-and-push-gpu-image.sh [--verify | --verify-full]' >&2; exit 2 ;;
 esac
 build_args=(--platform linux/amd64 --progress=plain)
+if [[ $mode == build ]]; then
+    : "${VLLM_VERSION:?Set VLLM_VERSION to an official release with native Qwen4 support for this CUDA stack}"
+    build_args+=(--build-arg "VLLM_VERSION=$VLLM_VERSION")
+fi
 if [[ -n "${PIP_INDEX_URL:-}" ]]; then
     build_args+=(--build-arg "PIP_INDEX_URL=$PIP_INDEX_URL")
 fi
@@ -46,9 +50,11 @@ git archive "$revision" -- .dockerignore Dockerfile pyproject.toml VERSION READM
     sudo env DOCKER_BUILDKIT=1 docker build "${build_args[@]}" \
     --label "org.opencontainers.image.revision=$revision" -t "$candidate" -
 
-sudo docker run --rm -i --platform linux/amd64 --entrypoint python "$candidate" - <<'PYTHON'
+sudo docker run --rm -i --platform linux/amd64 -e "VLLM_VERSION=$VLLM_VERSION" \
+    --entrypoint python "$candidate" - <<'PYTHON'
 import json
 from importlib import metadata
+import os
 import re
 import subprocess
 import sys
@@ -56,7 +62,7 @@ import sys
 expected = {
     'modelscope': '1.40.3',
     'torch': '2.14.0',
-    'vllm': '0.33.0',
+    'vllm': os.environ['VLLM_VERSION'],
     'megatron-core': '0.20.0',
     'mcore-bridge': '1.7.0',
     'sentence-transformers': '6.3.0',
@@ -96,8 +102,8 @@ if check.returncode:
 PYTHON
 
 sudo docker run --rm --init --platform linux/amd64 --mount "$mount_cache" -e MODELSCOPE_CACHE=/model-cache \
-    --entrypoint timeout "$candidate" --kill-after=30s 15m /opt/twinkle-qwen4/bin/python -u "$test_script" --cpu
-sudo docker run --rm --init --platform linux/amd64 --mount "$mount_cache" -e MODELSCOPE_CACHE=/model-cache \
     --entrypoint timeout "$candidate" --kill-after=30s 5m python -u "$test_script" --sampler-config
+sudo docker run --rm --init --platform linux/amd64 --mount "$mount_cache" -e MODELSCOPE_CACHE=/model-cache \
+    --entrypoint timeout "$candidate" --kill-after=30s 15m /opt/twinkle-qwen4/bin/python -u "$test_script" --cpu
 sudo docker push "$candidate"
 printf '\nPublished CPU-checked candidate\n%s\n' "$candidate"

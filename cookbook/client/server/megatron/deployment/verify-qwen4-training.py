@@ -144,14 +144,14 @@ def check_training_kernels():
 def check_sampler_config():
     from transformers import AutoProcessor
     from vllm.model_executor.models import ModelRegistry
-    from vllm.plugins import load_general_plugins
     from vllm.transformers_utils.config import get_config
 
+    expected = 'Qwen4MoeForConditionalGeneration'
+    if expected not in ModelRegistry.get_supported_archs():
+        raise RuntimeError(f'vLLM {version("vllm")} has no native registration for {expected}.')
     snapshot = model_metadata()
-    load_general_plugins()
     config = get_config(str(snapshot), trust_remote_code=True)
-    expected = 'Qwen4ExpForConditionalGeneration'
-    if config.architectures != [expected] or expected not in ModelRegistry.get_supported_archs():
+    if config.architectures != [expected]:
         raise RuntimeError(f'vLLM cannot dispatch the Qwen4 snapshot: {config.architectures}')
     raw = json.loads((snapshot / 'config.json').read_text())['text_config']
     for key in ('hidden_size', 'num_hidden_layers', 'num_experts', 'ple_layer_ids', 'indexer_budget'):
