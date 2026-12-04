@@ -247,7 +247,8 @@ class StreamingDriver:
     CLOSE_STOP_WORKERS = 8
     #: No-slot retry backoff: exponential from NO_SLOT_BASE_DELAY, capped at NO_SLOT_MAX_DELAY, plus
     #: uniform jitter in [0, NO_SLOT_JITTER] so many groups hitting a full pool at once do not retry in
-    #: lockstep (a sentinel storm). The wall-clock ceiling is the per-instance max_no_slot_wait.
+    #: lockstep (a sentinel storm). The ceiling is the per-instance max_no_slot_wait of environment
+    #: silence, not of any one member's wait.
     NO_SLOT_BASE_DELAY = 0.5
     NO_SLOT_MAX_DELAY = 15.0
     NO_SLOT_JITTER = 0.5
@@ -308,8 +309,11 @@ class StreamingDriver:
         self.max_group_regenerations = max_group_regenerations
         self.cluster_adapter = cluster_adapter
         #: Wall-clock ceiling on how long one member may keep retrying a full session pool before its
-        #: group is loudly dropped. Scheduling delay is not quality regeneration: it never spends
-        #: max_group_regenerations or increments group_attempt, but it must still be bounded.
+        #: group is loudly dropped. It counts environment silence, not the member's own wait: the
+        #: ceiling only passes while no episode of this driver has been served for as long, so a
+        #: member queued behind the load already admitted waits for its turn. Scheduling delay is
+        #: not quality regeneration: it never spends max_group_regenerations or increments
+        #: group_attempt.
         self.max_no_slot_wait = max_no_slot_wait
 
         self._lock = threading.Condition()
@@ -343,6 +347,10 @@ class StreamingDriver:
         #: Member rows admitted and not dropped (baselines excluded): what the version bound caps.
         self._live = 0
         self._inflight = 0
+        #: When the environment last took a step of this driver (any return but a no-slot one). A
+        #: member waiting for a session slot is dropped only once nothing has been served for
+        #: max_no_slot_wait: until then it is queued behind this driver's own admitted load.
+        self._env_served_at: Optional[float] = None
         self._handed = 0
         self._consumed_batches = 0
         self._version = 0
@@ -1200,6 +1208,9 @@ class StreamingDriver:
                         # must not advance the turn. It is a scheduling delay, handled by retry.
                         self._no_slot(episode)
                     else:
+                        # The environment took this step, so a member still waiting for a slot is
+                        # queued behind the load above, not starved (see _retry_no_slot_due).
+                        self._env_served_at = time.monotonic()
                         self._on_step(episode, rows, sample)
             elif kind == 'orm':
                 episode.orm[index] = future.result()[0]
@@ -1326,11 +1337,18 @@ class StreamingDriver:
                 for index, episode in enumerate(slots):
                     if episode.no_slot_retry_at is None or episode.no_slot_retry_at > now:
                         continue
-                    if episode.no_slot_deadline is not None and now > episode.no_slot_deadline:
+                    # The member has waited its ceiling AND the environment served nothing of this
+                    # driver's for as long: only then is the pool unavailable rather than busy with
+                    # the episodes admitted ahead of it. A busy pool keeps the member queued however
+                    # many are ahead of it -- dropping it would not free a slot for anyone else.
+                    if (episode.no_slot_deadline is not None and now > episode.no_slot_deadline
+                            and (self._env_served_at is None
+                                 or now - self._env_served_at > self.max_no_slot_wait)):
                         self._counters['no_slot_dropped'] += 1
-                        logger.warning(f'group {group.key} dropped: member {episode.episode_id} could not get '
-                                       f'a session slot within {self.max_no_slot_wait:.0f}s '
-                                       f'({episode.no_slot_attempts} no-slot retries)')
+                        logger.warning(f'group {group.key} dropped: member {episode.episode_id} got no session '
+                                       f'slot in {self.max_no_slot_wait:.0f}s while the environment served '
+                                       f'nothing of this driver for as long ({episode.no_slot_attempts} '
+                                       f'no-slot retries)')
                         self._drop_group(group)
                         break
                     episode.no_slot_retry_at = None
