@@ -3133,13 +3133,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                 '(e.g. --resume_only_model true).')
 
         if self.strategy.optimizer_checkpoint_exists(checkpoint_dir) and optimizer_config.optimizer is not None:
-            # The wrap owns the parameters' FINAL device and dtype: accelerate's prepare places the
-            # module on the accelerator, FSDP2 upcasts trainable params to an fp32 master, DeepSpeed
-            # partitions them. torch casts each restored state tensor to the param it is loaded
-            # against, so restoring BEFORE the wrap pins the moments to the pre-wrap device/dtype and
-            # the first fused AdamW step refuses them ("params, grads, exp_avgs, and exp_avg_sqs must
-            # have same dtype, device, and layout"). Wrap first, then restore against what steps.
-            if not self._model_wrapped:
+            if self.strategy.needs_wrapped_optimizer_state() and not self._model_wrapped:
                 self._lazy_wrap_model()
             optimizer = optimizer_config.optimizer
             save_mapping = self._optimizer_param_name_mapping(adapter_name, optimizer)

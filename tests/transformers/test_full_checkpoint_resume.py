@@ -25,9 +25,6 @@ def test_full_resume_restores_weights_and_optional_training_state(tmp_path, weig
     }))
     wrapper = object.__new__(TransformersModel)
     wrapper.__dict__['model'] = model
-    # _load_optimizer wraps an unwrapped model before restoring state (the wrap owns the final
-    # device/dtype); this bare object stands for an already-placed model.
-    wrapper.__dict__['_model_wrapped'] = True
     wrapper.strategy = NativeFSDPStrategy(device_mesh=None, enable_ep=False)
     wrapper.optimizer_group = {'': SimpleNamespace(optimizer=optimizer, lr_scheduler=None, scaler=None,
                                                    cur_step=0, gradient_accumulation_steps=1)}
