@@ -312,12 +312,11 @@ for epoch in range(3):
 
 <img src="assets/framework.png" style="max-width: 800px; width: 100%;" />
 
-**Twinkle✨** 采用解耦的**客户端-服务端架构**设计，以实现最大的灵活性。客户端提供两种不同的集成路径：
+**客户端与服务端。** Twinkle Client 通过 Gateway 接入兼容 Tinker 的 Twinkle Server。服务端的模型池、采样池和处理器分别负责模型管理、采样和 CPU 侧处理。
 
-* **Twinkle✨ 原生：** 符合服务端接口的 API，实现无缝的端到端集成。
-* **Tinker 兼容：** 完全支持原生 Tinker API，使开发者能够使用 Tinker 客户端来利用 Twinkle✨ 的后端。
+**基础组件。** `twinkle-kit` 提供分布式运行基础设施和多轮交互能力，并提供模型、数据加载、采样、奖励计算等可复用组件。
 
-这种双路径设计确保可以使用 Tinker API 访问 Twinkle✨ 的训练服务，只需简单修改 Tinker 的 base URL。
+**异步强化学习。** Async RL 串联数据加载、采样、多轮轨迹生成、奖励与优势计算、训练和权重同步。采样与训练并行运行，更新后的策略权重通过同步流程传给采样端。
 
 ## 多租户
 

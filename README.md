@@ -323,13 +323,11 @@ for epoch in range(3):
 
 <img src="assets/framework.png" style="max-width: 800px; width: 100%;" />
 
- **Twinkle✨** features a decoupled **Client-Server architecture** designed for maximum flexibility.
- The client-side provides two distinct integration paths:
+**Client and Server.** The Twinkle Client reaches a Tinker-compatible Twinkle Server through the Gateway. On the server side, the model pool, sampler pool, and processors handle model management, sampling, and CPU-side processing respectively.
 
-* **Twinkle✨ Native:** A conforming API that mirrors the server-side interface for seamless end-to-end integration.
-* **Tinker Compatibility:** Full support for the native Tinker API, enabling developers to leverage Twinkle✨’s backend using Tinker client.
+**Building Blocks.** `twinkle-kit` provides the distributed runtime infrastructure and multi-turn interaction capabilities, along with reusable components for models, data loading, sampling, and reward computation.
 
-This dual-path design ensures access to Twinkle✨’s training services using Tinker API, with a simple modification of the Tinker base URL.
+**Asynchronous RL.** Async RL chains together data loading, sampling, multi-turn trajectory generation, reward and advantage computation, training, and weight synchronization. Sampling and training run in parallel, and the updated policy weights are handed to the sampling side through the synchronization pipeline.
 
 ## Multi-Tenancy
 
