@@ -86,7 +86,7 @@ applications:
       device_mesh: {device_type: cuda, dp_size: 1, tp_size: 4, pp_size: 1, cp_size: 1, sequence_parallel: true}
 
   # Resident 35B trainer: attention DP2 × TP2. Experts use EP4 × ETP1.
-  # Keep the Qwen4 Transformers/bridge pair local to this training service.
+  # All three nodes have this environment. Select it for Qwen4 Megatron workers.
   - name: train-qwen4-35b-a3b
     import_path: model
     route_prefix: /api/v1/model/Qwen/Qwen4-35B-A3B

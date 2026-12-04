@@ -50,7 +50,7 @@ git fetch origin server-runtime-deployment:refs/remotes/origin/server-runtime-de
 
 GPU 镜像用阿里云公网 HTTPS PyPI 镜像下载依赖。同一构建机上的 BuildKit 会复用已下载的包和构建出来的 wheel。构建环境需要切换源时，给脚本设置 `PIP_INDEX_URL`。基础镜像中的 Ray 满足 Twinkle 要求时直接复用。三台 GPU 使用同一个镜像，Ray Client 诊断环境使用脚本打印的 Ray 版本。
 
-1. 为同一个应用创建 GPU Runtime 版本，使用脚本打印的镜像。运行命令填 `exec /usr/local/bin/twinkle-runtime spectrum-group`，平台端口填 `9000`，探针填 `/healthz`。只将此探针交给平台。把 Serve `8000`、Ray 和 OTLP 留在授权的内网。
+1. GPU 镜像构建一次。为三实例成组部署创建一个 GPU Runtime，三个实例使用同一个已验收镜像 digest。每台都有 Qwen4 的 Megatron 训练环境和 vLLM 采样插件。运行命令填 `exec /usr/local/bin/twinkle-runtime spectrum-group`，平台端口填 `9000`，探针填 `/healthz`。只将此探针交给平台。把 Serve `8000`、Ray 和 OTLP 留在授权的内网。
 2. 创建一个成组部署，基数选 3，组数填 1。扩展配置开启 `{"cache_volume":{"enabled":true,"scope":"application"}}`。[GPU 私有配置模板](gpu-group.runtime.env.example) 中的变量可以填到部署环境变量，也可以放在应用卷的 `runtime-config/twinkle-gpu.env`。Redis URL 和 Grafana 必须指向同一个 Redis 和 key prefix，Grafana 使用独立的快照只读账户。验双机时同时把基数和 `TWINKLE_EXPECTED_RAY_NODES` 改为 2。
 3. 先核对平台给的 Rank、Ray 的 24 张卡和三个节点的任务落点，再通过 Head 的 `/readyz` 检查业务路由。默认 [4B 验收配置](../server_config_h20_smoke.yaml) 把 Megatron 放 A，在 B 预热一个 vLLM 实例，C 参与 Ray 组网。使用 [3×8 正式模型配置](../server_config_h20_3x8.yaml) 时显式设置 `TWINKLE_SERVER_CONFIG`，单独验收各模型。
 4. 运行客户端训练并对账。训练活跃时查 Grafana 的 **Current trainings**，打开对应 trace 的 `task_queue.execute`，通过 **Allocated GPU utilization** 或 **Allocated GPU memory** 查实际分配的卡。在同一次训练中保存训练和采样 checkpoint，让 B 从共享卷读取采样权重。上传 ModelScope 时只使用获准的私有仓库。

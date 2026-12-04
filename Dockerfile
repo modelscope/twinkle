@@ -26,8 +26,9 @@ RUN --mount=type=cache,id=twinkle-cu130-py312-pip,target=/var/cache/twinkle-pip 
     "ms-swift[megatron] @ https://codeload.github.com/modelscope/ms-swift/tar.gz/e1ac89d24f47cb8fd73a7245dd79df0959aec284" \
     -e . -e ./twinkle_cs/server -e ./twinkle_cs/client
 
-# Only the Qwen4 Megatron ranks need this Transformers/bridge pair. The vLLM
-# workers use the base interpreter. Both paths reuse the image's CUDA stack.
+# Every H20 node runs this image with both Qwen4 training and sampling dependencies.
+# Megatron workers select the environment below. vLLM workers use the base
+# Python environment and the Qwen4 plugin installed below.
 RUN --mount=type=cache,id=twinkle-cu130-py312-pip,target=/var/cache/twinkle-pip \
     python -m venv --system-site-packages /opt/twinkle-qwen4 && \
     /opt/twinkle-qwen4/bin/python -m pip install --index-url "$PIP_INDEX_URL" \
