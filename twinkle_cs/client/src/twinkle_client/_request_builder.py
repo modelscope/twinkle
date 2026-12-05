@@ -80,6 +80,12 @@ def to_wire_inputs(value: Any) -> list[Any]:
         value = to_wire_value(value)
     entries = []
     for entry in _as_batch(value):
+        if isinstance(entry, list):
+            # A packed group: its members take the same per-entry conversion, and the group
+            # stays one item of the batch (see WireInputs). A tuple item is not a group: it
+            # keeps the generic conversion it always had.
+            entries.append(to_wire_inputs(entry))
+            continue
         if not isinstance(entry, Mapping):
             entries.append(to_wire_value(entry))
             continue

@@ -203,18 +203,21 @@ def _register_model_twinkle_routes(app: FastAPI, self_fn: Callable[[], ModelMana
         async def _call(self, body, adapter_name, token):
 
             all_inputs = to_backend_inputs(body.inputs)
-            for inputs in all_inputs:
+            # Packed groups stay whole (they are the unit the backend slices); the per-row
+            # restores below address their members.
+            rows = [row for group in all_inputs for row in (group if isinstance(group, list) else [group])]
+            for inputs in rows:
                 tensorize_flat_lists(inputs)
             kwargs = backend_kwargs(body)
             has_teacher_topk = 'teacher_topk_indices' in kwargs or 'teacher_topk_logprobs' in kwargs
             teacher_logits = kwargs.get('teacher_logits')
             if has_teacher_topk:
-                kwargs.update(await asyncio.to_thread(_restore_teacher_topk, kwargs, all_inputs))
+                kwargs.update(await asyncio.to_thread(_restore_teacher_topk, kwargs, rows))
             elif isinstance(teacher_logits, list):
                 # Restore the dense GKD tensor on CPU before splitting the batch across workers.
                 teacher_logits = await asyncio.to_thread(torch.as_tensor, teacher_logits, dtype=torch.float32,
                                                          device='cpu')
-                if teacher_logits.ndim != 3 or teacher_logits.shape[0] != len(all_inputs) or not teacher_logits.numel():
+                if teacher_logits.ndim != 3 or teacher_logits.shape[0] != len(rows) or not teacher_logits.numel():
                     raise ValueError('teacher_logits must have shape [batch_size, sequence_length, vocab_size] '
                                      'with one row per input and non-empty sequence and vocabulary axes.')
                 kwargs['teacher_logits'] = teacher_logits

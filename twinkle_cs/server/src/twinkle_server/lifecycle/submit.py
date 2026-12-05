@@ -66,7 +66,13 @@ def to_backend_inputs(inputs: Any, *, single: bool = False) -> Any:
             return _as_backend_entry(entries)
         return entries
     if isinstance(entries, list):
-        return [_as_backend_entry(entry) if isinstance(entry, dict) else entry for entry in entries]
+        # A packed group (list[list[...]], see WireInputs) is exported member by member and
+        # stays one item of the batch.
+        return [
+            [_as_backend_entry(member) if isinstance(member, dict) else member for member in entry]
+            if isinstance(entry, list) else _as_backend_entry(entry) if isinstance(entry, dict) else entry
+            for entry in entries
+        ]
     if isinstance(entries, dict):
         return [_as_backend_entry(entries)]
     return entries
@@ -128,7 +134,9 @@ def input_metrics(self: DataParallelDeployment, body: Any, *, data_parallel: boo
     ``input_ids`` is either absent or a list of ints.
     """
     inputs = body.inputs
-    input_tokens = sum(len(getattr(entry, 'input_ids', None) or ()) for entry in inputs)
+    # A packed batch is a list of groups; its tokens are the members'.
+    leaves = [leaf for entry in inputs for leaf in (entry if isinstance(entry, list) else [entry])]
+    input_tokens = sum(len(getattr(entry, 'input_ids', None) or ()) for entry in leaves)
     metrics: dict[str, Any] = {'input_tokens': input_tokens}
     if data_parallel:
         metrics['batch_size'] = len(inputs)
