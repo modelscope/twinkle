@@ -1,0 +1,555 @@
+{
+  "split": "dev",
+  "count": 30,
+  "mean_reward": 0.9475,
+  "pass_rate": 0.466667,
+  "avg_turns": 11.5,
+  "truncated_rate": 0.1,
+  "failure_counts": {
+    "branch_valid": 2,
+    "eligibility_correct": 7,
+    "evidence_complete": 8,
+    "period_correct": 9,
+    "truncated": 3
+  },
+  "episodes": [
+    {
+      "seed": 200000,
+      "target_variable": "af",
+      "task_family": "family_benefit",
+      "score": 1.0,
+      "passed": true,
+      "turns": 6,
+      "truncated": false,
+      "stop_reason": "stop",
+      "failed_checks": [],
+      "reasons": [],
+      "submitted": true
+    },
+    {
+      "seed": 200001,
+      "target_variable": "niveau_de_vie",
+      "task_family": "living_standard",
+      "score": 0.925,
+      "passed": false,
+      "turns": 16,
+      "truncated": false,
+      "stop_reason": "stop",
+      "failed_checks": [
+        "eligibility_correct",
+        "period_correct"
+      ],
+      "reasons": [
+        "period must be 2025",
+        "eligibility is missing or incorrect"
+      ],
+      "submitted": true
+    },
+    {
+      "seed": 200002,
+      "target_variable": "rsa",
+      "task_family": "minimum_income",
+      "score": 1.0,
+      "passed": true,
+      "turns": 10,
+      "truncated": false,
+      "stop_reason": "stop",
+      "failed_checks": [],
+      "reasons": [],
+      "submitted": true
+    },
+    {
+      "seed": 200003,
+      "target_variable": "niveau_de_vie",
+      "task_family": "living_standard",
+      "score": 0.825,
+      "passed": false,
+      "turns": 24,
+      "truncated": true,
+      "stop_reason": "stop",
+      "failed_checks": [
+        "eligibility_correct",
+        "evidence_complete",
+        "period_correct"
+      ],
+      "reasons": [
+        "period must be 2025",
+        "eligibility is missing or incorrect",
+        "evidence does not exactly match accepted facts; missing=['FILER-RESPONSE'], unknown=[]"
+      ],
+      "submitted": true
+    },
+    {
+      "seed": 200004,
+      "target_variable": "aide_logement",
+      "task_family": "housing_benefit",
+      "score": 1.0,
+      "passed": true,
+      "turns": 11,
+      "truncated": false,
+      "stop_reason": "stop",
+      "failed_checks": [],
+      "reasons": [],
+      "submitted": true
+    },
+    {
+      "seed": 200005,
+      "target_variable": "af",
+      "task_family": "family_benefit",
+      "score": 0.8999999999999999,
+      "passed": false,
+      "turns": 8,
+      "truncated": false,
+      "stop_reason": "stop",
+      "failed_checks": [
+        "evidence_complete"
+      ],
+      "reasons": [
+        "evidence does not exactly match accepted facts; missing=['FILER-RESPONSE'], unknown=['DOC-LEASE-2025', 'DOC-PAY-P1-2025', 'DOC-PAY-P2-2025']"
+      ],
+      "submitted": true
+    },
+    {
+      "seed": 200006,
+      "target_variable": "niveau_de_vie",
+      "task_family": "living_standard",
+      "score": 0.925,
+      "passed": false,
+      "turns": 14,
+      "truncated": false,
+      "stop_reason": "stop",
+      "failed_checks": [
+        "eligibility_correct",
+        "period_correct"
+      ],
+      "reasons": [
+        "period must be 2025",
+        "eligibility is missing or incorrect"
+      ],
+      "submitted": true
+    },
+    {
+      "seed": 200007,
+      "target_variable": "niveau_de_vie",
+      "task_family": "living_standard",
+      "score": 0.925,
+      "passed": false,
+      "turns": 24,
+      "truncated": true,
+      "stop_reason": "stop",
+      "failed_checks": [
+        "eligibility_correct",
+        "period_correct"
+      ],
+      "reasons": [
+        "period must be 2025",
+        "eligibility is missing or incorrect"
+      ],
+      "submitted": true
+    },
+    {
+      "seed": 200008,
+      "target_variable": "rsa",
+      "task_family": "minimum_income",
+      "score": 1.0,
+      "passed": true,
+      "turns": 8,
+      "truncated": false,
+      "stop_reason": "stop",
+      "failed_checks": [],
+      "reasons": [],
+      "submitted": true
+    },
+    {
+      "seed": 200009,
+      "target_variable": "aide_logement",
+      "task_family": "housing_benefit",
+      "score": 1.0,
+      "passed": true,
+      "turns": 11,
+      "truncated": false,
+      "stop_reason": "stop",
+      "failed_checks": [],
+      "reasons": [],
+      "submitted": true
+    },
+    {
+      "seed": 200010,
+      "target_variable": "rsa",
+      "task_family": "minimum_income",
+      "score": 1.0,
+      "passed": true,
+      "turns": 7,
+      "truncated": false,
+      "stop_reason": "stop",
+      "failed_checks": [],
+      "reasons": [],
+      "submitted": true
+    },
+    {
+      "seed": 200011,
+      "target_variable": "revenu_disponible",
+      "task_family": "household_income",
+      "score": 0.9249999999999999,
+      "passed": false,
+      "turns": 14,
+      "truncated": false,
+      "stop_reason": "stop",
+      "failed_checks": [
+        "eligibility_correct",
+        "period_correct"
+      ],
+      "reasons": [
+        "period must be 2025",
+        "eligibility is missing or incorrect"
+      ],
+      "submitted": true
+    },
+    {
+      "seed": 200012,
+      "target_variable": "af",
+      "task_family": "family_benefit",
+      "score": 0.8999999999999999,
+      "passed": false,
+      "turns": 10,
+      "truncated": false,
+      "stop_reason": "stop",
+      "failed_checks": [
+        "evidence_complete"
+      ],
+      "reasons": [
+        "evidence does not exactly match accepted facts; missing=[], unknown=['DOC-LEASE-2025', 'DOC-PAY-P1-2025', 'DOC-PAY-P2-2025']"
+      ],
+      "submitted": true
+    },
+    {
+      "seed": 200013,
+      "target_variable": "rsa",
+      "task_family": "minimum_income",
+      "score": 0.9,
+      "passed": false,
+      "turns": 12,
+      "truncated": false,
+      "stop_reason": "stop",
+      "failed_checks": [
+        "evidence_complete"
+      ],
+      "reasons": [
+        "evidence does not exactly match accepted facts; missing=[], unknown=['DOC-LEASE-2025']"
+      ],
+      "submitted": true
+    },
+    {
+      "seed": 200014,
+      "target_variable": "rsa",
+      "task_family": "minimum_income",
+      "score": 1.0,
+      "passed": true,
+      "turns": 10,
+      "truncated": false,
+      "stop_reason": "stop",
+      "failed_checks": [],
+      "reasons": [],
+      "submitted": true
+    },
+    {
+      "seed": 200015,
+      "target_variable": "niveau_de_vie",
+      "task_family": "living_standard",
+      "score": 0.9750000000000001,
+      "passed": false,
+      "turns": 10,
+      "truncated": false,
+      "stop_reason": "stop",
+      "failed_checks": [
+        "period_correct"
+      ],
+      "reasons": [
+        "period must be 2025"
+      ],
+      "submitted": true
+    },
+    {
+      "seed": 200016,
+      "target_variable": "af",
+      "task_family": "family_benefit",
+      "score": 0.9,
+      "passed": false,
+      "turns": 10,
+      "truncated": false,
+      "stop_reason": "stop",
+      "failed_checks": [
+        "evidence_complete"
+      ],
+      "reasons": [
+        "evidence does not exactly match accepted facts; missing=[], unknown=['DOC-LEASE-2025', 'DOC-PAY-P1-2025', 'DOC-PAY-P2-2025']"
+      ],
+      "submitted": true
+    },
+    {
+      "seed": 200017,
+      "target_variable": "niveau_de_vie",
+      "task_family": "living_standard",
+      "score": 0.9750000000000001,
+      "passed": false,
+      "turns": 11,
+      "truncated": false,
+      "stop_reason": "stop",
+      "failed_checks": [
+        "period_correct"
+      ],
+      "reasons": [
+        "period must be 2025"
+      ],
+      "submitted": true
+    },
+    {
+      "seed": 200018,
+      "target_variable": "rsa",
+      "task_family": "minimum_income",
+      "score": 1.0,
+      "passed": true,
+      "turns": 7,
+      "truncated": false,
+      "stop_reason": "stop",
+      "failed_checks": [],
+      "reasons": [],
+      "submitted": true
+    },
+    {
+      "seed": 200019,
+      "target_variable": "aide_logement",
+      "task_family": "housing_benefit",
+      "score": 1.0,
+      "passed": true,
+      "turns": 9,
+      "truncated": false,
+      "stop_reason": "stop",
+      "failed_checks": [],
+      "reasons": [],
+      "submitted": true
+    },
+    {
+      "seed": 200020,
+      "target_variable": "af",
+      "task_family": "family_benefit",
+      "score": 0.9,
+      "passed": false,
+      "turns": 10,
+      "truncated": false,
+      "stop_reason": "stop",
+      "failed_checks": [
+        "evidence_complete"
+      ],
+      "reasons": [
+        "evidence does not exactly match accepted facts; missing=[], unknown=['DOC-LEASE-2025', 'DOC-NOTE', 'DOC-PAY-P1-2025', 'DOC-PAY-P2-2025']"
+      ],
+      "submitted": true
+    },
+    {
+      "seed": 200021,
+      "target_variable": "aide_logement",
+      "task_family": "housing_benefit",
+      "score": 1.0,
+      "passed": true,
+      "turns": 10,
+      "truncated": false,
+      "stop_reason": "stop",
+      "failed_checks": [],
+      "reasons": [],
+      "submitted": true
+    },
+    {
+      "seed": 200022,
+      "target_variable": "niveau_de_vie",
+      "task_family": "living_standard",
+      "score": 0.825,
+      "passed": false,
+      "turns": 14,
+      "truncated": true,
+      "stop_reason": "length",
+      "failed_checks": [
+        "branch_valid",
+        "eligibility_correct",
+        "period_correct"
+      ],
+      "reasons": [
+        "period must be 2025",
+        "eligibility is missing or incorrect",
+        "submission must cite a non-counterfactual branch for this variable, period, value, and accepted-facts digest"
+      ],
+      "submitted": true
+    },
+    {
+      "seed": 200023,
+      "target_variable": "aide_logement",
+      "task_family": "housing_benefit",
+      "score": 0.9,
+      "passed": false,
+      "turns": 10,
+      "truncated": false,
+      "stop_reason": "stop",
+      "failed_checks": [
+        "evidence_complete"
+      ],
+      "reasons": [
+        "evidence does not exactly match accepted facts; missing=[], unknown=['DOC-LEASE-2025']"
+      ],
+      "submitted": true
+    },
+    {
+      "seed": 200024,
+      "target_variable": "rsa",
+      "task_family": "minimum_income",
+      "score": 1.0,
+      "passed": true,
+      "turns": 10,
+      "truncated": false,
+      "stop_reason": "stop",
+      "failed_checks": [],
+      "reasons": [],
+      "submitted": true
+    },
+    {
+      "seed": 200025,
+      "target_variable": "aide_logement",
+      "task_family": "housing_benefit",
+      "score": 1.0,
+      "passed": true,
+      "turns": 12,
+      "truncated": false,
+      "stop_reason": "stop",
+      "failed_checks": [],
+      "reasons": [],
+      "submitted": true
+    },
+    {
+      "seed": 200026,
+      "target_variable": "rsa",
+      "task_family": "minimum_income",
+      "score": 0.7999999999999999,
+      "passed": false,
+      "turns": 13,
+      "truncated": false,
+      "stop_reason": "stop",
+      "failed_checks": [
+        "branch_valid",
+        "evidence_complete"
+      ],
+      "reasons": [
+        "evidence does not exactly match accepted facts; missing=[], unknown=['DOC-NOTE']",
+        "submission must cite a non-counterfactual branch for this variable, period, value, and accepted-facts digest"
+      ],
+      "submitted": true
+    },
+    {
+      "seed": 200027,
+      "target_variable": "aide_logement",
+      "task_family": "housing_benefit",
+      "score": 1.0,
+      "passed": true,
+      "turns": 9,
+      "truncated": false,
+      "stop_reason": "stop",
+      "failed_checks": [],
+      "reasons": [],
+      "submitted": true
+    },
+    {
+      "seed": 200028,
+      "target_variable": "aide_logement",
+      "task_family": "housing_benefit",
+      "score": 1.0,
+      "passed": true,
+      "turns": 14,
+      "truncated": false,
+      "stop_reason": "stop",
+      "failed_checks": [],
+      "reasons": [],
+      "submitted": true
+    },
+    {
+      "seed": 200029,
+      "target_variable": "revenu_disponible",
+      "task_family": "household_income",
+      "score": 0.9249999999999999,
+      "passed": false,
+      "turns": 11,
+      "truncated": false,
+      "stop_reason": "stop",
+      "failed_checks": [
+        "eligibility_correct",
+        "period_correct"
+      ],
+      "reasons": [
+        "period must be 2025",
+        "eligibility is missing or incorrect"
+      ],
+      "submitted": true
+    }
+  ],
+  "scores": [
+    1.0,
+    0.925,
+    1.0,
+    0.825,
+    1.0,
+    0.8999999999999999,
+    0.925,
+    0.925,
+    1.0,
+    1.0,
+    1.0,
+    0.9249999999999999,
+    0.8999999999999999,
+    0.9,
+    1.0,
+    0.9750000000000001,
+    0.9,
+    0.9750000000000001,
+    1.0,
+    1.0,
+    0.9,
+    1.0,
+    0.825,
+    0.9,
+    1.0,
+    1.0,
+    0.7999999999999999,
+    1.0,
+    1.0,
+    0.9249999999999999
+  ],
+  "seeds": [
+    200000,
+    200001,
+    200002,
+    200003,
+    200004,
+    200005,
+    200006,
+    200007,
+    200008,
+    200009,
+    200010,
+    200011,
+    200012,
+    200013,
+    200014,
+    200015,
+    200016,
+    200017,
+    200018,
+    200019,
+    200020,
+    200021,
+    200022,
+    200023,
+    200024,
+    200025,
+    200026,
+    200027,
+    200028,
+    200029
+  ]
+}
