@@ -19,6 +19,7 @@ import functools
 import glob
 import json
 import os
+import weakref
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Set, Tuple
 
@@ -303,6 +304,137 @@ def is_fp8_weight(name: str, model, drafter=None) -> bool:
     return False
 
 
+_OWNER_MAPPERS: 'weakref.WeakKeyDictionary' = weakref.WeakKeyDictionary()
+
+
+def _owner_mappers(owner) -> List[Any]:
+    """The ``hf_to_vllm_mapper``s reachable from ``owner``, its own first.
+
+    The top-level engine class does not always carry the stacked mapper itself:
+    Qwen3_5MTP keeps it on the nested ``Qwen3_5MultiTokenPredictor`` (``.model``),
+    and the Qwen3.5 VL target's own mapper only rewrites prefixes while the stacked
+    ``.in_proj_qkv -> (0, 1, 2)`` entries live on the nested ``Qwen3_5Model``. A
+    lookup limited to the owner's own attribute misses exactly that metadata, so
+    the module tree is scanned too. The tree is static once the engine is built,
+    so the scan is cached per owner (weakly, to keep teardown free).
+    """
+    try:
+        cached = _OWNER_MAPPERS.get(owner)
+    except TypeError:  # unhashable owner: scan without caching
+        cached = None
+    if cached is not None:
+        return cached
+    mappers: List[Any] = []
+    queue = [owner]
+    seen: Set[int] = set()
+    while queue:
+        cur = queue.pop(0)
+        if id(cur) in seen:
+            continue
+        seen.add(id(cur))
+        mapper = getattr(cur, 'hf_to_vllm_mapper', None)
+        if mapper is not None and not any(mapper is m for m in mappers):
+            mappers.append(mapper)
+        # ``_modules`` through getattr: nn.Module raises AttributeError for a
+        # partially-initialized module (no ``__init__``), and a CUDAGraphWrapper
+        # forwards the lookup to the wrapped model, so both are handled here.
+        children = getattr(cur, '_modules', None)
+        if isinstance(children, dict):
+            queue.extend(children.values())
+    try:
+        _OWNER_MAPPERS[owner] = mappers
+    except TypeError:
+        pass
+    return mappers
+
+
+def _resolve_shard_id(name: str, model, drafter):
+    """The fused-shard id the engine assigns to an HF weight name, or ``None``.
+
+    ``None`` means the name is not a packed component (a plain linear, or a weight
+    already fused on disk), so the caller keeps the module's full logical widths.
+    The model's own ``hf_to_vllm_mapper`` is authoritative (it carries the stacked
+    shard metadata, e.g. Qwen3.5 ``.in_proj_qkv -> (0, 1, 2)``); the reverse
+    ``packed_modules_mapping`` position is the fallback for mappers that fuse by
+    name only (``q_proj -> qkv_proj`` slot 0).
+    """
+    from vllm.model_executor.models.utils import WeightsMapper
+
+    # ``_map_name_with_shard`` is a private vLLM API. Should a vLLM upgrade rename it, every
+    # mapper below would be skipped and the lookup would silently fall back to the packed
+    # mapping, which carries no stacked-shard metadata: refuse instead.
+    if not hasattr(WeightsMapper, '_map_name_with_shard'):
+        import vllm
+
+        raise RuntimeError(
+            f"vLLM {getattr(vllm, '__version__', '?')} WeightsMapper no longer has "
+            "'_map_name_with_shard'; the per-tensor FP8 weight sync cannot resolve the shard of a "
+            'fused weight. Update the shard lookup in quant_sync/manager.py to the new vLLM API.')
+
+    for owner in (model, drafter):
+        if owner is None:
+            continue
+        for mapper in _owner_mappers(owner):
+            map_with_shard = getattr(mapper, '_map_name_with_shard', None)
+            if map_with_shard is None:
+                continue
+            result = map_with_shard(name)
+            if result is not None and result[1] is not None:
+                return result[1]
+
+    # The packed components are module names, not the trailing parameter leaf:
+    # '...in_proj_qkv.weight' packs under 'in_proj_qkv', so strip '.weight' first.
+    stem = name[:-len('.weight')] if name.endswith('.weight') else name
+    leaf = stem.rsplit('.', 1)[-1]
+    for owner in (model, drafter):
+        if owner is None:
+            continue
+        mapping = getattr(owner, 'packed_modules_mapping', None) or {}
+        for components in mapping.values():
+            if leaf in components:
+                return components.index(leaf)
+    return None
+
+
+def _per_tensor_shard_widths(name: str, module, model, drafter, rows: Optional[int] = None) -> List[int]:
+    """The logical widths that tile the rows of the weight actually being synced.
+
+    ``_walk_to_module`` resolves a packed component (``in_proj_qkv``) onto its FUSED
+    module (``in_proj_qkvz``), whose ``logical_widths`` cover the whole pack. The
+    outgoing tensor is only the component's shard, so passing the full widths fails
+    the kernel's tiling guard. Resolve the shard's width subset here.
+
+    A partial shard spanning several logical matrices (a tuple shard such as
+    ``(0, 1, 2)``) is collapsed to ONE per-tensor band over its own rows: vLLM's
+    per-tensor loader fills every slot of a multi-index shard with a single scalar
+    scale (``PerTensorScaleParameter._load_into_shard_id`` asserts one element), so a
+    multi-element scale vector for such a shard cannot be loaded. This stays within
+    the per-tensor scheme -- the engine itself requantizes the fused layer to a single
+    max scale in ``process_weights_after_loading``.
+    """
+    logical_widths = list(module.logical_widths)
+    shard_id = _resolve_shard_id(name, model, drafter)
+    if shard_id is None:
+        return logical_widths
+    if isinstance(shard_id, str):
+        shard_id = {'q': 0, 'k': 1, 'v': 2}.get(shard_id, shard_id)
+    if isinstance(shard_id, tuple):
+        indices = list(shard_id)
+    elif isinstance(shard_id, int):
+        indices = [shard_id]
+    else:
+        return logical_widths
+    widths = [logical_widths[i] for i in indices]
+    if len(widths) > 1:
+        widths = [sum(widths)]
+    if rows is not None and sum(widths) != rows and sum(logical_widths) == rows:
+        # The outgoing tensor already spans the whole pack: a fused-on-disk name can
+        # still substring-match a stacked entry ('.in_proj_qkv' inside '.in_proj_qkvz'),
+        # and shrinking a full-pack tensor would break the kernel's tiling guard.
+        return logical_widths
+    return widths
+
+
 def _engine_weight_block_size(quant_config) -> Optional[Tuple[int, int]]:
     """The block layout the ENGINE built its FP8 layers with; ``None`` means per-tensor scales.
 
@@ -494,6 +626,20 @@ def _quant_deepseek_v4_weights(weights: Iterable[Tuple[str, torch.Tensor]],
                          'engine.')
 
 
+def _is_online_quant_method(module) -> bool:
+    """Whether the owning layer quantizes itself in ``process_weights_after_loading``.
+
+    vLLM's online quant methods (``uses_meta_device``, e.g. the 0.27
+    ``Fp8PerTensorOnlineLinearMethod``) load a checkpoint-dtype weight and derive the
+    FP8 weight AND its scale from that buffer at post-load time, ignoring any scale a
+    reload streams in. Pre-quantizing such a layer on the sender side would land raw
+    FP8 codes in the staged checkpoint-dtype buffer, which the hook would then
+    quantize a second time as if they were weights -- silently wrong values.
+    """
+    quant_method = getattr(module, 'quant_method', None)
+    return bool(getattr(quant_method, 'uses_meta_device', False))
+
+
 def quant_weights(weights: Iterable[Tuple[str, torch.Tensor]],
                   model,
                   quant_config,
@@ -521,16 +667,26 @@ def quant_weights(weights: Iterable[Tuple[str, torch.Tensor]],
             yield (name, weight)
             continue
 
+        module = _owning_module(name, model, drafter)
+        if _is_online_quant_method(module):
+            # Online-quantized engine layer: stream the checkpoint-dtype weight into the
+            # staged buffer and let the engine's own post-load hook quantize it (single
+            # scale over the whole fused layer, exactly as at initial load). No sibling
+            # scale is emitted -- the hook recomputes it and would ignore a loaded one.
+            yield (name, weight.to(dtype))
+            del weight
+            continue
+
         if weight_block_size is None:
             # A per-tensor engine: ``<name>_scale`` holds one scale per logical matrix of the layer
             # (three for a fused qkv), exactly the vector its ``PerTensorScaleParameter`` loads.
-            module = _owning_module(name, model, drafter)
             if not name.endswith('weight') or getattr(module, 'logical_widths', None) is None:
                 raise RuntimeError(
                     f'Per-tensor FP8 weight sync is implemented for dense linear layers only; {name!r} '
                     'belongs to {kind}. Use a block-quantized FP8 engine (weight_block_size) for it.'
                     .format(kind='a fused MoE layer' if module is not None else 'no resolvable layer'))
-            param_lp, param_scale = scaled_fp8_per_tensor(weight.to(dtype), module.logical_widths)
+            widths = _per_tensor_shard_widths(name, module, model, drafter, rows=weight.shape[0])
+            param_lp, param_scale = scaled_fp8_per_tensor(weight.to(dtype), widths)
             yield (name, param_lp)
             yield (name + '_scale', param_scale)
             del weight, param_lp, param_scale
