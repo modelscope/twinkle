@@ -252,6 +252,10 @@ class StreamingDriver:
     NO_SLOT_BASE_DELAY = 0.5
     NO_SLOT_MAX_DELAY = 15.0
     NO_SLOT_JITTER = 0.5
+    #: Seconds a delivery waits for its batch without filling up before the driver reports where the
+    #: rows are. A resume replays exactly ``batch_size`` rows and a short rollout stream can leave a
+    #: delivery a few rows short forever; without the report the run only looks slow.
+    STALL_REPORT_INTERVAL = 300.0
 
     def __init__(self,
                  dataloader: Any,
@@ -538,6 +542,8 @@ class StreamingDriver:
 
     def _wait_for_batch(self) -> bool:
         """Wait under the condition lock, rechecking staleness before delivery."""
+        wait_started = time.monotonic()
+        last_report = wait_started
         while not self._closed:
             if self._error is not None:
                 raise self._error
@@ -547,8 +553,15 @@ class StreamingDriver:
             if self._ready_rows >= self.batch_size:
                 return True
             if self._exhausted and self._inflight == 0 and not self._groups:
+                logger.warning(f'stream ended with {self._ready_rows} ready rows, below the batch size '
+                               f'{self.batch_size}; they are not delivered. {self._progress_snapshot(slots=True)}')
                 return False
             self._lock.wait(0.5)
+            now = time.monotonic()
+            if now - last_report >= self.STALL_REPORT_INTERVAL:
+                last_report = now
+                logger.warning(f'delivery has waited {now - wait_started:.0f}s for its batch: '
+                               f'{self._progress_snapshot(slots=True)}')
         return False
 
     def _score_update(self, episode: _Episode) -> Dict[str, Any]:
@@ -616,12 +629,29 @@ class StreamingDriver:
             self._stale_groups.append(group)
         self._ready = kept
 
+    def _progress_snapshot(self, slots: bool = False) -> Dict[str, Any]:
+        """Where the rows of the pending delivery are (under the lock).
+
+        ``slots`` walks every open group's episodes to count the ones waiting for a sampler slot.
+        That is O(open groups), so only the stall reports ask for it; ``stats()`` keeps its O(1)
+        shape because the driver polls it every step.
+        """
+        snapshot = dict(
+            self._counters, version=self._version, handed=self._handed, inflight=self._inflight, live=self._live,
+            open_groups=len(self._groups), ready_rows=self._ready_rows,
+            served_ago=(None if self._env_served_at is None else round(time.monotonic() - self._env_served_at, 1)),
+            train_idle_ratio=self._idle_ratio)
+        if slots:
+            snapshot['waiting_slot'] = sum(1 for group in self._groups.values()
+                                           for episode in group.members + group.baselines
+                                           if episode.no_slot_retry_at is not None)
+        return snapshot
+
     @remote_function(execute='first', collect='first', lazy_collect=False)
     def stats(self) -> Dict[str, Any]:
         """Counters of the run so far (small; for logging)."""
         with self._lock:
-            return dict(self._counters, version=self._version, handed=self._handed, inflight=self._inflight,
-                        live=self._live, ready_rows=self._ready_rows, train_idle_ratio=self._idle_ratio)
+            return self._progress_snapshot()
 
     @remote_function(execute='first', collect='first', lazy_collect=False)
     def state_dict(self, trained_rows: int = 0) -> Dict[str, Any]:
@@ -1446,6 +1476,8 @@ class StreamingDriver:
         if self._groups.pop(group.key, None) is None:
             return
         self._counters['dropped_group'] += 1
+        # Not logged per group: a run that drops many groups would flood the log with identical
+        # lines. ``dropped_group`` rides every snapshot instead (stats() and the stall reports).
         for episode in group.members + group.baselines:
             if episode.lost:
                 continue
