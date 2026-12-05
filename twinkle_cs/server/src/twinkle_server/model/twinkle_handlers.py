@@ -32,7 +32,7 @@ from twinkle_server.model.data_plane_inputs import (data_plane_request_shape, me
                                                     resolve_data_plane_model_inputs, select_output_rows)
 from twinkle_server.validation import BackendCapability, assert_sampler_weights_supported
 from twinkle.utils.logger import get_logger
-from .checkpoint import restore_checkpoint_weights, save_checkpoint_weights
+from .checkpoint import resolve_checkpoint_load_path, restore_checkpoint_weights, save_checkpoint_weights, training_snapshot_ready
 
 logger = get_logger()
 
@@ -203,18 +203,21 @@ def _register_model_twinkle_routes(app: FastAPI, self_fn: Callable[[], ModelMana
         async def _call(self, body, adapter_name, token):
 
             all_inputs = to_backend_inputs(body.inputs)
-            for inputs in all_inputs:
+            # Packed groups stay whole (they are the unit the backend slices); the per-row
+            # restores below address their members.
+            rows = [row for group in all_inputs for row in (group if isinstance(group, list) else [group])]
+            for inputs in rows:
                 tensorize_flat_lists(inputs)
             kwargs = backend_kwargs(body)
             has_teacher_topk = 'teacher_topk_indices' in kwargs or 'teacher_topk_logprobs' in kwargs
             teacher_logits = kwargs.get('teacher_logits')
             if has_teacher_topk:
-                kwargs.update(await asyncio.to_thread(_restore_teacher_topk, kwargs, all_inputs))
+                kwargs.update(await asyncio.to_thread(_restore_teacher_topk, kwargs, rows))
             elif isinstance(teacher_logits, list):
                 # Restore the dense GKD tensor on CPU before splitting the batch across workers.
                 teacher_logits = await asyncio.to_thread(torch.as_tensor, teacher_logits, dtype=torch.float32,
                                                          device='cpu')
-                if teacher_logits.ndim != 3 or teacher_logits.shape[0] != len(all_inputs) or not teacher_logits.numel():
+                if teacher_logits.ndim != 3 or teacher_logits.shape[0] != len(rows) or not teacher_logits.numel():
                     raise ValueError('teacher_logits must have shape [batch_size, sequence_length, vocab_size] '
                                      'with one row per input and non-empty sequence and vocabulary axes.')
                 kwargs['teacher_logits'] = teacher_logits
@@ -576,8 +579,11 @@ def _register_model_twinkle_routes(app: FastAPI, self_fn: Callable[[], ModelMana
                 adapter_name=self.resolve_model_adapter_name(adapter_name),
                 save_optimizer=body.save_optimizer,
                 **backend_kwargs(body))
-            save_checkpoint = checkpoint_manager.save_sampler if body.is_sampler else checkpoint_manager.save_training
-            twinkle_path, checkpoint_dir = await save_checkpoint(adapter_name, body.name, save_weights)
+            if body.is_sampler:
+                twinkle_path, checkpoint_dir = await checkpoint_manager.save_sampler(adapter_name, body.name, save_weights)
+            else:
+                twinkle_path, checkpoint_dir = await checkpoint_manager.save_training(
+                    adapter_name, body.name, save_weights, snapshot_ready=training_snapshot_ready(self, body.save_optimizer))
             return {'twinkle_path': twinkle_path, 'checkpoint_dir': checkpoint_dir}
 
         if body.is_sampler:
@@ -591,7 +597,7 @@ def _register_model_twinkle_routes(app: FastAPI, self_fn: Callable[[], ModelMana
 
         async def _call(self, body, adapter_name, token):
             checkpoint_manager = create_checkpoint_manager(token)
-            resolved = checkpoint_manager.resolve_load_path(body.name)
+            resolved = await resolve_checkpoint_load_path(checkpoint_manager, body.name)
             model_adapter = self.resolve_model_adapter_name(adapter_name)
             await restore_checkpoint_weights(
                 self, 'load', managed_directory=resolved.managed_directory, name=resolved.checkpoint_name,
@@ -608,10 +614,10 @@ def _register_model_twinkle_routes(app: FastAPI, self_fn: Callable[[], ModelMana
 
         async def _call(self, body, adapter_name, token):
             checkpoint_manager = create_checkpoint_manager(token)
-            resolved = checkpoint_manager.resolve_load_path(body.name)
+            resolved = await resolve_checkpoint_load_path(checkpoint_manager, body.name)
             model_adapter = self.resolve_model_adapter_name(adapter_name)
             checkpoint_dir = resolved.managed_directory or resolved.checkpoint_name
-            if resolved.managed_directory is None and not os.path.isdir(checkpoint_dir):
+            if resolved.managed_directory is None and not await asyncio.to_thread(os.path.isdir, checkpoint_dir):
                 # A Hub repo id: the network I/O of its download stays off the event loop.
                 checkpoint_dir = await asyncio.to_thread(HubOperation.download_model, checkpoint_dir, token=token)
             ret = await restore_checkpoint_weights(

@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import importlib
 
+import ray
 from fastapi import FastAPI, Request
 from typing import Any
 
@@ -330,6 +331,7 @@ class ModelManagement(TrainingRuntime, TaskQueueMixin):
         self.device_group = DeviceGroup(**device_group)
         self.training_context = TrainingRuntimeContext.model_validate(kwargs.pop('training_context'))
         allocation_node = kwargs.pop('allocation_node', None)
+        allocation_node_id = kwargs.pop('allocation_node_id', None)
         allocation_devices = kwargs.pop('allocation_devices')
         await self.initialize_training_runtime(self.training_context, kwargs.pop('placement_group'), allocation_devices)
         self.device_mesh = init_twinkle_runtime(
@@ -346,6 +348,8 @@ class ModelManagement(TrainingRuntime, TaskQueueMixin):
         # constructor never receives it; re-injected into ctor_kwargs so the
         # backend builder can pick the full vs LoRA wrapper class.
         self.train_mode = kwargs.pop('train_mode', 'lora')
+        self.node_local_checkpoints = (allocation_node_id is not None and self.backend == 'megatron' and self.train_mode == 'lora'
+                                       and allocation_node_id == ray.get_runtime_context().get_node_id())
         self._startup_template = kwargs.pop('template', None)
         # ``model_loader`` arrives as an import spec (plain data across the Ray boundary); resolve it to
         # the loader object here, in the replica, right before construction. ``None`` (unset, or no

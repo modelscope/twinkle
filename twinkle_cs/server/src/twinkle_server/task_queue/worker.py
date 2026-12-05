@@ -136,6 +136,7 @@ class ComputeWorker:
         # only keeps weak ones.
         self._detached_tasks: dict[asyncio.Task, QueuedTask] = {}
         self._detached_reserved = 0
+        self._checkpoints: dict[str, asyncio.Task] = {}
 
     def ensure_accepting(self) -> None:
         if self._stopping:
@@ -165,7 +166,10 @@ class ComputeWorker:
         detached = list(self._detached_tasks.items())
         for running, _ in detached:
             running.cancel()
-        await asyncio.gather(*(running for running, _ in detached), return_exceptions=True)
+        checkpoints = list(self._checkpoints.values())
+        for running in checkpoints:
+            running.cancel()
+        await asyncio.gather(*checkpoints, *(running for running, _ in detached), return_exceptions=True)
         for running, task in detached:
             if (task.submission_fingerprint is None and running.cancelled()
                     and not await self._is_record_terminal(task.request_id)):
@@ -632,10 +636,11 @@ class ComputeWorker:
 
     async def _try_run_one(self) -> bool:
         """Take one task from the first nonempty queue and rotate any remaining work."""
-        if not self.task_queues:
+        queue_key = next((key for key in self.task_queues if key not in self._checkpoints), None)
+        if queue_key is None:
             return False
 
-        queue_key, queue = self.task_queues.popitem(last=False)
+        queue = self.task_queues.pop(queue_key)
         task = queue.popleft()
         if queue:
             self.task_queues[queue_key] = queue
@@ -648,9 +653,31 @@ class ComputeWorker:
             await self._fail_timed_out_task(task, queue_wait)
             return True
 
-        checkpoint = CheckpointExecution() if task.checkpoint_kind is not None else None
-        await self._process_task(task, queue_wait, checkpoint)
+        if task.checkpoint_kind is not None:
+            await self._run_checkpoint(queue_key, task, queue_wait)
+        else:
+            await self._process_task(task, queue_wait)
         return True
+
+    async def _run_checkpoint(self, queue_key: str, task: QueuedTask, queue_wait: float) -> None:
+        checkpoint = CheckpointExecution()
+        running = asyncio.create_task(self._process_task(task, queue_wait, checkpoint))
+        self._checkpoints[queue_key] = running
+
+        def finished(job: asyncio.Task) -> None:
+            del self._checkpoints[queue_key]
+            self.notify_new_task()
+            if not job.cancelled() and (error := job.exception()) is not None:
+                logger.error('Checkpoint task failed outside execution handling', exc_info=error)
+
+        running.add_done_callback(finished)
+        io_started = asyncio.create_task(checkpoint.io_started.wait())
+        try:
+            # The adapter keeps its place until completion. Other adapters can run
+            # while the checkpoint uses shared storage, before or after GPU work.
+            await asyncio.wait((running, io_started), return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            io_started.cancel()
 
     async def _is_record_terminal(self, request_id: str) -> bool:
         """True if the future record already holds a Terminal_State."""

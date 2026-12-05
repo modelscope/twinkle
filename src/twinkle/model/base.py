@@ -693,6 +693,31 @@ class TrainableModel(ABC):
         ...
 
     @staticmethod
+    def _detach_outputs(outputs):
+        """Strip the autograd history off the tensors a call returns to its caller.
+
+        Under a DeepSpeed engine the forward's output tensors carry the engine's backward hook
+        state, which holds the engine and its ProcessGroup; pickling such a tensor for the return
+        trip of a remote call fails on the ProcessGroup. The backward has already run when this is
+        called, so nothing reads the graph afterwards. Containers are walked too: a channel's stats
+        ride the return as ``channel_loss[channel]`` tensors rather than as top-level values, and a
+        per-microbatch payload may be a list.
+
+        A backend that already detaches at its loss-function boundary (Megatron does) needs this
+        only for the entries that boundary misses.
+        """
+        import torch
+
+        if isinstance(outputs, torch.Tensor):
+            return outputs.detach()
+        if isinstance(outputs, dict):
+            return {key: TrainableModel._detach_outputs(value) for key, value in outputs.items()}
+        if isinstance(outputs, (list, tuple)):
+            detached = [TrainableModel._detach_outputs(value) for value in outputs]
+            return tuple(detached) if isinstance(outputs, tuple) else detached
+        return outputs
+
+    @staticmethod
     def _not_encoded(inputs):
         """True when ``inputs`` has not been run through the input processor yet.
 

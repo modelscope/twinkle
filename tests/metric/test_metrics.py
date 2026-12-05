@@ -524,6 +524,42 @@ class TestCompletionRewardMetric:
         m.accumulate(rewards={'accuracy': [0.0]})
         assert m.calculate()['train/accuracy_reward'] == 0.5
 
+    def test_nan_rows_are_excluded_from_mean_and_std_not_crashing(self):
+        # V-S11-RFT-NAN-CHANNEL-STD: the math_verify hard timeout leaves a row NaN (no signal).
+        # statistics.stdev on a NaN-bearing list raises AttributeError ('float' object has no
+        # attribute 'numerator') because its exact-fraction sum falls back to float. The guard
+        # follows the scorer's own metric_payload contract: exclude NaN, report the count.
+        m = _no_dist_metric(CompletionRewardMetric)
+        m.accumulate(rewards={'accuracy': [1.0, 0.0, float('nan')]}, completion_lengths=[10, 20, 30])
+        result = m.calculate()
+        assert result['train/accuracy_reward'] == pytest.approx(0.5)
+        assert result['train/accuracy_reward_std'] == pytest.approx(0.7071067811865476)
+        assert result['train/accuracy_reward_unscored'] == 1
+        assert result['train/completion_length'] == pytest.approx(20.0)
+
+    def test_all_nan_channel_reports_no_signal_without_crashing(self):
+        m = _no_dist_metric(CompletionRewardMetric)
+        m.accumulate(rewards={'accuracy': [float('nan'), float('nan')]})
+        result = m.calculate()
+        assert result['train/accuracy_reward'] == -1.0  # the existing empty-channel sentinel
+        assert result['train/accuracy_reward_std'] == 0.0
+        assert result['train/accuracy_reward_unscored'] == 2
+
+    def test_single_scored_row_plus_nan_has_zero_std(self):
+        m = _no_dist_metric(CompletionRewardMetric)
+        m.accumulate(rewards={'accuracy': [1.0, float('nan')]})
+        result = m.calculate()
+        assert result['train/accuracy_reward'] == 1.0
+        assert result['train/accuracy_reward_std'] == 0.0
+        assert result['train/accuracy_reward_unscored'] == 1
+
+    def test_finite_channels_report_no_unscored_key(self):
+        m = _no_dist_metric(CompletionRewardMetric)
+        m.accumulate(rewards={'format': [1.0, 0.5, 0.0]})
+        result = m.calculate()
+        assert 'train/format_reward_unscored' not in result
+        assert result['train/format_reward_std'] == pytest.approx(0.5)
+
 
 # ---------------------------------------------------------------------------
 # DPOMetric

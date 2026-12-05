@@ -179,7 +179,13 @@ class WireTrajectory(_WireConversation):
 # instead of being silently accepted and blowing up inside the backend. Order is
 # encoded-first, matching ``is_encoded``: a trajectory has neither encoded key, so it
 # cannot satisfy ``WireInputFeature``'s validator.
-WireInputs = Union[list[WireInputFeature], list[WireTrajectory]]
+#
+# A packed batch is a list of GROUPS (list[list[WireInputFeature]]), the in-process shape the
+# packing datasets yield: the members of one group share a row and must reach the backend
+# together, so the group -- not its member -- is the unit the backend slices across data ranks.
+# Only ENCODED rows travel in groups: a packer encodes every member before it groups them, so a
+# raw conversation is never one of a group's members.
+WireInputs = Union[list[WireInputFeature], list[WireTrajectory], list[list[WireInputFeature]]]
 
 
 def _as_batch(value: Any) -> Any:
@@ -241,4 +247,7 @@ def export(entry: WireInputFeature | WireTrajectory) -> dict[str, Any]:
 
 def export_batch(entries: list[Any]) -> list[dict[str, Any]]:
     """Export a validated batch, leaving already-plain entries untouched."""
-    return [export(entry) if isinstance(entry, DataModel) else entry for entry in entries]
+    return [
+        export_batch(entry) if isinstance(entry, list) else export(entry) if isinstance(entry, DataModel) else entry
+        for entry in entries
+    ]

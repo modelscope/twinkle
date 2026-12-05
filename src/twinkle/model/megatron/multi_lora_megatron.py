@@ -162,6 +162,9 @@ class MultiLoraMegatronModel(MegatronModel):
             **kwargs)
         self.model: List[nn.Module] = self.strategy.create_megatron_model(load_weights)
         MegatronPeft().__call__()
+        from twinkle.patch.megatron_clip_chunk import patch_megatron_clip_chunk
+
+        patch_megatron_clip_chunk()
         self.multi_adapter = MultiLora(max_loras=max_loras, max_r=max_r, max_length=max_length)
         self.model = self.multi_adapter.patch(self.model, target_modules=target_modules)
         # Head slots -- the head-side mirror of the LoRA slot pre-allocation above: one slot

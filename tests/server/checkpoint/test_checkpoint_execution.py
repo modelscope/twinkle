@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 from twinkle_server.checkpoint import create_checkpoint_manager
 from twinkle_server.config.task_queue import TaskQueueConfig
-from twinkle_server.model.checkpoint import restore_checkpoint_weights, save_checkpoint_weights
+from twinkle_server.model.checkpoint import restore_checkpoint_weights, save_checkpoint_weights, training_snapshot_ready
 from twinkle_server.task_queue.backend_gate import BackendGate
 from twinkle_server.task_queue.types import CheckpointExecution, checkpoint_execution
 
@@ -96,6 +96,129 @@ async def test_direct_save_serializes_peer_training_and_publishes_only_on_succes
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('fail_publish', [False, True])
+async def test_save_releases_peer_compute_while_publishing(tmp_path, monkeypatch, fail_publish):
+    monkeypatch.setattr('twinkle_server.checkpoint.training_run_manager.TWINKLE_DEFAULT_SAVE_DIR', str(tmp_path))
+    manager = create_checkpoint_manager('one-token')
+    manager.training_run_manager._write_info('training-a', {'base_model': 'test-model'})
+    queue = _DummyQueue()
+    queue.enable_compute_worker()
+    gate = BackendGate(enable_admission_gate=True)
+    loop = asyncio.get_running_loop()
+    copying, resume_copy = asyncio.Event(), threading.Event()
+    same_training = asyncio.Event()
+    publish = manager._publish_training_snapshot
+
+    def slow_publish(model_id, name, snapshot):
+        assert not snapshot.is_relative_to(tmp_path)
+        loop.call_soon_threadsafe(copying.set)
+        assert resume_copy.wait(5)
+        if fail_publish:
+            raise OSError('storage unavailable')
+        return publish(model_id, name, snapshot)
+
+    monkeypatch.setattr(manager, '_publish_training_snapshot', slow_publish)
+
+    def write(_operation, *, name, output_dir):
+        path = Path(output_dir, name)
+        path.mkdir()
+        (path / 'weights').write_text('complete')
+        return str(path)
+
+    service = SimpleNamespace(node_local_checkpoints=True, call_backend=gate.call,
+                              model=SimpleNamespace(checkpoint_io=write))
+
+    async def save():
+        uri, _ = await manager.save_training('training-a', 'step', partial(save_checkpoint_weights, service),
+                                             snapshot_ready=training_snapshot_ready(service, True))
+        return uri
+
+    async def train_peer():
+        return await gate.call(lambda: 'peer advanced')
+
+    async def train_same():
+        same_training.set()
+
+    try:
+        saving = await queue.schedule_task(save, model_id='training-a', checkpoint_kind='save')
+        await asyncio.wait_for(copying.wait(), 4)
+        later = await queue.schedule_task(train_same, model_id='training-a')
+        peer = await queue.schedule_task(train_peer, model_id='training-b')
+        assert (await _terminal(queue, peer['request_id']))['result'] == 'peer advanced'
+        assert not same_training.is_set()
+        assert not manager.get_ckpt_dir('training-a', 'weights/step').exists()
+        assert (await queue.state.get_future(saving['request_id']))['status'] == 'running'
+        resume_copy.set()
+        final = await _terminal(queue, saving['request_id'])
+        await _terminal(queue, later['request_id'])
+        assert same_training.is_set()
+        assert final['status'] == ('failed' if fail_publish else 'completed')
+        assert manager.get_ckpt_dir('training-a', 'weights/step').exists() != fail_publish
+    finally:
+        resume_copy.set()
+        await queue._compute_worker.stop()
+        gate.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('fail_read', [False, True])
+async def test_restore_reads_checkpoint_while_peer_advances(tmp_path, monkeypatch, fail_read):
+    import shutil
+
+    source = tmp_path / 'step'
+    source.mkdir()
+    (source / 'weights').write_text('committed')
+    queue = _DummyQueue()
+    queue.enable_compute_worker()
+    gate = BackendGate(enable_admission_gate=True)
+    loop = asyncio.get_running_loop()
+    reading, finish_read = asyncio.Event(), threading.Event()
+    copy_tree = shutil.copytree
+    operations = []
+
+    def slow_copy(checkpoint, local, *args, **kwargs):
+        assert checkpoint == source
+        loop.call_soon_threadsafe(reading.set)
+        assert finish_read.wait(5)
+        if fail_read:
+            raise OSError('injected NAS read failure')
+        return copy_tree(checkpoint, local, *args, **kwargs)
+
+    def apply(operation, local):
+        assert operation == 'resume_from_checkpoint'
+        assert not Path(local).is_relative_to(tmp_path)
+        assert (Path(local) / 'weights').read_text() == 'committed'
+        operations.append('apply')
+
+    monkeypatch.setattr(shutil, 'copytree', slow_copy)
+    service = SimpleNamespace(node_local_checkpoints=True, call_backend=gate.call,
+                              model=SimpleNamespace(checkpoint_io=apply))
+    restore = partial(restore_checkpoint_weights, service, 'resume_from_checkpoint', str(source),
+                      managed_directory=source)
+
+    async def record_step(name):
+        await gate.call(operations.append, name)
+
+    try:
+        active = await queue.schedule_task(restore, model_id='training-a', checkpoint_kind='restore')
+        await asyncio.wait_for(reading.wait(), 4)
+        same = await queue.schedule_task(partial(record_step, 'same'), model_id='training-a')
+        peer = await queue.schedule_task(partial(record_step, 'peer'), model_id='training-b')
+        assert (await _terminal(queue, peer['request_id']))['status'] == 'completed'
+        assert operations == ['peer']
+        assert (await queue.state.get_future(same['request_id']))['status'] == 'queued'
+        finish_read.set()
+        final = await _terminal(queue, active['request_id'])
+        assert final['status'] == ('failed' if fail_read else 'completed')
+        assert (await _terminal(queue, same['request_id']))['status'] == 'completed'
+        assert operations == (['peer', 'same'] if fail_read else ['peer', 'apply', 'same'])
+    finally:
+        finish_read.set()
+        await queue._compute_worker.stop()
+        gate.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_queued_request_expires_before_active_backend_returns():
     queue = _DummyQueue()
     queue._task_queue_config = TaskQueueConfig(queue_timeout=0.05)
@@ -141,6 +264,7 @@ async def test_restore_deadline_fences_only_after_dispatch(tmp_path, apply_start
         assert release.wait(5)
 
     service = SimpleNamespace(
+        node_local_checkpoints=False,
         model=SimpleNamespace(checkpoint_io=lambda op: block(apply_entered)), call_backend=gate.call)
 
     async def apply():

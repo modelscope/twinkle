@@ -629,10 +629,11 @@ class AccelerateStrategy(TransformerStrategyBase):
             'path; an adapter run (--tuner lora) keeps every optimizer parameter inside a wrapped unit '
             'and saves normally.')
 
-    def save_optimizer_checkpoint(self, model, optimizer, output_path: str, *, param_name_mapping=None):
+    def save_optimizer_checkpoint(self, model, optimizer, output_path: str, *, param_name_mapping=None,
+                                  param_state_transform=None):
         import torch
 
-        from twinkle.model.state_dict_utils import remap_optimizer_state_names
+        from twinkle.model.state_dict_utils import remap_optimizer_state_names, transform_optimizer_state_tensors
         fsdp_plugin = self._get_fsdp_plugin()
         if fsdp_plugin is not None and fsdp_plugin.fsdp_version == 2:
             from torch.distributed.checkpoint.state_dict import get_optimizer_state_dict
@@ -654,18 +655,23 @@ class AccelerateStrategy(TransformerStrategyBase):
             )
             if self.accelerator.process_index == 0:
                 remap_optimizer_state_names(optim_state, param_name_mapping or {})
+                if param_state_transform is not None:
+                    transform_optimizer_state_tensors(optim_state, param_state_transform)
                 torch.save(optim_state, output_path)
             return
 
         if self.accelerator.process_index == 0:
             optim_state = optimizer.state_dict()
             remap_optimizer_state_names(optim_state, param_name_mapping or {})
+            if param_state_transform is not None:
+                transform_optimizer_state_tensors(optim_state, param_state_transform)
             torch.save(optim_state, output_path)
 
-    def load_optimizer_checkpoint(self, model, optimizer, input_path: str, *, param_name_mapping=None):
+    def load_optimizer_checkpoint(self, model, optimizer, input_path: str, *, param_name_mapping=None,
+                                  param_state_transform=None):
         import torch
 
-        from twinkle.model.state_dict_utils import remap_optimizer_state_names
+        from twinkle.model.state_dict_utils import remap_optimizer_state_names, transform_optimizer_state_tensors
         fsdp_plugin = self._get_fsdp_plugin()
         if fsdp_plugin is not None and fsdp_plugin.fsdp_version == 2:
             from torch.distributed.checkpoint.state_dict import set_optimizer_state_dict
@@ -675,6 +681,8 @@ class AccelerateStrategy(TransformerStrategyBase):
             if self.accelerator.process_index == 0:
                 optim_state = torch.load(input_path, map_location='cpu', weights_only=True)
                 remap_optimizer_state_names(optim_state, param_name_mapping or {})
+                if param_state_transform is not None:
+                    transform_optimizer_state_tensors(optim_state, param_state_transform)
             set_optimizer_state_dict(
                 model,
                 inner_optimizer,
@@ -691,6 +699,8 @@ class AccelerateStrategy(TransformerStrategyBase):
         # hostile checkpoint's pickle payload never reaches an unrestricted unpickler.
         optim_state = torch.load(input_path, map_location='cpu', weights_only=True)
         remap_optimizer_state_names(optim_state, param_name_mapping or {})
+        if param_state_transform is not None:
+            transform_optimizer_state_tensors(optim_state, param_state_transform)
         optimizer.load_state_dict(optim_state)
 
     def _probe_loaded_optimizer_state(self, model, optimizer, checkpoint_path, path,
@@ -707,6 +717,8 @@ class AccelerateStrategy(TransformerStrategyBase):
 
         import torch
         from torch.distributed.tensor import DTensor, distribute_tensor
+
+        from twinkle.model.state_dict_utils import remap_optimizer_state_names
 
         saved = torch.load(checkpoint_path, map_location='cpu', weights_only=True)
         # Reduce the checkpoint through the SAME name mapping the load path applies, or every

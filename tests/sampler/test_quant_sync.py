@@ -477,6 +477,129 @@ class TestIsFp8Weight:
         assert set(block) == {'fc.weight', 'fc.weight_scale_inv'}
         assert block['fc.weight_scale_inv'].shape == (2, 2)
 
+        # E03/H06: a packed component (``in_proj_qkv``, 8192 rows) resolves onto the FUSED
+        # ``in_proj_qkvz`` module whose logical_widths sum to 12288. The per-tensor branch must
+        # tile the component's OWN rows, not the whole pack, and emit ONE scalar scale -- vLLM
+        # fills every slot of a multi-index (tuple) shard with a single scale. Reverse: passing
+        # module.logical_widths verbatim -> the kernel's 'do not tile the weight rows 8192' guard.
+        class _ShardMapper:
+
+            def _map_name_with_shard(self, key):
+                if '.in_proj_qkv' in key:
+                    return key.replace('.in_proj_qkv', '.in_proj_qkvz', 1), (0, 1, 2)
+                if '.in_proj_z' in key:
+                    return key.replace('.in_proj_z', '.in_proj_qkvz', 1), 3
+                return key, None
+
+            def _map_name(self, key):
+                result = self._map_name_with_shard(key)
+                return result[0] if result is not None else None
+
+        fused = self._model_with(torch.float8_e4m3fn)
+        holder = torch.nn.Module()
+        holder.in_proj_qkvz = fused.fc
+        fused.linear_attn = holder
+        fused.linear_attn.in_proj_qkvz.logical_widths = [2048, 2048, 4096, 4096]
+        fused.hf_to_vllm_mapper = _ShardMapper()
+        qkv = torch.randn(8192, 8)
+        shard = dict(M.quant_weights([('linear_attn.in_proj_qkv.weight', qkv)], fused,
+                                     SimpleNamespace(weight_block_size=None)))
+        assert shard['linear_attn.in_proj_qkv.weight'].shape == (8192, 8)
+        assert shard['linear_attn.in_proj_qkv.weight_scale'].shape == (1,)
+        z = torch.randn(4096, 8)
+        single = dict(M.quant_weights([('linear_attn.in_proj_z.weight', z)], fused,
+                                      SimpleNamespace(weight_block_size=None)))
+        assert single['linear_attn.in_proj_z.weight'].shape == (4096, 8)
+        assert single['linear_attn.in_proj_z.weight_scale'].shape == (1,)
+
+    def test_per_tensor_shard_widths_use_nested_stacked_mappers(self):
+        """E03/H06 real topology: the stacked shard metadata is NOT on the owner's own mapper.
+
+        The Qwen3.5 VL target's own ``hf_to_vllm_mapper`` only rewrites prefixes (shard None),
+        and the Qwen3_5MTP drafter has no top-level mapper at all -- both keep the stacked
+        ``.in_proj_qkv -> (0, 1, 2)`` entries on a NESTED module. The first fix only read the
+        owner's own attribute, so the original red leg still raised 'Logical widths
+        [2048, 2048, 4096, 4096] do not tile the weight rows 8192'. Reverse: dropping the
+        nested scan (or the '.weight'-stripped packed fallback) reproduces that guard.
+        """
+        from types import SimpleNamespace
+
+        from vllm.model_executor.models.utils import WeightsMapper
+
+        from twinkle.sampler.vllm_sampler.quant_sync import manager as M
+
+        stacked = WeightsMapper(orig_to_new_stacked={
+            '.in_proj_qkv': ('.in_proj_qkvz', (0, 1, 2)),
+            '.in_proj_z': ('.in_proj_qkvz', 3),
+        })
+        prefix_only = WeightsMapper(orig_to_new_prefix={'model.language_model.': 'language_model.model.'})
+        packed = {'in_proj_qkvz': ['in_proj_qkv', 'in_proj_z'], 'qkv_proj': ['q_proj', 'k_proj', 'v_proj']}
+
+        def _target(with_nested_mapper):
+            fused = self._model_with(torch.float8_e4m3fn)
+            fused.fc.logical_widths = [2048, 2048, 4096, 4096]
+            holder = torch.nn.Module()
+            holder.in_proj_qkvz = fused.fc
+            layer = torch.nn.Module()
+            layer.linear_attn = holder
+            inner = torch.nn.Module()
+            inner.layers = torch.nn.ModuleList([layer])
+            if with_nested_mapper:
+                inner.hf_to_vllm_mapper = stacked
+            lang = torch.nn.Module()
+            lang.model = inner
+            fused.language_model = lang
+            fused.hf_to_vllm_mapper = prefix_only
+            fused.packed_modules_mapping = packed
+            return fused
+
+        def _drafter():
+            # Qwen3_5MTP shape: no own mapper, the nested predictor carries it.
+            pred = torch.nn.Module()
+            pred.hf_to_vllm_mapper = stacked
+            draft = torch.nn.Module()
+            draft.model = pred
+            draft.packed_modules_mapping = packed
+            return draft
+
+        cfg = SimpleNamespace(weight_block_size=None)
+        qkv_name = 'model.language_model.layers.0.linear_attn.in_proj_qkv.weight'
+        z_name = 'model.language_model.layers.0.linear_attn.in_proj_z.weight'
+        # Nested mapper on the TARGET side.
+        stream = dict(M.quant_weights([(qkv_name, torch.randn(8192, 8))], _target(True), cfg))
+        assert stream[qkv_name + '_scale'].shape == (1,)
+        # Nested mapper only on the DRAFTER side (target's nested module has none).
+        stream = dict(M.quant_weights([(qkv_name, torch.randn(8192, 8))], _target(False), cfg, drafter=_drafter()))
+        assert stream[qkv_name + '_scale'].shape == (1,)
+        stream = dict(M.quant_weights([(z_name, torch.randn(4096, 8))], _target(True), cfg))
+        assert stream[z_name + '_scale'].shape == (1,)
+        # A fused-on-disk name substring-matches the stacked entry but spans the WHOLE pack:
+        # the rows guard must keep the full widths (one scale per logical matrix).
+        fused_name = 'model.language_model.layers.0.linear_attn.in_proj_qkvz.weight'
+        stream = dict(M.quant_weights([(fused_name, torch.randn(12288, 8))], _target(True), cfg))
+        assert stream[fused_name + '_scale'].shape == (4,)
+
+    def test_per_tensor_packed_fallback_strips_the_weight_leaf(self):
+        """No stacked mapper anywhere: the packed-position fallback must match the MODULE
+        component ('q_proj'), not the trailing parameter leaf ('weight'). The first fix
+        compared 'weight' against the component lists and always missed."""
+        from types import SimpleNamespace
+
+        from twinkle.sampler.vllm_sampler.quant_sync import manager as M
+
+        fused = self._model_with(torch.float8_e4m3fn)
+        fused.fc.logical_widths = [4, 2, 2]
+        holder = torch.nn.Module()
+        holder.qkv_proj = fused.fc
+        fused.attn = holder
+        fused.packed_modules_mapping = {'qkv_proj': ['q_proj', 'k_proj', 'v_proj']}
+        stream = dict(M.quant_weights([('attn.q_proj.weight', torch.randn(4, 3))], fused,
+                                      SimpleNamespace(weight_block_size=None)))
+        assert stream['attn.q_proj.weight_scale'].shape == (1,)
+        stream = dict(M.quant_weights([('attn.k_proj.weight', torch.randn(2, 3))], fused,
+                                      SimpleNamespace(weight_block_size=None)))
+        assert stream['attn.k_proj.weight_scale'].shape == (1,)
+
     def test_bf16_linear_is_not(self):
         from twinkle.sampler.vllm_sampler.quant_sync.manager import is_fp8_weight
 
@@ -503,3 +626,162 @@ class TestIsFp8Weight:
                 self.mlp = torch.nn.Linear(2, 2, dtype=torch.bfloat16)
 
         assert is_fp8_weight('mlp.gate_up_proj', _Model()) is False
+
+
+class TestOnlineFp8Refit:
+    """E03/H06 second defect (unmasked by the widths fix): vLLM 0.27 quantizes a bf16
+    checkpoint under ``Fp8Config`` with the ONLINE methods in ``quantization/online/fp8.py``
+    (``Fp8Config.get_quant_method``), not the offline ``Fp8LinearMethod``. Patching only the
+    offline classes recorded no pristine layout -> ``Staged 0 FP8 layers`` -> the refit streamed
+    checkpoint-orientation tensors into the transposed inference-layout parameters and the first
+    fused weight (visual ``attn.qkv`` [3072,1024] vs engine [1024,3072]) hit linear.py's shape
+    assert. These tests lock: (1) the patcher list covers the online classes, (2) the wrapper +
+    staging + re-process round-trip works for an online-style method (guard flag, single scalar
+    scale, transpose, scale created only at post-load), (3) the sender streams checkpoint dtype
+    (no pre-quantization) for online layers because their hook ignores any loaded scale.
+    """
+
+    def test_patcher_list_covers_online_methods(self):
+        pytest.importorskip('vllm')
+        from twinkle.sampler.vllm_sampler.quant_sync import vllm_fp8 as VF
+
+        import vllm.model_executor.layers.quantization.online.fp8 as online_fp8
+        from vllm.model_executor.layers.quantization.fp8 import Fp8LinearMethod
+        patchers = VF.build_fp8_method_patchers(True)
+        classes = [Fp8LinearMethod]
+        for cls_name in (
+                'Fp8PerTensorOnlineLinearMethod',
+                'Fp8PerBlockOnlineLinearMethod',
+                'Fp8PtpcOnlineLinearMethod',
+                'Fp8PerTensorOnlineMoEMethod',
+                'Fp8PerBlockOnlineMoEMethod',
+                'Fp8PtpcOnlineMoEMethod',
+        ):
+            cls = getattr(online_fp8, cls_name, None)
+            if cls is not None:
+                classes.append(cls)
+        for patcher in patchers:
+            patcher.start()
+        try:
+            # Every online class's hook must actually be the refit wrapper, not just listed.
+            for cls in classes:
+                assert cls.process_weights_after_loading.__name__ == '_patched_process_weights_after_loading', cls
+        finally:
+            for patcher in reversed(patchers):
+                patcher.stop()
+
+    def test_online_layer_stages_and_refolds_checkpoint_layout(self):
+        """Full CPU round-trip with an online-style method: the fake mirrors the real
+        ``Fp8PerTensorOnlineLinearMethod.process_weights_after_loading`` contract (guard flag,
+        quantize from layer.weight ignoring any loaded scale, transpose, scale registered only
+        here) and calls ``replace_parameter`` through the REAL online module namespace, which is
+        exactly where the wrapper must patch it. The vLLM CUDA quant kernel has no CPU backend,
+        so the numeric step uses twinkle's own CPU-capable per-tensor kernel.
+        Reverse: drop the online patcher / the post-process scale record / the guard-flag clear
+        and this fails (0 staged layers, or a shape-mismatch fold, or a never-requantized buffer).
+        """
+        pytest.importorskip('vllm')
+        from types import SimpleNamespace
+
+        import vllm.model_executor.layers.quantization.online.fp8 as online_fp8
+        from twinkle.sampler.vllm_sampler.quant_sync import vllm_fp8 as VF
+
+        def online_style_process(self, layer):
+            if getattr(layer, '_already_called_process_weights_after_loading', False):
+                return
+            q, s = FK.scaled_fp8_per_tensor(layer.weight, [layer.weight.shape[0]])
+            online_fp8.replace_parameter(layer, 'weight', q.t().data)
+            online_fp8.replace_parameter(layer, 'weight_scale', s.data)
+            layer._already_called_process_weights_after_loading = True
+
+        layer = torch.nn.Module()
+        weight = torch.nn.Parameter(torch.randn(6, 4, dtype=torch.bfloat16), requires_grad=False)
+        weight.output_dim = 0
+        layer.register_parameter('weight', weight)
+        wrapped = VF._make_process_weights_after_loading_wrapper(
+            online_style_process, ('vllm.model_executor.layers.quantization.online.fp8',))
+        # The refit re-process dispatches through layer.quant_method, like the real engine.
+        layer.quant_method = SimpleNamespace(process_weights_after_loading=lambda lyr: wrapped(None, lyr))
+        wrapped(None, layer)
+
+        # Initial load: inference layout is transposed fp8 + a scalar scale that only exists now.
+        assert layer.weight.dtype == torch.float8_e4m3fn and layer.weight.shape == (4, 6)
+        assert layer.weight_scale.shape == (1,)
+        assert layer._already_called_process_weights_after_loading is True
+        pristine = getattr(layer, VF._FP8_PRISTINE_ATTR)
+        assert pristine['weight'] == ((6, 4), torch.bfloat16)
+        assert pristine['weight_scale'] == ((1,), torch.float32)
+        # Loader metadata survived the rebuild (the refit dispatches on it).
+        assert layer.weight.output_dim == 0
+        live_weight_ptr = layer.weight.data_ptr()
+        live_scale_ptr = layer.weight_scale.data_ptr()
+
+        class _Model(torch.nn.Module):
+
+            def __init__(self):
+                super().__init__()
+                self.fc = layer
+
+        model = _Model()
+        staged = VF.stage_fp8_params_for_loading(model)
+        assert staged == [layer]
+        assert layer.weight.dtype == torch.bfloat16 and layer.weight.shape == (6, 4)
+
+        # The synced stream writes checkpoint-dtype values into the staged buffer.
+        synced = torch.randn(6, 4, dtype=torch.bfloat16)
+        layer.weight.data.copy_(synced)
+        VF.process_fp8_weights_after_loading(staged, model=model, loaded_params={'fc.weight'})
+
+        # Re-derived inference layout folded into the ORIGINAL storage (CUDA-graph safe).
+        assert layer.weight.dtype == torch.float8_e4m3fn and layer.weight.shape == (4, 6)
+        assert layer.weight.data_ptr() == live_weight_ptr
+        assert layer.weight_scale.data_ptr() == live_scale_ptr
+        dequant = layer.weight.to(torch.float32) * layer.weight_scale.to(torch.float32)
+        assert torch.allclose(dequant, synced.t().to(torch.float32), atol=0.25, rtol=0.1)
+        assert not hasattr(layer, VF._FP8_LIVE_ATTR)
+
+    def test_quant_weights_streams_checkpoint_dtype_for_online_layers(self):
+        """Online layers must NOT be pre-quantized on the sender side: their post-load hook
+        derives weight AND scale from the staged checkpoint-dtype buffer and ignores any loaded
+        scale, so streaming fp8 codes would be quantized twice (silently wrong values).
+        Reverse: removing the online pass-through emits fp8 + a sibling scale and this fails.
+        """
+        from types import SimpleNamespace
+
+        from twinkle.sampler.vllm_sampler.quant_sync import manager as M
+
+        pytest.importorskip('vllm')
+        from vllm.model_executor.layers.linear import LinearBase
+
+        class _Fake(LinearBase):
+            pass
+
+        linear = object.__new__(_Fake)
+        linear.weight = torch.zeros(6, 4, dtype=torch.float8_e4m3fn)
+        linear.logical_widths = [6]
+        linear.quant_method = SimpleNamespace(uses_meta_device=True)
+
+        class _Model(torch.nn.Module):
+
+            def __init__(self):
+                super().__init__()
+                self.fc = linear
+
+        model = _Model()
+        M._quant_state.seen_params.clear()
+        M._quant_state.fp8_param_names.clear()
+        weight = torch.randn(6, 4, dtype=torch.bfloat16)
+        stream = dict(M.quant_weights([('fc.weight', weight)], model, SimpleNamespace(weight_block_size=None)))
+        assert set(stream) == {'fc.weight'}
+        assert stream['fc.weight'].dtype == torch.bfloat16
+        assert torch.equal(stream['fc.weight'], weight)
+
+        # An offline (checkpoint-serialized) method keeps the existing quantized emission.
+        linear.quant_method = SimpleNamespace(uses_meta_device=False)
+        M._quant_state.seen_params.clear()
+        M._quant_state.fp8_param_names.clear()
+        stream = dict(M.quant_weights([('fc.weight', weight)], model, SimpleNamespace(weight_block_size=None)))
+        assert set(stream) == {'fc.weight', 'fc.weight_scale'}
+        assert stream['fc.weight'].dtype == torch.float8_e4m3fn
+        M._quant_state.seen_params.clear()
+        M._quant_state.fp8_param_names.clear()

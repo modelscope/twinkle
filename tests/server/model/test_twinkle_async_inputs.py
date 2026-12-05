@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from threading import get_ident
 
 import pytest
 from fastapi import FastAPI
@@ -398,6 +399,14 @@ async def test_checkpoint_consumers_keep_backend_path_and_options(monkeypatch, t
     external.mkdir(parents=True)
     path = (await manager.save_training('run', 'step', save))[0] if local else str(external)
     directory = str(manager.get_ckpt_dir('run', 'weights/step')) if local else path
+    request_thread = get_ident()
+    resolve = manager.resolve_load_path
+
+    def resolve_from_disk(uri):
+        assert get_ident() != request_thread
+        return resolve(uri)
+
+    monkeypatch.setattr(manager, 'resolve_load_path', resolve_from_disk)
     monkeypatch.setattr(handlers, 'create_checkpoint_manager', lambda *args, **kwargs: manager)
     service = _SchedulingManagement()
     service.backend = 'transformers'

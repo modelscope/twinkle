@@ -459,6 +459,9 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
                     mapping[name] = checkpoint_name
         return mapping
 
+    def _optimizer_state_transform(self, adapter_name: str, for_load: bool):
+        return self.multi_adapter.optimizer_state_transform(adapter_name, for_load)
+
     def _task_head_state(self, adapter_name: Optional[str]) -> Dict[str, Any]:
         """The bound tenant's head weights out of its slot, under slot-independent
         'task_head.' keys; the LoRA base writes through the peft path and never sees

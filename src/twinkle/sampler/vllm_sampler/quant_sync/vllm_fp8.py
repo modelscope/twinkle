@@ -18,6 +18,7 @@ correctly on a block-FP8 layer:
 
 ``manager.py`` is the entry point that drives all of this.
 """
+import contextlib
 import inspect
 import math
 from typing import Dict, List, Optional
@@ -181,6 +182,29 @@ def _record_pristine_fp8_layout(layer, params) -> None:
         setattr(layer, _FP8_PRISTINE_ATTR, pristine)
 
 
+def _record_post_process_fp8_layout(layer) -> None:
+    """Record FP8 params that only APPEAR during post-processing (online quant).
+
+    vLLM's online FP8 methods (``quantization/online/fp8.py``) create the weight in
+    checkpoint dtype and register ``weight_scale`` / ``weight_scale_inv`` only inside
+    ``process_weights_after_loading``, so the pre-process pristine record misses them.
+    Their post-process layout IS the reload layout (a scalar / block-grid scale the
+    method recomputes on every refit), so recording it lets staging reuse the live
+    storage and fold the re-derived scale back without reallocating what a CUDA graph
+    captured. Entries already recorded pre-process (the weight's checkpoint layout)
+    are never overwritten.
+    """
+    pristine = getattr(layer, _FP8_PRISTINE_ATTR, None)
+    if pristine is None:
+        return
+    for name in _FP8_REFIT_PARAM_NAMES:
+        if name in pristine:
+            continue
+        param = getattr(layer, name, None)
+        if isinstance(param, torch.nn.Parameter):
+            pristine[name] = (tuple(param.shape), param.dtype)
+
+
 def _layer_needs_fp8_staging(layer, pristine) -> bool:
     for name, (shape, dtype) in pristine.items():
         param = getattr(layer, name, None)
@@ -280,6 +304,12 @@ def process_fp8_weights_after_loading(layers, model=None, loaded_params=None) ->
         quant_method = getattr(layer, 'quant_method', None)
         process = getattr(quant_method, 'process_weights_after_loading', None)
         if process is not None:
+            # vLLM's online quant methods guard against duplicate processing with this
+            # flag; a refit IS an intentional re-process, so clear it exactly like vLLM's
+            # own layerwise reload does (model_loader/reload/layerwise.py). Without this
+            # the staged checkpoint-layout buffers would never be re-quantized.
+            if hasattr(layer, '_already_called_process_weights_after_loading'):
+                delattr(layer, '_already_called_process_weights_after_loading')
             process(layer)
 
         # Anything routed through the patched ``replace_parameter`` has already
@@ -293,15 +323,26 @@ def process_fp8_weights_after_loading(layers, model=None, loaded_params=None) ->
             delattr(layer, _FP8_LIVE_ATTR)
 
 
-def _make_process_weights_after_loading_wrapper(original_fn):
+def _make_process_weights_after_loading_wrapper(original_fn,
+                                                replace_param_modules=('vllm.model_executor.layers.quantization.fp8',)):
+    """Wrap a quant method's post-load hook so a later refit can restore the checkpoint layout.
+
+    ``replace_param_modules`` lists every module namespace whose ``replace_parameter``
+    the hook may call: vLLM's online FP8 methods import it into their OWN module
+    (``quantization/online/fp8.py``), out of reach of a patch on the offline module
+    alone, and an unpatched call rebuilds the parameter as a plain ``Parameter`` with
+    fresh storage -- dropping both the loader metadata and the CUDA graph's pointer.
+    """
 
     def _patched_process_weights_after_loading(self, layer) -> None:
         old_params = dict(layer.named_parameters(recurse=False))
         _record_pristine_fp8_layout(layer, old_params)
-        with patch('vllm.model_executor.layers.quantization.fp8.replace_parameter',
-                   replace_parameter_preserve_subclass):
+        with contextlib.ExitStack() as stack:
+            for module_path in replace_param_modules:
+                stack.enter_context(patch(f'{module_path}.replace_parameter', replace_parameter_preserve_subclass))
             original_fn(self, layer)
         _restore_layer_param_subclass_attrs(layer, old_params)
+        _record_post_process_fp8_layout(layer)
 
     return _patched_process_weights_after_loading
 
@@ -355,6 +396,43 @@ def _process_weights_after_loading_for_vllm14(self, layer) -> None:
     maybe_post_process_fp8_weight_block(layer)
 
 
+def _build_online_fp8_patchers(wrap) -> list:
+    """Patchers for vLLM's ONLINE FP8 quant methods (``quantization/online/fp8.py``).
+
+    Since vLLM 0.27 a bf16 checkpoint served under ``Fp8Config`` is quantized by
+    ``Fp8PerTensorOnline*Method`` / ``Fp8PerBlockOnline*Method`` / ``Fp8PtpcOnline*Method``
+    (see ``Fp8Config.get_quant_method``), NOT by the offline ``Fp8LinearMethod`` /
+    ``Fp8MoEMethod``. Patching only the offline classes left every online layer without
+    a pristine layout: staging found 0 layers and the refit streamed checkpoint-orientation
+    tensors into the transposed inference-layout parameters (shape assert on the first
+    fused weight, e.g. the visual tower's ``attn.qkv``). Empty on vLLM builds without the
+    online module.
+    """
+    try:
+        from vllm.model_executor.layers.quantization.online import fp8 as online_fp8
+    except ImportError:
+        return []
+
+    module_path = 'vllm.model_executor.layers.quantization.online.fp8'
+    replace_param_modules = ('vllm.model_executor.layers.quantization.fp8', module_path)
+    patchers = []
+    for cls_name in (
+            'Fp8PerTensorOnlineLinearMethod',
+            'Fp8PerBlockOnlineLinearMethod',
+            'Fp8PtpcOnlineLinearMethod',
+            'Fp8PerTensorOnlineMoEMethod',
+            'Fp8PerBlockOnlineMoEMethod',
+            'Fp8PtpcOnlineMoEMethod',
+    ):
+        cls = getattr(online_fp8, cls_name, None)
+        if cls is None:
+            continue
+        patchers.append(
+            patch(f'{module_path}.{cls_name}.process_weights_after_loading',
+                  wrap(cls.process_weights_after_loading, replace_param_modules)))
+    return patchers
+
+
 def build_fp8_method_patchers(vllm_ge_020: bool) -> list:
     """Patchers that make the FP8 quant methods survive a refit, not yet started.
 
@@ -374,11 +452,11 @@ def build_fp8_method_patchers(vllm_ge_020: bool) -> list:
         return [
             patch(linear_path, wrap(Fp8LinearMethod.process_weights_after_loading)),
             patch(moe_path, wrap(Fp8MoEMethod.process_weights_after_loading)),
-        ]
+        ] + _build_online_fp8_patchers(wrap)
 
     from vllm.model_executor.layers.quantization.fp8 import Fp8MoEMethod
 
     return [
         patch(linear_path, _process_weights_after_loading_for_vllm14),
         patch(moe_path, _make_process_weights_after_loading_wrapper(Fp8MoEMethod.process_weights_after_loading)),
-    ]
+    ] + _build_online_fp8_patchers(_make_process_weights_after_loading_wrapper)

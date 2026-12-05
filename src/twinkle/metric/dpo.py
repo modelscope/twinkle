@@ -60,8 +60,12 @@ class DPOMetric(Metric):
         if logps is None or len(logps) == 0:
             return
 
+        # Every micro-batch is padded to its own width (the Megatron schedule keeps
+        # variable_seq_lengths), so rows of different micro-batches differ in length. Padding
+        # labels with ignore_index keeps the padded tail out of the loss mask; any other pad
+        # value counts it as a target token and the per-token ref_logps alignment check fails.
         if isinstance(logps, list) and logps:
-            logps = pad_and_stack_tensors(logps)
+            logps = pad_and_stack_tensors(logps, pad_value=0.0)
 
         # Get labels from inputs
         if isinstance(inputs, list):
@@ -69,7 +73,7 @@ class DPOMetric(Metric):
             if len(labels) == 1:
                 labels = labels[0]
             else:
-                labels = pad_and_stack_tensors(labels)
+                labels = pad_and_stack_tensors(labels, pad_value=self.ignore_index)
             inputs = {'labels': labels}
 
         labels = torch.as_tensor(inputs['labels'])

@@ -399,9 +399,13 @@ def equalize_packed_micro_batch_plan(
 def select_batch(value: Any, indices: list[int], batch_size: int) -> Any:
     if isinstance(value, dict):
         return {key: select_batch(item, indices, batch_size) for key, item in value.items()}
-    if isinstance(value, list):
-        return [value[index] for index in indices] if len(value) == batch_size else value
-    if isinstance(value, tuple):
+    if isinstance(value, (list, tuple)):
+        # Per-token rows may arrive grouped per micro-batch / DP rank ([rows, tokens] each); index
+        # them by sample only once every group is split into its rows.
+        from twinkle.utils.rl_tensor_utils import flatten_row_groups
+        value = flatten_row_groups(value)
+        if isinstance(value, list):
+            return [value[index] for index in indices] if len(value) == batch_size else value
         return tuple(value[index] for index in indices) if len(value) == batch_size else value
     if hasattr(value, "shape") and len(value.shape) > 0 and value.shape[0] == batch_size:
         return value[indices]

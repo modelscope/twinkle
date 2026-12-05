@@ -323,6 +323,9 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         self.optimizer_group[_default_adapter_name].adapter_name = _default_adapter_name
         self.active_group = _default_adapter_name
         MegatronPeft().__call__()
+        from twinkle.patch.megatron_clip_chunk import patch_megatron_clip_chunk
+
+        patch_megatron_clip_chunk()
 
     def _head_model_path(self) -> str:
         """Where the decision families' loader replays its build from."""
@@ -946,7 +949,9 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
             if embeddings is not None:
                 reduced[2]['embeddings'] = embeddings.detach()
             if result.get('channel_loss') is not None:
-                reduced[2]['channel_loss'] = result['channel_loss']
+                # The one entry this boundary does not detach itself: a channel's stats are a dict
+                # of tensors, and they ride the return to the metric like the entries above.
+                reduced[2]['channel_loss'] = self._detach_outputs(result['channel_loss'])
             return reduced
 
         # Define forward step function for Megatron

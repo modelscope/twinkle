@@ -8,6 +8,27 @@ if TYPE_CHECKING:
     import torch
 
 
+def flatten_row_groups(values: Any) -> Any:
+    """Flatten micro-batch-grouped per-token rows into one row per sample.
+
+    A per-token loss input is one 1-D row per sample. The megatron backend keeps its token
+    channels (logps, values, entropies) as one ``[rows, tokens]`` array per micro-batch, and a
+    DP-sliced call collects one such group per rank, so a reference forward handed straight back
+    arrives as a sequence of 2-D groups (tensors, or lists of lists over the wire). Every element
+    being a group turns the sequence into its rows; anything else is returned unchanged.
+    """
+    import torch
+
+    def is_group(value: Any) -> bool:
+        if torch.is_tensor(value):
+            return value.ndim == 2
+        return isinstance(value, (list, tuple)) and bool(value) and isinstance(value[0], (list, tuple))
+
+    if not isinstance(values, (list, tuple)) or not values or not all(is_group(value) for value in values):
+        return values
+    return [row for group in values for row in group]
+
+
 def align_per_token_values(
     values: Any,
     target_shape: tuple[int, int],
@@ -33,7 +54,7 @@ def align_per_token_values(
     # forward_only / DataPlane hand back a LazyCollect Future; materialise it before conversion.
     # torch.as_tensor treats an un-materialised Future as a nested sequence and recurses into its
     # 0-d scalar leaves, where len() raises ("len() of a 0-d tensor").
-    values = collect(values)
+    values = flatten_row_groups(collect(values))
 
     row_lengths: list[int] | None = None
     if torch.is_tensor(values):
