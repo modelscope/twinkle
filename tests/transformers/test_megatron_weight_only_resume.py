@@ -10,6 +10,7 @@ from twinkle.model.megatron.megatron import MegatronModel
 from twinkle.model.megatron.multi_lora_megatron import MultiLoraMegatronModel
 from twinkle.model.megatron.strategy.megatron import MegatronStrategy
 from twinkle.model.multi_lora import MultiLora
+from twinkle.model.optimizer_group import BaseOptimizerGroup
 
 
 class MasterParameterOptimizer:
@@ -38,7 +39,7 @@ def test_weights_only_load_refreshes_target_master_params_and_preserves_adam_sta
     expected.adam.load_state_dict(deepcopy(before))
     expected.step()
     other = MasterParameterOptimizer(torch.nn.Parameter(torch.tensor([11.], dtype=torch.bfloat16)))
-    group = SimpleNamespace(optimizer=optimizer)
+    group = BaseOptimizerGroup(optimizer=optimizer)
 
     def load_weights(*args, **kwargs):
         parameter.data.fill_(2.)

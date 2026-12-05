@@ -297,10 +297,9 @@ class MultiLoraMegatronModel(MegatronModel):
             training = not kwargs.get('forward_only', False)
             if training:
                 self._select_gradient_tenant(adapter_name)
-            result = super().forward_backward(inputs=inputs, **kwargs)
-            if training:
+                # A failed backward can already have written to the shared buffer.
                 self._gradient_pending = bool(self._shared_grad_chunks)
-            return result
+            return super().forward_backward(inputs=inputs, **kwargs)
 
     @remote_function(dispatch='all')
     def step(self, **kwargs):
@@ -504,13 +503,15 @@ class MultiLoraMegatronModel(MegatronModel):
         optimizer_config = self.optimizer_group[adapter_name]
         if optimizer_config.cur_step % interval != 0:
             return
+        save_optimizer = kwargs.pop('save_optimizer', False)
+        if save_optimizer:
+            optimizer_config.require_finalized('save training state')
 
         if name is None:
             name = f'checkpoint-step-{optimizer_config.cur_step}'
         if output_dir is None:
             output_dir = 'output'
         checkpoint_dir = os.path.join(output_dir, name)
-        save_optimizer = kwargs.pop('save_optimizer', False)
 
         with self.multi_adapter.save_context(adapter_name) as real_adapter_name:
             save_format = kwargs.pop('save_format', 'hf')  # 'hf' or 'megatron'
@@ -585,6 +586,8 @@ class MultiLoraMegatronModel(MegatronModel):
                 self._load_multi_lora_optimizer(checkpoint_dir, adapter_name=adapter_name, **kwargs)
 
         self._discard_tenant_gradients(adapter_name)
+        if optimizer_config is not None:
+            optimizer_config.reset_backward_transaction()
         if dist.is_initialized():
             dist.barrier()
 
