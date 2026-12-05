@@ -172,6 +172,12 @@ class NativeFSDPStrategy(TransformerStrategyBase):
 
             experts_map = _collect_ep_experts_map(model) if ep_enabled else {}
             expert_params = _collect_expert_params(model) if self.enable_ep else None
+            # Caller-declared frozen towers (swift passes the module paths) stay out of sharding, so a
+            # text-only batch does not have to run them and no dummy media is injected for them.
+            frozen_tower_params = set()
+            for path in self.fsdp_config.get('ignored_modules') or ():
+                frozen_tower_params.update(model.get_submodule(path).parameters())
+            ignored = (expert_params or set()) | frozen_tower_params or None
 
             layers = _get_decoder_layers(model)
             layer_pairs = []
@@ -208,7 +214,7 @@ class NativeFSDPStrategy(TransformerStrategyBase):
                     mesh=fsdp_mesh,
                     reshard_after_forward=reshard_after_forward,
                     mp_policy=mp_policy,
-                    ignored_params=expert_params,
+                    ignored_params=ignored,
                 )
                 layer_mod._fsdp_modules.append(layer_mod)
 
@@ -217,7 +223,7 @@ class NativeFSDPStrategy(TransformerStrategyBase):
                 mesh=fsdp_mesh,
                 reshard_after_forward=reshard_after_forward,
                 mp_policy=mp_policy,
-                ignored_params=expert_params,
+                ignored_params=ignored,
             )
 
             if use_meta:
