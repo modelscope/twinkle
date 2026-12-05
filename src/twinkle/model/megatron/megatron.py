@@ -1883,12 +1883,16 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
                 ``no_load_rng``, etc.).
         """
         resume = kwargs.pop('load_optimizer', False)
-        if output_dir is not None:
-            checkpoint_dir = os.path.join(output_dir, name)
-        elif is_remote_url(name):
-            # An object-store checkpoint: materialize into the local cache before the
-            # local probes below would misread the URL as a missing path / hub id.
-            checkpoint_dir = to_local(name)
+        source = os.path.join(output_dir, name) if output_dir is not None else name
+        if is_remote_url(source):
+            # An object-store checkpoint: materialize into the local cache before the local probes
+            # below would misread the URL as a missing path / hub id -- but only what this load reads.
+            # A resume restores the model from the iter_* dist-ckpt shards, never from the HF weights;
+            # a weights-only load reads the HF weights, never the shards.
+            ignore = ['*.safetensors', '*.safetensors.index.json'] if resume else ['iter_*/*']
+            checkpoint_dir = to_local(source, ignore_patterns=ignore)
+        elif output_dir is not None:
+            checkpoint_dir = source
         elif os.path.exists(name):
             checkpoint_dir = name
         elif not resume:
@@ -1964,8 +1968,11 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
                 'component_states': {},
             }
 
-        trainer_state_path = os.path.join(to_local(checkpoint_dir, require=('trainer_state.json',)),
-                                          'trainer_state.json')
+        # Only the progress file: load() above already read the shards it needs; an unfiltered
+        # to_local here re-downloaded the whole remote checkpoint.
+        trainer_state_path = os.path.join(
+            to_local(checkpoint_dir, require=('trainer_state.json',), allow_patterns=['trainer_state.json']),
+            'trainer_state.json')
         trainer_state = load_trainer_state(trainer_state_path)
         from twinkle.model.base import warn_cumulative_metric_state_not_restored
         warn_cumulative_metric_state_not_restored(optimizer_config, 'megatron')

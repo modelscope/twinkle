@@ -109,17 +109,29 @@ def write_task_head_checkpoint(checkpoint_dir: str, state: Dict[str, Any]) -> No
 
 
 def rotate_checkpoints(output_dir: str, current_checkpoint_dir: str, save_total_limit: Optional[int]) -> None:
-    """Retain the newest completed checkpoint directories, always protecting the current save."""
-    if save_total_limit is None:
+    """Retain the newest completed checkpoint directories, always protecting the current save.
+
+    For an ``oss://`` / ``s3://`` ``output_dir`` the storage policy's ``remote_save_total_limit`` (see
+    :func:`twinkle.utils.storage.configure`) replaces ``save_total_limit`` when set; ``-1`` keeps every
+    completed remote checkpoint. Marker-less partials left by a crashed upload are still cleaned up.
+    """
+    from twinkle.utils.storage import policy
+
+    storage = Storage.from_url(output_dir)
+    limit = save_total_limit
+    if storage.remote and policy()['remote_save_total_limit'] is not None:
+        limit = policy()['remote_save_total_limit']
+    if limit is None:
         return
-    if save_total_limit < 1:
-        raise ValueError('save_total_limit must be >= 1.')
+    keep_all = storage.remote and limit == -1
+    if not keep_all and limit < 1:
+        raise ValueError('save_total_limit must be >= 1 (remote_save_total_limit: >= 1, or -1 to keep all).')
     if not Platform.is_master():
         return
-    storage = Storage.from_url(output_dir)
     if not storage.is_dir(output_dir):
         return
     checkpoints = []
+    current_order = _rotation_order(os.path.basename(current_checkpoint_dir.rstrip('/')))
     for entry in storage.iterdir(output_dir):
         if not entry.is_dir or re.fullmatch(r'checkpoint-(?:\d+|final)', entry.name) is None:
             continue
@@ -127,14 +139,20 @@ def rotate_checkpoints(output_dir: str, current_checkpoint_dir: str, save_total_
             # Only a marker-complete directory counts remotely: a marker-less partial
             # is a crashed upload, cleaned here instead of occupying a retention slot.
             if not any(storage.exists(f'{entry.path}/{marker}') for marker in _ROTATION_MARKERS):
-                if not storage.same_dir(entry.path, current_checkpoint_dir):
+                # Only an EARLIER partial is a crashed upload. A later one may be another rank's in-flight
+                # upload of the next save (background upload / async_save: ranks move on to the next
+                # checkpoint as soon as they leave this seal's collective, while the master rotates).
+                if (not storage.same_dir(entry.path, current_checkpoint_dir)
+                        and _rotation_order(entry.name) < current_order):
                     storage.delete_tree(entry.path)
                 continue
         checkpoints.append(
             (storage.same_dir(entry.path, current_checkpoint_dir),
              entry.mtime_ns or _rotation_order(entry.name), entry.name, entry.path))
+    if keep_all:
+        return
     checkpoints.sort()
-    for _, _, _, checkpoint_path in checkpoints[:-save_total_limit]:
+    for _, _, _, checkpoint_path in checkpoints[:-limit]:
         storage.delete_tree(checkpoint_path)
 
 
@@ -350,6 +368,13 @@ class TrainableModel(ABC):
                 lease.seal(error)
             except BaseException as e:
                 error = error or e
+        # The storage layer's own background uploads (policy upload_mode='background') seal at the same
+        # all-rank points, so the last one is not left unsealed when training ends.
+        from twinkle.utils.storage import seal_pending_uploads
+        try:
+            seal_pending_uploads()
+        except BaseException as e:
+            error = error or e
         if error is not None:
             raise error
 
