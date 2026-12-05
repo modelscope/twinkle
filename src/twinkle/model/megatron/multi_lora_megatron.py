@@ -194,6 +194,8 @@ class MultiLoraMegatronModel(MegatronModel):
         if self._mtp_freeze_intent:
             self._mtp.freeze(self.strategy.unwrap_model(self.model))
         self.multi_adapter.reset_adapter_status()
+        # Per-tenant gradients parked between requests; see ``_stashed_gradients``.
+        self._tenant_grads: Dict[str, Dict[nn.Parameter, Optional[torch.Tensor]]] = {}
 
     def _check_adapter_valid(self, adapter_name: str):
         assert adapter_name and adapter_name in self.optimizer_group, (f'Use a valid adapter_name first, '
@@ -262,19 +264,19 @@ class MultiLoraMegatronModel(MegatronModel):
                          inputs: Union[InputFeature, List[InputFeature], Trajectory, List[Trajectory]],
                          **kwargs):
         self._check_adapter_valid(kwargs.get('adapter_name'))
-        with self.multi_adapter.adapter(kwargs.get('adapter_name')):
+        with self.multi_adapter.adapter(kwargs.get('adapter_name')), self._stashed_gradients(kwargs.get('adapter_name')):
             return super().forward_backward(inputs=inputs, **kwargs)
 
     @remote_function(dispatch='all')
     def step(self, **kwargs):
         self._check_adapter_valid(kwargs.get('adapter_name'))
-        with self.multi_adapter.adapter(kwargs.get('adapter_name')):
+        with self.multi_adapter.adapter(kwargs.get('adapter_name')), self._stashed_gradients(kwargs.get('adapter_name')):
             return super().step(**kwargs)
 
     @remote_function(dispatch='all')
     def zero_grad(self, **kwargs):
         self._check_adapter_valid(kwargs.get('adapter_name'))
-        with self.multi_adapter.adapter(kwargs.get('adapter_name')):
+        with self.multi_adapter.adapter(kwargs.get('adapter_name')), self._stashed_gradients(kwargs.get('adapter_name')):
             return super().zero_grad(**kwargs)
 
     @remote_function()
@@ -324,6 +326,35 @@ class MultiLoraMegatronModel(MegatronModel):
         finally:
             for module, orig in originals:
                 module.named_parameters = orig
+
+    @contextmanager
+    def _stashed_gradients(self, tenant_adapter_name: str):
+        """Keep a tenant's accumulated gradients out of the shared grad buffer between requests.
+
+        Every tenant's parameters live in the one mcore grad buffer, whose zeroing and
+        all-reduce cover the whole buffer. A request of another tenant interleaving between
+        this tenant's backward and step would then wipe or re-reduce its gradients. So a
+        gradient request starts by moving the tenant's stash into the buffer and ends by
+        moving the buffer back into the stash and zeroing the tenant's slots. The parameters
+        are the tenant's optimizer view (``optimizer_context``): its LoRA slot and head slot. A
+        parameter created after the wrap keeps its gradients on ``.grad`` and is already private.
+        """
+        stash = self._tenant_grads.get(tenant_adapter_name)
+        if stash is None:
+            with self.optimizer_context(tenant_adapter_name):
+                stash = self._tenant_grads[tenant_adapter_name] = {
+                    param: None for module in self.model for _, param in module.named_parameters() if hasattr(param, 'main_grad')}
+        for param, saved in stash.items():
+            if saved is not None:
+                param.main_grad.copy_(saved)
+        yield
+        for param, saved in stash.items():
+            main_grad = param.main_grad
+            if saved is None:
+                stash[param] = main_grad.detach().clone()
+            else:
+                saved.copy_(main_grad)
+            main_grad.zero_()
 
     @remote_function(dispatch='all')
     def set_optimizer(self, optimizer_cls: Union[Optimizer, Type[Optimizer], str], **kwargs):
@@ -659,5 +690,6 @@ class MultiLoraMegatronModel(MegatronModel):
     def remove_adapter(self, adapter_name: str):
         if adapter_name in self.optimizer_group:
             self.optimizer_group.pop(adapter_name)
+        self._tenant_grads.pop(adapter_name, None)
         self.multi_adapter.release_lora(adapter_name)
         self._release_task_head_slot(adapter_name)
