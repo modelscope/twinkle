@@ -241,6 +241,50 @@ def test_megatron_optimizer_context_keeps_the_bound_head(tmp_path):
                          'model.0.task_head_slot_0.seq_cls.classifier.bias'}, sorted(seen)
 
 
+def test_megatron_stashed_gradients_survive_another_tenants_request():
+    """Between requests a tenant's gradients sit in its own stash, not in the shared grad buffer.
+
+    The mcore grad buffer is zeroed and all-reduced as a whole, so another tenant's request
+    between this tenant's backward and step used to wipe its gradients. Kills: a dropped
+    stash-out (the buffer keeps them, and the next whole-buffer zeroing erases them) or a
+    dropped stash-in (the second backward starts from zeros instead of the accumulated ones).
+    """
+    import torch.nn as nn
+    from twinkle.model.megatron.multi_lora_megatron import MultiLoraMegatronModel
+
+    def slot_param():
+        parameter = nn.Parameter(torch.zeros(2, 2))
+        parameter.main_grad = torch.zeros(2, 2)  # a view of the shared buffer, as mcore DDP sets it
+        return parameter
+
+    mine, mine_b, theirs = slot_param(), slot_param(), slot_param()
+    module = SimpleNamespace(named_parameters=lambda prefix='', recurse=True, **kw: iter([
+        ('model.0.lora_A.lora_0.weight', mine),
+        ('model.0.lora_B.lora_0.weight', mine_b),
+        ('model.0.lora_A.lora_1.weight', theirs),
+    ]))
+    wrapper = SimpleNamespace(
+        model=[module],
+        task_head_slots=None,
+        _tenant_grads={},
+        multi_adapter=SimpleNamespace(find_lora_by_tenant=lambda tenant: SimpleNamespace(adapter_name='lora_0')),
+    )
+    # The real optimizer view: the tenant is lora_0 only, so the stash must leave lora_1 alone.
+    wrapper.optimizer_context = lambda tenant: MultiLoraMegatronModel.optimizer_context(wrapper, tenant)
+
+    with MultiLoraMegatronModel._stashed_gradients(wrapper, 'tenant_a'):
+        mine.main_grad.add_(1)
+        theirs.main_grad.add_(5)
+    assert mine.main_grad.count_nonzero() == 0  # parked, so no other tenant's request touches it
+    assert theirs.main_grad[0, 0] == 5  # not this tenant's to park or zero
+    with MultiLoraMegatronModel._stashed_gradients(wrapper, 'tenant_a'):
+        assert mine.main_grad[0, 0] == 1  # restored
+        mine.main_grad.add_(1)
+    assert mine.main_grad.count_nonzero() == 0
+    with MultiLoraMegatronModel._stashed_gradients(wrapper, 'tenant_a'):
+        assert mine.main_grad[0, 0] == 2
+
+
 def test_single_model_attached_head_trains(tmp_path, monkeypatch):
     """The single-model (non-multi-LoRA) attached head must reach the optimizer too.
 
