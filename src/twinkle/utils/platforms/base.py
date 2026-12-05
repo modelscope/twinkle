@@ -11,6 +11,10 @@ class Platform(ABC):
     def visible_device_env(platform: str = None) -> str:
         return Platform.get_platform(platform).visible_device_env()
 
+    @classmethod
+    def set_extra_envs(cls, env_vars: Dict[str, str]) -> None:
+        pass
+
     @staticmethod
     def device_prefix(platform: str = None) -> str:
         return Platform.get_platform(platform).device_prefix()
