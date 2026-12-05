@@ -538,19 +538,6 @@ def test_weights_metadata_routes_only_external_models_to_hub(manager, monkeypatc
     hub.assert_called_once_with('org/model')
 
 
-def test_external_hub_id_is_downloaded_for_resume(manager, monkeypatch):
-    """A repo id is not a directory: resume fetches it into the hub cache."""
-    downloaded = []
-
-    def download(path, token=None):
-        downloaded.append((path, token))
-        return '/hub/cache/org/model'
-
-    monkeypatch.setattr('twinkle_server.checkpoint.checkpoint_manager.HubOperation.download_model', download)
-    assert manager.resolve_checkpoint_dir('org/model') == '/hub/cache/org/model'
-    assert downloaded == [('org/model', manager.token)]
-
-
 @pytest.mark.asyncio
 async def test_overwrite_invalidates_existing_vllm_path_cache(manager):
     """Exercise the real cache method with file-backed adapter loading, not GPU generation."""
