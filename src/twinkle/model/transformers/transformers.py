@@ -2942,6 +2942,28 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         adapter_state = self.strategy.get_adapter_state_dict(self.model, adapter_name)
         return normalize_adapter_keys(adapter_state, adapter_name)
 
+    def _get_adapter_state_dict_for_sync(self, adapter_name: str) -> dict:
+        """Return adapter weights for LoRA-only rollout sync.
+
+        Prefers ``_get_adapter_state_dict_for_save`` when the training strategy
+        provides ``get_adapter_state_dict`` (so FSDP DTensor unsharding, ZeRO-3
+        LoRA gathering, and EP expert all-gather are applied), falling back to
+        PEFT's ``get_peft_model_state_dict`` under ``params_for_read`` otherwise.
+        """
+        strategy = getattr(self, 'strategy', None)
+        if strategy is not None and hasattr(strategy, 'get_adapter_state_dict'):
+            return self._get_adapter_state_dict_for_save(adapter_name)
+        from peft.utils import get_peft_model_state_dict
+
+        model = strategy.unwrap_model(self.model) if strategy is not None else self.model
+        params_ctx = (
+            strategy.params_for_read(self.model, list(model.parameters()))
+            if strategy is not None and hasattr(strategy, 'params_for_read')
+            else contextlib.nullcontext()
+        )
+        with params_ctx:
+            return get_peft_model_state_dict(model, adapter_name=adapter_name)
+
     def _optimizer_param_name_mapping(self, adapter_name: str, optimizer: Optimizer) -> Dict[str, str]:
         """Map runtime optimizer parameter names to checkpoint names."""
         return {}
@@ -3734,6 +3756,24 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         # inside it both leave through the ``with``, so the parameters never stay gathered behind
         # a read, and a stream that is never pulled never gathers anything.
         def weight_generator():
+            if adapter_name and base_sync_done and not merge_and_sync:
+                # LoRA-only mode: collect adapter weights via strategy/multi-adapter
+                # hooks so FSDP/EP-sharded and target-parameter 3D expert LoRA tensors
+                # are gathered rather than dropped (and avoid nested ZeRO-3 full-model
+                # params_for_read when strategy.get_adapter_state_dict handles gathering).
+                lora_state_dict = self._get_adapter_state_dict_for_sync(adapter_name)
+
+                names = []
+                for name, tensor in lora_state_dict.items():
+                    tensor = _checkpoint_tensor(tensor)
+                    if not tensor.is_contiguous():
+                        tensor = tensor.contiguous()
+                    name = normalize_param_name(name, keep_base_layer=True)
+                    names.append(name)
+                    yield name, tensor
+                print_weight_example(names)
+                return
+
             with self.strategy.params_for_read(self.model, list(model.parameters())):
                 _tied_duplicates = _local_tied_names()
 
@@ -3743,45 +3783,31 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                 # bare base while the trainer kept the trained adapter.
                 merged_peft = merge_and_sync and isinstance(model, PeftModel)
                 if adapter_name and (base_sync_done or merged_peft):
-                    if merge_and_sync:
-                        # LoRA Training and sync full model(merge_adapter)
-                        # merge and skip lora weigts(already merged)
-                        # trim prefix(base_model.model.) and suffix(.base_layer)
-                        def buckets():
-                            merge_here = isinstance(model, PeftModel) and getattr(self, '_lent_merged_model', None) is not model
-                            try:
-                                if merge_here:
-                                    model.merge_adapter()
-                                names = []
-                                for name, tensor in model.state_dict().items():
-                                    if is_lora_key(name) or is_trainable_tokens_key(name) or name in _tied_duplicates:
-                                        continue
-                                    tensor = _checkpoint_tensor(tensor)
-                                    name = normalize_param_name(name, keep_base_layer=False)
-                                    names.append(name)
-                                    yield name, tensor
-                                print_weight_example(names)
-                            finally:
-                                # A borrowed-device publication stays merged on CPU until reclaim.
-                                # Ordinary exports still own their temporary merge/unmerge pair.
-                                if merge_here:
-                                    model.unmerge_adapter()
-                        yield from buckets()
-                    else:
-                        # LoRA-only mode: send only adapter weights.
-                        # Use PEFT's get_peft_model_state_dict for clean LoRA extraction
-                        from peft.utils import get_peft_model_state_dict
-                        lora_state_dict = get_peft_model_state_dict(model, adapter_name=adapter_name)
-
-                        def buckets():
+                    # LoRA Training and sync full model(merge_adapter)
+                    # merge and skip lora weigts(already merged)
+                    # trim prefix(base_model.model.) and suffix(.base_layer)
+                    def buckets():
+                        merge_here = (
+                            isinstance(model, PeftModel) and getattr(self, '_lent_merged_model', None) is not model
+                        )
+                        try:
+                            if merge_here:
+                                model.merge_adapter()
                             names = []
-                            for name, tensor in lora_state_dict.items():
+                            for name, tensor in model.state_dict().items():
+                                if is_lora_key(name) or is_trainable_tokens_key(name) or name in _tied_duplicates:
+                                    continue
                                 tensor = _checkpoint_tensor(tensor)
-                                name = normalize_param_name(name, keep_base_layer=True)
+                                name = normalize_param_name(name, keep_base_layer=False)
                                 names.append(name)
                                 yield name, tensor
                             print_weight_example(names)
-                        yield from buckets()
+                        finally:
+                            # A borrowed-device publication stays merged on CPU until reclaim.
+                            # Ordinary exports still own their temporary merge/unmerge pair.
+                            if merge_here:
+                                model.unmerge_adapter()
+                    yield from buckets()
 
                 else:
                     # First full base-model sync.  When the sampler runs with
