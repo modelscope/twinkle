@@ -1,0 +1,5 @@
+# Optional, isolated dependencies for the OpenFisca France case environment.
+# Keep these out of Twinkle's base install; OpenFisca rules are AGPL-3.0.
+openfisca-france==176.1.10
+openfisca-core==44.7.1
+numpy==2.2.6
