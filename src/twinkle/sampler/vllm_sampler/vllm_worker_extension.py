@@ -119,6 +119,12 @@ def _rebuild_shared_memory(name: str, size: int):
     return tensor, shm
 
 
+def _fc_weight_sum(model) -> float | None:
+    """Sum of the draft head's ``fc.weight``; None when the draft architecture has no such head."""
+    weight = next((p for n, p in model.named_parameters() if n.endswith('fc.weight')), None)
+    return float(weight.float().sum()) if weight is not None else None
+
+
 class TwinkleWorkerExtension:
     """Extension class for vLLM workers to support weight synchronization.
 
@@ -847,7 +853,11 @@ class TwinkleWorkerExtension:
 
         n-gram and suffix-decoding proposers have no model at all; those return None legitimately.
         """
+        # The v2 runner (vLLM >= 0.29) keeps the proposer on ``speculator``; older releases use
+        # ``drafter``. Reading only ``drafter`` made this handoff a silent no-op on 0.33.
         drafter = getattr(self.model_runner, 'drafter', None)
+        if drafter is None:
+            drafter = getattr(self.model_runner, 'speculator', None)
         if drafter is None:
             return None
         model = getattr(drafter, 'model', None)
@@ -884,14 +894,18 @@ class TwinkleWorkerExtension:
         if drafter_model is None:
             return
         mtp_tensors = [name for name, _ in weights if 'mtp.' in name]
-        before = float(next(
-            (p for n, p in drafter_model.named_parameters() if n.endswith('fc.weight')), torch.zeros(())).sum())
+        has_head = any(name.endswith('fc.weight') for name, _ in weights)
+        before = _fc_weight_sum(drafter_model) if has_head else None
         self.feed_drafter(drafter_model, weights)
-        after = float(next(
-            (p for n, p in drafter_model.named_parameters() if n.endswith('fc.weight')), torch.zeros(())).sum())
+        after = None
+        if has_head:
+            # ``load_weights`` only queues its copies; without draining them this reads the old values.
+            Torch.synchronize(self.device)
+            after = _fc_weight_sum(drafter_model)
         # One call per bucket: most buckets carry no MTP tensors, so keep those off the info level.
-        log = logger.info if mtp_tensors else logger.debug
-        log(f'Drafter sync: {len(mtp_tensors)} MTP tensors, fc.weight {before} -> {after}')
+        log = logger.info if (mtp_tensors or has_head) else logger.debug
+        detail = f', fc.weight {before:.4f} -> {after:.4f}' if after is not None else ''
+        log(f'Drafter sync: {len(mtp_tensors)} MTP tensors{detail}')
 
     def get_state_keys(self):
         """Return internal parameter names; each loader adapts its own input names."""
