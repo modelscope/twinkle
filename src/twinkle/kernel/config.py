@@ -29,20 +29,30 @@ _QWEN_MOE = [
      'Qwen3MoeSparseMoeBlock'),
     ('transformers.models.qwen3_5_moe.modeling_qwen3_5_moe', 'Qwen3_5MoeRMSNorm', 'Qwen3_5MoeMLP', 'Qwen3_5MoeExperts',
      'Qwen3_5MoeSparseMoeBlock'),
+    ('transformers.models.qwen4_moe.modeling_qwen4_moe', 'Qwen4MoeTextRMSNorm', 'Qwen4MoeTextMLP',
+     'Qwen4MoeTextExperts', 'Qwen4MoeTextSparseMoeBlock'),
 ]
-# qwen3_5 Gated RMSNorm (forward-level replacement, no liger impl)
+# qwen3_5 / qwen4_moe Gated RMSNorm (forward-level replacement, no liger impl)
 _QWEN_GATED_RMS = {
     'transformers.models.qwen3_5.modeling_qwen3_5': 'Qwen3_5GatedRMSNorm',
     'transformers.models.qwen3_5_moe.modeling_qwen3_5_moe': 'Qwen3_5MoeGatedRMSNorm',
+    'transformers.models.qwen4_moe.modeling_qwen4_moe': 'Qwen4MoeTextRMSNormGated',
 }
-# Qwen3.5 uses partial_rotary_factor=0.25 + mrope_interleaved; liger's full-rotation
-# rotate_half impl is incompatible -> rotary chains for these two families are ('npu',) only
-_QWEN35_ROPE_NPU_ONLY = (
+# Qwen3.5 / Qwen4-MoE use partial RoPE (and Qwen4-MoE calls apply_rotary_pos_emb with k=None
+# in its QSA indexer); liger's full-rotation impl is incompatible -> ('npu',) only.
+_QWEN_ROPE_NPU_ONLY = (
     'transformers.models.qwen3_5.modeling_qwen3_5',
     'transformers.models.qwen3_5_moe.modeling_qwen3_5_moe',
+    'transformers.models.qwen4_moe.modeling_qwen4_moe',
 )
+# Qwen4MoeTextRMSNorm supports optional `group_size` (used in PLE and GatedResidual) alongside
+# zero-centered (1 + weight) scaling; liger does not support grouped RMSNorm -> ('npu',) only.
+_QWEN_RMS_NPU_ONLY = ('transformers.models.qwen4_moe.modeling_qwen4_moe', )
+# GLM4 uses interleaved rotate_half (0::2 / 1::2 pairs); npu_apply_rotary_pos_emb uses half-split
+# rotation -> keep GLM4 rotary off the NPU half-mode path.
+_GLM4_ROPE_EXCLUDED_NPU = ('transformers.models.glm4.modeling_glm4', )
 
-# ── llama families x8 (liger only) ──────────────────────────────────────
+# ── llama families x8 (npu first, liger fallback; glm4 rotary excludes npu) ─
 _LLAMA_STYLE = [
     ('transformers.models.llama.modeling_llama', 'LlamaRMSNorm', 'LlamaMLP'),
     ('transformers.models.mistral.modeling_mistral', 'MistralRMSNorm', 'MistralMLP'),
@@ -54,7 +64,7 @@ _LLAMA_STYLE = [
     ('transformers.models.internvl.modeling_internvl', 'InternVLRMSNorm', 'InternVLMLP'),
 ]
 
-# ── gemma families x4 (liger only: rms_norm + geglu) ────────────────────
+# ── gemma families x4 (npu first, liger fallback: rms_norm + geglu) ─────
 _GEMMA_STYLE = [
     ('transformers.models.gemma.modeling_gemma', 'GemmaRMSNorm', 'GemmaMLP'),
     ('transformers.models.gemma2.modeling_gemma2', 'Gemma2RMSNorm', 'Gemma2MLP'),
@@ -64,7 +74,7 @@ _GEMMA_STYLE = [
 
 
 def _rope_backends(module: str) -> tuple[str, ...]:
-    return ('npu', ) if module in _QWEN35_ROPE_NPU_ONLY else ('npu', 'liger')
+    return ('npu', ) if module in _QWEN_ROPE_NPU_ONLY else ('npu', 'liger')
 
 
 def _build() -> dict[Any, Any]:
@@ -84,7 +94,8 @@ def _build() -> dict[Any, Any]:
     # takes effect when explicitly chosen by the user; it never blocks the npu CANN
     # grouped-matmul fast path (absorbs the drop semantics of the old _prefer_cann_on_npu)
     for mod, rms, mlp, experts, block in _QWEN_MOE:
-        cfg[f'{mod}.{rms}'] = KernelChoice(op='rms_norm', backends=('npu', 'liger'))
+        rms_backends = ('npu', ) if mod in _QWEN_RMS_NPU_ONLY else ('npu', 'liger')
+        cfg[f'{mod}.{rms}'] = KernelChoice(op='rms_norm', backends=rms_backends)
         cfg[f'{mod}.apply_rotary_pos_emb'] = KernelChoice(op='rotary', backends=_rope_backends(mod))
         cfg[f'{mod}.{mlp}.forward'] = KernelChoice(op='swiglu', backends=('npu', 'liger'))
         cfg[f'{mod}.{experts}.forward'] = KernelChoice(op='moe_experts', backends=('npu', ))
@@ -98,14 +109,15 @@ def _build() -> dict[Any, Any]:
     cfg['transformers.models.qwen2_5_vl.modeling_qwen2_5_vl.apply_multimodal_rotary_pos_emb'] = KernelChoice(
         op='multimodal_rotary', backends=('npu', ))
 
-    # llama families x3 ops, gemma families x2 ops (liger only)
+    # llama families x3 ops, gemma families x2 ops (npu first, liger fallback)
     for mod, rms, mlp in _LLAMA_STYLE:
-        cfg[f'{mod}.{rms}'] = KernelChoice(op='rms_norm', backends=('liger', ))
-        cfg[f'{mod}.apply_rotary_pos_emb'] = KernelChoice(op='rotary', backends=('liger', ))
-        cfg[f'{mod}.{mlp}.forward'] = KernelChoice(op='swiglu', backends=('liger', ))
+        cfg[f'{mod}.{rms}'] = KernelChoice(op='rms_norm', backends=('npu', 'liger'))
+        rope_backends = ('liger', ) if mod in _GLM4_ROPE_EXCLUDED_NPU else ('npu', 'liger')
+        cfg[f'{mod}.apply_rotary_pos_emb'] = KernelChoice(op='rotary', backends=rope_backends)
+        cfg[f'{mod}.{mlp}.forward'] = KernelChoice(op='swiglu', backends=('npu', 'liger'))
     for mod, rms, mlp in _GEMMA_STYLE:
-        cfg[f'{mod}.{rms}'] = KernelChoice(op='rms_norm', backends=('liger', ))
-        cfg[f'{mod}.{mlp}.forward'] = KernelChoice(op='geglu', backends=('liger', ))
+        cfg[f'{mod}.{rms}'] = KernelChoice(op='rms_norm', backends=('npu', 'liger'))
+        cfg[f'{mod}.{mlp}.forward'] = KernelChoice(op='geglu', backends=('npu', 'liger'))
 
     # logical target: handled by a custom installer (never resolved by the generic replacer)
     cfg['sdpa'] = KernelChoice(op='sdpa_attention', backends=('npu', ))
