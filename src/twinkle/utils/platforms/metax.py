@@ -36,6 +36,8 @@ def ensure_vllm_metax_patch() -> None:
 class Metax(GPU):
     """Metax MACA GPU: inherits every CUDA-compat behavior from GPU."""
 
+    ray_resource_name = 'GPU'
+
     @staticmethod
     def ensure_vllm_patch() -> None:
         ensure_vllm_metax_patch()
