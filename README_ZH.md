@@ -417,6 +417,7 @@ for epoch in range(3):
 | 组件类型 | 组件链接                                                                                           | 组件功能                                                                      | 作者              |
 | -------- | -------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------- | ----------------- |
 | Patch    | [qwen3_moe_transformers4_patch](https://www.modelscope.cn/models/twinkle-kit/qwen3_moe_transformers4_patch) | 修复 Qwen3 MoE 模型在 FSDP2 训练期间挂起的问题，适用于 transformers==4.x | ModelScope 官方 |
+| Cookbook | [多轮 MoE 路由重放训练基准](cookbook/rl/grpo/routing_replay_benchmark/README.md) | 在固定工具轨迹上对比原生路由数组与回调转换的训练耗时 | diaochengxi |
 
 ## 开源贡献
 
