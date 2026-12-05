@@ -51,6 +51,20 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__.replace('twinkle_server', 'twinkle.server', 1))
 
 
+async def _cancel_and_drain(execution: asyncio.Task) -> None:
+    if not execution.done() and not execution.cancelling():
+        execution.cancel()
+    while not execution.done():
+        try:
+            await asyncio.shield(execution)
+        except asyncio.CancelledError:
+            continue
+        except Exception:
+            break
+    if not execution.cancelled():
+        execution.exception()
+
+
 def _exception_summary(exc: BaseException) -> str:
     """Build a single-line summary, unwrapping Ray's transport wrapper.
 
@@ -464,19 +478,7 @@ class ComputeWorker:
                 # A timeout ends the client future, not the backend operation.
                 # Retain this task's sole capacity reservation until it exits.
                 if execution is not None:
-                    if not execution.done():
-                        execution.cancel()
-                    while not execution.done():
-                        try:
-                            await asyncio.shield(execution)
-                        except asyncio.CancelledError:
-                            if not execution.done() and not execution.cancelling():
-                                execution.cancel()
-                            continue
-                        except Exception:
-                            break
-                    if not execution.cancelled():
-                        execution.exception()
+                    await _cancel_and_drain(execution)
                 if track_execution and (fingerprint is None or claimed):
                     await self._state.mark_future_execution_finished(task.request_id)
 
@@ -509,6 +511,7 @@ class ComputeWorker:
         exec_time = 0.0
         executed = False
         finished_at = None
+        checkpoint_task: asyncio.Task | None = None
         queue_attrs = {
             **task.correlation_attrs(),
             'twinkle.deployment': self._deployment_name or 'unknown',
@@ -531,10 +534,17 @@ class ComputeWorker:
                         if self._gpu_selector:
                             span.set_attribute('twinkle.compute_gpus', self._gpu_selector)
                     executed = True
+                    operation = task.coro_factory()
+                    if checkpoint is not None:
+                        # The future can time out while ranks or storage I/O still own the checkpoint.
+                        checkpoint_task = asyncio.create_task(operation)
+                        operation = asyncio.shield(checkpoint_task)
                     result = await asyncio.wait_for(
-                        task.coro_factory(), timeout=self._config.effective_execution_timeout)
+                        operation, timeout=self._config.effective_execution_timeout)
                     finished_at = time.time()
                 finally:
+                    if checkpoint_task is not None and not checkpoint_task.done():
+                        checkpoint_task.cancel()
                     exec_time = time.monotonic() - exec_start
                     checkpoint_execution.reset(checkpoint_binding)
                     current_tenant_fingerprint.reset(binding)
@@ -569,13 +579,6 @@ class ComputeWorker:
                              f'type={task_type}', extra=task.log_fields(task_status, trace_id))
                 # asyncio.TimeoutError and Ray_Get_Timeout are 504/Server.
                 await self._store_task_failed(task, error, QueueState.ACTIVE.value, reason_code='execution_timeout')
-                # Probe actor liveness after a timeout so an operator learns the replica's
-                # state without waiting for a second request to also time out.
-                if self._on_backend_timeout is not None and (checkpoint is None or checkpoint.backend_unsafe):
-                    try:
-                        await self._on_backend_timeout()
-                    except Exception as exc:
-                        logger.error('[ComputeWorker] Backend-timeout probe failed (%s)', type(exc).__name__)
             except BackendBusyError as exc:
                 task_status = 'failed'
                 set_span_error(span, 'backend_gate_unavailable')
@@ -625,6 +628,14 @@ class ComputeWorker:
                     traceback_text=traceback.format_exc(),
                 )
             finally:
+                if checkpoint_task is not None:
+                    await _cancel_and_drain(checkpoint_task)
+                if (task_status == 'timeout' and self._on_backend_timeout is not None
+                        and (checkpoint is None or checkpoint.backend_unsafe)):
+                    try:
+                        await self._on_backend_timeout()
+                    except Exception as exc:
+                        logger.error('[ComputeWorker] Backend-timeout probe failed (%s)', type(exc).__name__)
                 span.set_attribute('twinkle.task_outcome', task_status)
                 if executed:
                     self._record_execution_time(task, exec_time)

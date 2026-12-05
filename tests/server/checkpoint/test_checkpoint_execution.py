@@ -219,6 +219,42 @@ async def test_restore_reads_checkpoint_while_peer_advances(tmp_path, monkeypatc
 
 
 @pytest.mark.asyncio
+async def test_checkpoint_timeout_settles_future_before_releasing_its_queue():
+    queue = _DummyQueue()
+    queue._task_queue_config = TaskQueueConfig(execution_timeout=0.2)
+    queue.enable_compute_worker()
+    started, draining, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def restore():
+        checkpoint_execution.get().io_started.set()
+        started.set()
+        try:
+            await asyncio.Future()
+        finally:
+            draining.set()
+            await release.wait()
+
+    async def step():
+        return 'advanced'
+
+    try:
+        active = await queue.schedule_task(restore, model_id='training-a', checkpoint_kind='restore')
+        await asyncio.wait_for(started.wait(), 2)
+        same = await queue.schedule_task(step, model_id='training-a')
+        peer = await queue.schedule_task(step, model_id='training-b')
+        await asyncio.wait_for(draining.wait(), 2)
+        result = await _terminal(queue, active['request_id'])
+        assert result['status'] == 'failed' and result['failure']['reason_code'] == 'execution_timeout'
+        assert (await _terminal(queue, peer['request_id']))['result'] == 'advanced'
+        assert (await queue.state.get_future(same['request_id']))['status'] == 'queued'
+        release.set()
+        assert (await _terminal(queue, same['request_id']))['result'] == 'advanced'
+    finally:
+        release.set()
+        await queue._compute_worker.stop()
+
+
+@pytest.mark.asyncio
 async def test_queued_request_expires_before_active_backend_returns():
     queue = _DummyQueue()
     queue._task_queue_config = TaskQueueConfig(queue_timeout=0.05)
