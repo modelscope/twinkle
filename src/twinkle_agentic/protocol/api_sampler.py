@@ -47,9 +47,12 @@ def _normalise_assistant(reply: Any, turn: int) -> dict[str, Any]:
 class APISampler:
     """Normalize one :class:`API` turn into a :class:`SampledSequence`.
 
-    Holds the local ``template`` (an API turn's text must be tokenised the way
-    the trainer reads it back, not by the endpoint) and the tool schema the
-    endpoint should see; both live on the complete trajectory.
+    Holds the optional local ``template`` and the tool schema the endpoint should
+    see; both live on the complete trajectory. With a template, an API turn's
+    text is tokenised the way the trainer reads it back (not by the endpoint),
+    so the turn carries token ids; without one -- a client that has no local
+    model for the served name -- the turn is adopted on the message list only
+    and carries no tokens.
 
     Also sampler-shaped (:meth:`sample`), so a rollout takes it in place of a sampler.
     """
@@ -57,7 +60,7 @@ class APISampler:
     def __init__(
         self,
         api: API,
-        template: Template,
+        template: Template | None = None,
         *,
         tools: list[dict[str, Any]] | None = None,
         appended_as: Literal["demonstration", "context"] = "demonstration",
@@ -65,6 +68,8 @@ class APISampler:
     ):
         """
         Args:
+            template: the local template to tokenise the reply with; ``None`` when the
+                served model has no local copy (the reply then stays text-only).
             appended_as: how the turn enters training -- ``'demonstration'``
                 (scored by SFT, skipped by RL) or ``'context'`` (no loss).
                 ``'completion'`` is refused: it would claim a per-token log-prob
@@ -118,14 +123,21 @@ class APISampler:
         turn = sum(message.get("role") == "assistant" for message in messages) + 1
         reply = _normalise_assistant(reply, turn)
 
-        if "input_ids" not in feature:
-            feature = self.template.encode_prompt(feature, backend="transformers")
-        new_tokens = encode_appended_turn(messages, reply, self.template, tools)
-        # The reply is already a decoded message: append it through the template's single
-        # "append one turn" entry, which owns the messages / engine ids / reasoning_started
-        # bookkeeping, instead of re-deriving that tail here.
-        new_input_feature = self.template.append_completion(
-            feature, new_tokens, appended_as=self.appended_as, message=reply)
+        if self.template is None:
+            # No local template to encode with: adopt the reply as the next assistant message
+            # (its tool calls stay structural) and report no tokens.
+            feature["messages"] = [*messages, reply]
+            new_tokens = []
+            new_input_feature = feature
+        else:
+            if "input_ids" not in feature:
+                feature = self.template.encode_prompt(feature, backend="transformers")
+            new_tokens = encode_appended_turn(messages, reply, self.template, tools)
+            # The reply is already a decoded message: append it through the template's single
+            # "append one turn" entry, which owns the messages / engine ids / reasoning_started
+            # bookkeeping, instead of re-deriving that tail here.
+            new_input_feature = self.template.append_completion(
+                feature, new_tokens, appended_as=self.appended_as, message=reply)
 
         return SampledSequence(
             stop_reason=_FINISH_TO_STOP.get(reply.get("finish_reason"), "stop"),
