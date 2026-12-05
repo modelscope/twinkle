@@ -2088,7 +2088,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             **kwargs,
         )
         if not transactional:
-            return outputs
+            return self._detach_outputs(outputs)
 
         metric_step = optimizer_config.cur_step - 1 if finalize_gradients else optimizer_config.cur_step
         optimizer_config.accumulate_metrics(True, include_default=False, metric_step=metric_step)
@@ -2097,7 +2097,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         status.outputs = None
         total_loss = optimizer_config.record_transaction_loss(outputs.get('loss', 0.0), finalize_gradients)
         if not finalize_gradients:
-            return outputs
+            return self._detach_outputs(outputs)
 
         dp_world_size = self.device_mesh._get_dp_fsdp_world_size() if self.device_mesh is not None else 1
         status.num_tokens += 1.0 / dp_world_size
