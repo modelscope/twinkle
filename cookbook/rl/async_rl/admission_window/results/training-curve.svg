@@ -1,0 +1,469 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1400" height="942" viewBox="0 0 1400 942" role="img">
+<style>
+text{font-family:'Microsoft YaHei','Noto Sans CJK SC','Source Han Sans SC',sans-serif;fill:#20242a}
+.title{font-size:25px;font-weight:700}
+.subtitle{font-size:13px;fill:#5b6470}
+.panel-title{font-size:16px;font-weight:700}
+.axis-label{font-size:12px;fill:#424a54}
+.tick{font-size:11px;fill:#66707c}
+.legend{font-size:12px}
+.panel{fill:#ffffff;stroke:#d8dde4;stroke-width:1}
+.grid{stroke:#e7ebef;stroke-width:1}
+.axis{stroke:#818b97;stroke-width:1.2}
+</style>
+<rect width="1400" height="942" fill="#f7f8fa"/>
+<text class="title" x="54" y="44">基线 vs 候选：训练窗口曲线</text>
+<text class="subtitle" x="54" y="70">来源：实测输出；运行文件 6 个；批次按 step 对齐</text>
+<line x1="54" y1="96" x2="80" y2="96" stroke="#2457A6" stroke-width="3" stroke-dasharray=""/>
+<circle cx="67.00" cy="96.00" r="3.2" fill="#2457A6"/>
+<text class="legend" x="88" y="100">基线_种子716</text>
+<line x1="369" y1="96" x2="395" y2="96" stroke="#2457A6" stroke-width="3" stroke-dasharray="9 5"/>
+<rect x="379.00" y="93.00" width="6" height="6" fill="#2457A6"/>
+<text class="legend" x="403" y="100">基线_种子2719</text>
+<line x1="684" y1="96" x2="710" y2="96" stroke="#2457A6" stroke-width="3" stroke-dasharray="3 4"/>
+<path d="M 697.00 92.00 L 693.00 99.00 L 701.00 99.00 Z" fill="#2457A6"/>
+<text class="legend" x="718" y="100">基线_种子4331</text>
+<line x1="999" y1="96" x2="1025" y2="96" stroke="#C55A11" stroke-width="3" stroke-dasharray="13 4 2 4"/>
+<path d="M 1012.00 92.00 L 1016.00 96.00 L 1012.00 100.00 L 1008.00 96.00 Z" fill="#C55A11"/>
+<text class="legend" x="1033" y="100">候选_种子716</text>
+<line x1="54" y1="122" x2="80" y2="122" stroke="#C55A11" stroke-width="3" stroke-dasharray="5 3"/>
+<circle cx="67.00" cy="122.00" r="3.2" fill="#C55A11"/>
+<text class="legend" x="88" y="126">候选_种子2719</text>
+<line x1="369" y1="122" x2="395" y2="122" stroke="#C55A11" stroke-width="3" stroke-dasharray="2 4"/>
+<rect x="379.00" y="119.00" width="6" height="6" fill="#C55A11"/>
+<text class="legend" x="403" y="126">候选_种子4331</text>
+<rect class="panel" x="54" y="144" width="627.0" height="345" rx="4"/>
+<text class="panel-title" x="72" y="172">累计时间</text>
+<text class="axis-label" x="72" y="188">累计时间（秒）</text>
+<line class="grid" x1="122" y1="437.00" x2="657.0" y2="437.00"/>
+<text class="tick" x="112" y="441.00" text-anchor="end">0</text>
+<line class="grid" x1="122" y1="376.25" x2="657.0" y2="376.25"/>
+<text class="tick" x="112" y="380.25" text-anchor="end">20</text>
+<line class="grid" x1="122" y1="315.50" x2="657.0" y2="315.50"/>
+<text class="tick" x="112" y="319.50" text-anchor="end">40</text>
+<line class="grid" x1="122" y1="254.75" x2="657.0" y2="254.75"/>
+<text class="tick" x="112" y="258.75" text-anchor="end">60</text>
+<line class="grid" x1="122" y1="194.00" x2="657.0" y2="194.00"/>
+<text class="tick" x="112" y="198.00" text-anchor="end">80</text>
+<line class="axis" x1="122" y1="437" x2="657.0" y2="437"/>
+<line class="axis" x1="122" y1="194" x2="122" y2="437"/>
+<line class="axis" x1="122.00" y1="437" x2="122.00" y2="442"/>
+<text class="tick" x="122.00" y="457" text-anchor="middle">1</text>
+<line class="axis" x1="219.27" y1="437" x2="219.27" y2="442"/>
+<text class="tick" x="219.27" y="457" text-anchor="middle">3</text>
+<line class="axis" x1="316.55" y1="437" x2="316.55" y2="442"/>
+<text class="tick" x="316.55" y="457" text-anchor="middle">5</text>
+<line class="axis" x1="413.82" y1="437" x2="413.82" y2="442"/>
+<text class="tick" x="413.82" y="457" text-anchor="middle">7</text>
+<line class="axis" x1="462.45" y1="437" x2="462.45" y2="442"/>
+<text class="tick" x="462.45" y="457" text-anchor="middle">8</text>
+<line class="axis" x1="559.73" y1="437" x2="559.73" y2="442"/>
+<text class="tick" x="559.73" y="457" text-anchor="middle">10</text>
+<line class="axis" x1="657.00" y1="437" x2="657.00" y2="442"/>
+<text class="tick" x="657.00" y="457" text-anchor="middle">12</text>
+<text class="axis-label" x="389.5" y="477" text-anchor="middle">批次</text>
+<path d="M 122.00 429.79 L 170.64 424.63 L 219.27 415.19 L 267.91 402.23 L 316.55 387.52 L 365.18 369.30 L 413.82 350.36 L 462.45 327.37 L 511.09 300.55 L 559.73 279.84 L 608.36 264.12 L 657.00 253.06" fill="none" stroke="#2457A6" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray=""/>
+<circle cx="122.00" cy="429.79" r="3.2" fill="#2457A6"/>
+<circle cx="170.64" cy="424.63" r="3.2" fill="#2457A6"/>
+<circle cx="219.27" cy="415.19" r="3.2" fill="#2457A6"/>
+<circle cx="267.91" cy="402.23" r="3.2" fill="#2457A6"/>
+<circle cx="316.55" cy="387.52" r="3.2" fill="#2457A6"/>
+<circle cx="365.18" cy="369.30" r="3.2" fill="#2457A6"/>
+<circle cx="413.82" cy="350.36" r="3.2" fill="#2457A6"/>
+<circle cx="462.45" cy="327.37" r="3.2" fill="#2457A6"/>
+<circle cx="511.09" cy="300.55" r="3.2" fill="#2457A6"/>
+<circle cx="559.73" cy="279.84" r="3.2" fill="#2457A6"/>
+<circle cx="608.36" cy="264.12" r="3.2" fill="#2457A6"/>
+<circle cx="657.00" cy="253.06" r="3.2" fill="#2457A6"/>
+<path d="M 122.00 429.78 L 170.64 424.64 L 219.27 415.33 L 267.91 400.74 L 316.55 386.01 L 365.18 368.08 L 413.82 349.10 L 462.45 326.23 L 511.09 299.96 L 559.73 278.83 L 608.36 262.97 L 657.00 251.62" fill="none" stroke="#2457A6" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="9 5"/>
+<rect x="119.00" y="426.78" width="6" height="6" fill="#2457A6"/>
+<rect x="167.64" y="421.64" width="6" height="6" fill="#2457A6"/>
+<rect x="216.27" y="412.33" width="6" height="6" fill="#2457A6"/>
+<rect x="264.91" y="397.74" width="6" height="6" fill="#2457A6"/>
+<rect x="313.55" y="383.01" width="6" height="6" fill="#2457A6"/>
+<rect x="362.18" y="365.08" width="6" height="6" fill="#2457A6"/>
+<rect x="410.82" y="346.10" width="6" height="6" fill="#2457A6"/>
+<rect x="459.45" y="323.23" width="6" height="6" fill="#2457A6"/>
+<rect x="508.09" y="296.96" width="6" height="6" fill="#2457A6"/>
+<rect x="556.73" y="275.83" width="6" height="6" fill="#2457A6"/>
+<rect x="605.36" y="259.97" width="6" height="6" fill="#2457A6"/>
+<rect x="654.00" y="248.62" width="6" height="6" fill="#2457A6"/>
+<path d="M 122.00 429.66 L 170.64 424.62 L 219.27 414.94 L 267.91 401.50 L 316.55 386.63 L 365.18 368.17 L 413.82 349.50 L 462.45 326.54 L 511.09 300.25 L 559.73 279.28 L 608.36 263.42 L 657.00 252.00" fill="none" stroke="#2457A6" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="3 4"/>
+<path d="M 122.00 425.66 L 118.00 432.66 L 126.00 432.66 Z" fill="#2457A6"/>
+<path d="M 170.64 420.62 L 166.64 427.62 L 174.64 427.62 Z" fill="#2457A6"/>
+<path d="M 219.27 410.94 L 215.27 417.94 L 223.27 417.94 Z" fill="#2457A6"/>
+<path d="M 267.91 397.50 L 263.91 404.50 L 271.91 404.50 Z" fill="#2457A6"/>
+<path d="M 316.55 382.63 L 312.55 389.63 L 320.55 389.63 Z" fill="#2457A6"/>
+<path d="M 365.18 364.17 L 361.18 371.17 L 369.18 371.17 Z" fill="#2457A6"/>
+<path d="M 413.82 345.50 L 409.82 352.50 L 417.82 352.50 Z" fill="#2457A6"/>
+<path d="M 462.45 322.54 L 458.45 329.54 L 466.45 329.54 Z" fill="#2457A6"/>
+<path d="M 511.09 296.25 L 507.09 303.25 L 515.09 303.25 Z" fill="#2457A6"/>
+<path d="M 559.73 275.28 L 555.73 282.28 L 563.73 282.28 Z" fill="#2457A6"/>
+<path d="M 608.36 259.42 L 604.36 266.42 L 612.36 266.42 Z" fill="#2457A6"/>
+<path d="M 657.00 248.00 L 653.00 255.00 L 661.00 255.00 Z" fill="#2457A6"/>
+<path d="M 122.00 429.05 L 170.64 423.04 L 219.27 415.84 L 267.91 408.39 L 316.55 402.32 L 365.18 395.73 L 413.82 389.00 L 462.45 382.45 L 511.09 375.65 L 559.73 368.99 L 608.36 362.47 L 657.00 355.68" fill="none" stroke="#C55A11" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="13 4 2 4"/>
+<path d="M 122.00 425.05 L 126.00 429.05 L 122.00 433.05 L 118.00 429.05 Z" fill="#C55A11"/>
+<path d="M 170.64 419.04 L 174.64 423.04 L 170.64 427.04 L 166.64 423.04 Z" fill="#C55A11"/>
+<path d="M 219.27 411.84 L 223.27 415.84 L 219.27 419.84 L 215.27 415.84 Z" fill="#C55A11"/>
+<path d="M 267.91 404.39 L 271.91 408.39 L 267.91 412.39 L 263.91 408.39 Z" fill="#C55A11"/>
+<path d="M 316.55 398.32 L 320.55 402.32 L 316.55 406.32 L 312.55 402.32 Z" fill="#C55A11"/>
+<path d="M 365.18 391.73 L 369.18 395.73 L 365.18 399.73 L 361.18 395.73 Z" fill="#C55A11"/>
+<path d="M 413.82 385.00 L 417.82 389.00 L 413.82 393.00 L 409.82 389.00 Z" fill="#C55A11"/>
+<path d="M 462.45 378.45 L 466.45 382.45 L 462.45 386.45 L 458.45 382.45 Z" fill="#C55A11"/>
+<path d="M 511.09 371.65 L 515.09 375.65 L 511.09 379.65 L 507.09 375.65 Z" fill="#C55A11"/>
+<path d="M 559.73 364.99 L 563.73 368.99 L 559.73 372.99 L 555.73 368.99 Z" fill="#C55A11"/>
+<path d="M 608.36 358.47 L 612.36 362.47 L 608.36 366.47 L 604.36 362.47 Z" fill="#C55A11"/>
+<path d="M 657.00 351.68 L 661.00 355.68 L 657.00 359.68 L 653.00 355.68 Z" fill="#C55A11"/>
+<path d="M 122.00 429.17 L 170.64 423.46 L 219.27 416.90 L 267.91 410.54 L 316.55 404.43 L 365.18 398.46 L 413.82 392.80 L 462.45 386.14 L 511.09 379.82 L 559.73 374.22 L 608.36 368.13 L 657.00 361.84" fill="none" stroke="#C55A11" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="5 3"/>
+<circle cx="122.00" cy="429.17" r="3.2" fill="#C55A11"/>
+<circle cx="170.64" cy="423.46" r="3.2" fill="#C55A11"/>
+<circle cx="219.27" cy="416.90" r="3.2" fill="#C55A11"/>
+<circle cx="267.91" cy="410.54" r="3.2" fill="#C55A11"/>
+<circle cx="316.55" cy="404.43" r="3.2" fill="#C55A11"/>
+<circle cx="365.18" cy="398.46" r="3.2" fill="#C55A11"/>
+<circle cx="413.82" cy="392.80" r="3.2" fill="#C55A11"/>
+<circle cx="462.45" cy="386.14" r="3.2" fill="#C55A11"/>
+<circle cx="511.09" cy="379.82" r="3.2" fill="#C55A11"/>
+<circle cx="559.73" cy="374.22" r="3.2" fill="#C55A11"/>
+<circle cx="608.36" cy="368.13" r="3.2" fill="#C55A11"/>
+<circle cx="657.00" cy="361.84" r="3.2" fill="#C55A11"/>
+<path d="M 122.00 429.87 L 170.64 424.59 L 219.27 418.17 L 267.91 411.55 L 316.55 405.21 L 365.18 399.22 L 413.82 393.04 L 462.45 386.86 L 511.09 381.28 L 559.73 374.63 L 608.36 367.97 L 657.00 361.82" fill="none" stroke="#C55A11" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="2 4"/>
+<rect x="119.00" y="426.87" width="6" height="6" fill="#C55A11"/>
+<rect x="167.64" y="421.59" width="6" height="6" fill="#C55A11"/>
+<rect x="216.27" y="415.17" width="6" height="6" fill="#C55A11"/>
+<rect x="264.91" y="408.55" width="6" height="6" fill="#C55A11"/>
+<rect x="313.55" y="402.21" width="6" height="6" fill="#C55A11"/>
+<rect x="362.18" y="396.22" width="6" height="6" fill="#C55A11"/>
+<rect x="410.82" y="390.04" width="6" height="6" fill="#C55A11"/>
+<rect x="459.45" y="383.86" width="6" height="6" fill="#C55A11"/>
+<rect x="508.09" y="378.28" width="6" height="6" fill="#C55A11"/>
+<rect x="556.73" y="371.63" width="6" height="6" fill="#C55A11"/>
+<rect x="605.36" y="364.97" width="6" height="6" fill="#C55A11"/>
+<rect x="654.00" y="358.82" width="6" height="6" fill="#C55A11"/>
+<rect class="panel" x="719.0" y="144" width="627.0" height="345" rx="4"/>
+<text class="panel-title" x="737.0" y="172">过期 episode</text>
+<text class="axis-label" x="737.0" y="188">累计过期 episode</text>
+<line class="grid" x1="787.0" y1="437.00" x2="1322.0" y2="437.00"/>
+<text class="tick" x="777.0" y="441.00" text-anchor="end">0</text>
+<line class="grid" x1="787.0" y1="388.40" x2="1322.0" y2="388.40"/>
+<text class="tick" x="777.0" y="392.40" text-anchor="end">50</text>
+<line class="grid" x1="787.0" y1="339.80" x2="1322.0" y2="339.80"/>
+<text class="tick" x="777.0" y="343.80" text-anchor="end">100</text>
+<line class="grid" x1="787.0" y1="291.20" x2="1322.0" y2="291.20"/>
+<text class="tick" x="777.0" y="295.20" text-anchor="end">150</text>
+<line class="grid" x1="787.0" y1="242.60" x2="1322.0" y2="242.60"/>
+<text class="tick" x="777.0" y="246.60" text-anchor="end">200</text>
+<line class="grid" x1="787.0" y1="194.00" x2="1322.0" y2="194.00"/>
+<text class="tick" x="777.0" y="198.00" text-anchor="end">250</text>
+<line class="axis" x1="787.0" y1="437" x2="1322.0" y2="437"/>
+<line class="axis" x1="787.0" y1="194" x2="787.0" y2="437"/>
+<line class="axis" x1="787.00" y1="437" x2="787.00" y2="442"/>
+<text class="tick" x="787.00" y="457" text-anchor="middle">1</text>
+<line class="axis" x1="884.27" y1="437" x2="884.27" y2="442"/>
+<text class="tick" x="884.27" y="457" text-anchor="middle">3</text>
+<line class="axis" x1="981.55" y1="437" x2="981.55" y2="442"/>
+<text class="tick" x="981.55" y="457" text-anchor="middle">5</text>
+<line class="axis" x1="1078.82" y1="437" x2="1078.82" y2="442"/>
+<text class="tick" x="1078.82" y="457" text-anchor="middle">7</text>
+<line class="axis" x1="1127.45" y1="437" x2="1127.45" y2="442"/>
+<text class="tick" x="1127.45" y="457" text-anchor="middle">8</text>
+<line class="axis" x1="1224.73" y1="437" x2="1224.73" y2="442"/>
+<text class="tick" x="1224.73" y="457" text-anchor="middle">10</text>
+<line class="axis" x1="1322.00" y1="437" x2="1322.00" y2="442"/>
+<text class="tick" x="1322.00" y="457" text-anchor="middle">12</text>
+<text class="axis-label" x="1054.5" y="477" text-anchor="middle">批次</text>
+<path d="M 787.00 437.00 L 835.64 433.11 L 884.27 425.34 L 932.91 413.67 L 981.55 398.12 L 1030.18 376.74 L 1078.82 351.46 L 1127.45 320.36 L 1176.09 283.42 L 1224.73 254.26 L 1273.36 234.82 L 1322.00 223.16" fill="none" stroke="#2457A6" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray=""/>
+<circle cx="787.00" cy="437.00" r="3.2" fill="#2457A6"/>
+<circle cx="835.64" cy="433.11" r="3.2" fill="#2457A6"/>
+<circle cx="884.27" cy="425.34" r="3.2" fill="#2457A6"/>
+<circle cx="932.91" cy="413.67" r="3.2" fill="#2457A6"/>
+<circle cx="981.55" cy="398.12" r="3.2" fill="#2457A6"/>
+<circle cx="1030.18" cy="376.74" r="3.2" fill="#2457A6"/>
+<circle cx="1078.82" cy="351.46" r="3.2" fill="#2457A6"/>
+<circle cx="1127.45" cy="320.36" r="3.2" fill="#2457A6"/>
+<circle cx="1176.09" cy="283.42" r="3.2" fill="#2457A6"/>
+<circle cx="1224.73" cy="254.26" r="3.2" fill="#2457A6"/>
+<circle cx="1273.36" cy="234.82" r="3.2" fill="#2457A6"/>
+<circle cx="1322.00" cy="223.16" r="3.2" fill="#2457A6"/>
+<path d="M 787.00 437.00 L 835.64 433.11 L 884.27 425.34 L 932.91 413.67 L 981.55 398.12 L 1030.18 376.74 L 1078.82 351.46 L 1127.45 320.36 L 1176.09 283.42 L 1224.73 254.26 L 1273.36 234.82 L 1322.00 223.16" fill="none" stroke="#2457A6" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="9 5"/>
+<rect x="784.00" y="434.00" width="6" height="6" fill="#2457A6"/>
+<rect x="832.64" y="430.11" width="6" height="6" fill="#2457A6"/>
+<rect x="881.27" y="422.34" width="6" height="6" fill="#2457A6"/>
+<rect x="929.91" y="410.67" width="6" height="6" fill="#2457A6"/>
+<rect x="978.55" y="395.12" width="6" height="6" fill="#2457A6"/>
+<rect x="1027.18" y="373.74" width="6" height="6" fill="#2457A6"/>
+<rect x="1075.82" y="348.46" width="6" height="6" fill="#2457A6"/>
+<rect x="1124.45" y="317.36" width="6" height="6" fill="#2457A6"/>
+<rect x="1173.09" y="280.42" width="6" height="6" fill="#2457A6"/>
+<rect x="1221.73" y="251.26" width="6" height="6" fill="#2457A6"/>
+<rect x="1270.36" y="231.82" width="6" height="6" fill="#2457A6"/>
+<rect x="1319.00" y="220.16" width="6" height="6" fill="#2457A6"/>
+<path d="M 787.00 437.00 L 835.64 433.11 L 884.27 425.34 L 932.91 413.67 L 981.55 398.12 L 1030.18 376.74 L 1078.82 351.46 L 1127.45 320.36 L 1176.09 283.42 L 1224.73 254.26 L 1273.36 234.82 L 1322.00 223.16" fill="none" stroke="#2457A6" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="3 4"/>
+<path d="M 787.00 433.00 L 783.00 440.00 L 791.00 440.00 Z" fill="#2457A6"/>
+<path d="M 835.64 429.11 L 831.64 436.11 L 839.64 436.11 Z" fill="#2457A6"/>
+<path d="M 884.27 421.34 L 880.27 428.34 L 888.27 428.34 Z" fill="#2457A6"/>
+<path d="M 932.91 409.67 L 928.91 416.67 L 936.91 416.67 Z" fill="#2457A6"/>
+<path d="M 981.55 394.12 L 977.55 401.12 L 985.55 401.12 Z" fill="#2457A6"/>
+<path d="M 1030.18 372.74 L 1026.18 379.74 L 1034.18 379.74 Z" fill="#2457A6"/>
+<path d="M 1078.82 347.46 L 1074.82 354.46 L 1082.82 354.46 Z" fill="#2457A6"/>
+<path d="M 1127.45 316.36 L 1123.45 323.36 L 1131.45 323.36 Z" fill="#2457A6"/>
+<path d="M 1176.09 279.42 L 1172.09 286.42 L 1180.09 286.42 Z" fill="#2457A6"/>
+<path d="M 1224.73 250.26 L 1220.73 257.26 L 1228.73 257.26 Z" fill="#2457A6"/>
+<path d="M 1273.36 230.82 L 1269.36 237.82 L 1277.36 237.82 Z" fill="#2457A6"/>
+<path d="M 1322.00 219.16 L 1318.00 226.16 L 1326.00 226.16 Z" fill="#2457A6"/>
+<path d="M 787.00 437.00 L 835.64 433.11 L 884.27 427.28 L 932.91 421.45 L 981.55 417.56 L 1030.18 411.73 L 1078.82 407.84 L 1127.45 402.01 L 1176.09 398.12 L 1224.73 392.29 L 1273.36 388.40 L 1322.00 382.57" fill="none" stroke="#C55A11" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="13 4 2 4"/>
+<path d="M 787.00 433.00 L 791.00 437.00 L 787.00 441.00 L 783.00 437.00 Z" fill="#C55A11"/>
+<path d="M 835.64 429.11 L 839.64 433.11 L 835.64 437.11 L 831.64 433.11 Z" fill="#C55A11"/>
+<path d="M 884.27 423.28 L 888.27 427.28 L 884.27 431.28 L 880.27 427.28 Z" fill="#C55A11"/>
+<path d="M 932.91 417.45 L 936.91 421.45 L 932.91 425.45 L 928.91 421.45 Z" fill="#C55A11"/>
+<path d="M 981.55 413.56 L 985.55 417.56 L 981.55 421.56 L 977.55 417.56 Z" fill="#C55A11"/>
+<path d="M 1030.18 407.73 L 1034.18 411.73 L 1030.18 415.73 L 1026.18 411.73 Z" fill="#C55A11"/>
+<path d="M 1078.82 403.84 L 1082.82 407.84 L 1078.82 411.84 L 1074.82 407.84 Z" fill="#C55A11"/>
+<path d="M 1127.45 398.01 L 1131.45 402.01 L 1127.45 406.01 L 1123.45 402.01 Z" fill="#C55A11"/>
+<path d="M 1176.09 394.12 L 1180.09 398.12 L 1176.09 402.12 L 1172.09 398.12 Z" fill="#C55A11"/>
+<path d="M 1224.73 388.29 L 1228.73 392.29 L 1224.73 396.29 L 1220.73 392.29 Z" fill="#C55A11"/>
+<path d="M 1273.36 384.40 L 1277.36 388.40 L 1273.36 392.40 L 1269.36 388.40 Z" fill="#C55A11"/>
+<path d="M 1322.00 378.57 L 1326.00 382.57 L 1322.00 386.57 L 1318.00 382.57 Z" fill="#C55A11"/>
+<path d="M 787.00 437.00 L 835.64 433.11 L 884.27 427.28 L 932.91 421.45 L 981.55 417.56 L 1030.18 411.73 L 1078.82 407.84 L 1127.45 402.01 L 1176.09 396.18 L 1224.73 390.34 L 1273.36 386.46 L 1322.00 380.62" fill="none" stroke="#C55A11" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="5 3"/>
+<circle cx="787.00" cy="437.00" r="3.2" fill="#C55A11"/>
+<circle cx="835.64" cy="433.11" r="3.2" fill="#C55A11"/>
+<circle cx="884.27" cy="427.28" r="3.2" fill="#C55A11"/>
+<circle cx="932.91" cy="421.45" r="3.2" fill="#C55A11"/>
+<circle cx="981.55" cy="417.56" r="3.2" fill="#C55A11"/>
+<circle cx="1030.18" cy="411.73" r="3.2" fill="#C55A11"/>
+<circle cx="1078.82" cy="407.84" r="3.2" fill="#C55A11"/>
+<circle cx="1127.45" cy="402.01" r="3.2" fill="#C55A11"/>
+<circle cx="1176.09" cy="396.18" r="3.2" fill="#C55A11"/>
+<circle cx="1224.73" cy="390.34" r="3.2" fill="#C55A11"/>
+<circle cx="1273.36" cy="386.46" r="3.2" fill="#C55A11"/>
+<circle cx="1322.00" cy="380.62" r="3.2" fill="#C55A11"/>
+<path d="M 787.00 437.00 L 835.64 433.11 L 884.27 427.28 L 932.91 421.45 L 981.55 415.62 L 1030.18 409.78 L 1078.82 405.90 L 1127.45 400.06 L 1176.09 396.18 L 1224.73 390.34 L 1273.36 384.51 L 1322.00 378.68" fill="none" stroke="#C55A11" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="2 4"/>
+<rect x="784.00" y="434.00" width="6" height="6" fill="#C55A11"/>
+<rect x="832.64" y="430.11" width="6" height="6" fill="#C55A11"/>
+<rect x="881.27" y="424.28" width="6" height="6" fill="#C55A11"/>
+<rect x="929.91" y="418.45" width="6" height="6" fill="#C55A11"/>
+<rect x="978.55" y="412.62" width="6" height="6" fill="#C55A11"/>
+<rect x="1027.18" y="406.78" width="6" height="6" fill="#C55A11"/>
+<rect x="1075.82" y="402.90" width="6" height="6" fill="#C55A11"/>
+<rect x="1124.45" y="397.06" width="6" height="6" fill="#C55A11"/>
+<rect x="1173.09" y="393.18" width="6" height="6" fill="#C55A11"/>
+<rect x="1221.73" y="387.34" width="6" height="6" fill="#C55A11"/>
+<rect x="1270.36" y="381.51" width="6" height="6" fill="#C55A11"/>
+<rect x="1319.00" y="375.68" width="6" height="6" fill="#C55A11"/>
+<rect class="panel" x="54" y="527" width="627.0" height="345" rx="4"/>
+<text class="panel-title" x="72" y="555">每批平均奖励</text>
+<text class="axis-label" x="72" y="571">每批平均奖励</text>
+<line class="grid" x1="122" y1="820.00" x2="657.0" y2="820.00"/>
+<text class="tick" x="112" y="824.00" text-anchor="end">0</text>
+<line class="grid" x1="122" y1="771.40" x2="657.0" y2="771.40"/>
+<text class="tick" x="112" y="775.40" text-anchor="end">0.2</text>
+<line class="grid" x1="122" y1="722.80" x2="657.0" y2="722.80"/>
+<text class="tick" x="112" y="726.80" text-anchor="end">0.4</text>
+<line class="grid" x1="122" y1="674.20" x2="657.0" y2="674.20"/>
+<text class="tick" x="112" y="678.20" text-anchor="end">0.6</text>
+<line class="grid" x1="122" y1="625.60" x2="657.0" y2="625.60"/>
+<text class="tick" x="112" y="629.60" text-anchor="end">0.8</text>
+<line class="grid" x1="122" y1="577.00" x2="657.0" y2="577.00"/>
+<text class="tick" x="112" y="581.00" text-anchor="end">1</text>
+<line class="axis" x1="122" y1="820" x2="657.0" y2="820"/>
+<line class="axis" x1="122" y1="577" x2="122" y2="820"/>
+<line class="axis" x1="122.00" y1="820" x2="122.00" y2="825"/>
+<text class="tick" x="122.00" y="840" text-anchor="middle">1</text>
+<line class="axis" x1="219.27" y1="820" x2="219.27" y2="825"/>
+<text class="tick" x="219.27" y="840" text-anchor="middle">3</text>
+<line class="axis" x1="316.55" y1="820" x2="316.55" y2="825"/>
+<text class="tick" x="316.55" y="840" text-anchor="middle">5</text>
+<line class="axis" x1="413.82" y1="820" x2="413.82" y2="825"/>
+<text class="tick" x="413.82" y="840" text-anchor="middle">7</text>
+<line class="axis" x1="462.45" y1="820" x2="462.45" y2="825"/>
+<text class="tick" x="462.45" y="840" text-anchor="middle">8</text>
+<line class="axis" x1="559.73" y1="820" x2="559.73" y2="825"/>
+<text class="tick" x="559.73" y="840" text-anchor="middle">10</text>
+<line class="axis" x1="657.00" y1="820" x2="657.00" y2="825"/>
+<text class="tick" x="657.00" y="840" text-anchor="middle">12</text>
+<text class="axis-label" x="389.5" y="860" text-anchor="middle">批次</text>
+<path d="M 122.00 577.00 L 170.64 637.75 L 219.27 698.50 L 267.91 698.50 L 316.55 820.00 L 365.18 577.00 L 413.82 577.00 L 462.45 577.00 L 511.09 577.00 L 559.73 637.75 L 608.36 577.00 L 657.00 637.75" fill="none" stroke="#2457A6" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray=""/>
+<circle cx="122.00" cy="577.00" r="3.2" fill="#2457A6"/>
+<circle cx="170.64" cy="637.75" r="3.2" fill="#2457A6"/>
+<circle cx="219.27" cy="698.50" r="3.2" fill="#2457A6"/>
+<circle cx="267.91" cy="698.50" r="3.2" fill="#2457A6"/>
+<circle cx="316.55" cy="820.00" r="3.2" fill="#2457A6"/>
+<circle cx="365.18" cy="577.00" r="3.2" fill="#2457A6"/>
+<circle cx="413.82" cy="577.00" r="3.2" fill="#2457A6"/>
+<circle cx="462.45" cy="577.00" r="3.2" fill="#2457A6"/>
+<circle cx="511.09" cy="577.00" r="3.2" fill="#2457A6"/>
+<circle cx="559.73" cy="637.75" r="3.2" fill="#2457A6"/>
+<circle cx="608.36" cy="577.00" r="3.2" fill="#2457A6"/>
+<circle cx="657.00" cy="637.75" r="3.2" fill="#2457A6"/>
+<path d="M 122.00 759.25 L 170.64 577.00 L 219.27 577.00 L 267.91 698.50 L 316.55 820.00 L 365.18 637.75 L 413.82 698.50 L 462.45 820.00 L 511.09 577.00 L 559.73 637.75 L 608.36 637.75 L 657.00 577.00" fill="none" stroke="#2457A6" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="9 5"/>
+<rect x="119.00" y="756.25" width="6" height="6" fill="#2457A6"/>
+<rect x="167.64" y="574.00" width="6" height="6" fill="#2457A6"/>
+<rect x="216.27" y="574.00" width="6" height="6" fill="#2457A6"/>
+<rect x="264.91" y="695.50" width="6" height="6" fill="#2457A6"/>
+<rect x="313.55" y="817.00" width="6" height="6" fill="#2457A6"/>
+<rect x="362.18" y="634.75" width="6" height="6" fill="#2457A6"/>
+<rect x="410.82" y="695.50" width="6" height="6" fill="#2457A6"/>
+<rect x="459.45" y="817.00" width="6" height="6" fill="#2457A6"/>
+<rect x="508.09" y="574.00" width="6" height="6" fill="#2457A6"/>
+<rect x="556.73" y="634.75" width="6" height="6" fill="#2457A6"/>
+<rect x="605.36" y="634.75" width="6" height="6" fill="#2457A6"/>
+<rect x="654.00" y="574.00" width="6" height="6" fill="#2457A6"/>
+<path d="M 122.00 577.00 L 170.64 637.75 L 219.27 637.75 L 267.91 637.75 L 316.55 577.00 L 365.18 637.75 L 413.82 698.50 L 462.45 820.00 L 511.09 577.00 L 559.73 577.00 L 608.36 577.00 L 657.00 637.75" fill="none" stroke="#2457A6" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="3 4"/>
+<path d="M 122.00 573.00 L 118.00 580.00 L 126.00 580.00 Z" fill="#2457A6"/>
+<path d="M 170.64 633.75 L 166.64 640.75 L 174.64 640.75 Z" fill="#2457A6"/>
+<path d="M 219.27 633.75 L 215.27 640.75 L 223.27 640.75 Z" fill="#2457A6"/>
+<path d="M 267.91 633.75 L 263.91 640.75 L 271.91 640.75 Z" fill="#2457A6"/>
+<path d="M 316.55 573.00 L 312.55 580.00 L 320.55 580.00 Z" fill="#2457A6"/>
+<path d="M 365.18 633.75 L 361.18 640.75 L 369.18 640.75 Z" fill="#2457A6"/>
+<path d="M 413.82 694.50 L 409.82 701.50 L 417.82 701.50 Z" fill="#2457A6"/>
+<path d="M 462.45 816.00 L 458.45 823.00 L 466.45 823.00 Z" fill="#2457A6"/>
+<path d="M 511.09 573.00 L 507.09 580.00 L 515.09 580.00 Z" fill="#2457A6"/>
+<path d="M 559.73 573.00 L 555.73 580.00 L 563.73 580.00 Z" fill="#2457A6"/>
+<path d="M 608.36 573.00 L 604.36 580.00 L 612.36 580.00 Z" fill="#2457A6"/>
+<path d="M 657.00 633.75 L 653.00 640.75 L 661.00 640.75 Z" fill="#2457A6"/>
+<path d="M 122.00 577.00 L 170.64 698.50 L 219.27 698.50 L 267.91 577.00 L 316.55 820.00 L 365.18 637.75 L 413.82 577.00 L 462.45 577.00 L 511.09 698.50 L 559.73 637.75 L 608.36 820.00 L 657.00 698.50" fill="none" stroke="#C55A11" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="13 4 2 4"/>
+<path d="M 122.00 573.00 L 126.00 577.00 L 122.00 581.00 L 118.00 577.00 Z" fill="#C55A11"/>
+<path d="M 170.64 694.50 L 174.64 698.50 L 170.64 702.50 L 166.64 698.50 Z" fill="#C55A11"/>
+<path d="M 219.27 694.50 L 223.27 698.50 L 219.27 702.50 L 215.27 698.50 Z" fill="#C55A11"/>
+<path d="M 267.91 573.00 L 271.91 577.00 L 267.91 581.00 L 263.91 577.00 Z" fill="#C55A11"/>
+<path d="M 316.55 816.00 L 320.55 820.00 L 316.55 824.00 L 312.55 820.00 Z" fill="#C55A11"/>
+<path d="M 365.18 633.75 L 369.18 637.75 L 365.18 641.75 L 361.18 637.75 Z" fill="#C55A11"/>
+<path d="M 413.82 573.00 L 417.82 577.00 L 413.82 581.00 L 409.82 577.00 Z" fill="#C55A11"/>
+<path d="M 462.45 573.00 L 466.45 577.00 L 462.45 581.00 L 458.45 577.00 Z" fill="#C55A11"/>
+<path d="M 511.09 694.50 L 515.09 698.50 L 511.09 702.50 L 507.09 698.50 Z" fill="#C55A11"/>
+<path d="M 559.73 633.75 L 563.73 637.75 L 559.73 641.75 L 555.73 637.75 Z" fill="#C55A11"/>
+<path d="M 608.36 816.00 L 612.36 820.00 L 608.36 824.00 L 604.36 820.00 Z" fill="#C55A11"/>
+<path d="M 657.00 694.50 L 661.00 698.50 L 657.00 702.50 L 653.00 698.50 Z" fill="#C55A11"/>
+<path d="M 122.00 759.25 L 170.64 820.00 L 219.27 577.00 L 267.91 698.50 L 316.55 577.00 L 365.18 577.00 L 413.82 820.00 L 462.45 577.00 L 511.09 698.50 L 559.73 577.00 L 608.36 698.50 L 657.00 577.00" fill="none" stroke="#C55A11" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="5 3"/>
+<circle cx="122.00" cy="759.25" r="3.2" fill="#C55A11"/>
+<circle cx="170.64" cy="820.00" r="3.2" fill="#C55A11"/>
+<circle cx="219.27" cy="577.00" r="3.2" fill="#C55A11"/>
+<circle cx="267.91" cy="698.50" r="3.2" fill="#C55A11"/>
+<circle cx="316.55" cy="577.00" r="3.2" fill="#C55A11"/>
+<circle cx="365.18" cy="577.00" r="3.2" fill="#C55A11"/>
+<circle cx="413.82" cy="820.00" r="3.2" fill="#C55A11"/>
+<circle cx="462.45" cy="577.00" r="3.2" fill="#C55A11"/>
+<circle cx="511.09" cy="698.50" r="3.2" fill="#C55A11"/>
+<circle cx="559.73" cy="577.00" r="3.2" fill="#C55A11"/>
+<circle cx="608.36" cy="698.50" r="3.2" fill="#C55A11"/>
+<circle cx="657.00" cy="577.00" r="3.2" fill="#C55A11"/>
+<path d="M 122.00 577.00 L 170.64 698.50 L 219.27 820.00 L 267.91 577.00 L 316.55 820.00 L 365.18 577.00 L 413.82 577.00 L 462.45 577.00 L 511.09 698.50 L 559.73 577.00 L 608.36 577.00 L 657.00 820.00" fill="none" stroke="#C55A11" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="2 4"/>
+<rect x="119.00" y="574.00" width="6" height="6" fill="#C55A11"/>
+<rect x="167.64" y="695.50" width="6" height="6" fill="#C55A11"/>
+<rect x="216.27" y="817.00" width="6" height="6" fill="#C55A11"/>
+<rect x="264.91" y="574.00" width="6" height="6" fill="#C55A11"/>
+<rect x="313.55" y="817.00" width="6" height="6" fill="#C55A11"/>
+<rect x="362.18" y="574.00" width="6" height="6" fill="#C55A11"/>
+<rect x="410.82" y="574.00" width="6" height="6" fill="#C55A11"/>
+<rect x="459.45" y="574.00" width="6" height="6" fill="#C55A11"/>
+<rect x="508.09" y="695.50" width="6" height="6" fill="#C55A11"/>
+<rect x="556.73" y="574.00" width="6" height="6" fill="#C55A11"/>
+<rect x="605.36" y="574.00" width="6" height="6" fill="#C55A11"/>
+<rect x="654.00" y="817.00" width="6" height="6" fill="#C55A11"/>
+<rect class="panel" x="719.0" y="527" width="627.0" height="345" rx="4"/>
+<text class="panel-title" x="737.0" y="555">梯度范数</text>
+<text class="axis-label" x="737.0" y="571">梯度范数均值（各损失子步平均）</text>
+<line class="grid" x1="787.0" y1="820.00" x2="1322.0" y2="820.00"/>
+<text class="tick" x="777.0" y="824.00" text-anchor="end">0</text>
+<line class="grid" x1="787.0" y1="739.00" x2="1322.0" y2="739.00"/>
+<text class="tick" x="777.0" y="743.00" text-anchor="end">1</text>
+<line class="grid" x1="787.0" y1="658.00" x2="1322.0" y2="658.00"/>
+<text class="tick" x="777.0" y="662.00" text-anchor="end">2</text>
+<line class="grid" x1="787.0" y1="577.00" x2="1322.0" y2="577.00"/>
+<text class="tick" x="777.0" y="581.00" text-anchor="end">3</text>
+<line class="axis" x1="787.0" y1="820" x2="1322.0" y2="820"/>
+<line class="axis" x1="787.0" y1="577" x2="787.0" y2="820"/>
+<line class="axis" x1="787.00" y1="820" x2="787.00" y2="825"/>
+<text class="tick" x="787.00" y="840" text-anchor="middle">1</text>
+<line class="axis" x1="884.27" y1="820" x2="884.27" y2="825"/>
+<text class="tick" x="884.27" y="840" text-anchor="middle">3</text>
+<line class="axis" x1="981.55" y1="820" x2="981.55" y2="825"/>
+<text class="tick" x="981.55" y="840" text-anchor="middle">5</text>
+<line class="axis" x1="1078.82" y1="820" x2="1078.82" y2="825"/>
+<text class="tick" x="1078.82" y="840" text-anchor="middle">7</text>
+<line class="axis" x1="1127.45" y1="820" x2="1127.45" y2="825"/>
+<text class="tick" x="1127.45" y="840" text-anchor="middle">8</text>
+<line class="axis" x1="1224.73" y1="820" x2="1224.73" y2="825"/>
+<text class="tick" x="1224.73" y="840" text-anchor="middle">10</text>
+<line class="axis" x1="1322.00" y1="820" x2="1322.00" y2="825"/>
+<text class="tick" x="1322.00" y="840" text-anchor="middle">12</text>
+<text class="axis-label" x="1054.5" y="860" text-anchor="middle">批次</text>
+<path d="M 787.00 820.00 L 835.64 627.36 L 884.27 694.56 L 932.91 618.37 L 981.55 820.00 L 1030.18 820.00 L 1078.82 820.00 L 1127.45 820.00 L 1176.09 820.00 L 1224.73 745.54 L 1273.36 820.00 L 1322.00 729.96" fill="none" stroke="#2457A6" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray=""/>
+<circle cx="787.00" cy="820.00" r="3.2" fill="#2457A6"/>
+<circle cx="835.64" cy="627.36" r="3.2" fill="#2457A6"/>
+<circle cx="884.27" cy="694.56" r="3.2" fill="#2457A6"/>
+<circle cx="932.91" cy="618.37" r="3.2" fill="#2457A6"/>
+<circle cx="981.55" cy="820.00" r="3.2" fill="#2457A6"/>
+<circle cx="1030.18" cy="820.00" r="3.2" fill="#2457A6"/>
+<circle cx="1078.82" cy="820.00" r="3.2" fill="#2457A6"/>
+<circle cx="1127.45" cy="820.00" r="3.2" fill="#2457A6"/>
+<circle cx="1176.09" cy="820.00" r="3.2" fill="#2457A6"/>
+<circle cx="1224.73" cy="745.54" r="3.2" fill="#2457A6"/>
+<circle cx="1273.36" cy="820.00" r="3.2" fill="#2457A6"/>
+<circle cx="1322.00" cy="729.96" r="3.2" fill="#2457A6"/>
+<path d="M 787.00 743.49 L 835.64 820.00 L 884.27 820.00 L 932.91 820.00 L 981.55 820.00 L 1030.18 748.06 L 1078.82 761.80 L 1127.45 820.00 L 1176.09 820.00 L 1224.73 749.71 L 1273.36 658.89 L 1322.00 820.00" fill="none" stroke="#2457A6" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="9 5"/>
+<rect x="784.00" y="740.49" width="6" height="6" fill="#2457A6"/>
+<rect x="832.64" y="817.00" width="6" height="6" fill="#2457A6"/>
+<rect x="881.27" y="817.00" width="6" height="6" fill="#2457A6"/>
+<rect x="929.91" y="817.00" width="6" height="6" fill="#2457A6"/>
+<rect x="978.55" y="817.00" width="6" height="6" fill="#2457A6"/>
+<rect x="1027.18" y="745.06" width="6" height="6" fill="#2457A6"/>
+<rect x="1075.82" y="758.80" width="6" height="6" fill="#2457A6"/>
+<rect x="1124.45" y="817.00" width="6" height="6" fill="#2457A6"/>
+<rect x="1173.09" y="817.00" width="6" height="6" fill="#2457A6"/>
+<rect x="1221.73" y="746.71" width="6" height="6" fill="#2457A6"/>
+<rect x="1270.36" y="655.89" width="6" height="6" fill="#2457A6"/>
+<rect x="1319.00" y="817.00" width="6" height="6" fill="#2457A6"/>
+<path d="M 787.00 820.00 L 835.64 632.52 L 884.27 660.29 L 932.91 608.44 L 981.55 820.00 L 1030.18 755.23 L 1078.82 710.04 L 1127.45 820.00 L 1176.09 820.00 L 1224.73 820.00 L 1273.36 820.00 L 1322.00 732.38" fill="none" stroke="#2457A6" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="3 4"/>
+<path d="M 787.00 816.00 L 783.00 823.00 L 791.00 823.00 Z" fill="#2457A6"/>
+<path d="M 835.64 628.52 L 831.64 635.52 L 839.64 635.52 Z" fill="#2457A6"/>
+<path d="M 884.27 656.29 L 880.27 663.29 L 888.27 663.29 Z" fill="#2457A6"/>
+<path d="M 932.91 604.44 L 928.91 611.44 L 936.91 611.44 Z" fill="#2457A6"/>
+<path d="M 981.55 816.00 L 977.55 823.00 L 985.55 823.00 Z" fill="#2457A6"/>
+<path d="M 1030.18 751.23 L 1026.18 758.23 L 1034.18 758.23 Z" fill="#2457A6"/>
+<path d="M 1078.82 706.04 L 1074.82 713.04 L 1082.82 713.04 Z" fill="#2457A6"/>
+<path d="M 1127.45 816.00 L 1123.45 823.00 L 1131.45 823.00 Z" fill="#2457A6"/>
+<path d="M 1176.09 816.00 L 1172.09 823.00 L 1180.09 823.00 Z" fill="#2457A6"/>
+<path d="M 1224.73 816.00 L 1220.73 823.00 L 1228.73 823.00 Z" fill="#2457A6"/>
+<path d="M 1273.36 816.00 L 1269.36 823.00 L 1277.36 823.00 Z" fill="#2457A6"/>
+<path d="M 1322.00 728.38 L 1318.00 735.38 L 1326.00 735.38 Z" fill="#2457A6"/>
+<path d="M 787.00 820.00 L 835.64 756.08 L 884.27 697.45 L 932.91 820.00 L 981.55 820.00 L 1030.18 756.08 L 1078.82 820.00 L 1127.45 820.00 L 1176.09 681.74 L 1224.73 710.17 L 1273.36 820.00 L 1322.00 694.99" fill="none" stroke="#C55A11" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="13 4 2 4"/>
+<path d="M 787.00 816.00 L 791.00 820.00 L 787.00 824.00 L 783.00 820.00 Z" fill="#C55A11"/>
+<path d="M 835.64 752.08 L 839.64 756.08 L 835.64 760.08 L 831.64 756.08 Z" fill="#C55A11"/>
+<path d="M 884.27 693.45 L 888.27 697.45 L 884.27 701.45 L 880.27 697.45 Z" fill="#C55A11"/>
+<path d="M 932.91 816.00 L 936.91 820.00 L 932.91 824.00 L 928.91 820.00 Z" fill="#C55A11"/>
+<path d="M 981.55 816.00 L 985.55 820.00 L 981.55 824.00 L 977.55 820.00 Z" fill="#C55A11"/>
+<path d="M 1030.18 752.08 L 1034.18 756.08 L 1030.18 760.08 L 1026.18 756.08 Z" fill="#C55A11"/>
+<path d="M 1078.82 816.00 L 1082.82 820.00 L 1078.82 824.00 L 1074.82 820.00 Z" fill="#C55A11"/>
+<path d="M 1127.45 816.00 L 1131.45 820.00 L 1127.45 824.00 L 1123.45 820.00 Z" fill="#C55A11"/>
+<path d="M 1176.09 677.74 L 1180.09 681.74 L 1176.09 685.74 L 1172.09 681.74 Z" fill="#C55A11"/>
+<path d="M 1224.73 706.17 L 1228.73 710.17 L 1224.73 714.17 L 1220.73 710.17 Z" fill="#C55A11"/>
+<path d="M 1273.36 816.00 L 1277.36 820.00 L 1273.36 824.00 L 1269.36 820.00 Z" fill="#C55A11"/>
+<path d="M 1322.00 690.99 L 1326.00 694.99 L 1322.00 698.99 L 1318.00 694.99 Z" fill="#C55A11"/>
+<path d="M 787.00 743.49 L 835.64 820.00 L 884.27 820.00 L 932.91 629.11 L 981.55 820.00 L 1030.18 820.00 L 1078.82 820.00 L 1127.45 820.00 L 1176.09 659.74 L 1224.73 820.00 L 1273.36 657.39 L 1322.00 820.00" fill="none" stroke="#C55A11" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="5 3"/>
+<circle cx="787.00" cy="743.49" r="3.2" fill="#C55A11"/>
+<circle cx="835.64" cy="820.00" r="3.2" fill="#C55A11"/>
+<circle cx="884.27" cy="820.00" r="3.2" fill="#C55A11"/>
+<circle cx="932.91" cy="629.11" r="3.2" fill="#C55A11"/>
+<circle cx="981.55" cy="820.00" r="3.2" fill="#C55A11"/>
+<circle cx="1030.18" cy="820.00" r="3.2" fill="#C55A11"/>
+<circle cx="1078.82" cy="820.00" r="3.2" fill="#C55A11"/>
+<circle cx="1127.45" cy="820.00" r="3.2" fill="#C55A11"/>
+<circle cx="1176.09" cy="659.74" r="3.2" fill="#C55A11"/>
+<circle cx="1224.73" cy="820.00" r="3.2" fill="#C55A11"/>
+<circle cx="1273.36" cy="657.39" r="3.2" fill="#C55A11"/>
+<circle cx="1322.00" cy="820.00" r="3.2" fill="#C55A11"/>
+<path d="M 787.00 820.00 L 835.64 702.84 L 884.27 820.00 L 932.91 820.00 L 981.55 820.00 L 1030.18 820.00 L 1078.82 820.00 L 1127.45 820.00 L 1176.09 706.89 L 1224.73 820.00 L 1273.36 820.00 L 1322.00 820.00" fill="none" stroke="#C55A11" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="2 4"/>
+<rect x="784.00" y="817.00" width="6" height="6" fill="#C55A11"/>
+<rect x="832.64" y="699.84" width="6" height="6" fill="#C55A11"/>
+<rect x="881.27" y="817.00" width="6" height="6" fill="#C55A11"/>
+<rect x="929.91" y="817.00" width="6" height="6" fill="#C55A11"/>
+<rect x="978.55" y="817.00" width="6" height="6" fill="#C55A11"/>
+<rect x="1027.18" y="817.00" width="6" height="6" fill="#C55A11"/>
+<rect x="1075.82" y="817.00" width="6" height="6" fill="#C55A11"/>
+<rect x="1124.45" y="817.00" width="6" height="6" fill="#C55A11"/>
+<rect x="1173.09" y="703.89" width="6" height="6" fill="#C55A11"/>
+<rect x="1221.73" y="817.00" width="6" height="6" fill="#C55A11"/>
+<rect x="1270.36" y="817.00" width="6" height="6" fill="#C55A11"/>
+<rect x="1319.00" y="817.00" width="6" height="6" fill="#C55A11"/>
+</svg>

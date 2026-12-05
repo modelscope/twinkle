@@ -331,6 +331,13 @@ class StreamingDriver:
         #: Rows of the replayed, unacknowledged delivery the trainer had already trained when the
         #: checkpoint was taken; the next delivery hands out the rest only.
         self._replay_skip_rows: int = 0
+        # The first resumed delivery must contain the saved groups in their original order.
+        # Older snapshots have group keys but no per-member row counts.
+        self._replay_layout: dict[str, list[int] | None] = {}
+        #: Absolute rows already covered by the checkpoint that produced the current replayed
+        #: delivery. The trainer reports rows relative to what this incarnation returned, so a
+        #: second checkpoint adds this prefix before persisting replay_skip_rows.
+        self._delivery_skip_rows: int = 0
         self._stale_groups: deque[_Group] = deque()
         self._ready_rows = 0
         self._thread: Optional[threading.Thread] = None
@@ -417,10 +424,11 @@ class StreamingDriver:
         with self._lock:
             if self._closed:
                 return None
+            # Pulling acknowledges the previous delivery before this pull's policy version can
+            # advance admission. Open reservations still hold that batch until this point; afterward
+            # _admit() fills only the bounded lookahead.
+            self._acknowledge_delivery()
             self._version = max(self._version, version)
-            # The next pull acknowledges the last delivery, even if the trainer skipped its update.
-            self._consumed_batches = self._handed
-            self._unacked = []
             short = self._ready_rows < self.batch_size
         # the trainer waits from here on: its devices may be lent until the batch is ready
         lending = None
@@ -489,8 +497,8 @@ class StreamingDriver:
             scores: List[Dict[str, Any]] = []
             version_spans: List[int] = []
             unacked: Dict[str, _Group] = {}
-            while len(trajs) < self.batch_size and self._ready:
-                for episode in self._ready.popleft():
+            for members in self._take_delivery():
+                for episode in members:
                     unacked[episode.group.key] = episode.group
                     episode.sample.version_span = self._version - episode.sample.policy_version
                     score = self._score_update(episode)
@@ -528,6 +536,7 @@ class StreamingDriver:
                     raise RuntimeError(
                         f'StreamingDriver replay_skip_rows={skip} exceeds the {len(trajs)} rows of the '
                         'replayed delivery; the checkpoint does not match this driver.')
+                self._delivery_skip_rows = skip
                 trajs, samples, scores = trajs[skip:], samples[skip:], scores[skip:]
                 version_spans = version_spans[skip:]
             self._lock.notify_all()
@@ -544,12 +553,42 @@ class StreamingDriver:
             if self.max_steps is not None and self._handed >= self.max_steps:
                 return False
             self._drop_stale()
-            if self._ready_rows >= self.batch_size:
+            if self._replay_layout:
+                ready_keys = {members[0].group.key for members in self._ready}
+                waiting = self._replay_layout.keys() - ready_keys
+                missing = waiting - self._groups.keys()
+                if missing:
+                    raise RuntimeError(f'checkpoint replay lost groups {sorted(missing)} before delivery')
+                if not waiting:
+                    return True
+            elif self._ready_rows >= self.batch_size:
                 return True
             if self._exhausted and self._inflight == 0 and not self._groups:
                 return False
             self._lock.wait(0.5)
         return False
+
+    def _take_delivery(self):
+        """Consume a normal batch, or exactly the delivery whose row offset is being replayed."""
+        if self._replay_layout:
+            by_key = {members[0].group.key: members for members in self._ready}
+            groups = [by_key[key] for key in self._replay_layout]
+            for members in groups:
+                key = members[0].group.key
+                expected = self._replay_layout[key]
+                counts = [len(member.deliver) for member in members]
+                if expected is not None and counts != expected:
+                    raise RuntimeError(f'checkpoint replay group {key} changed its member row counts '
+                                       f'from {expected} to {counts}')
+            self._ready = deque(members for members in self._ready if members[0].group.key not in self._replay_layout)
+            self._replay_layout.clear()
+            yield from groups
+        else:
+            rows = 0
+            while rows < self.batch_size and self._ready:
+                members = self._ready.popleft()
+                rows += sum(len(member.deliver) for member in members)
+                yield members
 
     def _score_update(self, episode: _Episode) -> Dict[str, Any]:
         """One row's light score entry, off the private bookkeeping -- never written onto the row.
@@ -620,8 +659,12 @@ class StreamingDriver:
     def stats(self) -> Dict[str, Any]:
         """Counters of the run so far (small; for logging)."""
         with self._lock:
+            reservations = self._open_member_reservations()
             return dict(self._counters, version=self._version, handed=self._handed, inflight=self._inflight,
-                        live=self._live, ready_rows=self._ready_rows, train_idle_ratio=self._idle_ratio)
+                        live=self._live, reserved_members=reservations,
+                        admission_allowance=self._admission_allowance(reservations),
+                        ready_rows=self._ready_rows,
+                        train_idle_ratio=self._idle_ratio)
 
     @remote_function(execute='first', collect='first', lazy_collect=False)
     def state_dict(self, trained_rows: int = 0) -> Dict[str, Any]:
@@ -633,9 +676,12 @@ class StreamingDriver:
         and avoids a second event journal beside the model checkpoint. A plain dict, tensors
         included: the checkpoint write moves them into ``component_states.safetensors``.
 
-        ``trained_rows`` is how many rows of the delivery the trainer is currently working through
-        it had already trained; the resume replays that delivery's queries and hands out the rest.
-        Only a count of ``batch_size`` or more (the delivery trained in full) drops its queries.
+        ``trained_rows`` is how many physical rows returned by this driver incarnation the trainer
+        has already trained. A resumed driver returns only the remaining rows, so ``state_dict``
+        adds the rows covered by the checkpoint that produced that replay. A collected delivery can
+        contain more rows than ``batch_size``; only a count that covers every row in that actual
+        delivery drops its queries, while a partial delivery is replayed and hands out the untrained
+        rows.
         """
         with self._lock:
             groups = self._snapshot_groups()
@@ -644,11 +690,14 @@ class StreamingDriver:
             # reports: outside a delivery it is the trainer's step offset, not rows of a delivery
             # held here, and must neither reduce the count nor skip rows of the next delivery.
             unacked = bool(self._unacked)
-            trained = int(trained_rows) if unacked else 0
+            unacked_rows = self._rows_for_groups(self._unacked)
+            # The trainer sees only the rows returned after a resume. Re-add the old checkpoint's
+            # absolute prefix so a second checkpoint still drops a fully trained original delivery.
+            trained = min(unacked_rows, self._delivery_skip_rows + max(0, int(trained_rows))) if unacked else 0
             # `handed` is what the restored driver will count: the replayed delivery is handed out
             # again, so it is not part of the count; a batch-tail checkpoint keeps it. A caller that
             # reports no count (`trained_rows=0`) gets the whole delivery replayed.
-            replayed = unacked and trained < self.batch_size
+            replayed = unacked and trained < unacked_rows
             state = {
                 'format': 'twinkle.streaming-driver.v1',
                 'handed': self._handed - int(replayed),
@@ -675,17 +724,50 @@ class StreamingDriver:
                     for group in groups
                 ],
             }
+            if self._replay_layout:
+                # A checkpoint may be requested after load but before the replay was delivered.
+                # Its cursor belongs to the original delivery until the trainer receives it.
+                state['unacked_keys'] = list(self._replay_layout)
+                state['replay_skip_rows'] = self._replay_skip_rows
+                state['unacked_live'] = self._live_for_groups([g for g in groups if g.key in self._replay_layout])
+                if all(counts is not None for counts in self._replay_layout.values()):
+                    state['unacked_member_rows'] = copy.deepcopy(self._replay_layout)
+            elif replayed:
+                state['unacked_member_rows'] = {
+                    group.key: [len(member.deliver) for member in group.members] for group in self._unacked
+                }
             return state
 
     @staticmethod
     def _live_for_groups(groups: Sequence[_Group]) -> int:
-        """Member rows currently represented by persisted queries."""
+        """Counted member episodes currently represented by the persisted queries."""
         return sum(
             1
             for group in groups
             for episode in group.members
             if episode.role != _BASELINE and not episode.lost
         )
+
+    @staticmethod
+    def _rows_for_groups(groups: Sequence[_Group]) -> int:
+        """Physical training rows represented by the groups' finished member episodes."""
+        return sum(len(episode.deliver) for group in groups for episode in group.members)
+
+    def _open_member_reservations(self) -> int:
+        """Non-baseline member quotas held by open, ready, or unacknowledged groups.
+
+        A collected episode is one quota unit even when its delivery has several physical rows.
+        ``_snapshot_groups`` deduplicates the existing containers by group key. Each member list
+        keeps lost slots until regeneration, so its length already includes the ``missing`` quota.
+        """
+        return sum(len(group.members) for group in self._snapshot_groups())
+
+    def _acknowledge_delivery(self) -> None:
+        """Acknowledge the previous delivery (under the lock)."""
+        # The next pull acknowledges the last delivery, even if the trainer skipped its update.
+        self._consumed_batches = self._handed
+        self._unacked = []
+        self._delivery_skip_rows = 0
 
     def _snapshot_groups(self) -> List[_Group]:
         """Collect the queries a resume must replay: active, ready, and the unacknowledged delivery."""
@@ -732,18 +814,33 @@ class StreamingDriver:
                 state, 'consumed_batches', default=0)
             self._replay_skip_rows = _nonnegative_component_state_int(state, 'replay_skip_rows', default=0)
             self._prompt_seq = int(state.get('prompts_drawn') or 0)
-            unacked = {str(key) for key in (state.get('unacked_keys') or ())}
-            replayed = self._replay_skip_rows < self.batch_size
-            if not replayed:
+            unacked_keys = [str(key) for key in (state.get('unacked_keys') or ())]
+            unacked = set(unacked_keys)
+            # handed is reduced only for a replayed mid-batch delivery. Comparing it with the
+            # acknowledged batch count distinguishes a partial delivery even when collected rows
+            # exceed batch_size, where the old trained_rows < batch_size test was wrong.
+            replayed = bool(unacked) and self._handed <= self._consumed_batches
+            if replayed:
+                if len(unacked) != len(unacked_keys) or not unacked.issubset(str(q.get('key')) for q in queries):
+                    raise ValueError('checkpoint replay keys must name distinct saved queries')
+                layout = state.get('unacked_member_rows')
+                if layout is not None and (not isinstance(layout, dict) or set(layout) != unacked or any(
+                        not isinstance(counts, list) or not counts or any(type(n) is not int or n < 1 for n in counts)
+                        for counts in layout.values())):
+                    raise ValueError('invalid checkpoint replay member row counts')
+                self._replay_layout = {key: list(layout[key]) if layout is not None else None for key in unacked_keys}
+            else:
                 # A batch-tail checkpoint: the delivery was trained in full. Its queries are not
                 # replayed, so no generation is spent on rows the trainer must never see again.
                 self._replay_skip_rows = 0
+                self._delivery_skip_rows = 0
             self._exhausted = self.max_steps is not None and self._handed >= self.max_steps
             saved_live = _nonnegative_component_state_int(state, 'live', default=None)
             active_live = _nonnegative_component_state_int(state, 'active_live', default=None)
+            unacked_live = _nonnegative_component_state_int(state, 'unacked_live', default=0)
             if not replayed and unacked and active_live is not None:
                 # The dropped delivery's rows are not recreated by _start_attempt() below.
-                active_live = max(0, active_live - _nonnegative_component_state_int(state, 'unacked_live', default=0))
+                active_live = max(0, active_live - unacked_live)
             if active_live is not None and saved_live is not None and active_live > saved_live:
                 raise ValueError(
                     f'StreamingDriver active_live={active_live} exceeds live={saved_live}')
@@ -863,8 +960,10 @@ class StreamingDriver:
         self._drain_episode_calls()
         with self._lock:
             self._groups.clear()
+            self._replay_layout.clear()
             self._ready.clear()
             self._unacked = []
+            self._delivery_skip_rows = 0
             self._stale_groups.clear()
             self._ready_rows = self._live = self._inflight = 0
         while not self._events.empty():
@@ -1065,10 +1164,22 @@ class StreamingDriver:
 
     # ------------------------------------------------------------------ admission
 
+    def _lookahead_members(self) -> int:
+        ahead_batches = (self.max_staleness + 1) * self.sync_interval
+        return ahead_batches * self.batch_size
+
     def _capacity(self) -> int:
+        """Historical cumulative admission ceiling, measured in member episodes."""
         synced_batches = (self._version - self._base_version) * self.sync_interval
         ahead_batches = (self.max_staleness + 1) * self.sync_interval
         return (max(synced_batches, self._consumed_batches) + ahead_batches) * self.batch_size
+
+    def _admission_allowance(self, reservations: int | None = None) -> int:
+        """Members this admission pass may add without exceeding either fixed allowance."""
+        if reservations is None:
+            reservations = self._open_member_reservations()
+        return min(max(0, self._capacity() - self._live),
+                   max(0, self._lookahead_members() - reservations))
 
     def _admit(self) -> None:
         """Open groups within the version window and remaining-batch budget (under the lock)."""
@@ -1078,7 +1189,11 @@ class StreamingDriver:
         elif self.max_steps is not None:
             # Each successful episode delivers at least one row, including when segments are collected.
             remaining_groups = (self.max_steps - self._handed) * (self.batch_size // self.num_generations)
-        while not self._closed and not self._exhausted and self._live + self.num_generations <= self._capacity():
+        # One scan per admission pass. Both allowances are fixed for this call: the cumulative
+        # legacy ceiling less admitted members, and the bounded lookahead less open reservations.
+        # The loop spends the smaller allowance instead of re-comparing a moving absolute ceiling.
+        remaining = self._admission_allowance()
+        while not self._closed and not self._exhausted and remaining >= self.num_generations:
             # A group with missing members keeps its reservation until the group itself is dropped.
             if remaining_groups is not None and len(self._ready) + len(self._groups) >= remaining_groups:
                 return
@@ -1093,6 +1208,7 @@ class StreamingDriver:
             group = _Group(key=key, row=row)
             self._groups[key] = group
             self._start_attempt(group, [copy.deepcopy(row) for _ in range(self.num_generations)])
+            remaining -= self.num_generations
 
     def _next_row(self) -> Any:
         if self._rows is None:
