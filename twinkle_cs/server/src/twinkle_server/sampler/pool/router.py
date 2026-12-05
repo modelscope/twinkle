@@ -92,6 +92,8 @@ class SamplerRouter:
                     (key, value) for key, value in payload["headers"] if key.lower() not in trace_headers
                 ] + list(trace_headers.items())
                 options = {"submission": submission} if submission is not None else {}
+                if submission is not None and endpoint == "tinker/asample":
+                    options["owner_token"] = get_token_from_request(request)
                 if checkpoint is not None:
                     options["checkpoint"] = checkpoint
                 reply = await self.controller.request.remote(payload, queue, **options)

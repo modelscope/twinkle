@@ -347,14 +347,16 @@ class MultiLoraMegatronModel(MegatronModel):
         for param, saved in stash.items():
             if saved is not None:
                 param.main_grad.copy_(saved)
-        yield
-        for param, saved in stash.items():
-            main_grad = param.main_grad
-            if saved is None:
-                stash[param] = main_grad.detach().clone()
-            else:
-                saved.copy_(main_grad)
-            main_grad.zero_()
+        try:
+            yield
+        finally:
+            for param, saved in stash.items():
+                main_grad = param.main_grad
+                if saved is None:
+                    stash[param] = main_grad.detach().clone()
+                else:
+                    saved.copy_(main_grad)
+                main_grad.zero_()
 
     @remote_function(dispatch='all')
     def set_optimizer(self, optimizer_cls: Union[Optimizer, Type[Optimizer], str], **kwargs):
@@ -492,13 +494,15 @@ class MultiLoraMegatronModel(MegatronModel):
         optimizer_config = self.optimizer_group[adapter_name]
         if optimizer_config.cur_step % interval != 0:
             return
+        save_optimizer = kwargs.pop('save_optimizer', False)
+        if save_optimizer:
+            optimizer_config.require_finalized('save training state')
 
         if name is None:
             name = f'checkpoint-step-{optimizer_config.cur_step}'
         if output_dir is None:
             output_dir = 'output'
         checkpoint_dir = os.path.join(output_dir, name)
-        save_optimizer = kwargs.pop('save_optimizer', False)
 
         with self.multi_adapter.save_context(adapter_name) as real_adapter_name:
             save_format = kwargs.pop('save_format', 'hf')  # 'hf' or 'megatron'
@@ -572,6 +576,9 @@ class MultiLoraMegatronModel(MegatronModel):
             with self.optimizer_context(adapter_name):
                 self._load_multi_lora_optimizer(checkpoint_dir, adapter_name=adapter_name, **kwargs)
 
+        self._tenant_grads.pop(adapter_name, None)
+        if optimizer_config is not None:
+            optimizer_config.reset_backward_transaction()
         if dist.is_initialized():
             dist.barrier()
 

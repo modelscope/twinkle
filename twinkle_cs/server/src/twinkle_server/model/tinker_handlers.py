@@ -24,7 +24,7 @@ from twinkle_server.exceptions import RequestRejectedError
 from twinkle_server.lifecycle.submit import submit_training_task
 from twinkle_server.validation import assert_sampler_weights_supported
 from twinkle_server.validation.tinker_loss import validate_tinker_loss
-from .checkpoint import restore_checkpoint_weights, save_checkpoint_weights
+from .checkpoint import resolve_checkpoint_load_path, restore_checkpoint_weights, save_checkpoint_weights, training_snapshot_ready
 
 logger = get_logger()
 
@@ -216,7 +216,8 @@ def _register_model_tinker_routes(app: FastAPI, self_fn: Callable[[], ModelManag
                 self,
                 adapter_name=self.resolve_model_adapter_name(adapter_name),
                 save_optimizer=True)
-            tinker_path, _ = await checkpoint_manager.save_training(body.model_id, body.path, save_weights)
+            tinker_path, _ = await checkpoint_manager.save_training(
+                body.model_id, body.path, save_weights, snapshot_ready=training_snapshot_ready(self, True))
             return types.SaveWeightsResponse(path=tinker_path, type='save_weights')
 
         return await submit_training_task(
@@ -293,7 +294,7 @@ def _register_model_tinker_routes(app: FastAPI, self_fn: Callable[[], ModelManag
             # server storage policy and belongs in the handler, not in the GPU-side
             # backend actor. The backend receives an already-resolved location.
             checkpoint_manager = create_checkpoint_manager(token)
-            resolved = checkpoint_manager.resolve_load_path(body.path)
+            resolved = await resolve_checkpoint_load_path(checkpoint_manager, body.path)
             model_adapter = self.resolve_model_adapter_name(adapter_name)
             await restore_checkpoint_weights(
                 self, 'load', managed_directory=resolved.managed_directory, name=resolved.checkpoint_name,

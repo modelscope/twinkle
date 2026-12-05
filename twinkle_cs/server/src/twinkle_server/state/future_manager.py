@@ -8,8 +8,8 @@ from typing import Any
 from uuid import uuid4
 
 from twinkle.protocol.types.lifecycle import TERMINAL_STATUSES
-from twinkle_server.exceptions import RequestRejectedError, ResourceNotFoundError
 from twinkle.utils.logger import get_logger
+from twinkle_server.exceptions import RequestRejectedError, ResourceNotFoundError
 from .backend.base import AtomicUpdateUnconfirmedError, StateBackend
 from .base import BaseManager
 from .models import FutureFailureRecord, FutureRecord, _now_iso
@@ -24,6 +24,13 @@ def _deadline_failure() -> FutureFailureRecord:
         message='Task exceeded the absolute survival bound without reaching a terminal state.',
         attribution='server',
     )
+
+
+def _validate_submission(record: FutureRecord, fingerprint: str, token: str | None) -> None:
+    if (record.owner_token or '') != (token or ''):
+        raise ResourceNotFoundError('Unknown future')
+    if not hmac.compare_digest(record.submission_fingerprint or '', fingerprint):
+        raise RequestRejectedError('Idempotency key was already used for a different submission')
 
 
 class FutureTransitions:
@@ -126,6 +133,18 @@ class FutureTransitions:
         return {**existing, 'status': 'running', 'queue_state': 'active', 'updated_at': now}
 
     @staticmethod
+    def reject_submission(existing, *, record):
+        if existing is None:
+            return record
+        _validate_submission(
+            FutureRecord.model_validate(existing), record['submission_fingerprint'], record['owner_token']
+        )
+        if FutureTransitions.awaits_execution_claim(existing):
+            return {**existing, 'status': 'failed', 'failure': record['failure'], 'awaiting_claim': False,
+                    'execution_finished': True, 'updated_at': record['updated_at']}
+        return None
+
+    @staticmethod
     def start_submission(existing, *, fingerprint, replica_id, claim, now, claim_time):
         if existing is None or not FutureTransitions.awaits_execution_claim(existing):
             return None
@@ -213,11 +232,18 @@ class FutureManager(BaseManager[FutureRecord]):
         record = await self.get(request_id)
         if record is None:
             return None
-        if (record.owner_token or '') != (token or ''):
-            raise ResourceNotFoundError('Unknown future')
-        if not hmac.compare_digest(record.submission_fingerprint or '', fingerprint):
-            raise RequestRejectedError('Idempotency key was already used for a different submission')
+        _validate_submission(record, fingerprint, token)
         return record
+
+    async def reject_submission(self, request_id: str, fingerprint: str, token: str | None,
+                                failure: FutureFailureRecord) -> None:
+        """Publish a pre-dispatch rejection unless another attempt already owns the receipt."""
+        record = FutureRecord(status='failed', owner_token=token, submission_fingerprint=fingerprint,
+                              failure=failure, execution_finished=True)
+        await self._backend.update_atomic(
+            self._make_key(request_id),
+            functools.partial(FutureTransitions.reject_submission, record=record.model_dump()),
+        )
 
     async def store_status(
         self,

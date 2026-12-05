@@ -50,6 +50,36 @@ def test_exception_summary_falls_back_to_the_ray_error_itself():
 
 
 @pytest.mark.asyncio
+async def test_new_work_does_not_inherit_an_empty_queues_turn():
+    queue = _DummyQueue()
+    queue.enable_compute_worker()
+    saving = asyncio.Event()
+    finish_save = asyncio.Event()
+    finished = asyncio.Event()
+    order = []
+
+    async def save():
+        saving.set()
+        await finish_save.wait()
+
+    async def record(operation):
+        order.append(operation)
+        if len(order) == 2:
+            finished.set()
+
+    try:
+        await queue.schedule_task(save, model_id='first', token='first')
+        await asyncio.wait_for(saving.wait(), timeout=1)
+        await queue.schedule_task(lambda: record('configure peer'), model_id='peer', token='peer')
+        await queue.schedule_task(lambda: record('restore first'), model_id='first', token='first')
+        finish_save.set()
+        await asyncio.wait_for(finished.wait(), timeout=1)
+        assert order == ['configure peer', 'restore first']
+    finally:
+        await queue._compute_worker.stop()
+
+
+@pytest.mark.asyncio
 async def test_worker_stop_exits_when_wait_for_swallows_cancellation(monkeypatch):
     queue = _DummyQueue()
     queue.enable_compute_worker()

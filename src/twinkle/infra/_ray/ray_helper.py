@@ -119,21 +119,17 @@ class LazyCollect:
         return self.ready()
 
     def ready(self) -> bool:
-        """Whether every referenced task has finished, WITHOUT fetching any payload.
+        """Check whether every referenced task has finished without fetching results."""
+        return self.wait(timeout=0)
 
-        A control-plane probe only: it exists so a driver can time a side effect (e.g. releasing an
-        adapter pin) to the true completion of a lazily-collected call, while the payload keeps
-        flowing as a reference to a downstream actor. ``ray.wait(timeout=0)`` inspects task status and
-        never materialises the result, so ``_result`` stays untouched and no data returns to the
-        caller. A FAILED task also reports ready (``ray.wait`` surfaces completion, not success); the
-        exception is raised later, at the real :meth:`__call__` collect.
-        """
+    def wait(self, timeout: float | None = None) -> bool:
+        """Wait for every referenced task to finish, including failures, without fetching results."""
         import ray
         refs = [future for future in self._futures if isinstance(future, ray.ObjectRef)]
         if not refs:
             return True
         refs = list(dict.fromkeys(refs))
-        ready, _ = ray.wait(refs, num_returns=len(refs), timeout=0, fetch_local=False)
+        ready, _ = ray.wait(refs, num_returns=len(refs), timeout=timeout, fetch_local=False)
         return len(ready) == len(refs)
 
     def add_done_callback(self, fn: Callable[['LazyCollect'], Any]):
@@ -547,17 +543,10 @@ class RayHelper:
 
     @staticmethod
     def execute_all_sync(method_name: str, workers_and_args: List[Tuple[Any, List[Any], Dict[str, Any]]], *,
-                         timeout=None, wait_for_all: bool = False):
-        """Collect results, optionally retaining ownership until every task exits."""
+                         timeout=None):
+        """Execute method and return results; ``timeout`` bounds the whole ``ray.get``."""
         import ray
-        refs = RayHelper.execute_all_async(method_name, workers_and_args)
-        try:
-            return ray.get(refs, timeout=timeout)
-        except Exception:
-            if wait_for_all and refs:
-                # A failed or timed-out get does not stop the other tasks.
-                ray.wait(refs, num_returns=len(refs), fetch_local=False)
-            raise
+        return ray.get(RayHelper.execute_all_async(method_name, workers_and_args), timeout=timeout)
 
     @staticmethod
     def execute_all_async(method_name: str, workers_and_args: List[Tuple[Any, List[Any], Dict[str, Any]]]):
@@ -693,15 +682,6 @@ class RayHelper:
 
         ip, port = ray.get(get_node_address.options(placement_group=placement_group, num_cpus=0.01).remote())
         return ip, port
-
-    @staticmethod
-    def do_get_and_collect_func(collect_func: Callable,
-                                method: Union[str, Callable],
-                                futures,
-                                device_mesh,
-                                timeout=None):
-        """Return the Future-protocol handle over one dispatched call's refs."""
-        return LazyCollect(futures, method, collect_func, device_mesh, timeout=timeout)
 
     @staticmethod
     def _is_handle(value) -> bool:

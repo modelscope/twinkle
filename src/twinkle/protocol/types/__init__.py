@@ -2,7 +2,6 @@
 # yapf: disable
 from .base import (BACKEND_ONLY_KEY, DataModel, FieldRole, ResponseModel, StrictRequest, backend_kwarg, backend_only,
                    fields_with_role, passthrough, read_backend_only, read_field_role)
-from .checkpoint import ResolvedLoadPath
 from .component import (DataAppendRequest, DataGetRequest, DataPlaneSampleRequest, DataPutRequest, DataRef,
                         DataReleaseRequest, DataRowsResponse, UnloadAdapterPathsRequest)
 from .data import (CORE_INPUT_KEYS, VLM_TENSOR_FIELDS, WireInputBatch, WireInputFeature, WireInputs, WireMessage,
@@ -45,7 +44,6 @@ __all__ = [
     'passthrough',
     'read_backend_only',
     'read_field_role',
-    'ResolvedLoadPath',
     'DataAppendRequest',
     'DataGetRequest',
     'DataPlaneSampleRequest',
