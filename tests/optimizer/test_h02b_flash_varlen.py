@@ -7,7 +7,8 @@ the only symptom). The real ``_install_flash_attn`` / ``_wrap_flash`` run agains
 originals installed into the flash_attn module namespaces (the CUDA kernel itself is the
 boundary; it cannot run on CPU). The installed flash-attn build may not export every private
 entry the product targets, so the test provides the full entry surface the map names --
-exactly the fake flash module the H02 proposal describes. Both namespaces are wrapped, the
+exactly the fake flash module the H02 proposal describes. All three namespaces are wrapped (FA2
+package, FA2 interface, FA3 top-level ``flash_attn_interface``), the
 bound is recorded BEFORE the original is called, and the original receives args verbatim.
 """
 from __future__ import annotations
@@ -21,8 +22,8 @@ import torch
 
 from twinkle.module.optimizer.muon.max_logits_tracker import MaxLogitsTracker
 
-ENTRIES = ('flash_attn_func', '_flash_attn_varlen_func', '_flash_attn_forward')
-MODULES = ('flash_attn', 'flash_attn.flash_attn_interface')
+ENTRIES = ('flash_attn_func', 'flash_attn_varlen_func', '_flash_attn_forward', '_flash_attn_varlen_forward')
+MODULES = ('flash_attn', 'flash_attn.flash_attn_interface', 'flash_attn_interface')
 
 
 def _load_modules():
@@ -63,12 +64,12 @@ def test_varlen_and_packed_entries_record_the_bound_and_forward_verbatim():
         expected = 6.0 * 8.0 * (1.0 / math.sqrt(4.0))  # max||q|| * max||k|| / sqrt(d)
 
         interface = modules['flash_attn.flash_attn_interface']
-        out = interface._flash_attn_varlen_func(q, k, v, cu_seqlens_q=None, softmax_scale=0.5)
+        out = interface._flash_attn_varlen_forward(q, k, v, cu_seqlens_q=None, softmax_scale=0.5)
         assert out == 'kernel-out'
         bound = MaxLogitsTracker.consume()
         assert bound is not None, 'the varlen entry recorded nothing -- packed sequences are untracked'
         assert float(bound) == 6.0 * 8.0 * 0.5
-        assert calls[-1][1] == '_flash_attn_varlen_func'
+        assert calls[-1][1] == '_flash_attn_varlen_forward'
         assert calls[-1][2] == (q, k, v)
         assert calls[-1][3] == {'cu_seqlens_q': None, 'softmax_scale': 0.5}
 
@@ -81,6 +82,16 @@ def test_varlen_and_packed_entries_record_the_bound_and_forward_verbatim():
         modules['flash_attn'].flash_attn_func(q, k, v)
         assert float(MaxLogitsTracker.consume()) == expected
         assert calls[-1][0] == 'flash_attn'
+
+        # FA3 ships as the top-level ``flash_attn_interface`` module, not under ``flash_attn``;
+        # its real varlen and unified forward entries record too (F16 FA3 row).
+        fa3 = modules['flash_attn_interface']
+        fa3.flash_attn_varlen_func(q, k, v, cu_seqlens_q=None, softmax_scale=0.5)
+        assert float(MaxLogitsTracker.consume()) == 6.0 * 8.0 * 0.5
+        assert calls[-1][0] == 'flash_attn_interface'
+        fa3._flash_attn_forward(q, k, v)
+        assert float(MaxLogitsTracker.consume()) == expected
+        assert calls[-1][0] == 'flash_attn_interface'
     finally:
         for name, mod in modules.items():
             for entry in ENTRIES:

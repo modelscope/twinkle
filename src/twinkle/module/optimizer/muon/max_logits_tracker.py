@@ -27,7 +27,7 @@ class MaxLogitsTracker:
       strictly needs to, which errs toward clipping rather than toward missing a spike.
 
     FlashAttention is wrapped at every entry that takes ``(q, k, v)``: the dense
-    ``flash_attn_func`` and the varlen / packed ``_flash_attn_varlen_func`` /
+    ``flash_attn_func`` and the varlen / packed ``flash_attn_varlen_func`` /
     ``_flash_attn_forward``. An attention kernel outside these entry points (Transformer Engine,
     a platform's fused attention) records nothing; :class:`MuonClip` says so instead of
     clipping silently never.
@@ -125,18 +125,21 @@ class MaxLogitsTracker:
     #: Every FlashAttention entry that starts with ``(q, k, v)``: dense, varlen, the shared
     #: forward. Wrapping only the dense one left every packed / varlen sequence unrecorded.
     # ``flash_attn_varlen_func`` / ``_flash_attn_varlen_forward`` are FA2's names of the varlen
-    # entries, ``_flash_attn_varlen_func`` FA3's; the CP zigzag ring resolves the FA2 forward.
-    _FLASH_ENTRIES = ('flash_attn_func', 'flash_attn_varlen_func', '_flash_attn_varlen_func',
-                      '_flash_attn_forward', '_flash_attn_varlen_forward')
+    # entries. FA3 never exported ``_flash_attn_varlen_func``; it routes varlen through
+    # ``flash_attn_varlen_func`` and the unified ``_flash_attn_forward``.
+    _FLASH_ENTRIES = ('flash_attn_func', 'flash_attn_varlen_func', '_flash_attn_forward',
+                      '_flash_attn_varlen_forward')
 
     @classmethod
     def _install_flash_attn(cls) -> None:
         import sys
 
         # The package re-exports the interface's functions; a caller may hold either module's
-        # attribute at call time, so both are wrapped. A name already imported into another
+        # attribute at call time, so both are wrapped. FA3 ships as the top-level
+        # ``flash_attn_interface`` module instead, which the CP zigzag ring imports its unified op
+        # from, so that namespace is wrapped too. A name already imported into another
         # module's namespace before ``install`` keeps the original function object.
-        for module_name in ('flash_attn', 'flash_attn.flash_attn_interface'):
+        for module_name in ('flash_attn', 'flash_attn.flash_attn_interface', 'flash_attn_interface'):
             module = sys.modules.get(module_name)
             if module is None:
                 try:

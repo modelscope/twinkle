@@ -2,18 +2,19 @@
 """F16(c) / T12-1: the three FlashAttention entries record a hand-computed bound on REAL kernels.
 
 U4_report.md T12-1 (其余): the tracker wrapped only softmax/sdpa/dense; varlen / FA3 / zigzag were
-unrecorded. The H02b round added ``_flash_attn_varlen_func`` / ``_flash_attn_forward`` to
-``_FLASH_ENTRIES``. This file exercises the REAL installed FA2 (2.8.3) CUDA kernels -- not the
+unrecorded. The H02b round added the varlen / shared-forward entries to ``_FLASH_ENTRIES``.
+This file exercises the REAL installed FA2 (2.8.3) CUDA kernels -- not the
 fake-module surface the CPU sibling test uses -- and measures what the installed build actually
 exports:
 
   * ``flash_attn_func`` (dense) and ``flash_attn.flash_attn_interface._flash_attn_forward`` exist
     and record ``max||q|| * max||k|| * scale`` (hand-computed, independent of the kernel output).
-  * ``_flash_attn_varlen_func`` is an FA3 name; FA2 exports ``flash_attn_varlen_func`` /
-    ``_flash_attn_varlen_forward`` instead. Both are in ``_FLASH_ENTRIES``, so the real FA2 varlen
-    path records too, and each namespace (package re-export and interface) is wrapped.
-  * FA3 (``flash_attn_interface``) is not installed here -> the FA3-only entry is BLOCKED, measured
-    by ``importlib.util.find_spec``.
+  * FA2 exports ``flash_attn_varlen_func`` / ``_flash_attn_varlen_forward``; both are in
+    ``_FLASH_ENTRIES``, so the real FA2 varlen path records too, and each namespace (package
+    re-export and interface) is wrapped. ``_flash_attn_varlen_func`` exists in no FA release.
+  * FA3 ships as the top-level ``flash_attn_interface`` module and is wrapped as a third
+    namespace; where it is not installed the FA3 leg is BLOCKED, measured by
+    ``importlib.util.find_spec``.
 """
 import importlib.util
 import math
@@ -102,10 +103,29 @@ def test_shared_reexport_wrapped_in_both_namespaces():
 @pytest.mark.accel(1)
 @pytest.mark.skipif(not FA3_PRESENT,
                     reason='BLOCKED: FA3 (flash_attn_interface) not installed; '
-                    'find_spec("flash_attn_interface") is None -- the _flash_attn_varlen_func '
-                    'entry cannot be exercised on the installed FA2 build')
-def test_fa3_varlen_entry_is_wrapped():
+                    'find_spec("flash_attn_interface") is None')
+def test_fa3_entries_are_wrapped_and_record_hand_computed_bound():
     import flash_attn_interface as fa3
-    assert hasattr(fa3, '_flash_attn_varlen_func')
     MaxLogitsTracker._install_flash_attn()
-    assert getattr(fa3._flash_attn_varlen_func, '_max_logits_wrapped', False)
+    # FA3 never exported ``_flash_attn_varlen_func``; its real entries are the public dense /
+    # varlen functions plus the unified forward op.
+    for entry in ('flash_attn_func', 'flash_attn_varlen_func', '_flash_attn_forward'):
+        assert getattr(getattr(fa3, entry), '_max_logits_wrapped', False), f'FA3 {entry} is unwrapped'
+
+    q, k, v = _qkv(torch.device('cuda', 0))
+    MaxLogitsTracker.consume()
+    fa3.flash_attn_func(q, k, v, softmax_scale=0.5)
+    bound = MaxLogitsTracker.consume()
+    assert bound is not None, 'FA3 dense entry recorded nothing'
+    assert float(bound) == pytest.approx(48.0, rel=1e-3)
+
+    device = torch.device('cuda', 0)
+    q = torch.full((16, 2, 8), 3.0, device=device, dtype=torch.float16)
+    k = torch.full((16, 2, 8), 4.0, device=device, dtype=torch.float16)
+    v = torch.zeros((16, 2, 8), device=device, dtype=torch.float16)
+    cu = torch.tensor([0, 8, 16], device=device, dtype=torch.int32)
+    MaxLogitsTracker.consume()
+    fa3.flash_attn_varlen_func(q, k, v, cu, cu, 8, 8, softmax_scale=0.5)
+    bound = MaxLogitsTracker.consume()
+    assert bound is not None, 'FA3 varlen/packed entry recorded nothing'
+    assert float(bound) == pytest.approx(48.0, rel=1e-3)
