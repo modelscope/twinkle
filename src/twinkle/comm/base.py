@@ -1,10 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Backend-neutral interface for a standalone (stateless) communication group.
-
-A :class:`Communicator` is a group of processes, one rank per process, that is NOT registered
-with the ``torch.distributed`` default world. Checkpoint engines use it to move weights between
-trainer and rollout processes; the backend (NCCL / HCCL / XCCL / Gloo) decides how the bytes
-travel.
+"""Backend-neutral interface for a standalone (stateless) communication group, NOT registered
+with the ``torch.distributed`` default world.
 
 Contract (enforced here, so every backend behaves the same):
 
@@ -16,16 +12,13 @@ Contract (enforced here, so every backend behaves the same):
   stream. With ``async_op=True`` it returns a :class:`Work`; call ``wait()`` before using it.
 * Reading a result on the host, or freeing a buffer right after a collective, additionally
   needs :meth:`Communicator.synchronize`.
-* One communicator is used by one thread at a time; it may be a different thread from the one
-  that created it. Backends must use :attr:`device` / the tensor's device and never the calling
-  thread's "current device".
+* One communicator is used by one thread at a time. Backends must use :attr:`device` / the
+  tensor's device and never the calling thread's "current device".
 * :meth:`Communicator.destroy` is idempotent and never raises on backend teardown errors (they
   are logged); afterwards every operation raises ``RuntimeError``.
 
 Extending: public methods validate and then call a private hook (``_create``, ``_broadcast``,
-``_destroy`` are mandatory; ``_all_reduce`` / ``_barrier`` are optional). A new operation is a
-new public method plus an optional hook with a default, so existing backends keep working;
-:meth:`Communicator.supports` reports which hooks a backend implements itself.
+``_destroy`` are mandatory; ``_all_reduce`` / ``_barrier`` are optional).
 """
 from __future__ import annotations
 import enum

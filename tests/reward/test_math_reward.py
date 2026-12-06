@@ -1,6 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 
-# MathReward / BoxedMathAccuracyReward tests (plan T1-16..T1-22).
 import pytest
 
 from twinkle.reward.boxed_math import BoxedMathAccuracyReward
@@ -17,7 +16,7 @@ def _traj(content, gt_key='solution', gt=None, flat_gt=None):
 
 
 class TestExtractBoxedResult:
-    """T1-16: no-boxed input returns the ORIGINAL text (the documented fallback)."""
+    """No-boxed input returns the ORIGINAL text (the documented fallback)."""
 
     def test_no_boxed_returns_original(self):
         assert MathReward.extract_boxed_result('plain answer') == 'plain answer'
@@ -30,7 +29,7 @@ class TestExtractBoxedResult:
 
 
 class TestMathRewardScoring:
-    """T1-17/T1-18: gold fallback, flat-column gold, and the '# Answer' split."""
+    """Gold fallback, flat-column gold, and the '# Answer' split."""
 
     def test_missing_gold_falls_back_to_self_comparison(self):
         # No user_data and no flat column: scoring against itself must yield 1.0, not raise.
@@ -57,7 +56,7 @@ class TestMathRewardScoring:
 
 
 class TestCompareConsecutive:
-    """T1-19/T1-20: sympy equivalence, and the cleaned-string fallback."""
+    """Sympy equivalence, and the cleaned-string fallback."""
 
     def test_sympy_equivalence(self):
         parse = pytest.importorskip('sympy.parsing.latex').parse_latex
@@ -75,7 +74,7 @@ class TestCompareConsecutive:
 
 
 class TestBoxedMathAccuracyReward:
-    """T1-21/T1-22: the boxed gate and Decimal thousands-separator equality."""
+    """The boxed gate and Decimal thousands-separator equality."""
 
     def test_no_boxed_scores_zero_even_with_answer_line(self):
         reward = BoxedMathAccuracyReward()

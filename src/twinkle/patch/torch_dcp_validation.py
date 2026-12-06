@@ -1,24 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Skip torch DCP shard-overlap validation (too slow, redundant for mcore) during checkpoint save/load.
-
-torch's ``validate_non_overlapping_shards_metadata`` and DCP's ``_validate_global_plan`` do
-near-O(n^2) pairwise shard checks that dominate save/load time for large mcore checkpoints (many
-shards from high TP/PP/DP/EP). megatron generates shards deterministically, so these checks are
-redundant; they are short-circuited here. Mirrors legacy swift's
-``_patch_validate_non_overlapping_shards_metadata`` (swift/megatron/init.py), including the fix from
-ms-swift PR #9896.
-
-The ``_validate_global_plan`` return contract changed across torch versions: older torch returns a
-``bool`` (falsy => invalid), newer torch returns a list of error messages (empty => valid). Returning
-the wrong type is not harmless -- a ``bool`` sends the newer caller into ``'; '.join(True)``, which
-raises ``TypeError`` and buries the real failure. So the no-op is version-aware.
-
-Usage (persistent, like other global patches)::
-
-    from twinkle.patch import apply_patch
-    from twinkle.patch.torch_dcp_validation import MegatronDCPValidationPatch
-    apply_patch(None, MegatronDCPValidationPatch())
-"""
 import inspect
 from twinkle.patch import Patch
 from twinkle.utils import get_logger
@@ -67,7 +47,7 @@ class MegatronDCPValidationPatch(Patch):
         api.validate_non_overlapping_shards_metadata = validate_non_overlapping_shards_metadata
         api2.validate_non_overlapping_shards_metadata = validate_non_overlapping_shards_metadata
 
-        # Match the installed torch's return contract (see module docstring / ms-swift PR #9896).
+        # Must match torch's return contract: newer torch expects a list of errors, older a bool.
         if _dcp_validation_returns_errors(default_planner):
 
             def _validate_global_plan(*a, **k):

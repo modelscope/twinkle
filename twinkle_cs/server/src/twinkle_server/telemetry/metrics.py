@@ -1,9 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 
-"""Process-local OpenTelemetry instruments shared by server components.
-
-The OTel proxy meter binds instruments created before provider startup.
-"""
+"""Process-local OTel instruments; the proxy meter binds instruments created before provider startup."""
 
 from __future__ import annotations
 from dataclasses import dataclass
@@ -48,16 +45,12 @@ class _AbsoluteUpDownCounter:
 
 
 class MetricsRegistry:
-    """Centrally declares all metrics. Business code retrieves singleton via MetricsRegistry.get().
+    """Central metric declarations; business code uses the MetricsRegistry.get() singleton.
 
-    Resource counters (sessions/models/sampling_sessions/futures) are
-    ObservableGauges fed from a cache dict. Whichever ``ServerState`` instance
-    holds the cleanup leader lease is responsible for pushing fresh values via
-    :meth:`set_resource_count`; non-leader instances stay silent so the four
-    Ray Serve worker processes do not multiply the reported counts.
-
-    When telemetry is not initialized, OTEL returns a NoOp meter and all
-    recording operations are silently no-op.
+    Resource gauges are ObservableGauges fed from a cache; only the cleanup-leader
+    ServerState pushes fresh values via set_resource_count so worker processes do not
+    multiply the counts. Without initialized telemetry, OTEL returns a NoOp meter and
+    all recording silently no-ops.
     """
 
     _instance: MetricsRegistry | None = None

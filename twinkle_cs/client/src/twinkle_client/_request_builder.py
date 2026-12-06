@@ -1,23 +1,8 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Build a twinkle-native request body from a caller's keyword arguments.
+"""Build a twinkle-native request body from caller kwargs; the request model is the source of truth.
 
-Every public client method used to hand-assemble a ``json_data`` dict. That made the
-request schema a second, implicit source of truth: a field the server declared but the
-client never sent, or a name only one side spelled correctly, was invisible until a
-request failed on the wire. Here the request *model* is the only source of truth --
-the client instantiates it, so the same rules that guard the server also guard the
-caller, in-process and without a round trip.
-
-Routing a caller's ``**kwargs`` needs exactly three rules, all read off the model:
-
-1. the name is a declared field -> assign it to that field;
-2. it is not declared and the model has exactly one passthrough region -> put it there;
-3. it is not declared and the model has none, or more than one -> raise.
-
-Rule 3 does not guess. A processor call has both ``init_kwargs`` (the constructor's
-arguments) and ``call_kwargs`` (the invoked method's); no rule based on the name alone
-can tell which one a caller meant, and choosing wrong sends a valid argument to the
-wrong callable -- a silently wrong result rather than an error.
+Undeclared names route to the model's single passthrough region; with none or more
+than one region they raise instead of guessing a target.
 """
 from __future__ import annotations
 
@@ -32,12 +17,7 @@ from twinkle_client.exceptions import TwinkleClientValidationError
 
 
 def to_wire_value(value: Any) -> Any:
-    """Recursively convert a caller value to its JSON wire representation.
-
-    ``ClientTransport.post`` and schema-driven request construction both use this
-    function. ``post_model`` remains a separate Pydantic JSON entry point and
-    deliberately excludes unset optionals.
-    """
+    """Recursively convert a caller value to its JSON wire representation."""
     if isinstance(value, (str, int, float, bool, type(None))):
         return value
     if isinstance(value, (bytes, bytearray, memoryview)):
@@ -63,11 +43,8 @@ def to_wire_value(value: Any) -> Any:
 def to_wire_inputs(value: Any) -> list[Any]:
     """The wire's inline ``inputs`` field: a batch of raw trajectories or encoded entries.
 
-    Media travel as strings on the wire. A raw trajectory goes through the protocol's own
-    ``wire_trajectory`` (the conversion the sampler paths and the server's rollout handler
-    apply). An encoded entry keeps its tensors, but a dataset ``{'bytes', 'path'}`` reference
-    among its media is still resolved by the protocol's ``media_ref`` (path / URL / ``data:``
-    URI); a raw bytes value cannot cross the JSON transport otherwise.
+    Raw trajectories go through ``wire_trajectory``; encoded entries keep their tensors
+    but dataset ``{'bytes', 'path'}`` media refs are resolved by ``media_ref``.
     """
     from twinkle.data_format.encoding import ENCODED_INPUT_KEYS
     from twinkle.protocol.json_utils import media_ref, wire_trajectory
@@ -81,9 +58,8 @@ def to_wire_inputs(value: Any) -> list[Any]:
     entries = []
     for entry in _as_batch(value):
         if isinstance(entry, list):
-            # A packed group: its members take the same per-entry conversion, and the group
-            # stays one item of the batch (see WireInputs). A tuple item is not a group: it
-            # keeps the generic conversion it always had.
+            # A packed list group stays one batch item; members take the same per-entry
+            # conversion. A tuple item is not a group and keeps the generic conversion.
             entries.append(to_wire_inputs(entry))
             continue
         if not isinstance(entry, Mapping):
@@ -107,9 +83,7 @@ def to_wire_inputs(value: Any) -> list[Any]:
 def build_request(model_cls: type[BaseModel], /, **values: Any) -> BaseModel:
     """Instantiate ``model_cls`` from caller arguments, routing undeclared names.
 
-    ``None`` values for undeclared names are dropped rather than routed: client methods
-    pass optional arguments unconditionally, and forwarding an explicit ``None`` into a
-    passthrough region would hand the backend a null it never had before.
+    ``None`` values for undeclared names are dropped, never routed into a passthrough region.
 
     Raises:
         TwinkleClientValidationError: an argument has no field and no unambiguous
@@ -159,11 +133,5 @@ def build_request(model_cls: type[BaseModel], /, **values: Any) -> BaseModel:
 
 
 def request_json(body: BaseModel) -> str:
-    """Serialize a request body once.
-
-    ``exclude_none=True`` keeps unset optionals off the wire, which is what lets the
-    server treat "absent" and "not requested" as the same thing rather than maintaining
-    a second set of defaults. One pydantic-core pass, not a Python-level walk followed
-    by ``json.dumps``.
-    """
+    """Serialize a request body once; ``exclude_none=True`` keeps unset optionals off the wire."""
     return body.model_dump_json(exclude_none=True)

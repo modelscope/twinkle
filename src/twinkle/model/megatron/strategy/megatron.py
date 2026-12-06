@@ -182,12 +182,8 @@ class MegatronStrategy:
         }
         if Platform.get_platform().requires_gloo_subgroups():
             init_kwargs['create_gloo_process_groups'] = True
-        # Clear the default PG's device binding immediately before the
-        # model-parallel ``new_group`` calls, regardless of who initialized the
-        # default PG (eager init can happen outside twinkle). On backends that
-        # answer ``requires_unbound_pg_for_subgroups`` a leftover
-        # ``bound_device_id`` makes ``new_group`` take the comm-split path,
-        # which XPU's ``ProcessGroupXCCL`` cannot perform.
+        # Clear the default PG's device binding right before the model-parallel new_group calls:
+        # a leftover bound_device_id forces the comm-split path, which XPU's ProcessGroupXCCL cannot do.
         if Platform.get_platform().requires_unbound_pg_for_subgroups():
             import torch.distributed as _dist
             if _dist.is_initialized():
@@ -214,10 +210,8 @@ class MegatronStrategy:
             raise ValueError('Megatron-FSDP requires use_distributed_optimizer=True: it shards the '
                              'parameters, and only the distributed optimizer maintains the matching '
                              'master-weight shards. Drop use_megatron_fsdp, or enable the distributed optimizer.')
-        # Megatron-FSDP with context parallelism is NOT refused: megatron asserts that pairing only
-        # for hybrid CP (training/arguments.py), and mcore's param/grad buffers reduce over the
-        # combined dp+cp group. Until the e2e gate (gap_20261129/QUEUE.md N1) signs it off, treat a
-        # failure under cp > 1 as a bug to fix, not as a refusal to restore.
+        # Megatron-FSDP with context parallelism is NOT refused: megatron asserts that pairing only for
+        # hybrid CP, and mcore's param/grad buffers reduce over the combined dp+cp group.
         if self.device_mesh is not None:
             tp = getattr(self.device_mesh, 'tp_world_size', 1) or 1
             pp = getattr(self.device_mesh, 'pp_world_size', 1) or 1
@@ -297,11 +291,8 @@ class MegatronStrategy:
         model: List[nn.Module],
     ) -> List[nn.Module]:
         if self.device_mesh.world_size <= 1:
-            # Single-card still needs the MegatronDDP grad buffer: TE layers built with
-            # gradient_accumulation_fusion=True read weight.main_grad in backward, and returning
-            # the raw model left them without it (defect125). Wrap exactly like the world>1 path
-            # (dp1: no sharding or DP communication) so main_grad is allocated and the optimizer
-            # stays the distributed kind the checkpoint sharded_state_dict save expects.
+            # Single-card still needs the MegatronDDP grad buffer: TE layers with
+            # gradient_accumulation_fusion read weight.main_grad in backward; wrap like the world>1 path.
             wrapped = self._wrap_with_megatron_ddp(
                 model, self.use_distributed_optimizer, {'grad_reduce_in_fp32': True})
             self._enable_text_vision_skip(wrapped)
@@ -426,9 +417,8 @@ class MegatronStrategy:
         from megatron.core.transformer import TransformerConfig
         from megatron.core.transformer.module import Float16Module
 
-        # Megatron-FSDP is a sibling of DDP taking the same constructor args, so the choice is
-        # only which class to instantiate -- and it must come from ddp_config, not a flag flowing
-        # into the config object (which the run would silently ignore).
+        # Megatron-FSDP is a sibling of DDP taking the same constructor args; the choice must come from
+        # ddp_config, not a flag flowing into the config object (which the run would silently ignore).
         if MegatronStrategy.uses_fsdp(ddp_config):
             from megatron.core.distributed import FullyShardedDataParallel as data_parallel_cls
             # Its uneven DTensor shards break mcore's ShardedTensor factories at save time.
@@ -465,17 +455,11 @@ class MegatronStrategy:
     def reduce_loss(self, local_loss, local_count, logits, logps):
         count = local_count.clamp(min=1).to(torch.int64)
         cp_size = self.device_mesh.cp_world_size or 1
-        # Both bridge backends force calculate_per_token_loss=True, so mcore does NOT divide the
-        # loss by the returned count: DDP sums grads over the DP-with-CP group unscaled
-        # (gradient_scaling_factor=1.0) and finalize_model_grads applies 1/sum(num_tokens). The
-        # effective backward scale is thus loss_scale / (cp_size * count); scaling the loss by
-        # cp_size gives exactly 1/count for any count. The old count // cp_size denominator
-        # clamped back to count when count < cp_size, silently scaling grads by 1/cp_size
-        # (GRPO/GPG pass the count=1 sentinel).
+        # calculate_per_token_loss=True: DDP sums grads unscaled and finalize applies 1/sum(num_tokens),
+        # so scaling the loss by cp_size gives an effective 1/count for any count (count=1 sentinels too).
         backward_loss = local_loss * cp_size if cp_size > 1 else local_loss
-        # The dict's 'loss' must be a real copy: mcore scales the FIRST tuple element in place for
-        # gradient accumulation (output_tensor /= num_tokens; /= num_microbatches), so a bare
-        # detach() shares storage and the reported loss gets silently divided too.
+        # The dict's 'loss' must be a real copy: mcore scales the FIRST tuple element in place, so a
+        # bare detach() shares storage and the reported loss gets silently divided too.
         return backward_loss, count, {
             'loss': local_loss.detach().clone(),
             'logits': logits.detach() if logits is not None else None,
@@ -705,17 +689,13 @@ class MegatronStrategy:
         from megatron.core.optimizer.optimizer import ChainedOptimizer
         optimizers = optimizer.chained_optimizers if isinstance(optimizer, ChainedOptimizer) else [optimizer]
         for _optimizer in optimizers:
-            # Megatron wraps a plain torch optimizer; fall back to the object itself so a bare one
-            # also works. `optimizer` being None means this rank owns no parameters, which is
-            # legitimate under a custom pipeline layout.
+            # Fall back to the object itself for a bare torch optimizer; None means this rank owns no
+            # parameters, which is legitimate under a custom pipeline layout.
             inner = getattr(_optimizer, 'optimizer', _optimizer)
             if inner is None or getattr(_optimizer, 'is_stub_optimizer', False):
                 continue
-            # The inner param_groups hold the optimizer's own handle on each parameter: separate
-            # fp32 master shards under bf16/fp16 (must be moved too), or -- for FP32 training --
-            # VIEWS of the DDP flat buffer already offloaded above, whose storage was freed. Their
-            # bytes are safe in the buffer's host copy; reassigning a freed view's .data would
-            # detach the optimizer from the buffer the model reads, so skip exactly those.
+            # param_groups hold fp32 master shards (must move) or VIEWS of the already-offloaded DDP
+            # buffer whose storage was freed; reassigning a freed view would detach the optimizer — skip.
             for group in inner.param_groups:
                 for param in group['params']:
                     if isinstance(param, torch.Tensor) and param.untyped_storage().size() > 0:

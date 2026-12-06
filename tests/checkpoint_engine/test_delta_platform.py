@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Platform resolution of the delta transport and the entry points that use it."""
 import sys
 import types
 from types import SimpleNamespace
@@ -22,7 +21,7 @@ NOT_IMPLEMENTED = 'not implemented yet'
 
 
 def fake_platform(monkeypatch, name):
-    """Fake platform class exposing the checkpoint-engine hook the manager now queries."""
+    """Fake platform class exposing the checkpoint-engine hook."""
     from twinkle.checkpoint_engine import HCCLCheckpointEngine, NCCLCheckpointEngine
 
     engines = {

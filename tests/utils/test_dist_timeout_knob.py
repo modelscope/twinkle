@@ -1,22 +1,7 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 
-"""defect84 gate: the local launcher's first process group must honor TWINKLE_DIST_TIMEOUT_SECONDS.
-
-On the local torchrun path ``ensure_default_process_group`` creates the PG BEFORE accelerate, and
-accelerate skips an already-initialized PG -- its InitProcessGroupKwargs timeout never applies.
-Without the knob the torch default 600s watchdog SIGABRTs ranks whose checkpoint-load I/O skew
-exceeds ten minutes on slow storage.
-
-PLAN (case | input | expected | failure it kills):
-1 default timeout | env unset, world 2 | init kwargs timeout == 7200s | torch default 600s
-  watchdog killing slow-storage rank skew (the defect84 old red)
-2 knob override | TWINKLE_DIST_TIMEOUT_SECONDS=1234 | timeout == 1234s | knob ignored /
-  hardcoded default
-3 already-initialized short-circuit | dist.is_initialized() True | returns False, no init call |
-  double-init regression
-Reverse-verify: deleting the timeout entry from init_kwargs turns 1/2 RED (missing kwarg),
-3 stays GREEN.
-"""
+"""The local launcher's first process group must honor TWINKLE_DIST_TIMEOUT_SECONDS: it is created
+before accelerate, whose InitProcessGroupKwargs timeout never applies to an already-initialized PG."""
 from datetime import timedelta
 from unittest.mock import patch
 

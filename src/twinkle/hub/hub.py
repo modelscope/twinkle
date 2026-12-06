@@ -212,17 +212,14 @@ class HubOperation:
         if os.path.exists(model_id_or_path):
             return model_id_or_path
         if os.path.isabs(model_id_or_path) or model_id_or_path.startswith(('./', '../')):
-            # A LOCAL path shape that does not exist is never a hub repo id: falling through would
-            # send the whole path to the hub (a 404 from modelscope.cn instead of the real
-            # diagnosis -- an adapter snapshot read before its directory lands hits exactly this).
+            # A local path shape that does not exist is never a hub repo id; falling through
+            # would send the whole path to the hub and mask the real diagnosis with a 404.
             raise FileNotFoundError(
                 f'Local model path does not exist: {model_id_or_path}. The path is misspelled, or '
                 'the artifact is not written yet (an adapter snapshot still being saved).')
         hub = cls._get_hub_class(model_id_or_path)
-        # Every rank of a group reaches this on its own, so without ordering they would all pull the
-        # same repo into the same cache dir at once. The key covers the patterns too, so a partial
-        # fetch (weightless, or a single file) never satisfies a caller that wants more. md5 rather
-        # than hash(), which is salted per process and would give every rank a different key.
+        # Serialize concurrent ranks pulling the same repo; the key covers the patterns too, and
+        # uses md5 because hash() is salted per process and would give every rank a different key.
         scope = str(sorted(ignore_patterns or [])) + str(kwargs.get('allow_patterns') or '')
         scope = hashlib.md5(scope.encode('utf-8')).hexdigest()[:8]
         with processing_lock(f'download_model:{model_id_or_path}:{scope}', sticky=True):

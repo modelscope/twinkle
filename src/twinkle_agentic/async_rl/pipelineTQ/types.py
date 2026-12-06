@@ -1,12 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 
-"""Archived TQ control-plane vocabulary: the run descriptor and partition/group/batch descriptors.
-
-Moved with the TransferQueue runtime that consumes them; the live control plane keeps only
-``RolloutPolicy`` / ``PartitionAdmission`` in ``async_rl/types.py`` -- the multi-tenant run
-identity (``RLContext`` below) has no live consumer and lives here with its archived callers.
-"""
-
 from __future__ import annotations
 
 from dataclasses import dataclass

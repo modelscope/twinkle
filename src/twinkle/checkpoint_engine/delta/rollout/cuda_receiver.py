@@ -1,10 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""CUDA rollout receiver: a Ray actor colocated with one vLLM worker.
-
-It joins the trainer's NCCL group, receives each delta flush (:meth:`DeltaShardedCheckpointEngine.receive_weights`)
-and relays it to its vLLM worker over CUDA IPC. The NPU counterpart is :mod:`.hccl_receiver`, which runs inside
-the vLLM worker itself because NPU has no device IPC.
-"""
 from __future__ import annotations
 
 import asyncio

@@ -21,10 +21,8 @@ try:
 except ImportError:
     _REDIS_AVAILABLE = False
 
-# Bound on WATCH+MULTI+EXEC retries. Tuned for the worst real-world contender
-# we expect on a single key (cleanup-leader lease + cascading session touches
-# at burst); each retry adds an extra round-trip so going higher than ~16
-# just delays the error without making it less likely.
+# Bound on WATCH+MULTI+EXEC retries for worst-case single-key contention; each retry
+# adds a round-trip, so going higher only delays the error without preventing it.
 _UPDATE_ATOMIC_MAX_RETRIES = 16
 # Jittered exponential backoff cap; first retry sleeps ~5 ms, last around 80 ms.
 _UPDATE_ATOMIC_BASE_BACKOFF_SECONDS = 0.005
@@ -32,11 +30,8 @@ _UPDATE_ATOMIC_MAX_BACKOFF_SECONDS = 0.080
 
 
 class RedisBackend(StateBackend):
-    """Redis-based persistent state backend implementation.
-
-    Uses ``redis.asyncio`` client, values are stored as Redis strings via JSON serialization.
-    TTL is managed by Redis native EXPIRE mechanism.
-    """
+    """Redis state backend: JSON-serialized string values via ``redis.asyncio``,
+    TTL managed by Redis native EXPIRE."""
 
     def __init__(self, redis_url: str, key_prefix: str = '') -> None:
         if not _REDIS_AVAILABLE:
@@ -65,8 +60,8 @@ class RedisBackend(StateBackend):
     async def _retry_read(self, operation, *args):
         """Retry only read commands after a stale pooled connection is discarded.
 
-        Writes/EXEC are deliberately excluded: a lost acknowledgement does not
-        prove that a mutation failed, so replay could apply it twice.
+        Writes/EXEC are excluded: a lost acknowledgement does not prove the mutation
+        failed, so replay could apply it twice.
         """
         for attempt in range(3):
             try:
@@ -98,12 +93,8 @@ class RedisBackend(StateBackend):
         return bool(await self._retry_read(self._client.exists, real_key))
 
     async def keys(self, pattern: str) -> list[str]:
-        """Return all key names matching the pattern using SCAN.
-
-        SCAN is non-blocking — production Redis instances may hold millions of
-        keys; the KEYS command walks the keyspace in one step and can stall
-        the server for seconds. ``scan_iter`` cursors through in batches.
-        """
+        """Return key names matching the pattern via non-blocking SCAN; KEYS can stall
+        the server on large keyspaces."""
         real_pattern = self._make_key(pattern)
         out: list[str] = []
         async for key in self._client.scan_iter(match=real_pattern, count=500):
@@ -132,13 +123,10 @@ class RedisBackend(StateBackend):
         *,
         return_changed: bool = False,
     ) -> Any | None:
-        """WATCH/GET/MULTI/SET/EXEC with bounded retries + jittered backoff on WatchError.
+        """WATCH/GET/MULTI/SET/EXEC with bounded retries and jittered backoff on WatchError.
 
-        Under sustained contention each retry waits a jittered exponential
-        backoff so concurrent writers spread out and stop trampling the same
-        WATCH window. After the retry budget is spent we surface
-        :class:`ConcurrencyError`; callers must decide whether to skip (touch
-        / heartbeat) or reraise (lease renewal).
+        Raises ConcurrencyError when the retry budget is spent; callers decide whether
+        to skip (touch/heartbeat) or reraise (lease renewal).
         """
         real_key = self._make_key(key)
         connection_failures = 0

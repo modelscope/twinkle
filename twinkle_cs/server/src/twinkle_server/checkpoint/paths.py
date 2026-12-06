@@ -1,7 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Path constants, token hashing, client-save-dir resolution, and permission
-helpers for the checkpoint subsystem.
-"""
 from __future__ import annotations
 
 import os
@@ -21,11 +18,8 @@ _TOKEN_SALT = os.environ.get('TWINKLE_TOKEN_SALT', CHECKPOINT_SALT_DEFAULT)
 
 
 def _hash_token(token: str) -> str:
-    """Return a salted HMAC-SHA256 hex digest of *token*.
-
-    The digest is used as the per-user base directory name so that the raw
-    token value is never written to the filesystem.
-    """
+    """Return a salted HMAC-SHA256 digest of *token* as the per-user directory
+    name, so the raw token is never written to the filesystem."""
     return fingerprint(token, _TOKEN_SALT)[:16]
 
 
@@ -41,22 +35,7 @@ def _resolve_client_save_dir(save_dir: str) -> Path:
 
 
 def validate_user_path(token: str, path: str) -> bool:
-    """
-    Validate that the path is safe and belongs to the user.
-
-    This function checks:
-    1. Path doesn't contain '..' (directory traversal attack prevention)
-    2. Path doesn't start with '/' (absolute path prevention)
-    3. Path doesn't contain null bytes
-    4. Path components are reasonable
-
-    Args:
-        token: User's authentication token (used to identify ownership)
-        path: The path to validate
-
-    Returns:
-        True if path is safe, False otherwise
-    """
+    """True if the path is safe: rejects '..', leading '/', '~' and null bytes."""
     if not path:
         return False
 
@@ -86,12 +65,9 @@ def validate_user_path(token: str, path: str) -> bool:
 def ensure_inside(base: Path, candidate: Path) -> Path:
     """Refuse a path that escapes ``base`` after resolution; return ``candidate`` unchanged.
 
-    The string-level checks in :func:`validate_user_path` miss two escape routes: the
-    ``Path('/a') / '/b'`` absolute-reset semantics (a leading slash silently replaces the whole
-    prefix) and symlinks pointing outside the base. Containment is therefore verified on the
-    resolved paths here, at the single places where user-controlled ids become directory
-    segments (``get_model_dir`` / ``get_ckpt_dir``). The unresolved candidate is returned so
-    callers that inspect ``is_symlink()`` keep working; a symlink escaping ``base`` is rejected.
+    String-level checks miss ``Path('/a') / '/b'`` absolute-reset semantics and
+    symlinks, so containment is verified on resolved paths. The unresolved
+    candidate is returned so callers inspecting ``is_symlink()`` keep working.
     """
     resolved_base = base.resolve()
     resolved = candidate.resolve()
@@ -101,16 +77,7 @@ def ensure_inside(base: Path, candidate: Path) -> Path:
 
 
 def validate_ownership(token: str, model_owner: str) -> bool:
-    """
-    Validate that the user owns the resource.
-
-    Args:
-        token: User's authentication token
-        model_owner: The owner of the model/checkpoint
-
-    Returns:
-        True if user owns the resource, False otherwise
-    """
+    """True if the token matches the resource owner."""
     if not token or not model_owner:
         return False
     return token == model_owner

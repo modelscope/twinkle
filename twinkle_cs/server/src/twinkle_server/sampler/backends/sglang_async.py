@@ -1,10 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Server sampling concurrency over the stateless sglang sampler.
-
-Mirrors ``vllm_async``: the plain SGLangSampler under the server-side method-concurrency ceiling
-(the engine class itself declares none, so this wrapper is where the async backend gets its
-concurrency). The server stays a stateless execution device; async-RL control lives on the client.
-"""
+"""Server wrapper adding the method-concurrency ceiling the plain SGLangSampler does not declare; the server stays a stateless execution device."""
 from twinkle import remote_class
 from twinkle.sampler import SGLangSampler
 from twinkle.sampler.vllm_sampler.vllm_sampler import SAMPLER_MAX_CONCURRENCY

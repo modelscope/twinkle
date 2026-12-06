@@ -1,9 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""F17 row 12-S-2: _join_async_save seals EVERY lease even after the first seal raises.
-
-Kills: 12-S-2 -- a rank that stopped at the first failed seal left its peers waiting in the next
-collective. Reverse: break the loop on the first exception and the second-seal assertion goes red.
-"""
+"""_join_async_save must seal EVERY lease even after the first seal raises, so peers never hang."""
 from concurrent.futures import Future
 
 import pytest

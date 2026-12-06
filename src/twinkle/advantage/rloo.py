@@ -30,8 +30,6 @@ class RLOOAdvantage(Advantage):
             baseline_i = (sum(rewards) - reward_i) / (K - 1)
             advantage_i = reward_i - baseline_i
 
-        This reduces variance compared to using the full group mean.
-
         Args:
             rewards: Reward values, shape [batch_size] or list of floats.
             num_generations: Number of samples per prompt.
@@ -71,10 +69,8 @@ class RLOOAdvantage(Advantage):
         K = num_generations
         grouped = rewards.view(-1, K)
 
-        # RLOO: baseline = mean of the OTHER K-1 samples. An unscored row rides as NaN out of
-        # reduce_rewards: it stays out of every baseline (nansum + the valid mask) and lands at a
-        # zero advantage. A group reduced to one valid sample has no "others" to average -- the
-        # 0/0 baseline is NaN and nan_to_num zeroes the group below.
+        # Baseline = mean of the OTHER K-1 samples; NaN rows stay out of every baseline and land at
+        # zero. A group with one valid sample has a NaN (0/0) baseline and zeroes below.
         valid = ~torch.isnan(grouped)
         count = valid.sum(dim=1, keepdim=True)
         group_sum = grouped.nansum(dim=1, keepdim=True)

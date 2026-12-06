@@ -1,12 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""F13 (gap_20261129) — Q07-2 (U3_report.md:17): ZeRO-2 world_size=1 numeric parity.
-
-Twin of ms-swift ``tests/v5/feature/sft/test_f13_deepspeed_numeric.py`` at the report's twinkle
-landing point: the REAL ``DeepSpeedStrategy`` (accelerate + DeepSpeed ZeRO-2) must reproduce the
-plain-torch loss / gradients / post-step weights on the same initial weights, input and client
-optimizer (fp32, CPU, world_size=1). Oracle: the non-DeepSpeed path, computed independently here.
-Reverse: a doubled learning rate on the ZeRO side must move the post-step weights.
-"""
+"""ZeRO-2 world_size=1 must reproduce plain-torch loss/gradients/post-step weights
+(fp32, CPU); the oracle is computed independently here."""
 import os
 
 import pytest
@@ -17,25 +11,10 @@ pytest.importorskip('deepspeed')
 
 @pytest.fixture(autouse=True)
 def _isolated_deepspeed_state(monkeypatch):
-    """Undo what the REAL DeepSpeedStrategy leaves process-global after each test.
-
-    ``deepspeed.initialize`` initializes the DEFAULT torch process group and accelerate sets
-    ``ACCELERATE_USE_DEEPSPEED=true`` in ``os.environ`` (accelerate/accelerator.py:362). The
-    suite-wide ``AcceleratorState`` reset (tests/conftest.py) undoes neither. Measured downstream
-    damage in the gap_20261129 CPU tier (tw_cpu_tier_final.log, HEAD b16f8919): f17 / ep_sgd /
-    task_head_buffers die with "trying to initialize the default process group twice!",
-    ``_save_mcore_optimizer`` flips to async_save=True because megatron.py:2111 reads
-    ``dist.is_initialized()``, and plain ``Accelerator()`` constructions inherit a phantom
-    DeepSpeed plugin (test_padding_free_forward_only). Same teardown contract as
-    test_adapter_persistent_buffers.py::isolated_accelerator_state.
-
-    The process group itself is torn down once per MODULE (below), not per test: deepspeed caches
-    its data-parallel groups in deepspeed.utils.groups globals and _init_tp_mesh_device
-    early-returns while they are set, so destroying the group between two tests in this file
-    leaves the second engine broadcasting over a dead group (measured: torch get_global_rank
-    ValueError). Within the module the second test reuses the first test's live group, exactly
-    as the original passing CPU-tier run did.
-    """
+    """Undo DeepSpeedStrategy's process-global leftovers: the default torch process group
+    and ``ACCELERATE_USE_DEEPSPEED`` in os.environ. The group is torn down once per MODULE,
+    not per test: deepspeed caches its parallel groups, so destroying it between tests
+    leaves the next engine broadcasting over a dead group."""
     from accelerate.state import AcceleratorState
     env_before = dict(os.environ)
     AcceleratorState._reset_state(reset_partial_state=True)
@@ -68,10 +47,8 @@ def _dist_env(monkeypatch):
                        ('RANK', '0'), ('WORLD_SIZE', '1'), ('LOCAL_RANK', '0')):
         monkeypatch.setenv(key, value)
     monkeypatch.setenv('CUDA_VISIBLE_DEVICES', '')
-    # The declared contract is fp32/CPU/world1. CVD='' alone does not guarantee the CPU
-    # accelerator once torch.cuda has cached a positive device count on a GPU-visible host;
-    # DS_ACCELERATOR pins it (deepspeed/accelerator/real_accelerator.py:59), and ACCELERATE_USE_CPU
-    # pins accelerate's PartialState CPU branch (state.py:876), which otherwise still sees CUDA.
+    # CVD='' alone does not guarantee CPU once torch.cuda cached a device count; DS_ACCELERATOR
+    # and ACCELERATE_USE_CPU pin the CPU accelerator and accelerate's PartialState CPU branch.
     monkeypatch.setenv('DS_ACCELERATOR', 'cpu')
     monkeypatch.setenv('ACCELERATE_USE_CPU', 'true')
 

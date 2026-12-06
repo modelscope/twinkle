@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Stable CPU ingress for an owned sampling pool; existing sampler wire is forwarded intact."""
 
 from __future__ import annotations
 
@@ -21,10 +20,8 @@ from .controller import sampler_controller_name
 
 
 class SamplerRouter:
-    # __init__ must stay synchronous: Ray Serve's FastAPI ingress wrapper calls the user
-    # constructor synchronously (ASGIIngressWrapper in ray/serve/api.py) -- an async
-    # __init__'s coroutine is never awaited, so none of its body runs and forwarding dies
-    # on a missing attribute. Both operations here are plain sync calls anyway.
+    # __init__ must stay synchronous: Serve's ASGI ingress calls it synchronously, so an
+    # async __init__'s coroutine is never awaited and none of its body runs.
     def __init__(self, namespace, pool_id, model_id):
         import ray
 
@@ -140,11 +137,8 @@ def build_sampler_router(namespace, pool_id, deploy_options, *, model_id, api_ke
             return await self.forward(request, f"tinker/{endpoint}")
 
     app = build_deployment_app("SamplerRouter", routes)
-    # The router is the sampler's PUBLIC ingress on the same proxy port as the gateway: without
-    # this gate a caller could skip the gateway's api_key check and generate anonymously by
-    # hitting {route_prefix}/sampler/{model}/twinkle/sample directly (the identity middleware's
-    # is_token_valid hook accepts every token). The gateway forwards the caller's Bearer key, so
-    # legitimate proxied traffic passes unchanged.
+    # Public ingress on the gateway's proxy port: without this gate callers could bypass
+    # the gateway api_key check; the gateway forwards the caller's Bearer key unchanged.
     install_api_key_gate(app, api_key)
     return bind_deployment(
         app, SamplerRouter, deploy_options, deployment_name="SamplerRouter", bind_args=(namespace, pool_id, model_id)

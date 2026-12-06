@@ -1,11 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""_masked_copy must mask the sparse-delta NaN sentinel on every write path.
-
-defect71: sglang's mamba_v2_sharded_weight_loader writes via Tensor.__setitem__
-(param.data[boundary:boundary+take] = loaded[...]), not copy_. Masking only copy_ let the NaN
-sentinel leak into the model (delta_sharded loss=nan, full-sync finite). Both write paths must
-mask NaN positions while leaving dense values and non-float writes untouched.
-"""
+"""_masked_copy must mask the sparse-delta NaN sentinel on every write path (copy_ and __setitem__),
+leaving dense values and non-float writes untouched."""
 import pytest
 import torch
 
@@ -28,7 +23,7 @@ def test_copy_masks_nan_sentinel():
 
 
 def test_setitem_masks_nan_sentinel():
-    # The defect71 path: index assignment, not copy_.
+    # Index-assignment write path, not copy_.
     param = torch.arange(1.0, 9.0)
     with _masked_copy():
         param[0:8] = _sentinel()

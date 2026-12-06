@@ -1,9 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Quantization schemes transformers applies while LOADING the model.
-
-Each class only builds the matching ``transformers`` quantization_config. See
-``ConfigQuantizer`` for why ``quantize()`` is not the entry point here.
-"""
+"""Load-time quantization configs; ``quantize()`` is not the entry point (see ``ConfigQuantizer``)."""
 from typing import List, Optional, Union
 
 from twinkle.quantizer.base import ConfigQuantizer
@@ -13,10 +9,7 @@ logger = get_logger()
 
 
 class BnbQuantizer(ConfigQuantizer):
-    """bitsandbytes 4bit/8bit -- the 'Q' in QLoRA.
-
-    4bit + nf4 + double quant is the QLoRA recipe; pair it with a LoRA adapter to train.
-    """
+    """bitsandbytes 4bit/8bit (QLoRA: 4bit + nf4 + double quant, paired with a LoRA adapter)."""
 
     quant_method = 'bnb'
 
@@ -97,9 +90,8 @@ class HqqQuantizer(ConfigQuantizer):
         from transformers import HqqConfig
 
         if self.skip_modules:
-            # transformers 5.x matches skip_modules against per-layer linear tags (relative names
-            # like 'self_attn.q_proj'), not module paths: an entry naming a whole tower ('visual')
-            # matches nothing and those layers stay quantized.
+            # transformers 5.x matches skip_modules against per-layer linear tags, not module paths:
+            # an entry naming a whole tower ('visual') matches nothing and stays quantized.
             logger.warning(
                 "hqq skip_modules are matched against per-layer linear tags; entries naming whole "
                 "submodules (e.g. 'visual') will not match and their linears stay quantized.")

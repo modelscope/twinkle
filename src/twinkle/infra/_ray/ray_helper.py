@@ -9,13 +9,8 @@ from twinkle import Platform, find_free_port, find_node_ip, get_logger, requires
 from .. import _torch_setup
 from .resource_manager import ResourceManager, _allocation_address
 
-# What a dataclass field's accessor raises when it has no answer to give, and the ref scans
-# therefore leave the field untouched: undefined (AttributeError), not defined for this instance
-# (TypeError, NotImplementedError), or -- transformers >= 5.x heterogeneous models such as gemma4 --
-# a per-layer attribute (head_dim) read off the global config, which the heterogeneity
-# ``__getattribute__`` hook refuses with AmbiguousGlobalPerLayerAttributeError (a RuntimeError
-# subclass, named here so a plain RuntimeError still propagates). Any other exception is a defect
-# in the accessor: hiding the field would turn it into a silent default.
+# Exceptions meaning a dataclass field has no answer (ref scans leave it untouched); any other
+# exception is an accessor defect and must propagate, not hide the field behind a silent default.
 try:
     from transformers.integrations.heterogeneity.configuration_utils import (
         AmbiguousGlobalPerLayerAttributeError as _AmbiguousPerLayer,
@@ -45,12 +40,9 @@ _RANKS_KEY = '__twinkle_rank_placements__'
 class LazyCollect:
     """A remote call's pending result, addressed through the Future protocol.
 
-    Holds the per-worker refs of one dispatched call and collects them on demand. ``result`` (and
-    the callable form) materialise the collected value; ``done``/``ready`` probe completion without
-    fetching any payload, so a driver can time control-plane side effects (release a pin, flip a
-    window) to the true end of a call while the payload keeps flowing as a reference to a
-    downstream actor. A FAILED task also reports ready (``ray.wait`` surfaces completion, not
-    success); the exception is raised at the real collect.
+    ``result`` (and the callable form) materialise the collected value; ``done``/``ready`` probe
+    completion without fetching any payload. A FAILED task also reports ready (``ray.wait``
+    surfaces completion, not success); the exception is raised at the real collect.
     """
 
     def __init__(self, futures, method, collect_func, device_mesh, timeout=None, on_read=None):
@@ -170,10 +162,8 @@ class LazyCollect:
     def split(self, parts):
         """Slice the collected value along its first axis in ONE remote projection.
 
-        :meth:`__getitem__` per part would collect the whole value on a remote worker once per
-        slice (``len(parts)`` full collects). Here one task collects once, emits every slice as its
-        own object, and returns the refs; each comes back as the handle a per-slice ``__getitem__``
-        would have produced. ``parts`` is a sequence of ``slice`` objects (or int indices).
+        One task collects once and emits every slice as its own object, instead of one full
+        collect per part. ``parts`` is a sequence of ``slice`` objects (or int indices).
         """
         import ray
 
@@ -248,24 +238,17 @@ class RayHelper:
     _actor_lifecycle_lock = threading.RLock()
     _released_worker_ids: set[str] = set()
 
-    #: The Ray session (``ray.get_runtime_context().get_session_name()``) the class-level state
-    #: above belongs to. ``ray.shutdown()`` is a public Ray API anyone may call (a test tearing
-    #: its session down, an embedding app restarting Ray); the registry handle, created-actors
-    #: log and resource manager do NOT survive it. Without this stamp the next ``initialize``
-    #: submits configs to the dead session's registry ("Can't find actor ... from a different
-    #: cluster") and every later ``shutdown`` fails on cross-session handles it can never kill.
+    #: The Ray session the class-level state above belongs to; the registry handle, created-actors
+    #: log and resource manager do NOT survive a ``ray.shutdown()``, so a changed name invalidates them.
     _session_name: str | None = None
 
     @staticmethod
     def _sync_session() -> None:
         """Drop session-scoped state when the Ray session changed underneath this process.
 
-        Called at the ``initialize`` / ``shutdown`` entries, before any registry or actor use.
-        A different session name means a different cluster instance: the old handles are
-        unreachable by construction (Ray refuses cross-session calls), so they are dropped
-        with a warning rather than retained -- retaining them poisons every later cleanup
-        with ``ActorHandleNotFoundError``. Reconnecting to the SAME running cluster keeps
-        the session name, so live state is correctly preserved.
+        Called at the ``initialize`` / ``shutdown`` entries, before any registry or actor use;
+        old handles are unreachable cross-session and would poison every later cleanup.
+        Reconnecting to the SAME running cluster keeps the session name, so live state is preserved.
         """
         import ray
         if not ray.is_initialized():
@@ -275,10 +258,8 @@ class RayHelper:
             return
         previous = RayHelper._session_name
         if previous is None:
-            # First sync in this process: there is no earlier session whose state could be stale.
-            # Dropping here would discard a resource manager the caller already installed from an
-            # owned allocation (server/sampler/app.py, server/model/runtime.py), and initialize
-            # would then build a second one -- a duplicate GPU placement group that deadlocks.
+            # First sync: no earlier session to be stale; dropping here would discard a resource
+            # manager the caller already installed and build a duplicate, deadlocking placement group.
             RayHelper._session_name = name
             return
         with RayHelper._actor_lifecycle_lock:
@@ -298,12 +279,8 @@ class RayHelper:
     def _get_ray_custom_resources(device_groups) -> Dict[str, float]:
         """Return accelerator resources needed for local Ray startup.
 
-        Ray discovers CUDA GPUs itself.  Other accelerators -- Ascend NPUs, and
-        Kunlunxin XPUs whose runtime ships no nvidia-smi -- must be registered
-        explicitly so that placement groups can request them.  Each platform
-        answers for itself via ``Platform.ray_resources()``; the detected
-        platform is authoritative because XPU runs declare their device type as
-        the cuda-alike 'GPU'.
+        Ray discovers CUDA GPUs itself; other accelerators (NPU, XPU) must be registered
+        explicitly via ``Platform.ray_resources()`` so placement groups can request them.
         """
         # ResourceManager supports one accelerator type per run.
         device_types = {group.device_type.upper() for group in device_groups} - {'CPU'}
@@ -405,20 +382,13 @@ class RayHelper:
             # resources are declared at ``ray start`` time, and Ray rejects ``resources`` on connect.
             connecting = bool(os.environ.get('RAY_ADDRESS'))
             resources = None if connecting else RayHelper._get_ray_custom_resources(device_groups)
-            # XPU registers the cuda-alike 'GPU' count, but 'GPU' is one of Ray's
-            # default resources and ray.init() rejects it via `resources=`; route
-            # it through `num_gpus` instead.
+            # 'GPU' is one of Ray's default resources and ray.init() rejects it via `resources=`;
+            # route the XPU cuda-alike count through `num_gpus` instead.
             num_gpus = None
             if resources:
                 num_gpus = int(resources.pop('GPU')) if 'GPU' in resources else None
-            # The worker setup hook has to be installed here, at the job level, and not on each
-            # actor's runtime_env: Ray 2.56 accepts ``worker_process_setup_hook`` in a per-actor
-            # ``RuntimeEnv`` and then silently never calls it. Measured with a three-arm probe on this
-            # Ray -- per-actor only: the hook never ran; job level only: it ran; job level plus a
-            # per-actor ``RuntimeEnv`` carrying ``env_vars`` (the shape ``create_workers`` builds): it
-            # ran, in the same worker process that hosted the actor, and the per-actor ``env_vars``
-            # still applied. Nothing warned in the first arm, so a plugin the driver imported reached
-            # every actor as a module name no worker could import.
+            # The setup hook must be installed here at the job level: Ray accepts a per-actor
+            # runtime_env's worker_process_setup_hook and then silently never calls it.
             ray.init(ignore_reinit_error=True,
                      resources=resources or None,
                      num_gpus=num_gpus,
@@ -458,11 +428,8 @@ class RayHelper:
                 try:
                     ray.kill(actor, no_restart=True)
                 except ray.exceptions.ActorHandleNotFoundError:
-                    # Ray cannot resolve this handle in the current session (it was created in a
-                    # previous one, or its creation task never registered). The actor is unreachable
-                    # from here by construction -- kill is impossible, so drop the handle instead of
-                    # retaining it: a retained stale handle fails every later cleanup attempt with
-                    # the same cross-session error. Real cleanup failures still aggregate below.
+                    # Unresolvable cross-session handle: kill is impossible, so drop it instead of
+                    # retaining it to fail every later cleanup with the same error.
                     get_logger().warning(
                         'Dropping actor handle %s: not resolvable in the current Ray session.',
                         worker_id_of(actor))
@@ -692,15 +659,9 @@ class RayHelper:
     def reown(values):
         """Materialise ``values`` in THIS process and re-put them, so this process owns the objects.
 
-        A handle handed over by another actor (a rollout's ``stash``, a borrowing driver) keeps
-        that actor as the owner: when it exits, Ray's distributed reference counting can erase the
-        object before a later consumer's borrow reaches it (``ReferenceCountingAssertionError``
-        on a ``ray.get`` of a ref this process still holds). Fetching the kept values here and
-        putting them back removes the cross-actor borrow chain -- the consumer fetches objects
-        whose owner (this process) outlives its own work. All plain ``ObjectRef`` handles are
-        fetched in ONE ``ray.get``; a ``LazyCollect`` materialises through its own ``result()``.
-        Outside ray, or inside a ray worker (whose owner already is the driver), ``values`` come
-        back as is.
+        A handle from another actor keeps that actor as owner; when it exits, Ray's reference
+        counting can erase the object before a later consumer's borrow reaches it. Outside ray,
+        or inside a ray worker (whose owner already is the driver), ``values`` come back as is.
         """
         if not RayHelper.ray_inited() or RayHelper.is_worker():
             return values
@@ -722,11 +683,9 @@ class RayHelper:
     def _resolve_arg_refs(value: Any, resolved: Dict[Any, Any]) -> Any:
         """Materialise remote handles (ObjectRef / LazyCollect) anywhere inside an argument value.
 
-        Ray dereferences only refs passed at the TOP level of an actor call; a handle nested in a
-        list element, a dict value or a dataclass field rides through to the worker as a handle.
-        This is where every one of them turns back into a value, so a component method body reads
-        its arguments as plain single-process data. ``resolved`` maps each ObjectRef to its value,
-        fetched beforehand in one batch (:meth:`do_get_and_collect`).
+        Ray dereferences only refs passed at the TOP level of an actor call; nested handles ride
+        through to the worker as handles. ``resolved`` maps each ObjectRef to its value, fetched
+        beforehand in one batch.
         """
         import ray
         from copy import copy
@@ -782,19 +741,11 @@ class RayHelper:
     def anchor_refs(value: Any):
         """Anchor nested payload ObjectRefs so they outlive this process's local references.
 
-        A stashed payload rides back as a reference nested in a return value. The process that
-        receives it (e.g. a streaming driver reading ``rollout.step``) is only a *borrower*: once
-        it drops its local Python reference -- a group cleared after delivery, a close drain, or
-        the declarative teardown killing the actor -- Ray's reference-counting protocol can free
-        the payload on its owner BEFORE a downstream consumer (the trainer's ``forward_backward``)
-        retrieves it, surfacing as ``ReferenceCountingAssertionError`` (defect129). The race is
-        intermittent because it depends on when the borrower's release reaches the owner relative
-        to the consumer's borrow.
-
-        Submitting a payload-free completion token over the refs registers an independent borrower
-        session (the token task's argument references) that keeps the payload alive until consumed,
-        without fetching any payload into this process. Returns the anchoring :class:`LazyCollect`
-        -- the caller keeps it alive -- or ``None`` when ``value`` carries no reference.
+        A borrower dropping its local reference can let Ray free the payload on its owner before
+        a downstream consumer retrieves it. A payload-free completion token registers an
+        independent borrower session that keeps the payload alive without fetching it. Returns
+        the anchoring :class:`LazyCollect` (the caller keeps it alive) or ``None`` when there is
+        no reference.
         """
         import ray
         refs: List[Any] = []
@@ -855,10 +806,8 @@ class RayHelper:
     def create_workers(*args, creation_timeout=None, **kwargs):
         """Create all replicas before awaiting their constructors, rolling back on any failure.
 
-        The rollback releases only the handles THIS call produced: ``_create_workers``
-        cleans up its own partial submissions, and a failed readiness wait releases the
-        returned list -- never a slice of the global created-actors log, which could sweep
-        in actors appended by other concurrent creators.
+        The rollback releases only the handles THIS call produced, never a slice of the global
+        created-actors log, which could sweep in actors appended by other concurrent creators.
         """
         import ray
         with RayHelper._actor_lifecycle_lock:
@@ -897,9 +846,8 @@ class RayHelper:
             placements = list(info['placements'])
         if not placements:
             return []
-        # The class name must be read before ``_get_remote_component`` wraps it: afterwards it is
-        # Ray's ActorClass, every actor would be named ``group-ActorClass-...`` and two handles
-        # built from the same line would collide on the same name.
+        # Read the class name before _get_remote_component wraps it: afterwards it is Ray's
+        # ActorClass and handles built from the same line would collide on the same name.
         class_name = worker_cls.__name__
         worker_cls = RayHelper._get_remote_component(worker_cls)
         group_name = group if isinstance(group, str) else group.name
@@ -950,14 +898,11 @@ class RayHelper:
                 # blocking continuous-work methods off the actor's event loop.
                 env_vars['TWINKLE_ACTOR_MAX_CONCURRENCY'] = str(max_concurrency)
 
-            # No ``worker_process_setup_hook`` here: Ray ignores that field in a per-actor runtime_env
-            # and honours it only at the job level, where ``initialize`` installs it. This env_vars is
-            # merged with the job-level runtime_env rather than replacing it, so the hook still runs in
-            # these workers while each gets its own RANK / WORLD_SIZE / visible-device values.
+            # No per-actor worker_process_setup_hook: Ray honours it only at the job level; this
+            # env_vars merges with the job-level runtime_env, so the hook still runs here.
             runtime_env = RuntimeEnv(env_vars=env_vars)
-            # The placement group already reserves a worker's full accelerator allocation and the
-            # visible-device env pins the actor to its ranks, so no fractional accelerator is requested:
-            # Ray would translate the bundle's device id through the already narrowed visible list.
+            # The placement group reserves the full allocation and the visible-device env pins
+            # the actor to its ranks, so no fractional accelerator is requested.
             worker_options = {
                 'scheduling_strategy': PlacementGroupSchedulingStrategy(placement_group=placement['placement_group']),
                 'name': worker_name,

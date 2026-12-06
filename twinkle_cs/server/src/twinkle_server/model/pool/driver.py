@@ -1,6 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Ray/Serve effects behind the controller's small runtime interface."""
-
 from __future__ import annotations
 import asyncio
 import re

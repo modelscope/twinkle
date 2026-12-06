@@ -1,30 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Shared deployment-application construction.
-
-Top-level deployment-construction infrastructure shared by Gateway, Model,
-Sampler, Processor, and DataPlane. It is intentionally NOT under
-``utils/`` — it is core to how every deployment is built, not a generic helper.
-
-It consolidates, in one place, the construction logic the App_Builders
-used to repeat:
-
-- ``get_servable()`` — the single servable-object accessor;
-- ``build_deployment_app(component, register_routes, ...)`` — the canonical
-  FastAPI lifespan + middleware stack + route registration;
-- ``bind_deployment(app, cls, deploy_options, ...)`` — the
-  ``serve.ingress`` → ``serve.deployment`` → ``.options().bind()`` chain;
-- ``LazyCleanupMixin`` — the single lazy first-request ``ServerState``
-  cleanup-start behavior (adopted by the deployments in a later step).
-
-The middleware ordering is the load-bearing invariant: FastAPI runs ``http``
-middleware in LIFO order, so the LAST registered is the OUTERMOST. The fixed
-registration sequence here — optional cleanup → exception boundary →
-``verify_token`` → tracing → metrics → optional replica-id header — reproduces
-the per-builder execution order exactly
-(``[replica-id] → metrics → tracing → verify_token → exception boundary →
-[cleanup] → handler``), with metrics wrapping tracing and the replica-id header
-wrapping the full response path when enabled.
-"""
+"""Shared deployment construction. Middleware ordering is load-bearing: FastAPI runs
+``http`` middleware LIFO, so the LAST registered is the OUTERMOST."""
 from __future__ import annotations
 import logging
 import traceback
@@ -60,13 +36,9 @@ OnShutdown = Callable[[Any], Awaitable[None]]
 
 
 async def twinkle_server_error_handler(request: Request, exc: TwinkleServerError) -> JSONResponse:
-    """Map a TwinkleServerError to a structured response, fields at the top level.
-
-    Status code is the exception's ``error_code``; the body is an ``ErrorPayload``
-    (``error`` / ``category`` / ``error_code`` / ``request_id``) placed at the top
-    level rather than nested under ``detail``. A Decision_Boundary-left rejection
-    (``category=user``) carries no traceback.
-    """
+    """Map a TwinkleServerError to a top-level ``ErrorPayload`` body (not nested
+    under ``detail``) with the exception's ``error_code`` as status; user-category
+    rejections carry no traceback."""
     request_id = getattr(request.state, 'request_id', None) or ''
     if isinstance(exc, RateLimitExceededError):
         reason = 'rate_limit'
@@ -124,19 +96,8 @@ def _validation_mentions_unknown_field(errors: list[dict[str, Any]]) -> bool:
 
 
 async def validation_error_handler(request: Request, exc: RequestValidationError) -> JSONResponse:
-    """Map a body validation failure to a 422 carrying an ``ErrorPayload``.
-
-    Lives next to ``twinkle_server_error_handler`` because both are the same concern --
-    the wire shape of a failure -- and both are registered by ``build_deployment_app``
-    for all four deployments. It used to sit in ``validation/``, whose ``__init__``
-    docstring admitted the fit was awkward ("another half of the story").
-
-    FastAPI's default handler answers with ``{"detail": [...]}``, a second error shape
-    on the wire; this makes the Model, Sampler and Processor deployments answer
-    identically to every other twinkle failure. The per-field ``details`` name the
-    offending field, its path, and why it was rejected; there is no traceback because a
-    rejected body is the caller's problem, not a crash.
-    """
+    """Map a body validation failure to a 422 carrying an ``ErrorPayload`` (the
+    same wire shape as every other failure); per-field details, no traceback."""
     errors = list(exc.errors())
     message = _validation_summary(errors)
     if _validation_mentions_unknown_field(errors):
@@ -155,12 +116,8 @@ async def validation_error_handler(request: Request, exc: RequestValidationError
 
 
 def get_servable() -> Any:
-    """The single definition of the servable-object accessor used by every builder.
-
-    Ray Serve binds ``servable_object`` AFTER FastAPI lifespan startup, so this
-    returns ``None`` during lifespan startup and the live instance once a
-    request is being served.
-    """
+    """Servable-object accessor; ``None`` during lifespan startup (Ray Serve binds
+    ``servable_object`` after startup), the live instance while serving requests."""
     return serve.get_replica_context().servable_object
 
 
@@ -173,42 +130,20 @@ def build_deployment_app(
     attach_cleanup_middleware: bool = False,
     attach_replica_id_header: bool = False,
 ) -> FastAPI:
-    """Build the FastAPI app with the canonical lifespan + middleware stack + routes.
+    """Build the FastAPI app with the canonical lifespan, error handlers,
+    middleware stack and routes.
 
-    Reproduces, in one place, the construction every builder repeats:
-
-    1. lifespan startup → ``ensure_telemetry_initialized()``;
-       shutdown → ``on_shutdown(get_servable())`` (best-effort) then
-       ``shutdown_telemetry_safely()`` so buffered OTLP batches flush on graceful
-       replica termination;
-    2. the ``TwinkleServerError`` and ``RequestValidationError`` handlers, so a
-       rejected request body carries the same ``ErrorPayload`` shape as any other
-       failure;
-    3. [if ``attach_cleanup_middleware``] the gateway-only lazy-cleanup
-       middleware (registered first ⇒ innermost), since the Gateway has no
-       per-handler hook;
-    4. ``catch_unhandled_exceptions`` middleware, inside auth/tracing/metrics
-       and outside cleanup/routes;
-    5. ``verify_token`` middleware;
-    6. ``create_tracing_middleware(component)``;
-    7. ``create_metrics_middleware(component)``;
-    8. [if ``attach_replica_id_header``] replica-id response header middleware
-       (registered last ⇒ outermost);
-    9. ``register_routes(app, get_servable)``.
+    Middleware registration order is load-bearing (FastAPI runs them LIFO):
+    cleanup (innermost) → exception boundary → verify_token → tracing → metrics
+    → optional replica-id header (outermost).
 
     Args:
-        component: ``'Gateway' | 'Model' | 'Sampler' | 'Processor'`` — used as
-            the tracing/metrics component label.
-        register_routes: Callback that registers the deployment's routes on the
-            app, given ``(app, get_servable)``.
-        fastapi_kwargs: Extra kwargs forwarded to ``FastAPI(...)`` (Sampler passes
-            ``title``/``description``/``version``).
-        on_shutdown: Optional async teardown given the servable instance, run on
-            lifespan shutdown (Gateway: ``proxy.close``; Model: ``shutdown``).
-        attach_cleanup_middleware: Gateway-only — install the lazy-cleanup
-            middleware because the Gateway has no per-handler request hook.
-        attach_replica_id_header: Add ``X-Twinkle-Replica-Id`` to every
-            response (Model + Sampler deployments).
+        component: Tracing/metrics component label.
+        register_routes: Registers routes given ``(app, get_servable)``.
+        fastapi_kwargs: Extra kwargs forwarded to ``FastAPI(...)``.
+        on_shutdown: Async teardown given the servable instance, run at lifespan shutdown.
+        attach_cleanup_middleware: Gateway-only lazy-cleanup middleware.
+        attach_replica_id_header: Add ``X-Twinkle-Replica-Id`` to every response.
     """
 
     @asynccontextmanager
@@ -216,9 +151,8 @@ def build_deployment_app(
         # Initialize telemetry in the worker process (after deserialization).
         from twinkle_server.telemetry.worker_init import ensure_telemetry_initialized
         ensure_telemetry_initialized()
-        # NOTE: ``state.start_cleanup_task()`` cannot run here — Ray Serve binds
-        # ``servable_object`` AFTER lifespan startup. It is lazy-started from the
-        # first request (see ``LazyCleanupMixin._ensure_state_cleanup_started``).
+        # start_cleanup_task() cannot run here: Ray Serve binds servable_object after
+        # lifespan startup; it is lazy-started from the first request (LazyCleanupMixin).
         yield
         if on_shutdown is not None:
             try:
@@ -234,23 +168,18 @@ def build_deployment_app(
     app = FastAPI(lifespan=lifespan, **(fastapi_kwargs or {}))
 
     app.add_exception_handler(TwinkleServerError, twinkle_server_error_handler)
-    # Request-body validation failures answer with the same ``ErrorPayload`` shape as
-    # every other error, registered here so all deployments behave identically rather
-    # than each app keeping (or forgetting) its own copy.
+    # Registered here so validation failures answer with the same ErrorPayload
+    # shape on every deployment.
     app.add_exception_handler(RequestValidationError, validation_error_handler)
 
-    # Registration order matters: FastAPI runs middleware LIFO, so the LAST
-    # registered wraps the outermost layer. Register cleanup (if any) first so
-    # it stays innermost, then the exception boundary, auth, tracing, metrics,
-    # and finally the optional replica-id header as the outermost layer.
+    # FastAPI runs middleware LIFO: last registered is outermost. Register cleanup
+    # first (innermost), then exception boundary, auth, tracing, metrics, replica-id.
     if attach_cleanup_middleware:
 
         @app.middleware('http')
         async def ensure_state_cleanup_started(request: Request, call_next):
-            # ``LazyCleanupMixin._ensure_state_cleanup_started`` already
-            # warn-and-swallows backend errors itself, so no outer try is
-            # needed here — anything escaping it would be a programming bug
-            # worth surfacing.
+            # _ensure_state_cleanup_started already warn-and-swallows backend errors;
+            # anything escaping it is a programming bug worth surfacing.
             await get_servable()._ensure_state_cleanup_started()
             return await call_next(request)
 
@@ -261,9 +190,8 @@ def build_deployment_app(
         except Exception as exc:
             tb = traceback.format_exc()
             logger.error("Unhandled HTTP error (%s)", type(exc).__name__)
-            # Unify the last-resort 500 with the rest of the wire: an
-            # ``ErrorPayload`` body (Server category keeps the traceback) instead
-            # of the legacy ``{'detail': <traceback>}`` shape.
+            # Last-resort 500 uses the same ErrorPayload wire shape
+            # (Server category keeps the traceback).
             request_id = getattr(request.state, 'request_id', None) or ''
             payload = build_error_payload(
                 str(exc) or exc.__class__.__name__,
@@ -306,35 +234,18 @@ def bind_deployment(
         bind_args: tuple = (),
         bind_kwargs: dict[str, Any] | None = None,
 ) -> Any:
-    """Run ``serve.ingress(app)(cls)`` → ``serve.deployment(...)`` → ``.options().bind()``.
-
-    Args:
-        app: The FastAPI app to mount as the deployment ingress.
-        servable_cls: The deployment class.
-        deploy_options: Ray Serve ``.options(...)`` kwargs.
-        deployment_name: Name passed to ``serve.deployment(name=...)``.
-        bind_args: Positional args forwarded to ``.bind(...)``.
-        bind_kwargs: Keyword args forwarded to ``.bind(...)``.
-    """
+    """Run ``serve.ingress(app)(cls)`` → ``serve.deployment(name=...)`` →
+    ``.options(**deploy_options).bind(*bind_args, **bind_kwargs)``."""
     ingress_cls = serve.ingress(app)(servable_cls)
     deployment_cls = serve.deployment(name=deployment_name)(ingress_cls)
     return deployment_cls.options(**deploy_options).bind(*bind_args, **(bind_kwargs or {}))
 
 
 class LazyCleanupMixin:
-    """Single source of the lazy first-request ServerState cleanup-start behavior.
+    """Lazy first-request ServerState cleanup-start, mixed into all deployment classes.
 
-    Mixed into all four deployment classes so the four copy-pasted
-    ``_ensure_state_cleanup_started`` methods collapse into one. The method name
-    is preserved so existing call sites (``_on_request_start``,
-    ``_ensure_resource_cleanup_started``, the Gateway cleanup middleware) are unchanged.
-
-    ``_state_cleanup_started`` is declared here with a class-level default so the four
-    deployment classes need no ``__init__`` change and the ``getattr`` fallback can go:
-    only ``GatewayServer`` used to initialise it explicitly, and Model/Sampler/Processor
-    relied on ``getattr``'s default. The first write of ``True`` shadows the
-    class attribute on the instance -- expected, since the class attribute is only a
-    default.
+    ``_state_cleanup_started`` has a class-level default; the first write of
+    ``True`` shadows it on the instance.
     """
 
     _state_cleanup_started: bool = False

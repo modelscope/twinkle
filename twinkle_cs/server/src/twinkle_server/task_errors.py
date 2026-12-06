@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Helpers for constructing protocol-layer ``ErrorPayload`` values."""
 from __future__ import annotations
 
 from dataclasses import dataclass

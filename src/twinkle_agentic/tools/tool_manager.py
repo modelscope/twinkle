@@ -24,11 +24,7 @@ def _extract_name(info: Any) -> Optional[str]:
 
 
 def _unpack_tool_call(tool_call: Any) -> Tuple[Optional[str], Dict[str, Any], Optional[str]]:
-    """Split an OpenAI-shaped tool_call into ``(name, args, error)``.
-
-    These dicts come from :meth:`twinkle.template.base.Template.parse_tool_call`.
-    ``error`` is set when the payload cannot be executed.
-    """
+    """Split an OpenAI-shaped tool_call into ``(name, args, error)``; ``error`` is set when the payload cannot be executed."""
     if not isinstance(tool_call, dict):
         return None, {}, f'Error: tool_call must be an object, got {type(tool_call).__name__}.'
     fn = tool_call.get('function')
@@ -55,19 +51,10 @@ def _unpack_tool_call(tool_call: Any) -> Tuple[Optional[str], Dict[str, Any], Op
 
 
 def _suggest(name: str, available: Iterable[str]) -> Optional[str]:
-    """The registered tool ``name`` was probably meant to be, if there is one.
+    """The registered tool ``name`` was probably meant to be (namespace missing or wrong).
 
-    Only one mistake is guessed at: a name given without its namespace, or under
-    the wrong one. Agent frameworks hand out qualified names -- ms-agent's are
-    ``{server}---{tool}`` -- and a model that has seen the bare verb in a
-    docstring writes ``shell_executor``, or files it under the server it was last
-    using. Measured over 5793 calls: 201 bare ``shell_executor`` and 30
-    ``file_system---shell_executor``, all for one tool that does exist.
-
-    Deliberately only a suggestion: the call is still refused. Resolving it
-    silently would train the policy to emit a name that no serving deployment
-    accepts, and the unqualified form is ambiguous the moment two servers export
-    the same verb -- which is why a suffix shared by several tools yields nothing.
+    Only a suggestion: the call is still refused, and a suffix shared by several
+    tools yields nothing (resolving silently would train unaccepted names).
     """
     wanted = name.rsplit('---', 1)[-1]
     if not wanted:
@@ -144,27 +131,11 @@ class ToolManager:
     ) -> List[str]:
         """Execute many tool calls, preserving input order.
 
-        ``tool_calls`` are the OpenAI-shaped dicts produced by
-        :meth:`~twinkle.template.base.Template.parse_tool_call`. This method
-        unpacks them to ``(name, arguments)``; the calls whose tools are bound to
-        the same :class:`~twinkle_agentic.envs.base.Env` session (``tool.session``)
-        run as one ``Env.step_batch``, in order. The others go through a thread
-        pool of :meth:`__call__`.
-
-        A call this manager can answer by itself -- an unknown name, a malformed
-        payload -- is answered here and *excluded* from the batch rather than
-        disqualifying it. It used to disqualify it: one bare ``shell_executor``
-        in a turn of five sent the whole turn down the thread pool, and
-        concurrent dispatch is where the environment is least likely to be safe.
-        It was not: in ex4's episode 8 four calls fired at once and all four came
-        back with the same glob listing, so the model was told its python had run
-        when it never did. Nothing in that turn needed concurrency -- the reason
-        it was used was a tool name the host could have refused on the spot.
-
-        For calls bound to a session, ``step_batch`` is the only way they
-        run: a raise or a short result list is reported as the result of those
-        calls, not retried down the thread pool. The thread pool is for tools
-        that have no session.
+        Calls bound to the same env session (``tool.session``) run as one
+        ``Env.step_batch``, in order; the rest go through a thread pool. Unknown
+        names / malformed payloads are answered here and excluded from the batch.
+        A session batch that raises or returns a short result list fails those
+        calls; it is never retried down the thread pool.
         """
         calls = list(tool_calls)
         if not calls:
@@ -199,11 +170,8 @@ class ToolManager:
         try:
             results = env.step_batch(episode_id, [(name, args) for _i, name, args in batched])
         except Exception as e:  # noqa
-            # The exception text is the only account of why the batch did not
-            # run, and the model is what has to react to it, so it goes back
-            # as the result of every call in the batch. Retrying down the
-            # thread pool instead sends the turn along the concurrent path the
-            # docstring above exists to keep it off.
+            # The exception text goes back as the result of every call in the batch;
+            # retrying down the thread pool would take the unsafe concurrent path.
             logger.warning(f'{type(env).__name__}.step_batch raised '
                            f'{type(e).__name__}: {e}')
             failure = f'Error: tool batch did not run: {type(e).__name__}: {e}'
@@ -211,9 +179,8 @@ class ToolManager:
                 out[i] = failure
             return
         if len(results) != len(batched):
-            # Same reasoning: a short result list means the calls did not all
-            # run, and pairing them up by position would report one call's
-            # result under another's name.
+            # A short result list means the calls did not all run; pairing by position
+            # would report one call's result under another's name.
             logger.warning(f'{type(env).__name__}.step_batch returned '
                            f'{len(results)} results for {len(batched)} calls')
             failure = (f'Error: tool batch did not run: the environment returned '

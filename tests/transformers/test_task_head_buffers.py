@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Calibration buffers must follow the tenant through reuse and checkpoint restore."""
 from types import SimpleNamespace
 
 import pytest
@@ -106,10 +105,8 @@ class _RowShardParameter(nn.Parameter):
 
 
 def test_cut_file_lands_on_full_rows_even_when_rows_match_the_local_shard():
-    # Standard head at capacity 4, tenant 2, row-sharded so the local view also has 2 rows.
-    # A 2-row checkpoint file is a CUT (full-shape write over the initial weights), never a
-    # local-shard write that would leave rows 2:3 holding trained garbage. The wrap-time
-    # refresh is what stores FULL values for such a parameter.
+    # Row-sharded head at capacity 4, tenant 2: a 2-row checkpoint file is a CUT (full-shape
+    # write), never a local-shard write; the wrap-time refresh stores FULL values.
     from twinkle.module.head import SeqClsHead
 
     slots, host = MultiLoraTaskHeadSlots(1, max_num_labels=4), nn.Module()

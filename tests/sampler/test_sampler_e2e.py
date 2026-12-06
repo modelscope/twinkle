@@ -1,20 +1,8 @@
 #!/usr/bin/env python
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""End-to-end tests for Sampler functionality.
+"""End-to-end Sampler tests; also runnable as a script (--test <name>).
 
-Usage:
-    # Run all tests
-    python test_sampler_e2e.py
-
-    # Run specific test
-    python test_sampler_e2e.py --test vllm_engine
-    python test_sampler_e2e.py --test vllm_batch
-    python test_sampler_e2e.py --test params_conversion
-
-Environment:
-    TWINKLE_MODEL_ID: Model to use (default: Qwen/Qwen2.5-0.5B)
-    TWINKLE_MAX_MODEL_LEN: Max model length (default: 512)
-    TWINKLE_SKIP_SLOW_TESTS: Set to 1 to skip slow tests (vllm/transformers engine) immediately
+Env: TWINKLE_MODEL_ID, TWINKLE_MAX_MODEL_LEN, TWINKLE_SKIP_SLOW_TESTS=1 to skip slow tests.
 """
 
 import argparse
@@ -29,9 +17,8 @@ os.environ.setdefault('TRUST_REMOTE_CODE', '1')
 MODEL_ID = os.environ.get('TWINKLE_MODEL_ID', 'Qwen/Qwen2.5-0.5B')
 MAX_MODEL_LEN = int(os.environ.get('TWINKLE_MAX_MODEL_LEN', '512'))
 
-# Heavy: real model load + GPU generation. Gated by the project's own tiering (see tests/conftest.py)
-# rather than an unconditional skip, so a capable box actually runs it while ``pytest -m 'not slow'``
-# (CI) and CPU-only boxes (accel) deselect/skip it. A hard skip here would mean the e2e never runs anywhere.
+# Heavy: real model load + GPU generation; tiered via tests/conftest.py so capable boxes run it
+# while CI ('not slow') and CPU-only boxes deselect/skip it (no hard skip).
 pytestmark = [pytest.mark.slow, pytest.mark.accel(1)]
 
 
@@ -42,11 +29,7 @@ def _skip_slow_if_requested():
 
 
 def _model_is_cached() -> bool:
-    """True when MODEL_ID already sits in a local hub cache, so loading needs no network.
-
-    This project resolves weights from ModelScope by default (``VLLM_USE_MODELSCOPE``); dev/CI boxes are
-    commonly offline with a warm cache. ModelScope lays models out as ``<cache>/models/<org>--<name>``.
-    """
+    """True when MODEL_ID sits in a local hub cache: ModelScope <cache>/models/<org>--<name> or HF hub."""
     ms_cache = os.environ.get('MODELSCOPE_CACHE')
     if ms_cache and os.path.isdir(os.path.join(ms_cache, 'models', MODEL_ID.replace('/', '--'))):
         return True
@@ -55,10 +38,9 @@ def _model_is_cached() -> bool:
 
 
 def _skip_if_no_network(timeout: int = 5):
-    """Skip only when the model must be downloaded but the hub is unreachable (avoids long hangs).
+    """Skip only when the model must be downloaded but the hub is unreachable.
 
-    A warm cache resolves offline regardless of network state, so it is checked first; probing
-    huggingface.co unconditionally would wrongly skip an offline box that already has the model.
+    A warm cache resolves offline, so it is checked before probing the network.
     """
     if _model_is_cached():
         return

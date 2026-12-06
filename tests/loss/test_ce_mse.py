@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Tests for loss functions: CrossEntropy, ChunkedCrossEntropy, MSE."""
 import pytest
 import torch
 import torch.nn.functional as F

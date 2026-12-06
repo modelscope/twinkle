@@ -39,9 +39,8 @@ def _resolve_zero(model, optimizer):
 def _resolve_engine(model):
     """The DeepSpeedEngine to checkpoint through: the prepared model itself, or behind a wrapper.
 
-    ``unwrap_model`` peels the engine OFF (it returns the underlying nn.Module), so calling
-    ``engine.save_checkpoint`` on its result reaches the base model and raises. The prepared model
-    IS the engine in the common case; walk the shallow ``.module`` chain otherwise.
+    Do not use ``unwrap_model`` here: it peels the engine OFF, so ``engine.save_checkpoint``
+    on its result reaches the base model and raises.
     """
     from deepspeed.runtime.engine import DeepSpeedEngine
 
@@ -112,7 +111,7 @@ def _state_owner(zero, optimizer):
 
 
 def _offload_optimizer_tensors(optimizer) -> bool:
-    """Point each GPU state tensor at a CPU buffer. Same rebind swift 4.x uses for DeepSpeed."""
+    """Point each GPU state tensor at a CPU buffer."""
     import torch
 
     if optimizer is None or not hasattr(optimizer, 'state'):
@@ -182,8 +181,7 @@ def _select_offload(zero, *, offload_model: bool, offload_optimizer: bool):
     """Which ZeRO buffers ``offload_states`` may move, and whether Adam must be moved by hand.
 
     Stage 3 refuses ``hp_params`` / ``optim_states`` unless the inner optimizer is FusedAdam.
-    A JSON ``offload_param`` / ``offload_optimizer`` config already keeps that piece on CPU, so it
-    is left alone: calling ``offload_states`` on it would rebind buffers ZeRO still owns.
+    A JSON ``offload_param`` / ``offload_optimizer`` piece already on CPU is left alone.
     """
     from deepspeed.runtime.zero.offload_config import OffloadStateTypeEnum as Kind
 
@@ -205,13 +203,11 @@ def _select_offload(zero, *, offload_model: bool, offload_optimizer: bool):
 
 @contextmanager
 def _clip_coefficient_probe(optimizer):
-    """Record the engine's own clip inputs per ``unscale_and_clip_grads`` call (QUEUE3486).
+    """Record the engine's own clip inputs per ``unscale_and_clip_grads`` call.
 
-    ``combined_scale`` is local to DeepSpeed's clip method, so mirror its exact expression
-    from the same live attributes (``loss_scale``, ``clip_grad``) and the actual ``total_norm``
-    argument, in the same arithmetic order -- the recorded coefficient is the one the engine
-    applies, not the bf16-rounded print aggregate ``engine_grad_norm``. Values are kept as fp64
-    Python floats. An overflow step skips the clip call entirely, leaving the list empty.
+    Mirror DeepSpeed's ``combined_scale`` expression from the same live attributes and the actual
+    ``total_norm`` argument, in the same arithmetic order, as fp64 Python floats. An overflow step
+    skips the clip call entirely, leaving the list empty.
     """
     import torch
 
@@ -283,11 +279,8 @@ class DeepSpeedStrategy(TransformerStrategyBase):
     def fill_auto(self, micro_batch_size: int, gradient_accumulation_steps: int) -> None:
         """Resolve the config's ``"auto"`` placeholders with the caller's real batch geometry.
 
-        HF Trainer fills these via ``HfTrainerDeepSpeedConfig.trainer_config_process`` and
-        accelerate's ``prepare`` via the dataloader's ``batch_size``; twinkle runs neither (no
-        TrainingArguments, and ``prepare`` gets the model + optimizers, no dataloader), so the
-        placeholders would reach DeepSpeed as raw strings and crash its batch assertion
-        (``'auto' > 0``) -- in ``deepspeed.zero.Init`` (ZeRO-3) or at ``Accelerator.prepare``.
+        twinkle runs neither HF Trainer nor a dataloader-bearing ``prepare``, so unresolved
+        placeholders would reach DeepSpeed as raw strings and crash its batch assertion.
         Idempotent: a later call with the same geometry is a no-op.
         """
         import torch.distributed as dist
@@ -355,12 +348,8 @@ class DeepSpeedStrategy(TransformerStrategyBase):
     # -- twinkle Strategy interface -----------------------------------------
 
     def pretrained_load_context(self):
-        """Context manager for loading pretrained weights.
-
-        Under ZeRO-3, returns ``deepspeed.zero.Init`` so that weights are
-        partitioned immediately during ``from_pretrained``. For ZeRO-1/2,
-        weights fit in full on each rank, so no special context is needed.
-        """
+        """Context manager for loading pretrained weights: ``deepspeed.zero.Init`` under ZeRO-3
+        (partition during ``from_pretrained``); no special context for ZeRO-1/2."""
         if self.is_zero_stage(3):
             import deepspeed
 
@@ -373,14 +362,9 @@ class DeepSpeedStrategy(TransformerStrategyBase):
     def wrap_model(self, model, *args):
         """Wrap model with DeepSpeed via ``accelerator.prepare``.
 
-        Patch ordering:
-        1. ``DeepSpeedLeafModulesPatch`` (permanent) — ZeRO-3 MoE leaf modules
-        2. ``DeepSpeedModulesToSavePatch`` (permanent) — PEFT modules_to_save
-        3. ``DeepSpeedHookReorderPatch`` (temporary) — wrap ``deepspeed.initialize``
-        4. ``DeepSpeedParamWrapperPatch`` (temporary) — PEFT param metadata
-
-        Steps 3-4 are active only during ``accelerator.prepare``; the wrapper
-        restores originals on exit.
+        Patch ordering: DeepSpeedLeafModulesPatch and DeepSpeedModulesToSavePatch (permanent),
+        then DeepSpeedHookReorderPatch and DeepSpeedParamWrapperPatch (active only during
+        ``accelerator.prepare``; the wrapper restores originals on exit).
         """
         if self.is_zero_stage(3):
             self._force_reentrant_gradient_checkpointing(model)
@@ -394,13 +378,9 @@ class DeepSpeedStrategy(TransformerStrategyBase):
     def _force_reentrant_gradient_checkpointing(self, model) -> None:
         """Under ZeRO-3, switch an enabled gradient checkpointing to ``use_reentrant=True``.
 
-        The non-reentrant variant (transformers' default) validates recomputed saved-tensor
-        metadata; deepspeed's zero-stage-3 ``LinearFunctionForZeroStage3`` saves the gathered
-        (full-shaped) weight, and the recompute finds the released, partitioned ``[0]``-shaped
-        parameter, so the check raises and the backward dies. The reentrant variant carries no
-        such hooks, and the deepspeed engine explicitly tracks its backward phases
-        (``clear_backward_seen_flag``), making it the supported mode under ZeRO-3. Other kwargs the
-        caller enabled are preserved; an already-reentrant model is left alone (idempotent).
+        The non-reentrant variant validates recomputed saved-tensor metadata, which ZeRO-3's
+        ``LinearFunctionForZeroStage3`` fails (it saves the gathered weight but recompute finds
+        the partitioned ``[0]``-shaped parameter). Other kwargs are preserved; idempotent.
         """
         if not getattr(model, 'is_gradient_checkpointing', False):
             return
@@ -450,26 +430,17 @@ class DeepSpeedStrategy(TransformerStrategyBase):
     def engine_master_digest(self, model, *, stepped: bool = False, step: Optional[int] = None) -> Dict[str, Any]:
         """Per-group float statistics over a sample, plus an exact fingerprint of every element.
 
-        ``agg`` is ``[sum, absmax, norm]`` over a strided sample and is what localizes and sizes a
-        difference; ``bits`` is exact over the whole partition and is what decides whether two runs are
-        identical at all. ``TWINKLE_STEP_DELTA_PROBE_FULL_STEP`` additionally names one global step at
-        which the float statistics are computed over every element, for when a difference has to be
-        sized and located rather than merely detected.
-
-        ``stepped`` says whether ``engine.step`` has already run for the step being digested, which is
-        what selects the counter reading the full-coverage gate compares against.
+        ``agg`` ([sum, absmax, norm], strided sample) localizes and sizes a difference; ``bits``
+        (exact, whole partition) decides identity. ``TWINKLE_STEP_DELTA_PROBE_FULL_STEP`` names one
+        global step whose float statistics cover every element. ``stepped`` says whether
+        ``engine.step`` already ran for the step being digested.
         """
         _, partitions = self._fp32_partitions(model)
         if not partitions:
             return {}
         full_step = os.environ.get('TWINKLE_STEP_DELTA_PROBE_FULL_STEP')
-        # ``global_steps`` counts completed updates, so before ``engine.step`` the update about to run
-        # is ``global_steps + 1``, and after it the one just run is ``global_steps`` itself. Applying
-        # the pre-step reading at a post-step call site misses the target step by one and silently
-        # drops that digest back to the 64-chunk sample -- measured at FULL_STEP=16 on a ZeRO-2 offload
-        # run: ``master_pre[0]`` came back ``covered=True`` with 1108097 chunks while ``master_post[0]``
-        # came back ``covered=False`` with 64, i.e. 0.37% of a 4,538,761,984-element partition, which is
-        # exactly the side a difference has to be sized and located on.
+        # ``global_steps`` counts completed updates: pre-step the update about to run is
+        # global_steps + 1, post-step it is global_steps; an off-by-one drops the full-coverage gate.
         engine_step = _resolve_engine(model).global_steps + (0 if stepped else 1)
         at_full_step = bool(full_step) and engine_step == int(full_step)
         out = {}
@@ -485,21 +456,13 @@ class DeepSpeedStrategy(TransformerStrategyBase):
                 'covered': self._coverage_complete(flat.numel(), chunks) if at_full_step else False,
                 'bits': self._bits_fingerprint(flat),
                 'numel': int(flat.numel()),
-                # The master partition is the buffer ``adam_update`` writes, so it is the one surface
-                # whose identity was still unmeasured after the moments and the gradient partitions were
-                # both shown to keep one storage across the update. Reading it here means a divergence
-                # that survives identical inputs and identical moment output can still be traced to the
-                # destination buffer rather than left as an unexplained residue.
+                # The master partition is the buffer ``adam_update`` writes; reading it here traces
+                # a divergence that survives identical inputs and moment output to the destination.
                 **self._buffer_identity(group),
             }
             if at_full_step:
-                # ``agg`` sizes a difference and ``bits`` decides whether there is one, but neither says
-                # where: on a 4,538,761,984-element group the element budget inside ``_full_coverage_chunks``
-                # makes even the full-step read partial, so a difference confined to that group could not be
-                # located. Keeping the per-chunk sums for the step under investigation turns a differing
-                # chunk range into parameter names through the layout digest, which is what separates a
-                # per-parameter branch from a difference spread evenly over the whole group. Only at that
-                # step: the list is as long as the chunk count, ~16k here and ~1.1M without the budget.
+                # Keep per-chunk sums only at the step under investigation: they turn a differing
+                # chunk range into parameter names via the layout digest (list is ~chunk-count long).
                 entry['chunk_sums'] = [s[0] for s in stats]
             out[str(index)] = entry
         return out
@@ -508,13 +471,9 @@ class DeepSpeedStrategy(TransformerStrategyBase):
     def _buffer_identity(tensor) -> Dict[str, Any]:
         """Where a buffer physically is, beside the fingerprint of what it contains.
 
-        ``bits`` proves two readings have identical *contents*; it cannot tell whether the C++
-        ``adam_update`` consumed the same storage the Python-side ``state`` dict points at. Two tensors
-        holding equal values at different addresses are indistinguishable by any content fingerprint, so
-        the addresses are recorded beside it. ``storage_ptr`` differs from ``ptr`` whenever the tensor is
-        a view -- equal ``storage_ptr`` with different ``ptr`` is the signature of two views into one
-        buffer, which is the aliased-buffer shape of the divergence. ``pinned`` separates the
-        pinned-host-buffer mechanism from the plain-host one without needing a second run.
+        Content fingerprints cannot distinguish equal values at different addresses; ``storage_ptr``
+        vs ``ptr`` identifies views into one buffer, and ``pinned`` separates pinned-host from
+        plain-host buffers.
         """
         identity = {
             'ptr': int(tensor.data_ptr()),
@@ -529,17 +488,8 @@ class DeepSpeedStrategy(TransformerStrategyBase):
     def engine_optim_moment_digest(self, model, optimizer=None, *, step: Optional[int] = None) -> Dict[str, Any]:
         """Per-group ``[sum, absmax, norm]`` of the Adam moments the next update will read.
 
-        ``optimizer`` and ``step`` are the loop-side handles a strategy needs when the loop owns the
-        update; ZeRO owns it, so both are unused here and the moments come from the engine's own
-        inner optimizer, resolved from ``model``.
-
-        The last unmeasured input to the update. On a ZeRO-2 offload resume, the fp32 master, the
-        gradient the update consumes, the lr, betas, eps, weight decay and the Adam step counter all
-        read identically to the fresh run at the first resumed step, and the post-update master still
-        differs -- so either the moments differ or the update itself does, and nothing else is left to
-        distinguish those. They live in the *inner* optimizer's state, keyed by the fp32 partition
-        tensor the ZeRO optimizer updates rather than by any model parameter, which on this tier the
-        inner optimizer never sees.
+        ZeRO owns the update, so ``optimizer`` / ``step`` are unused; the moments come from the
+        engine's inner optimizer, keyed by the fp32 partition tensor (not by any model parameter).
         """
         import torch
 
@@ -561,10 +511,8 @@ class DeepSpeedStrategy(TransformerStrategyBase):
             step = entry.get('step')
             out[f'adam_step[{index}]'] = int(step.item()) if hasattr(step, 'item') else (
                 int(step) if step is not None else None)
-            # The value is not the whole input. ``ops/adam/cpu_adam.py`` hands ``state['step']``
-            # directly to the C++ ``adam_update``, so a restore that puts a tensor where a fresh run
-            # holds an int reaches the binding as a different type while ``int(...)`` above reports
-            # the same number for both. The type is recorded beside the value to keep that visible.
+            # cpu_adam hands state['step'] directly to C++: a tensor restored where a fresh run holds
+            # an int reaches the binding as a different type; record the type beside the value.
             out[f'adam_step_type[{index}]'] = type(step).__name__
             for moment in ('exp_avg', 'exp_avg_sq'):
                 value = entry.get(moment)
@@ -589,30 +537,18 @@ class DeepSpeedStrategy(TransformerStrategyBase):
     def engine_grad_partition_digest(self, model) -> Dict[str, Any]:
         """Per-gradient digests of the float32 gradients the offload optimizer updates from.
 
-        Each readable gradient carries ``agg`` ([sum, absmax, norm]), an all-element ``bits`` identity
-        fingerprint, ``numel`` and buffer identity -- an aggregate alone can show that a difference
-        exists but never that one is absent. ZeRO-2 keeps the reduced gradients in ``averaged_gradients``
-        and hands the CPU optimizer the ``.grad`` of its own float32 partition; ZeRO-3 exposes neither
-        under those names. Each tier is read through whatever it has, and the names actually found are
-        reported in ``sources``, so a tier carrying no readable gradient shows up as such instead of
-        reading as "gradients matched".
+        Each readable gradient carries ``agg``, all-element ``bits``, ``numel`` and buffer identity.
+        ZeRO-2 keeps reduced gradients in ``averaged_gradients``; ZeRO-3 exposes neither under those
+        names. The names actually found are reported in ``sources`` so an unreadable tier shows as such.
         """
         import torch
 
-        # An offload tier fills this partition with a ``non_blocking`` device-to-host copy, so reading it
-        # before that copy lands measures a mixture of two steps rather than one gradient. Measured, not
-        # hypothetical: inside a single digest of a single arm, the strided ``agg`` and the all-element
-        # ``bits`` -- taken one after the other from the same tensor -- disagreed with each other across a
-        # fresh/resume pair (``bits`` equal while ``agg`` differed), which is only possible if the bytes
-        # changed between the two reads. Synchronizing first lands every copy already issued, so one digest
-        # describes one instant. Same guard, same reason as ``_digest_parameters``. This method only runs
-        # when the step-delta probe is on, so training that is not being measured pays nothing.
+        # An offload tier fills this partition with a non_blocking D2H copy; synchronize first so
+        # one digest describes one instant (same guard and reason as ``_digest_parameters``).
         Torch.synchronize()
 
-        # The default stride samples 2.6% of a multi-billion element partition. That is enough to say a
-        # difference exists and roughly where, but not enough to say it is confined there: a post-update
-        # parameter digest can show changes in parameters whose gradient chunk was never sampled. The
-        # count is tunable so a single investigation can pay for a denser read without every run doing so.
+        # The default stride samples ~2.6% of a multi-billion element partition: enough to detect a
+        # difference, not to bound it; the count is tunable for a denser single-investigation read.
         chunks = int(os.environ.get('TWINKLE_STEP_DELTA_PROBE_CHUNKS', 64))
         out: Dict[str, Any] = {'sources': [], 'chunks': chunks}
         attr, partitions = self._fp32_partitions(model)
@@ -628,9 +564,8 @@ class DeepSpeedStrategy(TransformerStrategyBase):
                         'chunks': [s[0] for s in stats],
                         'bits': self._bits_fingerprint(flat),
                         'numel': int(grad.numel()),
-                        # The pinned-host-buffer and async-copy mechanisms are properties of WHERE this
-                        # gradient lives, not of what it contains, so no content fingerprint can separate
-                        # them; the address and the pinned flag can, from the same run.
+                        # Pinned-host vs async-copy are properties of WHERE the gradient lives;
+                        # only the address and pinned flag separate them, from the same run.
                         **self._buffer_identity(grad),
                     }
                     out['sources'].append(name)
@@ -651,21 +586,16 @@ class DeepSpeedStrategy(TransformerStrategyBase):
                         }
                         out['sources'].append(name)
         if not out['sources']:
-            # Name the failure instead of returning a bare empty digest. Two empty digests compare equal,
-            # so a tier whose gradient is not readable from here would otherwise sign off as "gradients
-            # matched". ZeRO-2 without offload reaches this after ``step`` by design: it assigns the flat
-            # gradient to the fp32 partition inside ``step`` and clears both it and ``averaged_gradients``
-            # before returning, so the gradient that update consumed is only readable beforehand.
+            # Name the failure instead of a bare empty digest (two empty digests compare equal).
+            # ZeRO-2 without offload clears the flat gradient inside step; it is only readable before.
             out['unreadable'] = list(self._FP32_PARTITION_ATTRS) + ['averaged_gradients']
         return out
 
     def engine_grad_partition_layout(self, model) -> Dict[str, Any]:
         """Where each parameter sits inside the flat fp32 gradient partition, per group.
 
-        A digest can only say that a range of the flat partition differs; turning that range into
-        parameter names is what points at a code path, since the flat layout follows the order the
-        parameters were registered. Gated by its own env flag because the layout is a few hundred
-        entries per group and is identical at every step -- it is read once, not tracked per step.
+        Turns a differing flat range into parameter names. Gated by its own env flag: the layout
+        is identical at every step, so it is read once, not tracked per step.
         """
         if not os.environ.get('TWINKLE_STEP_DELTA_PROBE_LAYOUT'):
             return {}
@@ -689,21 +619,16 @@ class DeepSpeedStrategy(TransformerStrategyBase):
     def engine_backward(self, model, loss, *, sync_gradients: bool) -> None:
         """Drive the engine for one micro-batch: backward always, the update at the boundary.
 
-        This is the split accelerate's own ``DeepSpeedEngineWrapper.backward`` performs, mapped onto
-        the loop's explicit backward-then-step sequence. ``set_gradient_accumulation_boundary`` tells
-        the engine whether this micro-batch closes an accumulation window, which is what makes
-        ``engine.step`` apply the update (and scale the loss by the window size) only there; the
-        engine's ``step`` then also does the clipping from ``gradient_clipping`` in the DeepSpeed
-        config and the zero_grad, so the loop's own ``step`` and ``zero_grad`` -- both no-ops on
-        accelerate's ``DeepSpeedOptimizerWrapper`` -- leave the update exactly once.
+        ``set_gradient_accumulation_boundary`` makes ``engine.step`` apply the update (and scale
+        the loss) only at the boundary; the engine's step also clips and zeroes, so the loop's
+        no-op ``step``/``zero_grad`` leave the update exactly once.
         """
         engine = _resolve_engine(model)
         engine.set_gradient_accumulation_boundary(is_boundary=sync_gradients)
         engine.backward(loss)
         if sync_gradients:
-            # The step probe brackets the update where it actually happens. The loop's
-            # ``clip_grad_and_step`` runs after this, so a digest taken there sees an already-updated
-            # master on both sides and would report "no change" over a step that did change it.
+            # Bracket the update where it happens: a digest taken in the loop's clip_grad_and_step
+            # would see an already-updated master on both sides.
             probe = os.environ.get('TWINKLE_STEP_DELTA_PROBE')
             if probe:
                 self.__dict__['_engine_step_probe'] = {
@@ -720,26 +645,18 @@ class DeepSpeedStrategy(TransformerStrategyBase):
                 step_probe = self.__dict__['_engine_step_probe']
                 step_probe['clip_coefficients'] = clip_records
                 step_probe['master_post'] = self.engine_master_digest(model, stepped=True)
-                # ZeRO-2 assigns this step's reduced gradient to the float32 partition's ``.grad``
-                # inside ``step`` and the CPU optimizer consumes it there, so the partition read BEFORE
-                # the step is the previous step's gradient -- on a first step after a restore it is a
-                # cold buffer that means something else entirely. The gradient the update actually used
-                # is only readable afterwards.
+                # ZeRO-2 assigns this step's reduced gradient inside step, so the pre-step partition
+                # read is the previous step's gradient; the one the update used is readable only after.
                 step_probe['grad_partition_post'] = self.engine_grad_partition_digest(model)
-                # The moments after the update. Without this the only readable moment state on a tier
-                # whose engine owns the step is the pre-update one, so "the update consumed a buffer
-                # other than the one the state dict points at" stays indistinguishable from "the update
-                # is not reproducible": both leave ``optim_moment_pre`` equal across the two arms. Equal
-                # pre with unequal post is the former, and unequal ``ptr``/``storage_ptr`` between the
-                # two readings names the buffer that was written instead.
+                # Post-update moments: equal pre with unequal post means the update consumed another
+                # buffer; differing ptr/storage_ptr between the readings names it.
                 step_probe['optim_moment_post'] = self.engine_optim_moment_digest(model)
 
     def engine_grad_norm(self, model):
         engine = _resolve_engine(model)
         norm = engine.get_global_grad_norm()
-        # The engine keeps the norm as a tensor on the model's device, while the metric path mixes
-        # it with values gathered from the other ranks -- whose tensors stay on THEIR device -- so a
-        # tensor here dies with "Expected all tensors to be on the same device". Hand back a number.
+        # The metric path mixes this norm with tensors gathered from other ranks' devices; hand back
+        # a plain number or the cross-device tensor op raises.
         if norm is None:
             return None
         return float(norm) if hasattr(norm, 'item') else norm
@@ -749,12 +666,10 @@ class DeepSpeedStrategy(TransformerStrategyBase):
     def offload_to_cpu(self, model, optimizer=None, *, offload_model: bool = True) -> None:
         """Move this rank's ZeRO parameters and/or Adam state to CPU for colocation.
 
-        ZeRO keeps the bytes in flat buffers, so a live ZeRO optimizer is asked to
-        ``offload_states`` for the pieces that are still on GPU. Stage 3 can only move
-        optimizer state that way for FusedAdam; any other Adam is rebound onto a CPU buffer,
-        which is what swift 4.x does with ``ds_tensor`` and ``optimizer.state``. A JSON
-        ``offload_param`` / ``offload_optimizer`` config already lives on CPU and is left
-        there. Passing neither piece still releases the caching allocator before return.
+        A live ZeRO optimizer is asked to ``offload_states`` for the pieces still on GPU; stage 3
+        can only move optimizer state that way for FusedAdam, so other Adam is rebound onto CPU
+        buffers by hand. A JSON offload config already on CPU is left there. Passing neither piece
+        still releases the caching allocator.
         """
         import torch
 
@@ -867,10 +782,8 @@ class DeepSpeedStrategy(TransformerStrategyBase):
     ) -> None:
         """Save optimizer state via DeepSpeed engine checkpoint.
 
-        ``output_path`` is a file path (e.g. ``.../optimizer.pt``); DeepSpeed
-        ``save_checkpoint`` takes a directory, so we use the parent dir.
-        Both model and optimizer state are saved — the model portion is
-        redundant with ``save()`` but is the standard DeepSpeed format.
+        ``output_path`` is a file path; DeepSpeed ``save_checkpoint`` takes a directory, so the
+        parent dir is used. Model state is saved too (standard DeepSpeed format).
         """
         # Engine checkpoints round-trip optimizer state under DeepSpeed's internal
         # parameter names, so a caller-side renaming map has no meaning here.
@@ -884,16 +797,10 @@ class DeepSpeedStrategy(TransformerStrategyBase):
     def _probe_fp32_master(self, engine, load_dir: str) -> None:
         """Compare the live fp32 master weights against the ones in the checkpoint.
 
-        Gated by ``TWINKLE_OPT_MASTER_PROBE`` (a path prefix). With ZeRO offload the model's
-        parameters are bfloat16 and the precision the optimizer actually updates lives in a flat
-        float32 partition held by the CPU optimizer, so a checkpoint restore that brings back the
-        moments but not that partition leaves the run updating a master rebuilt from bf16 weights.
-        Restoring the moments alone looks like success: the first resumed step reproduces the source
-        run's loss, grad_norm and gradients exactly, because the forward only ever sees the bf16
-        weights, and the drift appears one step later.
-
-        Every element of each partition is compared, in chunks. These files are tens of gigabytes, so
-        the read goes through mmap and the comparison streams rather than materialising the artifact.
+        Gated by ``TWINKLE_OPT_MASTER_PROBE`` (a path prefix). With ZeRO offload the trained
+        precision lives in a flat fp32 partition held by the CPU optimizer; restoring moments
+        without it leaves a master rebuilt from bf16 weights that drifts one step later.
+        Every element is compared in chunks via mmap, without materialising the artifact.
         """
         prefix = os.environ.get('TWINKLE_OPT_MASTER_PROBE')
         if not prefix:
@@ -928,9 +835,8 @@ class DeepSpeedStrategy(TransformerStrategyBase):
         try:
             saved_obj = torch.load(paths[0], map_location='cpu', mmap=True, weights_only=True)
         except Exception:
-            # DeepSpeed's optim-states artifact can carry non-tensor members (a loss-scaler object,
-            # the ds_config dict) that weights-only loading refuses. This file was written by this
-            # process's own save into this run's own output directory, so it is not untrusted input.
+            # The optim-states artifact can carry non-tensor members weights-only loading refuses;
+            # this file was written by this process's own save, so it is not untrusted input.
             saved_obj = torch.load(paths[0], map_location='cpu', mmap=True, weights_only=False)
         saved_osd = saved_obj.get('optimizer_state_dict', saved_obj)
         saved = None
@@ -942,9 +848,8 @@ class DeepSpeedStrategy(TransformerStrategyBase):
         detail = []
         base = getattr(optimizer, 'optimizer', None)
         live_state = getattr(base, 'state', None) or {}
-        # ZeRO-2 offload nests the moments under ``base_optimizer_state``, ZeRO-3 under
-        # ``optimizer_state_dict``; both then hold a torch-style ``{'state': {group: {...}},
-        # 'param_groups': ...}`` whose per-group leaf carries step / exp_avg / exp_avg_sq.
+        # ZeRO-2 offload nests moments under ``base_optimizer_state``, ZeRO-3 under
+        # ``optimizer_state_dict``; both hold a torch-style state/param_groups dict.
         saved_container = None
         saved_container_key = None
         for key in ('base_optimizer_state', 'optimizer_state_dict'):
@@ -971,10 +876,8 @@ class DeepSpeedStrategy(TransformerStrategyBase):
     def _compare_flat(live_tensor, saved_tensor, *, chunk: int = 1 << 24, check_bf16: bool = False) -> dict:
         """Compare two flat partitions element by element, in full, one chunk at a time.
 
-        A bounded window left most of a multi-gigabyte partition unexamined, so a restore that was
-        wrong past the first million elements still reported ``exact``. Chunking covers every element
-        while keeping peak memory at a chunk: the saved side is mmap-backed, so a slice reads only what
-        the comparison touches, and the live side is never copied whole.
+        Chunking covers every element while keeping peak memory at a chunk: the saved side is
+        mmap-backed and the live side is never copied whole.
         """
         import torch
 
@@ -1001,9 +904,8 @@ class DeepSpeedStrategy(TransformerStrategyBase):
             'worst_abs_diff': worst,
         }
         if check_bf16:
-            # True means the master holds bf16-rounded values, whether because the partition was never
-            # restored and was rebuilt from the bf16 parameters, or because it was restored through a
-            # narrowing copy. Either way the fp32 precision is gone.
+            # True means the master holds bf16-rounded values (never restored, or restored through
+            # a narrowing copy); either way the fp32 precision is gone.
             out['live_is_bf16_of_saved'] = bf16_of_saved
         return out
 
@@ -1011,12 +913,9 @@ class DeepSpeedStrategy(TransformerStrategyBase):
     def _compare_moments(live_state, live_group, saved_state, index) -> dict:
         """Compare the restored Adam moments against the checkpoint's, over their whole partition.
 
-        A faithful master with unfaithful moments is indistinguishable from a faithful everything on
-        the first resumed step: that step's loss, grad_norm and clipped gradients all reproduce the
-        source run exactly, because they depend only on the weights, and the wrong moments change the
-        update that follows. ZeRO-2 offload stores them under ``base_optimizer_state`` keyed by group
-        then by position within the group; the live ones hang off the inner CPU optimizer, keyed by
-        the fp32 partition tensor itself.
+        Wrong moments still reproduce the first resumed step exactly (it depends only on the
+        weights). ZeRO-2 offload stores them under ``base_optimizer_state`` keyed by group then
+        position; the live ones hang off the inner CPU optimizer, keyed by the fp32 partition tensor.
         """
         import torch
 
@@ -1048,9 +947,8 @@ class DeepSpeedStrategy(TransformerStrategyBase):
     def _has_optimizer_state(load_dir: str) -> bool:
         """Whether the checkpoint carries a DeepSpeed optimizer-state artifact for this rank.
 
-        Distinguishes "this checkpoint has no optimizer state to restore" (a module-only resume, or a
-        checkpoint written by a different world size) from "it has one and loading it failed". Only the
-        first is a legitimate reason to keep going.
+        Distinguishes "no optimizer state to restore" (module-only resume, different world size)
+        from "it has one and loading failed"; only the first is a legitimate reason to keep going.
         """
         import glob
 
@@ -1082,10 +980,8 @@ class DeepSpeedStrategy(TransformerStrategyBase):
         try:
             engine.load_checkpoint(load_dir)
         except (KeyError, FileNotFoundError, RuntimeError) as e:
-            # A resume whose optimizer state did not load keeps training and looks healthy: the forward
-            # only reads the model weights, so the first resumed step reproduces the source run's loss
-            # and grad_norm exactly and the divergence appears one update later, with nothing in the log
-            # to explain it. Swallowing that into a warning turns a stopped run into a silently wrong one.
+            # A resume whose optimizer state did not load looks healthy for one step and then drifts;
+            # do not swallow the failure into a warning.
             if self._has_optimizer_state(load_dir):
                 raise RuntimeError(
                     f'Failed to load the DeepSpeed optimizer state from {load_dir}: {e}. Training on an '
@@ -1116,14 +1012,10 @@ class DeepSpeedStrategy(TransformerStrategyBase):
     def params_for_read(self, model, params):
         """Hold the ZeRO-3 parameters among ``params`` fully readable for the block, then re-partition them.
 
-        A no-op below stage 3 and for parameters ZeRO-3 does not own. The reader takes the
-        block for the whole span it reads over (a snapshot, or a generator that yields the
-        weights bucket by bucket across a sync): the gather is done on entry, the release on
-        exit, so nothing is re-partitioned under a reader and nothing is left gathered
-        behind one. Writes made to the gathered buffers do not reach the optimizer's shard:
-        ``Init._partition_param`` with ``has_been_updated=False`` frees ``param.data`` and
-        returns without copying it back into ``ds_tensor``, which is what makes a
-        merge/unmerge round trip over these buffers safe for training.
+        A no-op below stage 3 and for parameters ZeRO-3 does not own. Gather on entry, release on
+        exit. Writes to the gathered buffers do not reach the optimizer's shard:
+        ``Init._partition_param`` with ``has_been_updated=False`` frees ``param.data`` without
+        copying it back into ``ds_tensor``, so a merge/unmerge round trip is safe for training.
         """
         zero_params = [p for p in params if hasattr(p, 'ds_id')]
         if not (self.is_zero_stage(3) and zero_params):
@@ -1138,26 +1030,16 @@ class DeepSpeedStrategy(TransformerStrategyBase):
     def _gather_for_read(self, model, zero_params) -> None:
         """Drain in-flight gathers, then bring ``zero_params`` to the full gathered state.
 
-        ``GatheredParameters``' ``__exit__`` partitions everything it gathered, which breaks
-        the adapter/full save in two observed ways: a persist-flagged parameter (under the
-        stage-3 persistence threshold, e.g. every LoRA matrix) is still referenced by live
-        submodules, so freeing it raises ``Cannot free a ZeRO-3 parameter while it is still
-        active in submodules``; and parameters an async pre-forward gather left in-flight
-        (the recompute leg of reentrant checkpointing left 51 of them after the last
-        backward) trip the partition assert. The official drain is the parameter offloader's
-        ``partition_all_parameters`` -- its ``release_and_reset_all`` waits every in-flight
-        handle, clears the active-module references and releases all parameters to the
-        partitioned state. A plain synchronous ``all_gather`` then brings the caller's own
-        parameters back gathered.
+        ``GatheredParameters.__exit__`` partitions everything it gathered, which raises on
+        persist-flagged parameters still referenced by submodules and on in-flight async gathers.
+        Drain via the parameter offloader's ``partition_all_parameters`` (waits every handle,
+        clears active-module references), then a plain synchronous ``all_gather`` re-gathers.
         """
         try:
             engine = _resolve_engine(model)
         except ValueError:
-            # ZeRO-3 partitions parameters at load time, but the engine is built lazily at the first
-            # training step (_lazy_wrap_model). The initial weight sync runs before that, so the
-            # parameters are already sharded while no engine exists yet. There is also no optimizer
-            # or parameter offloader at that point, hence no in-flight gather to drain: gather the
-            # parameters directly instead of refusing to read them.
+            # The initial weight sync runs before the lazy engine exists: parameters are already
+            # sharded but there is no offloader or in-flight gather, so gather directly.
             zero_params[0].all_gather(param_list=zero_params)
             return
         parameter_offload = getattr(getattr(engine, 'optimizer', None), 'parameter_offload', None)
@@ -1168,20 +1050,15 @@ class DeepSpeedStrategy(TransformerStrategyBase):
     def _release_after_read(self, model, zero_params) -> None:
         """Put ``zero_params`` back to the partitioned state :meth:`_gather_for_read` found them in.
 
-        The parameter coordinator does not know about that gather: it drives the next forward
-        from a recorded fetch trace, and a parameter that is already AVAILABLE is skipped by
-        the fetch yet still sits in the prefetch queue, so the queue pops the wrong entries
-        and the forward raises a tracing error. Re-partitioning restores the state the gather
-        found -- between steps the coordinator has already been reset, so nothing else needs
-        undoing.
+        The coordinator drives the next forward from a recorded fetch trace; an already-AVAILABLE
+        parameter is skipped by the fetch yet still pops the prefetch queue, raising a tracing
+        error. Re-partitioning restores the state the gather found.
         """
         try:
             engine = _resolve_engine(model)
         except ValueError:
-            # The initial weight sync runs before the lazy engine exists. No coordinator, no
-            # in-flight handles and no active submodules at that point, so each parameter can be
-            # partitioned directly -- and must be, or the engine about to be built records its
-            # first fetch trace against parameters that are already gathered.
+            # Before the lazy engine exists there is no coordinator or in-flight handles: partition
+            # directly, or the engine's first fetch trace records already-gathered parameters.
             for param in zero_params:
                 param.partition()
             return

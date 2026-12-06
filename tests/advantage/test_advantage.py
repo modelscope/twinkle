@@ -50,9 +50,8 @@ class TestGRPOAdvantage:
     def test_scale_group_divides_by_group_std(self):
         rewards = torch.tensor([0.0, 2.0, 0.0, 2.0])
         result = self.grpo._per_sequence(rewards, num_generations=4, scale='group')
-        # Group mean=1.0, std≈1.1547
-        # advantages_raw = [-1, 1, -1, 1]
-        # normalized = [-1, 1, -1, 1] / 1.1547
+        # Group mean=1.0, std≈1.1547; advantages_raw = [-1, 1, -1, 1],
+        # normalized = [-1, 1, -1, 1] / 1.1547.
         assert result.shape == (4,)
 
     def test_scale_group_zero_std_handled(self):
@@ -69,12 +68,8 @@ class TestGRPOAdvantage:
         result = self.grpo._per_sequence(rewards, num_generations=4, scale='batch')
         assert result.shape == (4,)
 
-    # --- num_generations=1 ---
-
-    # --- num_generations == 1 (updated for the K=1 contract change) ---
-    # GRPO with a single generation per prompt has no within-group baseline, so the
-    # group-relative advantage is identically zero. The estimator warns and returns zeros
-    # for every scale (the old raw-reward/batch-centered returns were a degenerate REINFORCE).
+    # --- num_generations=1: no within-group baseline, so advantages are identically
+    # zero for every scale (the estimator warns) ---
 
     def test_num_generations_1_scale_none(self):
         rewards = torch.tensor([1.0, 3.0, 5.0])
@@ -141,9 +136,8 @@ class TestRLOOAdvantage:
     # --- RLOO formula ---
 
     def test_rloo_leave_one_out_baseline(self):
-        # K=4, rewards=[0,0,0,1]
-        # For reward=0: baseline = 1/3 ≈ 0.333, advantage ≈ -0.333
-        # For reward=1: baseline = 0/3 = 0,     advantage = 1
+        # K=4, rewards=[0,0,0,1]: baseline for 0 is 1/3 (adv≈-0.333);
+        # baseline for 1 is 0 (adv=1).
         rewards = torch.tensor([0.0, 0.0, 0.0, 1.0])
         result = self.rloo._per_sequence(rewards, num_generations=4, scale='none')
         assert torch.allclose(result[0], torch.tensor(-1.0 / 3), atol=1e-5)
@@ -194,31 +188,13 @@ class TestRLOOAdvantage:
     def test_multi_dim_rewards_summed(self):
         rewards = torch.tensor([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0], [7.0, 8.0]])
         result = self.rloo._per_sequence(rewards, num_generations=4, scale='none')
-        # summed: [3, 7, 11, 15], sum=36
-        # adv_3 = 3 - (36-3)/3 = 3 - 11 = -8
-        # adv_15 = 15 - (36-15)/3 = 15 - 7 = 8
+        # summed: [3, 7, 11, 15], sum=36; adv_3 = 3 - (36-3)/3 = -8,
+        # adv_15 = 15 - (36-15)/3 = 8.
         assert result.shape == (4,)
 
 
 class TestAdvantageDegeneracyReport:
-    """The summary quantities that separate "this batch learned nothing" from "it trained normally".
-
-    A GRPO group whose members all scored the same is centered to exactly zero, so it contributes no
-    gradient: the step's loss and grad_norm are both zero by arithmetic, not by failure. ``mean`` cannot
-    report which happened, because centering drives it to zero in both cases.
-
-    PLAN
-    | # | case | input | expected | failure it kills |
-    |---|------|-------|----------|------------------|
-    | 1 | mean is blind to degeneracy | degenerate vs differentiated | both 0.0 | keeping mean as the only reported signal |
-    | 2 | absmean separates them | same | 0.0 vs > 0 | a magnitude that cancels signed values |
-    | 3 | zero-row fraction counts all-zero rows | degenerate / differentiated / half-and-half | 1.0 / 0.0 / 0.5 | miscounting how much of the batch trained |
-    | 4 | negative advantages | ``[[-2.0, 2.0]]`` | absmean 2.0 | a signed mean reading 0.0 over a healthy batch |
-    | 5 | negative zero | ``[[-0.0, 0.0]]`` | zero_rows 1.0 | ``-0.0`` read as nonzero, under-reporting degeneracy |
-    | 6 | empty batch | ``[]`` | 0.0 and 0.0 | a division by zero on an empty batch |
-    | 7 | a row with no tokens | ``[[]]`` | absmean 0.0, zero_rows 1.0 | a tokenless row counted as differentiated |
-    | 8 | NaN advantage | ``[[nan]]`` | zero_rows 0.0 | NaN folded into the degenerate count |
-    """
+    """Summary quantities separating "learned nothing" from "trained normally": a degenerate GRPO group centers to zero, so mean alone cannot tell the cases apart."""
 
     DEGENERATE = [[0.0, 0.0], [0.0, 0.0]]
     DIFFERENTIATED = [[1.0, -1.0], [-1.0, 1.0]]

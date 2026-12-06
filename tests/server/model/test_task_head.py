@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""CS model head configuration contracts."""
 from pathlib import Path
 from types import SimpleNamespace
 

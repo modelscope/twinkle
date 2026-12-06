@@ -225,14 +225,10 @@ def _get_device_mesh_param(args, kwargs):
 def _remote_iterator(cls):
     """The iterator of a remote ``cls`` as two pairs of methods, built once per class.
 
-    ``(actor __iter__, actor __next__, driver __iter__, driver __next__)``. The contract
-    (dispatch / execute / collect / lazy_collect / stash) is read off the user-declared ``__iter__``
-    the first time, and recorded as ``__iter_origin__`` so a later instantiation never reads it off
-    our own wrapper. The actor pair is the rebuilt body: it keeps the iterator on the instance
-    (Ray cannot ship a generator) and answers ``(batch, stopped)``, two refs so the driver can end
-    the loop. The driver pair wraps that body with the declared contract, so ``for batch in replica``
-    on the driver dispatches. Both live on the same class because Ray resolves actor methods from
-    the class it serialises, while the driver calls them through the same attributes.
+    ``(actor __iter__, actor __next__, driver __iter__, driver __next__)``. The contract is read
+    off the user-declared ``__iter__`` once and recorded as ``__iter_origin__``. The actor pair
+    keeps the iterator on the instance (Ray cannot ship a generator) and answers
+    ``(batch, stopped)``; the driver pair wraps it with the declared contract so iteration dispatches.
     """
     pair = cls.__dict__.get('__iter_remote__')
     if pair is not None:
@@ -299,23 +295,15 @@ def _is_pool_class(cls) -> bool:
 def remote_class(execute: Literal['first', 'peer', 'all'] = 'all', max_concurrency: Optional[int] = None):
     """Patch each class used in remote clusters with this decorator.
 
-    Use this decorator to wrap your class to enable it to execute in a remote cluster.
-
     Args:
         execute: which workers the class runs on.
-        max_concurrency: Ray actor concurrency, i.e. how many of this class's
-            methods one worker may run at once. ``None`` leaves Ray's default of
-            1, under which concurrent calls to the same worker queue and run one
-            after another. Only set it for a class whose methods tolerate running
-            side by side: a class holding NCCL collectives does not, because two
-            collectives interleaving on one rank deadlock. It is what
-            ``enable_continous_work`` needs to reach the worker's engine
-            concurrently instead of stopping at the actor boundary. A constructor
-            call may override it with a ``max_concurrency=`` keyword, read here and
-            never passed to the component (like ``remote_group``); in local mode it
-            sizes the thread pool that runs the continuous lazy methods.
-            ``call_timeout=`` on construction bounds the actor creation and, until a sync entry
-            narrows it, the calls that declare no method-level timeout.
+        max_concurrency: Ray actor concurrency: how many of this class's methods one worker may
+            run at once. ``None`` leaves Ray's default of 1, under which concurrent calls queue.
+            Only set it for a class whose methods tolerate running side by side: interleaving
+            NCCL collectives on one rank deadlocks. A constructor call may override it with a
+            ``max_concurrency=`` keyword (never passed to the component); in local mode it sizes
+            the thread pool that runs the continuous lazy methods. ``call_timeout=`` on
+            construction bounds actor creation and calls that declare no method-level timeout.
             ``remote_group`` accepts a named group or a shared DeviceGroup view of initialized devices.
     """
 
@@ -326,9 +314,8 @@ def remote_class(execute: Literal['first', 'peer', 'all'] = 'all', max_concurren
             mount_worker_mixin(cls)
         cls._twinkle_pool = pool_class
         _install_handle_pickle(cls)
-        # Give every continuous-work method its awaitable form on the class, so Ray
-        # has something to await instead of a call that would sit on the actor's
-        # event loop and make the others wait behind it.
+        # Give every continuous-work method its awaitable form on the class, so Ray has
+        # something to await instead of a call sitting on the actor's event loop.
         for _name in dir(cls):
             _attr = getattr(cls, _name, None)
             _companion = getattr(_attr, '_worker_async_companion', None)
@@ -337,14 +324,8 @@ def remote_class(execute: Literal['first', 'peer', 'all'] = 'all', max_concurren
         # Get device mesh parameter name
         device_mesh_name = _get_device_mesh_param_name(cls.__init__)
         init_method = cls.__init__
-        # Lifecycle methods are DECLARED by the component: the class-level ``_lifecycle``
-        # names this class's teardown entries -- the default protocol releases the class's
-        # owned workers on ``close``, families with a real second entry (samplers, envs)
-        # declare ``('close', 'shutdown')``. Infra never guesses from method names or
-        # signatures: a declared ``close`` without a class body keeps the release-only
-        # implementation, and re-decorating composes -- an already-wrapped method unwraps
-        # to its component body first, so a business teardown is composed with, not
-        # replaced by, the ownership release.
+        # Lifecycle entries are DECLARED by the class-level ``_lifecycle`` (default ('close',));
+        # re-decorating composes: an already-wrapped method unwraps to its component body first.
         lifecycle_methods = {}
         for name in getattr(cls, '_lifecycle', ('close',)):
             method = getattr(cls, name, None)
@@ -369,11 +350,8 @@ def remote_class(execute: Literal['first', 'peer', 'all'] = 'all', max_concurren
                 notify_exception(_infra()._notifier, _ctx, _e, _infra()._name)
                 raise
 
-        # Only a class with its own __init__ (a plain function) is metadata-
-        # copyable: a class that inherits object.__init__ carries the slot
-        # wrapper instead, and functools.wraps would pin __wrapped__ onto it.
-        # Ray's tracing injector unwraps every method to its original before
-        # setting __signature__, which then dies on the wrapper descriptor.
+        # Only a class with its own __init__ (a plain function) is metadata-copyable: wraps on
+        # object.__init__'s slot wrapper dies in Ray's tracing injector.
         if inspect.isfunction(init_method):
             new_init = functools.wraps(init_method)(new_init)
 
@@ -381,21 +359,15 @@ def remote_class(execute: Literal['first', 'peer', 'all'] = 'all', max_concurren
             infra = _infra()
             concurrency = kwargs.pop('max_concurrency', None) or max_concurrency
             self._ray_get_timeout = kwargs.pop('call_timeout', None)
-            # Creation and RPC resolve separately: the actor creation bound is fixed here, while the
-            # RPC bound stays writable -- a sync entry narrows ``_ray_get_timeout`` for its duration
-            # (CheckpointEngineManager._rpc_timeouts) and that must not touch actor creation.
+            # Creation and RPC resolve separately: the creation bound is fixed here; a sync entry
+            # may narrow ``_ray_get_timeout`` for its duration without touching actor creation.
             self._creation_timeout = self._ray_get_timeout
             if infra._mode == 'local':
-                # remote_group names the ray device group (the ray branch below
-                # consumes then pops it). Local mode never dispatches, so it is
-                # dropped here too: a component constructor must not receive it
-                # -- plain HF classes reject the unknown keyword inside
-                # from_pretrained kwargs.
+                # Local mode never dispatches: drop remote_group so the component constructor
+                # does not receive an unknown keyword.
                 kwargs.pop('remote_group', None)
-                # instance_id disambiguates ray actor names for handles built from one call site.
-                # It is infra bookkeeping, so local mode drops it for the same reason: a component
-                # constructor must not receive it, or the same call site would work under --mode ray
-                # and raise TypeError under --mode local.
+                # instance_id is infra bookkeeping for ray actor names; local mode drops it so
+                # the component constructor does not receive it.
                 kwargs.pop('instance_id', None)
                 self._max_concurrency = concurrency
                 # Get the actual device_mesh
@@ -420,9 +392,8 @@ def remote_class(execute: Literal['first', 'peer', 'all'] = 'all', max_concurren
             elif infra._mode == 'ray':
                 from ._ray import RayHelper
 
-                # In case the same class created twice in the same device group
-                # Try to get the caller's line (resolved in ``new_init`` so it points
-                # at user code, not at the wrapper itself).
+                # Disambiguate the same class created twice in one device group; the caller line
+                # is resolved in new_init so it points at user code, not the wrapper.
                 _cf, _, _cl = (_caller or f'{__file__}:0').rpartition(':')
                 caller_file = _cf.replace(os.sep, '_').replace('.', '_')
                 caller_line = _cl
@@ -459,10 +430,8 @@ def remote_class(execute: Literal['first', 'peer', 'all'] = 'all', max_concurren
                             device_group._device_mesh[self.__class__.__name__] = device_mesh
 
                 if (not remote_group) or os.environ.get('CLUSTER_NAME') == remote_group:
-                    # not remote_group: Ray mode with local component
-                    # os.environ.get('CLUSTER_NAME') == remote_group: a normal worker's init
-                    # All per-process torch setup (seed / determinism / tf32 / the worker CUDA-env pins)
-                    # is isolated in _torch_setup, so none of it leaks into the Ray dispatch logic here.
+                    # not remote_group: Ray mode with a local component; CLUSTER_NAME match: a
+                    # normal worker's init. Per-process torch setup is isolated in _torch_setup.
                     from . import _torch_setup
                     _torch_setup.apply_in_worker(infra._extra_torch_kwargs)
                     if not device_mesh_name:
@@ -634,15 +603,9 @@ def _register_pool(handle, cls, group, execute, instance_id, args, kwargs, torch
 def _install_handle_pickle(cls) -> None:
     """Make a caller-side handle picklable when it is passed to another remote component.
 
-    ``_track_unread`` lazily attaches a ``threading.Lock`` and the driver's unread ObjectRefs to the
-    handle. Neither can be pickled, and neither means anything in another process. Without this,
-    ``CheckpointEngineManager(model=handle, sampler=handle)`` died in ray's ``prepare_args_internal``
-    with ``TypeError: cannot pickle '_thread.lock' object``; ray's serializability inspector then
-    walked the handle with ``inspect.getmembers`` and torch's ``Module.__dir__`` raised
-    ``AttributeError: ... no attribute '_parameters'``, masking the real cause.
-
-    Only that process-local bookkeeping is dropped -- ``_track_unread`` recreates it on the next
-    non-sync call. A class that defines its own pickle protocol keeps it.
+    Drops only the process-local bookkeeping (``_pending_lock`` and unread refs), which
+    ``_track_unread`` recreates on the next non-sync call. A class that defines its own pickle
+    protocol keeps it.
     """
     if '__getstate__' in cls.__dict__ or '__reduce__' in cls.__dict__:
         return
@@ -694,46 +657,19 @@ def _track_unread(handle, refs, lazy, *, deferred: bool = False) -> None:
 def _raise_pending_failures(handle) -> None:
     """Raise the failure of an earlier non-sync call whose result nobody read.
 
-    A non-sync call hands back a reference, and a rank that raised stays inside it until someone
-    collects it. A training loop that fires ``forward_backward`` and moves on would never see the
-    error: Ray logs it while the driver keeps stepping on stale gradients. Before the next call on
-    the same handle the unread references are settled here, which raises the worker's exception
-    where the sync call used to raise it. A handle the caller consumed (``result()`` or a
-    projection) left the list at that read, so only results nobody looked at -- small loss / metric
-    records -- are fetched.
-
-    The wait must BLOCK, not poll with ``timeout=0``. Without ``sync=True`` the driver can submit the
-    next call before the previous one has even started executing, so a poll sees nothing and the
-    failure happens afterwards: measured on S06, a rank raised 166 ms after the poll returned, the
-    next call (``save``, a collective) was submitted onto the doomed rank, and the driver blocked
-    forever in ``ray.get`` instead of raising -- the exact silent failure this function exists to
-    prevent. Settling is cheap and does not undo the de-sync: every result the caller actually
-    consumes drains the list at its read, so the payloads that used to be gathered by ``sync=True``
-    are still never fetched here, and the calls being settled are ones the next call depends on
-    anyway.
-
-    The references are settled ONE AT A TIME, and each is collected before waiting for the next.
-    A rank that raised inside a collective strands its peers: they sit in NCCL waiting for a rank
-    that will never arrive, so their references never become ready. Asking ``ray.wait`` for all of
-    them at once therefore blocks forever on the very failure it is meant to surface -- measured on
-    the S06 unread leg: driver in ``ray.wait``, rank 0 in ``backward``, rank 1 idle after raising.
-    Collecting each reference as it settles raises the worker's exception at that point, while a
-    clean call still settles every unread reference before the next one is submitted.
-
-    The references of an ``offload_blocking`` call are the exception and are never waited for here.
-    That flag declares a body which may block for as long as the caller keeps driving other work
-    (the weight receive that waits on the sender), and its point is to keep the ACTOR free for the
-    next call; blocking the driver on it would move the same stall from the actor to the driver
-    (defect88). Only the ones that already finished are collected, so a failed receive still raises
-    here; one still running stays on the handle for the next call.
+    Before the next call on the same handle, unread references are settled here so a worker's
+    exception surfaces at the caller. The wait must BLOCK, not poll with ``timeout=0`` (the
+    failure may happen after the poll), and references are settled ONE AT A TIME: a rank that
+    raised inside a collective strands its peers, so waiting for all at once blocks forever.
+    ``offload_blocking`` references are never waited for -- only ones already finished are
+    collected, so a failed receive still raises while a running one stays for the next call.
     """
     import ray
 
     if not getattr(handle, '_pending_refs', None) and not getattr(handle, '_pending_deferred', None):
         return
-    # Take the list under the lock and wait outside it: the wait is unbounded and the handle's
-    # other readers (``_track_unread`` from another thread) must not queue behind it. What they
-    # appended meanwhile is written back afterwards.
+    # Take the list under the lock and wait outside it: the wait is unbounded and other readers
+    # must not queue behind it; what they appended meanwhile is written back afterwards.
     with handle._pending_lock:
         pending, handle._pending_refs = handle._pending_refs, []
     try:
@@ -780,10 +716,8 @@ def _stash_value(value: Any) -> Any:
 def _stash_channel(value: Any) -> Any:
     """One declared channel of a stashed return value, lifted at its birthplace in the worker.
 
-    A list channel is stashed element-wise: the caller's collect materialises the list itself
-    (cheap) with every element still a reference it can index or forward, which is what keeps
-    per-sample hand-off (``process[index]``) working without dragging the payloads along.
-    Anything else is stashed whole.
+    A list channel is stashed element-wise so per-sample hand-off (``process[index]``) works
+    without dragging the payloads along; anything else is stashed whole.
     """
     if isinstance(value, list):
         return [_stash_value(item) for item in value]
@@ -793,18 +727,11 @@ def _stash_channel(value: Any) -> Any:
 def _stash_channels(result: Any, channels: Union[bool, Sequence[Union[int, str]]]) -> Any:
     """Lift a remote return value's declared ``stash`` channels to ObjectRefs, in the worker.
 
-    The outgoing half of partial collect. ``lazy_collect`` keeps the WHOLE return value as one
-    reference, which is enough when the caller never opens the container; a mixed return (light
-    control scalars plus heavy payloads) whose light half the caller must read needs per-channel
-    refs instead -- ``ray.get`` resolves only top-level refs, so the caller's collect materialises
-    the light half while the stashed channels ride through as references the next remote call
-    dereferences at its worker.
-
-    ``True`` lifts the whole return value as a single channel (a bare-list payload element-wise,
-    an existing ref untouched, anything else whole); ``False`` never reaches here -- the
-    decorators skip it. A tuple channel is addressed by position and must exist (arity is the
-    method's contract); a dict channel is a key that MAY be absent (a branch-dependent return
-    carries one signal key per mode) and is skipped when it is.
+    The caller's collect materialises the light half while the stashed channels ride through as
+    references the next remote call dereferences at its worker. ``True`` lifts the whole return
+    value as one channel (a bare list element-wise, an existing ref untouched). A tuple channel
+    is addressed by position and must exist; a dict channel is a key that may be absent and is
+    skipped when it is.
     """
     if channels is True:
         return _stash_channel(result)
@@ -830,10 +757,8 @@ def _stash_channels(result: Any, channels: Union[bool, Sequence[Union[int, str]]
 def _record_return_probe(func_name: str, call_id=None) -> None:
     """Append one record when a worker method finishes its whole return path, stash included.
 
-    A probe inside the method body cannot tell "the body returned" from "the caller's reference
-    became ready": the stash lifts channels to refs after the body is done, and the caller waits on
-    the reference, not on the body. Recording here separates an actor that never finished returning
-    from a finished return whose future the caller never saw resolve.
+    Recording here separates an actor that never finished returning from a finished return
+    whose future the caller never saw resolve.
     """
     import os
     root = os.environ.get('TWINKLE_DISPATCH_PROBE')
@@ -884,10 +809,8 @@ def remote_function(dispatch: Union[Literal['slice', 'all', 'slice_dp'], Callabl
         sync: If True, use synchronous execution (execute_all_sync) instead of async: the caller
             waits for every rank AND the return values materialise in the calling process. Reserve
             it for one-off calls whose result the caller reads right away (save / resume /
-            add_adapter). Do not use it to order the ranks -- every rank is a Ray actor fed by one
-            caller and runs its calls in submission order -- and not on the training path: a
-            large return (full-vocab logits) would land in the driver. A failed rank surfaces
-            through the unread-result check at the caller's next call either way.
+            add_adapter). Do not use it to order the ranks (actors run calls in submission order)
+            and not on the training path: a large return would land in the driver.
         lazy_collect: Do lazy collect, this boolean value decides whether this function needs lazy collect. If setting to None, it will follow the global setting.
         timeout: Timeout in seconds for ray.get() when collecting results. The decorator's
             explicitly declared value takes priority; the instance attribute ``_ray_get_timeout``
@@ -895,15 +818,13 @@ def remote_function(dispatch: Union[Literal['slice', 'all', 'slice_dp'], Callabl
             else instance``).
         enable_continous_work: Route each request to one replica instead of slicing the batch over
             all of them: a list argument is split request by request onto the least loaded replicas
-            (results come back in the caller's order), a call without a list is one request. The
-            replicas are the pool's ACTIVE members; a replica that is draining or died has the request
-            resubmitted elsewhere. Without ``lazy_collect=True`` the call returns the results; with it,
-            a ``concurrent.futures.Future`` -- in local mode too, where the call runs on the
-            instance's thread pool (sized by ``max_concurrency``). Requires the class to be declared
-            with ``max_concurrency`` above 1 to reach the worker's engine concurrently. A
-            resubmission is at-least-once: a request whose replica drained after finishing it
-            (or halfway through it) runs again elsewhere, so the method must tolerate being
-            called twice on the same request.
+            (results come back in the caller's order), a call without a list is one request. A
+            draining or dead replica has the request resubmitted elsewhere. Without
+            ``lazy_collect=True`` the call returns the results; with it, a
+            ``concurrent.futures.Future`` -- in local mode too, on the instance's thread pool
+            (sized by ``max_concurrency``). Requires the class to be declared with
+            ``max_concurrency`` above 1. Resubmission is at-least-once: the method must tolerate
+            being called twice on the same request.
         sticky_key: Pin calls sharing a key to one replica (session affinity): a ``param.field.path``
             string read off the bound arguments, or a callable taking ``(args, kwargs)``. The binding
             lives in the caller's process (LRU, idle expiry); a vanished replica is rebound.
@@ -919,14 +840,11 @@ def remote_function(dispatch: Union[Literal['slice', 'all', 'slice_dp'], Callabl
             on ``__iter__``, it applies to every batch ``__next__`` yields.
         offload_blocking: Run the worker body in the instance's thread pool instead of the actor's
             event loop, for a sync method that blocks for a long time (a weight receive waiting on
-            a transport). Ray makes a class with any ``async def`` an asyncio actor and runs its
-            sync methods ON the default concurrency-group loop (``async_compat.sync_to_async``); a
-            blocking body there monopolizes that loop, so every other call in the same group --
-            notably ``resume_generation`` in a weight sync's ``finally`` -- queues forever behind
-            it (defect88). With this flag the caller routes to the method's awaitable companion
-            (``_WORKER_ASYNC_PREFIX``), which offloads the body to ``_worker_executor`` and awaits
-            it, so the loop stays free to dispatch while the body blocks in a thread. Only the ray
-            remote path is rerouted: local mode calls the plain sync method unchanged.
+            a transport). A blocking body on the default concurrency-group loop makes every other
+            call in the group queue behind it. The caller routes to the method's awaitable
+            companion (``_WORKER_ASYNC_PREFIX``), which offloads the body to ``_worker_executor``
+            and awaits it. Only the ray remote path is rerouted: local mode calls the plain sync
+            method unchanged.
     """ # noqa
     if sticky_key is not None and not enable_continous_work:
         raise ValueError('remote_function(sticky_key=...) requires enable_continous_work=True.')
@@ -961,10 +879,8 @@ def remote_function(dispatch: Union[Literal['slice', 'all', 'slice_dp'], Callabl
                 # waiting here makes the caller's reference come ready only when the work finishes.
                 result = result.result()
             if stash is not None and stash is not False and func.__name__ != '__iter__':
-                # Partial collect: lift the declared heavy channels to refs here, at the value's
-                # birthplace, so the caller's collect materialises only the light half.
-                # ``__iter__`` is exempt: it hands back the generator, not a batch, and the stash
-                # declared on it is applied per yielded value by the ``__next__`` wrapper.
+                # Partial collect: lift the declared heavy channels to refs at the birthplace.
+                # __iter__ is exempt: its stash applies per yielded value in the __next__ wrapper.
                 result = _stash_channels(result, stash)
             _record_return_probe(func.__name__, dispatch_context)
             return result
@@ -986,21 +902,8 @@ def remote_function(dispatch: Union[Literal['slice', 'all', 'slice_dp'], Callabl
                 try:
                     return future.result(timeout=_rgt)
                 except TimeoutError as exc:
-                    # ``future.result`` raises ``TimeoutError`` for two different failures, and only one of
-                    # them is a timeout of this call. The wait expiring leaves the future unfinished; the
-                    # callee raising its own ``TimeoutError`` leaves it finished and carrying that
-                    # exception. Rewrapping both destroyed the second one's only diagnosis: an ``Env.reset``
-                    # that ran out of session slots says "no free session within 600s (8 in use)", which
-                    # reached the caller as "reset: no result within Nones" -- a pool that is exhausted
-                    # reading as a call that was slow, with the timeout that was never even set named as
-                    # the cause. Re-raise the callee's exception untouched and wrap only a real wait.
-                    #
-                    # Every other path here waits through ``ray.get``, whose timeout is a
-                    # ``ray.exceptions.GetTimeoutError``. A continuous-work call instead waits on a
-                    # ``concurrent.futures.Future``, whose native timeout is a plain ``TimeoutError``,
-                    # so a caller catching the infra's one timeout type would silently miss these.
-                    # ``GetTimeoutError`` subclasses ``TimeoutError``, so narrowing the type here
-                    # unifies the two paths without breaking anyone catching the builtin.
+                    # Only a real wait expiry is a timeout of this call: a callee-raised
+                    # TimeoutError re-raises untouched; GetTimeoutError subclasses TimeoutError.
                     if future.done():
                         raise
                     import ray
@@ -1023,17 +926,15 @@ def remote_function(dispatch: Union[Literal['slice', 'all', 'slice_dp'], Callabl
             _workers_and_args = [
                 (worker, shard_args, dict(shard_kwargs, _dispatch_context=call_id))
                 for worker, shard_args, shard_kwargs in _dispatch_args(workers, _dispatch, execute, _mesh, args, kwargs)]
-            # offload_blocking: call the awaitable companion so the blocking body runs in a worker
-            # thread instead of monopolizing the actor's default event loop (defect88).
+            # offload_blocking: call the awaitable companion so the blocking body runs in a
+            # worker thread instead of monopolizing the actor's default event loop.
             _method_name = (_WORKER_ASYNC_PREFIX + func.__name__) if offload_blocking else func.__name__
             result = execute_method(_method_name, _workers_and_args)
             # This is a result future, call it to get the actual result
             result_func = LazyCollect(result, collect, _collect_func, _mesh, timeout=_rgt)
             if func.__name__ == '__iter__':
-                # The replica's __iter__ stores the iterator on itself and __next__ reads it back
-                # there, so the two calls are ordered by state rather than by argument. Waiting here
-                # is what makes that order hold: without it the first __next__ can reach the replica
-                # before the iterator exists.
+                # __iter__ stores the iterator on the replica and __next__ reads it back there;
+                # waiting here ensures the first __next__ cannot arrive before the iterator exists.
                 import ray
                 for _res in result:
                     ray.get(_res, timeout=_rgt)
@@ -1072,9 +973,7 @@ def remote_function(dispatch: Union[Literal['slice', 'all', 'slice_dp'], Callabl
                 dispatch_context = kwargs.pop('_dispatch_context', None)
                 if infra._mode == 'local':
                     # The same entry the ray path runs: Future resolution, the drain check and
-                    # stash all apply here too, or a component method handing back a plain engine
-                    # Future would return it nested in local mode and materialised in ray.
-                    # (stash is a no-op outside a worker -- ``_stash_value`` passes through.)
+                    # stash apply here too (stash is a no-op outside a worker).
                     if continuous_lazy:
                         return _local_executor(self).submit(_run_here, self, args, kwargs, None)
                     return _run_here(self, args, kwargs, None)
@@ -1103,24 +1002,8 @@ def remote_function(dispatch: Union[Literal['slice', 'all', 'slice_dp'], Callabl
                     return _call_impl(self, *args, **kwargs)
             return _call_impl(self, *args, **kwargs)
 
-        # Ray validates an actor call against ``inspect.signature(inspect.unwrap(method))``: it
-        # unwraps first (``ray/actor.py``, ``method = inspect.unwrap(method)``) and only then reads
-        # the signature, so a pin on this wrapper never reaches the validator -- ``functools.wraps``
-        # set ``__wrapped__`` to the undecorated body and unwrap descends straight past the pin to
-        # it. The pin must sit where the ``__wrapped__`` chain ends, and that must not be the user's
-        # function object: a pin on it would show ``_dispatch_context`` to the user's own
-        # ``inspect.signature``. The chain is therefore ended on a copy of the body that differs
-        # from it only by the pin (same code, globals, defaults, closure and attributes), so Ray
-        # validates against the pin and a caller reaching through ``__wrapped__`` still runs the
-        # body itself. An intermediate decorator (``@timed`` under ``@remote_function``, e.g.
-        # CheckpointEngineMixin.send_weights_to_vllm) is where the chain is re-pointed; it keeps
-        # calling the real body through its own closure.
-        #
-        # The declared parameter is metadata only. ``_call_impl`` and ``_worker_entry`` both pop
-        # ``_dispatch_context`` before the body runs, so the body never receives it; declaring it is
-        # what lets the ref-carrying dispatch path put it on the wire. The body's own parameters are
-        # kept in the pin rather than replaced with a var-args form, so ``inspect.signature`` stays
-        # honest for anyone reading the component.
+        # Ray validates against inspect.unwrap(method)'s signature: end the __wrapped__ chain on a
+        # pinned copy of the body declaring _dispatch_context (metadata only; popped before the body).
         _body = inspect.unwrap(func)
         _params = list(inspect.signature(_body).parameters.values())
         if not any(_p.name == '_dispatch_context' for _p in _params):
@@ -1134,10 +1017,8 @@ def remote_function(dispatch: Union[Literal['slice', 'all', 'slice_dp'], Callabl
                 _link = _link.__wrapped__
             _link.__wrapped__ = _pinned_copy(_body, _params)
 
-        # ``self`` must be declared here: Ray extracts an actor method's signature with
-        # ``extract_signature(func, ignore_first=True)``, which drops the first parameter on the
-        # assumption that it is ``self``. Without it the pin loses ``args`` and every positional
-        # argument is refused with "too many positional arguments".
+        # ``self`` must be declared: Ray's extract_signature drops the first parameter, so a pin
+        # without it loses ``args`` and refuses every positional argument.
         wrapper.__signature__ = inspect.Signature(parameters=[
             inspect.Parameter('self', inspect.Parameter.POSITIONAL_OR_KEYWORD),
             inspect.Parameter('args', inspect.Parameter.VAR_POSITIONAL),
@@ -1165,9 +1046,8 @@ def remote_function(dispatch: Union[Literal['slice', 'all', 'slice_dp'], Callabl
         wrapper._sticky_key = sticky_key
         wrapper._stash = stash
         if enable_continous_work or offload_blocking:
-            # Attached to the class by remote_class under _WORKER_ASYNC_PREFIX. continuous_work
-            # routes requests to it replica by replica; offload_blocking routes a dispatch='all'
-            # call to it so the blocking body runs in a worker thread, not the actor's event loop.
+            # Attached to the class by remote_class under _WORKER_ASYNC_PREFIX; continuous_work
+            # and offload_blocking route calls to it so the body runs off the actor's event loop.
             wrapper._worker_async_companion = _make_worker_async_companion(func, _worker_entry)
         return wrapper
 

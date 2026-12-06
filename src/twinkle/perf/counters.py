@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Monotonic counters -- the metrics half of the perf package."""
 from __future__ import annotations
 
 import threading
@@ -9,29 +8,9 @@ from typing import Dict, Iterator
 
 
 class CounterRegistry:
-    """Always-live monotonic counters, the complement of :class:`TimeRecorder`.
+    """Always-live monotonic counters: strictly additive, never reset, process-local.
 
-    Spans answer "where did the time go, inside which method, for which
-    profiling window" -- they are windowed (a dump resets them) and gated
-    (a disabled recorder is a zero-allocation fast path). Counters answer
-    "how much has accumulated since the start" -- always live, strictly
-    additive, never reset. The two semantics live in separate objects on
-    purpose, so windowing and enable gates never have to be arbitrated
-    against a control loop that reads a delta at every step.
-
-    Usage::
-
-        counters.add('rows', 1)
-        with counters.time_span('train'):
-            ...
-        mark = counters.snapshot()
-        ...  # a window passes
-        deltas = {k: v - mark[k] for k, v in counters.snapshot().items()}
-
-    A name nobody has fed reads as ``0.0`` -- an accumulator that has not
-    started yet. The registry is process-local; aggregating worker-side
-    counters onto a driver is a transport concern and stays outside this
-    class.
+    A name nobody has fed reads as ``0.0``; read window deltas via ``snapshot`` diffs.
     """
 
     def __init__(self) -> None:
@@ -63,7 +42,5 @@ class CounterRegistry:
             self.add(name, time.perf_counter() - start)
 
 
-#: Process-level default, mirroring ``default_recorder``. Unlike the recorder it
-#: carries no enable gate: a few float additions per step are always affordable,
-#: which is exactly why control loops can depend on it being there.
+#: Process-level default; unlike the recorder it carries no enable gate (always live).
 default_counters = CounterRegistry()

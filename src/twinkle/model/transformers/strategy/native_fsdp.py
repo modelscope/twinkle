@@ -58,9 +58,8 @@ class NativeFSDPStrategy(TransformerStrategyBase):
         self._pre_ep_state_captured = False
 
     def pretrained_load_context(self):
-        # Native FSDP loads pretrained weights via rank0 broadcast during wrap_model().
-        # Avoid Transformers' FSDP loading env here; some versions can hang non-rank0
-        # ranks in from_pretrained barriers.
+        # Native FSDP loads pretrained weights via rank0 broadcast during wrap_model(); avoid
+        # transformers' FSDP loading env, which can hang non-rank0 ranks in from_pretrained barriers.
         return fsdp_pretrained_load_context(False)
 
     def init_kwargs(self) -> Dict[str, Any]:
@@ -120,9 +119,8 @@ class NativeFSDPStrategy(TransformerStrategyBase):
             return (model, *optimizers)
         fsdp_mesh = _build_fsdp_mesh(self.device_mesh)
         if fsdp_mesh is None:
-            # FSDP has nothing to shard with a single rank, but callers still
-            # expect the native strategy to place the model on the worker's
-            # local device before CUDA inputs reach it.
+            # FSDP has nothing to shard with a single rank, but callers still expect the model
+            # placed on the worker's local device before CUDA inputs reach it.
             model = model.to(torch.device(Platform.get_local_device()))
         if fsdp_mesh is not None:
             ep_enabled = (self.enable_ep and self.ep_fsdp_device_mesh is not None)
@@ -155,9 +153,8 @@ class NativeFSDPStrategy(TransformerStrategyBase):
 
             if ep_enabled:
                 _ensure_moe_patched_if_needed(model, self.ep_fsdp_device_mesh)
-                # Meta loading materializes shards in _broadcast_sharded_state_dict.
-                # Allocating every EP-local expert here would precede EP-FSDP
-                # sharding and can exceed device memory even when the shards fit.
+                # Meta loading materializes shards in _broadcast_sharded_state_dict; allocating
+                # every EP-local expert here could exceed device memory even when the shards fit.
                 if not use_meta:
                     _place_ep_experts_on_local_device(model, self.ep_fsdp_device_mesh)
             mp_policy = _build_mp_policy(self.mixed_precision, self._mp_overrides)
@@ -248,11 +245,8 @@ class NativeFSDPStrategy(TransformerStrategyBase):
             if ep_enabled and layer_pairs and self.fsdp_config.get('manual_prefetch', False):
                 _setup_manual_prefetch([lp[0] for lp in layer_pairs])
 
-            # Frozen towers are passed as ignored_params, so FSDP2 neither shards nor device-places
-            # them; they stay on the CPU/meta device from_pretrained left them on while CUDA inputs
-            # reach the tower (conv/embedding device checks fail). Place them on the worker's local
-            # device explicitly. Under rank0 meta broadcast their weights are restored from the
-            # captured source state dict first, since the sharded broadcast skips ignored params.
+            # FSDP2 neither shards nor device-places ignored_params; place frozen towers on the local
+            # device explicitly, restoring their weights from the captured source under meta broadcast.
             local_device = torch.device(Platform.get_local_device())
             for path in self.fsdp_config.get('ignored_modules') or ():
                 tower = model.get_submodule(path)
@@ -268,19 +262,8 @@ class NativeFSDPStrategy(TransformerStrategyBase):
             if ep_enabled:
                 _rebuild_ep_param_groups(model)
 
-            # Initialize FSDP2 dtype bookkeeping while trainable adapters are ENABLED (defect78-s2).
-            # torch FSDP2 captures each param group's _orig_dtype/_reduce_dtype ONCE at the first
-            # forward (_lazy_init's _is_root guard is never reset) from the requires_grad-filtered
-            # trainable params. A first reference forward under PEFT disable_adapter() flips lora
-            # requires_grad=False, so every lora-bearing group would capture trainable=0 ->
-            # _orig_dtype=None; the later training backward then reduce-scatters in the autograd
-            # dtype (bf16) and, with _orig_dtype=None, skips the cast back to the fp32 storage dtype,
-            # assigning a bf16 grad into a grad_dtype=Float sharded param -> torch raises. Pre-running
-            # the ROOT state's _lazy_init here makes that first forward's _lazy_init a no-op and keeps
-            # _orig_dtype=fp32. The top `model` may be a wrapper (e.g. a multimodal PeftModel) that is
-            # not itself an FSDPModule instance, so locate the outermost FSDP-managed module in the
-            # tree rather than relying on isinstance(model, FSDPModule) alone (which silently skipped
-            # this initialization for the real LoRA model).
+            # Capture FSDP2 dtype bookkeeping while adapters are ENABLED (a disable_adapter() first
+            # forward would capture _orig_dtype=None); pre-run _lazy_init on the outermost FSDP module.
             fsdp_root = model if isinstance(model, FSDPModule) else next(
                 (m for m in model.modules() if isinstance(m, FSDPModule)), None)
             if fsdp_root is not None:
@@ -401,11 +384,9 @@ class NativeFSDPStrategy(TransformerStrategyBase):
     def offload_to_cpu(self, model, optimizer=None, *, offload_model: bool = True) -> None:
         """Move this rank's FSDP shard and/or optimizer state to CPU.
 
-        Sharded parameters stay DTensors; ``module.to('cpu')`` is the FSDP2 placement move
-        (the same one a colocated FSDP actor uses when parameter offload is requested).
-        ``offload_model=False`` leaves the shard resident. :meth:`reload_to_gpu` restores
-        only the pieces this call moved, back to the device they occupied. Passing neither
-        piece still releases the caching allocator before return.
+        Sharded parameters stay DTensors; ``module.to('cpu')`` is the FSDP2 placement move.
+        ``offload_model=False`` leaves the shard resident. :meth:`reload_to_gpu` restores only
+        what this call moved. Passing neither piece still releases the caching allocator.
         """
         import torch
         from twinkle.model.offload import (
@@ -472,12 +453,8 @@ class NativeFSDPStrategy(TransformerStrategyBase):
     def get_full_state_dict(self, model) -> dict:
         """Collect full state dict (with persistent buffers), EP-aware for expert parameters.
 
-        For non-EP models or non-expert tensors, this is equivalent to
-        calling to_local_tensor(tensor).cpu() for each parameter or buffer.
-
-        For EP-sharded expert parameters, this additionally all-gathers
-        the local expert shards across the EP group to reconstruct the
-        full expert tensor (all num_experts on dim-0).
+        Non-expert tensors reduce to to_local_tensor(tensor).cpu(); EP-sharded expert parameters
+        are additionally all-gathered across the EP group to the full expert dim-0.
         """
         unwrapped = self.unwrap_model(model)
         state_dict = {}
@@ -495,12 +472,8 @@ class NativeFSDPStrategy(TransformerStrategyBase):
         return state_dict
 
     def load_full_state_dict(self, model, state_dict) -> None:
-        """Load a full (non-sharded) state dict into the (possibly sharded) model.
-
-        Used by full-parameter training to (re)load base weights. Uses
-        ``set_model_state_dict`` when the model is distributed (FSDP2), else a
-        plain in-place ``load_state_dict``.
-        """
+        """Load a full (non-sharded) state dict into the (possibly sharded) model, via
+        ``set_model_state_dict`` when distributed (FSDP2), else a plain in-place load."""
         if self.device_mesh is not None:
             from torch.distributed.checkpoint.state_dict import StateDictOptions, set_model_state_dict
 
@@ -558,11 +531,8 @@ def _detect_ep_expert_names(model: nn.Module) -> Set[str]:
 
 
 def _ep_expert_state_dict_gather_dim(name: str) -> int:
-    # PEFT ParamWrapper keeps expert LoRA tensors flattened instead of storing
-    # them as [num_experts, ...]: lora_A is [r * num_experts, in] and lora_B is
-    # [out, r * num_experts]. EP therefore owns a contiguous expert block on
-    # dim 0 for A and dim 1 for B. This is still expert sharding, not LoRA rank
-    # parallelism, so the forward pass does not need an EP all-reduce.
+    # PEFT ParamWrapper flattens expert LoRA tensors (A: [r*num_experts, in], B: [out, r*num_experts]),
+    # so EP owns a contiguous expert block on dim 0 for A / dim 1 for B; no EP all-reduce in forward.
     if '_twinkle_lora_' in name:
         return 0
     if 'lora_B' in name:
@@ -588,14 +558,10 @@ def _effective_mp_dtypes(mixed_precision: str,
 def _check_mp_dtypes(mixed_precision: str, overrides: Optional[Dict[str, torch.dtype]]) -> None:
     """Reject configs whose effective ``output_dtype`` forms a dtype boundary against ``param_dtype``.
 
-    ``output_dtype`` casts every FSDP unit's forward output while ``cast_forward_inputs``
-    re-casts the next unit's inputs to ``param_dtype``. When an effective ``output_dtype`` is
-    set and differs from ``param_dtype``, gradient-checkpointing recompute can run against
-    tensors captured on the other side of that boundary -- validated on 4x NPU with Qwen3.5:
-    RoPE-promoted FP32 q/k meet a BF16 v and SDPA raises "Expected query, key, and value to
-    have the same dtype". An effective ``output_dtype`` of None performs no output cast, so
-    the tensor stream stays uniform in ``param_dtype`` and remains legal. ``reduce_dtype``
-    only affects gradient reduction and is not constrained.
+    ``output_dtype`` casts each unit's forward output while ``cast_forward_inputs`` re-casts the
+    next unit's inputs to ``param_dtype``; a differing output_dtype breaks gradient-checkpointing
+    recompute (mixed-dtype SDPA). An effective output_dtype of None performs no cast and is legal;
+    ``reduce_dtype`` only affects gradient reduction and is not constrained.
     """
     param_dtype, _, output_dtype = _effective_mp_dtypes(mixed_precision, overrides)
     if output_dtype is not None and output_dtype != param_dtype:
@@ -610,11 +576,9 @@ def _build_mp_policy(mixed_precision: str,
                      overrides: Optional[Dict[str, torch.dtype]] = None) -> 'MixedPrecisionPolicy':
     """Build the FSDP2 MixedPrecisionPolicy from the base string plus per-field overrides.
 
-    ``overrides`` is the resolved ``fsdp_config['mixed_precision']`` (see
-    :func:`parse_mp_overrides`), e.g. BF16 compute with FP32 gradient reduction; param/output
-    boundary combinations are rejected earlier, at strategy construction (see
-    :func:`_check_mp_dtypes`). ``cast_forward_inputs`` keeps its legacy value (FSDP2 only acts
-    on it when ``param_dtype`` is set, so it is inert for the all-None 'no' case).
+    ``overrides`` is the resolved ``fsdp_config['mixed_precision']`` (see :func:`parse_mp_overrides`);
+    boundary combinations are rejected at construction (see :func:`_check_mp_dtypes`).
+    ``cast_forward_inputs`` keeps its legacy value (inert when ``param_dtype`` is unset).
     """
     from torch.distributed.fsdp import MixedPrecisionPolicy
     param_dtype, reduce_dtype, output_dtype = _effective_mp_dtypes(mixed_precision, overrides)
@@ -629,11 +593,9 @@ def _build_mp_policy(mixed_precision: str,
 
 
 def _build_ep_mp_policy(base_policy: 'MixedPrecisionPolicy') -> 'MixedPrecisionPolicy':
-    """Build a MixedPrecisionPolicy for EP experts with reduce_dtype=float32.
-
-    NCCL's PreMulSum (used by set_gradient_divide_factor) only supports
-    float16/float32/float64. When the base policy uses bfloat16 as reduce_dtype,
-    we must override it to float32 for the expert FSDP group.
+    """Build a MixedPrecisionPolicy for EP experts with reduce_dtype=float32: NCCL's PreMulSum
+    (set_gradient_divide_factor) only supports float16/float32/float64, so a bfloat16 reduce_dtype
+    must be overridden for the expert FSDP group.
     """
     from torch.distributed.fsdp import MixedPrecisionPolicy
     reduce_dtype = base_policy.reduce_dtype
@@ -664,11 +626,8 @@ def _get_decoder_layers(model: nn.Module) -> Optional[List[nn.Module]]:
             if module is not model and module.__class__.__name__ in no_split_modules
         ]
         if layers:
-            # Composite checkpoints (e.g. Qwen2.5-Omni) declare both whole sub-models and their
-            # inner layers in _no_split_modules, so the union matches nested ancestors and
-            # descendants. fully_shard on an ancestor and then its descendant with the same mesh
-            # raises "Cannot concatenate overlapping meshes". Keep only the innermost split units;
-            # the ancestors are sharded by the final fully_shard(model).
+            # _no_split_modules can name nested ancestors and descendants; fully_shard on overlapping
+            # meshes raises, so keep only the innermost units (ancestors are sharded by the final wrap).
             layer_set = set(layers)
             layers = [
                 m for m in layers
@@ -1130,9 +1089,8 @@ def _broadcast_sharded_state_dict(
                     mesh_dim,
                     src_data_rank=None,
                 )
-                # _shard_tensor may return a view into the replicated full
-                # tensor. Clone it so the final DTensor shard does not keep
-                # the full parameter storage alive after loading.
+                # _shard_tensor may return a view into the replicated full tensor; clone it so the
+                # DTensor shard does not keep the full parameter storage alive after loading.
                 local_tensor = local_tensor.contiguous().clone()
             elif isinstance(placement, Replicate):
                 continue

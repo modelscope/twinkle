@@ -77,9 +77,8 @@ class BaseOptimizerGroup:
         if len(self.loss_registry) == 1:
             return next(iter(self.loss_registry.values()))
         if len(self.loss_registry) > 1:
-            # Multiple keyed losses registered AND a keyless primary exists: the keyless getter means the
-            # primary training loss (set_loss(None)'s loss_instance) -- the probe/eval callers that never
-            # carry a key must keep working when CHORD registers its second, keyed loss.
+            # With keyed losses AND a keyless primary, the keyless getter means the primary training
+            # loss: probe/eval callers never carry a key and must keep working (e.g. CHORD's keyed loss).
             if self.loss_instance is not None:
                 return self.loss_instance
             raise ValueError(f'loss_key is required when multiple losses are registered: {list(self.loss_registry)}')
@@ -173,19 +172,8 @@ class BaseOptimizerGroup:
         """Calculate and return metrics."""
         self.accumulate_metrics(is_training)
         status = self.train_status if is_training else self.eval_status
-        # The metrics below gather over the DP group, and that gather is the first
-        # use of its NCCL communicator: NCCL connects it with its own cudaMalloc,
-        # which draws on device memory torch's caching allocator has *not* taken, so
-        # it fails on whichever rank has the least left -- and it fails where nothing
-        # reports it. Measured on 8xH20 with one padded trajectory per micro batch:
-        # 16 mini batches of 7k-19k tokens left the allocator holding 87.8 GiB
-        # reserved against 29.0 GiB live, one rank down to 164 MiB free, and that
-        # rank raised inside all_gather_object while the other seven waited in it
-        # forever -- 54 minutes, no log line, GPUs at 0% with their memory held,
-        # because calculate_metric is collected 'last_pp_first' so the driver never
-        # fetches the failing rank's exception. Releasing the cache first puts every
-        # rank above 54 GiB free and the same step completes in 5 ms. The cost is one
-        # re-allocation per optimizer step, which is once per iteration here.
+        # The DP gather is the first use of its NCCL communicator, whose own cudaMalloc draws on
+        # memory outside torch's allocator; release the cache first or the tightest rank fails inside.
         if status.metrics:
             # Torch.empty_cache() releases the cache of the accelerator in use
             # (CUDA, Ascend NPU, ...) and does nothing when there is none.

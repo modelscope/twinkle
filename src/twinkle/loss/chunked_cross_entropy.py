@@ -27,9 +27,8 @@ def _get_chunked_ce_func():
 
         @staticmethod
         def forward(ctx, logits, labels, chunk_size, ignore_index, reduction, dft):
-            # Both tensors go through save_for_backward so their lifetime follows the graph: a backward
-            # that keeps the graph alive (retain_graph=True, or two losses sharing this output) can run
-            # again, and the buffers are released exactly when the graph is.
+            # save_for_backward ties the tensors' lifetime to the graph: a retained graph can run
+            # backward again, and the buffers are released exactly when the graph is.
             ctx.save_for_backward(labels, logits)
             ctx.chunk_size = chunk_size
             ctx.ignore_index = ignore_index
@@ -75,9 +74,8 @@ def _get_chunked_ce_func():
                 scale = grad_output
 
             n = logits.shape[0]
-            # Gradients go to a fresh buffer: ``logits`` is the model output the caller
-            # keeps (train metrics such as Accuracy read it after backward), so it must not
-            # be overwritten. Only one chunk's fp32 log_softmax is ever live.
+            # Gradients go to a fresh buffer: the caller keeps ``logits`` (metrics read it after
+            # backward), so it must not be overwritten; only one chunk's log_softmax is live.
             grad_logits = torch.empty_like(logits)
             for start in range(0, n, chunk_size):
                 end = min(start + chunk_size, n)
@@ -117,10 +115,8 @@ class ChunkedCrossEntropyLoss(Loss):
     """
 
     require_logits = True
-    # We chunk the (B, V) softmax ourselves; tell upstream not to materialise
-    # `logps` (which would already pay the full memory cost we're trying to
-    # avoid). The `_loss_from_logps` fast path is kept only for the rare case
-    # where someone explicitly hands us pre-computed logps.
+    # We chunk the (B, V) softmax ourselves; upstream must not materialise logps (that would
+    # pay the full memory cost). The _loss_from_logps fast path serves pre-computed logps only.
     require_logps = False
 
     def __init__(self, chunk_size: int, ignore_index: int = -100, reduction: str = 'mean', dft: bool = False, **kwargs):
@@ -150,9 +146,8 @@ class ChunkedCrossEntropyLoss(Loss):
         labels = inputs['labels']
         logps = outputs.get('logps')
 
-        # Fast path: if logps is already gathered upstream, chunking the
-        # softmax is moot — fall back to the same scalar formula as
-        # CrossEntropyLoss to keep behaviour identical.
+        # Fast path: logps already gathered upstream, so chunking the softmax is moot; use the
+        # same scalar formula as CrossEntropyLoss to keep behaviour identical.
         if logps is not None:
             return self._loss_from_logps(labels, logps)
 

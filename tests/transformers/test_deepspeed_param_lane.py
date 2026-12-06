@@ -1,13 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""The step-delta probe's param lane must be labeled by what the config actually does.
-
-The bundled ZeRO presets keep ``offload_param`` / ``offload_optimizer`` present with
-``device: 'none'`` when offload is off. A truthiness check on those keys labels every plain
-zero0-zero3 run ``stale_view`` and sends the Δθ judge to the master lane even where the param
-lane is authoritative — measured live: zero2 and zero3 probe runs both reported ``stale_view``.
-Only ``device == 'cpu'`` moves buffers to the CPU (the same reading swift's
-``deepspeed_cpu_offload`` uses); stage 3 without offload partitions the param digest instead.
-"""
+"""Only ``device == 'cpu'`` means offload: presets keep offload dicts with
+``device: 'none'``, so a truthiness check mislabels plain runs as stale_view."""
 from types import SimpleNamespace
 
 import pytest

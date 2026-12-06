@@ -1,9 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""A-06 sglang_lora: PEFT->sglang adapter normalization is faithful (no dropped/altered deltas).
-
-Zero-card. Oracle: each output slice's trained delta B_slice @ A_slice must survive the re-layout
-bit-for-bit, and the fused target vocabulary must match what sglang's LoRA buffers expect.
-"""
+"""PEFT->sglang adapter normalization must preserve every trained delta B_slice @ A_slice
+bit-for-bit and produce the fused targets sglang's LoRA buffers expect. CPU-only."""
 import json
 import os
 
@@ -126,9 +123,8 @@ def test_external_model_package_teaches_in_proj_ba():
         os.environ.pop('SGLANG_EXTERNAL_MODEL_PACKAGE', None)
 
 
-# --- REVIEW-FIX-1206 U3 (item 4): non-GDN adapters must not read GDN dims -------------------------
-# Pre-fix, transform_state_dict read cfg['linear_key_head_dim'] at ENTRY, so any non-Qwen3.5
-# adapter (regex target_modules included) raised KeyError on a config with no linear_* keys.
+# Non-GDN adapters must not read GDN dims: transform_state_dict must not require
+# linear_* config keys for adapters without in_proj_* factors.
 
 
 def _non_gdn_state_dict():
@@ -149,7 +145,7 @@ def _non_gdn_state_dict():
 @pytest.mark.parametrize('model_config', [{}, {'hidden_size': 64}, {'text_config': {'hidden_size': 64}}])
 def test_transform_non_gdn_without_linear_keys_passes_through(model_config):
     sd = _non_gdn_state_dict()
-    new = sglang_lora.transform_state_dict(sd, model_config)  # pre-fix: KeyError linear_key_head_dim
+    new = sglang_lora.transform_state_dict(sd, model_config)
     assert set(new) == set(sd)
     for key in sd:
         assert new[key] is sd[key]  # untouched pass-through, not even a copy
@@ -165,8 +161,8 @@ def test_transform_non_gdn_keeps_non_lora_keys():
 
 
 def test_materialize_non_gdn_regex_adapter_without_linear_keys(tmp_path):
-    # The real registration path (item 4's KeyError site): a regex-target adapter on a non-GDN
-    # base model whose config.json carries no linear_* dims must materialize without raising.
+    # A regex-target adapter on a non-GDN base model whose config.json carries no linear_*
+    # dims must materialize without raising.
     sd = _non_gdn_state_dict()
     src = os.path.join(tmp_path, 'checkpoint-4')
     os.makedirs(src, exist_ok=True)

@@ -1,14 +1,9 @@
-# Copyright (c) ModelScope Contributors.
+# Copyright (c) ModelScope Contributors. All rights reserved.
 """The standard per-tenant task heads built by the task specs themselves.
 
-The decision families' heads stay in the dev family loaders (ms-swift
-``decision_head.ScoringHead``): they are model-family artifacts -- weights and calibration
-state shipped in the model directory, rebuilt worker-side from a shipped loader NAME. The
-heads here are the ones any causal base can carry: a plain Linear over the last hidden
-states. They implement the same readout interface (``needs_lm_logits`` /
-``encoder_backbone`` / ``keep_fp32`` flags and the ``forward(hidden_states, lm_logits,
-meta)`` signature) so the one-shot forward hook and the forward_step readout branch feed
-them exactly as they feed a decision head.
+Decision-family heads stay in the dev family loaders; the heads here implement the same readout
+interface (``needs_lm_logits`` / ``encoder_backbone`` / ``keep_fp32`` flags and the
+``forward(hidden_states, lm_logits, meta)`` signature) so the readout paths feed them identically.
 """
 import torch
 import torch.nn as nn
@@ -19,14 +14,12 @@ class SeqClsHead(nn.Module):
     """The sequence-classification head: ``Linear(hidden, num_labels)`` over the base
     model's last hidden states.
 
-    ``squeeze_single`` mirrors ``TransformersValuePatch``: True (the value task) surfaces
-    per-token ``[B, T]``; False (seq_cls / reranker) keeps ``[B, T, num_labels]`` and leaves
-    the last-valid-token pooling to the processor / the forward_step readout branch.
+    ``squeeze_single``: True (the value task) surfaces per-token ``[B, T]``; False keeps
+    ``[B, T, num_labels]`` and leaves last-valid-token pooling to the downstream readout.
 
-    ``num_labels`` may be smaller than the classifier's capacity: a multi-LoRA host pre-allocates
-    one classifier per slot at the deployment's label capacity and a tenant narrows it to its
-    own label count, so only the first ``num_labels`` outputs are read. The classifier itself
-    still runs over all its rows (the parameter stays one tensor the wrap registered).
+    ``num_labels`` may be smaller than the classifier's capacity (a multi-LoRA slot pre-allocates
+    at the deployment's label capacity): only the first ``num_labels`` outputs are read, but the
+    classifier still runs over all its rows.
     """
 
     #: readout-interface flags, same names the decision ScoringHead families declare.
@@ -44,10 +37,8 @@ class SeqClsHead(nn.Module):
     def forward(self, hidden_states: torch.Tensor,
                 lm_logits: Optional[torch.Tensor] = None,
                 meta: Optional[Dict[str, Any]] = None) -> torch.Tensor:
-        # The base model can surface its last hidden states in fp32 (a final-logit upcast) while
-        # align_head placed this non-keep_fp32 head in the backbone dtype (bf16); cast the input to the
-        # classifier's dtype so the readout matmul matches -- the same cast HF's *ForSequenceClassification
-        # does (self.score(pooled.to(self.dtype))). The keep_fp32 heads upcast their inputs themselves.
+        # The base may surface fp32 hidden states while this non-keep_fp32 head sits in the backbone
+        # dtype; cast the input to the classifier's dtype (keep_fp32 heads upcast themselves).
         out = self.classifier(hidden_states.to(self.classifier.weight.dtype))
         # Narrow to the tenant's label count BEFORE any loss / softmax sees the logits.
         out = out[..., :self.num_labels]

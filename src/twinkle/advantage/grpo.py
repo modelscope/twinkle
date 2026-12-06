@@ -39,10 +39,6 @@ class GRPOAdvantage(Advantage):
 
             Returns:
                 advantages: Tensor of shape [batch_size]
-
-            Example:
-                >>> rewards = torch.tensor([0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0])
-                >>> advantages = compute_advantages(rewards, num_generations=4)
         """
         import torch
         if not isinstance(rewards, torch.Tensor):
@@ -55,9 +51,8 @@ class GRPOAdvantage(Advantage):
                 raise ValueError("scale='gdpo' requires a 2D [N, n_funcs] per-function reward matrix.")
             return compute_gdpo_advantages(rewards, kwargs.get('reward_weights'), num_generations)
 
-        # reduce_rewards folds NaN-aware with or without weights (no weights means equal weights);
-        # apply_kl_in_reward is a no-op unless kl_in_reward is requested -- so a scalar single-reward
-        # call runs exactly the original path.
+        # reduce_rewards folds NaN-aware (no weights means equal weights); apply_kl_in_reward is a
+        # no-op unless kl_in_reward is requested.
         rewards = reduce_rewards(rewards, kwargs.get('reward_weights'))
         rewards = apply_kl_in_reward(
             rewards,
@@ -70,12 +65,8 @@ class GRPOAdvantage(Advantage):
             raise ValueError('Invalid')
 
         if num_generations == 1:
-            # One sample per group: the group-relative advantage is identically zero (the group mean
-            # is the sample itself; legacy's ``rewards - group_mean`` reduces to the same zeros).
-            # Warn rather than refuse, and do NOT fall back to batch-centered or raw rewards: no
-            # scale below re-centers, so that silently turned a degenerate GRPO into un-baselined
-            # REINFORCE while 'none' paradoxically batch-centered (its own contract says no
-            # normalization).
+            # One sample per group: the advantage is identically zero. Warn, do NOT fall back to
+            # batch-centered or raw rewards (no scale below re-centers).
             import warnings
 
             warnings.warn('num_generations == 1: GRPO group-relative advantages are identically zero. '
@@ -83,9 +74,8 @@ class GRPOAdvantage(Advantage):
             return torch.zeros_like(rewards)
 
         grouped = rewards.view(-1, num_generations)
-        # An unscored row rides as NaN out of reduce_rewards: nanmean/nanstd keep it out of the
-        # group statistics and nan_to_num lands it at a zero advantage -- a judge failure is not a
-        # 0 score dragging the group mean, and not a penalty on the sample either.
+        # Unscored rows ride as NaN: nanmean/nanstd keep them out of the group statistics and
+        # nan_to_num lands them at a zero advantage.
         group_mean = torch.nanmean(grouped, dim=1, keepdim=True)
         advantages = grouped - group_mean
 

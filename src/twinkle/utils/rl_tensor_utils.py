@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Tensor normalization helpers for JSON-compatible RL inputs."""
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
@@ -11,11 +10,8 @@ if TYPE_CHECKING:
 def flatten_row_groups(values: Any) -> Any:
     """Flatten micro-batch-grouped per-token rows into one row per sample.
 
-    A per-token loss input is one 1-D row per sample. The megatron backend keeps its token
-    channels (logps, values, entropies) as one ``[rows, tokens]`` array per micro-batch, and a
-    DP-sliced call collects one such group per rank, so a reference forward handed straight back
-    arrives as a sequence of 2-D groups (tensors, or lists of lists over the wire). Every element
-    being a group turns the sequence into its rows; anything else is returned unchanged.
+    A sequence whose every element is a 2-D group (tensor or list of lists) is turned into
+    its rows; anything else is returned unchanged.
     """
     import torch
 
@@ -39,21 +35,16 @@ def align_per_token_values(
     padding_value: float = 0.0,
     valid_mask: Any | None = None,
 ) -> torch.Tensor:
-    """Convert tensor-like per-token values and align them to a model batch.
+    """Convert tensor-like per-token values (tensors or JSON lists) and align them to ``target_shape``.
 
-    Component HTTP APIs intentionally use JSON-compatible values, so tensors
-    sent by a client or read through DataPlane arrive as Python lists.  The
-    computation layer calls this helper only for fields it knows are per-token
-    tensors.  Rectangular values are converted directly; ragged rows are padded
-    before validating and aligning them to ``target_shape``. Missing suffixes
-    are accepted only when ``valid_mask`` marks those positions as padding.
+    Ragged rows are padded before validation; missing suffixes are accepted only when
+    ``valid_mask`` marks those positions as padding.
     """
     import torch
 
     from twinkle.utils import collect
-    # forward_only / DataPlane hand back a LazyCollect Future; materialise it before conversion.
-    # torch.as_tensor treats an un-materialised Future as a nested sequence and recurses into its
-    # 0-d scalar leaves, where len() raises ("len() of a 0-d tensor").
+    # Materialise the LazyCollect Future first: torch.as_tensor would recurse into its 0-d
+    # scalar leaves, where len() raises.
     values = flatten_row_groups(collect(values))
 
     row_lengths: list[int] | None = None

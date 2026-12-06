@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Immutable client identity and the compatibility default-transport registry."""
 from __future__ import annotations
 
 import logging

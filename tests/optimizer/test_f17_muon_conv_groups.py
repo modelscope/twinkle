@@ -1,10 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""F17 row 17-D-3: Muon param grouping sends conv kernels (ndim != 2) to the AdamW bucket.
-
-Kills: 17-D-3 -- the grouping test was ``ndim < 2`` while the step applies ``ndim == 2``, so 3D/4D
-conv kernels were counted as Muon matrices but never orthogonalised. Reverse: restore ``< 2``
-and the Conv2d/Conv3d role assertions go red.
-"""
+"""Muon param grouping must send conv kernels (ndim != 2) to the AdamW bucket,
+matching the step's ``ndim == 2`` orthogonalisation criterion."""
 import torch
 from torch import nn
 

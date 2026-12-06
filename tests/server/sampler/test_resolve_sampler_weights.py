@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Tests for the shared sampler weight-resolution helper (F004 / P004)."""
 from __future__ import annotations
 
 import pytest

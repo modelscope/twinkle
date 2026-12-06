@@ -1,11 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""
-Compute queue worker.
-
-Provides ComputeWorker: a single background asyncio Task that processes
-GPU compute tasks serially across all per-adapter/per-token queues using
-a round-robin policy.
-"""
 from __future__ import annotations
 import asyncio
 import logging
@@ -66,15 +59,10 @@ async def _cancel_and_drain(execution: asyncio.Task) -> None:
 
 
 def _exception_summary(exc: BaseException) -> str:
-    """Build a single-line summary, unwrapping Ray's transport wrapper.
+    """Build a single-line summary, unwrapping only Ray's transport wrapper.
 
-    A RayTaskError's own ``str`` starts with the Ray call header (actor id,
-    pid, repr); the actionable error (e.g. the loss assertion) is in ``cause``.
-    Preferring it keeps the summary useful without enlarging the wire field,
-    while the full traceback still travels separately.
-
-    Only Ray's wrapper is unwrapped: elsewhere ``raise X from e`` is a
-    deliberate message and must not be replaced by its inner cause.
+    A RayTaskError's ``cause`` holds the actionable error; elsewhere ``raise X from e``
+    is a deliberate message and must not be replaced by its inner cause.
     """
     cause = None
     if isinstance(exc, RayTaskError):
@@ -270,12 +258,7 @@ class ComputeWorker:
         return sum(map(len, self.task_queues.values()))
 
     def notify_new_task(self) -> None:
-        """Wake the worker loop and refresh the queue-depth gauge.
-
-        Producers (the mixin) call this instead of reaching into the worker's
-        ``new_task_event`` directly; it is also the single write point of the
-        queue-depth gauge, so the gauge has one writer rather than two.
-        """
+        """Wake the worker loop and refresh the queue-depth gauge (its single write point)."""
         self.new_task_event.set()
         self._record_queue_depth()
 
@@ -429,9 +412,8 @@ class ComputeWorker:
     def run_detached(self, task: QueuedTask, *, track_execution: bool = False, replica_id: str | None = None) -> None:
         """Start ``task`` now, beside the serial loop instead of in its turn.
 
-        For backends that batch concurrent requests themselves (vLLM). The task
-        gets the same status records, execution timeout and failure mapping as a
-        queued one.
+        For backends that batch concurrent requests themselves (vLLM); status records,
+        execution timeout and failure mapping match a queued task.
         """
         if self._stopping:
             raise ResourceExhaustedError('The replica is shutting down.')
@@ -502,10 +484,8 @@ class ComputeWorker:
         self, task: QueuedTask, queue_wait: float, checkpoint: CheckpointExecution | None = None, *,
         already_started: bool = False,
     ) -> None:
-        """Run a single task: update status, run coroutine, record metrics.
-
-        Handles execution timeout and general exceptions.
-        """
+        """Run a single task: update status, run the coroutine, record metrics; handles
+        execution timeout and general exceptions."""
         task_type = task.task_type or 'unknown'
         task_status = 'completed'
         exec_time = 0.0
@@ -589,11 +569,8 @@ class ComputeWorker:
                 await self._store_task_failed(
                     task, error, QueueState.ACTIVE.value, reason_code='backend_gate_unavailable')
             except TwinkleServerError as exc:
-                # A typed server error carries its own status + category (e.g.
-                # ResourceNotFoundError = 404/User from a deferred
-                # assert_resource_exists). Honour them instead of collapsing every
-                # such failure to 500/Server. Only Server-category errors keep a
-                # traceback; a User rejection does not.
+                # Typed server errors carry their own status/category; honour them instead
+                # of 500. Only Server-category errors keep a traceback, not User rejections.
                 task_status = 'failed'
                 is_server = exc.category is ErrorCategory.Server
                 reason_code = _reason_code_for_server_error(exc)

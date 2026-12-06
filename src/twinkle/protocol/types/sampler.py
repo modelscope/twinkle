@@ -1,19 +1,8 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Request / response models for the twinkle-native sampler endpoints.
+"""Request/response models for the twinkle-native sampler endpoints.
 
-Shared by the server handler and the twinkle client. Field roles follow
-:mod:`twinkle.protocol.types.base`; the sampler handlers pass everything they need
-explicitly. Template and patch requests each declare a passthrough region for
-plugin arguments.
-
-Class names carry a ``Sampler`` prefix wherever ``model.py`` already owns the bare
-name (``AddAdapterRequest``, ``SetTemplateRequest``, ``CreateResponse`` and their
-responses). The two modules describe *different* endpoints with different field sets;
-a shared bare name is distinguished only by an import alias and, when a handler does
-``import twinkle.protocol.types as types``, silently resolves to whichever module the
-package ``__init__`` re-exported first -- which is how the sampler endpoints once
-bound ``model.py``'s schema. Prefixing at the definition site removes the ambiguity,
-matching :mod:`twinkle.protocol.types.processor`.
+Class names carry a ``Sampler`` prefix wherever ``model.py`` owns the bare name: a shared bare
+name would silently resolve to whichever module the package ``__init__`` re-exported first.
 """
 from __future__ import annotations
 
@@ -30,10 +19,8 @@ StopReason = Literal['length', 'stop', 'abort', 'error']
 class SampleRequest(StrictRequest):
     """Request body for the ``/sample`` and ``/sample_stream`` endpoints.
 
-    ``num_samples`` is not a top-level field: it is a sampling parameter and
-    ``SamplingParams.from_dict(sampling_params)`` is the one place sampling
-    parameters are built. A second, top-level spelling would be a second source of
-    truth for the same value.
+    ``num_samples`` lives in ``sampling_params`` only: ``SamplingParams.from_dict`` is the one
+    place sampling parameters are built.
     """
 
     inputs: WireInputBatch = Field(..., description='Trajectory or InputFeature entries to sample from')
@@ -107,12 +94,7 @@ class SampleResponseModelList(ResponseModel):
 
 
 class EncodeRequest(StrictRequest):
-    """Request body for the ``/encode`` pooling endpoint.
-
-    The pooling counterpart of :class:`SampleRequest`: the same wire-validated ``inputs``
-    surface (Trajectory or InputFeature entries), with a ``pooling_params`` block in place
-    of sampling parameters.
-    """
+    """Request body for the ``/encode`` pooling endpoint (SampleRequest's pooling counterpart)."""
 
     inputs: WireInputBatch = Field(..., description='Trajectory or InputFeature entries to run the pooling forward on')
     pooling_params: dict[str, JsonValue] | None = Field(

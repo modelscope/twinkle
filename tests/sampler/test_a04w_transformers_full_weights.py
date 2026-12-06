@@ -1,23 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""A-04w: the transformers (torch) backend can install a full checkpoint from a path.
-
-Regression for the A-04 hub/infer red: ``ServerTransformersSampler`` (and the bare
-``TransformersSampler`` it subclasses) had no ``load_full_weights_from_path``, so the served
-full-checkpoint route (``twinkle_server.sampler.weights.resolve_sampler_weights``) raised
-``AttributeError``. These tests pin the vLLM-parity contract on a REAL tiny CPU model -- no
-mocks of the load path itself:
-
-- a full checkpoint actually changes the live weights (and matches the checkpoint tensors);
-- a second call with the same resolved path is idempotent (returns 0);
-- a missing/empty/corrupt checkpoint dir raises BEFORE any live weight is mutated;
-- a hub id is resolved through ``HubOperation.download_model``;
-- an adapter directory is NOT treated as full weights;
-- a wrong-architecture checkpoint fails loud (no silent ``strict=False`` no-op);
-- the server resolves a hub adapter id to a local dir so it routes to ``load_lora``, not to
-  the full-weight installer.
-
-Zero-card: run with ``CUDA_VISIBLE_DEVICES=''``.
-"""
+"""The transformers backend must implement ``load_full_weights_from_path`` with vLLM parity:
+a bad checkpoint raises before any live weight is mutated. CPU-only (``CUDA_VISIBLE_DEVICES=''``)."""
 from __future__ import annotations
 
 import os

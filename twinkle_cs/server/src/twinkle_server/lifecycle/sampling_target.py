@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Resolve Tinker sampling selectors before routing or changing weights."""
 from __future__ import annotations
 from typing import TYPE_CHECKING
 

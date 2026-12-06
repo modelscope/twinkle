@@ -1,6 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-
-"""All ranks gather checkpoint state, but only the master writes model shards."""
 import inspect
 import unittest
 from pathlib import Path

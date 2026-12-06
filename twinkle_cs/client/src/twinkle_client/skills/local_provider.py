@@ -1,7 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 
-"""Local skill provider - loads skill markdown files from user's local skills directory."""
-
 from __future__ import annotations
 
 from pathlib import Path
@@ -13,12 +11,8 @@ _DEFAULT_SKILLS_DIR = Path.home() / '.cache' / 'twinkle' / 'auto' / 'skills' / '
 
 
 class LocalSkillProvider(SkillProvider):
-    """Loads skill markdown files from a local directory.
-
-    By default, reads from ~/.cache/twinkle/auto/skills/local/.
-    Users can place custom .md skill files there to extend the agent's
-    domain knowledge without modifying the codebase.
-    """
+    """Loads skill markdown files from a local directory
+    (default ~/.cache/twinkle/auto/skills/local/)."""
 
     def __init__(self, skills_dir: Path | str | None = None):
         self._skills_dir = Path(skills_dir) if skills_dir else _DEFAULT_SKILLS_DIR

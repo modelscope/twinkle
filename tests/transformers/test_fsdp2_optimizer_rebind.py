@@ -1,19 +1,7 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""FSDP2 leaves the parameters outside every ``fully_shard`` unit stale in the optimizer.
-
-Casting a parameter to the mixed-precision compute dtype replaces the ``Parameter`` object, and
-``accelerator.prepare`` rebuilds the optimizer over the sharded parameters -- but a vision tower and
-the embedding/tail that accelerate carves into their own units keep their PRE-WRAP objects in the
-optimizer's ``param_groups``. Training steps the model's objects, so nothing looks wrong until a
-checkpoint asks torch to map optimizer state onto parameter FQNs by object identity and the save
-dies after the whole run has trained. ``_rebind_unsharded_optimizer_params`` closes that gap at
-wrap time, where no optimizer state exists yet.
-
-These cases attack the pairing rule rather than confirming it: the replacement set must be the
-model's plain trainable parameters, a shape occurring twice must pair by traversal order, and a
-shape multiset that does not match must leave the optimizer untouched so the loud save-time refusal
-still fires instead of a silent guess.
-"""
+"""FSDP2 wrap can leave pre-wrap Parameter objects in the optimizer param_groups;
+_rebind_unsharded_optimizer_params repoints them at wrap time. Pairing must be provable
+(shape multiset or recorded name); an unprovable pairing leaves the optimizer untouched."""
 from types import SimpleNamespace
 
 import torch
@@ -51,7 +39,7 @@ class _Model(torch.nn.Module):
 
 
 def test_a_stale_unsharded_parameter_is_repointed_onto_the_models_object():
-    """The defect itself: the optimizer names an object the wrapped model no longer exposes."""
+    """The optimizer names an object the wrapped model no longer exposes."""
     current = torch.nn.Parameter(torch.zeros(4, 3, dtype=torch.bfloat16))
     stale = torch.nn.Parameter(torch.zeros(4, 3, dtype=torch.float32))
     model = _Model([('model.visual.patch_embed.proj.weight', current)])
@@ -152,11 +140,8 @@ def test_rebinding_preserves_every_other_group_and_hyperparameter():
 
 
 def test_an_optimizer_without_param_groups_does_not_crash():
-    """A forward-only build carries no optimizer parameters; the repair must be a silent no-op.
-
-    torch's own optimizers refuse an empty parameter list, so the stand-in is the shape the strategy
-    actually guards against: an object whose ``param_groups`` is empty.
-    """
+    """A forward-only build carries no optimizer parameters; the repair must be a silent
+    no-op on an object whose ``param_groups`` is empty."""
     class _NoGroups:
         param_groups = []
 
@@ -168,13 +153,9 @@ def test_an_optimizer_without_param_groups_does_not_crash():
 
 
 def test_a_plain_parameter_the_wrap_already_rebound_is_not_a_replacement_candidate():
-    """The real failure shape: 12 unsharded model parameters against 11 stale optimizer objects.
-
-    One unsharded parameter was already repointed by the wrap, so it sits in the optimizer and is
-    reachable. Offering it as a replacement for a different offender would hand one weight two
-    optimizer entries and leave the real offender stale, so the candidate set excludes everything
-    the optimizer already names -- which is what makes the per-shape counts come out one-for-one.
-    """
+    """The candidate set excludes everything the optimizer already names: offering an
+    already-held weight would give one weight two optimizer entries and leave the real
+    offender stale."""
     rebound = torch.nn.Parameter(torch.zeros(8))          # plain, already in the optimizer
     visual_new = torch.nn.Parameter(torch.zeros(4, 3, dtype=torch.bfloat16))
     visual_old = torch.nn.Parameter(torch.zeros(4, 3, dtype=torch.float32))
@@ -187,14 +168,9 @@ def test_a_plain_parameter_the_wrap_already_rebound_is_not_a_replacement_candida
 
 
 def test_a_repair_after_training_carries_the_adam_moments_onto_the_new_object():
-    """The save-time repair: the optimizer already holds state, keyed by the stale object.
-
-    FSDP2's mixed precision can replace a parameter object AFTER prepare, so the wrap-time repair
-    finds nothing to do and the divergence is only observable at save time -- by which point Adam has
-    moments. An offender is a parameter FSDP2 left unsharded, so it is full-shaped on both sides and
-    the moments transfer by identity; leaving them keyed to the stale object would orphan them and
-    the resumed run would restart its second-moment estimate from zero.
-    """
+    """Save-time repair: FSDP2 can replace a parameter AFTER prepare, when Adam already
+    holds moments; the moments must transfer to the new object or the resumed run restarts
+    its second-moment estimate from zero."""
     current = torch.nn.Parameter(torch.zeros(4, 3, dtype=torch.bfloat16))
     stale = torch.nn.Parameter(torch.zeros(4, 3, dtype=torch.float32))
     model = _Model([('model.visual.proj.weight', current)])
@@ -224,9 +200,7 @@ def test_an_unprovable_repair_leaves_the_state_keyed_as_it_was():
     assert optimizer.state[stale] == {'step': 3}
 
 
-# ---------------------------------------------------------------------------------------------
 # The name map: prepare breaks a tie, and a later cast replaces BOTH of the objects it produced.
-# ---------------------------------------------------------------------------------------------
 
 
 def _named_map(model, optimizer):
@@ -238,13 +212,9 @@ def _stub_strategy():
 
 
 def test_a_tie_broken_by_prepare_is_repaired_by_name_not_by_shape():
-    """Defect 18's last offender: one stale entry, two same-shaped candidates.
-
-    ``embed_tokens.weight`` and ``lm_head.weight`` start tied, so ``prepare`` sees one object under
-    one name; it then exposes them as two, and the cast that follows replaces both. The optimizer is
-    left with one stale object of that shape and no way to choose by shape -- the name recorded while
-    the two sides still agreed is what makes the choice exact.
-    """
+    """One stale entry, two same-shaped candidates: embed/lm_head start tied, prepare
+    unties them and the following cast replaces both; only the recorded name makes the
+    choice exact."""
     embed = torch.nn.Parameter(torch.zeros(6, 2, dtype=torch.float32))
     head = torch.nn.Parameter(torch.zeros(6, 2, dtype=torch.float32))
     stale = torch.nn.Parameter(torch.zeros(6, 2, dtype=torch.float32))
@@ -300,9 +270,7 @@ def test_a_stale_entry_missing_from_the_name_map_falls_through_to_the_shape_rule
     assert _same(_params_of(optimizer), [current]), 'the shape rule still repairs what it can prove'
 
 
-# ---------------------------------------------------------------------------------------------
 # The container accelerate actually returns.
-# ---------------------------------------------------------------------------------------------
 
 
 class _Accelerator:
@@ -335,8 +303,8 @@ def _wrap(prepared, fsdp_version=None):
 
 
 def test_wrap_model_repairs_when_prepare_returns_a_list():
-    """``Accelerator.prepare`` ends with ``return result if len(result) > 1 else result[0]`` over a
-    list, so a tuple test silently skipped the wrap-time repair entirely."""
+    """``Accelerator.prepare`` returns a list (bare object when single); the wrap-time
+    repair must handle the list container."""
     current = torch.nn.Parameter(torch.zeros(4, 3))
     stale = torch.nn.Parameter(torch.zeros(4, 3))
     model = _Model([('w', current)])
@@ -382,9 +350,7 @@ def test_remember_records_only_the_parameters_the_optimizer_holds():
     assert names == {id(trained): 'trained'}
 
 
-# ---------------------------------------------------------------------------------------------
 # Which artifact counts as a saved optimizer.
-# ---------------------------------------------------------------------------------------------
 
 
 def test_optimizer_checkpoint_exists_follows_the_strategies_own_layout(tmp_path):
@@ -422,12 +388,8 @@ def test_optimizer_checkpoint_exists_follows_the_strategies_own_layout(tmp_path)
 
 
 def test_the_name_repair_carries_the_moments_so_state_dict_does_not_die():
-    """A repointed group with an un-migrated moment kills ``Optimizer.state_dict()``.
-
-    torch remaps every state key through the parameter groups, so a moment left under the stale
-    object raises a bare ``KeyError: <id>`` -- which is what a full-parameter FSDP2 run hit at its
-    final save once the name rule settled the tie but the migration lived only in the shape rule.
-    """
+    """A repointed group with an un-migrated moment kills ``Optimizer.state_dict()``: torch
+    remaps state keys through the groups, so a stale-keyed moment raises KeyError."""
     current = torch.nn.Parameter(torch.zeros(6, 2))
     head = torch.nn.Parameter(torch.zeros(6, 2))
     stale = torch.nn.Parameter(torch.zeros(6, 2))
@@ -474,7 +436,7 @@ def test_the_guard_refuses_a_moment_whose_parameter_left_every_group():
     with pytest.raises(RuntimeError, match='no group holds'):
         AccelerateStrategy._check_optimizer_params_reachable(model, optimizer)
 def test_fsdp2_unties_a_trainable_shared_weight_before_sharding():
-    """The defect behind the divergent checkpoint: sharding unties, so declare the untie up front."""
+    """FSDP2 sharding unties shared weights, so declare the untie up front."""
     shared = torch.nn.Parameter(torch.zeros(6, 2))
     vision = torch.nn.Parameter(torch.zeros(3))
     model = _TiedModel(shared, vision)

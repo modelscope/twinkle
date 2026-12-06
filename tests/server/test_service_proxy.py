@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""ServiceProxy URL construction, headers, bounded waits, and upstream error mapping."""
 from __future__ import annotations
 
 import asyncio

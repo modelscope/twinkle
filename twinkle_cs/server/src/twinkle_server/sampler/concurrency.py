@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Coordinate sampling with changes to shared sampler state."""
 from __future__ import annotations
 
 import asyncio

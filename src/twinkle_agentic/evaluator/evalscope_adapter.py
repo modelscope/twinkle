@@ -1,7 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 
-"""Adapt EvalScope messages and generation results to Twinkle backends."""
-
 from base64 import b64decode
 from collections.abc import Callable, Mapping, Sequence
 from copy import deepcopy
@@ -375,15 +373,8 @@ class SamplerModelAPI(_BaseModelAPI):
         self.sampler = sampler
         self.template = template
         self.sampler_kwargs = dict(sampler_kwargs)
-        # A continuous-work sampler (vLLM/SGLang) batches concurrently-submitted requests inside its own
-        # engine, so EvalScope's per-sample concurrency should reach it as one sample() call per trajectory
-        # on the calling thread: each call returns the moment its own sequence finishes, with no
-        # head-of-line blocking against the longest sequence of a coalesced batch, and the engine never
-        # drains between batches. The single-worker batcher would serialize those calls (it blocks on each
-        # sample()), so it is kept only for a sampler that does not continuous-batch (transformers), where
-        # coalescing equal requests into one physical batch is what forms a batch at all.
-        # The flag lives on the class-level wrapper (set by twinkle's remote_function), so read it from
-        # type(sampler).sample exactly as the rollout guards do -- not from the bound instance method.
+        # Continuous-work samplers batch inside their engine, so bypass the serializing batcher for them.
+        # The flag lives on the class-level wrapper: read type(sampler).sample, not the bound method.
         sample = getattr(type(sampler), 'sample', None)
         self.continuous = bool(getattr(sample, '_enable_continous_work', False))
         self.batcher = None if self.continuous else SamplerBatcher(

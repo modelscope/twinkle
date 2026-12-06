@@ -22,11 +22,8 @@ from .tasks import get_task_spec
 class PackedSeqParams:
     """Local fallback of megatron's PackedSeqParams, field-compatible with megatron-core 0.20.
 
-    Only used when megatron-core is NOT already imported in this process (the transformers
-    backend): there the packed params never reach a megatron consumer, so the field set only
-    needs to cover twinkle's own readers. A megatron process must NOT get this class -- mcore's
-    TE attention derives its getattr list from ITS PackedSeqParams version, and a missing field
-    (e.g. pad_between_seqs) crashes it. See _get_packed_seq_params for the switch.
+    Only for processes where megatron-core is NOT imported; a megatron process must use mcore's
+    own class (TE attention derives its getattr list from its version). See _get_packed_seq_params.
     """
     qkv_format: str = None
     cu_seqlens_q: torch.Tensor = None
@@ -53,10 +50,8 @@ class PackedSeqParams:
 def _record_collated(inputs, padding_side: str) -> None:
     """Save the batch AFTER collation when ``TWINKLE_COLLATED_PROBE`` names a directory.
 
-    The pre-collate seam (the trainer's per-sample dump) cannot see padding: it is the collator that
-    introduces it, together with attention_mask and the padded loss_scale column. The contracts that
-    need those -- padding carries weight 0.0, and attention_mask is 0 exactly where the row was
-    padded -- are only checkable here, on the worker, after the whole pipeline has run.
+    Only here (post-collate, on the worker) are the padding contracts checkable: padding carries
+    weight 0.0 and attention_mask is 0 exactly where the row was padded.
     """
     import os
     root = os.environ.get('TWINKLE_COLLATED_PROBE')
@@ -71,12 +66,11 @@ def _record_collated(inputs, padding_side: str) -> None:
         if torch.is_tensor(value):
             tensors[key] = value.detach().to('cpu').contiguous()
         else:
-            # Any column that reached the collator as a list/ndarray is a real column, whatever
-            # its name: record every one that converts, so the probe shows the batch as the
-            # model sees it rather than a hand-picked subset of it.
+            # Record every list/ndarray column that converts, so the probe shows the batch as
+            # the model sees it rather than a hand-picked subset.
             try:
                 tensors[key] = torch.as_tensor(value).detach().to('cpu').contiguous()
-            except Exception:  # noqa # not numeric after all; the key list below still records it
+            except Exception:  # noqa
                 pass
     if not tensors:
         return
@@ -144,9 +138,8 @@ class InputProcessor:
         "mm_token_type_ids",
         "second_per_grid_ts",
     } | VLM_CONCAT_FIELDS)
-    # Token columns ``pad_cp`` right-pads to the sequence alignment. Pad values come from
-    # ``padding_map`` (labels -100, loss_scale 0, position_ids -1 keeps the pad inside the last
-    # cu_seqlens segment -- all loss-neutral).
+    # Token columns ``pad_cp`` right-pads to the sequence alignment; pad values from
+    # ``padding_map`` are loss-neutral (labels -100, loss_scale 0, position_ids -1).
     _SEQ_ALIGN_FIELDS = (
         "input_ids", "position_ids", "attention_mask", "labels", "completion_mask", "loss_scale", "mm_token_type_ids",
     )
@@ -160,9 +153,8 @@ class InputProcessor:
         **kwargs,
     ):
         self.device_mesh = device_mesh
-        #: Kernel alignment every sequence's token count must reach (megatron fp8/fp4 GEMMs: 16
-        #: delayed/tensorwise, 32 mxfp8, 128 blockwise); ``pad_cp`` combines it with CP / SP. None
-        #: or 1 disables it.
+        #: Kernel alignment every sequence's token count must reach (megatron fp8/fp4 GEMMs);
+        #: ``pad_cp`` combines it with CP / SP. None or 1 disables it.
         self.seq_align_to = int(seq_align_to) if seq_align_to and seq_align_to > 1 else None
         # right is always used in training, and is fit for megatron
         self.padding_side = kwargs.get("padding_side", "right")
@@ -209,9 +201,8 @@ class InputProcessor:
             _input = {key: value for key, value in _input.items() if key not in metadata and not key.startswith('_')}
             for key in list(_input.keys()):
                 value = _input[key]
-                # Ray/pyarrow can return numpy or list scalars; normalize to tensors.
-                # After distributed/datasets.map, labels/completion_mask may become numpy arrays or lists,
-                # so tensor ops like labels != ignore_index or .to(device) would fail without this.
+                # Ray/pyarrow/datasets.map can yield numpy or list scalars; normalize to tensors
+                # so tensor ops like labels != ignore_index or .to(device) work.
                 if isinstance(value, np.ndarray):
                     value = torch.from_numpy(value)
                 elif isinstance(value, list) and len(value) > 0 and isinstance(value[0], (int, float, np.number)):
@@ -221,13 +212,8 @@ class InputProcessor:
                     and isinstance(value, (int, float, np.number))
                     and not isinstance(value, (bool, np.bool_))
                 ):
-                    # seq_cls / regression / reranker emit ONE scalar label per sequence (a class index or
-                    # a regression target), not a per-token sequence. The branches above only catch ndarray
-                    # and numeric LIST values, so a bare scalar would fall through, get collated into a
-                    # plain list/numpy [B] object, be skipped by to_device, and then blow up in the loss on
-                    # `labels.to(device)` (numpy has no `.to`). Wrap it as a 1-element tensor so it rides the
-                    # normal tensor path to a batched [B, 1] device tensor; SeqClsLoss reduces it back with
-                    # view(-1) / squeeze. bool is excluded because it subclasses int.
+                    # seq_cls/regression/reranker emit ONE scalar label per sequence; wrap it as a
+                    # 1-element tensor so it rides the tensor path (bool excluded: subclasses int).
                     value = torch.tensor([value])
                 elif key == "position_ids" and not isinstance(value, torch.Tensor):
                     if value is None:
@@ -263,8 +249,7 @@ class InputProcessor:
     def postprocess_outputs(self, inputs, outputs, *, task='causal_lm', gather_fn=None, reduce_fn=None):
         """Task reduction, loss-tensor collection and packed layout restoration.
 
-        Callbacks contain only communication; token selection and task semantics
-        stay here. Without callbacks, both training backends keep their local path.
+        Callbacks contain only communication; token selection and task semantics stay here.
         The task's reduction method comes from the task registry (``TaskSpec.postprocess``).
         """
         spec = get_task_spec(task)
@@ -288,11 +273,8 @@ class InputProcessor:
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         """Pool per-token features to per-sequence embeddings (last-valid-token).
 
-        Build a one-hot end-token mask in the un-padded global frame, route it
-        through the same pad+split as ``input_ids`` so it aligns with local
-        features, pool locally, then ``all_reduce`` only the ``[n_seqs, H]``
-        tensor across SP × RP. No feature gather; uniform across
-        DP / Ulysses / zigzag-ring / padding-free.
+        The end-token mask rides the same pad+split as ``input_ids``; only the pooled
+        ``[n_seqs, H]`` tensor is all-reduced across SP × RP (no feature gather).
         """
         features = outputs.get("features")
         assert features is not None, (
@@ -314,10 +296,8 @@ class InputProcessor:
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         """Reduce per-token generative-reranker scores ``[B, T, 1]`` to ``[n_seqs, 1]``.
 
-        Symmetric with embedding pooling (same last-valid-token gather, SP/packed-aware), but the
-        source is ``outputs['logits']`` -- the yes-minus-no score TransformersGenerativeRerankerPatch
-        writes per token -- and there is NO L2 normalize: a relevance score is a scalar, not a
-        direction. Mirrors legacy RerankerTrainer, which reads ``logits[batch, last_valid]``.
+        Same last-valid-token gather as embedding pooling (SP/packed-aware), but NO L2 normalize:
+        a relevance score is a scalar, not a direction.
         """
         logits = outputs.get("logits")
         assert logits is not None, (
@@ -334,9 +314,8 @@ class InputProcessor:
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         """Pool per-token seq_cls/reranker scores ``[B, T, num_labels]`` to ``[n_seqs, num_labels]``.
 
-        Same last-valid-token logic as embedding/generative_reranker, packed-aware.
-        TransformersValuePatch(squeeze_single=False) surfaces the per-token scores;
-        this method reduces them so the loss sees one score per sequence.
+        Same last-valid-token logic as embedding, packed-aware; TransformersValuePatch(squeeze_single=False)
+        surfaces the per-token scores this method reduces.
         """
         logits = outputs.get("logits")
         assert logits is not None, (
@@ -345,9 +324,8 @@ class InputProcessor:
         if logits.dim() == 2:
             if reduce_fn is not None and inputs.get('_sequence_layout') is not None:
                 raise NotImplementedError('Sequence-parallel scoring requires a per-token score head')
-            # A pre-pooled head (XLM-R-style ``*ForSequenceClassification`` pools the last valid
-            # token INSIDE forward, before the score head) already answered one score per sequence;
-            # the patch captured ``[n_seqs, num_labels]`` and there is nothing left to reduce.
+            # A pre-pooled head (XLM-R-style) already answered one score per sequence inside
+            # forward; the captured ``[n_seqs, num_labels]`` needs no reduction.
             return inputs, outputs
         pooled, _ = self._pool_last_valid_token(logits, inputs, reduce_fn=reduce_fn)
         outputs = copy(outputs)
@@ -359,10 +337,8 @@ class InputProcessor:
     ) -> tuple[torch.Tensor, bool]:
         """Gather the last valid token per sequence from ``[B, T, C]`` -> ``[n_seqs, C]``.
 
-        Select endpoints in the unpadded global frame, then use the batch-local
-        token index mapping to align the mask with local features. The optional
-        callback reduces only the pooled tensor; this method does not own any
-        process groups or sequence-splitting logic.
+        Endpoints are selected in the unpadded global frame, then aligned to local features;
+        the optional callback reduces only the pooled tensor.
         """
         layout = inputs.get('_sequence_layout')
         if layout is not None:
@@ -370,10 +346,8 @@ class InputProcessor:
         elif inputs.get("position_ids") is not None:
             ref_pos = inputs["position_ids"]
         else:
-            # Standard padded batch: HF omits position_ids (it derives them internally).
-            # Rebuild a position_ids-like reference (valid token -> its index, padding -> -1)
-            # so the last-valid-token pooling below, which keys off ``ref_pos >= 0`` for
-            # validity and a single ``== 0`` per row for packing detection, still works.
+            # HF omits position_ids on standard padded batches; rebuild a reference (valid token
+            # -> its index, padding -> -1) so pooling's ``>= 0`` validity / ``== 0`` packing checks work.
             T = features.shape[1]
             arange = torch.arange(T, device=features.device)
             am = inputs.get("attention_mask")
@@ -438,12 +412,9 @@ class InputProcessor:
     def pad_cp(self, inputs: list[InputFeature], **kwargs) -> list[InputFeature]:
         """Right-pad every token column so each sequence's length divides ``_seq_pad_divisor``.
 
-        For CP > 1 Megatron's RoPE needs seq_len % (2 * cp) == 0 and the zigzag cut in ``split_cp``
-        must stay legal, so a packed row is padded per cu_seqlens segment; with sequence parallel the
-        whole row is padded to the TP size; with fp8/fp4 (``seq_align_to``) the kernels need the token
-        count to reach their alignment, on a single process too. Runs before ``add_extra_padding_free_args``
-        derives cu_seqlens, so the packed params describe the padded layout.
-        Padded tokens carry labels -100 / loss_scale 0 and contribute no loss.
+        CP needs seq_len % (2 * cp) == 0 (RoPE + the zigzag cut in ``split_cp``); SP pads to the
+        TP size; fp8/fp4 kernels need ``seq_align_to``. Runs before cu_seqlens are derived;
+        padded tokens carry labels -100 / loss_scale 0 and contribute no loss.
         """
         if self.framework != "megatron":
             return inputs
@@ -455,10 +426,8 @@ class InputProcessor:
     def pad_cp_batch(self, inputs: list[InputFeature], **kwargs) -> list[InputFeature]:
         """Pad the COLLATED token tensors to ``_seq_pad_divisor``.
 
-        ``pad_cp`` runs before ``collate_fn``, when a trajectory still carries no ``input_ids``
-        tensor, so it cannot size the padding for RL rows assembled from prompt+response ids.
-        Megatron's zigzag CP cut needs ``seq_len % (2 * cp) == 0``; extend every token column here,
-        after collate and before ``add_extra_padding_free_args`` derives ``cu_seqlens``.
+        ``pad_cp`` runs pre-collate when RL rows (prompt+response ids) have no ``input_ids`` yet;
+        extend every token column here, before ``add_extra_padding_free_args`` derives ``cu_seqlens``.
         """
         if self.framework != "megatron":
             return inputs
@@ -533,9 +502,8 @@ class InputProcessor:
 
     @staticmethod
     def _pad_4d_mask_to_seq_align(value: torch.Tensor, segments: list[tuple], divisor: int, pad_value) -> torch.Tensor:
-        # The dense [B, 1, S, S] mask pads on BOTH the query and the key axis. The packed path never
-        # carries a 4D mask -- the collator drops it -- so the per-segment cu_seqlens slicing cannot
-        # apply; fail loudly on that invariant, same as split_cp does.
+        # The dense [B, 1, S, S] mask pads on BOTH query and key axes; packed batches never carry
+        # a 4D mask (the collator drops it) -- fail loudly on that invariant, same as split_cp.
         if len(segments) > 1:
             raise ValueError('a 4D attention_mask cannot ride the packed CP padding; '
                              'the collator should have dropped it for the packed batch.')
@@ -618,11 +586,8 @@ class InputProcessor:
                 input_ids = split_cp_inputs(input_ids, cu_seqlens_q, dim=1)
                 position_ids = split_cp_inputs(position_ids, cu_seqlens_q, dim=-1)
                 if attention_mask is not None and attention_mask.dim() == 4:
-                    # The dense [B, 1, S, S] mask must ride the SAME zigzag cut as the
-                    # inputs on both the query and the key axis, or every CP rank sees a
-                    # full-length mask over half-length sequences. Packed batches never
-                    # carry a 4D mask (the collator drops it there), so the per-segment
-                    # cu_seqlens path cannot apply -- fail loudly if that invariant breaks.
+                    # The dense 4D mask must ride the SAME zigzag cut on query and key axes; packed
+                    # batches never carry a 4D mask (the collator drops it) -- fail loudly if that breaks.
                     if cu_seqlens_q is not None:
                         raise ValueError(
                             'a 4D attention_mask cannot ride the packed CP split; the '
@@ -796,11 +761,7 @@ class InputProcessor:
         *tensors: "torch.Tensor",
         padding_values: list | None = None,
     ) -> "list[torch.Tensor]":
-        """Split packed tensors into ``[num_seqs, max_seq_len, ...]``.
-
-        Sequence boundaries are detected where ``position_ids`` resets to 0.
-        Each tensor may have arbitrary trailing dimensions (e.g. ``[1, T]``
-        for labels/logps or ``[1, T, V]`` for logits).
+        """Split packed tensors into ``[num_seqs, max_seq_len, ...]`` at ``position_ids`` resets to 0.
 
         Args:
             position_ids: ``[1, T]`` or ``[3, 1, T]`` (mrope) packed position ids.
@@ -844,19 +805,10 @@ class InputProcessor:
     ) -> tuple[dict[str, Any], dict[str, Any] | None]:
         """Unpack packed (padding_free) sequences into per-sequence batch format.
 
-        Called after SP gather / CP gather, before loss computation.
-        Unpacks ``labels``, ``completion_mask`` and any present output keys
-        (``logps``, ``logits``) from ``[1, total_tokens, ...]`` to
-        ``[num_sequences, max_seq_len, ...]``. Keys that are ``None`` are silently
-        skipped.
-
-        For ``task='embedding'`` the outputs are already pooled to ``[n_seqs, H]``
-        by ``postprocess_outputs``, so this is a no-op. Same for
-        ``task='generative_reranker'``, whose logits are already reduced to ``[n_seqs, 1]``,
-        and ``task='seq_cls'``/``'reranker'``, whose per-token scores are pooled to
-        ``[n_seqs, num_labels]`` by ``_postprocess_seq_cls``. In general every task whose
-        registry spec has ``token_level_labels=False`` (outputs already reduced per sample)
-        returns unchanged, decision included.
+        Called after SP/CP gather, before loss. Unpacks ``labels``, ``completion_mask``,
+        ``loss_scale`` and present output keys from ``[1, total_tokens, ...]`` to
+        ``[num_sequences, max_seq_len, ...]``; ``None`` keys are skipped. Tasks with
+        ``token_level_labels=False`` (outputs already reduced per sample) return unchanged.
         """
         if not get_task_spec(task).token_level_labels:
             return inputs, outputs
@@ -870,11 +822,8 @@ class InputProcessor:
 
         from copy import copy
 
-        # (key, tensor, pad_value) for everything that must come back as
-        # [num_sequences, max_seq_len]. ``channel`` stays sample-level metadata,
-        # while ``loss_scale`` and ``completion_mask`` share the labels' index
-        # space, so leaving them packed would hand the loss differently shaped
-        # views of the same sequence.
+        # ``loss_scale``/``completion_mask`` share the labels' index space and must unpack with
+        # them; ``channel`` stays sample-level metadata.
         input_specs = [("labels", labels, -100)]
         if inputs.get("loss_scale") is not None:
             input_specs.append(("loss_scale", inputs["loss_scale"], self.padding_map["loss_scale"]))
@@ -905,11 +854,7 @@ class InputProcessor:
         return inputs, outputs
 
     def unpack_inputs(self, inputs: list[dict[str, Any]], task: str = "causal_lm") -> list[dict[str, Any]]:
-        """Unpack a list of packed microbatch inputs into per-sequence format.
-
-        For ``task='embedding'`` this is a no-op since embedding outputs are
-        already pooled to ``[n_seqs, H]`` upstream.
-        """
+        """Unpack a list of packed microbatch inputs into per-sequence format (no-op for pooled tasks)."""
         return [self.unpack_packed_sequences(inp, task=task)[0] for inp in inputs]
 
     @staticmethod
@@ -928,9 +873,8 @@ class InputProcessor:
             results.append(InputFeature(**output))
         return results
 
-    # when training on mixed text + multimodal data, some fields (e.g. mm_token_type_ids)
-    # only exist on multimodal samples. We pad those fields for the missing samples instead of
-    # letting collate blow up with a KeyError.
+    # Mixed text+multimodal batches: some fields (e.g. mm_token_type_ids) exist only on
+    # multimodal samples; pad them for missing samples instead of a collate KeyError.
     def _fill_optional_sequence_fields(self, batch: list[InputFeature]) -> None:
         if len(batch) < 2:
             return
@@ -951,10 +895,8 @@ class InputProcessor:
                 length = reference.shape[-1] if reference is not None else len(input_ids)
                 device = reference.device if reference is not None else None
                 shape = reference.shape if reference is not None else (length,)
-                # completion_mask is the one field with a derivation rule: every other layer
-                # (template, grpo, metric, ledger) reads "absent" as "whatever is scored is the
-                # policy's own completion", so a zero fill would silently drop the row from the
-                # loss instead of aligning it with the rest of the batch.
+                # completion_mask must derive from labels: other layers read "absent" as "score the
+                # whole completion", so a zero fill would silently drop the row from the loss.
                 labels = feat.get("labels") if key == "completion_mask" else None
                 if labels is not None:
                     labels = labels if isinstance(labels, torch.Tensor) else torch.as_tensor(np.asarray(labels))
@@ -963,9 +905,8 @@ class InputProcessor:
                         continue
                 feat[key] = torch.full(shape, pad_value, dtype=torch.long, device=device)
 
-    #: Audio fields whose leading dim is the audio count under the per-audio-batched contract
-    #: (see _collate_macro_batch); the blanket squeeze must not fold that dim away. The
-    #: plane-masked contract instead RELIES on the squeeze folding a single-audio leading dim.
+    #: Audio fields whose leading dim is the audio count under the per-audio-batched contract;
+    #: the blanket squeeze must not fold that dim away (the plane-masked contract relies on it).
     #:
     #: TODO (template-layer cleanup): this constant and the probe in _collate_macro_batch are
     #: model knowledge that does not belong in a processor (task-related, model-agnostic). The
@@ -985,18 +926,8 @@ class InputProcessor:
     def _collate_macro_batch(
         self, inputs: list[InputFeature], *, omit_megatron_attention_mask: bool = False
     ) -> InputFeature:
-        # Two mutually-exclusive audio contracts share the `input_features` field name and are told
-        # apart by the mask field that rides alongside it -- the producer (the model's template)
-        # emits one pair or the other, so the field name IS the contract marker:
-        #   * plane-masked pairs `input_features` with `input_features_mask`: per-sample features
-        #     are 2-D [plane0, plane1], the 1-D [plane0] mask is expanded to the feature plane, the
-        #     features get a trailing singleton, and the batch folds into dim 0 (channels-last).
-        #   * per-audio-batched pairs `input_features` with `feature_attention_mask`: per-sample
-        #     features are [n_audios, freq, time] with a [n_audios, time] mask; the leading
-        #     audio-count dim stays intact and the concat below stacks both on dim 0.
-        # Detect the contract before the squeeze: the squeeze would strip the audio-count dim
-        # ([1, freq, time] -> [freq, time]), the concat would then fold the audios into dim 0
-        # ([freq*n, time, 1]), and the [n, time] mask could no longer describe the result.
+        # Two audio contracts share `input_features`, told apart by the mask field name; detect
+        # before the squeeze, which would strip the per-audio-batched audio-count leading dim.
         # TODO: this probe is a model-family check in disguise -- see _PER_AUDIO_BATCHED_FIELDS
         # for the cleanup plan.
         per_audio_batched = any("feature_attention_mask" in _input for _input in inputs)
@@ -1073,9 +1004,8 @@ class InputProcessor:
                 _values = []
                 for i, value in enumerate(values):
                     if not per_audio_batched:
-                        # Plane-masked audio contract: per-sample features are 2-D and get a
-                        # trailing singleton; the 1-D mask is expanded to the feature plane. Batch
-                        # is folded into dim 0 by the concat below.
+                        # Plane-masked audio: 2-D features get a trailing singleton; the 1-D mask
+                        # expands to the feature plane; the concat below folds the batch into dim 0.
                         if (
                             field == "input_features"
                         ):  # [freq_bins, time_steps] -> [freq_bins, time_steps, num_features]
@@ -1086,10 +1016,8 @@ class InputProcessor:
                             input_features_shape = vlm_fields["input_features"][i].shape
                             assert value.shape[0] == input_features_shape[0]
                             value = value.unsqueeze(1).expand(input_features_shape[:2])
-                    # Per-audio-batched contract: `input_features` is already [n, freq, time] and
-                    # `feature_attention_mask` is [n, time] (both kept un-squeezed above); the concat
-                    # below stacks them on dim 0 into the [sum(n), freq, time] / [sum(n), time]
-                    # layout the audio encoder consumes. No reshape here.
+                    # Per-audio-batched: features [n, freq, time] and mask [n, time] kept un-squeezed;
+                    # the concat below stacks them on dim 0 for the audio encoder. No reshape here.
                     if value.dim() == 1:
                         # image_thw may be squeezed
                         value = value.unsqueeze(0)
@@ -1115,9 +1043,8 @@ class InputProcessor:
             return [outputs]
         padding_free = self.padding_free or self._any_packing(inputs)
         if micro_batch_plan is not None:
-            # Token-budget plan (the megatron backend's dynamic batching): the groups carry their
-            # own row counts and each pads to its own max length, so every group collates
-            # independently -- the same per-micro-batch collate the variable-length path takes.
+            # Token-budget plan (megatron dynamic batching): each group carries its own row counts
+            # and pads to its own max length, so every group collates independently.
             outputs = []
             for indices in micro_batch_plan:
                 _output = self._collate_macro_batch(
@@ -1129,10 +1056,8 @@ class InputProcessor:
                 outputs.append(_output)
             return outputs
         if variable_seq_lengths or padding_free:
-            # each micro batch has its own packed length
-            # A partial batch (fewer rows than micro_batch_size, e.g. a resumed PPO lane after DP
-            # padding) still collates into one short micro-batch via the stride loop below, exactly
-            # as the fixed-length path does; only an empty lane is invalid (slice_dp guarantees >=1).
+            # Each micro batch has its own packed length; a partial batch still collates into one
+            # short micro-batch (only an empty lane is invalid; slice_dp guarantees >=1).
             assert len(inputs) > 0
             outputs = []
             for i in range(0, len(inputs), micro_batch_size):
@@ -1167,9 +1092,7 @@ class InputProcessor:
     def postprocess_tensor_cp(self, tensor, cu_seqlens=None):
         """All-gather and reconstruct full sequence from a CP load-balanced shard.
 
-        Thin wrapper over :func:`twinkle.utils.torch_utils.gather_cp_load_balanced`
-        that resolves the CP group via Megatron's ``parallel_state``. Pass
-        ``cu_seqlens`` (full-sequence pre-split boundaries, e.g. from
+        Pass ``cu_seqlens`` (full-sequence pre-split boundaries, e.g. from
         ``packed_seq_params.cu_seqlens_q``) for multi-segment packed batches.
         """
         if self.device_mesh.cp_world_size <= 1:
@@ -1182,10 +1105,8 @@ class InputProcessor:
 
     @staticmethod
     def _last_valid_indices(attention_mask: torch.Tensor) -> torch.Tensor:
-        """Last valid (non-pad) index per row, direction-agnostic. Ports swift.get_last_valid_indices.
-
-        flip + argmax finds the first 1 from the right, i.e. the last valid token, so left/right/no
-        padding all resolve correctly within one batch.
+        """Last valid (non-pad) index per row, direction-agnostic: flip + argmax finds the first 1
+        from the right, so left/right/no padding all resolve correctly within one batch.
         """
         seq_len = attention_mask.shape[1]
         return seq_len - 1 - torch.fliplr(attention_mask).argmax(dim=1)
@@ -1200,9 +1121,7 @@ class InputProcessor:
                 # as an unexpected column) -- drop it.
                 _input.pop("replay_mask", None)
                 return _input
-            # The number of experts in the output can be 1 less than (prompt_length + response_token_count)
-            # This gap of 1 is expected
-            # For more details, please refer PR https://github.com/vllm-project/vllm/pull/28284
+            # routed_experts may be 1 token shorter than prompt+response (expected vLLM tail gap).
             experts_seq_len = routed_experts.shape[0]
             # Padding routed_experts(seq_len, layer_num, topk) seq_len to match the seq_len of the input_ids
             padding_routed_experts = routed_experts
@@ -1213,12 +1132,8 @@ class InputProcessor:
                 )
             _input["routed_experts"] = padding_routed_experts.unsqueeze(0)
 
-            # The per-token replay_mask rides alongside routed_experts and must stay token-aligned with it:
-            # pad it to the SAME input_seq_len, and clamp away every row that has no reference routing -- the
-            # sampler's short-by-one tail (PR 28284) plus the CP padding -- so those tokens recompute their
-            # routing natively instead of replaying zero-filled expert ids. prepare_inputs already gave the
-            # mask a leading batch dim ([1, seq]); restore that shape after the seq-axis pad. Kept as long
-            # (0/1) to match routed_experts' int64 through the CP/SP scatter; consumers call ``.bool()``.
+            # replay_mask must stay token-aligned with routed_experts: pad to input_seq_len and clamp
+            # rows without reference routing; keep long (0/1) with a leading batch dim ([1, seq]).
             replay_mask = _input.get("replay_mask", None)
             if replay_mask is not None:
                 mask = replay_mask.reshape(-1)[:experts_seq_len]

@@ -1,11 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""How the RSI cookbook builds one environment per concurrent job.
-
-The property that matters most is the boring one -- a run that configures nothing
-has to get exactly the environments it got before this module existed. Everything
-else is what the two optional layers add on top, and both are verified against
-``LocalEnv``, which needs no sandbox host.
-"""
 import ast
 import hashlib
 import json
@@ -409,9 +402,8 @@ def test_bad_run_artifacts_fail_before_distributed_initialization(slot, clean_en
 
 
 def test_a_run_without_a_search_corpus_still_gets_its_world(slot, clean_env, tmp_path, world_root):
-    # Optional by design: a run that only reads the database should not have to
-    # build a search index it will never query, and a profile that asked for the
-    # search tools simply is not offered them.
+    # The search corpus is optional: a database-only run need not build an index it never queries;
+    # a profile asking for the search tools simply is not offered them.
     clean_env.setenv('TWINKLE_WORLD_ROOT', str(world_root))
     world = slot.configured_world()
     envs = slot.build_slot_envs(num_envs=1,

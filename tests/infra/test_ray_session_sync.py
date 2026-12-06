@@ -1,11 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""RayHelper session sync: first sync must not discard caller-installed state.
-
-``_sync_session`` exists to drop a *previous* session's unreachable handles when the Ray session
-changed underneath the process. On the first sync there is no previous session, and dropping there
-discards a resource manager the caller already installed from an owned allocation
-(``server/sampler/app.py``, ``server/model/runtime.py``). ``initialize`` then builds a second one,
-producing a duplicate GPU placement group that deadlocks every ``swift deploy`` sampler startup.
+"""RayHelper session sync: the first sync must not discard caller-installed state;
+only a genuine session change drops stale handles.
 """
 import pytest
 

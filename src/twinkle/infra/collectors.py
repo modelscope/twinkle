@@ -10,16 +10,9 @@ from twinkle.utils import pad_and_stack_tensors
 def _data_rank_order(outputs: List[Any], device_mesh: DeviceMesh) -> List[Any]:
     """Reassemble ``slice_dp`` outputs in DATA-RANK order -- the order dispatch assigned shards.
 
-    ``get_collect_ranks()`` nominates one representative global rank per data rank (returned sorted
-    by GLOBAL rank, so its order is not the data-rank order); an actor spans ``stride`` consecutive
-    global ranks (gpus_per_worker), so ``r // stride`` is its worker index and every rank of the
-    actor shares its data rank. Selecting the nominated actors and sorting them by data rank
-    inverts the dispatch exactly. The former membership filter compared WORKER indices against
-    GLOBAL ranks (keeping the wrong subset under stride>1) and preserved WORKER order even at
-    stride 1 -- which permutes rows whenever the mesh's fsdp dim precedes dp: data_rank =
-    dp_rank*fsdp_ws + fsdp_rank is then a transpose of the global rank (fsdp2dp2: worker->data_rank
-    [0,2,1,3]), so shards dispatched by data rank came back concatenated by worker index,
-    misaligning every per-row channel (response-framed logps) against the input trajectory order.
+    ``get_collect_ranks()`` nominates one representative global rank per data rank (sorted by
+    GLOBAL rank); an actor spans ``stride`` consecutive global ranks, so ``r // stride`` is its
+    worker index. Selecting the nominated actors and sorting by data rank inverts the dispatch.
     """
     stride = max(1, device_mesh.world_size // len(outputs))
     actors = {r // stride for r in device_mesh.get_collect_ranks()}
@@ -33,10 +26,8 @@ def tensor_dict(outputs: List[Dict[str, Any]], device_mesh: DeviceMesh) -> Dict[
         return {}
 
     if len(outputs) == 1:
-        # A single output still carries the per-micro-batch list-of-tensors shape the multi-output
-        # path below flattens (pad_and_stack) for keys like ``logps``: one worker forwarding a batch
-        # splits it into micro-batches, so a lone worker's frame must merge the same way, or the
-        # first consumer of that key sees a list where every other deployment shape sees a tensor.
+        # A single output still carries the per-micro-batch list shape the multi-output path
+        # flattens; merge it the same way so consumers see a tensor in every deployment shape.
         single = outputs[0]
         return {key: (pad_and_stack_tensors(value) if isinstance(value, list) and value
                       and isinstance(value[0], torch.Tensor) else value)
@@ -57,13 +48,8 @@ def tensor_dict(outputs: List[Dict[str, Any]], device_mesh: DeviceMesh) -> Dict[
         first_value = values[0]
 
         if isinstance(first_value, (list, torch.Tensor)):
-            # A per-worker value may be a tensor OR a per-micro-batch LIST of tensors (variable-seq
-            # returns, e.g. the megatron R2 RECORD routing / logps): assemble_recorded_routing stacks
-            # a rank's micro-batches when they share a shape and keeps a list otherwise, so the value
-            # KIND is rank-dependent. Flatten both domains into one tensor list before pad_and_stack
-            # (the old tensor-only branch raised 'list object has no attribute ndim' the moment one
-            # rank stacked and another listed). Row order -- data-rank order, then micro-batch order
-            # -- is preserved, which is the per-row consumer contract (RoutingReplay stitching).
+            # A per-worker value may be a tensor OR a per-micro-batch list of tensors; flatten both
+            # into one tensor list before pad_and_stack, preserving data-rank then micro-batch order.
             merged = []
             for v in values:
                 if isinstance(v, list):
@@ -88,10 +74,8 @@ def tensor_dict(outputs: List[Dict[str, Any]], device_mesh: DeviceMesh) -> Dict[
             raise NotImplementedError('Numpy array not supported for now.')
 
         else:
-            # One surviving worker keeps the bare value -- the counterpart of stacking a single
-            # tensor, which adds no batch row either; several keep the per-worker list, the
-            # scalar counterpart of that batch dimension. No key is special-cased: which
-            # quantity a scalar reports, and how a caller folds it, is the caller's business.
+            # One surviving worker keeps the bare value; several keep the per-worker list.
+            # Which quantity a scalar reports and how to fold it is the caller's business.
             result[key] = values[0] if len(values) == 1 else values
 
     return result
@@ -100,14 +84,9 @@ def tensor_dict(outputs: List[Dict[str, Any]], device_mesh: DeviceMesh) -> Dict[
 def dp_flatten(outputs: List[List[Any]], device_mesh: DeviceMesh) -> List[Any]:
     """Collect a ``slice_dp`` call whose per-worker result is a list: dedup by data rank, then flatten.
 
-    Each worker returns the list of results for the data shard it was handed. ``slice_dp`` splits by
-    *data rank*, and within one data rank several workers (TP / PP / ulysses peers) hold the same shard
-    and produce identical outputs, so ``get_collect_ranks()`` nominates a single representative per data
-    rank -- the same dedup ``tensor_dict`` applies to tensors. Keeping only those and flattening in
-    DATA-RANK order yields each input's result exactly once, in the order it was submitted (worker
-    order would permute them whenever data_rank differs from the worker index, e.g. fsdp2dp2). DP and
-    FSDP need no dedup (each of their ranks is its own data rank holding a distinct shard), and this
-    handles them unchanged because ``get_collect_ranks()`` then returns every rank.
+    TP/PP/ulysses peers of one data rank produce identical outputs, so only the representative
+    ``get_collect_ranks()`` nominates is kept, flattened in DATA-RANK order (submission order).
+    DP/FSDP need no dedup and pass through unchanged.
     """
     if not outputs:
         return []

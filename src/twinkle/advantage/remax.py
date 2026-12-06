@@ -62,13 +62,8 @@ class ReMaxAdvantage(Advantage):
             reward_baselines = torch.tensor(reward_baselines, dtype=rewards.dtype, device=rewards.device)
 
         rewards = reduce_rewards(rewards, kwargs.get('reward_weights'))
-        # A row whose every scorer failed is NaN out of the fold and must contribute no training
-        # signal. Zeroing the reward alone does not achieve that: subtracting the baseline would
-        # leave -baseline behind, a fabricated advantage on a row that was never scored. The same
-        # holds on the baseline side -- a baseline whose own scorer failed folds to NaN, and
-        # treating it as a real 0 would credit the row with its entire reward as excess over the
-        # baseline. The mask is taken here because nan_to_num below destroys the only record of
-        # which rows failed, on either side.
+        # Mask NaN rows on either side before nan_to_num destroys the record: an unscored reward or
+        # baseline must yield zero advantage, not -baseline or the full reward.
         unscored = torch.isnan(rewards) | torch.isnan(reward_baselines)
         rewards = torch.nan_to_num(rewards, nan=0.0)
         reward_baselines = torch.nan_to_num(reward_baselines, nan=0.0)

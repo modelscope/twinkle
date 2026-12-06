@@ -19,9 +19,6 @@ class GPGAdvantage(Advantage):
     Formula:
         alpha = batch_size / count_nonzero(scores)
         advantage_i = alpha * (score_i - group_mean_i) / f_norm
-
-    The dynamic ``alpha`` reweights by the fraction of non-zero scores in the batch,
-    effectively upweighting informative samples when many are zero-reward.
     """
 
     _reads_f_norm = True
@@ -57,9 +54,8 @@ class GPGAdvantage(Advantage):
         f_norm = float(kwargs.get('f_norm', 1.0))
 
         rewards = reduce_rewards(rewards, kwargs.get('reward_weights'))
-        # A never-scored row stays NaN through the KL fold and is kept out of the group mean.
-        # Imputing 0 shifts every scored row in the group and leaves the unscored row at
-        # -alpha*mean, a signal with none of its own evidence behind it.
+        # A never-scored row stays NaN through the KL fold and out of the group mean; imputing 0
+        # would shift every scored row and fabricate a signal for the unscored one.
         rewards = apply_kl_in_reward(
             rewards,
             kl_in_reward=kwargs.get('kl_in_reward', False),
@@ -73,9 +69,8 @@ class GPGAdvantage(Advantage):
         K = num_generations
         bsz = rewards.numel()
 
-        # Dynamic alpha: batch_size / count_nonzero(scores), clamped to avoid div-by-zero.
-        # count_nonzero treats NaN as non-zero, so the never-scored rows are folded to 0 for this
-        # count only -- they are not scores, and counting them would inflate alpha for the whole batch.
+        # Dynamic alpha = batch_size / count_nonzero; NaN rows fold to 0 for this count only
+        # (count_nonzero treats NaN as non-zero and would inflate alpha).
         m = torch.count_nonzero(torch.nan_to_num(rewards, nan=0.0))
         alpha = bsz / m.clamp(min=1).to(rewards.dtype)
 

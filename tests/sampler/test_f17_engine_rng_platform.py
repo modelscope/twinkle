@@ -1,10 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""F17 row R-10: the transformers engine saves/restores RNG through the Platform interface.
-
-Kills: R-10 -- torch.cuda.*_rng_state_all hard-coded CUDA, so non-CUDA devices lost resume
-reproducibility. Reverse: put the torch.cuda calls back and the source guard goes red.
-Oracle: CPU RNG round-trip through the Platform API, hand-seeded.
-"""
+"""The transformers engine must save/restore RNG through the Platform interface, not
+hard-coded torch.cuda calls."""
 import pathlib
 
 from twinkle.utils.platforms import Platform
@@ -22,8 +18,7 @@ def test_engine_source_has_no_hardcoded_cuda_rng_calls():
 
 
 def test_platform_rng_is_a_safe_noop_without_an_accelerator():
-    # Without an accelerator get returns None; with one it returns the states. Either way the
-    # engine calls set unconditionally around a seeded generate: restoring what get returned must
-    # not raise.
+    # get returns None without an accelerator; restoring what get returned must not raise
+    # either way, since the engine calls set unconditionally around a seeded generate.
     states = Platform.get_device_rng_state_all()
     Platform.set_device_rng_state_all(states)

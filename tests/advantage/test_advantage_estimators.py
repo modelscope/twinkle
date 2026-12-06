@@ -1,8 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 
-# Advantage estimator tests (plan T2-01..T2-19): the six estimators not covered by
-# test_advantage.py (GPG / OPO / GRPOPassK / ReinforcePlusPlus / ReinforcePPBaseline / ReMax)
-# plus the teacher_signal shaping functions.
 import math
 
 import pytest
@@ -17,7 +14,7 @@ ATOL = 1e-6
 
 
 class TestGPGAdvantage:
-    """T2-01/T2-02/T2-03: the dynamic alpha = N / count_nonzero, f_norm, group centering."""
+    """The dynamic alpha = N / count_nonzero, f_norm, group centering."""
 
     def test_dynamic_alpha_hand_computed(self):
         # rewards [1,0,0,0], K=4: nonzero count=1 -> alpha=4; group mean=0.25.
@@ -44,7 +41,7 @@ class TestGPGAdvantage:
 
 
 class TestOPOAdvantage:
-    """T2-04/T2-05/T2-06: length-weighted group baseline, required kwarg, divisibility."""
+    """Length-weighted group baseline, required kwarg, divisibility."""
 
     def test_length_weighted_baseline_hand_computed(self):
         # lens=[1,3], scores=[2,4] -> baseline=(1*2+3*4)/4=3.5 -> adv=[-1.5, 0.5].
@@ -61,7 +58,7 @@ class TestOPOAdvantage:
 
 
 class TestGRPOPassKAdvantage:
-    """T2-07/T2-08/T2-09: only the best sample is non-zero, std normalization, K>=2 guard."""
+    """Only the best sample is non-zero, std normalization, K>=2 guard."""
 
     def test_only_best_sample_nonzero(self):
         # [1,3,2]: best is 3 at idx 1, gap to second-best (2) is 1.
@@ -86,7 +83,7 @@ class TestGRPOPassKAdvantage:
 
 
 class TestReinforcePlusPlus:
-    """T2-10/T2-11/T2-12: normalizer semantics vs GRPO, the gdpo no-op, and the K=1 branch."""
+    """Normalizer semantics vs GRPO, the gdpo no-op, and the K=1 branch."""
 
     def test_normalizer_differs_from_grpo_at_batch_scale(self):
         rewards = [0.0, 1.0, 10.0, 11.0]
@@ -111,7 +108,7 @@ class TestReinforcePlusPlus:
 
 
 class TestReinforcePPBaseline:
-    """T2-13: the masked_whiten form -- (x - mean) * rsqrt(var_unbiased + 1e-8), hand-computed."""
+    """The masked_whiten form -- (x - mean) * rsqrt(var_unbiased + 1e-8), hand-computed."""
 
     def test_whitening_hand_computed(self):
         # [1,2 | 3,4], K=2 -> centered [-.5,.5,-.5,.5]; mean 0; var_unbiased = 4*.25/3 = 1/3.
@@ -126,7 +123,7 @@ class TestReinforcePPBaseline:
 
 
 class TestReMaxAdvantage:
-    """T2-14/T2-15/T2-16/T2-17: required baselines, subtraction, batch scaling, K ignored."""
+    """Required baselines, subtraction, batch scaling, K ignored."""
 
     def test_missing_baselines_raises(self):
         with pytest.raises(ValueError, match='reward_baselines'):
@@ -149,7 +146,7 @@ class TestReMaxAdvantage:
 
 
 class TestListInputParity:
-    """T2-19: every new estimator accepts plain lists identically to tensors."""
+    """Every new estimator accepts plain lists identically to tensors."""
 
     @pytest.mark.parametrize('estimator,kwargs', [
         (GPGAdvantage, dict(num_generations=2)),
@@ -172,7 +169,7 @@ class TestListInputParity:
 
 
 class TestTeacherSignal:
-    """T2-18: the three OPD-RL/RLSD shaping functions, hand-computed."""
+    """The three OPD-RL/RLSD shaping functions, hand-computed."""
 
     def test_compute_teacher_logratio(self):
         teacher = torch.tensor([[1.0, 2.0, 3.0]])

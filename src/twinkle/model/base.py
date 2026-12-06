@@ -31,14 +31,11 @@ from twinkle.utils.storage import LocalDiskStorage, Storage, WriteLease
 
 
 def warn_cumulative_metric_state_not_restored(optimizer_config, backend: str) -> None:
-    """Name the metric-restore capability gap at a full resume, never silently.
+    """Warn that cumulative metric accumulators are not restored on a full resume.
 
-    Checkpoints persist weights/optimizer/scheduler/scaler/RNG/progress, but the in-memory
-    accumulators of registered metrics (numerator/denominator counters that span steps until
-    ``calculate()`` drains them) are NOT written to disk and NOT reinstalled on resume: a
-    resumed run's cumulative statistics cover only the post-resume window. Per-step metrics
-    are unaffected. Warn whenever a full resume lands on a group that already has metrics
-    registered, so the truncated accumulation is an announced boundary, not a silent reset.
+    Checkpoints persist weights/optimizer/scheduler/scaler/RNG/progress, but registered metrics'
+    in-memory accumulators are not saved: a resumed run's cumulative statistics cover only the
+    post-resume window (per-step metrics are unaffected).
     """
     from twinkle.utils import get_logger
     names = []
@@ -77,10 +74,8 @@ def stage_checkpoint_args(output_dir: str, lease: WriteLease) -> None:
     lease.storage.copy_into_local(os.path.join(output_dir, 'args.json'), os.path.join(lease.path, 'args.json'))
 
 
-#: A checkpoint is resumable when any of these lands (full save: trainer_state.json;
-#: weights-only: the HF-format config an adapter/full save always writes; megatron
-#: resume: the iteration tracker). Remote rotation counts only these and cleans
-#: the marker-less partials a crashed upload leaves behind.
+#: A checkpoint is resumable when any of these markers lands (trainer_state.json, the HF-format
+#: config, the megatron iteration tracker); rotation counts only these and cleans marker-less partials.
 _ROTATION_MARKERS = (
     'trainer_state.json',
     'adapter_config.json',
@@ -153,13 +148,10 @@ def _freeze_then_activate(named_params,
                           freeze_regex: Optional[str] = None,
                           trainable_names=(),
                           trainable_regex: Optional[str] = None) -> None:
-    """Mutate ``requires_grad`` on a list of ``(name, param)`` pairs: freeze_* then trainable_*.
+    """Mutate ``requires_grad`` on ``(name, param)`` pairs: freeze_* then trainable_*.
 
-    The pure core of :meth:`TrainableModel.freeze_parameters`, split out so the ordering / matching
-    rules live in one testable place independent of how a backend gathers its parameters. Mirrors
-    legacy swift's ``freeze_parameters`` + ``activate_parameters`` (cumulative-element-count ratio via
-    bisect, name-prefix ``startswith``, regex ``search``), except an invalid regex raises here rather
-    than being warned-and-skipped -- a bad pattern should fail the run, not silently freeze nothing.
+    Matching: cumulative-element-count ratio via bisect, name-prefix ``startswith``, regex
+    ``search``; an invalid regex raises (a bad pattern must fail the run, not freeze nothing).
     """
     from bisect import bisect_right
 
@@ -200,15 +192,10 @@ def _freeze_then_activate(named_params,
 def _tower_freeze_names(tower_prefixes, freeze_towers):
     """Split multimodal tower roles into (freeze_names, trainable_names) for a full-parameter run.
 
-    The full-parameter counterpart of the LoRA ``all-linear`` narrowing: legacy swift's
-    ``_init_multimodal_full`` folds ``freeze_llm`` / ``freeze_vit`` / ``freeze_aligner`` into
-    ``freeze_parameters`` / ``trainable_parameters``. ``tower_prefixes`` maps each role to its
-    module-name prefixes in the CALLING backend's own parameter-name space (HF on transformers,
-    mcore on megatron); ``freeze_towers`` maps role -> bool. A True flag freezes that tower; the
-    aligner, when NOT frozen, is added to trainable_names so it survives a later broad freeze /
-    ratio (legacy's explicit ``trainable_parameters += aligner``). The generator is always frozen
-    (trained by its own recipe, not text SFT). An empty partition (a plain LLM) yields empty lists,
-    so the knobs are inert exactly as they are on a non-multimodal model.
+    ``tower_prefixes`` maps each role to module-name prefixes in the CALLING backend's name space;
+    ``freeze_towers`` maps role -> bool. A non-frozen aligner is added to trainable_names so it
+    survives a later broad freeze/ratio; the generator is always frozen. An empty partition (a
+    plain LLM) yields empty lists, leaving the knobs inert.
     """
     freeze_names, trainable_names = [], []
     for role in ("language_model", "vision_tower", "aligner"):
@@ -224,20 +211,10 @@ def _tower_freeze_names(tower_prefixes, freeze_towers):
 class ModelLoaderProtocol(Protocol):
     """The construction hooks twinkle's model backends call on a caller-supplied ``model_loader``.
 
-    A backend hands checkpoint construction back to the caller by accepting a ``model_loader``. The
-    transformers backend calls config -> processor -> model, each paired with a ``process_*`` post-hook.
-    Non-source native FSDP ranks use ``build_model_from_config`` instead of loading the checkpoint
-    when memory-efficient initialization is enabled. The megatron backend calls only
-    ``build_config`` / ``process_config``
-    (mcore builds the module itself and the bridge loads the weights). This Protocol names exactly that
-    consumer-defined surface -- and nothing more -- so the seam is type-checked instead of duck-typed
-    ``Any``, and a misspelled hook is caught statically rather than at load time.
-
-    It is a structural contract, deliberately NOT a base class: twinkle never imports the concrete
-    loader and never ``isinstance``-checks it, so the dependency stays one-directional (caller ->
-    twinkle). swift/dev's ``ModelLoader`` -- the family-registry base, which additionally carries
-    ``model_arch`` / ``model_info`` / registration metadata that twinkle does not consume -- satisfies
-    this Protocol structurally without inheriting it.
+    transformers: config -> processor -> model, each paired with a ``process_*`` post-hook
+    (non-source native FSDP ranks use ``build_model_from_config`` instead of checkpoint loading);
+    megatron: only ``build_config`` / ``process_config``. A structural contract, deliberately NOT
+    a base class: twinkle never imports or ``isinstance``-checks the concrete loader.
     """
 
     def prepare(self, model_dir: str, *, trust_remote_code: Optional[bool] = None, revision: Optional[str] = None,
@@ -326,24 +303,12 @@ class TrainableModel(ABC):
     _checkpoint_engine = None
     _async_write_executor: Optional[ThreadPoolExecutor] = None
     _async_write_future: Optional[Future] = None
-    #: write leases whose save returned but whose seal (rotation locally; barrier,
-    #: markers, cleanup, rotation remotely) still waits on every rank's write
-    #: landing -- run at the next join, which every participating rank enters;
-    #: None until an async save runs
+    #: write leases whose save returned but whose seal still waits on every rank's write landing;
+    #: run at the next join, which every participating rank enters. None until an async save runs.
     _pending_write_leases: Optional[list] = None
 
-    # -- async checkpoint persistence (staging/write separation) --------------------
-    #
-    # A save splits into a staging half (collecting state off the training device: gathers, D2H copies,
-    # optimizer/rng/scheduler state_dicts -- everything that touches the model or a process group) and a
-    # write half (serializing staged CPU payloads to disk -- pure file I/O, safe off-thread). Callers
-    # stage synchronously, then hand the write closure to :meth:`submit_async_write`; the checkpoint
-    # bytes are frozen at stage time, so training steps taken while the write is in flight never leak
-    # into the saved artifact.
-    #
-    # One write in flight per instance: a new submission first joins the previous write, so a slow disk
-    # can at most delay the next save, never pile up snapshots. Exceptions raised by the background
-    # write are re-raised to the next join (or :meth:`wait_async_saves`), never swallowed.
+    # -- async checkpoint persistence: stage synchronously (device/collective work), then hand the
+    # write closure to submit_async_write; one write in flight, failures re-raised at the next join.
 
     def _stage(self) -> None:
         """Hook for subclasses needing extra synchronous staging work before a write is submitted."""
@@ -367,10 +332,8 @@ class TrainableModel(ABC):
         return self._async_write_executor
 
     def _join_async_save(self) -> None:
-        # The deferred seal of async saves: the cross-rank exchange (and marker upload behind
-        # it) can only run here, on the main thread -- never in the tail. By now every
-        # lease's files are uploaded (the tail flushed them while training went on), so
-        # the seal is one collective per lease, however long the uploads took.
+        # The deferred seal runs only here on the main thread (cross-rank exchange), never in the
+        # tail; by now every lease's files are uploaded, so the seal is one collective per lease.
         leases, self._pending_write_leases = self._pending_write_leases, None
         future = self._async_write_future
         error = None
@@ -379,9 +342,8 @@ class TrainableModel(ABC):
             try:
                 future.result()
             except BaseException as e:
-                # A failed write must never be sealed: its markers would vouch for files
-                # that never landed. Carried into every seal below, which raises it after
-                # the ranks have exchanged outcomes.
+                # A failed write must never be sealed: its markers would vouch for files that never
+                # landed. Re-raised after the ranks have exchanged outcomes.
                 error = e
         for lease in leases or ():
             # Every lease still reaches its seal: a rank that stopped at the first failure
@@ -503,12 +465,8 @@ class TrainableModel(ABC):
     def remove_metric(self, metric_type: type, *, adapter_name: Optional[str] = None) -> None:
         """Strip metrics that are instances of ``metric_type`` from a group's train/eval statuses.
 
-        Worker-side handle for the decision readout's metric swap: the default optimizer group
-        seeds a token ``Accuracy`` that a scoring head replaces with its own metric. Under Ray the
-        driver proxy has no ``optimizer_group`` (it is built worker-side, like the parameters
-        :meth:`freeze_parameters` reads), so the strip must run on the workers as :meth:`add_metric`
-        does -- ``dispatch='all'`` cleans every rank's group and blocking ensures the next metric
-        read sees the cleaned statuses.
+        Runs worker-side (``dispatch='all'``, blocking): under Ray the driver proxy has no
+        ``optimizer_group``, so the strip must happen on every rank like :meth:`add_metric`.
         """
         name = adapter_name if adapter_name is not None else self._get_default_group()
         optimizer_config = self.optimizer_group[name]
@@ -543,9 +501,7 @@ class TrainableModel(ABC):
         ...
 
     # -- attached readout heads: one lifecycle, backend hooks -----------------------
-    # Multi-LoRA host defaults. A subclass that overrides __init__ wholesale (ms-swift's
-    # sentence-transformer host) keeps these: it reads as a slot-less host whose tenants
-    # bind no head, instead of hitting AttributeError inside the head-slot machinery.
+    # Multi-LoRA host defaults kept even by subclasses overriding __init__ wholesale (slot-less host).
     _default_head_task: Optional[str] = None
     _default_num_labels: Optional[int] = None
     task_head_slots: Optional[Any] = None
@@ -736,15 +692,9 @@ class TrainableModel(ABC):
     def _detach_outputs(outputs):
         """Strip the autograd history off the tensors a call returns to its caller.
 
-        Under a DeepSpeed engine the forward's output tensors carry the engine's backward hook
-        state, which holds the engine and its ProcessGroup; pickling such a tensor for the return
-        trip of a remote call fails on the ProcessGroup. The backward has already run when this is
-        called, so nothing reads the graph afterwards. Containers are walked too: a channel's stats
-        ride the return as ``channel_loss[channel]`` tensors rather than as top-level values, and a
-        per-microbatch payload may be a list.
-
-        A backend that already detaches at its loss-function boundary (Megatron does) needs this
-        only for the entries that boundary misses.
+        DeepSpeed output tensors carry backward-hook state holding the engine's ProcessGroup,
+        which cannot pickle for a remote return; backward has already run. Containers are walked
+        too. Backends that detach at their loss boundary (Megatron) need this only for misses.
         """
         import torch
 
@@ -761,38 +711,27 @@ class TrainableModel(ABC):
     def _not_encoded(inputs):
         """True when ``inputs`` has not been run through the input processor yet.
 
-        A packed batch arrives as list[list[InputFeature]]: PackingDataset yields a
-        list of encoded rows per item and the processor flattens it only later
-        (prepare_inputs), after this probe has run.  Descend to the first leaf
-        dict so the probe reads a packed batch's encoding state instead of
-        asserting on the intermediate list; for a flat dict / list[dict] the
-        loop is a no-op.
+        Descends to the first leaf dict so a packed batch (list[list[InputFeature]], flattened
+        only later in prepare_inputs) is probed correctly; a no-op for flat dict / list[dict].
         """
         while isinstance(inputs, (list, tuple)):
             if not inputs:
                 return False
             inputs = inputs[0]
         assert isinstance(inputs, dict)
-        # A row is encoded once it carries ANY tokenized field, not only a bare `input_ids`. Embedding /
-        # reranker rows are GROUP-shaped: one row holds an anchor plus its candidates under prefixed keys
-        # (`anchor_input_ids`, `positive_input_ids`, `negative0_input_ids`, ...) and the processor splits
-        # it into flat per-sequence rows later (prepare_inputs). A raw Trajectory never carries a
-        # `*input_ids` key (it has `messages` + media), so keying on the suffix distinguishes the two
-        # without a bare-`input_ids`-only probe misreading a group row as raw and re-encoding it.
+        # A row is encoded once it carries ANY *input_ids field: embedding/reranker rows are
+        # GROUP-shaped (prefixed keys); a raw Trajectory never carries one, so the suffix test is safe.
         return not any(
             k in ('input_ids', 'input_embedding') or k.endswith('_input_ids') or k.endswith('_input_embedding')
             for k in inputs)
 
     @staticmethod
     def _rollout_features(inputs, kwargs: Dict[str, Any], *, lift: bool) -> tuple:
-        """Split trajectories handed over by a rollout into model features and the loss's columns.
+        """Split rollout trajectories into model features and the loss's columns.
 
-        A rollout's merged trajectory (it carries ``response_token_ids``) holds its messages, episode
-        facts, the sampler's per-token columns, and the training targets a write-back produced --
-        all next to the features. Only the features go on to the processor; with ``lift`` the
-        trajectory columns fill the kwargs the loss reads (``rollout_logps`` / ``sampling_masks``
-        and the standard training-target names), unless the caller passed the same kwarg -- in
-        which case both sides must agree or the call is rejected. Other inputs pass through.
+        Only features go to the processor; with ``lift``, trajectory columns fill the loss kwargs
+        (``rollout_logps`` / ``sampling_masks`` / training targets) unless the caller passed the
+        same kwarg — then both sides must agree or the call is rejected. Other inputs pass through.
         """
         rows = inputs if isinstance(inputs, list) else [inputs]
         if not rows or not isinstance(rows[0], dict) or 'response_token_ids' not in rows[0]:
@@ -877,13 +816,10 @@ class TrainableModel(ABC):
     def project_response_frame(outputs: Dict[str, Any], *, labels, completion_mask, rows, tokenizer) -> Dict[str, Any]:
         """Project a forward_only public return copy onto per-sample response rows.
 
-        Runs at the public boundary only -- after the processor's gather/unpack and the internal
-        status recording, on the copied return value: the training chain's full-length tensors are
-        untouched. Token-level channels (logps/values/entropies) become per-sample Python numeric
-        lists over the response positions (``labels != -100`` intersected with ``completion_mask``
-        when present); logits/embeddings/routed_experts keep their own frames, declared in
-        ``field_frames``. Each row's derived response ids are cross-checked against the
-        ``response_token_ids`` its input row declared.
+        Runs at the public boundary only, on the copied return value. Token-level channels become
+        per-sample numeric lists over response positions (``labels != -100`` intersected with
+        ``completion_mask`` when present); other fields keep their frames (``field_frames``).
+        Derived response ids are cross-checked against the input row's ``response_token_ids``.
         """
         if labels is None:
             raise ValueError('output_frame="response" requires labels in the forward batch')
@@ -964,29 +900,11 @@ class TrainableModel(ABC):
                        gc_min_free_fraction: float | None = None) -> None:
         """Hand this rank's training memory back so a colocated process can use the device.
 
-        Colocation -- an online-RL rollout engine, or an in-training generative-eval sampler, sharing
-        the trainer's GPU -- cannot fit both at once, so the trainer steps aside between steps and
-        :meth:`reload_to_gpu` brings it back. The device work is the strategy's: only it knows where
-        this backend keeps the parameters (Megatron pools them into flat per-bucket buffers; the
-        transformers backends hold them on the wrapped module), and an offload that moved the wrong
-        object would report success while freeing nothing. The optimizer state travels with them -- it
-        dwarfs the weight bytes, so offloading the weights alone would reclaim almost nothing.
-
-        This is the driver-facing handle over ``strategy.offload_to_cpu(model, optimizer)``; both
-        concrete models carry the ``strategy`` / ``model`` / ``optimizer_group`` / ``_get_default_group``
-        shape it reads. ``offload_model`` and ``offload_optimizer`` select which piece moves; both
-        default on so existing callers still step the whole trainer aside. Passing both false leaves
-        the parameters and optimizer resident and records nothing for :meth:`reload_to_gpu`, but still
-        releases this rank's caching allocator: the colocated sampler is another process and cannot
-        use blocks this process is only reserving. Megatron-FSDP still refuses when a piece is requested,
-        because its parameter storage is not the DDP buckets this path knows how to move.
-
-        ``@remote_function`` is what makes the handle reach the workers: under Ray the model on the
-        driver is a proxy with no ``strategy`` of its own, so an undecorated method would run against
-        that empty stub. ``dispatch='all'`` runs it on every rank (each offloads its own shard) and
-        ``lazy_collect=False`` blocks until they finish -- the colocated sampler is a SEPARATE actor,
-        so Ray's per-actor ordering cannot guarantee the GPU is actually free before the caller wakes
-        the engine and lets it allocate its KV cache.
+        Driver-facing handle over ``strategy.offload_to_cpu(model, optimizer)``; runs on every
+        rank and blocks until finished (the colocated sampler is a separate actor). Optimizer
+        state travels with the weights. ``offload_model`` / ``offload_optimizer`` select which
+        piece moves (both default on); both false still releases the caching allocator.
+        Megatron-FSDP refuses when a piece is requested (its storage is not DDP buckets).
         """
         if not offload_model and not offload_optimizer:
             from twinkle.model.offload import record_offload, release_caching_allocator
@@ -1018,13 +936,10 @@ class TrainableModel(ABC):
     def lend_headroom(self, engine_memory_fraction: float) -> Optional[float]:
         """Headroom for lending this rank's device to a colocated engine, as a fraction of the card.
 
-        Called right after :meth:`offload_to_cpu`: the caching allocator's unused blocks are
-        released (they are free for the borrower, so counting them as used would refuse lends that
-        fit), then the free memory is measured and the engine's reserve -- ``engine_memory_fraction``
-        of the whole card, an engine's ``gpu_memory_utilization`` -- subtracted. A negative value
-        means the engine cannot start here. The answer is the minimum over the model's ranks, so
-        every caller sees the tightest one; ``None`` when the platform reports no free-memory
-        query, i.e. there is no budget to plan with.
+        Called right after :meth:`offload_to_cpu`: releases unused allocator blocks, measures free
+        memory and subtracts the engine's reserve (``engine_memory_fraction``). Negative means the
+        engine cannot start; the answer is the minimum over ranks, ``None`` when the platform has
+        no free-memory query.
         """
         import torch.distributed as dist
 
@@ -1065,32 +980,16 @@ class TrainableModel(ABC):
     ) -> None:
         """Set ``requires_grad`` on this rank's parameters for full-parameter freeze / activate.
 
-        This is the driver-facing handle for a full-parameter run's ``freeze_parameters`` /
-        ``trainable_parameters`` knobs. It runs on every rank (``dispatch='all'``) because under Ray
-        the model on the driver is a proxy with no parameters of its own, and it blocks
-        (``lazy_collect=False``) so the caller's next step -- building the optimizer, which reads
-        ``requires_grad`` to choose its param groups -- cannot run before the freeze has landed on the
-        workers. It must therefore be called BEFORE the optimizer is constructed.
+        Runs on every rank and blocks; must be called BEFORE the optimizer is constructed.
+        Order is load-bearing: freeze first (ratio, name-prefix, regex), then activate
+        (name-prefix, regex), so ``trainable_*`` WINS over ``freeze_*``. Does NOT reset the whole
+        model to trainable first, so loader-level freezes survive.
 
-        The order is legacy's and is load-bearing: freeze first (by ratio, then name-prefix, then
-        regex), then activate (name-prefix, then regex), so ``trainable_*`` WINS over ``freeze_*``.
-
-        ``freeze_towers`` (role -> bool for language_model / vision_tower / aligner) is the
-        full-parameter consumption of ``freeze_llm`` / ``freeze_vit`` / ``freeze_aligner``: the
-        tower prefixes are resolved in THIS backend's own parameter-name space via
-        :meth:`_tower_prefixes` (HF on transformers, mcore on megatron) and folded into the same
-        freeze / trainable name lists, so a user's explicit ``trainable_parameters`` still wins over
-        a tower freeze. None leaves the five-knob behavior unchanged.
-
-        One deliberate divergence from legacy's full branch: it calls ``requires_grad_(True)`` on the
-        whole model first, which would undo a loader's intentional freeze (e.g. the Qwen3-TTS
-        ``speaker_encoder``). This does not reset -- a freshly built model is already all-trainable
-        except what its loader froze, so the common case is identical while loader-level freezes
-        survive.
-
-        ``freeze_ratio`` counts by cumulative element count in ``named_parameters()`` order and is
-        only meaningful when every rank holds the same slice of the model; a pipeline-parallel run
-        (each rank holding different layers) must reject it at the config layer, not here.
+        ``freeze_towers`` (role -> bool) resolves prefixes in THIS backend's name space via
+        :meth:`_tower_prefixes` and folds into the same lists; explicit ``trainable_parameters``
+        still wins. ``freeze_ratio`` counts by cumulative element count and is only meaningful
+        when every rank holds the same slice; pipeline-parallel runs must reject it at the config
+        layer.
         """
         model = self.strategy.unwrap_model(self.model)
         modules = model if isinstance(model, (list, tuple)) else [model]
@@ -1108,7 +1007,7 @@ class TrainableModel(ABC):
             freeze_regex=freeze_regex,
             trainable_names=trainable_names,
             trainable_regex=trainable_regex)
-        # A just-frozen tower must stop building a graph (legacy #10214); backends without the helper skip it.
+        # A just-frozen tower must stop building a graph; backends without the helper skip it.
         patch_frozen_towers = getattr(self, '_patch_frozen_towers', None)
         if patch_frozen_towers is not None:
             for module in modules:
@@ -1117,11 +1016,8 @@ class TrainableModel(ABC):
     def _tower_prefixes(self) -> dict[str, Any]:
         """Multimodal tower role -> module-name prefixes in THIS backend's parameter-name space.
 
-        The base has no partition (an empty mapping), so ``freeze_towers`` is inert on a backend that
-        does not override this. transformers resolves its threaded ``model_arch`` (HF names);
-        megatron resolves the live model chunks' ``visual_cls`` (mcore names). Keeping the resolution
-        backend-side is what lets the caller pass the same ``freeze_towers`` knobs to either backend
-        without duplicating its name-space knowledge.
+        The base has no partition (empty mapping), so ``freeze_towers`` is inert unless overridden;
+        keeping resolution backend-side lets callers pass the same knobs to either backend.
         """
         return {}
 

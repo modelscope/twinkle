@@ -1,21 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""F16(d) / T16-2: a dynamic_sample regeneration must resample with NEW per-member seeds.
-
-U4_report.md T16-2 (gap_20261129): ``group_attempt`` was missing from the seed identity, so when
-the driver regenerated a rejected group (the ``dynamic_sample`` / ``on_group`` seam), the new
-attempt drew the SAME per-sample seeds as the trajectories it had just rejected -- the replacement
-group was identical to the rejected one and the resample budget was wasted.
-
-Oracle (injectivity, a property -- not a recomputation of the crc32 formula): one group of
-``num_generations=4`` regenerated once produces 8 episode records (4 members x 2 attempts) whose
-request seeds are PAIRWISE DISTINCT. The seeds are the ones the REAL ``MultiTurnRollout``
-``_episode_params`` stamps on ``SamplingParams``; the driver fan-out / attempt stamping /
-``on_group`` regeneration are all real product code (only the engine step is the row-prescribed
-fake, as in the sibling ``test_rollout_seed_derivation.py``).
-
-Reverse control: drop ``group_attempt`` from the identity string in ``_derive_seed`` -> the second
-attempt re-draws the first attempt's 4 seeds -> only 4 distinct of 8 -> RED; restore -> GREEN.
-"""
+"""dynamic_sample regeneration must resample with NEW per-member seeds: group_attempt is part
+of the seed identity, so a regenerated group differs from the rejected one."""
 import concurrent.futures as cf
 
 from twinkle.data_format.sampling import SamplingParams

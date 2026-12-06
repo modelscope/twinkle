@@ -1,20 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Patch a HF sequence-classification model to expose PER-TOKEN scores (skip internal pooling).
-
-HF's ``*ForSequenceClassification`` pools hidden states to the last valid token and returns
-``[B, num_labels]``.  This patch captures the score head's per-token output BEFORE pooling and
-surfaces it as ``outputs['logits']`` with shape ``[B, T, num_labels]``, letting the downstream
-processor (``postprocess_tensor_sp``) do packed-aware pooling via ``_pool_last_valid_token``.
-
-Two consumers:
-- ``task='value'`` (PPO critic): needs per-token V(s_t), ``squeeze_single=True`` drops the trailing
-  dim so logits is ``[B, T]``.
-- ``task='seq_cls'``/``'reranker'`` under padding_free: needs ``[B, T, num_labels]`` (3D) so the
-  processor's einsum-based pooling works; ``squeeze_single=False``.
-
-Symmetric with the Megatron backend, where the seq_cls head already emits per-token ``[b, s, 1]``
-and ``task='value'`` simply skips the last-token pick in ``forward_step``.
-"""
 from types import MethodType
 from typing import TYPE_CHECKING
 
@@ -23,10 +7,8 @@ from twinkle.patch import Patch
 if TYPE_CHECKING:
     import torch
 
-#: Submodule names HF uses for the sequence-classification / reward / value head across
-#: architectures. ``score``/``classifier`` cover the AutoModelForSequenceClassification family;
-#: ``v_head``/``value_head`` are the reward-model head names (InternLM2ForRewardModel uses ``v_head``),
-#: which a frozen reward scorer forwards through the same seq_cls path.
+#: Submodule names HF uses for seq_cls / reward / value heads: ``score``/``classifier`` for
+#: AutoModelForSequenceClassification, ``v_head``/``value_head`` for reward models.
 _SCORE_NAMES = ('score', 'classifier', 'v_head', 'value_head')
 
 

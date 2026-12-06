@@ -1,8 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Opt-in task HTTP acceptance. Run with --noconftest on reserved devices.
-
-Set TWINKLE_TEST_TASK_CS=1 and TWINKLE_TEST_TASK_MODEL_DIR to the prepared bases.
-TWINKLE_TEST_BACKEND selects transformers or megatron; run once for each backend.
+"""Run with --noconftest on reserved devices; set TWINKLE_TEST_TASK_CS=1 and
+TWINKLE_TEST_TASK_MODEL_DIR; TWINKLE_TEST_BACKEND selects the backend (run once per backend).
 """
 import json
 import os

@@ -1,19 +1,8 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Offline timeline analysis over :meth:`TimeRecorder.trace_events` output.
+"""Stateless transforms of :meth:`TimeRecorder.trace_events` output; no torch or recorder import.
 
-The recorder emits spans as self-contained event tuples; this module never
-records anything, it only TRANSFORMS that stream: Chrome Trace rendering
-(:func:`chrome_trace`), the span DAG (:func:`span_dag`), the critical lane
-(:func:`critical_lane`) and a one-stop text report (:func:`dag_report`). All
-module-level pure functions over plain data -- the same stateless-helper shape
-as :mod:`stats`, with no torch and no recorder import, so consumers can also
-feed hand-built event lists.
-
-Lane semantics (the unit of "serial time"): a lane is the sequence of ROOT
-spans (parent ``None``) on one thread id, ordered by start. Concurrent lanes
-overlap without edges between them -- there is no cross-lane causality in the
-data, so any such edge would be invented; that boundary is stated honestly in
-the report instead of being papered over.
+A lane is the sequence of ROOT spans (parent ``None``) on one thread id, ordered by start.
+Concurrent lanes carry no cross-lane edges: the data has no cross-lane causality.
 """
 
 from __future__ import annotations
@@ -53,10 +42,8 @@ def _nodes(events: Iterable[Event]) -> Dict[int, Dict[str, Any]]:
 def _subtree_self(nodes: Dict[int, Dict[str, Any]]) -> Dict[int, int]:
     """Self-time summed over each node's whole nesting subtree.
 
-    ``sid`` is allocated at span construction, so a parent's sid is always
-    smaller than its children's. Folding in DESCENDING sid order therefore
-    reaches every node only after all of its descendants have folded into it,
-    which makes this a single pass over ``sorted`` sids instead of a tree walk.
+    Folding in DESCENDING sid order works because a parent's sid is always smaller than its
+    children's (construction order), so one sorted pass replaces a tree walk.
     """
     acc = {sid: node['self_ns'] for sid, node in nodes.items()}
     for sid in sorted(acc, reverse=True):
@@ -80,9 +67,8 @@ def _lanes(nodes: Dict[int, Dict[str, Any]]) -> Dict[int, List[Dict[str, Any]]]:
 def _lane_chain_ns(lane: List[Dict[str, Any]], subtree: Dict[int, int]) -> int:
     """A lane's serial cost: Σ station subtree-self plus Σ positive gaps.
 
-    Negative gaps (overlapping root spans on one thread, e.g. interleaved
-    coroutines) contribute zero -- the overlapped wall second must not be
-    counted twice in a serial chain.
+    Negative gaps (overlapping root spans on one thread) contribute zero so overlapped wall
+    is not counted twice in a serial chain.
     """
     stations = sum(subtree[station['sid']] for station in lane)
     gaps = sum(max(0, nxt['start_ns'] - prev['end_ns']) for prev, nxt in zip(lane, lane[1:]))
@@ -105,11 +91,8 @@ def _fmt_pct(ns: int, wall_ns: int) -> str:
 def chrome_trace(events: Iterable[Event], *, pid: int = 0) -> List[Dict[str, Any]]:
     """Convert the event stream to Chrome Trace Event Format dicts (µs units).
 
-    One complete event (``ph='X'``) per span, timestamped in microseconds; wrap
-    the list as ``{'traceEvents': [...]}`` (or load the JSON file directly) to
-    render in chrome://tracing or Perfetto. Nesting is implicit in ``ts``/``dur``
-    overlap, so no parent field is emitted; ``sid`` rides along in ``args`` to
-    correlate a trace row with the DAG nodes from :func:`span_dag`.
+    One complete event (``ph='X'``) per span; wrap as ``{'traceEvents': [...]}`` for chrome://tracing
+    or Perfetto. ``sid`` rides in ``args`` to correlate with :func:`span_dag` nodes.
     """
     return [
         {
@@ -128,10 +111,8 @@ def chrome_trace(events: Iterable[Event], *, pid: int = 0) -> List[Dict[str, Any
 def span_dag(events: Iterable[Event]) -> Tuple[Dict[int, Dict[str, Any]], List[Tuple[int, int, str]]]:
     """The span DAG: ``nodes`` (``sid -> node``) and ``edges`` (from, to, kind).
 
-    Two edge kinds exist: ``'nest'`` (parent -> child, from the recorded
-    ``parent_sid``) and ``'seq'`` (same-lane root spans in start order, i.e. "B
-    could only start after A finished"). Overlap between DIFFERENT lanes carries
-    no edge -- see the module docstring for that boundary.
+    Edge kinds: ``'nest'`` (parent -> child) and ``'seq'`` (same-lane root spans in start order).
+    Overlap between different lanes carries no edge (no cross-lane causality in the data).
     """
     nodes = _nodes(events)
     return nodes, _edges(nodes, _lanes(nodes))
@@ -150,13 +131,10 @@ def _edges(nodes: Dict[int, Dict[str, Any]], lanes: Dict[int, List[Dict[str, Any
 
 
 def critical_lane(events: Iterable[Event]) -> List[Dict[str, Any]]:
-    """The longest serial chain: the lane with maximal ``Σ subtree-self + Σ gaps``.
+    """The longest serial chain: the lane with maximal ``Σ subtree-self + Σ gaps``; ``[]`` if empty.
 
-    Each station is one root span; its cost is the subtree Σself of the nesting
-    tree below it, and gaps between stations are part of the chain (waiting is
-    time too). This is the longest lane, not a proven critical path --
-    concurrent lanes overlap without causal edges, so a truly concurrent
-    bottleneck may hide in a shorter lane. Returns ``[]`` for an empty stream.
+    This is the longest lane, not a proven critical path: concurrent lanes have no causal edges,
+    so a truly concurrent bottleneck may hide in a shorter lane.
     """
     nodes = _nodes(events)
     if not nodes:
@@ -217,13 +195,8 @@ def _gap_line(gap_ns: int) -> str:
 
 
 def dag_report(events: Iterable[Event]) -> str:
-    """One-stop text report: lanes, gaps, self-shares, bottlenecks, mermaid DAG.
-
-    Sections: per-lane serial sequences (each station's subtree self-time and
-    share of the window wall, with the gap to the previous station attributed as
-    "empty time between A and B"), the critical lane highlighted, bottleneck
-    conclusions (largest single self-time span, largest inter-station gap), and
-    the mermaid rendering of :func:`span_dag`.
+    """One-stop text report: per-lane serial sequences with gaps and self-shares, the critical lane,
+    bottleneck conclusions, and the mermaid rendering of :func:`span_dag`.
     """
     events = list(events)
     nodes = _nodes(events)

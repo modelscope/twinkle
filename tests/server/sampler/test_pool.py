@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Pool decisions against a controllable driver, without Ray or GPU side effects."""
 import asyncio
 import json
 from functools import partial
@@ -611,14 +610,8 @@ async def test_partial_control_broadcast_fences_all_participants(fault):
 @pytest.mark.asyncio
 @pytest.mark.parametrize('fault_at,expect_fence', [(1, False), (2, True)])
 async def test_user_error_rejection_fences_only_after_partial_apply(fault_at, expect_fence):
-    """A 4xx Decision_Boundary-left rejection leaves replica state unchanged (RequestRejectedError).
-
-    When the FIRST replica rejects, nothing was applied anywhere and the pool is still
-    homogeneous -- the healthy replicas must NOT be fenced (they keep serving). When a LATER
-    replica rejects after an earlier one already applied, pool state diverged and fencing is
-    still required. Regression gate for the gateway-hang root cause: a pinned-template
-    set_template 400 used to fence the whole pool on every OpenAI chat.
-    """
+    """A 4xx rejection (RequestRejectedError) before any replica applied keeps healthy
+    replicas serving; a rejection after partial apply must fence the diverged pool."""
     pool, driver, _ = setup()
     driver.finish.set()
     await pool.initialize()
@@ -643,8 +636,7 @@ async def test_user_error_rejection_fences_only_after_partial_apply(fault_at, ex
             assert not driver.stopped
             assert len(pool._ready_instances()) == 2
             assert not pool._actions  # a rejection commits nothing
-            # The healthy pool must keep serving immediately after the rejection
-            # (the gateway-hang defect fenced it into an engine restart instead).
+            # The healthy pool must keep serving immediately after the rejection.
             driver.invoke = invoke
             reply = await pool.request(request())
             assert reply['status'] == 200

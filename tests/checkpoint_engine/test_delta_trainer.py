@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Trainer side: diff, placement and gather primitives, plus the FSDP2 delta backend and its lifecycle."""
 from __future__ import annotations
 
 import asyncio
@@ -107,10 +106,7 @@ def test_gather_slot_entries_sub_rounds_world1():
 
 
 def test_prime_then_hf_delta_export_roundtrip():
-    """The backend-side default delta strategy: prime_delta_snapshots pins the
-    shards; a later pass through hf_delta_export yields a final-HF-coordinate
-    entry with exactly the changed elements and refreshes the snapshot (a
-    second delta pass yields a zero-count entry)."""
+    """prime_delta_snapshots pins the shards; hf_delta_export yields exactly the changed elements and refreshes the snapshot (a second pass yields zero counts)."""
     from twinkle.checkpoint_engine.delta.trainer.spec import ShardSpec
     from twinkle.checkpoint_engine.delta.trainer.export import _hf_entry_identity, hf_delta_export, prime_delta_snapshots
 
@@ -140,8 +136,7 @@ def test_prime_then_hf_delta_export_roundtrip():
 
 
 def test_hf_delta_export_requires_seed():
-    """A delta export without a prior prime must fail loud, not diff against
-    garbage."""
+    """A delta export without a prior prime must fail loud, not diff against garbage."""
     import pytest
 
     from twinkle.checkpoint_engine.delta.trainer.spec import ShardSpec

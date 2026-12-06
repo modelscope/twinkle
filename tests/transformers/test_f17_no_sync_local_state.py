@@ -1,13 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""F17 rows 12-S-3 (_no_sync_context descends to the FSDP root) and 10-F-1 (local state dict views).
-
-Kills: 12-S-3 -- the gate required the TOP object to be an FSDPModule; a PeftModel top fell to
-nullcontext and every micro-batch reduce-scattered. Reverse: restore the top-level-only gate and
-the wrapper / PeftModel cases go red.
-Kills: 10-F-1 -- the EMA receiver needs LIVE local shards named chunk{i}.<param>; a gathered copy
-or an HF-renamed dict breaks the blend. Reverse: return detached copies and the live-view
-assertion goes red.
-"""
+"""_no_sync must descend through non-FSDP wrappers to the FSDP root; local state dicts
+must stay LIVE views named chunk{i}.<param> for the EMA blend."""
 import os
 from types import SimpleNamespace as NS
 

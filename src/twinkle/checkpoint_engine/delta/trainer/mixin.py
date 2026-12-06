@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Trainer-side Ray lifecycle for the delta checkpoint engine (NCCL on GPU, HCCL on NPU)."""
 from __future__ import annotations
 
 import asyncio
@@ -88,9 +87,8 @@ class DeltaTrainerMixin:
         result = {'send_seconds': perf_counter() - started, 'checkpoint_engine': metrics}
         take_flushes = getattr(self._delta_engine, 'take_flushes', None)
         if take_flushes is not None:
-            # Collect transport: hand the gathered flush stream back for the manager to forward
-            # to the sampler actor (only rank 0's engine collects; the other ranks' take is
-            # empty, and the manager reads rank 0's return).
+            # Collect transport: return the gathered flush stream for the manager to forward; only
+            # rank 0's engine collects, and the manager reads rank 0's return.
             result['flushes'] = take_flushes()
         return result
 

@@ -1,9 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Sampler deployment package.
-
-``build_sampler_app`` is exposed lazily via ``__getattr__`` so importing the
-package doesn't eagerly pull in ``app.py`` and its transitive dependencies.
-"""
+"""``build_sampler_app`` is exposed lazily via ``__getattr__`` to avoid eagerly importing ``app.py``."""
 from __future__ import annotations
 
 __all__ = ['build_sampler_app']

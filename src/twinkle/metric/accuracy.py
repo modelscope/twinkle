@@ -11,10 +11,9 @@ class Accuracy(Metric):
     Args:
         device_mesh: The device mesh
         process_group: The process group to collect data from
-        strategy: 'token' scores every trainable position independently; 'seq' scores a row once and
-            counts it correct only when EVERY trainable token in it is correct (mirrors legacy
-            swift/metrics/acc.py compute_acc). Both need materialized logits, so neither fires on a
-            fused-linear-CE forward (the loss receives hidden states instead of logits).
+        strategy: 'token' scores every trainable position independently; 'seq' counts a row correct
+            only when EVERY trainable token in it is correct. Both need materialized logits, so
+            neither fires on a fused-linear-CE forward (hidden states instead of logits).
     """
 
     def __init__(self, device_mesh, process_group, strategy: str = 'token', **kwargs):
@@ -30,9 +29,8 @@ class Accuracy(Metric):
         labels = inputs.get('labels')
         logits = outputs.get('logits')
         if labels is None or logits is None or outputs.get('lm_head') is not None:
-            # Pairwise objectives (a reward model ranks chosen against rejected) and pooled heads
-            # carry no per-token labels, so there is no token accuracy to accumulate. A fused-linear-CE
-            # forward also lands here: it never materializes the full logits, so there is nothing to argmax.
+            # Pairwise objectives / pooled heads carry no per-token labels, and a fused-linear-CE
+            # forward never materializes logits, so there is no token accuracy to accumulate.
             return
         if labels.dim() and labels.dtype.is_floating_point:
             # Float labels are regression / value targets, not token ids: the value task's readout

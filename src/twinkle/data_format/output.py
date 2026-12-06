@@ -11,9 +11,8 @@ else:
 
 OutputType = Union[np.ndarray, 'torch.Tensor', List[Any], float]
 
-# Per-field frame declarations for a response-framed ModelOutput: 'response' fields are
-# per-sample Python numeric lists aligned with response_token_ids; 'sequence' fields keep
-# full-input tensors; 'row' fields keep per-sample task outputs (pooling/decision/seq_cls).
+# Per-field frame declarations: 'response' fields are per-sample lists aligned with
+# response_token_ids; 'sequence' fields keep full-input tensors; 'row' fields keep task outputs.
 FIELD_FRAMES = ('response', 'sequence', 'row')
 MODEL_OUTPUT_META_FIELDS = frozenset({
     'field_frames', 'episode_ids', 'response_token_ids', 'tokenizer_fingerprint',

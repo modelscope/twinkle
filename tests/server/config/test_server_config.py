@@ -1,12 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Property + unit tests for the typed ``ServerConfig``.
-
-Properties covered:
-- Valid configuration yields a fully validated instance
-- Any constraint violation is rejected with the offending field named
-- Configuration round-trip fidelity
-- Legacy / unknown field names are rejected
-"""
+"""Property + unit tests for the typed ServerConfig."""
 from __future__ import annotations
 
 import re
@@ -97,9 +90,7 @@ def test_bad_backend_names_field(bad_backend: str) -> None:
 @settings(max_examples=100)
 @given(bad_max_input_tokens=st.integers(max_value=0, min_value=-1000))
 def test_nested_field_constraint_violation_named(bad_max_input_tokens: int) -> None:
-    """Nested-section constraints (here ``task_queue.max_input_tokens``) are
-    enforced together with cross-field ones and the offending path is
-    visible in the error."""
+    """Nested-section constraints are enforced and the offending path is visible in the error."""
     with pytest.raises(ValidationError) as exc:
         ServerConfig.model_validate({'task_queue': {'max_input_tokens': bad_max_input_tokens}})
     errors = exc.value.errors()
@@ -292,8 +283,7 @@ def test_processor_rejects_config_that_allows_other_replica_counts(options) -> N
 
 
 def test_processor_queue_config_is_rejected() -> None:
-    # A processor deployment has no task queue; queue_config was silently ignored
-    # before and now fails validation (F013 / P009) naming the offending field.
+    # A processor deployment has no task queue; queue_config must fail validation naming the field.
     ApplicationSpec.model_validate({
         'name': 'processor',
         'import_path': 'processor',

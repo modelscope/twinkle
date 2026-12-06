@@ -10,11 +10,8 @@ from twinkle.template import Template
 
 def datum_to_input_feature(datum: types.Datum | list[types.Datum],
                            template: Template) -> InputFeature | list[InputFeature]:
-    """Convert a Datum to a dictionary of input features for model inference.
-
-    Supports multimodal inputs (images) via ImageChunk and ImageAssetPointerChunk,
-    and can restore preprocessed multimodal tensors packed in ``loss_fn_inputs``
-    (e.g. ``pixel_values``, ``image_grid_thw``) for Tinker-Twinkle bridge.
+    """Convert a Datum (or list) to input features for model inference; supports multimodal
+    chunks and restores preprocessed multimodal tensors packed in ``loss_fn_inputs``.
     """
     if isinstance(datum, list):
         return [datum_to_input_feature(d, template) for d in datum]
@@ -41,10 +38,8 @@ def datum_to_input_feature(datum: types.Datum | list[types.Datum],
         weights = (labels != 0).astype(np.float32)
         datum.loss_fn_inputs['weights'] = types.TensorData.from_numpy(weights)
 
-    # 3. Restore multimodal features packed in loss_fn_inputs (if any)
-    #    For multimodal models, the client may send preprocessed image tensors
-    #    such as ``pixel_values`` and ``image_grid_thw`` via loss_fn_inputs to
-    #    avoid re-running image preprocessing on the server.
+    # 3. Restore preprocessed multimodal tensors (pixel_values, image_grid_thw) packed in
+    #    loss_fn_inputs, so the server does not re-run image preprocessing.
     if 'pixel_values' in datum.loss_fn_inputs:
         input_feature['pixel_values'] = datum.loss_fn_inputs['pixel_values'].to_numpy()
     if 'image_grid_thw' in datum.loss_fn_inputs:

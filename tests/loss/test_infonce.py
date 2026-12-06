@@ -1,14 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""End-to-end tests for the embedding / contrastive loss family (``infonce.py``).
-
-Every case drives the real loss ``__call__`` on real embedding tensors and, where
-the objective is differentiable, runs ``backward()`` to assert the gradient actually
-reaches the embeddings. No stubs, no GPU, no distributed: ``InfonceLoss._gather_across_dp``
-early-returns when the process group is uninitialised, so the whole family runs on CPU.
-
-Covered classes: ``EmbeddingLoss`` (MRL aggregation base), ``InfonceLoss``,
-``CosineSimilarityLoss``, ``ContrastiveLoss``, ``OnlineContrastiveLoss``.
-"""
 import numpy as np
 import pytest
 import torch
@@ -337,13 +327,8 @@ class TestContrastiveLoss:
 class TestOnlineContrastiveLoss:
 
     def test_mixed_hard_pairs_run_and_backprop(self):
-        """Overlapping positive/negative distances keep hard pairs active -> nonzero gradient.
-
-        Only *hard* pairs contribute: positives farther than the closest negative, and
-        negatives closer than the farthest positive. We therefore build a far positive
-        (orthogonal, cosine distance 1.0) and a near negative (near-identical, distance
-        ~0) so both selections are non-empty and the objective is genuinely exercised.
-        """
+        """Only hard pairs contribute: positives farther than the closest negative and
+        negatives closer than the farthest positive must both be non-empty here."""
 
         def basis(i):
             e = torch.zeros(8)
@@ -409,7 +394,7 @@ class TestOnlineContrastiveLoss:
             OnlineContrastiveLoss(distance_metric='nonsense')
 
 
-# ── InfoNCE hard-negative upsampling (#336) ──────────────────────
+# ── InfoNCE hard-negative upsampling ─────────────────────────────
 
 
 def test_hard_negative_upsampling_never_picks_anchor_or_positive():

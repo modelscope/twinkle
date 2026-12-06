@@ -1,30 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Tests for the Qwen3.5-family template registration and encode consistency.
-
-Two layers:
-
-  - ``TestModelTemplateMapping`` is a pure unit test over
-    ``MODEL_TEMPLATE_MAPPING``; no model files needed, always runs.
-  - ``TestEncodeMatchesApplyChatTemplate`` asserts that
-    ``Template.encode()`` reproduces ``processor.apply_chat_template()``
-    byte-for-byte. It is parametrized over whichever Qwen3.5-family models
-    are present locally (Qwen3.5 / Qwen3.6 / Qwen3.8 all report
-    ``model_type: qwen3_5*``), and skips when none are available.
-
-Why the consistency layer matters: ``encode`` routes through
-``apply_chat_template`` but first applies ``_to_standard_reasoning_content``
-(inline ``<think>`` -> ``reasoning_content`` field) and the Qwen3 template
-patches. Any of those can silently desynchronize the rendered text from the
-token stream, which breaks multi-turn rollout bridge alignment. Qwen3.8 makes
-this concrete: it dropped the template's inline ``</think>`` parsing and
-flipped the ``preserve_thinking`` default to true, so feeding raw inline
-thinking straight to ``apply_chat_template`` yields a doubly-nested
-``<think>`` block. ``test_inline_thinking_is_normalized_not_double_wrapped``
-pins down that twinkle's normalization prevents exactly that.
-
-Point the tests at specific checkouts with
-``TWINKLE_TEST_QWEN35_MODEL_DIRS=/path/a:/path/b``.
-"""
+"""Point the tests at specific checkouts with ``TWINKLE_TEST_QWEN35_MODEL_DIRS=/path/a:/path/b``."""
 import json
 import os
 import pytest
@@ -42,9 +17,7 @@ twinkle.initialize(mode='local')
 
 _QWEN3_5_TEMPLATE = 'Qwen3_5Template'
 
-# ---------------------------------------------------------------------------
 # Part A: model name -> template mapping (no model files required)
-# ---------------------------------------------------------------------------
 
 
 class TestModelTemplateMapping:
@@ -85,17 +58,11 @@ class TestModelTemplateMapping:
         assert get_template_for_model(model_name) == 'DeepseekV4Template'
 
     def test_qwen3_8_is_registered(self):
-        """Regression guard: Qwen3.8 must not silently fall back to Template.
-
-        Without the mapping entry the default template renders a different
-        prompt, which is a near-invisible training bug.
-        """
+        """Qwen3.8 must not silently fall back to the default Template."""
         assert get_template_for_model('Qwen3.8-27B-0811') != DEFAULT_TEMPLATE
 
 
-# ---------------------------------------------------------------------------
 # Local model discovery
-# ---------------------------------------------------------------------------
 
 
 def _config_dir(root: Path) -> Path:
@@ -129,11 +96,8 @@ def _is_usable(cfg_dir: Path) -> bool:
 
 
 def _cache_roots() -> List[Path]:
-    """Candidate ModelScope cache roots, covering both on-disk layouts.
-
-    ``MODELSCOPE_CACHE`` may or may not already include the ``hub`` segment,
-    and models live under ``<root>/models``, so probe each combination.
-    """
+    """Candidate ModelScope cache roots: ``MODELSCOPE_CACHE`` may or may not include the
+    ``hub`` segment, and models live under ``<root>/models``, so probe each combination."""
     bases = []
     env_cache = os.getenv('MODELSCOPE_CACHE')
     if env_cache:
@@ -150,9 +114,8 @@ def _cache_roots() -> List[Path]:
     return roots
 
 
-# Official releases only: finetuned derivatives share the base template and
-# would just slow the suite down. The 3.8 preview carries a date suffix, so
-# match on the family prefix rather than pinning exact names.
+# Official releases only, matched by family prefix: finetuned derivatives share the base
+# template, and preview releases carry date suffixes.
 _OFFICIAL_DIR = re.compile(r'^(Qwen|QM-preview)--Qwen3\.[568](-|$)')
 
 
@@ -193,23 +156,14 @@ def template(request):
 
 
 def _skip_without_chat_template(template) -> None:
-    """Skip a model whose processor carries no chat template.
-
-    A Base release ships no conversational format, so ``Template.encode`` reaches
-    ``apply_chat_template`` and raises instead of returning ids. There is then no reference to match
-    and nothing to assert about alignment either, so the model is skipped rather than filtered out of
-    discovery -- the parts of this file that do not encode messages still cover it. The processor is
-    the object ``Template._apply_chat_template`` calls, so it is the only one whose template matters:
-    a tokenizer can carry one while the processor does not.
-    """
+    """Skip Base releases with no processor chat template: encode() has no reference to
+    match. Only the processor's template matters; a tokenizer can carry one without it."""
     if getattr(template.processor, 'chat_template', None) is None:
         pytest.skip('this release carries no chat template (a Base checkpoint), so encode() '
                     'has no reference to match against')
 
 
-# ---------------------------------------------------------------------------
 # Part B: encode() must reproduce apply_chat_template() byte-for-byte
-# ---------------------------------------------------------------------------
 
 _PLAIN_CASES = {
     'single_turn': [
@@ -307,15 +261,9 @@ class TestEncodeMatchesApplyChatTemplate:
 
     @staticmethod
     def _reference_text(template, messages, tools=None, add_generation_prompt=False) -> str:
-        """Mirror the kwargs ``Template._apply_chat_template`` passes through.
-
-        Since 8314e88d ``enable_thinking`` is only forwarded when the caller set it
-        explicitly (``_explicit_enable_thinking``); otherwise the checkpoint's own
-        chat-template default applies, so the reference must not force the class default.
-        ``_encode_one`` also defaults ``preserve_thinking`` to the labelled intent
-        (True for training encodes, False for generation-prompt encodes), which keeps
-        history think blocks in the rendered training text.
-        """
+        """Mirror the kwargs ``Template._apply_chat_template`` passes: ``enable_thinking``
+        only when explicitly set, and ``preserve_thinking`` defaulting to the labelled
+        intent (True for training encodes, False for generation-prompt encodes)."""
         kwargs = {}
         if template._explicit_enable_thinking:
             kwargs['enable_thinking'] = template.enable_thinking
@@ -359,13 +307,8 @@ class TestEncodeMatchesApplyChatTemplate:
         assert got == expected
 
     def test_inline_thinking_is_normalized_not_double_wrapped(self, template):
-        """Inline ``<think>`` must be hoisted into ``reasoning_content``.
-
-        On Qwen3.8 the template no longer parses inline ``</think>`` itself, so
-        passing raw inline thinking to ``apply_chat_template`` produces a
-        doubly-nested ``<think>`` block. ``encode`` must instead match the
-        explicitly-normalized message list.
-        """
+        """Inline thinking must be hoisted into ``reasoning_content``; passing raw inline
+        thinking to a template that no longer parses it would double-wrap the think block."""
         inline = [
             {
                 'role': 'user',
@@ -401,7 +344,7 @@ class TestEncodeMatchesApplyChatTemplate:
         trajectory = Trajectory(messages=[Message(**m) for m in _PLAIN_CASES['single_turn']])
         encoded = template.encode(trajectory)
         assert len(encoded['labels']) == len(encoded['input_ids'])
-        # 8314e88d normalize_token_fields: encode returns plain lists, not ndarrays.
+        # encode returns plain lists, not ndarrays.
         labels = np.asarray(encoded['labels'])
         assert (labels == -100).sum() > 0
         assert (labels != -100).sum() > 0

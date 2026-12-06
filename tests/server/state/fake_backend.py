@@ -1,12 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""In-process ``StateBackend`` test double.
-
-Both shipped backends need infrastructure -- ``memory`` starts a detached Ray actor,
-``redis`` needs a server -- so state-logic tests that only care about
-``FutureManager`` / manager semantics use this dict-backed fake instead. Running on
-a single event loop, ``set_nx`` / ``update_atomic`` are atomic simply by not
-awaiting between read and write, mirroring the real backends' guarantee.
-"""
+"""Dict-backed StateBackend test double; set_nx/update_atomic are atomic by never awaiting between read and write."""
 from __future__ import annotations
 
 import time

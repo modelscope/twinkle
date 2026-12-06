@@ -1,10 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""State-hygiene tests for FutureManager cleanup and the do-not-regress guard.
-
-Both shipped backends need infrastructure (``memory`` starts a detached Ray actor,
-``redis`` needs a server),
-so these pure ``FutureManager`` semantics run against the dict-backed fake below.
-"""
 from __future__ import annotations
 
 import asyncio
@@ -141,11 +135,8 @@ async def test_replica_id_and_deadline_set_at_creation_not_overwritten(manager):
 
 @pytest.mark.asyncio
 async def test_stored_timestamps_align_with_wall_clock_regardless_of_host_tz(manager):
-    """Writer (_now_iso), reader (_parse_timestamp) and time.time() must agree.
-
-    A record written now must parse to within a second of time.time() on any host,
-    not skewed by the host's UTC offset (the former naive-local / read-as-UTC bug).
-    """
+    """Writer (_now_iso), reader (_parse_timestamp) and time.time() must agree within
+    a second on any host, regardless of the host's UTC offset."""
     before = time.time()
     await _store(manager, 'r8', 'running', replica_id='replica-A')
     after = time.time()

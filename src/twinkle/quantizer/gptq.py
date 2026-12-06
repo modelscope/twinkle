@@ -17,12 +17,9 @@ def _deep_getattr(obj, attr: str):
 
 
 class GptqQuantizer(CalibrationQuantizer):
-    """GPTQ via optimum's ``GPTQQuantizer``.
+    """GPTQ via optimum's ``GPTQQuantizer`` (takes a plain transformers model).
 
-    Unlike AWQ this takes a plain transformers model. The quantizer object itself owns the writer
-    (it has to persist the packing metadata), so it is kept on ``self.gptq_quantizer`` after
-    ``quantize`` and reused by ``save``.
-
+    The quantizer owns the writer (packing metadata), kept on ``self.gptq_quantizer`` for ``save``.
     Set ``v2=True`` for the gptq_v2 checkpoint format.
     """
 
@@ -62,11 +59,8 @@ class GptqQuantizer(CalibrationQuantizer):
 
     @staticmethod
     def get_block_name_to_quantize(model, language_model_prefix: Optional[str] = None) -> Optional[str]:
-        """Locate the transformer-block ModuleList GPTQ should walk.
-
-        Picks the longest ModuleList/Sequential of at least 10 entries, skipping MoE expert lists
-        (whose element class name contains 'mlp') so the blocks -- not the experts -- are found.
-        ``language_model_prefix`` scopes the search into the LLM of a multimodal model.
+        """Locate the transformer-block ModuleList GPTQ should walk: the longest ModuleList/Sequential
+        of >=10 entries, skipping MoE expert lists. ``language_model_prefix`` scopes into a VLM's LLM.
         """
         import torch.nn as nn
 
@@ -94,11 +88,8 @@ class GptqQuantizer(CalibrationQuantizer):
         return None, None
 
     def _should_not_quantize(self, name: str) -> bool:
-        """True when ``name`` matches a ``modules_to_not_convert`` entry.
-
-        Substring match, mirroring how the AWQ path consumes the same list; optimum's GPTQQuantizer
-        has no such parameter of its own, so entries like 'mlp.shared_expert_gate' must be filtered
-        out of the names handed to it here.
+        """True when ``name`` matches a ``modules_to_not_convert`` entry (substring match, as in AWQ;
+        optimum's GPTQQuantizer has no such parameter, so filter the names here).
         """
         return any(module in name for module in (self.modules_to_not_convert or ()))
 
@@ -143,11 +134,8 @@ class GptqQuantizer(CalibrationQuantizer):
 
     @contextmanager
     def _patch_calib_dataset(self):
-        """Feed our own samples to optimum.
-
-        optimum's ``get_dataset`` only knows a handful of built-in dataset names, and its
-        ``prepare_dataset`` re-batches with its own collator. Both are replaced so the caller's
-        already-encoded samples are used verbatim.
+        """Feed our own samples to optimum: replace its ``get_dataset``/``prepare_dataset`` so the
+        caller's already-encoded samples are used verbatim.
         """
         from optimum.gptq import quantizer
 
@@ -167,9 +155,8 @@ class GptqQuantizer(CalibrationQuantizer):
     def _patch_block_output(model, block_name_to_quantize):
         """Force decoder blocks to return a tuple on transformers>=4.54.
 
-        Those versions let a block return a bare Tensor, while optimum's GPTQ loop still indexes
-        ``output[0]`` -- which would silently take the first ROW of the hidden states. The hook
-        re-wraps any non-tuple output.
+        Those versions allow a bare Tensor return while optimum's loop indexes ``output[0]``,
+        which would silently take the first ROW of the hidden states.
         """
         import transformers
         from packaging import version
@@ -196,10 +183,9 @@ class GptqQuantizer(CalibrationQuantizer):
     def _build_optimum_quantizer(self, block_name_to_quantize, modules_in_block_to_quantize):
         """Construct optimum's GPTQQuantizer across its two incompatible signatures.
 
-        optimum renamed ``checkpoint_format`` to ``format`` and dropped ``serialization_keys``.
-        Both spellings are probed by inspection rather than by version number, because the rename
-        is not tied to a clean release boundary. Passing the wrong one would be swallowed by
-        ``**kwargs`` and silently produce a checkpoint in the default format.
+        ``checkpoint_format`` vs ``format`` is probed by inspection (the rename has no clean
+        release boundary); the wrong spelling would be swallowed by **kwargs and silently
+        produce a checkpoint in the default format.
         """
         import inspect
 
@@ -223,9 +209,8 @@ class GptqQuantizer(CalibrationQuantizer):
             raise RuntimeError('Cannot tell optimum which GPTQ checkpoint format to write: neither '
                                '`checkpoint_format` nor `format` is accepted by this optimum version.')
         gptq_quantizer = GPTQQuantizer(**kwargs)
-        # block_name_to_quantize must land in the saved config: the loader needs it to find the
-        # blocks again, and older optimum does not serialize it by default. Newer versions dropped
-        # serialization_keys and persist it themselves.
+        # block_name_to_quantize must land in the saved config (the loader needs it); older
+        # optimum does not serialize it by default, newer versions persist it themselves.
         if hasattr(gptq_quantizer, 'serialization_keys'):
             gptq_quantizer.serialization_keys.append('block_name_to_quantize')
         return gptq_quantizer
@@ -257,10 +242,7 @@ class GptqQuantizer(CalibrationQuantizer):
 
     @staticmethod
     def _register_v2_tied_weights(model) -> None:
-        """gptq_v2 adds two buffers that must be declared as dynamically tied.
-
-        Without this, saving reports them as unexpected shared tensors and the write fails.
-        """
+        """Declare gptq_v2's two extra buffers as dynamically tied, or saving fails on shared tensors."""
         if not getattr(model, '_dynamic_tied_weights_keys', None):
             model._dynamic_tied_weights_keys = []
         model._dynamic_tied_weights_keys += ['wf_unsqueeze_zero', 'wf_unsqueeze_neg_one']
@@ -273,12 +255,8 @@ class GptqQuantizer(CalibrationQuantizer):
         self._strip_placeholder_dataset(output_dir)
 
     def _strip_placeholder_dataset(self, output_dir: str) -> None:
-        """Remove the placeholder dataset name from the saved quantize_config.json.
-
-        ``_build_optimum_quantizer`` must pass a non-empty dataset name (optimum validates it even
-        though ``_patch_calib_dataset`` replaces the loader); leaving it in the file would point
-        loaders at a dataset that does not exist. ``quantize`` already strips it from config.json,
-        this covers the separate quantize_config.json optimum writes.
+        """Remove the placeholder dataset name from quantize_config.json (it would point loaders at
+        a dataset that does not exist); ``quantize`` already strips it from config.json.
         """
         import json
         import os
@@ -305,10 +283,8 @@ class GptqV2Quantizer(GptqQuantizer):
     def save(self, model, output_dir: str, *, safe_serialization: bool = True, max_shard_size='5GB') -> None:
         """Save the packed weights in the gptq_v2 layout, skipping optimum's back-conversion.
 
-        optimum's ``GPTQQuantizer.save`` unconditionally converts gptq_v2 packing back to the v1
-        layout when ``sym`` is enabled (its default), which would undo the format the caller chose.
-        The weights are written by ``save_pretrained`` directly and the packing metadata by
-        serializing the quantizer's own dict (minus the placeholder dataset name).
+        optimum's save converts gptq_v2 back to v1 when ``sym`` is enabled (its default); write via
+        ``save_pretrained`` directly and serialize the quantizer's dict (minus the placeholder dataset).
         """
         import json
         import os

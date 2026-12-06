@@ -1,13 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""H02b T46: the TokenizeByRound fast-path marker renders empty tools as None.
-
-``_apply_chat_template`` passes ``tools or None``; the marker pass used ``[]``. A jinja that
-distinguishes ``tools is none`` from ``[]`` then renders the marker differently from the real
-encode, the fast path is abandoned, and a prefix-unstable template (one whose scaffolding
-depends on the message count) cannot survive the round-by-round fallback. The fake fast
-tokenizer is a character-level encoder over a REAL jinja render -- the changed line, the
-marker comparison and jinja_assistant_ranges all run for real.
-"""
+# The marker pass must render empty tools as None, matching _apply_chat_template's `tools or None`.
 from __future__ import annotations
 
 import jinja2
@@ -59,8 +51,7 @@ def test_empty_tools_marker_matches_the_real_render_and_keeps_the_fast_path():
         _CharTokenizer(), _encode_func, trajectory)
     text = _render(trajectory['messages'], None)
     assert ids == [ord(c) for c in text]
-    # the assistant's owned span (content + its closing suffix, opener excluded) is trained;
-    # the prefix-unstable fallback would have raised 'not prefix-stable' instead
+    # the assistant's owned span (content + its closing suffix, opener excluded) is trained
     position = text.index('<|assistant|>') + len('<|assistant|>')
     end = text.index('<|end|>', position) + len('<|end|>')
     expected = [-100] * len(text)
@@ -70,8 +61,8 @@ def test_empty_tools_marker_matches_the_real_render_and_keeps_the_fast_path():
 
 
 def test_prefix_unstable_fallback_is_what_the_marker_mismatch_would_hit():
-    """Control: the round-by-round path really cannot serve this template -- so keeping the
-    fast path (the case above) is the only correct outcome, not an optional optimization."""
+    """Control: the round-by-round path cannot serve this template, so keeping the fast path
+    is required, not an optional optimization."""
     trajectory = {'messages': [{'role': 'user', 'content': 'q'},
                                {'role': 'assistant', 'content': 'a'}],
                   'tools': []}
@@ -82,7 +73,7 @@ def test_prefix_unstable_fallback_is_what_the_marker_mismatch_would_hit():
 
         def apply_chat_template(messages, **options):
             if options.get('tools') is None and 'tokenize' in options:
-                options = {**options, 'tools': []}  # the OLD marker spelling
+                options = {**options, 'tools': []}  # deliberate mismatch with the real render's None
             return original(messages, **options)
 
         tok.apply_chat_template = apply_chat_template

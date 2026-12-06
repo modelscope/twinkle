@@ -1,11 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""The torch (pt) backend must satisfy the server's streaming actor contract.
-
-``/twinkle/sample_stream`` drives generation through ``actor.sample_stream_to_queue``
-(twinkle_handlers.py). TransformersSampler declares that queue bridge itself, the same
-place vLLMSampler / SGLangSampler do -- regression for the A-06 pt_stream zero-delta
-failure (HTTP 200, one error event, no token deltas).
-"""
+"""TransformersSampler must declare the sample_stream_to_queue bridge that /twinkle/sample_stream calls."""
 
 from __future__ import annotations
 

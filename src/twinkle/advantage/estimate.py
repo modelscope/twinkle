@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""One entry over the per-sequence estimators: pick by name, forward the estimator-specific inputs."""
 from typing import Any, Dict, List, Optional, Sequence, Union
 
 import torch

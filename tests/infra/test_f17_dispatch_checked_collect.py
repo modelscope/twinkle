@@ -1,13 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""F17 rows 04-F-1 (checked empty slice), 04-F-2 (collect nested handles), C09 (named collectors).
-
-Kills: 04-F-1 -- a slice plan handing a worker zero elements used to reach the workers and hang
-their collective. Reverse: drop the ``checked`` guard and the ValueError assertion goes red.
-Kills: 04-F-2 -- a handle nested in a batch payload used to ride through unmaterialised.
-Reverse: make ``collect`` non-recursive and the nested-value assertion goes red.
-Kills: C09 -- a named collector without ``device_mesh`` in its signature breaks the collect
-contract. Reverse: rename the parameter in a collector and the AST scan goes red.
-"""
 import ast
 import pathlib
 from concurrent.futures import Future

@@ -1,10 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Text-level generation metrics: score decoded completions against reference answers.
 
-These are for evaluation runs, where what is available is the generated *text*. That makes them
-different in kind from :class:`~twinkle.metric.Accuracy`, which scores logits against label ids at
-the token level -- on the same run the two report different (and not comparable) numbers.
-"""
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from .base import Metric

@@ -1,15 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""The ``twinkle_server.utils`` bucket must re-export only the two
-dependency-light helpers, not the queue / session-resource machinery.
-
-The original intent was to assert ``import twinkle_server.utils`` pulls no
-OpenTelemetry. That side-effect is dominated by the parent package's eager
-``twinkle_server.__init__`` -> ``launcher`` -> ``application_spec`` -> ``task_queue.config``
-chain (which triggers ``task_queue/__init__`` -> ``mixin`` -> telemetry) and is out of
-this Requirement's scope, so we assert the directly-controlled property instead: the
-bucket's re-export surface. Re-exporting the mixins is what used to make every one of the
-five light callers drag in the OpenTelemetry SDK.
-"""
+"""twinkle_server.utils must re-export only the two dependency-light helpers, not the heavy machinery."""
 import twinkle_server.utils as bucket
 
 # The two genuinely dependency-free helpers the five call sites actually use.

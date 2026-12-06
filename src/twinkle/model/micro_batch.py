@@ -260,13 +260,10 @@ def plan_micro_batches_contiguous(
 ) -> list[list[int]]:
     """Order-preserving token packing: contiguous runs of the input order.
 
-    ``ffd``/``kk`` regroup rows arbitrarily, which forces every downstream consumer of the
-    micro-batches to undo the plan permutation before reading sample-aligned data. The
-    megatron backend's consumers (per-micro-batch loss kwargs, output assembly, the
-    response projection) are all stride- and order-sensitive, so it packs contiguous runs
-    instead: each group keeps the input row order and respects both caps (the row count
-    ``micro_batch_size`` and the token budget), and can be split further -- splitting a
-    group preserves order and both caps -- to reach ``min_micro_batches`` exactly.
+    Unlike ``ffd``/``kk`` (arbitrary regrouping), each group keeps the input row order and respects
+    both caps (``micro_batch_size`` rows and the token budget); groups can be split further —
+    splitting preserves order and caps — to reach ``min_micro_batches`` exactly. Megatron's
+    consumers are stride- and order-sensitive, hence contiguous runs.
     """
     if not lengths:
         raise ValueError("cannot plan micro-batches for empty inputs")
@@ -303,14 +300,10 @@ def agree_micro_batch_count(
 ) -> list[list[int]]:
     """All-gather local micro-batch counts until every DP rank agrees on one number.
 
-    The grad all-reduce and each backend's schedule iterate per rank, so every data-parallel
-    rank must execute the same number of micro-batches. ``plan_fn(min_micro_batches)`` builds
-    this rank's plan at that floor; it may raise, and the error is carried through the
-    collective (a rank-local raise before the all-gather would hang the ranks already waiting
-    in it). Dynamic configs lift every rank to the largest count, which order-preserving
-    planners can always reach exactly by splitting groups; fixed configs cannot lift, so a
-    count mismatch is an input-distribution error. Shared by both training backends, which
-    differ only in how they obtain the DP group and the planner.
+    Every DP rank must execute the same number of micro-batches (grad all-reduce / schedules
+    iterate per rank). ``plan_fn(min_micro_batches)`` may raise; the error is carried through the
+    collective (a rank-local raise would hang peers). Dynamic configs lift every rank to the
+    largest count; fixed configs cannot lift, so a mismatch is an input-distribution error.
     """
     min_micro_batches = 1
     while True:
@@ -355,19 +348,11 @@ def equalize_packed_micro_batch_plan(
 ) -> list[list[int]] | None:
     """Equalize the fixed-stride micro-batch count of a (possibly packed) batch across model DP ranks.
 
-    Packing flattens a content-dependent number of rows per rank, so the fixed-stride
-    ``ceil(rows / micro_batch_size)`` split can leave ranks with different micro-batch counts.
-    Every per-micro-batch collective (MoE token dispatch, the grad all-reduce) then deadlocks:
-    the short rank finishes its schedule and waits in grad finalization while the long rank is
-    still dispatching tokens.
-
-    Returns ``None`` when every rank already agrees (the caller keeps its fixed-stride split,
-    unchanged), or a balanced contiguous plan of ``max(counts)`` groups when they differ and the
-    rows may be regrouped (packed / padding-free / variable-length batches). The plan covers
-    every row exactly once, keeps input order, and never exceeds ``micro_batch_size`` rows per
-    group -- no dummy micro-batches, so every forward contributes real gradient. When the counts
-    cannot be equalized without dummy data, every rank raises the same error: the decision is
-    made from the gathered state, never rank-locally, so no rank proceeds into the schedule alone.
+    Unequal counts deadlock per-micro-batch collectives (MoE dispatch, grad all-reduce). Returns
+    ``None`` when every rank already agrees, else a balanced contiguous plan of ``max(counts)``
+    groups: covers every row once, keeps input order, never exceeds ``micro_batch_size`` rows per
+    group, no dummy micro-batches. When equalization needs dummy data, every rank raises the same
+    error from the gathered state (never rank-locally).
     """
     local_count = math.ceil(row_count / micro_batch_size)
     state = {'count': local_count, 'rows': row_count, 'packed': bool(packed)}
@@ -445,9 +430,8 @@ class _MicroBatchOutputMerger:
             raise ValueError("outputs must match a non-empty micro-batch plan")
         if any(set(output) != set(outputs[0]) for output in outputs):
             self._invalid("outputs", "inconsistent output keys across micro-batches")
-        # Tasks whose forward output is already reduced per sample carry no sequence axis to
-        # merge along (the registry's ``token_level_labels=False`` set: pooled heads plus the
-        # per-question decision scores).
+        # Tasks whose forward output is already reduced per sample carry no sequence axis to merge
+        # along (registry's ``token_level_labels=False``: pooled heads plus per-question decision scores).
         pooled = not get_task_spec(task).token_level_labels
         known_sequence_dims = {
             "logps": (1,),
@@ -516,12 +500,8 @@ class _MicroBatchOutputMerger:
                 self._invalid(path, 'constant output values must agree across micro-batches')
             return first
         if isinstance(first, torch.nn.Module):
-            # A fused-linear forward stashes the lm_head MODULE under outputs['lm_head']
-            # (TransformersFusedCEPatch) so the loss reads its weight without a second GEMM.
-            # That is a per-forward handle on the one shared model, not a per-sample channel:
-            # every micro-batch must carry the SAME module object and the merge passes it
-            # through untouched, so a micro-batched forward_only (eval) keeps the fused
-            # contract end-to-end instead of raising "unsupported micro-batch output type".
+            # outputs['lm_head'] is a per-forward handle on the shared model (fused-CE patch), not a
+            # per-sample channel: every micro-batch must carry the SAME module object; pass it through.
             if any(value is not first for value in values):
                 self._invalid(path, 'module handles must be the same object across micro-batches')
             return first

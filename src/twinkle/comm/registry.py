@@ -1,8 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Backend name -> :class:`Communicator` implementation, plus the ``create_communicator`` entry.
-
-Backends are registered as ``'module:ClassName'`` strings and imported on first use, so this
-module imports on any host regardless of which accelerator stack is installed.
+"""Backend name -> :class:`Communicator` registry; lazy ``'module:ClassName'`` paths are imported
+on first use, so this module imports on any host regardless of the accelerator stack installed.
 """
 from __future__ import annotations
 import importlib

@@ -1,34 +1,9 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Normalize a PEFT LoRA adapter into the layout sglang's LoRA engine can serve faithfully.
-
-Two gaps between a dev/peft checkpoint and sglang 0.5.x are bridged here, both without touching the
-user's checkpoint and without dropping any trained delta:
-
-1. ``adapter_config.json`` ``target_modules`` may be a REGEX string (dev writes ``target_regex``).
-   sglang only accepts a list of module suffixes or the ``all``/``all-linear`` shorthands; any other
-   string raises at ``load_lora_adapter`` time. We replace it with the concrete TRAINED suffixes,
-   mapped into sglang's fused module vocabulary.
-
-2. Qwen3.5's GatedDeltaNet input projections are stored by HF/peft as the split modules
-   ``in_proj_qkv`` + ``in_proj_z`` and ``in_proj_b`` + ``in_proj_a``, while sglang fuses them into
-   ``in_proj_qkvz`` (4 stacked slices q/k/v/z) and ``in_proj_ba`` (2 stacked slices b/a). sglang's
-   weight normalizer understands the four-way q/k/v/z split (and the standard q/k/v, gate/up splits),
-   but NOT the two-way ``in_proj_qkv``+``in_proj_z`` form, and it has no ``in_proj_ba`` normalizer at
-   all. We therefore rewrite the weights into exactly the forms sglang stacks natively:
-
-   - ``in_proj_qkv`` (one shared A, B rows [q|k|v]) + ``in_proj_z`` -> the four split keys
-     ``in_proj_q``/``in_proj_k``/``in_proj_v``/``in_proj_z`` (A replicated across q/k/v, B row-split),
-     which ``LoRAAdapter._normalize_in_proj_qkvz`` concatenates into the stacked buffer.
-   - ``in_proj_b`` + ``in_proj_a`` -> a pre-stacked ``in_proj_ba`` (A concatenated along rank, B along
-     output), the exact layout sglang's merged-column LoRA buffer expects (stacked_multiply=2).
-
-   Every rewrite is a pure re-layout of the same factors: each output slice's delta ``B_slice @ A_slice``
-   is preserved bit-for-bit, so the served adapter matches the trained one.
-
-The ``in_proj_ba`` target additionally needs sglang to know its hidden dims / stacking; that is supplied
-by :mod:`twinkle.sampler.sglang_sampler.sglang_ext_models` (an external model package sglang imports in
-every TP worker), activated by the sampler only when ``in_proj_ba`` is actually targeted.
-"""
+"""Normalize a PEFT LoRA adapter into the layout sglang's LoRA engine can serve, without touching the
+user's checkpoint or dropping any trained delta: regex ``target_modules`` become the concrete trained
+suffixes in sglang's fused vocabulary, and Qwen3.5 GDN split projections (``in_proj_qkv``/``in_proj_z``,
+``in_proj_b``/``in_proj_a``) are re-laid out into sglang's natively stacked forms bit-for-bit.
+``in_proj_ba`` targets additionally need the ``sglang_ext_models`` package, activated by the sampler."""
 from __future__ import annotations
 
 import hashlib
@@ -71,11 +46,8 @@ def normalize_target_modules(suffixes) -> List[str]:
 
 
 def needs_normalization(adapter_config: Dict[str, Any], state_dict_keys) -> bool:
-    """Whether an adapter must be rewritten before sglang can load it faithfully.
-
-    True when the config's target_modules is a non-shorthand string (regex), or when the weights carry
-    a GDN split sglang does not stack natively (in_proj_qkv / in_proj_b / in_proj_a).
-    """
+    """True when target_modules is a non-shorthand (regex) string, or the weights carry a GDN split
+    sglang does not stack natively (in_proj_qkv / in_proj_b / in_proj_a)."""
     target = adapter_config.get('target_modules')
     if isinstance(target, str) and target not in ('all', 'all-linear'):
         return True
@@ -160,9 +132,8 @@ def normalized_config(adapter_config: Dict[str, Any], state_dict_keys) -> Dict[s
 def materialize_normalized_adapter(src_dir: str, model_config: Dict[str, Any], cache_root: str) -> str:
     """Write a normalized copy of ``src_dir`` under ``cache_root`` and return its path.
 
-    The source checkpoint is never modified. The copy is keyed by a content hash so repeated
-    registrations reuse it. Only adapter_config.json and adapter_model.safetensors are rewritten;
-    any other file (e.g. added-token tokenizer assets) is symlinked from the source.
+    The source is never modified; the copy is content-hash keyed, and files other than
+    adapter_config.json / adapter_model.safetensors are symlinked from the source.
     """
     from safetensors import safe_open
     from safetensors.torch import save_file

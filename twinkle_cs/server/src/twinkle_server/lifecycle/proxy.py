@@ -1,6 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Shared HTTP forwarding between services; independent of gateway and training controller."""
-
 from __future__ import annotations
 import logging
 from contextlib import asynccontextmanager

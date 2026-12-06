@@ -1,21 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""A-06 a06sg8: chat-path logprobs plumbing + sglang stream-to-queue bridge.
-
-Two product gaps found by the a06sg7 sglang_lora fidelity probe (n_compared_tokens=0) and
-the a06sg7 sglang_stream cell (HTTP 200, 0 deltas):
-
-1. The gateway forwarded ``logprobs``/``top_logprobs`` into sampling_params and the sampler
-   computed per-token logprobs, but ``translate_response`` never emitted ``choices[i].logprobs``
-   -- the evidence was dropped at the OpenAI boundary. Fix: backends carry the decoded token
-   pieces (``SampledSequence.logprob_tokens`` / ``SampledSequenceModel.logprob_tokens``) and the
-   gateway builds OpenAI ``logprobs.content`` from them.
-2. ``SGLangSampler`` lacked ``sample_stream_to_queue`` (vLLM/mock/transformers-server all have
-   it), so the server's /twinkle/sample_stream route died with AttributeError inside the stream
-   job and the client saw one error chunk, zero deltas. Fix: declare it, mirroring vLLMSampler.
-
-Zero-card: no engine is instantiated; sglang metadata dicts / vLLM Logprob stand-ins are plain
-Python objects exercising the real extraction/translation code.
-"""
+"""Chat-path logprobs must reach OpenAI ``logprobs.content`` via the decoded token pieces, and
+SGLangSampler must provide ``sample_stream_to_queue``. CPU-only: no engine is instantiated."""
 from __future__ import annotations
 from types import SimpleNamespace
 

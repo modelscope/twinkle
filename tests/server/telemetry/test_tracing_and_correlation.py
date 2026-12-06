@@ -1,14 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Property + unit tests for the business-layer tracing helper, correlation
-keys, and ``ResourceMetricsCollector``.
-
-Properties covered:
-- Business-layer span lifecycle
-- Span exception handling
-- Tracing graceful-degradation equivalence
-- Correlation attribute attachment
-- Correlation prefix invariant
-"""
 from __future__ import annotations
 from unittest import mock
 
@@ -288,15 +278,8 @@ def test_telemetry_export_interval_must_be_positive() -> None:
 
 
 def test_inbound_traceparent_continues_trace() -> None:
-    """The tracing middleware extracts the inbound ``traceparent`` and starts
-    its SERVER span within that context, so a Gateway -> Model / Gateway ->
-    Sampler hop continues one trace instead of starting a fresh one.
-
-    The active span's ``trace_id`` is captured inside the request handler (it
-    runs nested inside the middleware's SERVER span), which makes the assertion
-    independent of whichever global tracer provider another test may have
-    installed.
-    """
+    """The middleware continues the inbound traceparent trace; trace_id is captured
+    inside the handler so the assertion is independent of the global tracer provider."""
     if not _otel_available():
         pytest.skip('OTEL SDK not installed in test env')
 

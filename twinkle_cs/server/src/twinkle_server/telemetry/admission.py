@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Record admission decisions independently of their HTTP or future envelope."""
 
 from twinkle_server.telemetry.metrics import MetricsRegistry
 

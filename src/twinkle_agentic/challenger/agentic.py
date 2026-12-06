@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Agentic challenger: act in a sandbox, verify the result, then describe it."""
 import math
 import re
 import threading
@@ -38,9 +37,8 @@ def parse_problem_statement(text: str) -> Optional[str]:
 def check_script_judge(language: str = 'python') -> Callable[[Trajectory, Env, str], Dict[str, bool]]:
     """An ``on_episode_end`` that grades a solver episode by its task's check script.
 
-    Run in the episode's own session before it closes, which is the point: the check has to read
-    the workspace the attempt wrote. The script rides the trajectory as ``user_data.check_script``;
-    the verdict comes back as ``{'passed': bool}`` (on the trajectory as ``episode_end``).
+    Runs in the episode's own session before it closes; the script rides the trajectory as
+    ``user_data.check_script`` and the verdict comes back as ``{'passed': bool}``.
     """
 
     def judge(trajectory: Trajectory, env: Env, episode_id: str) -> Dict[str, bool]:
@@ -81,10 +79,7 @@ class _ProposalResult:
 class _Unit:
     """One prompt's worth of work: its proposals, and the attempts they earn.
 
-    Held together by a count of jobs rather than by a barrier, because its jobs do
-    not start together: a proposal that lands early has its attempts queued while
-    its siblings are still proposing. The last job to finish, of either kind, is
-    the one that scores the unit.
+    Held together by a job count, not a barrier; the last job to finish scores the unit.
     """
 
     group_id: str
@@ -96,26 +91,13 @@ class _Unit:
 class AgenticChallenger(Challenger):
     """Invent tool-using tasks by doing, checking, and describing them.
 
-    ``backend`` drives exploration and solver attempts. When an ``api``
-    (:class:`~..protocol.api_sampler.APISampler`) is given, it generates only the
-    appended check-script and problem-statement turns; how those turns enter
-    training is the APISampler's ``appended_as``.
-
-    Every episode is a session of ``env``: a proposal acts in it, has its check
-    script run in it, and is described from it; an attempt is graded in it by
-    :func:`check_script_judge` before it closes.
-
-    What a unit of work proposes *about* is not this class's business: ``seed_fn``
-    is asked once per unit and whatever it returns is appended to the opening
-    instruction. Nothing back means propose from scratch, which is also what no
-    ``seed_fn`` at all means.
-
-    ``solver_rollout`` decides how an attempt is *run*. Left out, attempts go through
-    a :class:`~..rollout.MultiTurnRollout` over the same backend and env. Given one --
-    an agent program behind a harness, say -- it must answer
+    ``backend`` drives exploration and solver attempts; an optional ``api`` (APISampler)
+    generates only the appended check-script and problem-statement turns. Every episode is a
+    session of ``env``. ``seed_fn`` is asked once per unit and its return value is appended to
+    the opening instruction. ``solver_rollout``, if given, must answer
     ``rollout([trajectory]) -> [trajectory]`` and be built with
-    ``on_episode_end=check_script_judge(check_language)``, which is what grades the
-    attempt. The proposing side never uses it.
+    ``on_episode_end=check_script_judge(check_language)``; otherwise attempts use a
+    MultiTurnRollout over the same backend and env.
     """
 
     _system = ('You invent tasks for another agent to solve. You have a sandbox and '
@@ -144,9 +126,8 @@ class AgenticChallenger(Challenger):
                          'would have to be told to produce what you produced, and nothing about how you '
                          'did it. Name the files to create and quote any input data verbatim. Do not '
                          'reveal values your check script computes. Reply with the statement only.')
-    # The statement says what to produce, not that producing it is the job. Without
-    # this a solver answers with a description of the work and the check script,
-    # reading a workspace nobody touched, fails it.
+    # The statement says what to produce, not that producing it is the job; without this a
+    # solver answers with a description and the check script fails it.
     _solver_system = ('You solve tasks in a workspace using your tools. Do the work -- create the '
                       'files the task asks for. Do not just describe what you would do.')
 
@@ -272,10 +253,7 @@ class AgenticChallenger(Challenger):
     def _build_challenge_prompt(self) -> Optional[Trajectory]:
         """The opening turn of a unit of work, with whatever the seeder offered appended.
 
-        Never None: a seeder with nothing left to offer costs this unit a plainer
-        prompt, not the run. What ends a run is ``max_empty_rounds``, which counts
-        units that produced nothing trainable -- the honest measure, since a seed
-        is inspiration and a unit can succeed without one.
+        Never None: an empty seed costs a plainer prompt; runs end via ``max_empty_rounds`` instead.
         """
         seed = (self.seed_fn() if self.seed_fn is not None else None) or ''
         seed = seed.strip()
@@ -310,9 +288,7 @@ class AgenticChallenger(Challenger):
     def _propose(self, unit: _Unit, index: int, prompt: Trajectory) -> None:
         """One proposing episode, and the attempts it earns by producing a task.
 
-        The attempts are queued from here rather than once the unit has finished
-        proposing: a task can be solved the moment it exists, and waiting for its
-        siblings is what leaves workers idle at the end of every round.
+        Attempts are queued immediately so workers never idle waiting for sibling proposals.
         """
         try:
             result = self._episode(prompt)
@@ -406,11 +382,8 @@ class AgenticChallenger(Challenger):
             state['reject'] = ('check_parse_fail', reply)
             return None
         state['script'] = script
-        # Read off the script before it is run, because passing on the author's own
-        # workspace is exactly what hides this defect: a check that pins a file's
-        # size or quotes a script's source passes for its author and fails every
-        # correct reproduction. The reason goes back the way a failed assertion
-        # does, since it is the same kind of fault.
+        # Screen the script before running it: a check pinning file sizes or quoting source
+        # passes for its author and fails every correct reproduction; report it like a failed assertion.
         brittle = self._brittle_check_fn(script) if self._brittle_check_fn is not None else None
         exit_code, output = (1, brittle) if brittle else self._verify_check(state, script)
         if exit_code == 0:
@@ -469,9 +442,7 @@ class AgenticChallenger(Challenger):
     def _solver_prompt(self, task: Trajectory) -> Trajectory:
         """The opening one attempt starts from: the statement, plus how to read it.
 
-        The tools are the rollout's to advertise (its env's, bound to the attempt's
-        session). A rollout that brings its own agent brings its own opening too and
-        reads only the statement out of this.
+        A rollout that brings its own agent reads only the statement out of this.
         """
         statement = next(
             (message.get('content', '')
@@ -528,9 +499,8 @@ class AgenticChallenger(Challenger):
     def _score(self, unit: _Unit) -> None:
         """Grade a finished unit and hand over whatever is trainable in it.
 
-        Difficulty is counted here rather than measured: the attempts have already
-        run, each in an environment of its own, and how many of them passed is what
-        puts a task inside the band or outside it.
+        Difficulty is counted from the attempts that already ran: how many passed puts a task
+        inside the band or outside it.
         """
         proposals = [proposal for proposal in unit.proposals if proposal is not None]
         low, high = self.pass_band
@@ -563,13 +533,8 @@ class AgenticChallenger(Challenger):
     def _groups(self, proposals: List[_ProposalResult]) -> Tuple[List[List[Trajectory]], List[List[Trajectory]]]:
         """One proposing group, and the attempts on at most one of the tasks it kept.
 
-        Every proposal is in the proposing group, the rejected ones included: their
-        zero reward is what the rest of the group is measured against. Only one task
-        per unit hands over its attempts, the one whose pass rate landed closest to
-        the target -- the tasks of a unit share a seed and a prompt, so training on
-        several of them buys correlated data with a batch slot that another unit's
-        would have filled better. A unit whose proposals all fell outside the band
-        hands over none.
+        Every proposal is in the proposing group (rejected ones' zero reward is the baseline);
+        only the task whose pass rate landed closest to the target hands over its attempts.
         """
         challenger: List[Trajectory] = []
         solver: List[Tuple[float, List[Trajectory]]] = []
@@ -603,12 +568,7 @@ class AgenticChallenger(Challenger):
         return [challenger] if challenger else [], [best[1]] if best is not None else []
 
     def close(self) -> None:
-        """Wait the jobs out, then close the rollouts built here.
-
-        In that order because ``super().close()`` is what waits the jobs out, and a
-        rollout must not be closed while a job could still be driving it. A solver
-        rollout passed in is the caller's to close.
-        """
+        """Wait the jobs out, then close the rollouts built here (a passed-in solver rollout is the caller's)."""
         super().close()
         self._rollout.close()
         if self._own_solver is not None:

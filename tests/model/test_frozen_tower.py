@@ -1,5 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""A fully frozen tower must not keep building an autograd graph (legacy swift #10214)."""
+"""A fully frozen tower must not keep building an autograd graph."""
 import torch
 from torch import nn
 

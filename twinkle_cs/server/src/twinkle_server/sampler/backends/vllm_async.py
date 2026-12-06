@@ -1,12 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Server sampling concurrency over the stateless sampler.
-
-The server's async backend is the plain VLLMSampler: the multi-turn and async-RL control lives on
-the CLIENT (the client's rollout and streaming driver sample over this handle), while the server side
-stays a stateless execution device. The wrapper exists only so the deployment registry can key on
-its own class per sampler_type; the decorator keeps the actor's method-concurrency ceiling in one
-place with the sampler-side default.
-"""
+"""Server wrapper keying the deployment registry per sampler_type and setting the actor's method-concurrency ceiling; async-RL control lives on the client."""
 from twinkle import remote_class
 from twinkle.sampler.vllm_sampler.vllm_sampler import SAMPLER_MAX_CONCURRENCY, vLLMSampler
 from twinkle.utils import Platform

@@ -1,5 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Placement records and optimizer-state moves shared by colocate offload."""
+
 from typing import Tuple
 
 import torch
@@ -16,10 +16,8 @@ def record_offload(strategy, *, model: bool, optimizer: bool) -> None:
 def release_caching_allocator(min_free_fraction: float | None = None) -> None:
     """Return unused caching-allocator blocks to the driver.
 
-    Colocation can leave the parameters and optimizer resident. The backward peak is still
-    reserved by this process, and a separate vLLM process only observes it through the device's
-    ``mem_getInfo`` when it maps the KV cache. ``gc.collect`` drops tensors that are
-    unreachable but not yet collected, which is what makes the following release see them.
+    A colocated vLLM process only sees this process's reserved peak through ``mem_getInfo``;
+    ``gc.collect`` first drops unreachable-but-uncollected tensors so the release sees them.
     """
     import gc
 

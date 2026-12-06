@@ -1,12 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""H02b T45: _assistant_content_cut tolerates a template that strips history reasoning.
-
-Qwen3.5-style jinja renders history assistant turns WITHOUT their reasoning_content. The old
-cut required BOTH sentinels to be found and rejected every multi-turn thinking conversation
-whose history carries reasoning_content. The reasoning sentinel is now optional: when the
-template does render it, the cut still starts at the reasoning (min of the offsets).
-Driven with a real jinja2 template, no tokenizer needed.
-"""
 from __future__ import annotations
 
 import jinja2
@@ -37,7 +29,7 @@ def _span(render_reasoning):
 def test_reasoning_stripping_history_cuts_cleanly_on_the_content_sentinel():
     start, end = _span(render_reasoning=False)
     cut = _assistant_content_cut(TEMPLATE, {'render_reasoning': False}, MESSAGES, 1, start, end)
-    assert cut == 0  # content begins right at the ownership span; old code raised ValueError
+    assert cut == 0  # content begins right at the ownership span
 
 
 def test_reasoning_rendering_history_still_cuts_at_the_reasoning():

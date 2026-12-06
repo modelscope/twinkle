@@ -1,25 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Patch a HF causal LM into a *generative* reranker (cross-encoder scored via the LM head).
-
-A generative reranker reuses the frozen ``lm_head`` instead of a fresh classification head: the
-relevance score of a (query, document) pair is ``logit(positive_token) - logit(negative_token)``
-(default tokens ``yes`` / ``no``), read at each position. This mirrors legacy swift's
-``get_generative_reranker_logits`` (swift/utils/torch_utils.py) and its ``_patch_generative_reranker``
-(swift/model/register.py), which patch the same two rows of the head weight.
-
-Two things differ from :class:`~twinkle.patch.transformers_emb.TransformersEmbeddingPatch`:
-
-1. The head is NOT replaced by identity -- it is wrapped so it emits a per-token score
-   ``[B, T, 1]`` (the yes-minus-no difference) instead of full vocab logits. No new parameters
-   are introduced (unlike the ``num_labels=1`` sequence-classification head used by the plain
-   ``reranker`` task, which trains a fresh ``score`` linear).
-2. Last-valid-token reduction ``[B, T, 1] -> [B, 1]`` is DEFERRED to
-   ``InputProcessor.postprocess_tensor_sp(task='generative_reranker', ...)`` -- symmetric with how
-   embedding defers pooling -- so this patch stays SP/CP/packed-agnostic and the dispatch lives in
-   one place.
-
-Both mutations are reverted by ``unpatch``.
-"""
 from types import MethodType
 from typing import TYPE_CHECKING, Optional
 
@@ -72,10 +51,8 @@ class TransformersGenerativeRerankerPatch(Patch):
             logits = F.linear(hidden_states, weight)
             return logits[..., 0:1] - logits[..., 1:2]
 
-        # The marker/origin ride on the FUNCTION, not on the bound method: a MethodType has no
-        # __dict__, so `setattr(wrapper, ...)` raises AttributeError('method' object has no attribute
-        # ...). Bound-method attribute READS forward to __func__, so the idempotency probe above
-        # (getattr(head.forward, _MARKER)) and unpatch's _origin_forward lookup still resolve.
+        # Marker/origin must ride on the function, not the bound method: MethodType has no __dict__;
+        # bound-method attribute reads forward to __func__, so the idempotency probe still resolves.
         setattr(_reranker_head_forward, _MARKER, True)
         _reranker_head_forward._origin_forward = self._origin_forward
         head.forward = MethodType(_reranker_head_forward, head)

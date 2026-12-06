@@ -1,6 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 
-# DAPOMathAccuracyReward / DAPOMathReward tests (plan T1-23..T1-28).
 import pytest
 
 from twinkle.reward.dapo_math import DAPOMathAccuracyReward, DAPOMathReward
@@ -14,7 +13,7 @@ def _traj(content, gt, completion_length=None):
 
 
 class TestExtractAnswer:
-    """T1-23: the Answer: line grammar -- last match, case-insensitive, trailing dot, $..$ shell."""
+    """The Answer: line grammar -- last match, case-insensitive, trailing dot, $..$ shell."""
 
     def test_last_answer_line_wins(self):
         text = 'Answer: 1\nthen more\nAnswer: 7'
@@ -45,7 +44,7 @@ class TestDAPOMathAccuracyReward:
 
 
 class TestDAPOMathRewardConstruction:
-    """T1-24: all four constructor guards fire loudly."""
+    """All four constructor guards fire loudly."""
 
     @pytest.mark.parametrize('kwargs', [
         {'max_response_length': 0, 'overlong_buffer_length': 1},
@@ -60,8 +59,8 @@ class TestDAPOMathRewardConstruction:
 
 
 class TestDAPOMathRewardScoring:
-    """T1-25/T1-26/T1-27: the overlong penalty slope, the +/-1 sign convention, and the
-    completion_length contract. max=100, buffer=20 -> expected=80, slope 1/20 per token."""
+    """The overlong penalty slope, the +/-1 sign convention, and the completion_length
+    contract. max=100, buffer=20 -> expected=80, slope 1/20 per token."""
 
     def _reward(self):
         return DAPOMathReward(max_response_length=100, overlong_buffer_length=20, overlong_penalty_factor=1.0)
@@ -99,7 +98,7 @@ class TestDAPOMathRewardScoring:
 
 
 class TestDAPOMathRewardPayload:
-    """T1-28: empty-batch payload is all-zero with all four keys, not a ZeroDivisionError."""
+    """Empty-batch payload is all-zero with all four keys, not a ZeroDivisionError."""
 
     def test_empty_batch_payload(self):
         reward = DAPOMathReward(max_response_length=100, overlong_buffer_length=20)

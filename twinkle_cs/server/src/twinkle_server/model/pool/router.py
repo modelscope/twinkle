@@ -1,6 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Stable CPU endpoint for one catalog model; requests route by training ID."""
-
 from __future__ import annotations
 import asyncio
 import uuid
@@ -74,13 +72,8 @@ TINKER_REQUESTS = {
 
 
 class TrainingRouter(TaskQueueMixin, LazyCleanupMixin):
-    # __init__ must stay synchronous: Ray Serve's FastAPI ingress wrapper calls the user
-    # constructor synchronously (ASGIIngressWrapper in ray/serve/api.py) -- an async
-    # __init__'s coroutine is never awaited, so none of its body runs and forwarding dies
-    # on a missing attribute. Replica registration and the heartbeat task (needs a
-    # running loop) move to _complete_startup, completed once from check_health -- the
-    # first instance method Serve awaits; a failure there still fails the deployment
-    # loudly, matching the old async-init semantics.
+    # __init__ must stay synchronous: Ray Serve never awaits an async constructor; async startup
+    # (registration, heartbeat) lives in _complete_startup, completed once from check_health.
     def __init__(self, config, model, namespace, http_options):
         self.config = config
         self.model = model
@@ -180,12 +173,8 @@ class TrainingRouter(TaskQueueMixin, LazyCleanupMixin):
         if endpoint == "upload_to_hub":
             return await submit_upload(self, token, body)
         if endpoint == "stop_training":
-            # Owner-side explicit stop by training id: the webui kills the local driver, so
-            # the driver's session dies with it and cannot release the training itself.
-            # The token that owns the run releases it WITHOUT a session -- the same
-            # authority level as the gateway's checkpoint deletion (delete-by-id with the
-            # owner token). A training whose session heartbeat already expired reports
-            # "unknown/expired handle" here, which is idempotent: the reaper released it.
+            # Owner-token release without a session (the webui kills the driver, so its session
+            # dies); an already-reaped handle reports unknown/expired, which is idempotent.
             return await self._release(body.training_id, token, None, "twinkle")
         session = get_session_id_from_request(request)
         await self._check_session(session)

@@ -1,11 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""``import_path`` → deployment-builder resolution.
-
-The operator-facing YAML ``import_path`` literals (``"server"``, ``"model"``,
-``"sampler"``, ``"processor"``, ``"data_plane"``) resolve to internal builder
-functions. The function selected by the ``"server"`` literal was renamed
-(``build_server_app`` → ``build_gateway_app``).
-"""
 from __future__ import annotations
 
 from collections.abc import Callable
@@ -21,11 +14,8 @@ BUILDERS: dict[str, str] = {
 
 
 def get_builders() -> dict[str, Callable]:
-    """Import and return the deployment builder functions by name.
-
-    Imported lazily so that importing the launcher package does not eagerly
-    pull in every deployment module.
-    """
+    """Import and return the builder functions lazily so importing the launcher
+    package does not eagerly pull in every deployment module."""
     from twinkle_server.data_plane import build_data_plane_app
     from twinkle_server.gateway import build_gateway_app
     from twinkle_server.model import build_model_app
@@ -42,15 +32,8 @@ def get_builders() -> dict[str, Callable]:
 
 
 def resolve_builder(import_path: str, builders: dict[str, Callable]) -> Callable:
-    """Resolve an ``import_path`` to a builder function.
-
-    Args:
-        import_path: The import path from config (e.g., 'server', 'model').
-        builders: The name → builder mapping (from :func:`get_builders`).
-
-    Raises:
-        ValueError: If the import_path cannot be resolved.
-    """
+    """Resolve an ``import_path`` (operator literal or direct builder name) to a
+    builder function; raises ValueError if it cannot be resolved."""
     # Try to resolve through the operator-facing name mapping.
     if import_path in BUILDERS:
         builder_name = BUILDERS[import_path]

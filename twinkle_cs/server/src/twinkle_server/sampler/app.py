@@ -1,10 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""
-Unified sampler management application.
-
-Builds a single Ray Serve deployment (SamplerManagement) that simultaneously handles
-both Tinker (/tinker/asample) and Twinkle (/twinkle/*) sampler endpoints.
-"""
 from __future__ import annotations
 import asyncio
 from typing import Any
@@ -96,21 +90,13 @@ def _construct_sampler_backend(
 
 
 class SamplerManagement(LazyCleanupMixin, TaskQueueMixin):
-    """Unified sampler management service.
+    """Unified sampler management service: sampler lifecycle, Tinker /tinker/asample with
+    rate limiting via TaskQueueMixin, concurrent Twinkle /twinkle/* inference, template
+    configuration.
 
-    Manages:
-    - mock or vLLM sampler initialization and lifecycle
-    - Tinker inference requests (/tinker/asample) with rate limiting via TaskQueueMixin
-    - Concurrent Twinkle inference requests (/twinkle/*) with future polling
-    - Template configuration for trajectory encoding
-
-    ``__init__`` must stay synchronous: Ray Serve's FastAPI ingress wrapper calls the
-    user constructor synchronously (ASGIIngressWrapper in ray/serve/api.py -- an async
-    ``__init__``'s coroutine is never awaited, so none of its body runs and the first
-    health check dies on a missing attribute). The constructor's async half -- awaiting
-    engine-actor readiness and pinning the chat template through the backend gate -- is
-    completed from :meth:`check_health`, the first instance method Ray Serve awaits.
-    Failing there still fails the deployment loudly, matching the old async-init semantics.
+    ``__init__`` must stay synchronous: Ray Serve never awaits an async constructor. The
+    async half (engine-actor readiness, template pinning) is completed from
+    :meth:`check_health`; a failure there fails the deployment loudly.
     """
 
     def __init__(self,
@@ -152,9 +138,8 @@ class SamplerManagement(LazyCleanupMixin, TaskQueueMixin):
             limit = (engine_args or {}).get('max_model_len')
             if isinstance(limit, int) and limit > 0:
                 self.max_model_len = limit
-        # Deployed LoRA name->path mapping (SamplerArgs.adapters): /twinkle/sample* fall back
-        # to it when the request carries no adapter_uri, which is the OpenAI-gateway shape --
-        # clients pass only the adapter's public name as ``model``.
+        # Deployed LoRA name->path mapping: /twinkle/sample* fall back to it when the request has
+        # no adapter_uri (OpenAI-gateway shape: clients pass the adapter's public name as ``model``).
         self.deploy_adapters: dict[str, Any] = adapters or {}
         if context is not None:
             self.replica_id = context.instance_id
@@ -203,21 +188,15 @@ class SamplerManagement(LazyCleanupMixin, TaskQueueMixin):
         self._startup_async_done = False
 
     async def _complete_startup(self) -> None:
-        """The constructor's async half (see the class docstring for why it lives here).
-
-        Engine-actor readiness and template pinning are awaited once, from the
-        first :meth:`check_health` -- a failure there still fails the deployment
-        loudly, matching the old async-init semantics. Runs after the synchronous
-        constructor: ``_init_task_queue`` has installed the BackendGate that
-        ``call_backend`` needs.
+        """The constructor's async half: engine readiness and template pinning, awaited once
+        from the first :meth:`check_health`, after ``_init_task_queue`` installed the BackendGate
+        that ``call_backend`` needs.
         """
         actors = getattr(self.sampler, '_actors', ())
         await asyncio.gather(*(actor.__ray_ready__.remote() for actor in actors))
 
-        # Pin the chat template at construction when the deployment configured one, so the replica
-        # serves Trajectory inputs from its first request without waiting for the gateway's lazy
-        # name-based fallback. A pinned template also wins over any later /twinkle/set_template call
-        # (see the handler), which keeps that crude fallback from clobbering an explicitly chosen one.
+        # Pin the configured chat template so the replica serves Trajectory inputs from its first
+        # request; a pinned template also wins over any later /twinkle/set_template call.
         template = self._startup_template
         if template and hasattr(self.sampler, 'set_template'):
             template_kwargs = dict(template)
@@ -260,9 +239,8 @@ class SamplerManagement(LazyCleanupMixin, TaskQueueMixin):
         return await self.request_runtime.runtime_identity()
 
     async def check_health(self) -> None:
-        # First awaited instance method after the synchronous constructor: complete the
-        # async half once (engine readiness + template pin). A failure here fails the
-        # deployment loudly, exactly like the old async-init semantics.
+        # First awaited instance method after the sync constructor: complete the async half once;
+        # a failure here fails the deployment loudly.
         if not self._startup_async_done:
             self._startup_async_done = True
             await self._complete_startup()
@@ -316,9 +294,8 @@ def build_sampler_app(model_id: str,
     # Fail fast at builder time on bad sampler_type values.
     sampler_type = SAMPLER_SELECTOR.validate(sampler_type)
 
-    # Build the FastAPI app + middleware stack + routes via the shared scaffold,
-    # then bind the Ray Serve deployment. The Sampler passes its FastAPI
-    # title/description/version through ``fastapi_kwargs``.
+    # Build the app via the shared scaffold, then bind the deployment; the Sampler passes its
+    # FastAPI title/description/version through ``fastapi_kwargs``.
     managed = kwargs.get('sampling_context') is not None
 
     def register_routes(app: FastAPI, get_self: Any) -> None:
@@ -345,9 +322,8 @@ def build_sampler_app(model_id: str,
         attach_replica_id_header=True,
         on_shutdown=lambda servable: servable.shutdown(),
     )
-    # Same public-ingress credential as the pool router: without it the sampler's HTTP routes
-    # accept anonymous generation even when the gateway requires an api_key. Popped (not left in
-    # kwargs) because SamplerManagement's constructor does not take it.
+    # Same public-ingress credential as the pool router (else anonymous generation is accepted);
+    # popped because SamplerManagement's constructor does not take it.
     from twinkle_server.middleware.auth import install_api_key_gate
     install_api_key_gate(app, kwargs.pop('api_key', None))
 
@@ -358,9 +334,8 @@ def build_sampler_app(model_id: str,
         deployment_name='SamplerManagement',
         bind_args=(model_id, nproc_per_node, device_group, device_mesh, sampler_type, engine_args, queue_config,
                    data_plane_url),
-        # ``template`` / ``adapters`` are explicit named parameters, so they are not in
-        # ``kwargs``; forward them explicitly or the pinned-template / deployed-adapter
-        # branches in ``SamplerManagement.__init__`` never run.
+        # ``template`` / ``adapters`` are named parameters, not in ``kwargs``; forward them
+        # explicitly or the pinned-template / deployed-adapter branches never run.
         bind_kwargs={**kwargs, 'template': template, 'adapters': adapters},
     )
 

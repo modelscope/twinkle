@@ -1,14 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""H02b T18: load_peft_weights upcasts to the fp32 master ONLY under the FSDP2 wrap.
-
-``set_peft_model_state_dict`` copies into the parameters' existing dtype. Only FSDP2 trains from
-a float32 master (MixedPrecisionPolicy supplies the bf16 compute copy), so only there is the
-bf16 rounding a loss of trained bits; plain accelerate keeps the model dtype and computes under
-autocast, where an fp32 upcast mixes dtypes on non-autocast ops. The gate reads the REAL
-``_get_fsdp_plugin`` off the accelerator state; the upcast itself
-(``_match_master_weight_precision``) is the recorded seam -- its CALL is the behaviour under
-test. The adapter load runs through real peft on a real (tiny) LoRA model, CPU.
-"""
+"""load_peft_weights upcasts to the fp32 master ONLY under the FSDP2 wrap: only FSDP2
+trains from a float32 master; elsewhere an fp32 upcast mixes dtypes on non-autocast ops."""
 from __future__ import annotations
 
 from types import SimpleNamespace

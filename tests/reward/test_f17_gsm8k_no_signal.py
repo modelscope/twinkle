@@ -1,10 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""F17 row R-9: a math_verify scoring that reaches no verdict is NaN (no signal), never 0.
-
-Kills: R-9 -- the hard timeout used to score the row 0, training a timed-out sample as a wrong
-answer. Reverse: return False on timeout and the NaN / unscored_rows assertions go red.
-Oracle: the no-signal contract (NaN + unscored count); verdicts checked against hand-known answers.
-"""
+"""A math_verify scoring that reaches no verdict must be NaN (no signal), never 0; NaN rows
+are counted as unscored, not averaged into the accuracy."""
 import math
 
 from twinkle.reward.gsm8k import MathVerifyAccuracyReward, _HardTimeoutMathScorer

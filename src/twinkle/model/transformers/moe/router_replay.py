@@ -29,19 +29,15 @@ class _RouterReplayState:
     action: RouterReplayAction = None
     recorded_indices: torch.Tensor | None = None  # [num_tokens, topk]
     target_indices: torch.Tensor | None = None  # [num_tokens, topk]
-    # Per-token mask: True = replay ``target_indices`` for this token, False = recompute the routing
-    # natively from the current (drifting) weights. ``None`` = replay every token, which is byte-identical
-    # to the pre-mask behaviour. Shape ``[num_tokens]``, layer-independent (shared by every MoE block).
+    # Per-token mask [num_tokens], layer-independent: True = replay ``target_indices``,
+    # False = recompute natively; ``None`` = replay every token.
     target_mask: torch.Tensor | None = None
 
 
 class RouterReplay:
-    """Transformers routing replay: per-forward orchestration plus the backend capability
-    surface (mode resolution, whole-model injection, RECORD assembly, block registration
-    and EP=1 forward wrapping). A null object when replay is disabled.
-
-    The per-block engine state lives in the class-level ``_registry``; the wrapped block
-    forwards and ``expert_parallel._run_router`` read it via :meth:`get_replay_state`.
+    """Transformers routing replay orchestration and capability surface; a null object when
+    replay is disabled. Per-block engine state lives in the class-level ``_registry``, read
+    via :meth:`get_replay_state`.
     """
 
     _registry: dict[str, _RouterReplayState] = {}
@@ -119,12 +115,9 @@ class RouterReplay:
     def resolve_router_replay_action(action: Any) -> Optional[RouterReplayAction]:
         """Resolve a backend-neutral action token to this backend's ``RouterReplayAction`` enum.
 
-        Callers (swift/dev) stay backend-agnostic, so they pass the action as a plain
-        string (``'record'`` / ``'replay_forward'`` / ``'replay_backward'``) rather than importing a
-        backend-specific enum -- and they MUST: the Megatron backend's ``RouterReplayAction`` is a
-        different class (mcore's), so no single enum instance can drive both backends. ``None``
-        passes through; an already-enum value passes through; a string is looked up by value.
-        Mirrors ``twinkle.model.megatron.moe.router_replay.RouterReplay.resolve_router_replay_action``.
+        Callers MUST pass a plain string ('record' / 'replay_forward' / 'replay_backward'):
+        the Megatron backend's enum is a different class, so no enum instance drives both
+        backends. ``None`` and already-enum values pass through.
         """
         if action is None or isinstance(action, RouterReplayAction):
             return action
@@ -140,12 +133,8 @@ class RouterReplay:
     def resolve_router_replay_mode(mode: Any, *, allow_record: bool = False) -> Optional[RouterReplayAction]:
         """Resolve the dev-side mode scalar (``'R2'`` / ``'R3'``) to this backend's replay action.
 
-        The model layer owns the mode->action mapping, so the driver passes the SAME scalar on the R2 capture
-        pass and on the training forward and each call self-judges its action: ``'R3'`` always REPLAYS (the
-        sampler exported the generating-pass routing, which every replay forward must carry); ``'R2'`` RECORDs
-        on the capture pass (a ``forward_only`` whose inputs carry no routing yet -- *allow_record* is the
-        call-kind flag) and REPLAYS on the training forward. ``None`` / ``'disabled'`` disable replay for
-        this forward. Mirrors ``twinkle.model.megatron.moe.router_replay.RouterReplay.resolve_router_replay_mode``.
+        ``'R3'`` always REPLAYS; ``'R2'`` RECORDS when *allow_record* (the capture pass) else
+        REPLAYS; ``None`` / ``'disabled'`` disable replay for this forward.
         """
         if mode is None or mode == 'disabled':
             return None
@@ -161,15 +150,12 @@ class RouterReplay:
         model: nn.Module,
         replay_mask: torch.Tensor = None,
     ) -> None:
-        """Slice *routed_experts* into per-block
-        ``target_indices`` and inject them into the registered MoE blocks of *model*.
+        """Slice *routed_experts* into per-block ``[num_tokens, topk]`` ``target_indices``
+        and inject them into the registered MoE blocks of *model*.
 
-        Each block receives a ``[num_tokens, topk]`` slice covering the tokens
-        processed by that layer.
-
-        *replay_mask* (``[bs, seq_len]``, optional) is the per-token mask selecting which tokens replay the
-        reference routing vs recompute natively. It is split by the SAME SP call as *routed_experts* so it
-        stays token-aligned with the indices, then broadcast to every block (the mask is layer-independent).
+        *replay_mask* (``[bs, seq_len]``, optional) selects which tokens replay vs recompute;
+        it is split by the SAME SP call as *routed_experts* to stay token-aligned, then
+        broadcast to every block (the mask is layer-independent).
         """
         if routed_experts is None:
             return
@@ -182,9 +168,8 @@ class RouterReplay:
             raise ValueError(f'Expected routed_experts with shape [bs, seq_len, layers, topk], '
                              f'got {tuple(routed_experts.shape)}')
 
-        # SP: slice full-sequence routed_experts (and the per-token replay_mask) to local SP rank tokens.
-        # Both travel in one pad_and_split_inputs call so the mask is split identically to the indices and
-        # stays token-aligned with them.
+        # SP: slice routed_experts and replay_mask to local SP rank tokens in one
+        # pad_and_split_inputs call so the mask stays token-aligned with the indices.
         from ..strategy.sequence_parallel import _MODULE_TO_CTX
         sp = _MODULE_TO_CTX.get(model)
         sp_world_size = getattr(sp, 'world_size', None) or 1
@@ -229,11 +214,6 @@ class RouterReplay:
     def get_router_replay_data(model: nn.Module, batch_size=1) -> torch.Tensor | None:
         """Collect ``recorded_indices`` from all registered MoE blocks in *model*.
 
-        . note::
-            *ep_group* is accepted for signature parity with the Megatron
-            version but is unused in FSDP — routing runs before the EP
-            all-to-all so every EP rank records the same indices.
-
         Returns *None* when no MoE blocks have recorded routing data.
         """
         blocks = RouterReplay._find_moe_blocks_with_names(model)
@@ -267,11 +247,9 @@ class RouterReplay:
 
     @staticmethod
     def apply_router_replay_patch(model: nn.Module) -> None:
-        """Register MoE blocks and (for EP=1) wrap their forwards through
-        ``_run_router()`` so that routing replay works on the HF native path.
-
-        When EP > 1, ``expert_parallel.py`` already patches the forward through
-        ``_run_router()`` — only registration is needed.
+        """Register MoE blocks and (for EP=1) wrap their forwards through ``_run_router()``
+        so routing replay works on the HF native path. When EP > 1, ``expert_parallel.py``
+        already patches the forward — only registration is needed.
         """
         if getattr(model, '_rr_patched', False):
             return
@@ -280,16 +258,13 @@ class RouterReplay:
         if not blocks:
             return
 
-        # Walk *model*, find every MoE block and register it in ``_registry``.
-        # Safe to call multiple times — already-registered blocks are skipped.
+        # Register every MoE block in ``_registry``; already-registered blocks are skipped.
         for name, _ in blocks:
             if name not in RouterReplay._registry:
                 RouterReplay._registry[name] = _RouterReplayState()
 
-        # Determine if EP patches are already in place.
-        # When EP > 1 the block forward has already been replaced by
-        # patch_forward(); we only need to ensure replay_state is wired in.
-        # When EP = 1 the original HF forward is intact — wrap it.
+        # EP > 1: patch_forward() already replaced the forward; only replay_state wiring is
+        # needed. EP = 1: the original HF forward is intact — wrap it.
 
         # Check whether the first block's forward has already been EP-patched
         _, first_block = blocks[0]

@@ -1,16 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Regression guard for backend-worker env propagation (F9-④ / defect88).
-
-Server-side perf instruments (checkpoint_manager save_training/save_sampler total latency) gate on
-``TWINKLE_PERF`` in the Serve replica's ``os.environ`` -- the replica is where checkpoint_manager runs
--- and twinkle's own timing gate reads it in the training workers. The key must therefore reach both
-runtime envs: the backend workers' through ``SHARED_WORKER_ENV_KEYS`` -> ``build_propagated_env_vars``
--> the Ray runtime_env ``env_vars`` that seeds every worker, and the Serve applications' through
-``build_worker_env_vars()`` in ``ServerLauncher._deployment_options``. Otherwise the instruments stay
-silent even when the client sets ``TWINKLE_PERF=1`` (the F9-④ disk-fraction instrument emitted nothing
-before this fix).
-The worker setup hook (defect88) rides the same path and is guarded here against regression too.
-"""
+"""Backend-worker env propagation: TWINKLE_PERF and the worker setup hook must reach both the
+Ray worker runtime env and the Serve applications' runtime env, or the perf instruments stay silent."""
 from __future__ import annotations
 
 import os

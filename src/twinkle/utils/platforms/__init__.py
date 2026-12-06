@@ -14,9 +14,6 @@ from .npu import (
 )
 from .xpu import XPU, ensure_bkcl_nonuniform_env, ensure_xpu_compat
 
-# Run the detected platform's one-shot runtime fixups. This has to stay an
-# import-time side effect: the vLLM EngineCore subprocess only *imports*
-# twinkle.utils (through the worker extension) and never calls into Platform,
-# yet it still needs XPU's ``torch.xpu`` stub to be installed before vLLM
-# probes for an Intel XPU. No-op on GPU/NPU/Metax/MPS.
+# Must stay an import-time side effect: vLLM EngineCore subprocesses only import twinkle.utils
+# and still need the platform fixups (e.g. XPU's torch.xpu stub) before probing hardware.
 Platform.get_platform().bootstrap()

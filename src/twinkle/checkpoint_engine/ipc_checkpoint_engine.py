@@ -1,30 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Weight sync between a trainer and a sampler that share a GPU (colocation).
-
-The NCCL engine cannot be used for this. Two processes bound to the same device cannot form a NCCL
-communicator at all -- it fails with ``Duplicate GPU detected : rank 1 and rank 0 both on CUDA
-device``, so this is not a matter of picking the faster transport.
-
-What replaces it is CUDA IPC: the sender packs weights into a device buffer and hands the receiver a
-handle to it, and the receiver maps that same physical memory. Measured on one device, a cross-process
-IPC read runs at 2108 GB/s against 2123 GB/s for a plain same-process copy, versus 369 GB/s for a
-cross-device NCCL broadcast -- the bytes are not copied between processes at all, only mapped.
-
-Two things follow from the fact that the peers share a device, and both make this smaller than the
-NCCL engine rather than larger:
-
-* No rendezvous exchange. The endpoint is derived from the GPU's UUID, which both peers can read on
-  their own, so :meth:`build_topology` needs no metadata and the sampler's ``prepare`` result -- which
-  the manager discards anyway -- is not needed.
-* No shared rank space. Each pair gets a private channel, so a sending trainer rank is rank 0 of its
-  own two-member channel rather than of one group spanning the job. With one sampler process per GPU
-  that means every trainer rank sends, to the sampler on its own device, with no change to the caller
-  and none of the rank-0 bottleneck the broadcast topology has -- each rank already materialises the
-  full HF tensors. A tensor-parallel sampler is one process across several GPUs and so listens on only
-  one of them; then one rank per sampler sends and the rest sit out. See :meth:`build_topology`.
-
-ZMQ carries only handles and per-tensor metadata -- a few hundred bytes per bucket.
-"""
+"""Colocated weight sync via CUDA IPC: NCCL cannot connect two processes bound to the same GPU."""
 import os
 import re
 import torch
@@ -60,9 +35,8 @@ class IPCCheckpointEngine(CheckpointEngine):
 
     def __init__(self, bucket_size: int | None = None, channel: str = 'default', auth_key: str = '',
                  **kwargs) -> None:
-        # Smaller default than the NCCL engine's 3 GB: a bigger bucket buys nothing when the transfer
-        # is a mapping, and under colocation this buffer competes with the sampler for the same GPU.
-        # An explicit ``bucket_size`` (an overridden ``_bucket_size`` on the mixin) wins over it.
+        # Small default: the buffer competes with the sampler for the same GPU and a bigger bucket
+        # buys nothing for a mapping; an explicit bucket_size wins.
         self.bucket_size = bucket_size if bucket_size is not None else 512 << 20
         # Names the transport channel this engine serves, so two colocate managers over the same GPU
         # pair derive different sockets instead of unlinking each other's.
@@ -89,13 +63,7 @@ class IPCCheckpointEngine(CheckpointEngine):
     # ── rendezvous ───────────────────────────────────────────────────────
 
     def endpoint(self) -> str:
-        """The socket both peers derive independently from the device they share.
-
-        The platform helper obtains the physical device UUID for the current local device. The
-        channel is part of the path, so two colocate managers over the same GPU pair (a sampler
-        channel plus a model-to-model channel, say) each get their own socket instead of the
-        second bind unlinking the first one.
-        """
+        """Socket both peers derive from the shared device UUID; the channel keeps distinct managers' sockets apart."""
         uuid = str(Platform.get_vllm_device_uuid(Torch.get_current_device()))
         safe_channel = re.sub(r'[^A-Za-z0-9_.-]', '_', self.channel)
         return f'ipc:///tmp/twinkle-colocate-{safe_channel}-{uuid}.sock'
@@ -113,23 +81,11 @@ class IPCCheckpointEngine(CheckpointEngine):
         *,
         sender_ranks=None,
     ) -> tuple[dict[str, list[Any]], dict[str, list[Any]]]:
-        """Decide which trainer ranks have a sampler to talk to, and pair them up.
+        """Pair each sampler with one trainer sender rank; the remaining trainer ranks stay idle.
 
-        With one sampler process per GPU the two world sizes match, every trainer rank is rank 0 of its
-        own channel, and all of them send -- there is no rank-0 bottleneck, since each rank already
-        materialises the full HF tensors.
-
-        A tensor-parallel sampler is a single process holding ``tp`` GPUs, so ``rollout_world_size``
-        counts data-parallel replicas rather than devices and comes out ``tp`` times smaller. That
-        process receives once and fans the weights out to its own tp workers itself, so only one trainer
-        rank per sampler needs to send and the rest stay idle -- the same shape the NCCL engine uses,
-        and no weights are lost, because every trainer rank holds the same full tensors anyway.
-
-        Which rank that is follows from where the sampler listens. Measured: a process given
-        ``CUDA_VISIBLE_DEVICES=0,1`` reports ``current_device()`` on the *first* of them, so its endpoint
-        is that GPU's, and the trainer rank sharing that GPU is the one whose index is a multiple of
-        ``tp``. Nothing here has to match them up explicitly: the endpoint is derived from the GPU, so
-        the pairing falls out of both peers being on it.
+        The sender is the trainer rank sharing the GPU the sampler listens on (every ``tp``-th
+        rank for a tensor-parallel sampler). ``trainer_world_size`` must be a whole multiple of
+        ``rollout_world_size`` unless explicit ``sender_ranks`` are given.
         """
         if sender_ranks is None:
             if rollout_world_size <= 0 or trainer_world_size % rollout_world_size:
@@ -167,9 +123,8 @@ class IPCCheckpointEngine(CheckpointEngine):
         endpoint = self.endpoint()
         self._context = zmq.Context()
         self.socket = self._context.socket(zmq.PAIR)
-        # Without a bound timeout, a topology mismatch -- a receiver whose endpoint points at a GPU
-        # nobody binds -- blocks forever on the first frame; with one, the auth helpers turn the
-        # timeout into a RuntimeError that names where it waited.
+        # Bound both directions so a peer that never binds surfaces as a RuntimeError from the
+        # auth helpers instead of an unbounded hang.
         self.socket.setsockopt(zmq.RCVTIMEO, _ZMQ_TIMEOUT_MS)
         self.socket.setsockopt(zmq.SNDTIMEO, _ZMQ_TIMEOUT_MS)
         if rank == _SENDER_RANK:
@@ -241,13 +196,7 @@ class IPCCheckpointEngine(CheckpointEngine):
         self._handle = reduce_tensor(self.send_buf)
 
     def _record_fingerprint(self, side: str, seq: int, name: str, tensor: torch.Tensor) -> None:
-        """Append one tensor's exact fingerprint to this side's reconciliation file, if the probe is on.
-
-        Delegates to the shared recorder. ``via='ipc'`` keeps these rows apart from the ones the
-        transport-agnostic sites write, because this pair brackets a different span -- the sender's
-        buffer and the receiver's mapping of it -- than the publish / sampler-arrival pair does, and
-        a run may legitimately produce both.
-        """
+        """Append one tensor's fingerprint to this side's reconciliation file, if the probe is on."""
         from twinkle.checkpoint_engine.weight_keys import record_weight_fingerprint
         record_weight_fingerprint('ipc', side, seq, name, tensor, tag=f'ch{self.channel}.rank{self.rank}')
 
@@ -347,10 +296,10 @@ class IPCCheckpointEngine(CheckpointEngine):
                 break
 
     def _map(self, handle) -> torch.Tensor:
-        """Map the sender's buffer, reusing the mapping while the handle keeps describing it.
+        """Map the sender's buffer, reusing the mapping while the handle describes the same memory.
 
-        Re-mapping on every bucket is what makes device memory look like it is growing during a sync,
-        so the signature comparison here is load-bearing rather than an optimisation.
+        The signature comparison is load-bearing: re-mapping per bucket makes device memory
+        appear to grow during a sync.
         """
         signature = self._handle_signature(handle)
         if self._mapped is not None and signature == self._mapped_signature:
@@ -379,11 +328,7 @@ class IPCCheckpointEngine(CheckpointEngine):
 
     @staticmethod
     def _handle_signature(handle) -> tuple:
-        """Identify the memory a handle refers to, by the parts of it that compare cleanly.
-
-        Locally implemented rather than shared with the sampler's worker extension, which has the same
-        helper: the sampler imports this package, so importing it back would be circular.
-        """
+        """Identify the memory a handle refers to; kept local because importing the sampler's copy would be circular."""
         if isinstance(handle, dict):
             return tuple(handle.items())
         _, args = handle

@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Adapter publication must respect offloaded FSDP shards and preserve the trainer."""
 
 import os
 import time

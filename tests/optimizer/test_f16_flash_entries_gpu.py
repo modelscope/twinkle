@@ -1,21 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""F16(c) / T12-1: the three FlashAttention entries record a hand-computed bound on REAL kernels.
-
-U4_report.md T12-1 (其余): the tracker wrapped only softmax/sdpa/dense; varlen / FA3 / zigzag were
-unrecorded. The H02b round added the varlen / shared-forward entries to ``_FLASH_ENTRIES``.
-This file exercises the REAL installed FA2 (2.8.3) CUDA kernels -- not the
-fake-module surface the CPU sibling test uses -- and measures what the installed build actually
-exports:
-
-  * ``flash_attn_func`` (dense) and ``flash_attn.flash_attn_interface._flash_attn_forward`` exist
-    and record ``max||q|| * max||k|| * scale`` (hand-computed, independent of the kernel output).
-  * FA2 exports ``flash_attn_varlen_func`` / ``_flash_attn_varlen_forward``; both are in
-    ``_FLASH_ENTRIES``, so the real FA2 varlen path records too, and each namespace (package
-    re-export and interface) is wrapped. ``_flash_attn_varlen_func`` exists in no FA release.
-  * FA3 ships as the top-level ``flash_attn_interface`` module and is wrapped as a third
-    namespace; where it is not installed the FA3 leg is BLOCKED, measured by
-    ``importlib.util.find_spec``.
-"""
+"""The FlashAttention entries record a hand-computed ``max||q||*max||k||*scale`` bound on the
+real installed FA2/FA3 CUDA kernels; each exported namespace must be wrapped."""
 import importlib.util
 import math
 

@@ -36,9 +36,8 @@ logger = get_logger()
 class TwinkleClient:
     """Owner of one connected transport, remote session, and heartbeat thread.
 
-    Use :meth:`connect` (normally through ``init_twinkle_client``) for remote I/O.
-    ``__init__`` only accepts already-established state, which keeps partial
-    connection failures from publishing a client or leaking a heartbeat thread.
+    Use :meth:`connect` for remote I/O; ``__init__`` only accepts already-established
+    state so partial connection failures never publish a client or leak a thread.
     """
 
     def __init__(
@@ -134,9 +133,7 @@ class TwinkleClient:
         data = response.json()
         return CapacityInfoResponse(**data)
 
-    # ------------------------------------------------------------------
-    # Internal helpers
-    # ------------------------------------------------------------------
+    # ── Internal helpers ──
 
     def _get_url(self, endpoint: str) -> str:
         """Construct full URL for an endpoint."""
@@ -162,13 +159,8 @@ class TwinkleClient:
         return CreateSessionResponse(**resp.json()).session_id
 
     def _touch_session_loop(self) -> None:
-        """Background loop: touch the session every ``_heartbeat_interval`` seconds.
-
-        Uses a fixed-rate design: the wall-clock period between successive
-        server-side heartbeats stays close to ``_heartbeat_interval`` regardless
-        of how long the HTTP call takes, by subtracting elapsed time from the
-        subsequent sleep.
-        """
+        """Touch the session every ``_heartbeat_interval`` seconds at a fixed rate:
+        elapsed call time is subtracted from the subsequent sleep."""
         import time
         while not self._stop_event.is_set():
             t0 = time.monotonic()
@@ -248,9 +240,7 @@ class TwinkleClient:
 
         return DataLoader(dataset, transport=self._transport, **kwargs)
 
-    # ------------------------------------------------------------------
-    # Health Check
-    # ------------------------------------------------------------------
+    # ── Health Check ──
 
     def health_check(self) -> bool:
         """
@@ -284,9 +274,7 @@ class TwinkleClient:
         self._transport.cached_capabilities = capabilities
         return capabilities
 
-    # ------------------------------------------------------------------
-    # Training Runs
-    # ------------------------------------------------------------------
+    # ── Training Runs ──
 
     def list_training_runs(self, limit: int = 20, offset: int = 0) -> list[TrainingRun]:
         """
@@ -355,9 +343,7 @@ class TwinkleClient:
         data = response.json()
         return TrainingRun(**data)
 
-    # ------------------------------------------------------------------
-    # Checkpoints
-    # ------------------------------------------------------------------
+    # ── Checkpoints ──
 
     def list_checkpoints(self, run_id: str) -> list[Checkpoint]:
         """
@@ -447,9 +433,7 @@ class TwinkleClient:
         response = self._transport.delete(url, params=params, timeout=timeout)
         return DeleteCheckpointResponse.model_validate(response.json())
 
-    # ------------------------------------------------------------------
-    # Weights Info
-    # ------------------------------------------------------------------
+    # ── Weights Info ──
 
     def get_weights_info(self, twinkle_path: str) -> WeightsInfoResponse:
         """
@@ -469,15 +453,11 @@ class TwinkleClient:
         data = response.json()
         return WeightsInfoResponse(**data)
 
-    # ------------------------------------------------------------------
-    # Convenience Methods
-    # ------------------------------------------------------------------
+    # ── Convenience Methods ──
 
     def get_latest_checkpoint_path(self, run_id: str) -> str | None:
         """
         Get the filesystem path to the latest checkpoint for a training run.
-
-        Useful for resume training — returns the path to the most recent checkpoint.
 
         Args:
             run_id: The training run identifier.

@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""HTTP request counts and latency at the FastAPI ingress."""
 from __future__ import annotations
 import asyncio
 import time
@@ -14,19 +13,8 @@ _OPERATIONS = METERED_TASK_TYPES | {'asample', 'session_heartbeat', 'retrieve_fu
 def create_metrics_middleware(deployment: str) -> Callable:
     """Return a FastAPI ``http`` middleware that records request metrics.
 
-    Usage inside a ``build_*_app()`` function::
-
-        from twinkle_server.telemetry.http_middleware import create_metrics_middleware
-        from twinkle_server.telemetry.tracing import create_tracing_middleware
-
-        app.middleware('http')(verify_token)
-        app.middleware('http')(create_tracing_middleware("Model"))
-        app.middleware('http')(create_metrics_middleware("Model"))   # outermost
-
-    FastAPI executes middleware in LIFO order, so the **last** middleware
-    registered is the outermost wrapper. Register metrics last so its
-    latency observation covers the full request path including tracing
-    overhead and authentication.
+    FastAPI executes middleware in LIFO order, so register metrics LAST (outermost)
+    for its latency observation to cover tracing and authentication.
     """
 
     async def metrics_middleware(request: Any, call_next: Callable) -> Any:

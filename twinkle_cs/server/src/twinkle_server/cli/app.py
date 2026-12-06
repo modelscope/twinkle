@@ -1,17 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Typer-based operations CLI.
-
-Provides these subcommands:
-
-- ``launch``           — start the Twinkle Server from a YAML config.
-- ``check-config``     — validate a config file; exit 0 on success, non-zero
-                        with the validation error on failure.
-- ``print-config``     — emit the fully resolved + normalized ``ServerConfig``
-                        as YAML or JSON.
-- ``clear persistence``— delete persisted state for the namespace derived
-                        from a config file.
-- ``migrate-checkpoints`` — inspect or migrate checkpoint storage offline.
-"""
 from __future__ import annotations
 
 import asyncio
@@ -65,8 +52,7 @@ def _load_config(path: Path) -> ServerConfig:
         typer.echo(f'error: {e}', err=True)
         raise typer.Exit(code=2)
     except pydantic.ValidationError as e:
-        # Narrowed from a bare ``except Exception`` so unrelated errors are not
-        # mislabelled as "invalid configuration".
+        # Keep this narrow so unrelated errors are not mislabelled as invalid config.
         typer.echo(f'error: invalid configuration\n{e}', err=True)
         raise typer.Exit(code=2)
 
@@ -79,9 +65,8 @@ def launch_cmd(
     """Start the Twinkle Server from a YAML config file."""
     cfg = _load_config(config)
 
-    # Defer the heavy launcher import until after config validation so the
-    # failure path stays cheap (and a missing Ray install doesn't block
-    # `check-config`). ``launch_server`` is the single launch choke point.
+    # Defer the heavy launcher import until after config validation so
+    # `check-config` stays cheap and works without a Ray install.
     from twinkle_server.launcher import launch_server
 
     launch_server(config=cfg, ray_namespace=namespace or cfg.ray_namespace)
@@ -157,11 +142,7 @@ def migrate_checkpoints_cmd(
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Programmatic entry point used by ``__main__.py`` and tests.
-
-    Runs the typer app in standalone mode and converts its ``SystemExit``
-    into a plain return code so callers can react without re-trapping.
-    """
+    """Run the typer app in standalone mode and return its exit code."""
     try:
         app(args=argv, standalone_mode=True)
     except SystemExit as exc:

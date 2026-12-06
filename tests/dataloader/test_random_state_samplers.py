@@ -1,6 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 
-# dataloader RNG/sampler tests (plan T10c-01..T10c-08).
 import random
 
 import numpy as np
@@ -13,7 +12,7 @@ from twinkle.dataloader.random_state import (SampleIndex, derive_seed, isolated_
 
 
 class TestDeriveSeed:
-    """T10c-01: stability and spread of the splitmix64-style combiner."""
+    """Stability and spread of the splitmix64-style combiner."""
 
     def test_deterministic(self):
         assert derive_seed(42, 0, 1) == derive_seed(42, 0, 1)
@@ -40,7 +39,7 @@ class TestSampleIndex:
 
 
 class TestSeedProcessRng:
-    """T10c-02: all three process generators follow the seed."""
+    """All three process generators follow the seed."""
 
     def test_python_rng_reproducible(self):
         seed_process_rng(123)
@@ -50,7 +49,7 @@ class TestSeedProcessRng:
 
 
 class TestIsolatedRandomState:
-    """T10c-03: deterministic inside, restored on the way out."""
+    """Deterministic inside, restored on the way out."""
 
     def test_state_restored_on_exit(self):
         before = (random.getstate(), np.random.get_state(), torch.get_rng_state())
@@ -79,7 +78,7 @@ class TestIsolatedRandomState:
 
 
 class TestEpochSampler:
-    """T10c-05: epoch entropy and reproducibility; the group_by_length guards."""
+    """Epoch entropy and reproducibility; the group_by_length guards."""
 
     def test_no_shuffle_is_sequential(self):
         assert list(iter(EpochSampler(5, shuffle=False))) == [0, 1, 2, 3, 4]
@@ -131,7 +130,7 @@ class _FlakyList:
 
 
 class TestMapRetryDataset:
-    """T10c-06/T10c-07: retry with substitution, and the exhaustion guard."""
+    """Retry with substitution, and the exhaustion guard."""
 
     def test_good_sample_reads_through(self):
         ds = MapRetryDataset(_FlakyList(5, bad_index=99), max_retries=3)
@@ -188,7 +187,7 @@ class _RangeIterable(torch.utils.data.IterableDataset):
 
 
 class TestStreamShardDataset:
-    """T10c-08: batch slicing, sharding, resume skip, and the too-small tail drop."""
+    """Batch slicing, sharding, resume skip, and the too-small tail drop."""
 
     # StreamShardDataset streams SAMPLES (batching is the DataLoader's job); batch_size only
     # fixes the global group the mesh slices for shard alignment.

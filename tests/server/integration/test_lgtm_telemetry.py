@@ -1,24 +1,7 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""End-to-end OTLP telemetry tests against a local LGTM stack.
+"""Requires a reachable LGTM stack (cd cookbook/observability && docker compose up -d).
 
-Bring the stack up with:
-  cd cookbook/observability && docker compose up -d
-Then point the test at it:
-  TWINKLE_TEST_OTLP_ENDPOINT=http://localhost:4317 \
-  TWINKLE_TEST_GRAFANA_URL=http://localhost:3000 \
-    pytest tests/server/integration/test_lgtm_telemetry.py -xvs
-
-Tests covered:
-- correlation keys land on business spans through the OTLP pipeline;
-- four ``ServerState`` instances over one backend report the gauge value
-  exactly once (no 4× inflation from worker count);
-- the cleanup leader can crash and another instance takes over without the
-  gauge going permanently dark;
-- every panel target query in ``cookbook/observability/grafana/dashboards/
-  twinkle-overview.json`` evaluates against Mimir (panel ↔ metric drift
-  detection).
-
-Skips when the LGTM stack is not reachable.
+Endpoints via TWINKLE_TEST_OTLP_ENDPOINT / TWINKLE_TEST_GRAFANA_URL; skips when unreachable.
 """
 from __future__ import annotations
 
@@ -72,12 +55,8 @@ pytestmark = pytest.mark.skipif(
 def _force_replace_global_providers(tracer_provider, meter_provider) -> None:
     """Force-replace the global OTel providers even if another test already set them.
 
-    OTel's setter is one-shot per process — earlier conftest setup may have
-    installed an in-memory exporter, and we'd otherwise inherit it. We also
-    drop OTel's internal meter cache (``_PROXY_METER`` instances cache the
-    *parent provider* on construction), so the next ``metrics.get_meter()``
-    call rebinds to the new provider instead of returning the cached
-    instance bound to the dead one.
+    OTel's setter is one-shot per process and proxy meters cache the parent provider,
+    so reset the Once guards and clear the meter cache to rebind to the new provider.
     """
     from opentelemetry import metrics, trace
     from opentelemetry.util._once import Once
@@ -88,10 +67,8 @@ def _force_replace_global_providers(tracer_provider, meter_provider) -> None:
 
     metrics._METER_PROVIDER_SET_ONCE = Once()  # type: ignore[attr-defined]
     metrics._METER_PROVIDER = None  # type: ignore[attr-defined]
-    # OTel's _ProxyMeterProvider caches meters in ``_meters``; if a prior test
-    # already pulled a meter via ``metrics.get_meter(...)``, the cached
-    # instance is wired to the old provider and the new one would never see
-    # its instruments. Clear the cache so the next get_meter() call rebinds.
+    # Proxy meters cache the parent provider; clear _meters so the next
+    # get_meter() rebinds to the new provider instead of the dead one.
     _proxy = getattr(metrics, '_PROXY_METER_PROVIDER', None)
     if _proxy is not None and hasattr(_proxy, '_meters'):
         try:
@@ -105,11 +82,8 @@ def _force_replace_global_providers(tracer_provider, meter_provider) -> None:
 def _telemetry_session(service_name: str, *, export_interval_ms: int = 1000):
     """Initialize a fresh OTLP pipeline; flush + shutdown at exit.
 
-    Shutting providers down on exit (in addition to force_flush) is what
-    keeps multi-test runs honest — without it, the previous test's
-    PeriodicExportingMetricReader thread stays alive and races the next
-    test's exporter for the OTLP collector's attention, which in practice
-    drops the next test's metric stream.
+    Shutdown (not just flush) is required: a lingering PeriodicExportingMetricReader
+    thread from a prior test races the next exporter and drops its metric stream.
     """
     from opentelemetry.exporter.otlp.proto.grpc.metric_exporter import OTLPMetricExporter
     from opentelemetry.exporter.otlp.proto.grpc.trace_exporter import OTLPSpanExporter
@@ -180,11 +154,8 @@ def _query_mimir_instant(promql: str,
                          require_data: bool = False) -> list | None:
     """Issue a PromQL instant query through Grafana's datasource proxy.
 
-    With ``require_data=True`` the helper keeps polling while Mimir replies
-    success-but-empty (the typical state during the seconds between an OTLP
-    push and the next scrape/index cycle); without it the first successful
-    response wins — useful for syntax-only checks like the dashboard panel
-    tests.
+    require_data=True keeps polling through success-but-empty replies (OTLP push to
+    Mimir scrape lag); otherwise the first successful response wins (syntax checks).
     """
     url = f'{GRAFANA_URL}/api/datasources/proxy/uid/prometheus/api/v1/query'
     last_result: list | None = None
@@ -205,14 +176,7 @@ def _query_mimir_instant(promql: str,
 
 
 # ---------- active_sessions does not inflate by deployment-count --------- #
-#
-# The metric test runs BEFORE the trace test on purpose: once a trace test
-# has installed an OTLP-backed TracerProvider and we shut it down on exit,
-# the OTel module-level state is left in a configuration where the next
-# metric-pushing test's PeriodicExportingMetricReader silently drops its
-# output (the OTLP collector still treats the prior session as live). The
-# trace test only consumes spans (Tempo, not Mimir) so it is unaffected by
-# the metric test's leftover state, which is why this ordering is robust.
+# Metric test must run before the trace test: shut-down OTLP trace state drops later metric exports.
 
 
 @pytest.mark.asyncio
@@ -237,10 +201,8 @@ async def test_active_sessions_no_4x_inflation() -> None:
             for _ in range(5):
                 await instances[0].create_session({})
             await asyncio.sleep(3.0)  # let leader publish + OTLP export
-            # Filter by service so other test runs don't contaminate. Use
-            # ``require_data=True`` so the helper keeps polling through the
-            # several seconds between OTLP push and Mimir scrape/index instead
-            # of bailing on the first success-but-empty response.
+            # Filter by service to avoid contamination; require_data=True polls
+            # through the OTLP-push-to-Mimir-scrape lag instead of empty replies.
             result = _query_mimir_instant(
                 f'sum(twinkle_sessions_active{{job=~".*{service}.*",service_name="{service}"}})'
                 f' or twinkle_sessions_active{{service_name="{service}"}}',
@@ -260,9 +222,7 @@ async def test_active_sessions_no_4x_inflation() -> None:
 
 
 def test_business_span_with_correlation_visible_e2e() -> None:
-    """A business span carrying twinkle.session_id / twinkle.model_id is
-    retrievable from the trace store after going through the OTLP pipeline.
-    """
+    """A business span with twinkle.session_id / twinkle.model_id is retrievable from Tempo via OTLP."""
     from opentelemetry import trace
 
     from twinkle_server.telemetry.correlation import MODEL_ID, SESSION_ID
@@ -318,9 +278,7 @@ def _panel_query_strings() -> list[tuple[str, str]]:
 def test_dashboard_panel_queries_evaluate(title: str, expr: str) -> None:
     """Every dashboard panel target must POST cleanly to Mimir.
 
-    We don't require the result to be non-empty — many panels read metrics
-    that need actual workloads to populate (e.g. GPU utilization) — only
-    that Mimir parses the query without an error.
+    Empty results are fine (panels need real workloads); only query parsing is checked.
     """
     url = f'{GRAFANA_URL}/api/datasources/proxy/uid/prometheus/api/v1/query'
     r = httpx.get(url, params={'query': expr}, timeout=5.0)

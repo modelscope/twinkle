@@ -61,10 +61,8 @@ class OPOAdvantage(Advantage):
             response_lengths = torch.tensor(response_lengths, dtype=rewards.dtype, device=rewards.device)
 
         rewards = reduce_rewards(rewards, kwargs.get('reward_weights'))
-        # A never-scored row stays NaN through the KL fold and is kept out of the length-weighted
-        # baseline. Imputing 0 is worse here than a plain mean: the fake score adds nothing to the
-        # numerator but the row's LENGTH still lands in the denominator, diluting the baseline that
-        # every scored row in the group is measured against.
+        # A never-scored row stays NaN and out of the length-weighted baseline; a fake 0 would still
+        # add its length to the denominator, diluting the baseline for every scored row.
         rewards = apply_kl_in_reward(
             rewards,
             kl_in_reward=kwargs.get('kl_in_reward', False),

@@ -1,11 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Blocking_Call_Boundary integration tests.
-
-These exercise the real ``TaskQueueMixin.call_backend`` through a minimal harness
-that sets only the two attributes it uses (a dedicated executor and the optional
-Admission_Gate), constructed exactly as ``_init_task_queue`` does. The backend is a
-deliberately slow plain callable -- no GPU, Megatron, or Ray involved.
-"""
 from __future__ import annotations
 
 import asyncio
@@ -197,8 +190,7 @@ async def test_probe_times_out_while_same_serial_actor_is_busy():
 
 @pytest.mark.asyncio
 async def test_sampler_without_gate_runs_two_calls_concurrently():
-    """Case 3 / opt-in: with the gate disabled (SamplerManagement), two backend
-    calls are in flight at once rather than serialized."""
+    """With the gate disabled (SamplerManagement), two backend calls run concurrently."""
     h = _Harness(gate_enabled=False)
     try:
         loop = asyncio.get_running_loop()

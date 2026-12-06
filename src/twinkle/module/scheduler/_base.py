@@ -4,8 +4,7 @@ from __future__ import annotations
 
 class ScheduleShapeGuardMixin:
     # Keep the schedule horizon out of state_dict so a resume rebuilt with a new max_steps keeps its
-    # own construction spec instead of being clobbered by the checkpoint's old horizon (defect69);
-    # HF's closure-bound lambdas already behave this way. last_epoch/base_lrs still round-trip.
+    # own construction spec; last_epoch/base_lrs still round-trip.
     _SHAPE_KEYS = ('num_training_steps', 'num_warmup_steps', 'num_cycles')
 
     def state_dict(self):

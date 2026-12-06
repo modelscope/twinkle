@@ -88,9 +88,8 @@ def create_galore_param_groups(model: nn.Module, param_groups: List[Dict[str, An
         'proj_type': config.proj_type,
     }
     if config.quantize:
-        # QGaLore reads its quantization settings off the param group, exactly where it reads rank /
-        # proj_type. The key names are q_galore_torch's, not ours, so they are spelled verbatim; the
-        # plain GaLore optimizers never see them (this branch is gated on config.quantize).
+        # QGaLore reads its quantization settings off the param group; the key names are
+        # q_galore_torch's, spelled verbatim (plain GaLore optimizers never see them).
         galore_defaults['quant'] = config.proj_quant
         galore_defaults['quant_n_bit'] = config.proj_bits
         galore_defaults['quant_group_size'] = config.proj_group_size

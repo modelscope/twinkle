@@ -1,20 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Checkpoint Engine for weight synchronization between trainer and rollout.
-
-``CheckpointEngineManager`` supports three synchronization modes: direct
-generator streaming for local objects (``naive``), CUDA IPC for colocated Ray
-actors (``colocate``), and NCCL/HCCL for disaggregated Ray actors
-(``standalone``).
-
-Reference: https://github.com/volcengine/verl/tree/main/verl/checkpoint_engine
-
-Usage:
-    >>> from twinkle.checkpoint_engine import CheckpointEngineManager
-    >>>
-    >>> manager = CheckpointEngineManager(model=model, sampler=sampler)
-    >>> manager.sync_weights()  # blocking call
-"""
-
 from .base import CheckpointEngine, TensorMeta
 from .delta import DeltaShardedCheckpointEngine, DeltaSyncConfig
 from .hccl_checkpoint_engine import HCCLCheckpointEngine

@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Owned Ray/Serve effects for sampling instances; no training lifecycle dependency."""
 
 from __future__ import annotations
 import asyncio

@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Internal HTTP adapter used by Model and Sampler component deployments."""
 from __future__ import annotations
 import uuid
 from typing import Any

@@ -1,55 +1,11 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Liger Fused Linear GRPO loss.
+"""Liger fused lm_head + GRPO policy-gradient loss.
 
-Fuses the final ``lm_head`` matmul with the GRPO policy-gradient objective so
-the full ``(B, T, V)`` logits tensor is never materialised — the same memory +
-bandwidth win as the fused cross-entropy loss, but for RL fine-tuning of
-large-vocab models.
-
-Contract with the model forward
---------------------------------
-Like :class:`~twinkle.loss.liger_fused_linear_cross_entropy.LigerFusedLinearCrossEntropyLoss`
-this loss sets ``require_logits = True`` / ``require_logps = False`` so
-``TransformersModel.forward`` keeps ``outputs['logits']`` and skips the
-``selective_log_softmax`` pass, and ``fused_lm_head = True`` so the forward runs
-under ``TransformersFusedCEPatch``: the lm_head is replaced by identity, so
-``outputs['logits']`` is actually the last hidden state ``[B, T, H]`` and the
-patch stashes the lm_head module under ``outputs['lm_head']``. This loss then
-reads both and calls Liger's fused GRPO kernel
-(``liger_kernel.chunked_loss.LigerFusedLinearGRPOLoss``), which computes the
-per-token log-probs internally from the hidden states and ``lm_head.weight``.
-
-Defensive fallback (device-agnostic)
-------------------------------------
-This class subclasses :class:`~twinkle.loss.grpo.GRPOLoss`, so whenever the
-fused path is unusable it degrades transparently to the pure-torch GRPO family
-loss (same objective, just without the fusion). The fused path is skipped when:
-
-  * ``outputs['lm_head']`` is absent — the forward ran unpatched because it had to
-    return real logits (``return_logits``, sampling replay). Here
-    ``outputs['logits']`` already holds them, so the base ``GRPOLoss``
-    consumes them directly.
-  * ``advantages is None`` — an ill-defined GRPO step (ref-logps-only / eval);
-    the base loss returns a zero loss that still flows through autograd.
-  * ``liger_kernel`` is not installed, or the fused kernel raises for any reason
-    (unsupported shape on the Ascend backend, a Triton compile failure on CUDA,
-    a version mismatch, an OOM inside the fused kernel). The loss logs one
-    warning, marks the fused path broken so subsequent calls skip straight to
-    the fallback, materialises the logits via ``F.linear(hidden, lm_head.weight)``
-    and runs the standard GRPO objective on them.
-
-So selecting this loss is always safe on both NPU and CUDA: best case the fused
-kernel saves the logits memory, worst case it degrades to the standard GRPO
-path. There are no ``torch.cuda`` / ``Platform.is_npu`` probes — hardware
-dispatch is delegated to Liger, and the guard is purely exception-based.
-
-No token shift here
--------------------
-Twinkle templates pre-shift labels via ``_roll_labels`` (``template/base.py``),
-so ``labels[i]`` is already the target for the prediction made at position
-``i`` and ``hidden[i]`` predicts it. Liger's fused GRPO forward consumes the
-``(hidden, selected_token_ids, attention_mask)`` triple positionally aligned —
-matching how the fused-CE loss feeds ``(hidden, labels)`` without re-shifting.
+Caller constraints: labels are pre-shifted by the template (never re-shift here); under
+``fused_lm_head`` ``outputs['logits']`` holds the last hidden state ``[B, T, H]`` and the lm_head
+module is stashed under ``outputs['lm_head']``. Falls back to the pure-torch GRPO family loss
+whenever the fused path is unusable: unpatched forward (no ``lm_head``), ``advantages is None``,
+missing liger_kernel, or any kernel exception (one warning, then the fused path stays disabled).
 """
 from __future__ import annotations
 
@@ -122,9 +78,8 @@ class LigerFusedLinearGRPOLoss(GRPOLoss):
         self.loss_type = loss_type
         self.max_completion_length = max_completion_length
         self.importance_sampling_level = importance_sampling_level
-        # Defer Liger construction to the first fused call so a missing
-        # liger_kernel degrades to the pure-torch fallback instead of erroring
-        # at set_loss() time.
+        # Defer Liger construction to the first fused call so a missing liger_kernel degrades
+        # to the pure-torch fallback instead of erroring at set_loss() time.
         self._liger_kwargs = dict(
             beta=beta,
             compiled=compiled,
@@ -185,9 +140,8 @@ class LigerFusedLinearGRPOLoss(GRPOLoss):
 
         loss_mask = (labels != self.ignore_index)
         if self.overlong_filter and truncated is not None:
-            # Overlong completions are excluded from the objective entirely, not just from the logps frame:
-            # masking them here (before the advantage reduction and the kernel call) keeps the loss, the
-            # per-sequence advantage and the kernel's own token normalizer on the same token set.
+            # Exclude overlong completions before the advantage reduction and the kernel call so the
+            # loss, the per-sequence advantage and the kernel's token normalizer share one token set.
             truncated_mask = torch.as_tensor(truncated, dtype=torch.bool, device=device).reshape(-1, 1)
             loss_mask = loss_mask & ~truncated_mask
         # -100 is not a valid vocab id; map masked positions to 0 (excluded by mask).
@@ -258,8 +212,7 @@ class LigerFusedLinearGRPOLoss(GRPOLoss):
                 self._fused_broken = True
 
         # ── Fallback: pure-torch GRPO family loss ──
-        # Under the fused-CE patch outputs['logits'] holds hidden states, so
-        # materialise real logits before delegating to the base implementation.
+        # outputs['logits'] holds hidden states under the patch; materialise real logits first.
         if have_head:
             outputs = self._materialise_logits(outputs, lm_head)
         return super().__call__(

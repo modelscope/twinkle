@@ -1,10 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""
-Base class for session-bound resource lifecycle management.
-
-This module provides a generic mixin for managing resources (adapters, processors, etc.)
-that are bound to user sessions and should expire when their session expires.
-"""
 from __future__ import annotations
 
 import asyncio
@@ -22,20 +16,11 @@ logger = get_logger()
 
 
 class SessionResourceMixin(ABC):
-    """Base mixin for managing session-bound resources with automatic expiration.
+    """Base mixin for session-bound resources with automatic expiration.
 
-    This mixin tracks resources and automatically expires them when their
-    associated session expires or when they exceed their maximum lifetime.
-
-    Inheriting classes should:
-    1. Call _init_resource_manager() in __init__
-    2. Override _on_resource_expired() to handle resource-specific cleanup
-    3. Optionally override _validate_registration() for custom validation
-
-    Attributes:
-        _resource_timeout: Session inactivity timeout in seconds.
-        _resource_max_lifetime: Maximum lifetime in seconds for any resource.
-        _resource_records: Dict mapping resource_id -> resource info dict.
+    Subclasses must call _init_resource_manager() in __init__ and override
+    _on_resource_expired(); _validate_registration() may be overridden for
+    custom validation.
     """
 
     # Type hint for state attribute that inheriting classes must provide
@@ -49,22 +34,18 @@ class SessionResourceMixin(ABC):
         resource_timeout: float = 1800.0,
         resource_max_lifetime: float | None = None,
     ) -> None:
-        """Initialize the resource manager.
-
-        This should be called in the __init__ of the inheriting class.
+        """Initialize the resource manager; call from the subclass __init__.
 
         Args:
-            resource_timeout: Timeout in seconds to determine if a session is alive.
-                Default is 1800.0 (30 minutes).
-            resource_max_lifetime: Maximum lifetime in seconds for a resource regardless
-                of session liveness. None means no max lifetime limit.
+            resource_timeout: Session inactivity timeout in seconds.
+            resource_max_lifetime: Maximum resource lifetime in seconds regardless
+                of session liveness; None means no limit.
         """
         self._resource_timeout = resource_timeout
         self._resource_max_lifetime = resource_max_lifetime
 
-        # Resource lifecycle tracking
-        # Dict mapping resource_id -> lifecycle metadata, including the last time
-        # the shared state backend confirmed that the owning session was alive.
+        # resource_id -> lifecycle metadata, including the last time the shared state
+        # backend confirmed that the owning session was alive.
         self._resource_records: dict[str, dict[str, Any]] = {}
 
         # Countdown task
@@ -74,9 +55,8 @@ class SessionResourceMixin(ABC):
     async def _is_session_alive(self, session_id: str, resource_id: str, record: dict[str, Any]) -> bool:
         """Check session liveness with a bounded fail-open window.
 
-        ``record`` is the caller-held lifecycle dict (the same object stored in
-        ``_resource_records``), passed in so a concurrent ``unregister_resource``
-        cannot turn a by-key lookup here into a ``KeyError`` mid-sweep.
+        ``record`` is the caller-held lifecycle dict, passed in so a concurrent
+        ``unregister_resource`` cannot turn a by-key lookup into a KeyError mid-sweep.
         """
         if not session_id:
             raise RuntimeError(f'registered {self._resource_type} {resource_id} has no session_id')
@@ -106,30 +86,16 @@ class SessionResourceMixin(ABC):
         return alive
 
     def _validate_registration(self, resource_id: str, token: str, session_id: str) -> None:
-        """Validate before registering a resource. Override for custom validation.
+        """Validate before registering a resource; override for custom validation.
 
-        Args:
-            resource_id: Resource identifier
-            token: User token
-            session_id: Session ID
-
-        Raises:
-            RequestRejectedError: If the required session ID is absent.
+        Raises RequestRejectedError if the required session ID is absent.
         """
         if not session_id:
             raise RequestRejectedError(
                 f'session_id must be provided when registering {self._resource_type} {resource_id}')
 
     def _create_resource_record(self, token: str, session_id: str) -> dict[str, Any]:
-        """Create a new resource record. Override to add custom fields.
-
-        Args:
-            token: User token
-            session_id: Session ID
-
-        Returns:
-            Resource record dict
-        """
+        """Create a new resource record dict. Override to add custom fields."""
         now = time.time()
         return {
             'token': token,
@@ -143,13 +109,7 @@ class SessionResourceMixin(ABC):
     def register_resource(self, resource_id: str, token: str, session_id: str) -> None:
         """Register a new resource for lifecycle tracking.
 
-        Args:
-            resource_id: Unique identifier of the resource.
-            token: User token that owns this resource.
-            session_id: Session ID to associate with this resource.
-
-        Raises:
-            RequestRejectedError: If session_id is None or empty.
+        Raises RequestRejectedError if session_id is None or empty.
         """
         self._validate_registration(resource_id, token, session_id)
 
@@ -158,14 +118,7 @@ class SessionResourceMixin(ABC):
                      f'(session: {session_id})')
 
     def unregister_resource(self, resource_id: str) -> bool:
-        """Unregister a resource from lifecycle tracking.
-
-        Args:
-            resource_id: Resource identifier to unregister.
-
-        Returns:
-            True if resource was found and removed, False otherwise.
-        """
+        """Unregister a resource; returns True if it was found and removed."""
         if resource_id in self._resource_records:
             del self._resource_records[resource_id]
             logger.debug(f'[{self._resource_type}Manager] Unregistered {self._resource_type} {resource_id}')
@@ -173,22 +126,11 @@ class SessionResourceMixin(ABC):
         return False
 
     def get_resource_info(self, resource_id: str) -> dict[str, Any] | None:
-        """Get information about a registered resource.
-
-        Args:
-            resource_id: Resource identifier to query.
-
-        Returns:
-            Dict with resource information or None if not found.
-        """
+        """Return the resource information dict, or None if not found."""
         return self._resource_records.get(resource_id)
 
     def set_resource_state(self, resource_id: str, key: str, value: Any) -> None:
-        """Set a per-resource state value.
-
-        This is intentionally generic so higher-level services can store
-        resource-scoped state without maintaining separate side maps.
-        """
+        """Set a per-resource state value."""
         info = self._resource_records.get(resource_id)
         if info is None:
             return
@@ -211,14 +153,10 @@ class SessionResourceMixin(ABC):
         info['state'] = {}
 
     def find_active_resource(self, exclude: str | None = None) -> str | None:
-        """Return the id of an active (registered, not expiring) resource, if any.
+        """Return the id of an active (registered, not ``expiring``) resource, or None.
 
-        "Active" means present in the records and not marked ``expiring``.
-        ``exclude`` (a resource id) is skipped so a caller can ask "is any *other*
-        resource active?" — e.g. a tenant re-issuing against its own resource must
-        not count itself. Returns the first matching id, or ``None`` when none is
-        active. This is the owner-side query that lets callers avoid reaching into
-        the private ``_resource_records`` dict.
+        ``exclude`` (a resource id) is skipped so a caller can ask whether any *other*
+        resource is active without counting itself.
         """
         for rid, info in self._resource_records.items():
             if rid != exclude and not info.get('expiring'):
@@ -228,11 +166,8 @@ class SessionResourceMixin(ABC):
     def assert_resource_exists(self, resource_id: str) -> None:
         """Validate that a resource exists and is not expiring.
 
-        Raises:
-            ResourceNotFoundError: 404/User — resource absent or expiring. Raised
-                (not ``assert``-ed) so the check is classified as a user-facing
-                404 rather than collapsing to a 500, and so it survives
-                ``python -O`` (which strips ``assert`` statements).
+        Raises ResourceNotFoundError (user-facing 404); raised rather than asserted so
+        it survives ``python -O`` and is not classified as a 500.
         """
         info = self._resource_records.get(resource_id)
         if not (resource_id and info is not None and not info.get('expiring')):
@@ -241,32 +176,19 @@ class SessionResourceMixin(ABC):
     async def _on_resource_liveness_confirmed(self, resource_id: str) -> bool:
         """Refresh any resource-specific lease after a successful session probe.
 
-        Returns ``False`` when a resource-specific lease has already been lost and
-        the local resource must be expired to avoid running outside its quota.
+        Return False when the lease has been lost and the local resource must be
+        expired to avoid running outside its quota.
         """
         return True
 
     @abstractmethod
     async def _on_resource_expired(self, resource_id: str) -> None:
-        """Hook method called when a resource expires.
-
-        This method must be implemented by inheriting classes to handle
-        resource-specific expiration logic.
-
-        Args:
-            resource_id: Identifier of the expired resource.
-        """
+        """Hook called when a resource expires; must be implemented by subclasses."""
         raise NotImplementedError(f'_on_resource_expired must be implemented by {self.__class__.__name__}')
 
     async def _resource_countdown_loop(self) -> None:
-        """Background task that monitors and handles expired resources.
-
-        This task runs continuously and:
-        1. Checks whether a resource has exceeded `_resource_max_lifetime` (if set)
-        2. Checks session liveness for remaining resources
-        3. Calls _on_resource_expired() for resources that have expired
-        4. Removes expired resources from tracking
-        """
+        """Background loop: expire resources past max lifetime or with dead sessions,
+        call _on_resource_expired(), then remove them from tracking."""
         logger.debug(f'[{self._resource_type}Manager] Countdown task started '
                      f'(session_timeout={self._resource_timeout}s)')
         while self._resource_countdown_running:

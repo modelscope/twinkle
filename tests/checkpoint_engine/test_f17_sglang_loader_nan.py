@@ -1,12 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""F17 rows 16-D-4 / W-2: apply_delta fails loud on NaN, and the scan reads only written params.
-
-Kills: 16-D-4 -- ``except Exception: pass`` used to swallow a failed apply and leave NaN weights.
-Reverse: restore the swallow and the RuntimeError assertion goes red.
-Kills: W-2 -- the NaN scan used to read the whole model. Reverse: scan every parameter and the
-pre-existing-NaN-in-an-unwritten-parameter case goes red.
-Oracle: hand-built wire flush; expected weight values computed by hand.
-"""
 import dataclasses
 import json
 

@@ -1,8 +1,7 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 """Clip-Cov loss — PPO clipping with covariance-based token masking.
 
-Matches verl's ``@register_policy_loss("clip_cov")``.
-Adapted from https://github.com/PRIME-RL/Entropy-Mechanism-of-RL
+Adapted from https://github.com/PRIME-RL/Entropy-Mechanism-of-RL (matches verl's ``clip_cov``).
 """
 from typing import TYPE_CHECKING, Dict, Optional
 
@@ -48,9 +47,8 @@ class ClipCovLoss(GRPOLoss):
     ) -> LossOutput:
         import torch
 
-        # verl's clip_cov uses the UNCLAMPED log ratio exp(log_prob - old_log_prob) (core_algos.py:1797-1798).
-        # The base class clamps log_importance_weights to ±5, which would diverge from that oracle, so
-        # recompute the ratio from logps/old_logps here (same precedent as REALLoss._reduce_loss).
+        # verl's clip_cov uses the UNCLAMPED log ratio; the base class clamps to ±5, so
+        # recompute the ratio from logps/old_logps here to match that oracle.
         ratio = torch.exp(logps - old_logps)
 
         # Standard PPO clipping

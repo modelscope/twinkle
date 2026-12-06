@@ -93,10 +93,8 @@ def _linear_attention_kernels(mod: torch.nn.Module, hidden_states: torch.Tensor)
         backend=None,
         cu_seqlens=None,
     ):
-        # Fallback priority:
-        # 1. flash-linear-attention kernels handle padding_free/packed cu_seqlens and are selected above.
-        # 2. causal-conv1d package accelerates non-packed convolution when flash-linear-attention is unavailable.
-        # 3. plain torch conv1d is the final non-packed fallback.
+        # Fallback priority: flash-linear-attention (packed-aware, selected above) > causal-conv1d
+        # (non-packed) > plain torch conv1d.
         del backend
         if cu_seqlens is not None:
             raise NotImplementedError(
@@ -190,10 +188,8 @@ class Qwen3_5GatedDeltaNetUlyssesPatch(Patch):
                 hidden_states.shape[1],
                 sequence_parallel_context,
             )
-            # Ulysses alignment padding can put zeroed padding rows in any local shard,
-            # including batch==1 shards that apply_mask_to_padding_states skips. Mask the
-            # padding rows explicitly so they stay zero in forward AND backward, matching
-            # the FA2 varlen unpad semantics for sequence-parallel padding rows.
+            # Ulysses alignment padding can land in any local shard (even batch==1 shards that
+            # apply_mask_to_padding_states skips); mask padding rows explicitly in fwd and bwd.
             hidden_states = hidden_states * local_attention_mask.to(hidden_states.dtype)[:, :, None]
         else:
             hidden_states = apply_mask_to_padding_states(hidden_states, local_attention_mask)

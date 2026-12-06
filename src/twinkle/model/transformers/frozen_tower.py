@@ -1,9 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Run a fully frozen tower without autograd (legacy swift #10214).
-
-A tower with no trainable parameter still keeps a graph when a trainable consumer sits downstream.
-The decision is made per call, so unfreezing the tower restores autograd by itself.
-"""
 from __future__ import annotations
 
 import contextlib
@@ -31,9 +26,8 @@ def _needs_input_grad(value) -> bool:
 def patch_frozen_module(module: nn.Module, amp_dtype: torch.dtype | None = None) -> None:
     """Run ``module.forward`` without autograd while nothing in it or in its inputs needs a gradient.
 
-    ``amp_dtype`` (the training mixed-precision dtype) runs the tower under autocast: a frozen tower
-    kept in fp32 still drives flash-attention kernels that reject fp32, so the attention must see
-    bf16/fp16. ``None`` (no mixed precision) leaves the dtype untouched.
+    ``amp_dtype`` runs the tower under autocast (a frozen fp32 tower still drives flash-attention
+    kernels that reject fp32); ``None`` leaves the dtype untouched.
     """
     if hasattr(module, _ORIGINAL_FORWARD_ATTR):
         return

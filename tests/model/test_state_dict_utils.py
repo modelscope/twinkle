@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Unit tests for twinkle.model.state_dict_utils (adapter-key semantics)."""
 import torch
 import torch.nn as nn
 
@@ -45,10 +44,7 @@ class TestAdapterKeyPredicates:
 
 
 class TestKeyBelongsToAdapter:
-    """The single adapter-ownership predicate shared by all three strategies (R1).
-
-    Three PEFT key shapes: lora infix, modules_to_save infix, trainable_tokens suffix.
-    """
+    """Adapter-ownership predicate: lora infix, modules_to_save infix, trainable_tokens suffix."""
 
     def test_lora_infix_shape(self):
         assert key_belongs_to_adapter('model.layers.0.q_proj.lora_A.default.weight', 'default')
@@ -73,8 +69,7 @@ class TestKeyBelongsToAdapter:
         assert not key_belongs_to_adapter('model.decoder.default', 'default')
 
     def test_lora_and_modules_to_save_behaviour_matches_legacy_infix_test(self):
-        # Byte-identical behaviour for the two infix shapes: the converged predicate must
-        # agree with the old `is_saveable_adapter_key and '.<adapter>.' in name` test.
+        # The predicate must agree with `is_saveable_adapter_key and '.<adapter>.' in name`.
         names = [
             'model.q_proj.lora_A.default.weight',
             'model.q_proj.lora_B.other.weight',
@@ -225,14 +220,8 @@ class TestWithTiedWeightAliases:
 
 
 class TestTransformOptimizerStateTensors:
-    """Regression guard for the multi-LoRA save/load rank transform (A-09).
-
-    ``Optimizer.state_dict()`` reuses the LIVE per-parameter inner state dicts by reference, so a
-    save-side rank slice written in place corrupts the running optimizer's moments and the next
-    fused/foreach Adam(W) step aborts. These tests pin the copy-on-write contract on CPU (zero card):
-    the passed state_dict is transformed, the live optimizer state is never touched, and training
-    continues. The rank transforms use the real ``MultiLora`` helpers production calls.
-    """
+    """Copy-on-write contract: ``Optimizer.state_dict()`` aliases the live per-parameter state
+    dicts, so rank transforms must never mutate them in place."""
 
     max_r, r, k, out = 32, 8, 16, 16
     names = {
@@ -279,7 +268,7 @@ class TestTransformOptimizerStateTensors:
         live_A_clone = live_A.clone()
         live_B_clone = live_B.clone()
         sd = self._state_dict(opt)
-        # The inner entry really is the live dict (the aliasing the bug exploited).
+        # The inner entry really is the live dict.
         assert sd['state'][0] is opt.state[pA]
         transform_optimizer_state_tensors(sd, self._save_transform)
         # Live moments keep their object identity, slot shape and values.
@@ -307,7 +296,7 @@ class TestTransformOptimizerStateTensors:
         opt.zero_grad(set_to_none=True)
         pA.grad = torch.randn_like(pA)
         pB.grad = torch.randn_like(pB)
-        opt.step()  # pre-fix: RuntimeError (shape / dtype-device-layout guard)
+        opt.step()
         assert tuple(opt.state[pA]['exp_avg'].shape) == (self.max_r, self.k)
 
     def test_identity_transform_keeps_entry_object(self):

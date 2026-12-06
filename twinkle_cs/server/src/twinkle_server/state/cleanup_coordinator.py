@@ -1,18 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Cleanup orchestration and cleanup-leader election.
-
-Extracted from ``ServerState`` because these ~120 lines need only the
-managers' ``count()`` / concrete ``cleanup_expired`` plus the shared
-``StateBackend``, yet used to live beside ~25 CRUD facade methods, so any change
-here meant re-reading all ~660 lines to confirm nothing else was touched.
-
-Leader election lives here rather than in ``ServerState`` because it exists *for*
-the cleanup loop: exactly one holder of the lease runs the cascade, so four Ray
-Serve workers do not each sweep (and do not each publish resource counts). This
-module deliberately does NOT import ``telemetry``: the resource-count publishing
-is driven through the ``on_become_leader`` / ``on_lose_leader`` callbacks so the
-telemetry dependency stays isolated to ``count_publisher``.
-"""
+"""Cleanup orchestration and leader election; this module must not import telemetry --
+resource-count publishing is driven via the on_become_leader/on_lose_leader callbacks."""
 from __future__ import annotations
 
 import asyncio
@@ -30,13 +18,8 @@ from .base import BaseManager
 logger = get_logger()
 
 # ---------- Cleanup-leader election ------------------------------------------
-#
-# Every Ray Serve worker creates its own ``ServerState``; without coordination
-# each one would run the periodic cleanup and metrics-publish loop, so a single
-# Twinkle deployment would multiply the work and inflate every gauge by the
-# worker count. We elect one leader per backend by racing for a TTL-scoped key
-# inside the shared StateBackend: the winner runs cleanup + publishes metrics,
-# the others stay quiet.
+# One leader per backend races for a TTL-scoped key: only the winner runs cleanup and
+# publishes metrics, so multiple Serve workers do not multiply the work or the gauges.
 
 LEADER_KEY = 'cleanup_leader'  # actual backend key: '<key_prefix>cleanup_leader'
 LEASE_TTL = 30  # seconds — leader loses the lease after this without a renew
@@ -101,10 +84,8 @@ class ResourceCleanupCoordinator:
         sampling_mgr = self._managers['sampling_sessions']
         future_mgr = self._managers['futures']
 
-        # Determine expired sessions and remove them in a SINGLE pass, then cascade
-        # the SAME set to dependent resources. Using one authoritative set closes the
-        # TOCTOU window where a session touched mid-cleanup could survive removal while
-        # its children were cascade-deleted.
+        # Remove expired sessions in a single pass and cascade the SAME set to dependents,
+        # closing the TOCTOU window of a session touched mid-cleanup.
         expired_session_ids, sessions_removed = await session_mgr.collect_and_remove_expired(cutoff_time)
 
         models_removed = await model_mgr.cleanup_expired(cutoff_time, expired_session_ids=expired_session_ids)
@@ -122,11 +103,7 @@ class ResourceCleanupCoordinator:
         }
 
     async def _cleanup_loop(self) -> None:
-        """Background task that periodically cleans up expired resources.
-
-        Gated by leader election — non-leader workers skip the actual cleanup so the
-        same backend isn't swept 4x by 4 deployment workers.
-        """
+        """Periodic cleanup, gated by leader election so non-leader workers skip the sweep."""
         while self._cleanup_running:
             try:
                 await asyncio.sleep(self._cleanup_interval)
@@ -184,12 +161,7 @@ class ResourceCleanupCoordinator:
     # ----- Lifecycle -----
 
     async def start(self) -> bool:
-        """Start the background cleanup + leader-election tasks.
-
-        Idempotent: returns ``False`` if already running. The guard lives here (not in
-        ``ServerState``) so the implementation and its guard can never drift apart into
-        a double-start.
-        """
+        """Start the cleanup + leader-election tasks; idempotent, returns False if already running."""
         async with self._lifecycle_lock:
             if self._cleanup_running:
                 return False

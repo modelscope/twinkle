@@ -1,11 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""
-Rate Limiter for Tinker Server.
-
-This module provides a sliding window rate limiter that supports both
-requests-per-second (rps) and tokens-per-second (tps) limits with automatic
-memory cleanup to prevent unbounded memory growth.
-"""
 from __future__ import annotations
 import asyncio
 import logging
@@ -15,20 +8,10 @@ logger = logging.getLogger(__name__.replace('twinkle_server', 'twinkle.server', 
 
 
 class RateLimiter:
-    """Sliding window rate limiter supporting both rps and tps limits.
+    """Sliding-window rate limiter enforcing per-token rps and tps limits.
 
-    This rate limiter tracks request history per user token and enforces
-    both requests-per-second (rps) and tokens-per-second (tps) limits.
-
-    To prevent unbounded memory growth, inactive tokens are automatically
-    removed after token_cleanup_multiplier * window_seconds of inactivity.
-
-    Attributes:
-        rps_limit: Maximum requests per second.
-        tps_limit: Maximum input tokens per second.
-        window_seconds: Time window for rate calculations.
-        token_cleanup_multiplier: Multiplier for token cleanup threshold.
-        token_cleanup_interval: How often to run cleanup task (seconds).
+    Inactive tokens are removed after token_cleanup_multiplier * window_seconds
+    of inactivity to bound memory growth.
     """
 
     def __init__(
@@ -45,20 +28,14 @@ class RateLimiter:
         """Initialize the rate limiter.
 
         Args:
-            rps_limit: Maximum requests per second per user token, per replica.
-                ``0`` disables the RPS limit.
-            tps_limit: Maximum input tokens per second per user token, per replica.
-                ``0`` disables the TPS limit.
-            window_seconds: Time window for rate limiting (default 1.0s).
-            token_cleanup_multiplier: Multiplier for token cleanup threshold.
-                Tokens inactive for window_seconds * token_cleanup_multiplier
-                will be removed. Default is 10.0 (10x the window).
-            token_cleanup_interval: How often to run the cleanup task in seconds.
-                Default is 60.0 (every minute).
-            active_tokens_gauge: Optional gauge adapter (see twinkle_server.telemetry.metrics)
-                for tracking the active token count.
-            deployment_name: Deployment name for metrics labels.
-            replica_id: Replica identifier for metrics labels.
+            rps_limit: Max requests/s per user token per replica; 0 disables the limit.
+            tps_limit: Max input tokens/s per user token per replica; 0 disables the limit.
+            window_seconds: Time window for rate limiting.
+            token_cleanup_multiplier: Inactive tokens are removed after this many windows.
+            token_cleanup_interval: Cleanup task period in seconds.
+            active_tokens_gauge: Optional gauge adapter for the active token count.
+            deployment_name: Metrics label.
+            replica_id: Metrics label.
         """
         self.rps_limit = rps_limit
         self.tps_limit = tps_limit
@@ -152,11 +129,7 @@ class RateLimiter:
             logger.debug('[RateLimiter] Background cleanup task stopped')
 
     async def check_and_record(self, token: str, input_tokens: int) -> tuple[bool, str | None]:
-        """Check if request is allowed and record it if so.
-
-        Returns:
-            Tuple of (allowed: bool, reason: Optional[str]).
-        """
+        """Check if the request is allowed and record it if so; returns (allowed, reason)."""
         async with self._lock:
             current_time = time.time()
             self._cleanup_old_requests(token, current_time)

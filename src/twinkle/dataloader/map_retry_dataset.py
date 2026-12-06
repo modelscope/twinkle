@@ -12,30 +12,10 @@ logger = get_logger()
 class MapRetryDataset:
     """A map-style dataset that stands in a replacement sample when one fails to load.
 
-    This wraps the dataset, not the sampler, and that is the whole point. A sampler cannot tell whether
-    a sample loads without reading it, and a sampler only yields indices -- so the DataLoader reads
-    every sample a second time to actually get it. Worse, samplers run in the main process while
-    reading is what the workers are for, so the validating read is serial: against a lazy dataset,
-    where ``__getitem__`` tokenizes text and decodes images, it doubles the work and puts half of it in
-    front of the training loop, which is exactly the work ``num_workers`` was meant to move away. Here
-    the retry sits at the one place the sample is read anyway -- in the worker, once.
-
-    A failing index is replaced rather than dropped, so a batch keeps the width the caller asked for
-    and an epoch stays ``len(dataset)`` samples long. Replacements come from a generator seeded by
-    ``(seed, index)``: reproducible, and needing no state shared between workers, which a running
-    counter would. Being a pure function of those two is also what makes it resumable -- a run
-    continuing from a checkpoint resolves a given failing index to the same replacement it would have,
-    because nothing about the draw depends on how many failures came before it.
-
-    ``max_retries=0`` turns substitution off: the read is unguarded, so the first failure propagates as
-    itself. That is the mode a caller wants when a bad row is a defect to stop for rather than one to
-    train around, and the original exception carries the reason (a too-long row says so) which the
-    ``RuntimeError`` at the end of the retry path does not.
-
-    Note this substitutes on a transient failure too, rather than insisting on the requested index. For
-    training that is the better trade -- no single sample matters, and a flaky mount stalls nothing --
-    but it does mean a run over a half-broken filesystem trains on a skewed sample instead of failing.
-    The warnings say which indices were replaced.
+    The retry sits in the worker where the sample is read anyway. A failing index is replaced,
+    not dropped, so batch width and epoch length are preserved; replacements are drawn from a
+    generator seeded by ``(seed, index)``, so they are reproducible and resumable. Transient
+    failures are substituted too; warnings name the replaced indices.
 
     Args:
         dataset: The dataset to read through.
@@ -82,8 +62,7 @@ class MapRetryDataset:
     def _load(self, index: int, epoch: int, logical_index: int, attempt: int) -> Any:
         """The sample at ``index``, or None if it is unreadable or empty.
 
-        Empty counts as unreadable: a preprocessor that could not make sense of a row returns an empty
-        result rather than raising, and a batch position holding nothing is no more usable than one
+        Empty counts as unreadable: a batch position holding nothing is no more usable than one
         that threw.
         """
         try:
@@ -95,9 +74,8 @@ class MapRetryDataset:
         return data if data else None
 
     def __getitems__(self, indexes: Any) -> list:
-        # torch's batched fetch calls this INSTEAD of per-index __getitem__; letting __getattr__
-        # forward it to the wrapped dataset would bypass both the SampleIndex unwrap and the retry
-        # substitution (an HF Dataset answers it with a raw batched read), so serve it per index.
+        # torch's batched fetch calls this INSTEAD of __getitem__; forwarding to the wrapped
+        # dataset would bypass the SampleIndex unwrap and the retry substitution.
         return [self[index] for index in indexes]
 
     def __getattr__(self, name: str) -> Any:

@@ -1,6 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Checkpoint dispatch for managed training backends."""
-
 from typing import Literal
 
 from twinkle import remote_function

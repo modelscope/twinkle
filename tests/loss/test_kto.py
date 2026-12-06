@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Tests for KTOLoss -- the unpaired (single-completion + binary label) preference objective."""
 import pytest
 import torch
 

@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Preserve tied and explicitly excluded modules during native AWQ loading."""
 from functools import wraps
 
 

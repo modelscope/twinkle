@@ -1,35 +1,7 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""C2-G42 (QUEUE2316): the ``noise_reply`` contract and idempotent replay in ``_serve``.
-
-``MultiTurnRollout._serve`` (twinkle_agentic/rollout/multi_turn.py) answers an agent's
-endpoint request three ways: a generation to train on, a harness ``noise_reply`` answered
-verbatim and recorded masked (no sampling), or a verbatim replay of ``last_reply`` when a
-retry re-sends the identical request. These cases drive the real ``_serve`` over a real
-message-level ``MessageLedger`` (template=None path) with a counting ``response_callback``
-as the sampling oracle -- the number of engine calls is the quantity the contract pins.
-
-PLAN (case | input | expected | failure it kills):
-  none_generates            | noise_reply->None, fresh [u1]        | 1 engine call, segments=1, reply 'ok' | None wrongly served as noise (no sampling)
-  replay_idempotent         | re-send identical [u1]               | reply==last_reply, engine calls/segments/ledger unchanged | retry re-samples / re-records / opens a segment
-  replay_requires_identical | changed payload [u1']                | NOT replay: engine call increases | over-eager replay on a rewritten request
-  noise_extends_masked      | noise dict on extending history      | masked observe, 0 new engine calls, segments unchanged, reply==noise | noise that samples / swaps segment on append / drops the record
-  noise_rewrite_opens_seg   | noise dict on rewritten history [U2] | fresh segment (segments+1), observe([msg]), 0 engine calls | noise on compaction not swapping the segment (account drift)
-  none_vs_absent_identical  | harness=None vs noise_reply->None    | bit-identical reply/ledger/segments | the None default diverging from no-harness
-  replay_after_noise        | re-send identical noise request      | replay the noise reply, 0 engine calls | replay only working for generation replies
-  record_sync               | ep.sent after a noise extend         | == canonical(request)+[canonical(noise msg)] | ep.sent drift breaking the next extend/replay
-  collect_freeze_on_rewrite | segment_policy=collect, noise rewrite| old segment frozen into closed_rows | collect boundary losing the written-out segment
-  replay_precedes_noise     | identical retry after filter changes | replay the old reply, NOT the new noise | replay predicate not checked before noise
-
-A "rewrite" input must differ from ep.sent[:-1] (e.g. [U2] after a [U1] generation): an
-identical payload is a replay regardless of noise, because the replay predicate is checked
-first. The fakes are confined to the two inputs the contract is ABOUT (the harness's
-noise_reply answer and the engine's sampled reply); the ledger, the canonicalisation, the
-segment bookkeeping and the replay predicate are the real product code under test.
-
-Reverse-verified (tools/probe_reverse_verify_g42.py): defeating the replay predicate
-(_canonical nonce) turns replay_idempotent RED; defeating masked observe turns
-noise_extends_masked_no_sample RED; control all GREEN.
-"""
+"""The ``noise_reply`` contract and idempotent replay in ``_serve``: an identical retry replays
+``last_reply`` verbatim (the replay predicate is checked before noise); a noise reply is served
+verbatim and recorded masked, without sampling."""
 from __future__ import annotations
 
 import pytest

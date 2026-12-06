@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""FSDP2 implementation of the delta trainer backend."""
 from __future__ import annotations
 
 import re

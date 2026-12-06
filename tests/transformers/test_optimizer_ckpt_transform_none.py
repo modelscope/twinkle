@@ -1,20 +1,7 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""REVIEW-FIX-1206 U2 (item 3): single-process optimizer checkpoint save/load with and without
-``param_state_transform``.
-
-Pre-fix, ``torch.save`` sat inside ``if param_state_transform is not None:`` so a single-tenant
-run (transform=None) never wrote optimizer.pt, and the load side neither called
-``load_state_dict`` nor returned when transform=None. These zero-card tests pin the repaired
-contract on the REAL strategies (no mocks of the save/load path):
-
-  - transform=None: optimizer.pt lands on disk and loads back into a fresh optimizer;
-  - transform given: the saved tensors are transformed (and the LIVE optimizer state is not
-    mutated -- copy-on-write), and a load-side transform is applied before load_state_dict.
-
-The optimizer carries ``param_names`` in its param group (the same construction twinkle's
-spectral-hybrid path uses), which is how ``transform_optimizer_state_tensors`` addresses the
-position-keyed entries of a plain ``Optimizer.state_dict()``.
-"""
+"""Optimizer checkpoint save/load must work with transform=None; a save-side transform
+is copy-on-write (live state untouched) and a load-side transform runs before
+load_state_dict. ``param_names`` in the param group addresses position-keyed state entries."""
 
 import os
 
@@ -73,7 +60,6 @@ def test_save_without_transform_writes_optimizer_pt(strategy_name, tmp_path):
     _step(model, optimizer, seed=1)
     path = str(tmp_path / 'optimizer.pt')
     strategy.save_optimizer_checkpoint(model, optimizer, path)
-    # The pre-fix indentation skipped torch.save entirely when transform=None.
     assert os.path.isfile(path), 'optimizer.pt was not written without a transform'
     saved = torch.load(path, map_location='cpu', weights_only=True)
     _assert_state_equal(saved['state'], _state(optimizer))
@@ -92,7 +78,6 @@ def test_load_without_transform_restores_state(strategy_name, tmp_path):
     _step(model2, optimizer2, seed=2)
     assert not torch.equal(_state(optimizer2)[0]['exp_avg'], _state(optimizer)[0]['exp_avg'])
     strategy.load_optimizer_checkpoint(model2, optimizer2, path)
-    # Pre-fix, transform=None skipped load_state_dict AND the return -- state stayed untouched.
     _assert_state_equal(_state(optimizer2), _state(optimizer))
 
 

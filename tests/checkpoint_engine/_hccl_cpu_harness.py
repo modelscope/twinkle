@@ -1,15 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Multi-process harness for the HCCL checkpoint engine, on CPU (gloo) or on real NPUs (HCCL).
-
-The engine under test is the real :class:`HCCLCheckpointEngine`: its bucketing and chunking, the
-authenticated ZMQ REQ/REP bucket handshake, the communicator lifecycle (barrier, reuse, destroy).
-With ``cfg['device'] == 'npu'`` each child pins NPU ``rank`` and runs the engine unmodified.
-On CPU only the two NPU-specific pieces are substituted, through the seams the engine already
-has: the bucket buffers live on CPU (``_buffer_device``) and ``create_communicator`` is asked
-for the gloo backend, which honours the same :class:`~twinkle.comm.Communicator` contract.
-
-Everything the children need lives here (spawned processes must import it).
-"""
+"""Multi-process harness for the HCCL checkpoint engine (CPU/gloo or real NPUs); spawned children import everything from here."""
 from __future__ import annotations
 
 import asyncio

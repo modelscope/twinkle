@@ -1,40 +1,11 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Wire schema for the inline ``inputs`` data plane.
+"""Wire schema for the inline ``inputs`` data plane; FastAPI validates a batch during body parsing.
 
-These models are the *declared* type of the ``inputs`` request field, so FastAPI
-validates a batch during body parsing -- before the handler runs, before a future
-record exists, and before anything reaches a GPU. The seam that hands data to the
-backend (``twinkle_server.lifecycle.submit.to_backend_inputs``) therefore only
-exports an already-valid object; it is not the first place a malformed batch is
-noticed.
-
-Two asymmetries are deliberate:
-
-- **Strict on declared fields, open on the field set.** Every field Twinkle_Core
-  reads is declared with a strict type (``StrictInt`` leaves reject ``true`` and
-  ``1.0``), while unknown JSON-native keys are kept and re-exported: a user's
-  preprocessor may leave extra columns on an entry and dropping them would lose
-  data the caller sent. See :class:`~twinkle.protocol.types.base.DataModel`.
-- **Shallowest-first unions.** Nesting depth encodes tensor rank here, so a rank
-  range needs a union. Declaring the deepest branch first is a large, silent
-  pessimisation: given a 2-D input the 3-D branch does not fail at element 0, it
-  descends into every row and records one error per element. Measured on pydantic
-  2.13.4 with a 1024 x 8192 (8.4M element) 2-D ``input_ids``:
-
-      List[List[int]] single type         0.141 s
-      Union[3D, 2D, 1D] deepest-first     5.368 s   <-- 41x worse
-      Union[1D, 2D, 3D] shallowest-first  0.131 s
-
-  Do NOT reorder these to deepest-first. ``test_wire_schema.py`` asserts the
-  declared depth sequence is strictly increasing, so the ordering is checked
-  structurally rather than by a flaky timing benchmark.
-
-Known technical debt: encoding tensor shape in JSON nesting depth is what forces
-the unions and makes validation cost scale with element count. The target shape is
-a flat ``{dtype, shape, data}`` tensor envelope (which is what ``tinker`` uses).
-Migrating is a breaking wire change and is out of scope here; do not paper over it
-with hand-written Python-level depth checks or extra union branches, which would
-add to the debt rather than pay it down.
+Strict on declared fields, open on the field set: unknown JSON-native keys are kept and
+re-exported. Unions MUST stay shallowest-first (nesting depth encodes tensor rank; deepest-first
+is ~40x slower on large 2-D inputs) -- ``test_wire_schema.py`` checks the ordering structurally.
+The target shape is a flat ``{dtype, shape, data}`` tensor envelope; do not paper over the
+current debt with hand-written depth checks or extra union branches.
 """
 from __future__ import annotations
 
@@ -45,14 +16,8 @@ from typing import Annotated, Any, List, Literal, Optional, Union
 from twinkle.data_format.encoding import ENCODED_INPUT_KEYS
 from twinkle.protocol.types.base import DataModel
 
-# --------------------------------------------------------------------------- #
-# Leaf types. Shallowest-first, and ``StrictInt`` wherever the values come from a
-# tensor's ``tolist()`` -- there, a bool or a float is an upstream defect. Lax
-# ``int`` coercion would turn ``[true, false]`` into ``[1, 0]``.
-#
-# ``union_mode='left_to_right'`` makes the declared order load-bearing instead of
-# leaving branch selection to pydantic's heuristics.
-# --------------------------------------------------------------------------- #
+# Leaf types: shallowest-first, ``StrictInt`` for tensor ``tolist()`` values (lax int would
+# coerce bools/floats); ``union_mode='left_to_right'`` makes the declared order load-bearing.
 
 _LEFT_TO_RIGHT = Field(union_mode='left_to_right')
 
@@ -62,23 +27,18 @@ Ints3 = list[list[list[StrictInt]]]
 
 _Number = Union[StrictInt, float]
 Numbers1to2 = Annotated[Union[list[_Number], list[list[_Number]]], _LEFT_TO_RIGHT]
-# Classification targets ride ``labels`` too (the local InputFeature is an unvalidated TypedDict):
-# single_label/regression are a scalar per sample, multi_label a float one-hot list, causal_lm an
-# int token list. Accept every shape so the wire faithfully carries what the local path produces;
-# the backend interprets the shape per task_type/problem_type.
+# labels also carries classification targets: scalar (single_label/regression), float one-hot
+# list (multi_label), or int token list (causal_lm); the backend interprets the shape per task.
 WireLabels = Annotated[Union[StrictInt, float, list[_Number], list[list[_Number]]], _LEFT_TO_RIGHT]
 Numbers1to4 = Annotated[Union[list[_Number], list[list[_Number]], list[list[list[_Number]]],
                               list[list[list[list[_Number]]]]], _LEFT_TO_RIGHT]
 
-# Media references travel as strings on the wire (local path, ``http(s)://`` URL, or
-# a ``data:`` base64 URI). ``PIL.Image`` / raw ``bytes`` / ``np.ndarray`` are valid in
-# the in-process training path but are not JSON, so they are not declared here.
+# Media references are strings on the wire (path, URL, or ``data:`` URI); PIL/bytes/ndarray
+# are valid in-process but not JSON, so they are not declared here.
 MediaList = list[str]
 
-# The VLM tensor fields batched by concatenation rather than padding. Declared here
-# because this module must stay free of Twinkle_Core's heavyweight imports; a
-# consistency test asserts this set equals ``InputProcessor.VLM_CONCAT_FIELDS``, so a
-# future addition there fails loudly instead of being silently dropped on the wire.
+# VLM tensor fields batched by concatenation; a consistency test asserts this set equals
+# ``InputProcessor.VLM_CONCAT_FIELDS`` (this module must stay free of heavyweight imports).
 VLM_TENSOR_FIELDS: frozenset[str] = frozenset({
     'pixel_values',
     'image_grid_thw',
@@ -151,11 +111,8 @@ class WireInputFeature(_WireConversation):
 
     @model_validator(mode='after')
     def require_encoded_key(self) -> WireInputFeature:
-        """At least one of the encoded-input keys must be present.
-
-        Declared as a model validator rather than by making ``input_ids`` required:
-        an embedding-only batch is legitimately encoded, and this is the same rule
-        the backends apply (:data:`ENCODED_INPUT_KEYS`).
+        """At least one encoded-input key must be present (embedding-only batches are legitimate;
+        same rule as the backends' :data:`ENCODED_INPUT_KEYS`).
         """
         if all(getattr(self, key, None) is None for key in ENCODED_INPUT_KEYS):
             raise ValueError(f'an encoded entry requires one of {list(ENCODED_INPUT_KEYS)}')
@@ -174,38 +131,21 @@ class WireTrajectory(_WireConversation):
         return self
 
 
-# A batch is homogeneous: every entry is encoded, or none is. Expressed as a union of
-# *lists* rather than a list of unions, so a mixed batch fails to match either branch
-# instead of being silently accepted and blowing up inside the backend. Order is
-# encoded-first, matching ``is_encoded``: a trajectory has neither encoded key, so it
-# cannot satisfy ``WireInputFeature``'s validator.
-#
-# A packed batch is a list of GROUPS (list[list[WireInputFeature]]), the in-process shape the
-# packing datasets yield: the members of one group share a row and must reach the backend
-# together, so the group -- not its member -- is the unit the backend slices across data ranks.
-# Only ENCODED rows travel in groups: a packer encodes every member before it groups them, so a
-# raw conversation is never one of a group's members.
+# Homogeneous batch: a union of *lists* (encoded-first) so mixed batches fail. Packed batches are
+# lists of GROUPS -- the group, not its member, is the unit sliced across data ranks (encoded only).
 WireInputs = Union[list[WireInputFeature], list[WireTrajectory], list[list[WireInputFeature]]]
 
 
 def _as_batch(value: Any) -> Any:
-    """Accept a single entry where a batch is expected.
-
-    Callers have always been allowed to pass one mapping instead of a one-element
-    list; normalising here keeps that while letting the declared type stay a batch,
-    so downstream code has exactly one shape to handle.
-    """
+    """Accept a single entry where a batch is expected (normalise a lone mapping to a one-element list)."""
     return [value] if isinstance(value, Mapping) else value
 
 
 #: The declared type of an inline ``inputs`` request field.
 WireInputBatch = Annotated[WireInputs, BeforeValidator(_as_batch)]
 
-# Every ``inputs`` key Twinkle_Core reads. Maintained by hand on purpose: an AST scan
-# would have to follow aliases (``inp = inputs[i]`` then ``inp.get('x')``), i.e. do a
-# local data-flow analysis, and its false negatives would *silently* disable the
-# consistency check that is this schema's only safety net against a dropped field.
-# When adding a read of a new ``inputs`` key, add it here.
+# Every ``inputs`` key Twinkle_Core reads; maintained by hand (an AST scan's false negatives
+# would silently disable the consistency check). When adding a read of a new key, add it here.
 CORE_INPUT_KEYS: frozenset[str] = frozenset({
     'input_ids',
     'input_embedding',
@@ -236,11 +176,8 @@ def declared_wire_keys() -> frozenset[str]:
 def export(entry: WireInputFeature | WireTrajectory) -> dict[str, Any]:
     """Render a validated entry as the plain dict the backend consumes.
 
-    ``exclude_none=True`` is required, not cosmetic: Twinkle_Core branches on key
-    *presence* in many places (``is_encoded``, ``inputs.pop('labels', None)``, the
-    VLM concat fields), so emitting unset optionals as ``None`` would change
-    behaviour. Unknown keys the caller sent are preserved -- that is why
-    :class:`DataModel` uses ``extra='allow'``.
+    ``exclude_none=True`` is required: the backend branches on key presence, so emitting unset
+    optionals as None would change behaviour. Unknown caller keys are preserved (extra='allow').
     """
     return entry.model_dump(exclude_none=True)
 

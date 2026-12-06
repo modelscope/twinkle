@@ -21,11 +21,8 @@ logger = get_logger()
 
 
 class _GenerationGate:
-    """The fallback pause for an engine with no native one: ``sample`` calls read, a pause writes.
-
-    ``pause`` stops new generations and waits for the running ones to finish; the gate stays closed
-    until ``resume``. Only used when the engine can neither keep nor wait on its own.
-    """
+    """Fallback pause for engines with no native one: ``pause`` blocks new ``sample`` calls and waits
+    for running ones; the gate stays closed until ``resume``."""
 
     def __init__(self):
         self._cond = threading.Condition()
@@ -58,9 +55,8 @@ class _GenerationGate:
 
 
 class Sampler(ABC):
-    # The teardown entries of every sampler: ``close`` composes the subclass ``shutdown``
-    # (below) and releases the owned replicas; ``shutdown`` is the entry drivers call
-    # directly at the end of an infer or eval run.
+    # Teardown entries: ``close`` composes the subclass ``shutdown`` and releases owned replicas;
+    # drivers call ``shutdown`` directly at the end of an infer or eval run.
     _lifecycle = ('close', 'shutdown')
 
     def __init__(self):
@@ -101,7 +97,6 @@ class Sampler(ABC):
             sampling_params: Sampling parameters.
             adapter_name: Optional LoRA adapter name.
             num_samples: Number of completions to generate per input prompt.
-                        When > 1, returns num_samples sequences for each input.
 
         Returns:
             SampleResponse containing sampled sequences.
@@ -117,10 +112,7 @@ class Sampler(ABC):
     ) -> List[PoolingResponse]:
         """Run a pooling (non-generative) forward and return the pooled output per input.
 
-        The pooling counterpart of :meth:`sample`: one forward per input, no decoding, producing an
-        embedding vector / class scores / a relevance score. Only samplers whose backend can serve a
-        pooling head (vLLM, SGLang) override this; the default raises so a backend without pooling
-        support fails loudly rather than silently returning hidden states that look like embeddings.
+        Only samplers with a pooling-capable backend (vLLM, SGLang) override this; the default raises.
 
         Args:
             inputs: Either InputFeature(s) or Trajectory(s), as for :meth:`sample`.
@@ -139,11 +131,7 @@ class Sampler(ABC):
 
     @staticmethod
     def _not_encoded(inputs: Any) -> bool:
-        """Check whether a trajectory dict still needs encoding.
-
-        Delegates to the single shared predicate so the three backends and the wire
-        schema cannot drift apart.
-        """
+        """Check whether a trajectory dict still needs encoding."""
         assert isinstance(inputs, dict), f'Expected dict, got {type(inputs)}'
         return not is_encoded(inputs)
 
@@ -186,19 +174,15 @@ class Sampler(ABC):
     def add_adapter_to_sampler(self, adapter_name: str, config: PeftConfig) -> None:
         raise NotImplementedError
 
-    # ------------------------------------------------------------------
     # Async submission (server)
-    # ------------------------------------------------------------------
     def _submit_in_loop(self, coro) -> Future:
         """Schedule the coroutine on the engine's background event loop, returning a Future waitable
         from this thread."""
         return asyncio.run_coroutine_threadsafe(coro, self._async_loop)
 
     def _start_async_loop(self) -> None:
-        """Own a private event loop on a daemon thread, so the engine's async API is drivable with
-        plain blocking calls even when the caller already runs inside an event loop (Ray workers
-        run uvloop, which forbids asyncio.run). Engine samplers call this in ``__init__``; a sampler
-        without an engine never does and has no ``_async_loop``."""
+        """Own a private event loop on a daemon thread so blocking calls work even inside an existing
+        loop (Ray workers run uvloop, which forbids asyncio.run); only engine samplers call this."""
         self._async_loop = asyncio.new_event_loop()
         self._async_thread = threading.Thread(
             target=self._run_event_loop, daemon=True, name=f'{type(self).__name__}-EventLoop'
@@ -216,14 +200,9 @@ class Sampler(ABC):
     def _iter_in_loop(self, async_gen):
         """Drain an async generator on the background loop into a plain iterator.
 
-        Items travel over a thread-safe queue and the generator's exceptions surface at the consumer.
-        Ending the iteration -- normally or by closing it early -- does not return until the loop-side
-        task has really exited, generator finalisation included: no engine work may outlive the caller
-        (the weight-sync paths release weights right after a stream ends). An early close cancels the
-        loop-side drain, so the cancellation reaches the generator where it is suspended and its
-        ``finally`` runs at once: an engine's abort and lock release no longer wait for the generation
-        to run out of tokens. The cancellation is delivered once, so awaited cleanup inside that
-        ``finally`` still completes before the close returns.
+        Ending or closing the iteration waits for the loop-side task to fully exit (weight-sync paths
+        release weights right after a stream ends); an early close cancels the drain so the generator's
+        ``finally`` cleanup runs and completes before the close returns.
         """
         q = queue.Queue()
         sentinel = object()
@@ -300,8 +279,7 @@ class Sampler(ABC):
     ) -> List[SampleResponse]:
         """Generate one trajectory; the caller gets a Future of the single-element response list.
 
-        One request routed to the least loaded replica; the replica's thread waits on the engine loop
-        while the actor keeps taking other requests.
+        Routed to the least loaded replica; the replica's thread waits while the actor keeps serving.
         """
         if not hasattr(self, '_generate_inputs'):
             raise NotImplementedError(f'{type(self).__name__} does not support async submission: it has no '
@@ -311,9 +289,7 @@ class Sampler(ABC):
                 self._generate_inputs([trajectory], sampling_params, adapter_name, adapter_path,
                                       use_base_model=use_base_model, token_only=token_only)).result()
 
-    # ------------------------------------------------------------------
     # Pause / resume around a weight sync
-    # ------------------------------------------------------------------
     def _gate(self) -> _GenerationGate:
         gate = self.__dict__.get('_generation_gate')
         if gate is None:
@@ -331,9 +307,7 @@ class Sampler(ABC):
     def pause_generation(self) -> None:
         """Hold generation so weights can be swapped under it; requests continue after ``resume_generation``.
 
-        Prefers the engine's own pause that keeps running requests frozen in place; failing that the
-        engine's wait mode; failing both, a gate that blocks new ``sample`` calls and waits for the
-        running ones.
+        Prefers the engine's native pause, then its wait mode, then a gate blocking new ``sample`` calls.
         """
         if self._pause_engine():
             return
@@ -348,9 +322,7 @@ class Sampler(ABC):
         else:
             self._resume_engine()
 
-    # ------------------------------------------------------------------
     # In-flight requests (abort on shutdown / replica removal)
-    # ------------------------------------------------------------------
     async def _sample_engine_request(self, request_id: str, coroutine):
         """Run one engine request registered as in-flight; on caller cancellation abort it explicitly."""
         task = asyncio.create_task(coroutine)
@@ -403,10 +375,7 @@ class Sampler(ABC):
     def abort_requests(self, request_ids: List[str]) -> dict:
         """Abort specific in-flight requests, leaving the replica's other generations running.
 
-        The failed-group sibling cleanup: when one request of a submitted group fails, the group's
-        result is discarded, so its siblings would otherwise burn engine capacity to an end nobody
-        reads. Aborting an already-finished or unknown id is a harmless engine no-op, which is what
-        makes the dispatch='all' fan-out safe (the ids live on one replica only).
+        Aborting a finished or unknown id is a harmless engine no-op, so the dispatch='all' fan-out is safe.
         """
         if not hasattr(self, '_async_loop'):
             return {'aborted': 0}

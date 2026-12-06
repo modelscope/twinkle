@@ -1,5 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Opt-in ST HTTP acceptance on two reserved devices (CS=0, bare reference=1)."""
+"""Requires two reserved devices (CS=0, bare reference=1)."""
 import json
 import os
 from pathlib import Path

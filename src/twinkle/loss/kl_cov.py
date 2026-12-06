@@ -1,9 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""KL-Cov loss — PPO with selective KL penalty on high-covariance tokens.
 
-Matches verl's ``@register_policy_loss("kl_cov")``.
-Adapted from https://github.com/PRIME-RL/Entropy-Mechanism-of-RL
-"""
 from typing import TYPE_CHECKING, Dict, Optional
 
 from twinkle.data_format import LossOutput
@@ -16,14 +12,8 @@ if TYPE_CHECKING:
 class KLCovLoss(GRPOLoss):
     """PPO with selective KL penalty on high-covariance tokens (KL-Cov).
 
-    Identifies tokens with the highest covariance between advantages and log-probs,
-    then applies an additional KL penalty only to those tokens. This targets the
-    tokens most likely to cause entropy collapse without penalizing the entire sequence.
-
-    Formula for selected tokens:
-        L_selected = -advantage * ratio + ppo_kl_coef * |log_prob - old_log_prob|
-    For unselected tokens:
-        L_normal = -advantage * ratio
+    Applies an extra KL penalty only to the tokens with the highest covariance between
+    advantages and log-probs, targeting entropy collapse without penalizing the whole sequence.
 
     Args:
         kl_cov_ratio: Fraction of valid tokens to apply KL penalty (default 0.0002).

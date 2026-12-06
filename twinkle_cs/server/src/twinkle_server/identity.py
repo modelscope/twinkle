@@ -1,6 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Checkpoint and telemetry fingerprint primitives and request identity."""
-
 import hashlib
 import hmac
 import os
@@ -14,11 +12,7 @@ def fingerprint(value: str, key: str) -> str:
 
 
 def sampler_controller_name(namespace, pool_id):
-    """Actor-name convention shared by the sampling pool and any router that looks it up.
-
-    Lives in the identity layer so HTTP components (gateway) can resolve the name without
-    importing the pool composition layer above them.
-    """
+    """Actor-name convention shared by the sampling pool and any router that looks it up."""
     return f"sampler-controller-{namespace}-{pool_id}"
 
 

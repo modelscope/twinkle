@@ -1,5 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Run in its own process: test production allocation against logical Ray GPUs."""
+"""Run in its own process."""
 import asyncio
 import json
 import os

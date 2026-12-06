@@ -127,14 +127,8 @@ class GaLoreAdamW(GaLoreOptimizerStateMixin, Optimizer):
 
                 p.add_(norm_grad, alpha=-step_size)
 
-                # Just adding the square of the weights to the loss function is *not*
-                # the correct way of using L2 regularization/weight decay with Adam,
-                # since that will interact with the m and v parameters in strange ways.
-                #
-                # Instead we want to decay the weights in a manner that doesn't interact
-                # with the m/v parameters. This is equivalent to adding the square
-                # of the weights to the loss with plain (non-momentum) SGD.
-                # Add weight decay at the end (fixed version)
+                # Decoupled weight decay (fixed version): L2 regularization added to the loss would
+                # interact with the m/v moments; decay the weights directly at the end instead.
                 if group['weight_decay'] > 0.0:
                     p.add_(p, alpha=(-group['lr'] * group['weight_decay']))
 

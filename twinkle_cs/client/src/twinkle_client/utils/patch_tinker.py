@@ -1,6 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Adapt the pinned Tinker SDK to Twinkle authentication and training."""
-
 from __future__ import annotations
 import os
 from contextvars import ContextVar
@@ -106,10 +104,7 @@ def _patched_async_tinker_init(
     if api_key is None:
         raise TinkerError('The api_key client option must be set either by passing api_key to the client '
                           'or by setting the TWINKLE_SERVER_TOKEN environment variable')
-    # REMOVED: api_key 'tml-' prefix validation
-    # Original code:
-    # if not api_key.startswith("tml-"):
-    #     raise TinkerError("The api_key must start with the 'tml-' prefix")
+    # Intentionally skips the SDK's 'tml-' api_key prefix validation.
 
     self.api_key = api_key
 
@@ -185,13 +180,10 @@ def _make_patched_service_client_init(original):
 
 
 def _create_full_training_client_submit(self, base_model, seed=None, user_metadata=None):
-    """Submit a full-parameter (non-LoRA) training-client creation request.
+    """Submit a full-parameter training-client creation request.
 
-    Mirrors the SDK's ``_create_lora_training_client_submit`` but sends
-    ``lora_config=None`` so the Twinkle server routes to a full-parameter
-    (``train_mode: full``) deployment. Returns the same ``TrainingClient`` so
-    the training loop (forward_backward / optim_step / save_weights / ...) is
-    identical to the LoRA path.
+    Sends ``lora_config=None`` so the server routes to a full-parameter
+    (``train_mode: full``) deployment; returns a regular ``TrainingClient``.
     """
     from tinker.lib.internal_client_holder import ClientConnectionPoolType
     from tinker.lib.public_interfaces import service_client as _sc
@@ -240,19 +232,8 @@ async def _create_full_training_client_async(self, base_model, seed=None, user_m
 
 
 def patch_tinker():
-    """
-    Apply patches to tinker library.
-
-    This function patches:
-    1. InternalClientHolder._create_sampling_session to bypass 'tinker://' prefix validation
-    2. AsyncTinker.__init__ to bypass 'tml-' prefix validation for api_key
-    3. ParsedCheckpointTinkerPath.from_tinker_path to support both 'tinker://' and 'twinkle://' prefixes
-    4. ServiceClient.__init__ to inject Twinkle-specific headers
-    5. ServiceClient.create_full_training_client to enable full-parameter (non-LoRA) training
-    6. SamplingClient to reuse one request sequence across SDK retries
-
-    This patch is idempotent - calling it multiple times has no additional effect.
-    """
+    """Patch the tinker SDK for Twinkle prefixes, auth headers, full-parameter
+    training and stable sampling sequence ids. Idempotent."""
     global _patched
     if _patched:
         return

@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Lifecycle protection through the actual compute worker and backend thread."""
 import asyncio
 import threading
 from types import SimpleNamespace

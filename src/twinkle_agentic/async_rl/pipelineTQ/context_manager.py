@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Single-owner control plane for async RL (full-param or single-LoRA)."""
 
 from __future__ import annotations
 
@@ -264,8 +263,7 @@ class RLContextManager:
     def is_rollout_admission_closed(self) -> bool:
         """Whether the producer must stop reading new prompts.
 
-        A global train limit closes admission only. Existing live partitions
-        remain readable by the rollout side until drained.
+        A global train limit closes admission only; live partitions remain readable until drained.
         """
         return self._stop_requested or all(state.status is not ContextStatus.ACTIVE
                                            for state in self._contexts.values())
@@ -295,6 +293,5 @@ class RLContextManager:
             raise KeyError(f'unknown live partition {admission.partition_id}')
 
 
-# Backward-compatible alias: ``RLContextManager`` generalizes the former
-# ``LoraContextManager`` (it now governs full-param runs as well as single-LoRA).
+# Backward-compatible alias for the former LoraContextManager.
 LoraContextManager = RLContextManager

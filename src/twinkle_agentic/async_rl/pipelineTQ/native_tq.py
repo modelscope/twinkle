@@ -1,10 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Adapters and helpers for the native TransferQueue client API.
-
-The async RL data path deliberately uses ``BatchMeta`` as its descriptor.  A
-``kv_list`` result is a diagnostic snapshot, not a queue cursor, and therefore
-must not be used to drive the hot path.
-"""
+"""Native TransferQueue client helpers; ``kv_list`` results are diagnostic snapshots, never queue cursors."""
 
 from __future__ import annotations
 
@@ -121,9 +116,7 @@ async def fetch_ready_batch(
 ) -> Any | None:
     """Fetch one complete group-aligned batch using TQ production status.
 
-    The caller owns the outer service loop.  This helper performs one request
-    only, which keeps shutdown and failure handling explicit and avoids hiding
-    an unbounded wait in a data-plane utility.
+    Performs one request only; the caller owns the outer service loop.
     """
 
     validate_group_batch_size(batch_size, num_generations)

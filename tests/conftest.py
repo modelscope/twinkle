@@ -1,10 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Test tiering. Unmarked tests must run on CPU; ``accel`` needs accelerators; ``slow`` is daily-only.
-
-CI runs one command everywhere -- ``pytest -m "not slow"``. What actually executes is decided here,
-from the box's own capability, so a CPU runner, a CUDA box and an NPU box all stay green without CI
-carrying three test lists.
-"""
+"""Test tiering: unmarked tests must run on CPU; ``accel`` needs accelerators; ``slow`` is daily-only."""
 import ctypes
 import importlib.util
 import os
@@ -18,13 +13,9 @@ REQUIREMENTS = {'requires_tinker': ('tinker', )}
 def _preload_pip_cudnn():
     """Pin cuDNN symbol resolution to the pip wheel before Transformer Engine loads.
 
-    On boxes carrying BOTH a system cuDNN (/usr/lib, e.g. 9.14) and torch's pip nvidia-cudnn
-    (e.g. 9.19), TE's DT_NEEDED libcudnn.so.9 maps the system main library alongside the pip
-    one (same SONAME, two objects). cuDNN then lazily dlopens its sublibraries across the two
-    installations and a 9.14 main + 9.19 sublibrary mix dies with
-    CUDNN_STATUS_SUBLIBRARY_LOADING_FAILED inside fused attention -- order-dependent suite
-    pollution. Loading the pip main + every sublibrary RTLD_GLOBAL first makes all later
-    resolutions reuse one consistent family. No-op where the pip wheel is absent.
+    With both a system cuDNN and torch's pip nvidia-cudnn present, cuDNN can dlopen sublibraries
+    across the two installations and fail; loading the pip main and every sublibrary RTLD_GLOBAL
+    first keeps all later resolutions on one consistent family. No-op where the pip wheel is absent.
     """
     try:
         spec = importlib.util.find_spec('nvidia.cudnn')
@@ -42,8 +33,7 @@ def _preload_pip_cudnn():
             if name.startswith('libcudnn_') and name.endswith('.so.9'):
                 ctypes.CDLL(os.path.join(libdir, name), mode=ctypes.RTLD_GLOBAL)
     except OSError as e:
-        # Preloading is an optimization, not a contract: an unresolvable wheel must not
-        # break collection for the whole suite. Fall back to the default resolution order.
+        # Preloading is best-effort: an unresolvable wheel must not break collection for the suite.
         import warnings
         warnings.warn(f'pip cuDNN preload skipped ({e}); default symbol resolution applies.', stacklevel=2)
 
@@ -55,13 +45,9 @@ _preload_pip_cudnn()
 def _reset_accelerate_singletons():
     """Clear accelerate's process-global state between tests.
 
-    AcceleratorState/PartialState are singletons keyed on the FIRST setting that built them:
-    one test constructing a model with mixed_precision='no' poisons every later test asking
-    for a different setting ("AcceleratorState has already been initialized and cannot be
-    changed"). Production is one-shot per process so this never bites there; a pytest process
-    drives many models through one interpreter. reset_partial_state=True also clears
-    PartialState (device/distributed), which AcceleratorState._reset_state alone leaves behind.
-    Same pattern as ms-swift tests/v5/_twinkle_runtime.py.
+    AcceleratorState/PartialState are singletons keyed on the FIRST setting that built them, so
+    tests asking for different settings must reset between runs; reset_partial_state=True also
+    clears PartialState (device/distributed), which AcceleratorState._reset_state alone leaves behind.
     """
     yield
     try:
@@ -93,9 +79,8 @@ class Accelerators:
     def backend() -> str | None:
         """The communicator backend this box collectives over, or None if undetectable.
 
-        Counting devices is not enough to decide what a test can run: Kunlunxin mounts BKCL
-        under torch's ``cuda`` namespace, so an XPU box reports CUDA devices and would collect
-        -- then fail -- every NCCL test. The platform's own answer is what separates them.
+        Device count alone is not enough: Kunlunxin mounts BKCL under torch's ``cuda`` namespace,
+        so only the platform's own answer separates an XPU box from a CUDA one.
         """
         try:
             from twinkle.comm import default_backend

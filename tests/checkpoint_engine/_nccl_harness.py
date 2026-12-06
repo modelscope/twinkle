@@ -1,10 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Multi-GPU harness for the NCCL checkpoint engines: one trainer (cuda:0) and ``n_recv`` receivers.
-
-Everything the children need lives here (spawned processes must import it). Nothing is stubbed:
-real ``NCCLCheckpointEngine`` / ``DeltaShardedCheckpointEngine``, real NCCL, real zmq. Expected
-states are built by the parent, independently of the engine code.
-"""
+"""Multi-GPU harness for the NCCL checkpoint engines (nothing stubbed); spawned children import everything from here."""
 from __future__ import annotations
 
 import asyncio
@@ -168,9 +163,8 @@ def delta_receiver_main(cfg, rank, md_q, res_q, barrier):
 # --------------------------------------------------------------------------- driver (parent)
 def run(mode: str, cfg: dict, timeout: float = 120.0) -> dict:
     """Run trainer + receivers; returns every message keyed by kind. Children are always killed."""
-    # The ``accel(n)`` marker counts whatever accelerator the box has, so these NCCL cases are also
-    # collected on an NPU box -- where the children would die in ``torch.cuda.set_device``. Skip on
-    # the device type they actually need instead of failing there.
+    # The accel(n) marker also collects these on an NPU box, where the children would
+    # die in torch.cuda.set_device; skip on the device type they actually need.
     if not torch.cuda.is_available():
         pytest.skip('the NCCL harness needs CUDA devices')
     trainer, receiver = {'full': (full_trainer_main, full_receiver_main),

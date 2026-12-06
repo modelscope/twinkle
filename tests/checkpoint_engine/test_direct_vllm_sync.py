@@ -1,6 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 
-"""Direct colocate routing must preserve rank pairing and publish only after both peers finish."""
 from types import SimpleNamespace as NS
 
 import pytest
@@ -17,11 +16,8 @@ def manager(devices=None, targets=None, failure=False):
         events.append((label, args, kwargs))
 
         def wait():
-            # ``_together`` runs the two halves on separate threads with no ordering between them:
-            # one half may submit and wait before the other submits at all. The only per-half
-            # guarantee is that its own submit precedes its own wait (same thread). Asserting that
-            # both submits land before either wait asserted one interleaving out of several legal
-            # ones and failed whenever the pool scheduled send first.
+            # _together runs the halves on separate threads with no cross-ordering; the only
+            # per-half guarantee is that its own submit precedes its own wait.
             events.append((label + '_done', (), {}))
             if failure == label or (failure is True and label == 'receive'):
                 raise RuntimeError(label + ' failed')
@@ -94,9 +90,8 @@ def test_explicit_subset_is_paired_by_uuid():
     state, events = manager(targets=[{'device_uuid': 'gpu3', 'endpoint': 'c'}])
     assert state._sync_weights_direct_vllm(True)
     submitted = {row[0]: row for row in events if not row[0].endswith('_done')}
-    # Pairing is by physical UUID: the explicit gpu3 subset is exactly what reaches the sender.
-    # (The former ``colocate_trainer_ranks`` mismatch assertion tested a field that exists nowhere
-    # in the product -- ``_sync_weights_direct_vllm`` pairs by device UUID, not by trainer rank.)
+    # Pairing is by physical UUID: the explicit gpu3 subset is exactly what reaches
+    # the sender (not pairing by trainer rank).
     assert submitted['send'][1][0] == [{'device_uuid': 'gpu3', 'endpoint': 'c'}]
 
 
@@ -211,25 +206,7 @@ def test_colocate_releases_trainer_cache_before_waking_sampler(direct):
         'offload', ('kv_cache',)]
 
 
-# ── defect118: warm() colocated replicas must use IPC, not NCCL ──────────────
-#
-# PLAN (case | input | expected | failure it kills):
-#  colocated TP2 lend | replicas=[[A,B]] dev=[A,B] | True; IPC, no NCCL
-#    | defect118 NCCL "Duplicate GPU detected" actor death
-#  flex TP2 growth    | replicas=[[C,D]] dev=[A,B] | False; NCCL fallback
-#    | regression: IPC for flex sends nothing (no matching trainer device)
-#  colocated TP1      | replicas=[[A]] dev=[A,B]   | True | TP1 lend missed
-#  duplicate recv uuid| replicas=[[A,A]] dev=[A,B] | False | invalid dup-GPU topology
-#  empty replicas     | replicas=[] dev=[A,B]      | False | nothing to warm
-#  None target        | replicas=[None] dev=[A,B]  | False | metadata not ready
-#  empty devices      | replicas=[[A]] dev=[]      | False | CPU model fallback
-#  non-list replicas  | replicas=None dev=[A,B]    | False | non-vLLM sampler
-#  LoRA warm two-step | colocated merge=False base_done=True | IPC base+adapter
-#    | LoRA adapter never synced to new replicas
-#  merged warm one-step | colocated merge=True     | IPC merged weights
-#    | spurious adapter transfer on full-param
-#  non-vLLM sub       | sub lacks metadata attr    | False -> NCCL
-#    | regression on non-vLLM samplers
+# ── warm(): colocated replicas must use IPC, not NCCL ──
 
 
 def warm_state(devices=None, replicas=None, merge=True, base_done=False):

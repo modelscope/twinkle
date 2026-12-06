@@ -1,11 +1,10 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 """Replica lifecycle of a pool component, mounted onto every class with a continuous-work method.
 
-``add_workers`` / ``remove_workers`` / ``pressure`` run on the caller's handle and edit the pool's
-membership in the ``WorkerRegistry``; every other process picks the change up through its cached
-view (see ``continuous_work``). A component takes part through two optional private hooks run
-on each replica: ``_drain()`` (stop the requests it is running, they come back to their callers as
-``WorkerDraining`` and are resubmitted elsewhere) and ``_pressure() -> float`` (its load).
+``add_workers`` / ``remove_workers`` / ``pressure`` edit the pool's membership in the
+``WorkerRegistry``; other processes pick the change up through their cached view. Optional
+per-replica hooks: ``_drain()`` (stop running requests; they return as ``WorkerDraining`` and
+are resubmitted elsewhere) and ``_pressure() -> float`` (its load).
 """
 import copy
 import uuid
@@ -48,9 +47,8 @@ class WorkerMixin:
                 raise ValueError(f'{len(ranks)} ranks make {len(placements)} replicas, but n={n}.')
         else:
             slots, placements = _free_placements(group, info, n)
-        # The factory's kwargs still carry the mesh the initial replicas were built with: a
-        # replica born from an in-place mesh here (dp_size=n) would disagree with them about
-        # the data world, and with itself again at every later growth.
+        # The factory's kwargs carry the mesh the initial replicas were built with; a replica
+        # born from an in-place mesh here would disagree with them about the data world.
         kwargs = dict(kwargs)
         actors = RayHelper.create_workers(
             cls, group, 'all', *args, instance_id=uuid.uuid4().hex, extra_torch_kwargs=torch_kwargs,

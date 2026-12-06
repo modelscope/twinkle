@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Sampler pool transport and failure recovery."""
 import asyncio
 from types import SimpleNamespace
 

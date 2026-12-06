@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Unit tests for twinkle.hub.model_alias (route-prefix alias resolution)."""
 from types import SimpleNamespace
 
 from twinkle.hub.model_alias import (

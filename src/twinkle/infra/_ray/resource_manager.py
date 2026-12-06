@@ -71,12 +71,9 @@ class ResourceManager:
     def infer_nproc_per_node(device_type: str, rank_span: int, nodes=None) -> int:
         """The per-node device stride for a flat physical rank space, read from the Ray cluster.
 
-        Ranks map to (node, device) via ``rank // stride`` / ``rank % stride``, and each node's
-        placement group reserves ``stride`` devices. When the whole allocation fits on one node the
-        span itself is the stride (minimal reservation, all ranks on node 0); once it exceeds one
-        node the stride is the per-node device count -- the largest any alive node reports, so a
-        heterogeneous cluster keeps the smaller nodes out of the node filter instead of mapping
-        ranks onto devices they do not have. ``nodes`` is ``ray.nodes()`` output (injected for tests).
+        Ranks map to (node, device) via ``rank // stride`` / ``rank % stride``. The stride is
+        ``min(rank_span, largest per-node device count any alive node reports)``. ``nodes`` is
+        ``ray.nodes()`` output (injected for tests).
         """
         if nodes is None:
             import ray
@@ -92,13 +89,8 @@ class ResourceManager:
         return min(rank_span, per_node)
 
     def __init__(self, nproc_per_node: Optional[int], ncpu_proc_per_node: int, groups: List[DeviceGroup]):
-        # CPU placement group default strategy:
-        # - Old approach: use node_cpu//4 as CPU bundle per node, even if only 1~2 CPU processes are needed,
-        #   this creates a huge PG (e.g., 640 CPU node requests 160 CPU PG).
-        # - Ray PG uses "PACK" scheduling: once cluster has scattered CPU usage by other actors,
-        #   such large CPU PGs may stay pending forever, causing Serve replica's __init__ to hang.
-        # - New strategy: request based on "actual CPU processes needed on node * CPUs per process",
-        #   with node_cpu//4 as the upper bound.
+        # CPU PG sizing: request actual processes * CPUs per process, capped at node_cpu//4;
+        # oversized PACK-scheduled CPU PGs can stay pending forever on a scattered cluster.
         cpu_pg_cpus_per_proc = int(os.environ.get('TWINKLE_CPU_PG_CPUS_PER_PROC', 1))
         cpu_pg_cpus_per_proc = max(cpu_pg_cpus_per_proc, 1)
 
@@ -268,12 +260,8 @@ class ResourceManager:
             for pg in self.placement_groups:
                 probe_options = {'placement_group': pg}
                 if device_type == 'GPU':
-                    # Ask Ray for the GPUs owned by this placement group.  A
-                    # no-GPU probe with NOSET_* only sees the node-global
-                    # CUDA_VISIBLE_DEVICES list, so independently initialized
-                    # Model and Sampler groups both select its first entry.
-                    # The probe is short-lived and releases the bundle before
-                    # component workers are created.
+                    # Ask Ray for the GPUs owned by this placement group: a no-GPU probe only
+                    # sees the node-global visible list and every group would select its first entry.
                     probe_options['num_gpus'] = nproc_per_node
                 else:
                     probe_options['resources'] = {device_type: nproc_per_node}
@@ -320,9 +308,8 @@ class ResourceManager:
                 ranks = group.ranks
                 gpus_per_worker = getattr(group, 'gpus_per_worker', 1)
                 local_device_groups = []
-                # Use original ranks for GPU mapping so each DeviceGroup maps to
-                # the correct physical devices.  E.g. ranks=[2,3] with
-                # nproc_per_node=4 should map to gpu_rank [2,3], not [0,1].
+                # Use original ranks for GPU mapping: ranks=[2,3] with nproc_per_node=4 must
+                # map to gpu_rank [2,3], not [0,1].
                 normalized_ranks = list(ranks)
 
                 if gpus_per_worker > 1:

@@ -1,18 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""End-to-end tests for the classification-head losses: ``SeqClsLoss`` and ``RewardLoss``.
-
-Both consume a per-SAMPLE score head (``outputs['logits']`` already reduced to one row per
-sequence) rather than per-token logps, so they are grouped here:
-
-* ``SeqClsLoss`` scores each sequence against a fixed label set, dispatching by a REQUIRED
-  ``problem_type`` exactly as HF ``*ForSequenceClassification`` does:
-  regression -> MSE, single_label_classification -> CE, multi_label_classification -> BCE.
-* ``RewardLoss`` is the pairwise Bradley-Terry RM objective over interleaved
-  ``[chosen, rejected]`` scores, with an optional centring regulariser.
-
-Every case drives the real ``__call__`` with ``backward()`` and numeric assertions against
-closed-form / manual references. CPU only, no stubs.
-"""
 import math
 
 import pytest

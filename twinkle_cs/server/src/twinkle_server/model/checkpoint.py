@@ -1,6 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Checkpoint file I/O shared by the Twinkle and Tinker protocols."""
-
 import asyncio
 import shutil
 import tempfile

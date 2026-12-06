@@ -1,16 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Describing a workspace to a model, by listing it from inside.
-
-A caller that has to write a check against what an episode left behind needs to
-be told what is in there. The listing is produced by a script run *in* the
-environment rather than off this process's filesystem, so a local directory and a
-directory inside a microVM describe themselves the same way -- which is what lets
-one check script be written against either.
-
-File bodies go out byte for byte and the trailing-newline count is stated: a
-listing that tidies up is not ground truth, and a check written against a tidied
-listing fails on the very state it was written from.
-"""
+"""List a workspace from inside the environment; file bodies are byte-exact with trailing-newline counts stated."""
 from typing import Callable, Optional, Sequence, Tuple
 
 # Written to stdout in one write: the caller reads the whole stream, and a partial
@@ -61,9 +50,6 @@ def list_workspace(root: Optional[str], run_python: Callable[[str], Tuple[int, s
                    per_file: int, budget: int, skip: Sequence[str]) -> Tuple[str, str]:
     """The workspace ``root`` as ``(listing, error)``; both empty when there is none.
 
-    Takes the directory and a way to run a python script where it lives, so it is as usable
-    from an environment written outside this package as from one written in it.
-
     Args:
         root: the directory to look inside; falsy for an environment that keeps none.
         run_python: ``source -> (exit_code, output)``, running the script next to ``root``.
@@ -73,9 +59,7 @@ def list_workspace(root: Optional[str], run_python: Callable[[str], Tuple[int, s
         skip: directory names not to walk into.
 
     Returns:
-        ``(listing, error)``. The two are kept apart because a listing that says
-        "empty" when it means "I could not look" produces tasks whose only true
-        assertion is that nothing happened.
+        ``(listing, error)``; a failed listing is reported via error, never as "empty".
     """
     if not root:
         return '', ''

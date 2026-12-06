@@ -24,9 +24,8 @@ def test_adapter_checkpoint_keeps_only_selected_persistent_buffers(tmp_path):
     model = get_peft_model(base, LoraConfig(r=2, target_modules=['q_proj'],
                            modules_to_save=['head']), adapter_name='decision')
     model.add_adapter('other', LoraConfig(r=2, target_modules=['q_proj'], modules_to_save=['head']))
-    # Mirror the real strategy collector (AccelerateStrategy.get_adapter_state_dict): local
-    # params + persistent buffers, filtered to saveable keys of THIS adapter. The unit under
-    # test is the save-path normalization and the reload roundtrip, not a hand-picked param set.
+    # Mirror the real strategy collector: local params + persistent buffers, filtered to
+    # saveable keys of THIS adapter; the unit under test is save-path normalization + reload.
     from twinkle.model.state_dict_utils import collect_local_state, is_saveable_adapter_key
 
     def _collect(m, adapter_name):
@@ -48,15 +47,8 @@ def test_adapter_checkpoint_keeps_only_selected_persistent_buffers(tmp_path):
     assert model.base_model.model.head.modules_to_save['decision'].temperature.item() == 2
 
 
-# --------------------------------------------------------------------------------------------
-# R1: trainable_tokens adapter checkpoints on ALL three strategies, against the PEFT oracle.
-#
-# trainable_tokens keeps its delta in a ParameterDict, so the runtime key ENDS with the
-# adapter name (``...trainable_tokens_delta.default``). An infix-only ``'.default.' in key``
-# test drops it and saves an EMPTY adapter while training itself looks healthy (the optimizer
-# does get the parameter). The oracle is ``peft.get_peft_model_state_dict`` -- independent of
-# twinkle's own key helpers.
-# --------------------------------------------------------------------------------------------
+# trainable_tokens keys END with the adapter name (``...trainable_tokens_delta.default``); an
+# infix-only ``'.default.' in key`` check drops them and saves an EMPTY adapter. Oracle: PEFT's own.
 
 
 def _tiny_llama():
@@ -88,9 +80,8 @@ def _build_strategy(backend, monkeypatch):
         from twinkle.model.transformers.strategy.accelerate import AccelerateStrategy
         return AccelerateStrategy(device_mesh=None, mixed_precision='no')
     assert backend == 'deepspeed'
-    # Real DeepSpeedStrategy on CPU: single-rank gloo, no CUDA. If CUDA was already
-    # initialized in this pytest process the CPU-only construction cannot be guaranteed,
-    # so refuse loudly instead of silently grabbing a GPU.
+    # Real DeepSpeedStrategy on CPU (single-rank gloo); if CUDA is already initialized in
+    # this process, refuse loudly instead of silently grabbing a GPU.
     if torch.cuda.is_initialized():
         pytest.skip('CUDA already initialized in this pytest process; run this file in a CPU session')
     monkeypatch.setenv('CUDA_VISIBLE_DEVICES', '')
@@ -146,21 +137,9 @@ def test_trainable_tokens_selection_is_scoped_to_the_requested_adapter():
 
 @pytest.mark.parametrize('tie_word_embeddings', [False, True])
 def test_ema_source_folds_trainable_tokens_into_the_bare_reference_key_space(tie_word_embeddings):
-    """EMA source of a trainable_tokens policy: the bare model's key set, the delta rows replaced.
-
-    The EMA reference is a bare model (``model.embed_tokens.weight``, no adapter tensors). The raw
-    PEFT state spells it ``base_model.model.model.embed_tokens.base_layer.weight`` plus a
-    ``trainable_tokens_delta`` the reference does not hold (the naive path KeyErrors), and the paired
-    sender used to read ``module.lora_A`` off a TrainableTokensLayer, which has none (AttributeError).
-
-    PLAN (case | input | expected | failure it kills):
-    fold      | real PEFT trainable_tokens model, delta randomized away from the base rows |
-    ``model.embed_tokens.weight`` == PEFT's own ``get_merged_weights``; the bare model's key set
-    (tied lm_head duplicate dropped, untied lm_head kept) | the raw-state KeyError / the lora_A
-    AttributeError; a merge that ADDS the delta instead of replacing the rows (PEFT's effective
-    weight is an index_copy); a tied head double-send
- untouched | every other weight | bit-equal to the bare model | over-normalizing the non-adapter tensors
-    """
+    """EMA source of a trainable_tokens policy: the bare model's key set with the delta rows
+    REPLACED (PEFT's index_copy merge, not addition); the tied lm_head duplicate is dropped,
+    an untied lm_head is kept and every non-adapter weight stays bit-equal."""
     config = LlamaConfig(vocab_size=32, hidden_size=8, intermediate_size=16,
                          num_hidden_layers=1, num_attention_heads=2, num_key_value_heads=1,
                          tie_word_embeddings=tie_word_embeddings)
@@ -182,12 +161,8 @@ def test_ema_source_folds_trainable_tokens_into_the_bare_reference_key_space(tie
     shell.hf_config = model.base_model.model.config
     state = dict(TransformersModel._get_local_ema_source_state(shell))
 
-    # The tie flag is pinned per case: transformers 5.x defaults LlamaConfig.tie_word_embeddings
-    # to False, so an untied lm_head.weight is a DISTINCT weight the reference must receive (the
-    # old assertion dropped it, assuming the transformers 4.x tied default). When tied, PEFT wraps
-    # the head in a tied TrainableTokensLayer spelled ``lm_head.base_layer.weight``; that is the
-    # SAME shared storage as the embedding, so the source must DROP it (h09/P9: sending it blends
-    # the reference's tied storage twice -- and once the deltas diverge, with two different values).
+    # An untied lm_head.weight is a distinct weight the reference must receive; when tied,
+    # PEFT's ``lm_head.base_layer.weight`` aliases the embedding storage and must be dropped.
     expected_keys = set(bare) - ({'lm_head.weight'} if tie_word_embeddings else set())
     assert set(state) == expected_keys  # bare key set; the tied head duplicate dropped, untied kept
     assert not any('base_model.' in k or 'trainable_tokens' in k or 'token_indices' in k for k in state)
@@ -196,7 +171,7 @@ def test_ema_source_folds_trainable_tokens_into_the_bare_reference_key_space(tie
         if name == 'model.embed_tokens.weight':
             continue
         assert torch.equal(tensor, bare[name])
-    # The raw state really is spelled the other way: the fix is what makes the blend findable.
+    # The raw PEFT state does not carry the bare spelling.
     assert 'model.embed_tokens.weight' not in dict(model.state_dict())
 
 
@@ -210,14 +185,9 @@ def _ema_shell(model):
 
 
 def test_ema_source_trainable_tokens_fp32_delta_into_bf16_base():
-    """h09/P3b: the real-flow dtype split -- fp32 trainable_tokens delta, bf16 base weight.
-
-    ``index_copy`` is dtype-STRICT (unlike the LoRA branch's ``+``, which promotes), so a
-    device-only ``delta.to(tensor.device)`` raises ``RuntimeError: index_copy_(): self and source
-    expected to have the same dtype`` on the first real sync. The earlier CPU gate kept the delta
-    bf16 and could never see this. The fold must cast the DELTA down to the base dtype -- exactly
-    PEFT's own ``get_merged_weights`` (``delta.to(W)``) -- not upcast the base (wire dtype).
-    """
+    """fp32 trainable_tokens delta into a bf16 base: ``index_copy`` is dtype-strict, so the
+    fold must cast the DELTA down to the base dtype (PEFT's ``delta.to(W)``), never upcast
+    the base (wire dtype)."""
     config = LlamaConfig(vocab_size=32, hidden_size=8, intermediate_size=16,
                          num_hidden_layers=1, num_attention_heads=2, num_key_value_heads=1,
                          tie_word_embeddings=False)
@@ -248,16 +218,9 @@ def test_ema_source_trainable_tokens_fp32_delta_into_bf16_base():
 
 @pytest.mark.parametrize('tied', [True, False])
 def test_ema_source_wrapped_lm_head_tied_dropped_untied_sent(tied):
-    """h09/P9: the WRAPPED head spelling must not escape the tied-duplicate filter.
-
-    PEFT spells the head ``lm_head.base_layer.weight``; a direct-parent ``[-2:-1] == ['lm_head']``
-    check misses it. Tied: the head is the SAME storage as the embedding -- sending it blends the
-    reference's tied storage TWICE (with diverged deltas, two different values); the source must
-    carry the embedding only and the reference head mirrors it. Untied: the head is a legitimate
-    independent weight and must still be sent, folded with its OWN delta. The deltas are forced
-    apart here the way the real flow's fp32 master cast breaks PEFT's initial delta tie.
-    The receiver op is the real ``CheckpointEngineMixin.blend_ema`` on a LIVE bare reference.
-    """
+    """The wrapped head spelling ``lm_head.base_layer.weight`` must not escape the
+    tied-duplicate filter: a tied head aliases the embedding (drop it), an untied head is
+    independent (send it, folded with its OWN delta). Receiver: real ``blend_ema``."""
     from twinkle.checkpoint_engine.mixin import CheckpointEngineMixin
     config = LlamaConfig(vocab_size=32, hidden_size=8, intermediate_size=16,
                          num_hidden_layers=1, num_attention_heads=2, num_key_value_heads=1,
@@ -303,15 +266,8 @@ def test_ema_source_wrapped_lm_head_tied_dropped_untied_sent(tied):
 
 @pytest.mark.parametrize('tied', [True, False])
 def test_ema_source_bare_policy_drops_the_tied_head_on_both_paths(tied):
-    """A full-parameter policy has nothing to fold, yet a tied ``lm_head`` aliases the embedding:
-    both EMA paths used to yield it and the reference's shared storage was blended twice.
-
-    PLAN (case | input | expected | failure it kills):
-    tied   | plain tied policy | neither source carries ``lm_head.weight`` | the double blend
-    untied | plain untied policy | both sources carry it | over-filtering an independent head
-    blend  | the manager's per-name blend on a live tied reference | embedding == a*ref + (1-a)*policy,
-    exactly once | a second blend of the same storage (a^2 ref + ...)
-    """
+    """A full-parameter policy has nothing to fold, but a tied ``lm_head`` aliases the
+    embedding: neither EMA path may carry it, or the shared storage is blended twice."""
     from twinkle.checkpoint_engine.mixin import CheckpointEngineMixin
     config = LlamaConfig(vocab_size=32, hidden_size=8, intermediate_size=16,
                          num_hidden_layers=1, num_attention_heads=2, num_key_value_heads=1,

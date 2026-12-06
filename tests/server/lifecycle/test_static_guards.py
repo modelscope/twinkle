@@ -1,14 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Static / structural guards for the lifecycle refactor.
-
-- the deleted symbols occur zero times under ``twinkle_cs/server/src/twinkle_server/**``.
-- ``TaskEnvelope`` has exactly one construction site.
-- The client-side invariant: the client HTTP timeout is <= 120 and strictly
-  greater than the server Long_Poll_Window.
-
-These exist because the spec states most of its guarantees in prose. A prose claim that
-nothing checks decays into a false claim -- as happened with "a consistency test asserts
-the two sets are equal", which was written in a docstring while no such test existed.
+"""Static guards: deleted symbols occur zero times in the server tree, TaskEnvelope has
+exactly one construction site, and client HTTP timeout <= 120 and > server long-poll window.
 """
 from __future__ import annotations
 from pathlib import Path
@@ -48,14 +40,9 @@ def test_client_http_timeout_bounds():
 
 
 def test_task_envelope_has_exactly_one_construction_site():
-    """'s structural precondition: one mapping point, mechanically enforced.
-
-    ``envelope_from_record`` is the only place a FutureRecord becomes a TaskEnvelope, so
-    ``failed`` always lands in ``error`` and never in ``result`` regardless of which
-    endpoint answered. That was previously only a docstring claim -- a handler building a
-    ``TaskEnvelope(...)`` itself would silently reintroduce the exact defect the single
-    mapping point exists to prevent (a failure inside the Inline_Fast_Path window losing
-    its payload), and every existing test would still pass.
+    """One mapping point, mechanically enforced: envelope_from_record is the only place a
+    FutureRecord becomes a TaskEnvelope, so `failed` always lands in `error`, never `result`.
+    A handler constructing TaskEnvelope itself would silently reintroduce payload loss.
     """
     sites = []
     for path in _SRC.rglob('*.py'):
@@ -71,12 +58,8 @@ def test_task_envelope_has_exactly_one_construction_site():
 
 
 def test_client_future_layer_is_not_imported_by_the_server():
-    """``_future.py`` carries an underscore because the dependency runs one way only.
-
-    The server reverse-imports ``twinkle.protocol.types`` (the shared wire contract), but the
-    client's polling layer is private to the client. An import in the other direction would
-    make the server depend on client retry policy, which its own long-poll already owns.
-    Another claim that lived only in a docstring.
+    """The server must not import the client's private polling layer (_future.py):
+    that would make the server depend on client retry policy, which its long-poll already owns.
     """
     offenders = []
     for path in _SRC.rglob('*.py'):

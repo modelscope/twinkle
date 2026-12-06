@@ -1,10 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Unit tests for the unread-reference settle in ``_raise_pending_failures`` (S06).
-
-A non-sync call leaves its references on the handle; the next call settles them so a rank that
-raised is reported instead of silently training on. These exercise the real settle against plain
-Ray actors on CPU -- no GPU, no Megatron, no server component.
-"""
+"""The next call settles a handle's unread references so a rank that raised is reported
+instead of silently trained on."""
 from __future__ import annotations
 
 import threading

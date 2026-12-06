@@ -1,11 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""End-to-end proof of the Inline_Fast_Path + Client_Future_Layer seam.
-
-A minimal harness drives the *real* ``submit_and_peek`` against a real compute
-worker and a real (memory) ServerState -- no HTTP, no GPU. The resulting envelope
-is round-tripped through model_dump/model_validate (simulating the wire) and fed to
-the real client ``resolve``, so this covers the exact submit -> client path.
-"""
 from __future__ import annotations
 
 import pytest

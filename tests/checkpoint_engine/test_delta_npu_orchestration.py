@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Rollout-side NPU (HCCL) orchestration: manager rendezvous and VLLMDeltaSamplerMixin RPC sequence, all mocked."""
 import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -430,8 +429,7 @@ def test_vllm_engine_ipc_backend_still_enables_sleep_mode(engine_env):
 
 
 def test_vllm_engine_refuses_engine_kwargs_unknown_to_the_installed_vllm(engine_env):
-    # A typo'd escape-hatch key (real vLLM spells it enable_prefix_cache) used to warn and
-    # vanish inside _filter_engine_config; it must fail loudly instead.
+    # A typo'd escape-hatch key must fail loudly, not vanish inside _filter_engine_config.
     engine = _bare_vllm_engine(enable_prefix_cachin=True)
     with pytest.raises(RuntimeError, match='enable_prefix_cachin'):
         engine._create_engine()
