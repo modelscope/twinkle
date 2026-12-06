@@ -12,7 +12,7 @@ import torch.nn as nn
 from contextlib import contextmanager
 from dataclasses import dataclass
 from peft import LoraConfig, PeftConfig, PeftModel, get_peft_model
-from peft.tuners.lora import Linear as LoraLinear
+from peft.tuners.lora import LoraLayer
 from torch.optim import Optimizer
 from torch.optim.lr_scheduler import LRScheduler
 from transformers import PretrainedConfig
@@ -2311,7 +2311,9 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         with torch.no_grad():
             for model in self.strategy.unwrap_model(self.model):
                 for module in model.modules():
-                    if isinstance(module, (LoraParallelLinear, LoraLinear)):
+                    # LoraLayer (not just lora.Linear) so HF-side vit/aligner adapters of any
+                    # layer type are merged into the exported checkpoint too.
+                    if isinstance(module, (LoraParallelLinear, LoraLayer)):
                         module.merge(adapter_names=[adapter_name])
 
     def _unmerge_lora_adapters(self):
@@ -2320,7 +2322,7 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         with torch.no_grad():
             for model in self.strategy.unwrap_model(self.model):
                 for module in model.modules():
-                    if isinstance(module, (LoraParallelLinear, LoraLinear)):
+                    if isinstance(module, (LoraParallelLinear, LoraLayer)):
                         module.unmerge()
 
     def _export_hf_config(self):

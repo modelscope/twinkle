@@ -190,24 +190,34 @@ def get_multimodal_target_regex(model: nn.Module,
         if sub_module is None:
             logger.warning(f'multimodal target expansion: module {module!r} resolved to None; skipped.')
             continue
+        if not isinstance(sub_module, nn.Module):
+            logger.warning(f'multimodal target expansion: module {module!r} is not an nn.Module; skipped.')
+            continue
         if isinstance(sub_module, nn.Linear) and module.endswith('lm_head'):
             # A tower entry that IS the output head (some loaders list lm_head under language_model):
             # never adapt the read-out head.
             target_modules: List[str] = []
         else:
             target_modules = find_all_linears(sub_module, lm_head, extra_layers)
-        target_modules = [tm for tm in target_modules if tm]
-        if not target_modules:
-            continue
-        target_pattern = rf'.*\.({"|".join(target_modules)})'
         rejected_pattern = rf'(?!({"|".join(rejected_modules)}))' if rejected_modules else ''
-        res.append(rf'{rejected_pattern}{re.escape(module)}(?=\.){target_pattern}')
+        module_pattern = rf'{rejected_pattern}{re.escape(module)}'
+        # An empty relative name denotes the module itself, e.g. a Linear aligner.
+        if '' in target_modules:
+            res.append(module_pattern)
+        target_modules = [tm for tm in target_modules if tm]
+        if target_modules:
+            target_pattern = rf'.*\.({"|".join(target_modules)})'
+            res.append(rf'{module_pattern}(?=\.){target_pattern}')
 
     if not res:
         raise ValueError(
             f'multimodal target expansion found no linear layer under the unfrozen towers {modules}; '
             f'the threaded model_arch does not match this model. Check the loader\'s ModelArch.')
-    return rf'^({"|".join(res)})$'
+    # The QSA indexer (qwen4_exp/qwen4_moe) is not trained by the causal-LM loss; its linears share
+    # leaf names with attention projections, so exclude the subtree by name, detected by class.
+    has_indexer = any('qsaindexer' in type(module).__name__.lower() for _, module in model.named_modules())
+    prefix = r'^(?!.*\bindexer\.)' if has_indexer else '^'
+    return rf'{prefix}({"|".join(res)})$'
 
 
 def _unwrap_peft(model: nn.Module) -> nn.Module:
