@@ -16,13 +16,10 @@ import json
 from PIL import Image, ImageDraw, ImageFont
 
 WIDTH = 1600
-HEIGHT = 1120
-MARGIN_X = 92
-MARGIN_TOP = 150
-MARGIN_BOTTOM = 96
-PANEL_GAP_X = 70
-PANEL_GAP_Y = 86
-PANEL_HEIGHT = 360
+HEIGHT = 900
+MARGIN_X = 110
+MARGIN_TOP = 205
+MARGIN_BOTTOM = 54
 ROLLING_WINDOW = 5
 
 COLORS = {
@@ -32,10 +29,10 @@ COLORS = {
 }
 
 METRICS = (
-    ("success_rate", "Training success rate", True, (0.0, 1.0)),
-    ("mean_reward", "Training mean reward", False, None),
-    ("invalid_tool_rate", "Invalid tool-call rate", True, (0.0, 1.0)),
-    ("mean_turns", "Mean interaction turns", False, (0.0, None)),
+    ("success_rate", "Training success rate", "success_rate", True, (0.0, 1.0)),
+    ("mean_reward", "Training mean reward", "mean_reward", False, None),
+    ("invalid_tool_rate", "Invalid tool-call rate", "invalid_tool_rate", True, (0.0, 1.0)),
+    ("mean_turns", "Mean interaction turns", "mean_turns", False, (0.0, None)),
 )
 
 
@@ -175,18 +172,19 @@ def _draw_panel(
     max_step: int,
     label_font: ImageFont.ImageFont,
     tick_font: ImageFont.ImageFont,
+    note_font: ImageFont.ImageFont,
 ) -> None:
     left, top, right, bottom = box
     low, high = _bounds(metric, series_by_algorithm, fixed)
     draw.rounded_rectangle(box, radius=8, fill=(250, 251, 252), outline=(220, 224, 229), width=2)
     draw.text((left + 18, top + 14), title, fill=(31, 38, 46), font=label_font)
 
-    plot_left = left + 72
-    plot_right = right - 24
-    plot_top = top + 58
-    plot_bottom = bottom - 48
-    for index in range(5):
-        fraction = index / 4
+    plot_left = left + 96
+    plot_right = right - 42
+    plot_top = top + 62
+    plot_bottom = bottom - 86
+    for index in range(6):
+        fraction = index / 5
         value = high - fraction * (high - low)
         y = plot_top + fraction * (plot_bottom - plot_top)
         draw.line((plot_left, y, plot_right, y), fill=(229, 232, 236), width=1)
@@ -197,7 +195,7 @@ def _draw_panel(
             font=tick_font,
         )
 
-    x_tick_count = 5
+    x_tick_count = 7
     for index in range(x_tick_count):
         step = 1 + round(index * (max_step - 1) / (x_tick_count - 1))
         x = _map_x(step, max_step, plot_left, plot_right)
@@ -205,6 +203,13 @@ def _draw_panel(
         text = str(step)
         text_box = draw.textbbox((0, 0), text, font=tick_font)
         draw.text((x - (text_box[2] - text_box[0]) / 2, plot_bottom + 9), text, fill=(91, 99, 108), font=tick_font)
+
+    draw.text(
+        ((plot_left + plot_right) / 2 - 40, bottom - 51),
+        "Rollout step",
+        fill=(91, 99, 108),
+        font=tick_font,
+    )
 
     for algorithm, series in series_by_algorithm.items():
         if not series:
@@ -214,19 +219,30 @@ def _draw_panel(
             (_map_x(step, max_step, plot_left, plot_right), _map_y(value, low, high, plot_top, plot_bottom))
             for step, value in series
         ]
-        if len(raw_points) >= 2:
-            draw.line(raw_points, fill=(*color, 80), width=1)
         for x, y in raw_points:
-            draw.ellipse((x - 2, y - 2, x + 2, y + 2), fill=(*color, 100))
+            draw.ellipse((x - 2.5, y - 2.5, x + 2.5, y + 2.5), fill=(*color, 105))
         smooth_points = [
             (_map_x(step, max_step, plot_left, plot_right), _map_y(value, low, high, plot_top, plot_bottom))
             for step, value in _rolling(series, ROLLING_WINDOW)
         ]
         if len(smooth_points) >= 2:
-            draw.line(smooth_points, fill=color, width=4, joint="curve")
+            draw.line(smooth_points, fill=color, width=5, joint="curve")
         if smooth_points:
             x, y = smooth_points[-1]
-            draw.ellipse((x - 5, y - 5, x + 5, y + 5), fill=color, outline=(255, 255, 255), width=2)
+            draw.ellipse((x - 6, y - 6, x + 6, y + 6), fill=color, outline=(255, 255, 255), width=2)
+
+    style_y = bottom - 24
+    style_x = left + 18
+    draw.ellipse((style_x + 13, style_y - 2.5, style_x + 18, style_y + 2.5), fill=(126, 134, 144, 130))
+    draw.text((style_x + 28, style_y - 9), "raw step value", fill=(96, 103, 112), font=note_font)
+    style_x += 200
+    draw.line((style_x, style_y, style_x + 36, style_y), fill=(70, 78, 88), width=5)
+    draw.text((style_x + 46, style_y - 9), "5-step trailing mean", fill=(96, 103, 112), font=note_font)
+    style_x += 245
+    draw.ellipse(
+        (style_x + 12, style_y - 6, style_x + 24, style_y + 6), fill=(70, 78, 88), outline=(255, 255, 255), width=2
+    )
+    draw.text((style_x + 34, style_y - 9), "latest 5-step mean", fill=(96, 103, 112), font=note_font)
 
 
 def _write_summary(
@@ -265,7 +281,8 @@ def main() -> None:
     parser.add_argument("--arq", type=Path, required=True, help="ARQ-PPO metrics JSONL")
     parser.add_argument("--grpo", type=Path, required=True, help="GRPO baseline metrics JSONL")
     parser.add_argument("--ppo", type=Path, required=True, help="Token-level PPO metrics JSONL")
-    parser.add_argument("--output", type=Path, required=True, help="Output PNG")
+    parser.add_argument("--output-dir", type=Path, required=True, help="Directory for the four metric PNGs")
+    parser.add_argument("--output-prefix", default="arq_ppo_a3", help="Filename prefix for the four metric PNGs")
     parser.add_argument("--summary", type=Path, help="Optional JSON summary")
     args = parser.parse_args()
 
@@ -286,7 +303,7 @@ def main() -> None:
 
     series_by_metric = {
         metric: {algorithm: _training_series(rows, metric) for algorithm, rows in grouped_rows.items()}
-        for metric, *_ in METRICS
+        for metric, _title, _slug, _percent, _fixed in METRICS
     }
     max_step = max(
         (
@@ -298,39 +315,46 @@ def main() -> None:
         default=1,
     )
 
-    image = Image.new("RGB", (WIDTH, HEIGHT), (255, 255, 255))
-    draw = ImageDraw.Draw(image, "RGBA")
     title_font = _font(34, bold=True)
     subtitle_font = _font(18)
     label_font = _font(20, bold=True)
     tick_font = _font(14)
     legend_font = _font(17)
+    note_font = _font(14)
+    args.output_dir.mkdir(parents=True, exist_ok=True)
 
-    draw.text((MARGIN_X, 34), "CountingEnv Agentic RL benchmark", fill=(24, 31, 39), font=title_font)
-    draw.text(
-        (MARGIN_X, 82),
-        "Same 4 trajectories/update, fixed task stream, 5-step trailing mean",
-        fill=(83, 91, 101),
-        font=subtitle_font,
-    )
-    legend_x = 1055
-    for algorithm in ("GRPO", "Token-level PPO", "ARQ-PPO"):
-        color = COLORS[algorithm]
-        draw.line((legend_x, 51, legend_x + 32, 51), fill=color, width=5)
-        draw.text((legend_x + 42, 39), algorithm, fill=(35, 42, 50), font=legend_font)
-        legend_x += 180
+    for metric, title, slug, _percent, fixed in METRICS:
+        image = Image.new("RGB", (WIDTH, HEIGHT), (255, 255, 255))
+        draw = ImageDraw.Draw(image, "RGBA")
+        draw.text(
+            (MARGIN_X, 34),
+            f"CountingEnv Agentic RL benchmark - {title}",
+            fill=(24, 31, 39),
+            font=title_font,
+        )
+        draw.text(
+            (MARGIN_X, 82),
+            "Qwen3-0.6B | 4 trajectories/update | 50 rollout steps | "
+            "small markers are raw values, bold lines are 5-step trailing means",
+            fill=(83, 91, 101),
+            font=subtitle_font,
+        )
+        legend_x = 820
+        legend_y = 132
+        for algorithm in ("GRPO", "Token-level PPO", "ARQ-PPO"):
+            color = COLORS[algorithm]
+            draw.line((legend_x, legend_y, legend_x + 34, legend_y), fill=color, width=6)
+            draw.text(
+                (legend_x + 46, legend_y - 12),
+                algorithm,
+                fill=(35, 42, 50),
+                font=legend_font,
+            )
+            legend_x += 245
 
-    panel_width = (WIDTH - 2 * MARGIN_X - PANEL_GAP_X) // 2
-    positions = (
-        (MARGIN_X, MARGIN_TOP),
-        (MARGIN_X + panel_width + PANEL_GAP_X, MARGIN_TOP),
-        (MARGIN_X, MARGIN_TOP + PANEL_HEIGHT + PANEL_GAP_Y),
-        (MARGIN_X + panel_width + PANEL_GAP_X, MARGIN_TOP + PANEL_HEIGHT + PANEL_GAP_Y),
-    )
-    for (metric, title, _percent, fixed), (left, top) in zip(METRICS, positions, strict=False):
         _draw_panel(
             draw,
-            (left, top, left + panel_width, top + PANEL_HEIGHT),
+            (MARGIN_X, MARGIN_TOP, WIDTH - MARGIN_X, HEIGHT - MARGIN_BOTTOM),
             title=title,
             metric=metric,
             fixed=fixed,
@@ -338,17 +362,11 @@ def main() -> None:
             max_step=max_step,
             label_font=label_font,
             tick_font=tick_font,
+            note_font=note_font,
         )
-    draw.text(
-        (MARGIN_X, HEIGHT - 48),
-        "Thin points: raw rollout rows. Bold line: 5-step trailing mean. "
-        "Frozen Base is reported in fixed-eval tables, not as a training algorithm.",
-        fill=(96, 103, 112),
-        font=tick_font,
-    )
+        output = args.output_dir / f"{args.output_prefix}_{slug}_50step.png"
+        image.save(output)
 
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    image.save(args.output)
     if args.summary:
         args.summary.parent.mkdir(parents=True, exist_ok=True)
         _write_summary(args.summary, algorithms)

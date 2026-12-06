@@ -198,7 +198,24 @@ lane 以满足 API 契约，但 reference KL 不进入默认训练目标。
 ARQ-PPO 的成功率提高 `+25` 个百分点，平均 reward 提高 `1.13125`，无效工具调用率
 下降 `57.97` 个百分点。该 base 行只用于 sanity check，不参与算法胜负判断。
 
-![GRPO, token-level PPO and ARQ-PPO A3 50-step training curves](assets/arq_ppo_a3_three_way_50step.png)
+四张图分别展示一个训练指标。半透明小点表示每个 rollout step 的原始值，
+粗线表示最近 5 个 step 的滚动平均：
+
+### 训练成功率
+
+![GRPO, token-level PPO and ARQ-PPO training success rate](assets/arq_ppo_a3_success_rate_50step.png)
+
+### 平均奖励
+
+![GRPO, token-level PPO and ARQ-PPO mean training reward](assets/arq_ppo_a3_mean_reward_50step.png)
+
+### 无效工具调用率
+
+![GRPO, token-level PPO and ARQ-PPO invalid tool-call rate](assets/arq_ppo_a3_invalid_tool_rate_50step.png)
+
+### 平均交互回合数
+
+![GRPO, token-level PPO and ARQ-PPO mean interaction turns](assets/arq_ppo_a3_mean_turns_50step.png)
 
 50 轮 rollout 的平均墙钟与中位数：
 
