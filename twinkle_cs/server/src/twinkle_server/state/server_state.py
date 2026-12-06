@@ -547,8 +547,8 @@ def get_server_state(cache_key: str = 'twinkle_server_state',
         'ServerState policy in effect: per_token_model_limit=%s expiration_timeout=%s '
         'cleanup_interval=%s metrics_update_interval=%s (resolution: explicit>env>default)', per_token_model_limit,
         expiration_timeout, cleanup_interval, metrics_update_interval)
-    # Cleanup is started via ``await state.start_cleanup_task()`` from the deployment's
-    # FastAPI lifespan hook -- the single async entry point each worker has.
+    # Cleanup is lazy-started on the first request (LazyCleanupMixin), not from the lifespan
+    # hook: Ray Serve binds the servable object only after lifespan startup.
     return state
 
 

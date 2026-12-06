@@ -92,6 +92,7 @@ def unpermute(
         tokens (torch.Tensor): The input token tensor, [num_tokens, hidden_dim].
         routing_weights (torch.Tensor): The routing weights, [num_tokens, num_experts].
         hidden_states_shape (torch.Size): The shape of the hidden states, [num_tokens, hidden_dim].
+        permutation_mapping (torch.Tensor): Original token index of each permuted row, used as the scatter_add_ index.
         routing_map (torch.Tensor): The sparse token to expert mapping, [num_experts, tokens].
 
     Returns:
