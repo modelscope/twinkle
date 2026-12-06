@@ -1,4 +1,5 @@
-# Copyright (c) Twinkle Contributors. All rights reserved.
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 """ModelScope skill provider - fetches skills from modelscope-skills GitHub repo."""
 
 from __future__ import annotations

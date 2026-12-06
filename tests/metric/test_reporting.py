@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 """Existing metric output supports resumed runs and raw observation attributes."""
 
 import json

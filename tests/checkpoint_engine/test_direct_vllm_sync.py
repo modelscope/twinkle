@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 """Direct colocate routing must preserve rank pairing and publish only after both peers finish."""
 from types import SimpleNamespace as NS
 

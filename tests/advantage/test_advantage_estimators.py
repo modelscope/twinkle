@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 # Advantage estimator tests (plan T2-01..T2-19): the six estimators not covered by
 # test_advantage.py (GPG / OPO / GRPOPassK / ReinforcePlusPlus / ReinforcePPBaseline / ReMax)
 # plus the teacher_signal shaping functions.

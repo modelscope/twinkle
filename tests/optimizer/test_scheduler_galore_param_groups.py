@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 # Scheduler / GaLore / param_groups tests (plan T3-01..T3-16, T10e-01..T10e-04).
 import math
 

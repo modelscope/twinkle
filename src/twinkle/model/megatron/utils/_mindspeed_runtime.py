@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 """MindSpeed runtime bootstrap for Twinkle's Megatron NPU path.
 
 This module deliberately keeps two phases separate:

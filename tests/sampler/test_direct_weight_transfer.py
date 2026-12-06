@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 """Real trainer-process -> two vLLM-style TP worker processes, without a model engine."""
 import asyncio
 import os

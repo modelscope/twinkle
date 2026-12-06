@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 # MathReward / BoxedMathAccuracyReward tests (plan T1-16..T1-22).
 import pytest
 

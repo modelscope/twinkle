@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 """OpenTelemetry provider initialization for Twinkle server.
 
 Bootstraps the three OTEL pillars (traces, metrics, logs) with either an OTLP

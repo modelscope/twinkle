@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 """Full-parameter (train_mode: full) e2e: create → SFT → guards → save → sample.
 
 Drives the tinker-compatible client against a server whose model deployment

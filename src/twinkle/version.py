@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 # Make sure to modify __release_datetime__ to release time when making official release.
 # The version itself is not written here: every distribution in this repository reads the single
 # VERSION file at the repository root (see pyproject.toml and twinkle_cs/README.md).

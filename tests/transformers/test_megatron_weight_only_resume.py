@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 import sys
 from contextlib import nullcontext
 from copy import deepcopy

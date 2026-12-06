@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 """Manual PPU E2E helper; it is not a pytest test or CI entry point.
 
 One-click: restart Ray cluster + launch Twinkle server + wait until ready.

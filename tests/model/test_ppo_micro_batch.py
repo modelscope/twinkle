@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 """PPO actor and critic match the full local batch under fixed and dynamic splitting."""
 import pytest
 import torch

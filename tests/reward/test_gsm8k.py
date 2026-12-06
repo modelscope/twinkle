@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 # GSM8K-family reward tests (plan T1-01..T1-13, T1-14..T1-15).
 import pytest
 

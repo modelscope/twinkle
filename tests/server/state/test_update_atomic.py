@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 """Cross-backend tests for the Ray-actor and Redis state backends.
 
 Exercises atomic updates, leases, close semantics, and logical key prefixes:

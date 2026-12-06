@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 # quantizer decision-surface tests (plan T5-01..T5-07, T5-11).
 import pytest
 import torch

@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 # dataloader RNG/sampler tests (plan T10c-01..T10c-08).
 import random
 

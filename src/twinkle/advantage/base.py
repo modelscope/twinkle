@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 """The advantage family: trajectories and forward lanes in, training-target columns out.
 
 Recipes flatten the forwards themselves (``reference.forward_only(inputs=trajs,

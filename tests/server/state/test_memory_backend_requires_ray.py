@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 """Isolated test for the ``ray.is_initialized()`` guard inside RayActorBackend.
 
 The test has to tear the Ray runtime down to verify the guard, which would

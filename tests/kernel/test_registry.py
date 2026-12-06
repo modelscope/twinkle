@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 """tests/kernel/test_registry.py -- registry/KernelChoice/installer behavior matrix.
 
 Everything runs on CPU: fake ops / fake backends verify selection, fallback, log

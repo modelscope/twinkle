@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 """Streaming delivery hands out whole batch_size rows of complete groups; an incomplete tail is dropped, never padded."""
 
 import time

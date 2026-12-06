@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 import asyncio
 import uuid
 from dataclasses import asdict

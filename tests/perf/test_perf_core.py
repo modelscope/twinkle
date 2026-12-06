@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 # perf package tests (plan T4-01..T4-13): CounterRegistry, stats helpers, TimeRecorder gates.
 import dataclasses
 import threading

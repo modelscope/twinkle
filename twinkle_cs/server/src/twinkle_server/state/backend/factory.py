@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 """Backend factory for creating StateBackend instances based on configuration."""
 from __future__ import annotations
 

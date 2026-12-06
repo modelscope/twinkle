@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 """Twinkle Server tracing utilities — thin wrapper over OpenTelemetry tracing."""
 
 from __future__ import annotations

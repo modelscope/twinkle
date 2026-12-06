@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 from functools import wraps
 from inspect import unwrap
 from typing import Optional

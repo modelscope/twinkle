@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 from tests.server.task_queue.helpers import _DummyState, _AllowingRateLimiter, _DummyQueue
 import asyncio
 import pytest

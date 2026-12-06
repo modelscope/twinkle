@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 import threading
 from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any, ContextManager, Dict, List, Optional, Union

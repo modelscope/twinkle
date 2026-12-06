@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 """Adapt EvalScope messages and generation results to Twinkle backends."""
 
 from base64 import b64decode

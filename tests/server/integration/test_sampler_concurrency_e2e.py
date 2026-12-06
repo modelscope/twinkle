@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 """Real Tinker and Twinkle concurrency, weight isolation and recovery."""
 from __future__ import annotations
 

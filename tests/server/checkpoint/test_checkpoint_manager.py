@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 """Real filesystem save transactions shared by Tinker and Twinkle handlers."""
 import asyncio
 import threading

@@ -1,4 +1,5 @@
-# Copyright (c) Alibaba, Inc. and its affiliates.
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 """defect78-s1 permanent gate: slice_dp collection must reassemble in DATA-RANK order.
 
 PLAN (case | input | expected | failure it kills):

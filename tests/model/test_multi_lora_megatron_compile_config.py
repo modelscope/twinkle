@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 """Zero-card contract tests for the A-13 pp2 compile-determinism fix.
 
 Root cause: torch>=2.9 keeps ``torch._dynamo.config`` overrides in a per-context ContextVar

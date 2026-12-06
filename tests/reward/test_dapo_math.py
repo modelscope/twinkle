@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 # DAPOMathAccuracyReward / DAPOMathReward tests (plan T1-23..T1-28).
 import pytest
 

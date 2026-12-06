@@ -1,4 +1,5 @@
-# Copyright (c) Twinkle Contributors. All rights reserved.
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 """Local file-based connection layer for auto-research.
 
 Reads metrics from JSONL and raw logs from output.log.

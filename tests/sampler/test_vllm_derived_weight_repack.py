@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 """A runtime weight update must refresh parameters the backend derives from source weights.
 
 vllm-ascend keeps its GDN convolutions in a kernel layout (``conv1d.ascend_conv1d_weight``) and only

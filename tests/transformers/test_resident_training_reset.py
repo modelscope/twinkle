@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 import ast
 from pathlib import Path
 from types import SimpleNamespace

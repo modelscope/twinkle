@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 """Process-local OpenTelemetry instruments shared by server components.
 
 The OTel proxy meter binds instruments created before provider startup.

@@ -1,4 +1,5 @@
-# Copyright (c) Alibaba, Inc. and its affiliates.
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 """defect84 gate: the local launcher's first process group must honor TWINKLE_DIST_TIMEOUT_SECONDS.
 
 On the local torchrun path ``ensure_default_process_group`` creates the PG BEFORE accelerate, and

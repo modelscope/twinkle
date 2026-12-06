@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 # notifier tests (plan T6-01..T6-08).
 import base64
 import hashlib

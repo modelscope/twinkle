@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 import warnings
 from functools import wraps
 from importlib import import_module

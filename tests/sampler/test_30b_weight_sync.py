@@ -1,4 +1,6 @@
 #!/usr/bin/env python
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 """Test weight sync with Qwen3-30B-A3B-Base (MoE ~30B params).
 
 Verifies:

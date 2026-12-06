@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 """The CP contract of MegatronStrategy.reduce_loss, as pure CPU arithmetic.
 
 Both bridge backends force calculate_per_token_loss=True, so mcore never divides the loss by
