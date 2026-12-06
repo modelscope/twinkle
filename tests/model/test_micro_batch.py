@@ -141,6 +141,7 @@ def test_transformers_forward_backward_keeps_original_default_path():
         # depends on the branches the case drives, not on the class.
         _rollout_features = staticmethod(TransformersModel._rollout_features)
         resolve_output_frame_request = staticmethod(TransformersModel.resolve_output_frame_request)
+        _detach_outputs = staticmethod(TransformersModel._detach_outputs)
         _capture_response_rows = staticmethod(TransformersModel._capture_response_rows)
         # The loop drives the update here rather than an engine, which is the path under test.
         strategy = SimpleNamespace(owns_update_step=lambda: False)
@@ -211,6 +212,7 @@ def test_transformers_forward_backward_executes_real_micro_batches(
         # depends on the branches the case drives, not on the class.
         _rollout_features = staticmethod(TransformersModel._rollout_features)
         resolve_output_frame_request = staticmethod(TransformersModel.resolve_output_frame_request)
+        _detach_outputs = staticmethod(TransformersModel._detach_outputs)
         _capture_response_rows = staticmethod(TransformersModel._capture_response_rows)
         # The loop drives the update here rather than an engine, which is the path under test.
         strategy = SimpleNamespace(owns_update_step=lambda: False)
@@ -463,6 +465,7 @@ def test_forward_only_micro_batches_restore_order_and_slice_masks(algorithm, mic
         # depends on the branches the case drives, not on the class.
         _rollout_features = staticmethod(TransformersModel._rollout_features)
         resolve_output_frame_request = staticmethod(TransformersModel.resolve_output_frame_request)
+        _detach_outputs = staticmethod(TransformersModel._detach_outputs)
         _capture_response_rows = staticmethod(TransformersModel._capture_response_rows)
         # The loop drives the update here rather than an engine, which is the path under test.
         strategy = SimpleNamespace(owns_update_step=lambda: False)
@@ -523,6 +526,7 @@ def test_forward_only_without_micro_batches_prepares_inputs_once():
         # depends on the branches the case drives, not on the class.
         _rollout_features = staticmethod(TransformersModel._rollout_features)
         resolve_output_frame_request = staticmethod(TransformersModel.resolve_output_frame_request)
+        _detach_outputs = staticmethod(TransformersModel._detach_outputs)
         _capture_response_rows = staticmethod(TransformersModel._capture_response_rows)
         # The loop drives the update here rather than an engine, which is the path under test.
         strategy = SimpleNamespace(owns_update_step=lambda: False)
@@ -664,6 +668,7 @@ def test_forward_only_accumulates_aux_loss_using_training_micro_batch_scale(redu
         # depends on the branches the case drives, not on the class.
         _rollout_features = staticmethod(TransformersModel._rollout_features)
         resolve_output_frame_request = staticmethod(TransformersModel.resolve_output_frame_request)
+        _detach_outputs = staticmethod(TransformersModel._detach_outputs)
         _capture_response_rows = staticmethod(TransformersModel._capture_response_rows)
         # The loop drives the update here rather than an engine, which is the path under test.
         strategy = SimpleNamespace(owns_update_step=lambda: False)
@@ -775,6 +780,7 @@ def test_forward_only_encodes_trajectories_once(micro_batch_size):
         # depends on the branches the case drives, not on the class.
         _rollout_features = staticmethod(TransformersModel._rollout_features)
         resolve_output_frame_request = staticmethod(TransformersModel.resolve_output_frame_request)
+        _detach_outputs = staticmethod(TransformersModel._detach_outputs)
         _capture_response_rows = staticmethod(TransformersModel._capture_response_rows)
         # The loop drives the update here rather than an engine, which is the path under test.
         strategy = SimpleNamespace(owns_update_step=lambda: False)

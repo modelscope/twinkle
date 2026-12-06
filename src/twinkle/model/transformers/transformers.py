@@ -525,6 +525,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             kernelize(self.model, select_kernel_ops(kernels))
         if new_special_tokens:
             self._apply_new_special_tokens(new_special_tokens)
+        self._ensure_input_embedding_vocab()
         if init_strategy is not None:
             self._apply_init_strategy(init_strategy)
         self.sp_strategy = None
@@ -611,6 +612,48 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         if added:
             vocab_size = ((len(tokenizer) + 127) // 128) * 128
             self.model.resize_token_embeddings(vocab_size)
+
+    def _ensure_input_embedding_vocab(self) -> None:
+        """Widen a remote-code checkpoint's input embedding to the tokenizer vocab, input-only.
+
+        Some 4.x remote-code reward checkpoints (internlm2-1_8b-reward) ship an input embedding
+        narrower than the tokenizer (92544 < 92551: the chatml added tokens 92544-92550), so scoring
+        input_ids index out of bounds (CUDA device-side assert in ``tok_embeddings``). The generic
+        ``resize_token_embeddings`` would also widen the tied output head -- for a reward model that
+        is the score head ``v_head`` (Linear(hidden, 1)), corrupting it to vocab width and breaking
+        the reward gather. Resize the input embedding alone so the score head keeps its width.
+
+        Runs worker-side after construction (under Ray the driver holds a proxy stub, so a driver-side
+        resize silently no-ops) and on every construction path -- the family loader's ``build_model``
+        and the plain ``model_cls.from_pretrained`` a seq_cls/reranker reward takes with no loader.
+        Gated on the genuine mismatch; native checkpoints ship matching or padded vocabs and never
+        trigger. A weightless meta build has no real weights to widen and is left to its shard load.
+        """
+        emb = self.model.get_input_embeddings()
+        if emb is None or emb.weight.device.type == 'meta':
+            return
+        processor = self._default_tokenizer
+        if processor is None:
+            from transformers import AutoTokenizer
+            processor = AutoTokenizer.from_pretrained(self.tokenizer_id, trust_remote_code=True)
+        tokenizer = unwrap_tokenizer(processor)
+        old_vocab = emb.weight.shape[0]
+        new_vocab = len(tokenizer)
+        if new_vocab <= old_vocab:
+            return
+        from torch import nn
+        new_emb = nn.Embedding(new_vocab, emb.weight.shape[1], dtype=emb.weight.dtype, device=emb.weight.device)
+        with torch.no_grad():
+            new_emb.weight[:old_vocab] = emb.weight
+            # New rows (the chatml special tokens beyond the checkpoint's embedding) take the mean of
+            # the existing embeddings, matching resize_token_embeddings. A fresh nn.Embedding leaves
+            # them N(0,1), whose large norm on tokens present in every input overflows the forward to
+            # NaN (the reward score came back nan even though the gather no longer asserts).
+            new_emb.weight[old_vocab:] = emb.weight.mean(dim=0, keepdim=True)
+        self.model.set_input_embeddings(new_emb)
+        logger.info_once(
+            '[TransformersModel] widened input embedding %d -> %d to cover the tokenizer vocab '
+            '(input-only; the output/score head keeps its width).', old_vocab, new_vocab)
 
     def _apply_init_strategy(self, init_strategy: str) -> None:
         """Re-initialize the weights a blank / partially-loaded config left uninitialized.

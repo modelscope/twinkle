@@ -109,7 +109,44 @@ class MultiLoraTaskHeadSlots:
         if slot is None or kind is None:
             return None
         return getattr(self._slot(host, slot), kind, None)
-    
+
+    def _slot_heads(self, host: torch.nn.Module):
+        """Yield ``(slot, kind, head)`` for every pre-allocated leaf the host carries."""
+        for slot in range(self.n_slots):
+            heads = self._slot(host, slot)
+            if heads is not None:
+                for kind, head in heads.items():
+                    yield slot, kind, head
+
+    def enable_slot_gradients(self, host: torch.nn.Module) -> None:
+        """Make every pre-allocated head leaf trainable so the DDP/FSDP reducer discovers it at
+        wrap time. The head-side twin of ``MultiLora.enable_slot_gradients``: a tenant added after
+        the wrap binds a leaf the reducer already registered, so its gradients sync."""
+        for _, _, head in self._slot_heads(host):
+            for parameter in head.parameters():
+                parameter.requires_grad_(True)
+
+    def restore_requires_grad(self, host: torch.nn.Module) -> None:
+        """Restore trainability by binding state: only a bound tenant's leaf trains, every other
+        leaf (unbound slots and the unused kind of a bound slot) is frozen. Keeps the 'base frozen
+        except the tenant's adapter' invariant and stops the reducer all-reducing unused heads."""
+        bound_kind = {slot: self.tenant_kinds.get(adapter) for adapter, slot in self.bindings.items()}
+        for slot, kind, head in self._slot_heads(host):
+            trainable = kind == bound_kind.get(slot)
+            for parameter in head.parameters():
+                parameter.requires_grad_(trainable)
+
+    @contextmanager
+    def trainable_slots(self, host: torch.nn.Module):
+        """Expose every head leaf while wrapping DDP/FSDP, then restore the binding mask. The
+        head-side twin of ``MultiLora.trainable_slots``; restore is by binding state (not a
+        pre-wrap snapshot) because no tenant is bound at construction."""
+        self.enable_slot_gradients(host)
+        try:
+            yield
+        finally:
+            self.restore_requires_grad(host)
+
     def bind(self, adapter_name: str, host: torch.nn.Module, task: str, *, num_labels: Optional[int] = None,
              task_head_loader: Optional[tuple] = None) -> None:
         """Bind the lowest free slot to a tenant of ``task`` and route its leaf in ``task_heads``.
@@ -157,6 +194,8 @@ class MultiLoraTaskHeadSlots:
             self.tenant_labels[adapter_name] = labels
         if head is not None:
             host.task_heads[adapter_name] = head
+            for parameter in head.parameters():
+                parameter.requires_grad_(True)
     
     def release(self, adapter_name: str, host: torch.nn.Module,
                 write_param: Callable[[torch.nn.Parameter, torch.Tensor], None]) -> None:
@@ -185,7 +224,9 @@ class MultiLoraTaskHeadSlots:
                     write_param(parameter, saved)
         for name, value in self._leaf_defaults.get(kind, {}).items():
             setattr(head, name, value)
-    
+        for parameter in head.parameters():
+            parameter.requires_grad_(False)
+
     def leaf_prefix(self, adapter_name: str) -> Optional[str]:
         """The parameter-name prefix of a tenant's bound head leaf (the module path under the
         host); None when the tenant binds none. A plain string: the optimizer build filters on

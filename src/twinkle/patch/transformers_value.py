@@ -23,8 +23,11 @@ from twinkle.patch import Patch
 if TYPE_CHECKING:
     import torch
 
-#: Submodule names HF uses for the sequence-classification head across architectures.
-_SCORE_NAMES = ('score', 'classifier')
+#: Submodule names HF uses for the sequence-classification / reward / value head across
+#: architectures. ``score``/``classifier`` cover the AutoModelForSequenceClassification family;
+#: ``v_head``/``value_head`` are the reward-model head names (InternLM2ForRewardModel uses ``v_head``),
+#: which a frozen reward scorer forwards through the same seq_cls path.
+_SCORE_NAMES = ('score', 'classifier', 'v_head', 'value_head')
 
 
 class TransformersValuePatch(Patch):

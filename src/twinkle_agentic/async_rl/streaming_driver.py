@@ -523,6 +523,7 @@ class StreamingDriver:
             self._ready_rows -= len(trajs)
             self._handed += 1
             self._unacked = list(unacked.values())
+            replay_trained_offset = 0
             if self._replay_skip_rows:
                 # A checkpoint inside this delivery: the rows it had trained are not handed out
                 # again. Every column of the delivery is cut by the same offset so the facts stay
@@ -532,13 +533,25 @@ class StreamingDriver:
                     raise RuntimeError(
                         f'StreamingDriver replay_skip_rows={skip} exceeds the {len(trajs)} rows of the '
                         'replayed delivery; the checkpoint does not match this driver.')
-                trajs, samples, scores = trajs[skip:], samples[skip:], scores[skip:]
-                version_spans = version_spans[skip:]
+                # Cut at the whole-group boundary at or below the trained row count, not at the raw
+                # row count: the advantage estimator and the DP lane balance require complete
+                # generation groups, and a mid-group checkpoint (train_batch_size < num_generations)
+                # otherwise leaves a partial group at the head of the replay. The rows between that
+                # boundary and ``skip`` were already trained; they ride along so their group's
+                # advantage is computed over whole groups, and the trainer skips them via
+                # ``replay_trained_offset`` (0 when the checkpoint already fell on a group boundary).
+                group_skip = (skip // self.num_generations) * self.num_generations
+                replay_trained_offset = skip - group_skip
+                trajs, samples, scores = trajs[group_skip:], samples[group_skip:], scores[group_skip:]
+                version_spans = version_spans[group_skip:]
             self._lock.notify_all()
         self._returned_at = time.monotonic()
         self._wait_time = self._returned_at - started
         _record_driver_probe('batch_handed', rows=len(trajs), handed=self._handed, waited=self._wait_time)
-        return trajs, _sample_facts(samples, scores, version_spans)
+        facts = _sample_facts(samples, scores, version_spans)
+        if replay_trained_offset:
+            facts['replay_trained_offset'] = replay_trained_offset
+        return trajs, facts
 
     def _wait_for_batch(self) -> bool:
         """Wait under the condition lock, rechecking staleness before delivery."""
