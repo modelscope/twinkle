@@ -1130,7 +1130,10 @@ class InputProcessor:
             return outputs
         if variable_seq_lengths or padding_free:
             # each micro batch has its own packed length
-            assert len(inputs) >= micro_batch_size
+            # A partial batch (fewer rows than micro_batch_size, e.g. a resumed PPO lane after DP
+            # padding) still collates into one short micro-batch via the stride loop below, exactly
+            # as the fixed-length path does; only an empty lane is invalid (slice_dp guarantees >=1).
+            assert len(inputs) > 0
             outputs = []
             for i in range(0, len(inputs), micro_batch_size):
                 _output = self._collate_macro_batch(

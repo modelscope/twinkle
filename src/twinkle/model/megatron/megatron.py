@@ -11,6 +11,7 @@ import torch.distributed as dist
 import torch.nn as nn
 from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import lru_cache
 from peft import LoraConfig, PeftConfig, PeftModel, get_peft_model
 from peft.tuners.lora import Linear as LoraLinear
 from torch.optim import Optimizer
@@ -96,6 +97,48 @@ def _gather_vocab_parallel(tensor):
         return tensor
     from megatron.core.tensor_parallel.mappings import gather_from_tensor_model_parallel_region
     return gather_from_tensor_model_parallel_region(tensor)
+
+
+#: Multimodal-only payload a multimodal student's rollout carries (token-type markers + media
+#: planes). A text-only backbone -- plain GPTModel, whose forward names its args and has no
+#: **kwargs -- cannot consume them, so they are projected out before model(**kwargs). A frozen
+#: text teacher / reference scored on a multimodal student's rows would otherwise raise TypeError.
+_MM_ONLY_FIELDS = frozenset({
+    'mm_token_type_ids', 'second_per_grid_ts', 'pixel_values', 'image_grid_thw',
+    'pixel_values_videos', 'video_grid_thw', 'input_features', 'input_features_mask',
+    'feature_attention_mask', 'grid_thws',
+})
+
+
+@lru_cache(maxsize=128)
+def _backbone_forward_interface(forward_func):
+    """(has_var_keyword, named_params) of a backbone's forward -- its modality contract."""
+    params = inspect.signature(forward_func).parameters
+    has_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+    return has_var_kw, frozenset(params)
+
+
+def _project_backbone_kwargs(unwrapped_model, model_kwargs):
+    """Drop multimodal-only fields the model's own forward cannot accept (text teacher/reference).
+
+    The backbone's forward signature is the modality ground truth: a MultimodalGPTModel takes
+    **kwargs (keeps the media payload), a plain GPTModel names its args and rejects the rest. Descend
+    PeftModel so a LoRA-wrapped text backbone is recognised too.
+    """
+    mm_present = _MM_ONLY_FIELDS.intersection(model_kwargs)
+    if not mm_present:
+        return model_kwargs
+    backbone = unwrapped_model
+    while isinstance(backbone, PeftModel):
+        backbone = backbone.base_model.model
+    forward_func = getattr(backbone.forward, '__func__', backbone.forward)
+    has_var_kw, named = _backbone_forward_interface(forward_func)
+    if has_var_kw:
+        return model_kwargs
+    for key in mm_present:
+        if key not in named:
+            model_kwargs.pop(key)
+    return model_kwargs
 
 
 def _last_valid_positions(processor, batch, output_tensor):
@@ -980,6 +1023,7 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
                     model_kwargs['loss_mask'] = mtp_loss_mask
                     self._mtp.fed = True
             unwrapped_model = self.strategy.unwrap_model([model])[0]
+            model_kwargs = _project_backbone_kwargs(unwrapped_model, model_kwargs)
             rr.pre_mb(unwrapped_model, batch, routed_experts_mb, replay_mask_mb)
             if disable_lora and isinstance(unwrapped_model, PeftModel):
                 with unwrapped_model.disable_adapter():
