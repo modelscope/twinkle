@@ -1,10 +1,11 @@
 # ms-agent config for agentic RSI training.
 #
-# Read in one place only: inside the sandbox, by the `ms-agent run` the solver
-# episode starts there (`RSI_AGENT_CONFIG` on rsi_grpo.py names this file, and
-# MsAgent passes it through as `--config`). Nothing on the training host reads it,
-# so everything below describes what happens in the microVM. Editing it takes
-# effect on the next episode; no image rebuild is involved.
+# Read inside the sandbox by the `ms-agent run` the solver episode starts there
+# (`RSI_AGENT_CONFIG` on rsi_grpo.py names this file; the entry point copies a
+# local file into the sandbox and MsAgent passes the sandbox path as `--config`).
+# That copy is the only training-host use, so everything below describes what
+# happens in the microVM. The entry point snapshots the file when it starts, so
+# editing it takes effect on the next trainer restart; no image rebuild is involved.
 #
 # The training host contributes exactly two things, as OPENAI_BASE_URL and
 # OPENAI_API_KEY: the endpoint serving the policy being trained, and the key that
