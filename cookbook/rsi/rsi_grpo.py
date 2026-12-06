@@ -57,8 +57,8 @@ from twinkle.processor import InputProcessor  # noqa: E402
 from twinkle.sampler import vLLMSampler  # noqa: E402
 from twinkle.template import Qwen3_5Template  # noqa: E402
 from twinkle_agentic.challenger import AgenticChallenger, ChallengeBatch, check_script_judge  # noqa: E402
-from twinkle_agentic.protocol.openai import OpenAI  # noqa: E402
 from twinkle_agentic.harness import MsAgent  # noqa: E402
+from twinkle_agentic.protocol.openai import OpenAI  # noqa: E402
 from twinkle_agentic.rollout import MultiTurnRollout  # noqa: E402
 
 

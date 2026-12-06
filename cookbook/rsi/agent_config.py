@@ -7,7 +7,6 @@ embedded into the command that installs the agent; a config directory or hub id
 is left to the agent and must already be reachable from the sandbox.
 """
 from __future__ import annotations
-
 import base64
 import logging
 import shlex
