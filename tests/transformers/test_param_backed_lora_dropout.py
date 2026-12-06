@@ -69,10 +69,18 @@ def test_fused_moe_default_dropout_injects():
 
 
 def test_without_guard_param_wrapper_raises():
-    """Reverse leg: the failure is real and the guard is what removes it."""
+    """Reverse leg: the failure is real and the guard is what removes it.
+
+    peft 0.19 runs its MoE weight converter BEFORE the all-linear expansion, so the raw
+    sentinel string would be char-split and get_peft_model would fail with "target modules
+    not found" instead of reaching ParamWrapper. Expand first (as the production guard now
+    does) so the dropout guard is the only difference under test.
+    """
+    from peft.tuners.tuners_utils import _maybe_include_all_linear_layers
     model = _next_model()
+    config = _maybe_include_all_linear_layers(_config(), model)
     with pytest.raises(ValueError, match="does not work with lora_dropout"):
-        get_peft_model(model, _config(), adapter_name="reverse")
+        get_peft_model(model, config, adapter_name="reverse")
 
 
 def test_explicit_zero_dropout_untouched():
