@@ -46,13 +46,25 @@ class _OTLPTransportFilter(logging.Filter):
 try:
     from opentelemetry import metrics, trace
     from opentelemetry._logs import set_logger_provider
-    from opentelemetry.sdk._logs import LoggerProvider, LoggingHandler
-    from opentelemetry.sdk._logs.export import BatchLogRecordProcessor, ConsoleLogExporter
+    from opentelemetry.sdk._logs import LoggerProvider
+    from opentelemetry.sdk._logs.export import BatchLogRecordProcessor
     from opentelemetry.sdk.metrics import MeterProvider
     from opentelemetry.sdk.metrics.export import ConsoleMetricExporter, PeriodicExportingMetricReader
     from opentelemetry.sdk.resources import Resource
     from opentelemetry.sdk.trace import TracerProvider
     from opentelemetry.sdk.trace.export import BatchSpanProcessor, ConsoleSpanExporter
+
+    try:  # opentelemetry-sdk >= 1.39; 1.46 removed the old ``ConsoleLogExporter`` name
+        from opentelemetry.sdk._logs.export import ConsoleLogRecordExporter
+    except ImportError:
+        from opentelemetry.sdk._logs.export import ConsoleLogExporter as ConsoleLogRecordExporter
+
+    # opentelemetry-sdk 1.46 removed its ``LoggingHandler``; the handler now lives in
+    # opentelemetry-instrumentation-logging (>= 0.61b0), and older SDKs deprecate their copy.
+    try:
+        from opentelemetry.instrumentation.logging.handler import LoggingHandler
+    except ImportError:
+        from opentelemetry.sdk._logs import LoggingHandler
 
     _OTEL_AVAILABLE = True
     _OTEL_IMPORT_ERROR: BaseException | None = None
@@ -177,7 +189,7 @@ def init_telemetry(config: TelemetryConfig) -> None:
 
     # ---- Logs -----------------------------------------------------------
     if use_console:
-        log_exporter = ConsoleLogExporter()
+        log_exporter = ConsoleLogRecordExporter()
     else:
         log_exporter = OTLPLogExporter(endpoint=config.otlp_endpoint)
 
@@ -189,7 +201,10 @@ def init_telemetry(config: TelemetryConfig) -> None:
     # Bridge Python logging -> OTEL logs.
     if _LOGGING_INSTRUMENTOR_AVAILABLE:
         try:
-            LoggingInstrumentor().instrument(set_logging_format=True)
+            # opentelemetry-instrumentation-logging >= 0.61b0 also attaches its own handler to
+            # the root logger unless told not to. That handler would export root records a
+            # second time and has no ``_OTLPTransportFilter``, so the handler below is the only one.
+            LoggingInstrumentor().instrument(set_logging_format=True, enable_log_auto_instrumentation=False)
         except Exception as exc:  # pragma: no cover - defensive
             logger.warning('LoggingInstrumentor failed to instrument: %s', exc)
 

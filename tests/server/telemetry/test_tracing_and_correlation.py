@@ -200,6 +200,35 @@ def test_worker_init_starts_collector() -> None:
     assert sentinel.maybe_start.call_count == 1
 
 
+def _reset_otel_globals(provider) -> None:
+    """Reset OTel's one-shot global provider guards so ``init_telemetry`` runs cleanly."""
+    from opentelemetry import metrics, trace
+
+    # The logs guard lives in the private ``_internal`` module, not in the public one.
+    try:  # opentelemetry-api >= 1.46 renamed ``opentelemetry._logs`` to ``opentelemetry.logs``
+        from opentelemetry.logs import _internal as _otel_logs
+    except ImportError:
+        from opentelemetry._logs import _internal as _otel_logs
+    from opentelemetry.util._once import Once
+
+    try:
+        from opentelemetry.instrumentation.logging import LoggingInstrumentor
+    except ImportError:
+        pass
+    else:
+        # ``shutdown_telemetry`` leaves the instrumentor on; undo it so ``init_telemetry`` instruments afresh.
+        LoggingInstrumentor().uninstrument()
+
+    trace._TRACER_PROVIDER_SET_ONCE = Once()
+    trace._TRACER_PROVIDER = None
+    metrics._METER_PROVIDER_SET_ONCE = Once()
+    metrics._METER_PROVIDER = None
+    if hasattr(_otel_logs, '_LOGGER_PROVIDER_SET_ONCE'):
+        _otel_logs._LOGGER_PROVIDER_SET_ONCE = Once()
+        _otel_logs._LOGGER_PROVIDER = None
+    provider._initialized = False
+
+
 def test_init_telemetry_attaches_handler_to_twinkle_logger() -> None:
     """``init_telemetry`` must attach the OTLP ``LoggingHandler`` to BOTH
     the root logger AND the ``twinkle`` logger.
@@ -210,23 +239,14 @@ def test_init_telemetry_attaches_handler_to_twinkle_logger() -> None:
     the entire server's logs would be invisible in Loki / OTLP backends.
     """
     import logging
-    from opentelemetry import _logs as _otel_logs
-    from opentelemetry import metrics, trace
-    from opentelemetry.sdk._logs import LoggingHandler
-    from opentelemetry.util._once import Once
 
     from twinkle.server.config.telemetry import TelemetryConfig
     from twinkle.server.telemetry import provider
 
-    # Reset all OTel global guards so init_telemetry runs cleanly.
-    trace._TRACER_PROVIDER_SET_ONCE = Once()
-    trace._TRACER_PROVIDER = None
-    metrics._METER_PROVIDER_SET_ONCE = Once()
-    metrics._METER_PROVIDER = None
-    if hasattr(_otel_logs, '_LOGGER_PROVIDER_SET_ONCE'):
-        _otel_logs._LOGGER_PROVIDER_SET_ONCE = Once()
-        _otel_logs._LOGGER_PROVIDER = None
-    provider._initialized = False
+    # opentelemetry-sdk 1.46 removed ``opentelemetry.sdk._logs.LoggingHandler``; use whichever
+    # handler class the provider resolved.
+    LoggingHandler = provider.LoggingHandler
+    _reset_otel_globals(provider)
 
     # Clear stale handlers that might be attached from prior tests.
     for name in ('', 'twinkle'):
@@ -254,6 +274,44 @@ def test_init_telemetry_attaches_handler_to_twinkle_logger() -> None:
         # shutdown should detach from both
         assert all(not isinstance(h, LoggingHandler) for name in ('', 'twinkle')
                    for h in logging.getLogger(name).handlers)
+
+
+def test_init_telemetry_exports_each_python_log_once() -> None:
+    """Python log records reach the OTel log pipeline once, and the OTLP transport stack's own
+    records not at all.
+
+    opentelemetry-instrumentation-logging >= 0.61b0 attaches a second root handler unless told
+    not to, which exported root records twice and skipped ``_OTLPTransportFilter``. On
+    opentelemetry-sdk 1.46 the provider used to import a ``LoggingHandler`` the SDK no longer has,
+    which disabled telemetry altogether.
+    """
+    import logging
+    from opentelemetry import trace
+    from opentelemetry.sdk._logs.export import SimpleLogRecordProcessor
+    from opentelemetry.sdk.trace import TracerProvider
+    try:
+        from opentelemetry.sdk._logs.export import InMemoryLogRecordExporter
+    except ImportError:  # opentelemetry-sdk < 1.39
+        from opentelemetry.sdk._logs.export import InMemoryLogExporter as InMemoryLogRecordExporter
+
+    from twinkle.server.config.telemetry import TelemetryConfig
+    from twinkle.server.telemetry import provider
+
+    _reset_otel_globals(provider)
+    try:
+        provider.init_telemetry(TelemetryConfig(enabled=True, debug=True, service_name='twinkle-server-test'))
+        assert isinstance(trace.get_tracer_provider(), TracerProvider), 'telemetry was not initialized'
+
+        exporter = InMemoryLogRecordExporter()
+        provider._logger_provider.add_log_record_processor(SimpleLogRecordProcessor(exporter))
+        logging.getLogger('some.library').warning('root record')
+        logging.getLogger('opentelemetry.exporter.otlp').error('transport record')
+
+        bodies = [getattr(record, 'log_record', record).body for record in exporter.get_finished_logs()]
+        assert bodies.count('root record') == 1, bodies
+        assert 'transport record' not in bodies, bodies
+    finally:
+        provider.shutdown_telemetry()
 
 
 # ---------- inbound HTTP trace-context continuity ------------------ #
