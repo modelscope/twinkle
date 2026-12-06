@@ -23,9 +23,9 @@ MARGIN_BOTTOM = 54
 ROLLING_WINDOW = 5
 
 COLORS = {
-    "GRPO": (0, 122, 130),
-    "Token-level PPO": (190, 82, 37),
-    "ARQ-PPO": (45, 86, 170),
+    "GRPO": (0, 114, 178),
+    "Token-level PPO": (213, 94, 0),
+    "ARQ-PPO": (0, 158, 115),
 }
 
 METRICS = (
@@ -220,27 +220,27 @@ def _draw_panel(
             for step, value in series
         ]
         for x, y in raw_points:
-            draw.ellipse((x - 2.5, y - 2.5, x + 2.5, y + 2.5), fill=(*color, 105))
+            draw.ellipse((x - 4, y - 4, x + 4, y + 4), fill=(*color, 165))
         smooth_points = [
             (_map_x(step, max_step, plot_left, plot_right), _map_y(value, low, high, plot_top, plot_bottom))
             for step, value in _rolling(series, ROLLING_WINDOW)
         ]
         if len(smooth_points) >= 2:
-            draw.line(smooth_points, fill=color, width=5, joint="curve")
+            draw.line(smooth_points, fill=color, width=3, joint="curve")
         if smooth_points:
             x, y = smooth_points[-1]
-            draw.ellipse((x - 6, y - 6, x + 6, y + 6), fill=color, outline=(255, 255, 255), width=2)
+            draw.ellipse((x - 7, y - 7, x + 7, y + 7), fill=color, outline=(255, 255, 255), width=2)
 
     style_y = bottom - 24
     style_x = left + 18
-    draw.ellipse((style_x + 13, style_y - 2.5, style_x + 18, style_y + 2.5), fill=(126, 134, 144, 130))
+    draw.ellipse((style_x + 10, style_y - 4, style_x + 18, style_y + 4), fill=(126, 134, 144, 160))
     draw.text((style_x + 28, style_y - 9), "raw step value", fill=(96, 103, 112), font=note_font)
     style_x += 200
-    draw.line((style_x, style_y, style_x + 36, style_y), fill=(70, 78, 88), width=5)
+    draw.line((style_x, style_y, style_x + 36, style_y), fill=(70, 78, 88), width=3)
     draw.text((style_x + 46, style_y - 9), "5-step trailing mean", fill=(96, 103, 112), font=note_font)
     style_x += 245
     draw.ellipse(
-        (style_x + 12, style_y - 6, style_x + 24, style_y + 6), fill=(70, 78, 88), outline=(255, 255, 255), width=2
+        (style_x + 11, style_y - 7, style_x + 25, style_y + 7), fill=(70, 78, 88), outline=(255, 255, 255), width=2
     )
     draw.text((style_x + 34, style_y - 9), "latest 5-step mean", fill=(96, 103, 112), font=note_font)
 
@@ -343,7 +343,7 @@ def main() -> None:
         legend_y = 132
         for algorithm in ("GRPO", "Token-level PPO", "ARQ-PPO"):
             color = COLORS[algorithm]
-            draw.line((legend_x, legend_y, legend_x + 34, legend_y), fill=color, width=6)
+            draw.line((legend_x, legend_y, legend_x + 34, legend_y), fill=color, width=4)
             draw.text(
                 (legend_x + 46, legend_y - 12),
                 algorithm,
