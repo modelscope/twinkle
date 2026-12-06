@@ -28,6 +28,11 @@ class TrainingHarness:
     # ``forward_backward`` must borrow this collaborator too; like ``_rollout_features`` it is a
     # ``staticmethod`` on ``TrainableModel``, so re-wrap it to avoid binding ``self`` into ``kwargs``.
     resolve_output_frame_request = staticmethod(TransformersModel.resolve_output_frame_request)
+    # ``forward_backward`` detaches its output frame through ``_detach_outputs``
+    # (transformers.py:2091/2100), a ``staticmethod`` on ``TrainableModel``. A harness borrowing
+    # the method must borrow this collaborator too, re-wrapped so ``self`` is not bound into
+    # ``outputs``.
+    _detach_outputs = staticmethod(TransformersModel._detach_outputs)
     _not_encoded = staticmethod(lambda _: False)
 
     def __init__(self, loss):

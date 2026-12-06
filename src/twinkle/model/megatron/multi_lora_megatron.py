@@ -112,7 +112,9 @@ class MultiLoraMegatronModel(MegatronModel):
         self.mixed_precision = mixed_precision
 
         self._model_path = HubOperation.download_model(model_id, revision=kwargs.pop('revision', None))
-        self.tokenizer_id = kwargs.pop('tokenizer_id', self.model_id)
+        # Default to the resolved local dir, not the raw id: a hub scheme (ms://) is not a valid
+        # AutoTokenizer repo id, and the decision head / vocab-resize paths load the tokenizer directly.
+        self.tokenizer_id = kwargs.pop('tokenizer_id', self._model_path)
         self._default_tokenizer = None
         self.use_distributed_optimizer = False
         kwargs.pop('use_distributed_optimizer', None)
@@ -123,9 +125,9 @@ class MultiLoraMegatronModel(MegatronModel):
         self._router_replay_applied = False
         if self._router_replay_enabled:
             kwargs['moe_enable_routing_replay'] = True
-        # Same twinkle-side MTP switch the parent pops: it is not an mcore-bridge ModelConfig field,
-        # so letting it through is a TypeError at build time.
-        self._mtp_freeze_intent = bool(kwargs.pop('mtp_freeze', False))
+        # Same twinkle-side MTP intent the parent reads: non-destructive (get, not pop) so mtp_freeze
+        # forwards to the bridge ModelConfig, which freezes the heads at build time (single owner).
+        self._mtp_freeze_intent = bool(kwargs.get('mtp_freeze', False))
         # Multi-tenant compile determinism (A-02 residual root cause).
         # The shared backbone's torch.compile regions (megatron jit_fuser, TE lazy_compile,
         # mcore-bridge helpers) default to static-first + automatic_dynamic_shapes: the FIRST
@@ -214,20 +216,23 @@ class MultiLoraMegatronModel(MegatronModel):
         self.task_head_slots = MultiLoraTaskHeadSlots(
             max_loras, max_num_labels=max_num_labels, decision_loader=task_head_loader)
         self._build_task_head_slots()
-        self.model = self.strategy.wrap_model(self.model)
-        self.strategy.finish_param_config(self.model, None)
-        self.multi_adapter.save_initial_weights()
-        # The wrap broadcast the parameters across DP; a release must restore that basis.
-        self.task_head_slots.refresh_initial_weights(self._task_head_host(), self.multi_adapter._read_param_tensor)
+        # Head leaves must be trainable while mcore DDP wraps (the reducer discovers them once),
+        # then freeze every unbound leaf -- the head-side twin of the LoRA slot mask.
+        with self.task_head_slots.trainable_slots(self._task_head_host()):
+            self.model = self.strategy.wrap_model(self.model)
+            self.strategy.finish_param_config(self.model, None)
+            self.multi_adapter.save_initial_weights()
+            # The wrap broadcast the parameters across DP; a release must restore that basis.
+            self.task_head_slots.refresh_initial_weights(self._task_head_host(), self.multi_adapter._read_param_tensor)
         self._model_wrapped = True
         self._finish_config = True
         # Active group for compatibility with single adapter
         self.active_group = None
         # Inherited forward_backward reads this before any tenant adapter is added.
         self._mtp = MtpTrainingState()
+        # The bridge froze the heads at build time (config.mtp_freeze); twinkle only records the
+        # intent for the LoRA warn/export paths (single freeze owner: the bridge).
         self._mtp.frozen = self._mtp_freeze_intent
-        if self._mtp_freeze_intent:
-            self._mtp.freeze(self.strategy.unwrap_model(self.model))
         self.multi_adapter.reset_adapter_status()
         # Per-tenant gradients parked between requests; see ``_stashed_gradients``.
         self._tenant_grads: Dict[str, Dict[nn.Parameter, Optional[torch.Tensor]]] = {}

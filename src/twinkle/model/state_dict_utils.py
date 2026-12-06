@@ -150,11 +150,18 @@ def remap_optimizer_state_names(state_dict: dict[str, Any], name_mapping: Mappin
 
 def transform_optimizer_state_tensors(state_dict: dict[str, Any],
                                       transform: Callable[[str, Any], Any]) -> None:
-    """Reshape every per-parameter state entry in place through ``transform(name, tensor)``.
+    """Reshape every per-parameter state entry through ``transform(name, tensor)``.
 
     An entry is addressed by its checkpoint name whichever way the optimizer keyed it: torch's
     ``state_dict()`` keys ``state`` by position and carries the names in ``param_names``, the
     DCP helpers key it by name directly. Scalars (Adam's ``step``) are left alone.
+
+    Each entry is copied before its tensors are replaced: ``Optimizer.state_dict()`` hands back
+    the LIVE per-parameter state dicts (only the outer mapping is fresh), so reshaping an entry
+    in place would mutate the optimizer's own moments -- a save-time rank slice would leave the
+    live Adam state at the adapter rank while the slot parameter keeps ``max_r``, and the next
+    step dies on a shape mismatch. Reassigning the copy into ``state`` keeps the transform
+    visible to the caller without touching the live optimizer.
     """
     state = state_dict.get('state')
     if not isinstance(state, dict):
@@ -167,9 +174,11 @@ def transform_optimizer_state_tensors(state_dict: dict[str, Any],
             entry = state.get(key)
             if name is None or not isinstance(entry, dict):
                 continue
+            reshaped = dict(entry)
             for field, value in entry.items():
                 if hasattr(value, 'ndim') and value.ndim >= 2:
-                    entry[field] = transform(name, value)
+                    reshaped[field] = transform(name, value)
+            state[key] = reshaped
 
 
 def with_tied_weight_aliases(model, state_dict: dict) -> dict:

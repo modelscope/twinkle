@@ -110,12 +110,18 @@ class TransformersEngine(BaseSamplerEngine):
             # default of trust_remote_code=False is NOT forced on the family: None lets a family that
             # declared itself remote-code turn it on, and the rest pass nothing.
             config_dtype = getattr(torch, dtype, None) if isinstance(dtype, str) else dtype
+            # The checkpoint's rope override (same source the training builder reads), so the sampler
+            # config initializes with the training-side position encoding (D05). The served length
+            # wins over the checkpoint's when the caller set one.
+            ckpt_args = loader.checkpoint_load_args(model_dir)
             config, processor = loader.prepare(
                 model_dir,
                 trust_remote_code=trust_remote_code or None,
                 revision=model_kwargs.get('revision'),
                 torch_dtype=config_dtype,
                 attn_implementation=attn_implementation,
+                rope_scaling=ckpt_args.get('rope_scaling'),
+                max_model_len=max_model_len if max_model_len is not None else ckpt_args.get('max_model_len'),
             )
             loader.model_info.config = config
             if tokenizer is None:
@@ -141,9 +147,19 @@ class TransformersEngine(BaseSamplerEngine):
             if attn_implementation is not None:
                 load_kwargs['attn_implementation'] = attn_implementation
             load_kwargs['device_map'] = device_map if device_map is not None else torch_util.get_device(None)
+            if loader is not None and ckpt_args.get('experts_impl') is not None:
+                # build_model maps the raw experts_impl to from_pretrained's experts_implementation,
+                # matching the training builder's MoE kernel choice (D05).
+                load_kwargs['experts_impl'] = ckpt_args['experts_impl']
             logger.info(f'TransformersEngine loading {model_id} with {model_cls_resolved.__name__} and {load_kwargs}')
             if loader is not None:
                 model = loader.process_model(loader.build_model(model_dir, config, processor, **load_kwargs))
+                # The shared post-build seam the training builder also calls: model_info /
+                # model_meta / model_dir, the training new special tokens (resolved from the
+                # checkpoint args.json), generation_config and the pad_token_id write. Without it
+                # the sampler tokenizer encoded new tokens as subwords and the model carried no
+                # family metadata (D05).
+                loader.finalize_load(model, processor, loader.model_info, model_dir)
             else:
                 model = model_cls_resolved.from_pretrained(model_id, **load_kwargs)
         self.model = model

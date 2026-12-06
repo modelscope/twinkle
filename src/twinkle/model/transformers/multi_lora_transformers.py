@@ -2,7 +2,7 @@
 import os
 import torch.distributed as dist
 import transformers
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from peft import LoraConfig, PeftConfig, PeftModel, load_peft_weights
 from torch.optim import Optimizer
@@ -207,13 +207,16 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
             return
         # PEFT freezes inactive slots. DDP must nevertheless register all slots,
         # since a later tenant may activate any of them on this resident model.
-        with self.multi_adapter.trainable_slots():
+        head_slots = self.task_head_slots
+        head_ctx = (head_slots.trainable_slots(self._task_head_host())
+                    if head_slots is not None else nullcontext())
+        with self.multi_adapter.trainable_slots(), head_ctx:
             super()._lazy_wrap_model()
             # Reset must restore the synchronized (and possibly sharded) basis,
             # not the rank-local initialization captured before model wrapping.
             self.multi_adapter.save_initial_weights()
-            if self.task_head_slots is not None:
-                self.task_head_slots.refresh_initial_weights(self._task_head_host(), self.multi_adapter._read_param_tensor)
+            if head_slots is not None:
+                head_slots.refresh_initial_weights(self._task_head_host(), self.multi_adapter._read_param_tensor)
 
     def _build_task_head_slots(self) -> None:
         """Pre-allocate the head slots on the unwrapped model (see ``MultiLoraTaskHeadSlots``).
