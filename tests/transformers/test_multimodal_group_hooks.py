@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 """Exercise real Qwen3.5 template hooks with multiple optimizer-backed groups."""
 from types import SimpleNamespace
 from unittest.mock import Mock

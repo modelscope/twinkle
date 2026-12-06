@@ -1,4 +1,5 @@
-# Copyright (c) Twinkle Contributors. All rights reserved.
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 """Agent tool definitions for training control, search, and metrics."""
 
 from __future__ import annotations

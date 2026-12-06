@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 """Control-plane primitives for async RL: the streaming driver and the cluster adapter.
 
 The public names resolve LAZILY (PEP 562 ``__getattr__``): ``StreamingDriver`` and

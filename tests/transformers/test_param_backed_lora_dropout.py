@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 """peft routes fused-MoE expert targets to nn.Parameter (ParamWrapper), which rejects lora_dropout>0.
 
 The conversion happens inside get_peft_model, i.e. AFTER strategy.prepare_adapter_config runs --

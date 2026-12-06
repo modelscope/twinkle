@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 import numpy as np
 from typing import Any, Dict, List
 

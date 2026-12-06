@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 """Twinkle full-cycle e2e: SFT → save → load → resume → sampler.
 
 Six-phase smoke that walks every stateful surface of the twinkle

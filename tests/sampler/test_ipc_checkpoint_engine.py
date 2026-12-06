@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 """Handing weights to a peer that shares the GPU, with two real processes on one device.
 
 This is the case the NCCL engine cannot cover at all: two ranks on one device fail to build a

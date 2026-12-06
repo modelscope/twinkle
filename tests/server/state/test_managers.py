@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 """Tests for state managers using RayActorBackend as integration backend."""
 from __future__ import annotations
 

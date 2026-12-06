@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 """Numerical checks for submitting a fixed GRPO update in one call."""
 from contextlib import contextmanager
 from types import MethodType, SimpleNamespace

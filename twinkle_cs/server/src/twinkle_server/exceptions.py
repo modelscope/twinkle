@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 """Twinkle Server unified exception hierarchy.
 
 Every exception carries an ``error_code`` (an HTTP-status-shaped int in 400-599) and

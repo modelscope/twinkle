@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 """A single-worker micro-batcher for structurally compatible samplers."""
 
 from collections import deque

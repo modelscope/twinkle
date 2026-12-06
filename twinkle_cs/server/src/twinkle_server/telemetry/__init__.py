@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 from .metrics import MetricsRegistry
 from .provider import get_meter, init_telemetry, shutdown_telemetry
 from .tracing import inject_context

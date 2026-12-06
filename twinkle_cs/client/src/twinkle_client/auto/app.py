@@ -1,4 +1,5 @@
-# Copyright (c) Twinkle Contributors. All rights reserved.
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 """Twinkle Auto — minimal chat-only interface for terminal use.
 
 No complex UI framework (Textual/curses). Just an async input loop with

@@ -1,4 +1,5 @@
-# Copyright (c) Twinkle Contributors. All rights reserved.
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 """Agent core - async LLM tool-calling loop using OpenAI-compatible API."""
 
 from __future__ import annotations

@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 """trainer_state.json + component_states.safetensors: what the checkpoint writes and a resume reads back."""
 
 import json

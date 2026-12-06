@@ -1,4 +1,5 @@
-# Copyright (c) Twinkle Contributors. All rights reserved.
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 """Skill manager - orchestrates multiple skill providers and formats for LLM injection."""
 
 from __future__ import annotations

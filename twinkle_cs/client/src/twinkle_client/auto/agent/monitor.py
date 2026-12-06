@@ -1,4 +1,5 @@
-# Copyright (c) Twinkle Contributors. All rights reserved.
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 """Training monitor - LLM-driven periodic health check.
 
 Every poll cycle, the monitor gathers ALL available signals about the current

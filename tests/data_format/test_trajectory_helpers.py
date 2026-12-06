@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 # data_format helper tests (plan T10b-01..T10b-12).
 import math
 

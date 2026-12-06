@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 """Version shim for a sub-distribution of the twinkle repository.
 
 Every distribution takes its version from the repository-root ``VERSION`` file; none carries a

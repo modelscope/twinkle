@@ -1,4 +1,5 @@
-# Copyright (c) Twinkle Contributors. All rights reserved.
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 """OpenAI function-calling schemas exposed by the auto agent."""
 from __future__ import annotations
 

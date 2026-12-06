@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 # FormatReward / MultiModalAccuracyReward / OlympiadBench rewards (plan T1-29..T1-32).
 import pytest
 

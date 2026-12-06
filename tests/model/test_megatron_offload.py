@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 """Offloading a Megatron model off the device, and getting it back unchanged.
 
 Colocation runs a sampler on the trainer's GPU, so between steps the trainer has to hand the memory

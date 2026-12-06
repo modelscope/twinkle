@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 from types import SimpleNamespace
 from unittest.mock import patch
 

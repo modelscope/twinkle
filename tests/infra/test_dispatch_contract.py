@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 """The two contracts ``remote_class`` / ``remote_function`` keep with Ray (19-D-1, 19-D-2).
 
 Ray reads an actor method off the class it serialises: its signature from ``inspect.unwrap(method)``

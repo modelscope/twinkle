@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 """GAEAdvantage.token_advantages: the recursion, its guards, and the reward shaping that feeds it.
 
 Every expected value below is hand-computed from the recursion rather than read back from the

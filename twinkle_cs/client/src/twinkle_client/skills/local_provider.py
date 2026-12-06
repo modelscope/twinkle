@@ -1,4 +1,5 @@
-# Copyright (c) Twinkle Contributors. All rights reserved.
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 """Local skill provider - loads skill markdown files from user's local skills directory."""
 
 from __future__ import annotations

@@ -1,4 +1,5 @@
-# Copyright (c) Twinkle Contributors. All rights reserved.
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 """Base class for skill providers.
 
 A SkillProvider is responsible for fetching skill files (typically markdown)

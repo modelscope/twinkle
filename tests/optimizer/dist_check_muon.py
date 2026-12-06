@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 """Re-check the cross-rank QK-Clip agreement after splitting step() into two update rules."""
 import torch
 import torch.distributed as dist

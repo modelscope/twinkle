@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 """Tests for the cleanup-leader election loop and metrics gauge in ``ServerState``.
 
 Covers:

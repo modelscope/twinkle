@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 from .base import Platform
 from .gpu import GPU
 from .metax import Metax, is_metax_available

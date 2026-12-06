@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 # KTO / PreferenceLossBase / distance-metric tests (plan T10a-01..T10a-03, T10a-12, T10a-13).
 import math
 

@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 """Exercise checkpoint ownership, publication and replica admission."""
 import asyncio
 import errno

@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 """Batch-dependent objectives use the statistics of each physical micro-batch."""
 import sys
 from inspect import unwrap

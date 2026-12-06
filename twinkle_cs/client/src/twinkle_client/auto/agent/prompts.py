@@ -1,4 +1,5 @@
-# Copyright (c) Twinkle Contributors. All rights reserved.
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 """System prompts for the auto-research embedded agent."""
 
 SYSTEM_PROMPT = """\

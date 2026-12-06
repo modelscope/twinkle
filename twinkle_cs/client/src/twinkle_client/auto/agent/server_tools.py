@@ -1,4 +1,5 @@
-# Copyright (c) Twinkle Contributors. All rights reserved.
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 """Private server lifecycle and cluster tools used by ``ToolExecutor``."""
 from __future__ import annotations
 

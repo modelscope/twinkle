@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 

@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 """Numerical coverage of the loss families used by backend-owned fixed micro-batches."""
 
 from types import SimpleNamespace
