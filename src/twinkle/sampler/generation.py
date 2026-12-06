@@ -13,9 +13,45 @@ from twinkle import get_logger
 from twinkle.data_format import InputFeature, SampledSequence, SampleResponse, Trajectory, copy_trajectory, is_encoded
 from twinkle.template.contract import engine_input_ids
 from twinkle.template.contract.encoding import validate_sampling_prefix
-from twinkle.protocol.json_utils import json_safe
 
 logger = get_logger()
+
+
+def full_weight_shards(model_dir: str) -> list[str]:
+    """The safetensors shard files of an HF checkpoint under ``model_dir``, each header checked.
+
+    Resolved eagerly so a bad path fails before any tensor is streamed into a live engine.
+    """
+    import glob
+    import json
+    import os
+
+    from safetensors import safe_open
+
+    index_path = os.path.join(model_dir, 'model.safetensors.index.json')
+    if os.path.exists(index_path):
+        with open(index_path, encoding='utf-8') as f:
+            weight_map = json.load(f)['weight_map']
+        shards = [os.path.join(model_dir, s) for s in sorted(set(weight_map.values()))]
+    else:
+        shards = sorted(glob.glob(os.path.join(model_dir, '*.safetensors')))
+    if not shards:
+        raise FileNotFoundError(f'No .safetensors weights found under {model_dir}')
+    for shard in shards:
+        with safe_open(shard, framework='pt', device='cpu') as f:
+            if not list(f.keys()):
+                raise ValueError(f'Empty checkpoint shard: {shard}')
+    return shards
+
+
+def iter_shard_tensors(shards: list[str]):
+    """Yield ``(name, tensor)`` from each shard; one tensor is held in host memory at a time."""
+    from safetensors import safe_open
+
+    for shard in shards:
+        with safe_open(shard, framework='pt', device='cpu') as f:
+            for name in f.keys():
+                yield name, f.get_tensor(name)
 
 
 def not_encoded(inputs: Any) -> bool:
@@ -157,10 +193,10 @@ def attach_features(template, results, encoded, *, logprobs_only=False, token_on
         if not token_only and feat.get('input_ids') is not None:
             validate_sampling_prefix(feat, response.prompt_token_ids)
         for seq in response.sequences:
-            seq.routed_experts = json_safe(seq.routed_experts)
             if logprobs_only:
                 seq.tokens = []
                 seq.logprobs = None
+                seq.logprob_tokens = None
                 seq.decoded = None
                 seq.sampling_masks = None
             if token_only:
@@ -182,6 +218,7 @@ def attach_features(template, results, encoded, *, logprobs_only=False, token_on
                     seq.decoded = template.decode(seq.tokens, skip_special_tokens=True)
             seq.new_input_feature.pop('routed_experts', None)
             if seq.routed_experts is not None:
+                # Native training consumes the array directly. The HTTP boundary renders its JSON representation.
                 seq.new_input_feature['routed_experts'] = seq.routed_experts
 
 

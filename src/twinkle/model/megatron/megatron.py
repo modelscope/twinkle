@@ -2869,6 +2869,19 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         _peft_config['target_modules'] = target_modules
         return _peft_config
 
+    def _tower_prefixes(self):
+        """Tower roles in mcore parameter-name space, resolved from the live model chunks.
+
+        Consumed by ``TrainableModel.freeze_parameters(freeze_towers=...)`` so the full-parameter
+        path honors freeze_llm / freeze_vit / freeze_aligner on the Megatron backend too. mcore names
+        differ from HF names, so the transformers ``model_arch`` prefixes do not transfer; the
+        partition comes from the multimodal chunk's ``visual_cls`` (the same source the per-tower LR
+        grouping reads). A plain GPTModel resolves to empty roles, leaving the knobs inert.
+        """
+        from twinkle.module.optimizer import resolve_megatron_tower_prefixes
+
+        return resolve_megatron_tower_prefixes(self.model)
+
     @staticmethod
     def get_target_modules(model: 'torch.nn.Module',
                            target_modules: Union[str, List[str]],

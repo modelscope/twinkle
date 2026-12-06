@@ -243,6 +243,10 @@ class SampledSequence:
     stop_reason: StopReason
     tokens: list[int]
     logprobs: list[list[tuple[int, float]]] | None = None
+    #: Decoded text pieces aligned entry-for-entry with ``logprobs`` (sampled token first, then
+    #: the top-k alternatives). The OpenAI gateway needs them for ``choices[i].logprobs.content``
+    #: and has no tokenizer of its own; backends that cannot detokenize leave this ``None``.
+    logprob_tokens: list[list[str]] | None = None
     decoded: str = None
     new_input_feature: Trajectory | None = None
     routed_experts: Any | None = None

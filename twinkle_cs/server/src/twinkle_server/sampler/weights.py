@@ -8,6 +8,7 @@ import os
 from contextlib import asynccontextmanager
 from safetensors import SafetensorError
 
+from twinkle.hub import HubOperation
 from twinkle.utils import FullWeightLoadError
 from twinkle_server.checkpoint import create_checkpoint_manager
 from twinkle_server.checkpoint.checkpoint_manager import await_checkpoint_io
@@ -62,8 +63,15 @@ async def sample_with_weights(service, resolved_uri: str | None, generate, *, fu
 @asynccontextmanager
 async def hold_sampling_checkpoint(token, uri, *, physical_path=None):
     manager = create_checkpoint_manager(token)
-    async with manager.hold_adapter_uri(uri, physical_path=physical_path) as path:
-        yield path
+    async with manager.hold_adapter_uri(uri, physical_path=physical_path) as (path, managed):
+        if not managed and path and not os.path.isabs(path) and not os.path.exists(path):
+            # A hub repo id arrives unresolved. Download it server-side (cached/idempotent)
+            # so the full-checkpoint classifier and the backend's adapter loader see a real
+            # directory. Without this, ANY hub id -- adapter repos included -- is classified
+            # as a full checkpoint (is_full_checkpoint only inspects the local filesystem) and
+            # routed to load_full_weights_from_path, so a hub adapter never reaches load_lora.
+            path = await asyncio.to_thread(HubOperation.download_model, path, token=token)
+        yield path, managed
 
 
 async def sample_with_checkpoint(service, request, token, uri, generate, *, client_type='twinkle'):

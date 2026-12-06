@@ -150,18 +150,21 @@ def remap_optimizer_state_names(state_dict: dict[str, Any], name_mapping: Mappin
 
 def transform_optimizer_state_tensors(state_dict: dict[str, Any],
                                       transform: Callable[[str, Any], Any]) -> None:
-    """Reshape every per-parameter state entry through ``transform(name, tensor)``.
+    """Reshape every per-parameter state entry of ``state_dict`` through ``transform(name, tensor)``.
 
     An entry is addressed by its checkpoint name whichever way the optimizer keyed it: torch's
     ``state_dict()`` keys ``state`` by position and carries the names in ``param_names``, the
     DCP helpers key it by name directly. Scalars (Adam's ``step``) are left alone.
 
-    Each entry is copied before its tensors are replaced: ``Optimizer.state_dict()`` hands back
-    the LIVE per-parameter state dicts (only the outer mapping is fresh), so reshaping an entry
-    in place would mutate the optimizer's own moments -- a save-time rank slice would leave the
-    live Adam state at the adapter rank while the slot parameter keeps ``max_r``, and the next
-    step dies on a shape mismatch. Reassigning the copy into ``state`` keeps the transform
-    visible to the caller without touching the live optimizer.
+    Copy-on-write: ``Optimizer.state_dict()`` builds a fresh outer ``state`` mapping but reuses the
+    LIVE per-parameter inner dicts by reference, so writing ``entry[field]`` in place would mutate
+    the running optimizer's moments. A multi-LoRA save slices those moments from the slot's ``max_r``
+    down to the tenant's ``r``; doing that to the live state leaves ``exp_avg``/``exp_avg_sq`` shaped
+    ``(r, ...)`` against ``(max_r, ...)`` parameters, and the next fused/foreach Adam(W) step aborts
+    ("params, grads, exp_avgs, and exp_avg_sqs must have same dtype, device, and layout"). We therefore
+    replace the entry in the (fresh) outer dict with a shallow copy carrying the transformed tensors,
+    never touching the inner dict the optimizer still owns. Entries the transform leaves identical are
+    not copied, so non-adapter state keeps its object identity for the DCP/DTensor paths.
     """
     state = state_dict.get('state')
     if not isinstance(state, dict):
@@ -174,11 +177,16 @@ def transform_optimizer_state_tensors(state_dict: dict[str, Any],
             entry = state.get(key)
             if name is None or not isinstance(entry, dict):
                 continue
-            reshaped = dict(entry)
+            replacement = None
             for field, value in entry.items():
                 if hasattr(value, 'ndim') and value.ndim >= 2:
-                    reshaped[field] = transform(name, value)
-            state[key] = reshaped
+                    transformed = transform(name, value)
+                    if transformed is not value:
+                        if replacement is None:
+                            replacement = dict(entry)
+                        replacement[field] = transformed
+            if replacement is not None:
+                state[key] = replacement
 
 
 def with_tied_weight_aliases(model, state_dict: dict) -> dict:

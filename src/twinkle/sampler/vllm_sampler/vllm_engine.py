@@ -29,6 +29,12 @@ def _map_finish_reason(reason: str | None) -> StopReason:
     return _FINISH_REASON_MAP.get(str(reason), 'length')
 
 
+def _logprob_text(item: Any, token_id: int) -> str:
+    """The decoded piece of one vLLM ``Logprob``, or the id string when the build omits it."""
+    text = getattr(item, 'decoded_token', None)
+    return text if isinstance(text, str) else str(token_id)
+
+
 def _filter_engine_config(
     engine_config: Dict[str, Any],
     valid_args,
@@ -556,10 +562,13 @@ class VLLMEngine(BaseSamplerEngine):
                 required=self.enable_sampling_replay,
             )
 
-            # Extract logprobs
+            # Extract logprobs (and the decoded pieces the OpenAI gateway needs for
+            # logprobs.content -- vLLM's Logprob carries decoded_token; the gateway has no tokenizer)
             seq_logprobs = None
+            seq_logprob_tokens = None
             if output.logprobs is not None:
                 seq_logprobs = []
+                seq_logprob_tokens = []
                 for i, lp in enumerate(output.logprobs):
                     if i < len(token_ids):
                         tid = token_ids[i]
@@ -568,12 +577,15 @@ class VLLMEngine(BaseSamplerEngine):
                             f'Available tokens: {list(lp.keys())}'
                         )
                         entries = [(tid, lp[tid].logprob)]
+                        texts = [_logprob_text(lp[tid], tid)]
                         if logprobs != 1:
                             sorted_items = sorted(lp.items(), key=lambda x: -(x[1].logprob))[:logprobs]
-                            entries.extend(
-                                (candidate, item.logprob) for candidate, item in sorted_items if candidate != tid
-                            )
+                            for candidate, item in sorted_items:
+                                if candidate != tid:
+                                    entries.append((candidate, item.logprob))
+                                    texts.append(_logprob_text(item, candidate))
                         seq_logprobs.append(entries)
+                        seq_logprob_tokens.append(texts)
 
             stop_reason: StopReason = _map_finish_reason(output.finish_reason)
 
@@ -590,6 +602,7 @@ class VLLMEngine(BaseSamplerEngine):
                     stop_reason=stop_reason,
                     tokens=token_ids,
                     logprobs=seq_logprobs,
+                    logprob_tokens=seq_logprob_tokens,
                     decoded=decoded_text,
                     routed_experts=routed_experts,
                     sampling_masks=sampling_mask,

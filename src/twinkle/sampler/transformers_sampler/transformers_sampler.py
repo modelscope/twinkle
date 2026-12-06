@@ -26,6 +26,7 @@ workers. Nothing is loaded and nothing is synced, because there is only ever one
 
 from __future__ import annotations
 import atexit
+import os
 from copy import copy
 from typing import Any, Optional, Union
 
@@ -37,6 +38,7 @@ from twinkle.perf import timed
 from twinkle.sampler import generation
 from twinkle.sampler.base import Sampler
 from twinkle.data_format import copy_trajectory
+from twinkle.utils import FullWeightLoadError
 from twinkle.utils.device_mesh import data_parallel_width
 
 logger = get_logger()
@@ -297,6 +299,60 @@ class TransformersSampler(Sampler):
     @timed
     def wake_up(self, tags: list[str] = None) -> None:
         self._run_in_loop(self._own_engine().wake_up(tags=tags))
+
+    def sample_stream_to_queue(self, queue, inputs, sampling_params=None, adapter_name='', adapter_path=None):
+        """Push streaming deltas to a cross-process Ray queue."""
+        from twinkle.utils.streaming import stream_to_queue
+        stream_to_queue(self, queue, inputs, sampling_params, adapter_name, adapter_path)
+
+    @remote_function(dispatch="all", collect="first", lazy_collect=False, timeout=3600)
+    @timed
+    def load_full_weights_from_path(self, path: Optional[str] = None) -> int:
+        """Load a full (non-LoRA) HF checkpoint into the engine's base model.
+
+        The transformers counterpart of :meth:`vLLMSampler.load_full_weights_from_path`, with
+        the same contract: weights are read from disk and streamed straight into the live
+        model -- no trainer round-trip, so training weights and optimizer state are never
+        touched. Full-parameter training uses the same entry point: its checkpoint is a plain
+        HF directory (no ``adapter_config.json``), so it replaces the base weights instead of
+        loading as a LoRA adapter. The served ``torch`` backend reaches this through
+        ``twinkle_server.sampler.weights.resolve_sampler_weights``.
+
+        Tensors are yielded lazily one at a time (never materialising a full state dict) and
+        installed under the engine's generate lock; every checkpoint key must match a live
+        parameter, so a wrong-architecture checkpoint fails loud instead of silently no-op'ing
+        through ``strict=False``. Shard headers are validated BEFORE any live weight changes.
+
+        Idempotent: repeated calls with the same resolved path are skipped.
+
+        Args:
+            path: Local checkpoint dir or a hub model id. Defaults to the ``model_id``
+                the sampler was constructed with, i.e. the original pretrained weights.
+
+        Returns:
+            1 if weights were (re)loaded, 0 if that path was already loaded.
+        """
+        engine = self._own_engine()
+        path = path or self.model_id
+        resolved = path if os.path.exists(path) else HubOperation.download_model(path)
+        if getattr(self, '_loaded_full_weights_path', None) == resolved:
+            return 0
+        if os.path.isfile(os.path.join(resolved, 'adapter_config.json')):
+            raise ValueError(f'{resolved} is a LoRA adapter directory, not a full checkpoint; '
+                             'pass it as adapter_path to sample() instead')
+        shards = generation.full_weight_shards(resolved)
+
+        def _iter_weights():
+            return generation.iter_shard_tensors(shards)
+
+        logger.info(f'Loading full-parameter weights into sampler base model from {resolved}')
+        try:
+            self._run_in_loop(engine.load_full_weights(_iter_weights()))
+        except Exception as error:
+            raise FullWeightLoadError(f'Failed to install checkpoint {resolved}') from error
+        self._loaded_full_weights_path = resolved
+        logger.info(f'Reloaded base weights from {resolved} ({len(shards)} shard(s))')
+        return 1
 
     @remote_function(dispatch="all", collect="first", lazy_collect=False)
     def add_adapter_to_sampler(self, adapter_name: str, config: Any) -> None:
