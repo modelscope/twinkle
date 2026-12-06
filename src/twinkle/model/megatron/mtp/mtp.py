@@ -144,7 +144,12 @@ class MtpTrainingState:
                 get_logger().warning('MTP received a loss_mask but megatron logged no MTP loss')
             return {}
         if loss_scale is None:
-            loss_scale = 1.0 / max(self._last_num_microbatches, 1)
+            # Per-token mode: the tracker already holds sum(loss)/sum(tokens) across microbatches;
+            # dividing again would under-report (mcore >= 0.19 flags this in the tracker).
+            if tracker.get('calculate_per_token_loss', False) or tracker.get('per_token', False):
+                loss_scale = 1.0
+            else:
+                loss_scale = 1.0 / max(self._last_num_microbatches, 1)
 
         if hasattr(MTPLossLoggingHelper, 'reduce_metrics_in_tracker'):
             MTPLossLoggingHelper.reduce_metrics_in_tracker()

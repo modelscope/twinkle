@@ -540,6 +540,9 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
     @remote_function(collect='last_pp_first', lazy_collect=False)
     def pop_mtp_metrics(self, loss_scale: Optional[float] = None) -> dict[str, float]:
         """Drain megatron's MTP loss tracker; see :meth:`MtpTrainingState.pop`."""
+        if loss_scale is None and getattr(self.strategy.config, 'calculate_per_token_loss', False):
+            # Per-token normalization already averaged the tracker across microbatches.
+            loss_scale = 1.0
         return self._mtp.pop(loss_scale)
 
 
