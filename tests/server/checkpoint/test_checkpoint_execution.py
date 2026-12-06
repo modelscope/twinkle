@@ -362,6 +362,9 @@ async def test_nas_save_retains_staging_until_last_ray_writer_exits(tmp_path, mo
         def __init__(self, fail):
             self.fail = fail
 
+        def ready(self):
+            return True
+
         def save(self, *, name, output_dir):
             import time
 
@@ -386,6 +389,7 @@ async def test_nas_save_retains_staging_until_last_ray_writer_exits(tmp_path, mo
     driver = CheckpointIOMixin()
     driver._actors = [first, second]
     monkeypatch.setattr(infra, '_mode', 'ray')
+    driver._dispatch_checkpoint('ready').result(timeout=120)
     if not rank_error:
         monkeypatch.setattr(LazyCollect, 'result', partialmethod(LazyCollect.result, timeout=0.1))
     wait = ray.wait
