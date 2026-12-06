@@ -93,6 +93,29 @@ def _resolve_ascend_physical_device_id(device_id: int) -> int:
     return int(parts[device_id])
 
 
+def _get_npu_board_id_from_smi_mapping(device_id: int) -> Optional[int]:
+    """Resolve the board index used by `npu-smi info -t board` from the chip mapping."""
+    try:
+        result = subprocess.run(
+            ['npu-smi', 'info', '-m'],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+    except (FileNotFoundError, subprocess.CalledProcessError):
+        return None
+
+    pattern = re.compile(
+        r'^\s*(\d+)\s+(\d+)\s+(\d+|-)\s+(\d+|-)\s+',
+        re.MULTILINE,
+    )
+    for match in pattern.finditer(result.stdout):
+        board_id, _, logic_id, physical_id = match.groups()
+        if str(device_id) in (logic_id, physical_id):
+            return int(board_id)
+    return None
+
+
 def _get_npu_bus_id_from_npu_smi(device_id: int) -> Optional[str]:
     """Get NPU Bus-Id from `npu-smi info` output."""
     try:
@@ -136,31 +159,35 @@ class NPU(Platform):
     @staticmethod
     def is_ipc_supported() -> bool:
         """Return whether HDK and CANN meet the NPU device-IPC requirement."""
-        try:
-            result = subprocess.run(
-                ['npu-smi', 'info', '-t', 'board', '-i', '1'], capture_output=True, text=True, check=True)
-        except subprocess.CalledProcessError:
-            visible_devices = (os.environ.get('ASCEND_VISIBLE_DEVICES')
-                               or os.environ.get('ASCEND_RT_VISIBLE_DEVICES'))
-            if not visible_devices:
-                raise
-            device_id = int(visible_devices.split(',')[0])
+        visible_devices = (os.environ.get('ASCEND_VISIBLE_DEVICES')
+                           or os.environ.get('ASCEND_RT_VISIBLE_DEVICES'))
+        visible_device_id = int(visible_devices.split(',')[0]) if visible_devices else None
+
+        candidates = [1]
+        if visible_device_id is not None:
+            candidates.append(visible_device_id)
+            candidates.append(visible_device_id // 2)
+            board_id = _get_npu_board_id_from_smi_mapping(visible_device_id)
+            if board_id is not None:
+                candidates.append(board_id)
+
+        result = None
+        last_error = None
+        for board_id in dict.fromkeys(candidates):
             try:
                 result = subprocess.run(
-                    ['npu-smi', 'info', '-t', 'board', '-i', str(device_id)],
+                    ['npu-smi', 'info', '-t', 'board', '-i', str(board_id)],
                     capture_output=True,
                     text=True,
                     check=True,
                 )
-            except subprocess.CalledProcessError:
-                # Dual-chip Ascend boards (e.g. Atlas 300I Duo) index boards by physical card, so
-                # the board index is half the visible (chip-level) device id.
-                result = subprocess.run(
-                    ['npu-smi', 'info', '-t', 'board', '-i', str(device_id // 2)],
-                    capture_output=True,
-                    text=True,
-                    check=True,
-                )
+                break
+            except subprocess.CalledProcessError as exc:
+                last_error = exc
+        if result is None:
+            if last_error is not None:
+                raise last_error
+            raise RuntimeError('Could not query an NPU board through npu-smi')
 
         software_version = next(
             (line.split(':', 1)[1].strip().lower()

@@ -13,6 +13,7 @@ from contextlib import contextmanager
 from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 
 from twinkle import get_logger
+from twinkle.checkpoint_engine.weight_keys import add_base_layer_suffix, is_lora_key
 from twinkle.patch.vllm_weight_loader import streaming_weight_sync
 from twinkle.utils import Platform
 from twinkle.utils.framework import Torch
@@ -64,6 +65,16 @@ def _worker_node_address() -> str:
 VLLM_LORA_INT_ID = 111
 VLLM_LORA_NAME = 'twinkle_lora'
 VLLM_LORA_PATH = 'twinkle_lora_path'
+
+
+def _split_lora_and_base_updates(weights):
+    """Separate LoRA tensors from modules_to_save updates sent in the same sync."""
+    lora_weights = []
+    base_updates = []
+    for name, tensor in weights:
+        target = lora_weights if is_lora_key(name) else base_updates
+        target.append((name, tensor))
+    return lora_weights, base_updates
 
 
 def _rebuild_ipc(handle, device_id: Optional[int] = None) -> torch.Tensor:
@@ -647,30 +658,44 @@ class TwinkleWorkerExtension:
             from twinkle.patch.vllm_lora_weights import TensorLoRARequest
 
             converted = {self._convert_peft_to_vllm_lora_name(n): t for n, t in weights}
-            lora_request = TensorLoRARequest(
-                lora_name=VLLM_LORA_NAME,
-                lora_int_id=VLLM_LORA_INT_ID,
-                lora_path=VLLM_LORA_PATH,
-                peft_config=peft_config,
-                lora_tensors=converted,
-                load_inplace=True,
-            )
-            self.add_lora(lora_request)
+            lora_weights, base_updates = _split_lora_and_base_updates(converted.items())
+            if base_updates:
+                self._load_base_weights(base_updates)
+            if lora_weights:
+                lora_request = TensorLoRARequest(
+                    lora_name=VLLM_LORA_NAME,
+                    lora_int_id=VLLM_LORA_INT_ID,
+                    lora_path=VLLM_LORA_PATH,
+                    peft_config={
+                        key: value for key, value in peft_config.items()
+                        if key != 'modules_to_save'
+                    },
+                    lora_tensors=dict(lora_weights),
+                    load_inplace=True,
+                )
+                self.add_lora(lora_request)
         else:
             # Base model mode — weights arrive in canonical HF format
-            converted = [(n, t) for n, t in weights
-                         if 'lora_A' not in n and 'lora_B' not in n and 'lora_embedding' not in n]
+            self._load_base_weights(weights)
 
-            if not converted:
-                return
+    def _load_base_weights(self, weights) -> None:
+        converted = [(n, t) for n, t in weights if not is_lora_key(n)]
+        if not converted:
+            return
 
-            # FusedMoEWithLoRA exposes no load_weights, so dispatch the expert slice straight to
-            # the wrapped runner's fused/per-expert loader.
-            remaining = self._load_lora_wrapped_moe_experts(converted)
-            self.model_runner.model.load_weights(remaining)
-            self._load_drafter_weights(converted)
-            self._repack_derived_weights(self.model_runner.model)
-            logger.debug(f'Loaded {len(converted)} base weights')
+        model_keys = {name for name, _ in self.model_runner.model.named_parameters()}
+        converted = [
+            (add_base_layer_suffix(name, model_keys), tensor)
+            for name, tensor in converted
+        ]
+
+        # FusedMoEWithLoRA exposes no load_weights, so dispatch the expert slice straight to
+        # the wrapped runner's fused/per-expert loader.
+        remaining = self._load_lora_wrapped_moe_experts(converted)
+        self.model_runner.model.load_weights(remaining)
+        self._load_drafter_weights(converted)
+        self._repack_derived_weights(self.model_runner.model)
+        logger.debug(f'Loaded {len(converted)} base weights')
 
     def _load_lora_wrapped_moe_experts(self, weights: List[Tuple[str, torch.Tensor]]) -> List[Tuple[str, torch.Tensor]]:
         """Load expert tensors of LoRA-wrapped MoE layers via the wrapped runner (the wrapper has no

@@ -1,4 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
+import contextlib
 import os
 import socket
 from types import SimpleNamespace
@@ -10,6 +11,78 @@ from torch import nn
 from transformers import LlamaConfig, LlamaForCausalLM
 
 from twinkle.model.transformers.transformers import TransformersModel
+
+
+def test_modules_to_save_lm_head_survives_tied_filter_and_is_persisted():
+    from twinkle.checkpoint_engine.weight_keys import normalize_param_name
+    from twinkle.model.transformers.strategy.native_fsdp import NativeFSDPStrategy
+
+    config = LlamaConfig(
+        vocab_size=32,
+        hidden_size=8,
+        intermediate_size=16,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        tie_word_embeddings=True,
+    )
+    model = get_peft_model(
+        LlamaForCausalLM(config),
+        LoraConfig(
+            r=2,
+            target_modules=['q_proj'],
+            modules_to_save=['lm_head'],
+        ),
+        adapter_name='default',
+    )
+    base = model.base_model.model
+    head = base.lm_head.modules_to_save['default'].weight
+    embedding = base.model.embed_tokens.weight
+
+    assert head is not embedding
+    assert head.requires_grad
+    assert normalize_param_name(
+        'base_model.model.lm_head.modules_to_save.default.weight',
+        keep_base_layer=True,
+    ) == 'lm_head.weight'
+
+    @contextlib.contextmanager
+    def params_for_read(*_args, **_kwargs):
+        yield
+
+    shell = TransformersModel.__new__(TransformersModel)
+    torch.nn.Module.__init__(shell)
+    shell.strategy = SimpleNamespace(
+        unwrap_model=lambda m: m,
+        params_for_read=params_for_read,
+    )
+    shell.model = model
+    shell.hf_config = base.config
+
+    stream = dict(TransformersModel._get_weight_generator(
+        shell,
+        adapter_name='default',
+        base_sync_done=True,
+        merge_and_sync=False,
+    ))
+    assert 'lm_head.weight' in stream
+    assert torch.equal(stream['lm_head.weight'], head.detach())
+
+    trainable = TransformersModel._get_trainable_parameters(shell, 'default')
+    assert trainable[
+        'base_model.model.lm_head.modules_to_save.default.weight'
+    ] is head
+
+    save_wrapper = SimpleNamespace(
+        strategy=NativeFSDPStrategy(device_mesh=None, enable_ep=False),
+        model=model,
+    )
+    saved = TransformersModel._get_adapter_state_dict_for_save(
+        save_wrapper,
+        'default',
+    )
+    assert 'base_model.model.lm_head.weight' in saved
+    assert torch.equal(saved['base_model.model.lm_head.weight'], head.detach())
 
 
 def test_adapter_checkpoint_keeps_only_selected_persistent_buffers(tmp_path):

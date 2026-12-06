@@ -2,6 +2,7 @@
 
 import hashlib
 import pickle
+import subprocess
 import sys
 from types import SimpleNamespace
 
@@ -42,6 +43,30 @@ def test_npu_ipc_detection_errors_are_not_hidden(monkeypatch):
 
     with pytest.raises(RuntimeError, match='npu-smi failed'):
         npu.NPU.is_ipc_supported()
+
+
+def test_npu_ipc_uses_chip_mapping_when_board_indices_differ(monkeypatch, tmp_path):
+    calls = []
+
+    def run(command, **kwargs):
+        calls.append(command)
+        if command[-2:] == ['info', '-m']:
+            return SimpleNamespace(stdout='\t2\t0\t0\t4\tAscend910\n\t2\t1\t1\t5\tAscend910\n')
+        if command[-1] == '2':
+            return SimpleNamespace(stdout='Software Version : 25.5.t3.b001\n')
+        raise subprocess.CalledProcessError(215, command)
+
+    monkeypatch.setattr(npu.subprocess, 'run', run)
+    monkeypatch.setenv('ASCEND_RT_VISIBLE_DEVICES', '0,1')
+    monkeypatch.setattr(npu.platform, 'machine', lambda: 'x86_64')
+    cann_dir = tmp_path / 'x86_64-linux'
+    cann_dir.mkdir()
+    (cann_dir / 'ascend_toolkit_install.info').write_text('version=8.3.rc1\n')
+    monkeypatch.setenv('ASCEND_HOME_PATH', str(tmp_path))
+
+    assert npu.NPU.is_ipc_supported() is True
+    assert ['npu-smi', 'info', '-m'] in calls
+    assert ['npu-smi', 'info', '-t', 'board', '-i', '2'] in calls
 
 
 def test_npu_fallback_identity_matches_physical_device_across_visible_masks(monkeypatch):
