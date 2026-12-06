@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Token-scoped training run metadata."""
 from __future__ import annotations
 
 import json
@@ -22,12 +21,7 @@ class TrainingRunManager:
     """Read and write token-scoped run metadata."""
 
     def __init__(self, token: str):
-        """
-        Initialize the manager with a user token.
-
-        Args:
-            token: User's authentication token for directory isolation
-        """
+        """Bind the user token used for directory isolation."""
         self.token = token
 
     def _token_base_dir(self, save_dir: str | None = None) -> Path:
@@ -54,28 +48,12 @@ class TrainingRunManager:
         return None
 
     def get_base_dir(self) -> Path:
-        """
-        Get base directory with token-based isolation.
-
-        The token is never written to disk in plaintext; instead a salted
-        HMAC-SHA256 digest is used as the directory name so that the real
-        token cannot be recovered by inspecting the filesystem.
-
-        Returns:
-            Path to token-specific base directory
-        """
+        """Token-isolated base directory, named by a salted HMAC-SHA256 digest
+        so the raw token is never written to disk."""
         return self._token_base_dir()
 
     def get_model_dir(self, model_id: str, save_dir: str | None = None) -> Path:
-        """
-        Get model directory with token-based isolation.
-
-        Args:
-            model_id: The model identifier
-
-        Returns:
-            Path to model directory
-        """
+        """Token-isolated model directory."""
         if save_dir:
             base = self._token_base_dir(save_dir)
             return ensure_inside(base, base / model_id)
@@ -88,25 +66,11 @@ class TrainingRunManager:
         return ensure_inside(base, base / model_id)
 
     def _read_info(self, model_id: str) -> dict[str, Any]:
-        """
-        Read training run metadata from disk.
-
-        Args:
-            model_id: The model identifier
-
-        Returns:
-            Dictionary with metadata or empty dict if not found
-        """
+        """Read run metadata from disk, or an empty dict if not found."""
         return self._read_json_file(self.get_model_dir(model_id) / TRAIN_RUN_INFO_FILENAME)
 
     def _write_info(self, model_id: str, data: dict[str, Any]):
-        """
-        Write training run metadata to disk.
-
-        Args:
-            model_id: The model identifier
-            data: Metadata to write
-        """
+        """Write run metadata to disk."""
         save_dir = data.get('save_dir')
         model_dir = self.get_model_dir(model_id, save_dir=save_dir)
         model_dir.mkdir(parents=True, exist_ok=True)
@@ -141,13 +105,7 @@ class TrainingRunManager:
                 pending.unlink(missing_ok=True)
 
     def save(self, model_id: str, run_config: Any):
-        """
-        Save training run metadata with token-based isolation.
-
-        Args:
-            model_id: Unique identifier for the model
-            run_config: Configuration for the training run
-        """
+        """Save training-run metadata for model_id from run_config."""
         lora = run_config.lora_config
         new_data = TrainingRun(
             training_run_id=model_id,
@@ -166,15 +124,7 @@ class TrainingRunManager:
         self._write_info(model_id, new_data)
 
     def get(self, model_id: str) -> TrainingRun | None:
-        """
-        Get training run metadata.
-
-        Args:
-            model_id: The model identifier
-
-        Returns:
-            TrainingRun object or None if not found
-        """
+        """Get training-run metadata, or None if not found."""
         data = self._read_info(model_id)
         if not data:
             return None
@@ -214,16 +164,7 @@ class TrainingRunManager:
             release_lock(lock)
 
     def list_runs(self, limit: int = 20, offset: int = 0) -> TrainingRunsResponse:
-        """
-        List training runs for the current user.
-
-        Args:
-            limit: Maximum number of results
-            offset: Offset for pagination
-
-        Returns:
-            TrainingRunsResponse with list of training runs
-        """
+        """List the current user's training runs with limit/offset pagination."""
         base_dir = self.get_base_dir()
         candidates = []
         if base_dir.exists():

@@ -1,11 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Rollout-side speculative-decoding acceptance counters.
-
-vLLM reports drafts/accepts per scheduler step through its stat-logger channel, never on
-``RequestOutput``, so this registers a logger there and drains one process-wide accumulator.
-Counters are engine-wide because upstream keeps no per-request stats; ``accept_length`` is
-therefore ``1 + accepted / verify_steps``.
-"""
+"""Rollout-side speculative-decoding acceptance counters, drained from vLLM's stat-logger channel;
+engine-wide (upstream keeps no per-request stats), so ``accept_length`` is ``1 + accepted / verify_steps``."""
 
 from __future__ import annotations
 import threading

@@ -1,17 +1,7 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 
-"""Offloading a Megatron model off the device, and getting it back unchanged.
-
-Colocation runs a sampler on the trainer's GPU, so between steps the trainer has to hand the memory
-back. What makes this worth testing is where Megatron actually keeps things. With a distributed
-optimizer the parameters are pooled into a flat buffer and the module only holds views, so an
-implementation that moves ``param.data`` reports success and frees nothing. Without one, Megatron
-pools gradients but leaves ``param_data`` as None and the parameters stay on the module -- so code
-that treats "has buffers" as "buffers hold everything" silently offloads gradients only. Both
-arrangements are covered here, and the assertions are on measured device memory for that reason.
-
-Requires a GPU: freeing buffer storage and refilling it from pinned host memory has no meaningful
-CPU equivalent.
+"""Offload must free flat-buffer storage AND walk the module: with a distributed optimizer
+params are buffer views; without one, buffers hold gradients only. Requires a GPU.
 """
 from types import SimpleNamespace
 import os
@@ -26,11 +16,8 @@ PARAM_NUMEL = 1 << 22  # ~4M bf16 parameters -> 8 MiB, big enough to see against
 
 
 class Tiny(nn.Module):
-    """A stand-in for a model chunk: one trainable parameter and one frozen one.
-
-    The frozen one matters -- Megatron's DDP keeps parameters that never need a gradient out of its
-    buckets, so they only move if the offload walks the module too.
-    """
+    """One trainable and one frozen parameter; the frozen one sits outside Megatron DDP's
+    buckets, so it only moves if the offload walks the module."""
 
     def __init__(self, config):
         super().__init__()
@@ -108,11 +95,7 @@ def allocated_mib():
 
 @pytest.mark.parametrize('distributed_optimizer', [True, False])
 def test_where_megatron_keeps_the_parameters(strategy, make_chunk, distributed_optimizer):
-    """Pins down the premise the rest of this file rests on, in both arrangements.
-
-    Without this, a change to Megatron's buffer layout would make the tests below pass vacuously
-    instead of failing.
-    """
+    """Pins the buffer-layout premise: param_data is pooled iff a distributed optimizer is used."""
     buffers = strategy._flat_buffers(make_chunk(distributed_optimizer))
     assert buffers, 'MegatronDDP exposed no flat buffers at all'
     pooled = [b.param_data is not None for b in buffers]
@@ -157,9 +140,8 @@ def test_the_frozen_parameter_leaves_the_device_too(strategy, make_chunk):
 
 
 def test_a_gradient_only_bucket_does_not_pass_for_full_coverage(strategy, make_chunk):
-    """Without a distributed optimizer the buckets hold gradients and nothing else, so the trainable
-    parameter is still on the module -- and has to be moved by hand. Reading "buffers exist" as
-    "buffers hold the parameters" leaves 8 MiB resident and still reports success."""
+    """Without a distributed optimizer the buckets hold gradients only; the trainable parameter
+    stays on the module and must be moved by walking it."""
     chunk = make_chunk(distributed_optimizer=False)
     strategy.offload_to_cpu([chunk])
     assert chunk.module.trainable.device.type == 'cpu'
@@ -169,11 +151,8 @@ def test_a_gradient_only_bucket_does_not_pass_for_full_coverage(strategy, make_c
 
 @pytest.mark.parametrize('distributed_optimizer', [True, False])
 def test_both_directions_are_idempotent(strategy, make_chunk, distributed_optimizer):
-    """Callers bracket a training step with these, so a repeated call must not corrupt or realloc.
-
-    A second host stash would quietly reintroduce the double copy that offloading exists to avoid,
-    and would not surface as a wrong answer.
-    """
+    """Repeated calls must not corrupt or realloc: a second host stash would reintroduce
+    the double copy offloading exists to avoid."""
     chunk = make_chunk(distributed_optimizer)
     reference = chunk.module.trainable.detach().clone()
 
@@ -241,11 +220,8 @@ def test_megatron_fsdp_is_refused_rather_than_half_offloaded(strategy):
 
 
 def _recording_model(optimizer_group):
-    """A MegatronModel reduced to the parts offloading touches, with the strategy replaced by a spy.
-
-    The real constructor builds a parallel layout and a Megatron model; what needs checking here is
-    only that the driver-facing methods pass on both halves of the state.
-    """
+    """A MegatronModel reduced to the parts offloading touches, with a spy strategy checking
+    that the driver-facing methods pass on both halves of the state."""
     from twinkle.model.megatron.megatron import MegatronModel
 
     class RecordingStrategy:

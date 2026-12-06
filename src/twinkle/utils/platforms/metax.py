@@ -1,12 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Metax (MACA) GPU platform.
-
-The MACA stack is CUDA-compatible at the torch level (``torch.cuda.*`` works), so the platform
-class inherits GPU behavior wholesale: ``CUDA_VISIBLE_DEVICES``, ``cuda:N`` devices and the nccl
-communicator path. The only Metax-specific work is applying the fixes shipped inside the
-``vllm_metax`` wheel before vLLM engine use -- the same arrangement ms-swift relied on
-(``import vllm_metax.patch`` alongside its vllm imports).
-"""
 import shutil
 import sys
 
@@ -14,17 +6,12 @@ from .gpu import GPU
 
 
 def is_metax_available() -> bool:
-    """Detect Metax hardware by its management CLI (``mx-smi`` is the canonical check)."""
+    """Detect Metax hardware via the ``mx-smi`` management CLI."""
     return shutil.which('mx-smi') is not None
 
 
 def ensure_vllm_metax_patch() -> None:
-    """Apply the ``vllm_metax`` fixes once per process, before vLLM engine use.
-
-    No-op when the wheel is absent (generic CUDA hosts never ship it). Importing the patch
-    after ``vllm`` itself is fine: ms-swift imported it after its ``from vllm...`` imports too,
-    and the patch monkeypatches in place.
-    """
+    """Apply ``vllm_metax`` fixes once per process before vLLM engine use; no-op when the wheel is absent."""
     import importlib
     import importlib.util
     if importlib.util.find_spec('vllm_metax') is None:

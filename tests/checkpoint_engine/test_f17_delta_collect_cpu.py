@@ -1,14 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""F17 row Q06-1 (CPU part): DeltaCollectEngine reconstructed through the REAL decoder, and the
-shared-memory rebuild primitive across two processes.
-
-Kills: Q06-1 -- the collect engine had zero tests; test_delta_rollout replaced the whole cuda_ipc
-module with a fake. Reverse: corrupt the published positions/values and the hand-computed
-reconstruction equality goes red.
-Oracle: hand-built seed tensors and changed positions; expected values computed by hand.
-Owed sub-cases (registered, not skipped silently): BucketedWeightSender two-process ipc:// round
-and rebuild_ipc need a CUDA device; TestMegatronDeltaSegments needs the megatron trainer harness.
-"""
+# BucketedWeightSender two-process ipc:// round-trip, rebuild_ipc and TestMegatronDeltaSegments
+# are not covered here: they need a CUDA device or the megatron trainer harness.
 import asyncio
 from multiprocessing import Process, Queue
 

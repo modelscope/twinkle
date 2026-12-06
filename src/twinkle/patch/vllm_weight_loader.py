@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Keep vLLM's loaded-parameter names and tied-weight checks valid during sync."""
 
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -28,11 +27,10 @@ def streaming_weight_sync():
 
 
 def patch_lora_weight_loader():
-    """Preserve vLLM's alias validation when LoRA delegates base-weight loads.
+    """Preserve vLLM's tied-weight alias validation when LoRA delegates base-weight loads.
 
-    The standard LoRA wrapper accepts both checkpoint names (``weight``)
-    and internal names (``base_layer.weight``). Its result reports internal
-    names for tied-weight validation. Custom loaders keep their own contract.
+    The LoRA wrapper accepts both ``weight`` and ``base_layer.weight`` and reports internal names
+    for validation; custom loaders keep their own contract.
     """
     from vllm.lora.layers import BaseLayerWithLoRA
     from vllm.model_executor.models.utils import AutoWeightsLoader

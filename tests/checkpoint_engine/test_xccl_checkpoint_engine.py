@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""The XPU full-sync checkpoint engine across real Kunlunxin cards."""
 from __future__ import annotations
 
 import pytest

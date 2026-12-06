@@ -1,20 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""External sglang model package adding Qwen3.5 GatedDeltaNet ``in_proj_ba`` LoRA support.
-
-sglang 0.5.x fuses Qwen3.5's ``in_proj_b`` + ``in_proj_a`` into a single ``in_proj_ba``
-MergedColumnParallelLinear, but its LoRA system does not know that module: ``get_hidden_dim`` raises
-NotImplementedError for it, ``get_stacked_multiply`` defaults to 1, and it is absent from the
-attention-TP LoRA name set. An adapter trained on those projections therefore cannot be served.
-
-sglang imports ``SGLANG_EXTERNAL_MODEL_PACKAGE`` in EVERY process that resolves a model (including the
-TP worker subprocesses), which is the only hook that reaches the workers. This package subclasses the
-stock Qwen3.5 model classes to teach the LoRA memory pool the ``in_proj_ba`` geometry, and widens the
-attention-TP name set so the module shards correctly under TP>1. All other behaviour is inherited
-unchanged, and the stock models remain resolvable via sglang's default-model fallback.
-
-The sampler activates this package (and points ``architectures`` at the Twinkle subclass) only when an
-adapter actually targets ``in_proj_ba``; see :mod:`twinkle.sampler.sglang_sampler.sglang_lora`.
-"""
+"""Qwen3.5 GatedDeltaNet ``in_proj_ba`` LoRA support for sglang, loaded via SGLANG_EXTERNAL_MODEL_PACKAGE
+in every model-resolving process (including TP workers); activated only when an adapter targets ``in_proj_ba``."""
 from sglang.srt.models.qwen3_5 import (Qwen3_5ForCausalLM, Qwen3_5ForConditionalGeneration,
                                        Qwen3_5MoeForCausalLM, Qwen3_5MoeForConditionalGeneration)
 from sglang.srt.lora import mem_pool as _mem_pool
@@ -70,9 +56,8 @@ class TwinkleQwen3_5MoeForConditionalGeneration(_BaLoraMixin, Qwen3_5MoeForCondi
         return super().get_hidden_dim(module_name, layer_idx)
 
 
-# Register under the STOCK architecture names so sglang's resolve_model_cls fast-path returns these
-# subclasses directly (no json_model_override_args / architectures rewrite needed). Other archs still
-# resolve via sglang's default-model fallback. __name__ is the registry key; super() is unaffected.
+# Register under the STOCK architecture names (``__name__`` is the registry key) so sglang's
+# resolve_model_cls fast-path returns these subclasses; other archs use the default-model fallback.
 TwinkleQwen3_5ForCausalLM.__name__ = 'Qwen3_5ForCausalLM'
 TwinkleQwen3_5MoeForCausalLM.__name__ = 'Qwen3_5MoeForCausalLM'
 TwinkleQwen3_5ForConditionalGeneration.__name__ = 'Qwen3_5ForConditionalGeneration'

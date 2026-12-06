@@ -1,12 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""P5: ``TransformersModel.__del__`` must survive interpreter shutdown.
-
-At shutdown the hub module's globals are torn down (``_futures`` becomes None) while models are
-still being collected; ``HubOperation.wait_for``'s ``list(_futures)`` then raised
-``TypeError: 'NoneType' object is not iterable`` from the destructor (teardown noise after a
-healthy run). The destructor must skip the wait ONLY in that torn-down state -- during normal
-operation the wait still runs and genuine errors still propagate.
-"""
+"""``TransformersModel.__del__`` must survive interpreter shutdown: skip the hub wait
+only when module globals are torn down; normal operation still waits and propagates errors."""
 
 from concurrent.futures import Future
 

@@ -65,16 +65,14 @@ async def test_replica_lifecycle_updates_shared_capacity() -> None:
 
 @pytest.mark.asyncio
 async def test_deferred_startup_registers_replica_before_ready() -> None:
-    # The constructor is synchronous (Ray Serve cannot await __init__); the startup body runs
-    # once on the FIRST awaited instance method (check_health), and must register the replica's
-    # capacity before Serve marks the replica ready. A second probe must not re-register.
+    # Sync constructor; startup runs once on the first awaited method (check_health),
+    # registering capacity before Serve readiness; a second probe must not re-register.
     state = SimpleNamespace(register_replica=AsyncMock(), touch_replica_last_seen=AsyncMock())
     manager = ModelManagement.__new__(ModelManagement)
     manager._task_queue_config = SimpleNamespace(effective_execution_timeout=1800.0)
 
-    # ce049f27 (#423) made _complete_startup read device_group.device_type to gate
-    # gpu_devices (platform-only device access); the real DeviceGroup dataclass
-    # declares device_type, so the stand-in must carry it too.
+    # _complete_startup reads device_group.device_type, so the DeviceGroup stand-in
+    # must declare device_type like the real dataclass.
     with patch('twinkle_server.model.app.DeviceGroup',
                return_value=SimpleNamespace(name='group', device_type='cuda')), \
          patch('twinkle_server.model.app.init_twinkle_runtime', return_value=None), \

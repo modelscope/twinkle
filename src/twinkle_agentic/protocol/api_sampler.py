@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Sampler-shaped adapter for external generation APIs."""
 
 from typing import Any, Literal, Optional, Union
 
@@ -45,16 +44,10 @@ def _normalise_assistant(reply: Any, turn: int) -> dict[str, Any]:
 
 
 class APISampler:
-    """Normalize one :class:`API` turn into a :class:`SampledSequence`.
+    """Normalize one :class:`API` turn into a :class:`SampledSequence`; also sampler-shaped (:meth:`sample`).
 
-    Holds the optional local ``template`` and the tool schema the endpoint should
-    see; both live on the complete trajectory. With a template, an API turn's
-    text is tokenised the way the trainer reads it back (not by the endpoint),
-    so the turn carries token ids; without one -- a client that has no local
-    model for the served name -- the turn is adopted on the message list only
-    and carries no tokens.
-
-    Also sampler-shaped (:meth:`sample`), so a rollout takes it in place of a sampler.
+    With a local ``template`` the turn is tokenised locally and carries token ids;
+    without one the turn is adopted on the message list only and carries no tokens.
     """
 
     def __init__(
@@ -92,9 +85,8 @@ class APISampler:
     ) -> SampledSequence:
         """Generate one external turn in the callback's normalized shape.
 
-        ``adapter_kwargs`` (``adapter_path`` / ``use_base_model``) name a weight
-        set the API does not have; they are accepted and ignored so callback code
-        can forward the same values to either backend.
+        ``adapter_kwargs`` (``adapter_path`` / ``use_base_model``) name a weight set
+        the API does not have; they are accepted and ignored.
         """
         if sampling_params is None:
             sampling_params = SamplingParams()
@@ -133,9 +125,8 @@ class APISampler:
             if "input_ids" not in feature:
                 feature = self.template.encode_prompt(feature, backend="transformers")
             new_tokens = encode_appended_turn(messages, reply, self.template, tools)
-            # The reply is already a decoded message: append it through the template's single
-            # "append one turn" entry, which owns the messages / engine ids / reasoning_started
-            # bookkeeping, instead of re-deriving that tail here.
+            # Append the decoded reply through the template's single "append one turn" entry,
+            # which owns the messages / engine ids / reasoning_started bookkeeping.
             new_input_feature = self.template.append_completion(
                 feature, new_tokens, appended_as=self.appended_as, message=reply)
 
@@ -148,9 +139,5 @@ class APISampler:
         )
 
     def sample(self, inputs: list[Any], sampling_params: SamplingParams | None = None, **kwargs) -> list[SampleResponse]:
-        """One API turn per input, in the sampler's return shape.
-
-        ``kwargs`` (``adapter_path`` / ``use_base_model`` / ``session_id``) name things the API
-        does not have, and are ignored.
-        """
+        """One API turn per input, in the sampler's return shape; kwargs the API lacks are ignored."""
         return [SampleResponse(sequences=[self(item, sampling_params)]) for item in inputs]

@@ -1,5 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""G18 regression pins for SamplingParams conversion surfaces (no engine needed)."""
+"""SamplingParams conversion surfaces (no engine needed)."""
 import pytest
 
 from twinkle.data_format import SamplingParams

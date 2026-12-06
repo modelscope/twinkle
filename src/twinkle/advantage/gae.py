@@ -10,11 +10,9 @@ from .base import Advantage, _absmean, _check_unit, _mean, _zero_row_fraction, w
 class GAEAdvantage(Advantage):
     """Token-level generalized advantage estimation over ragged per-sample response tokens.
 
-    The token-level member of the :class:`Advantage` family: trajectories and the critic /
-    reference forward lanes in, ``advantages`` / ``returns`` / ``old_logps`` / ``old_values``
-    written back onto the trajectories. The recursion itself (:meth:`token_advantages`) takes
-    per-token rows, so a caller holding only references builds this class with
-    ``remote_group`` and the rows are read where they live.
+    Writes ``advantages`` / ``returns`` / ``old_logps`` / ``old_values`` onto the trajectories.
+    A caller holding only references builds this class with ``remote_group`` so the rows are
+    read where they live.
     """
 
     _token_level = True
@@ -38,10 +36,8 @@ class GAEAdvantage(Advantage):
         ref_logps = self._lane('ref_out', ref_out, 'logps', trajs)
         old_values = self._lane('value_out', value_out, 'values', trajs)
         kl_rows = self._kl(old_logps, ref_logps, kind=self.kl_kind, reduce='none')
-        # The env-family rewards (the rollout's own ``rewards.env`` / ``rewards.check``, read off
-        # the trajectories -- the driver's score entry never carries them) fold into the same
-        # per-row outcome scalar at env_reward_weight; without them the row is exactly the ORM
-        # fold it always was.
+        # Env-family rewards (rewards.env / rewards.check on the trajectories) fold into the same
+        # per-row outcome scalar at env_reward_weight.
         env_keys, env_rows = self._env_family_rows(trajs)
         fold_weights = self.reward_weights
         if env_keys:
@@ -49,18 +45,12 @@ class GAEAdvantage(Advantage):
                 [self.env_reward_weight] * len(env_keys)
         rm_scores = [weighted_score(list(self._orm_row(score)) + list(env), fold_weights)
                      for score, env in zip(scores, env_rows)]
-        # A row whose every reward lane failed (ORM and env-family both, or no lane at all) folds
-        # to nan: it carries no outcome signal, so it must
-        # not bootstrap a value target either. Zero it before shaping and drop its advantage/return
-        # afterwards -- a nan left in the reward would spread through the GAE recursion to every
-        # earlier token of the row, and a fake 0 would train it as a genuine zero reward.
+        # An all-failed row folds to nan: zero it before shaping (nan would spread through the GAE
+        # recursion) and drop its advantage/return afterwards.
         orm_unscored = [value != value for value in rm_scores]
         rm_scores = [0.0 if value != value else value for value in rm_scores]
-        # PRM reward-level fusion (process reward as intermediate MDP reward): the outcome reward is
-        # scaled by (1 - mix) onto the last token and each turn's process reward by mix onto that
-        # turn's LAST token, then the continuous GAE recursion runs over the whole frame (no turn
-        # reset). The critic sees the process reward through the returns target, not as an input.
-        # mix=0 leaves the pure ORM-terminal form byte-identical to a non-PRM run.
+        # PRM fusion: outcome reward scaled by (1-mix) on the last token, each turn's process reward
+        # by mix on that turn's LAST token; the GAE recursion runs over the whole frame (no reset).
         mix = self.prm_orm_mix if self.use_prm else 0.0
         prm_turns = ([self._prm_turn_scores(traj, score) for traj, score in zip(trajs, scores)]
                      if self.use_prm else [None] * len(trajs))
@@ -125,9 +115,8 @@ class GAEAdvantage(Advantage):
         rewards (the same length) or one scalar terminal reward, placed on its last token.
         ``gamma`` / ``gae_lambda`` / ``gae_lambda_alpha`` / ``normalize`` override the constructor's
         for this call; ``gae_lambda_alpha`` (positive) replaces the fixed lambda per row with
-        ``1 - 1 / (alpha * row_length)`` clamped to [0, 1] (SAO's length-adaptive lambda: long
-        responses lean toward lambda=1 for low bias, short ones toward 0 for low variance);
-        ``normalize`` whitens the advantages over every response token of the batch.
+        ``1 - 1 / (alpha * row_length)`` clamped to [0, 1]; ``normalize`` whitens the advantages
+        over every response token of the batch.
         """
         import torch
 

@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Registry and platform mapping of ``twinkle.comm`` (no process spawning)."""
 import os
 import subprocess
 import sys
@@ -179,10 +178,8 @@ def test_import_needs_no_accelerator_stack():
             'twinkle.comm.backends.hccl, twinkle.comm.backends.xccl\n'
             "leaked = [m for m in ('torch_npu', 'vllm', 'vllm_ascend') if m in sys.modules]\n"
             'assert not leaked, leaked\n')
-    # torch_npu registers a ``torch.backends`` entry point, so on an Ascend box a plain
-    # ``import torch`` pulls it in and this guard would fail for the platform, not for the package.
-    # Turn the autoload off to test what the guard is about: importing ``twinkle.comm`` must not
-    # select an accelerator itself.
+    # torch_npu autoloads via a torch.backends entry point on Ascend boxes; disable the autoload so
+    # this guard tests that importing twinkle.comm itself never selects an accelerator.
     subprocess.run([sys.executable, '-c', code], check=True, timeout=120,
                    env=dict(os.environ, TORCH_DEVICE_BACKEND_AUTOLOAD='0'))
 

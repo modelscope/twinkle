@@ -1,16 +1,7 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""H02b T26: MaxLogitsTracker wraps EVERY flash entry that takes (q, k, v).
-
-Wrapping only the dense ``flash_attn_func`` left every packed / varlen sequence unrecorded --
-QK-Clip then silently never triggers on packed batches (the MuonClip no-measurement warning is
-the only symptom). The real ``_install_flash_attn`` / ``_wrap_flash`` run against recording
-originals installed into the flash_attn module namespaces (the CUDA kernel itself is the
-boundary; it cannot run on CPU). The installed flash-attn build may not export every private
-entry the product targets, so the test provides the full entry surface the map names --
-exactly the fake flash module the H02 proposal describes. All three namespaces are wrapped (FA2
-package, FA2 interface, FA3 top-level ``flash_attn_interface``), the
-bound is recorded BEFORE the original is called, and the original receives args verbatim.
-"""
+"""MaxLogitsTracker wraps every (q, k, v) flash entry in all three namespaces (FA2 package,
+FA2 interface, FA3 top-level), records the bound before calling the original, and forwards
+args verbatim."""
 from __future__ import annotations
 
 import importlib
@@ -84,7 +75,7 @@ def test_varlen_and_packed_entries_record_the_bound_and_forward_verbatim():
         assert calls[-1][0] == 'flash_attn'
 
         # FA3 ships as the top-level ``flash_attn_interface`` module, not under ``flash_attn``;
-        # its real varlen and unified forward entries record too (F16 FA3 row).
+        # its varlen and unified forward entries record too.
         fa3 = modules['flash_attn_interface']
         fa3.flash_attn_varlen_func(q, k, v, cu_seqlens_q=None, softmax_scale=0.5)
         assert float(MaxLogitsTracker.consume()) == 6.0 * 8.0 * 0.5

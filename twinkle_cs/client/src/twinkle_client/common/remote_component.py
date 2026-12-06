@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Shared transport binding for processor-backed remote component wrappers."""
 from __future__ import annotations
 from typing import Any
 
@@ -18,8 +17,7 @@ from twinkle_client.http.context import capture_transport
 class RemoteComponent:
     """Bind one remote component id to one captured transport.
 
-    The class intentionally has no ``__init__``: concrete wrappers retain
-    ownership of their domain-specific constructor and MRO.
+    Intentionally no ``__init__``: wrappers keep their own constructor and MRO.
     """
 
     _transport: ClientTransport

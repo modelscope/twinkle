@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Keep placeholder-media forwards connected while zeroing their aligned features."""
 import torch
 from torch import nn
 

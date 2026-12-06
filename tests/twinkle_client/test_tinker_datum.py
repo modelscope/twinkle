@@ -1,6 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 
-"""Client-side Datum conversion preserves labels and multimodal payloads."""
 import numpy as np
 
 from twinkle_client.utils.tinker_datum import input_feature_to_datum

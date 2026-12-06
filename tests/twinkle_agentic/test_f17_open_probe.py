@@ -1,11 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""F17 rows 18-F-1 (rollout._open wraps any env failure) and 21-S-1 (append_probe warn-once).
-
-Kills: 18-F-1 -- only TimeoutError was wrapped; an env whose sandbox cannot start crashed the
-whole batch. Reverse: narrow the except back to TimeoutError and the RuntimeError case goes red.
-Kills: 21-S-1 -- a probe write failure used to raise into the completion event / training step.
-Reverse: re-raise the OSError and the no-raise / warn-once assertions go red.
-"""
+"""rollout._open wraps any env failure as this episode's error; append_probe warns once on
+write failure and never raises into the completion event."""
 import json
 import logging
 import os

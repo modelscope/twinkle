@@ -1,13 +1,10 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 """Per-request routing for ``enable_continous_work`` methods, and the replica membership it reads.
 
-A component class with a continuous method is a *pool*: its replicas are listed in the
-``WorkerRegistry`` (``{worker_id: {'actor', 'state', ...}}``, state WARMING / ACTIVE / DRAINING).
-Every process holding a handle keeps a :class:`_PoolView` -- the ACTIVE members cached for about a
-second, the requests it has in flight per member, and its sticky bindings -- so picking a replica
-never leaves the process. A replica that is being removed answers with :class:`WorkerDraining`; the
-caller drops it from its view and resubmits the request elsewhere, so correctness never depends on
-how fresh the cache is.
+A component class with a continuous method is a *pool*: replicas live in the ``WorkerRegistry``
+(state WARMING / ACTIVE / DRAINING). Each handle keeps a cached :class:`_PoolView`; a replica
+being removed answers :class:`WorkerDraining` and the caller resubmits elsewhere, so correctness
+never depends on how fresh the cache is.
 """
 import functools
 import inspect
@@ -52,17 +49,14 @@ _POOL_TTL = 1.0
 # is shared by the whole call (every part draws from these 8, not 8 per part).
 _CW_MAX_RETRIES = 8
 
-# Prefix of the awaitable companion generated for a continuous-work method. The
-# companion is what the caller actually invokes on the worker; see
-# ``_make_worker_async_companion``.
+# Prefix of the awaitable companion generated for a continuous-work method; the companion is
+# what the caller actually invokes on the worker (see _make_worker_async_companion).
 _WORKER_ASYNC_PREFIX = '_twinkle_async_'
 
 _CREATE_LOCK = threading.Lock()
 
-# Threads that wait for a generation are cheap: they park on a future and hold no engine
-# resource, so their number should track the in-flight request count a rollout driver keeps
-# open (a hundred-plus episodes is normal), not the actor's admission concurrency. Threads
-# spawn lazily up to this ceiling, so a large default costs nothing when idle.
+# Generation-waiting threads park on a future and hold no engine resource, so the ceiling tracks
+# the in-flight request count, not the actor's admission concurrency; threads spawn lazily.
 _WORKER_WAIT_THREADS_FLOOR = 256
 
 
@@ -73,14 +67,9 @@ def worker_id_of(actor) -> str:
 def _worker_executor(self, ):
     """Threads for running a blocking worker method off the actor's event loop.
 
-    The floor is decoupled from the actor's ``max_concurrency`` on purpose: a waiting thread
-    blocks on a future for the whole generation while holding no engine resource, so sizing it
-    like the admission concurrency (24) caps the in-flight generations at 24 -- measured on the
-    vLLM sampler as a 3.5x per-request slowdown for a 100-request rollout. ``
-    TWINKLE_ACTOR_MAX_CONCURRENCY`` (set by ``create_workers``) still raises the floor when the
-    actor is configured wider than it, and ``TWINKLE_ACTOR_WORKER_THREADS`` overrides both.
-    A private executor rather than the loop's default one, so this never changes behaviour for
-    anything else running on that loop.
+    The floor is decoupled from ``max_concurrency``: a waiting thread holds no engine resource.
+    ``TWINKLE_ACTOR_MAX_CONCURRENCY`` raises the floor; ``TWINKLE_ACTOR_WORKER_THREADS`` overrides
+    both. A private executor, so nothing else running on the loop changes behaviour.
     """
     executor = getattr(self, '_twinkle_worker_executor', None)
     if executor is not None:
@@ -98,13 +87,8 @@ def _worker_executor(self, ):
 def _make_worker_async_companion(func, wrapper):
     """Wrap a blocking worker method so the actor can run several of them at once.
 
-    Ray makes a class with any ``async def`` into an asyncio actor, and there a
-    blocking method holds the actor's single event loop for its whole duration --
-    so calls queue and run one after another however high ``max_concurrency`` is.
-    Measured on this sampler: four concurrent one-prompt calls took 3.98x as long
-    as one, while the same four prompts in a single call took 1.02x. Handing the
-    blocking body to a thread leaves the loop free to accept the next call, which
-    is what puts several requests in the worker's engine together.
+    On an asyncio actor a blocking method holds the single event loop for its whole duration;
+    handing the body to a thread leaves the loop free to accept the next call.
     """
     import asyncio
 
@@ -113,38 +97,23 @@ def _make_worker_async_companion(func, wrapper):
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(_worker_executor(self), functools.partial(wrapper, self, *args, **kwargs))
 
-    # functools.wraps pins __wrapped__, and inspect.signature follows it -- so Ray would validate
-    # a call against the original method's parameters instead of this companion's (self, *args,
-    # **kwargs) and reject the _dispatch_context that _submit adds when the arguments carry refs.
-    # A pinned __signature__ outranks __wrapped__ in inspect.signature, so Ray still sees the
-    # var-args form while __wrapped__ stays available for reaching the undecorated body.
-    #
-    # The pin must declare ``self``. Ray extracts an actor method's signature with
-    # ``extract_signature(func, ignore_first=True)``, which drops the first parameter unconditionally
-    # on the assumption that it is ``self``. A pin of just (*args, **kwargs) therefore loses ``args``
-    # and every positional argument is then refused with "too many positional arguments".
+    # Pin __signature__ (it outranks __wrapped__ in inspect.signature) so Ray sees the var-args
+    # form; the pin must declare ``self`` because Ray's extract_signature drops the first parameter.
     companion.__signature__ = inspect.Signature(parameters=[
         inspect.Parameter('self', inspect.Parameter.POSITIONAL_OR_KEYWORD),
         inspect.Parameter('args', inspect.Parameter.VAR_POSITIONAL),
         inspect.Parameter('kwargs', inspect.Parameter.VAR_KEYWORD),
     ])
-    # The pin alone is not enough on THIS object. Ray resolves an actor method's signature by
-    # walking __wrapped__ back to the undecorated function and injecting its own _ray_trace_ctx
-    # there, so a companion that keeps the chain hands Ray the original method's named parameters
-    # and the _dispatch_context that _submit adds is refused as an unexpected keyword -- measured:
-    # inspect.signature(companion) reports (self, *args, **kwargs) while Ray's ActorMethod captured
-    # (items, tag, _ray_trace_ctx). Dropping the chain here is safe because the companion is only
-    # ever reached through the actor handle; the caller-side wrapper keeps its own __wrapped__,
-    # which is how the test suite reaches the undecorated body.
+    # Drop __wrapped__ here: Ray walks it back to the original method's signature and would
+    # refuse the injected _dispatch_context; the caller-side wrapper keeps its own chain.
     if hasattr(companion, '__wrapped__'):
         del companion.__wrapped__
     companion.__name__ = _WORKER_ASYNC_PREFIX + func.__name__
     return companion
 
 
-# Local mode: one thread pool per component instance, sized by its max_concurrency (or 1), that runs
-# the methods declaring both ``enable_continous_work`` and ``lazy_collect=True``. Keyed by id with a
-# finalizer, so the component itself carries no unpicklable attribute.
+# Local mode: one thread pool per component instance for continuous + lazy_collect methods;
+# keyed by id with a finalizer so the component carries no unpicklable attribute.
 _LOCAL_EXECUTORS: Dict[int, ThreadPoolExecutor] = {}
 
 
@@ -290,10 +259,7 @@ class _PoolView:
         """Forget a replica that answered draining or died, so the next pick avoids it.
 
         ``dead`` (a RayActorError) also removes it from the registry pool: a dead replica never
-        comes back, and the next refresh would re-add it straight from the registry (load 0,
-        first pick) until the call's retries burn out on it while healthy replicas idle. A
-        draining replica stays -- its removal is the remove_workers flow's to make, and a
-        refresh only reads back members whose state is ACTIVE.
+        comes back. A draining replica stays -- its removal is the remove_workers flow's to make.
         """
         with self.lock:
             self.members.pop(worker_id, None)
@@ -358,10 +324,8 @@ _POOL_VIEWS: Dict[str, _PoolView] = {}
 def _pool_view(handle) -> _PoolView:
     """The view a handle routes through: its registry pool, or the fixed actor set it holds.
 
-    A warmup sub-handle (``_pool_key=None``, only the new replicas) keys its entry by that
-    actor set; such views accumulate one per add_workers call and are never dropped -- a
-    bounded, known leak, kept rather than weak-ref complexity for entries that live for the
-    process anyway.
+    Warmup sub-handle views (``_pool_key=None``) accumulate one per add_workers call and are
+    never dropped -- a bounded, known leak.
     """
     key = handle.__dict__.get('_pool_key')
     if key is None:
@@ -422,9 +386,8 @@ class _ContinuousCall:
         self.pending = 0
         self.retries = 0
         self.lock = threading.Lock()
-        # Anchors for stashed payload refs received from replicas (defect129): keep them alive
-        # until a downstream consumer retrieves them, even after this call's bookkeeping drops
-        # its local references or the receiving actor is torn down.
+        # Anchors for stashed payload refs: keep them alive until a downstream consumer retrieves
+        # them, even after this call's bookkeeping drops its local references.
         self._anchors: List[Any] = []
 
     def start(self):
@@ -482,8 +445,8 @@ class _ContinuousCall:
         if exc is not None:
             self._fail(exc)
             return
-        # Anchor any stashed payload refs in the received value so they survive this process
-        # releasing its local references before a downstream consumer retrieves them (defect129).
+        # Anchor stashed payload refs so they survive this process releasing its local references
+        # before a downstream consumer retrieves them.
         from ._ray.ray_helper import RayHelper
 
         anchor = RayHelper.anchor_refs(value)

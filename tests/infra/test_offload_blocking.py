@@ -1,20 +1,8 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""defect88: offload_blocking keeps a blocking sync remote method off the actor's event loop.
-
-Ray makes a class with any ``async def`` an asyncio actor and runs its sync methods ON the
-default concurrency-group loop (async_compat.sync_to_async). A long-blocking sync body there
-(a weight receive waiting on a transport) monopolizes the loop, so resume_generation in the
-weight sync's finally queues forever behind it. remote_function(offload_blocking=True) routes
-the call to the method's awaitable companion, which runs the body in a worker thread.
-
-Reverse-controls (flag-off / non-flagged) MUST starve: they prove the offload, not ray default
-behavior, is what frees the loop.
-
-A lazy ``offload_blocking`` call leaves a reference nobody reads, and the next call settles the
-handle's unread references first (S06). Settling must not wait for that one: its body blocks by
-declaration, and the next call is exactly what has to go through (defect88). A failed one still
-raises at the next call.
-"""
+"""offload_blocking must keep a blocking sync remote method off the asyncio actor's event loop:
+the body runs in a worker thread via the method's awaitable companion, and settling unread
+references at the next call must not wait on a declared-blocking one (a failed one still raises).
+Flag-off / non-flagged reverse controls MUST starve to prove the offload is what frees the loop."""
 from __future__ import annotations
 
 import concurrent.futures
@@ -97,9 +85,8 @@ def _resume_starved(h):
 
 
 def _resume_starved_off_thread(h):
-    """The flag-off control, off the main thread: its next call never comes back, either because
-    the actor's loop is monopolized or because the driver is still waiting on the unread blocking
-    call. Either way the call did not go through, which is what the control has to show."""
+    """The flag-off control, off the main thread: its next call never comes back (loop monopolized
+    or driver waiting on the unread blocking call), which is what the control has to show."""
     outcome = {}
 
     def run():

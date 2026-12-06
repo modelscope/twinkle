@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Tests for DPO family losses: DPO, SimPO, CPO, ORPO."""
 import pytest
 import torch
 import torch.nn.functional as F
@@ -8,10 +7,7 @@ from twinkle.loss import DPOLoss, SimPOLoss, CPOLoss, ORPOLoss
 
 
 def _make_preference_batch(batch_size=4, seq_len=8, vocab_size=20, with_ref=True):
-    """Create a synthetic DPO-style interleaved batch.
-
-    Layout: [chosen_0, rejected_0, chosen_1, rejected_1, ...]
-    """
+    """Synthetic DPO batch interleaved as [chosen_0, rejected_0, chosen_1, rejected_1, ...]."""
     torch.manual_seed(42)
     logits = torch.randn(batch_size, seq_len, vocab_size)
     labels = torch.randint(0, vocab_size, (batch_size, seq_len))

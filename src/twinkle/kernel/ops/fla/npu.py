@@ -1,15 +1,8 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 """Qwen3.5 Flash Linear Attention enablement for Ascend NPU.
 
-Delegates to fla's native operators (``fla.modules.convolution.causal_conv1d``
-and ``fla.ops.gated_delta_rule.chunk_gated_delta_rule``) so that no MindSpeed
-or twinkle-own Triton kernels are referenced. The fla package ships its own
-Ascend-backend dispatch (see ``fla/backends``), so the same call path works on
-NPU without a vendor-specific reimplementation.
-
-This mirrors the ms-swift approach (``swift.model.npu_patch.mindspeed.
-patch_mindspeed_fla_gdn_implementation``) which prefers upstream fla over
-MindSpeed's GDN implementation.
+Delegates to fla's native operators, which ship their own Ascend-backend dispatch, so no
+MindSpeed or twinkle-own Triton kernels are referenced.
 """
 
 from __future__ import annotations
@@ -76,18 +69,16 @@ def installed_fla_ops(layer):
 
 
 def _calls_global_operators(layer) -> bool:
-    # Transformers >= 5.15 resolves the GatedDeltaNet operators as modeling-module globals
-    # (``causal_conv1d_fn``, directly or through ``causal_conv1d_forward``); older releases
-    # call the ``self.causal_conv1d_fn`` / ``self.chunk_gated_delta_rule`` instance attributes.
+    # Transformers >= 5.15 resolves the operators as modeling-module globals; older releases
+    # call the self.causal_conv1d_fn / self.chunk_gated_delta_rule instance attributes.
     forward = unwrap(type(layer).forward)
     names = {i.argval for i in get_instructions(forward) if i.opname == "LOAD_GLOBAL"}
     return bool(names & {"causal_conv1d_fn", "causal_conv1d_forward"})
 
 
 def _install_global_conv(layer, conv) -> bool:
-    # HF already routes the gated delta rule to fla on NPU; only the convolution falls back to
-    # torch, which also cannot keep packed sequences apart. Swap that one modeling global and
-    # leave the layer forward untouched, so class-level wrappers (e.g. Ulysses SP) still run.
+    # Only the convolution falls back to torch on NPU; swap that one modeling global and leave
+    # the layer forward untouched so class-level wrappers (e.g. Ulysses SP) still run.
     module = sys.modules[type(layer).__module__]
     orig = getattr(module, "causal_conv1d_fn", None)
     if orig is None:

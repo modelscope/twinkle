@@ -1,13 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""SGLang sampler with the non-blocking submission API the server data plane needs.
-
-The sglang counterpart of :class:`VLLMSamplerTQ`. It adds no native TransferQueue rollout path -- only
-the client/server data-plane path is served here -- so it is just :class:`SGLangSampler` plus the shared
-:class:`GenerationSubmissionMixin` quartet (``submit_generation`` / ``get_generation_status`` /
-``collect_generation`` / ``cancel_generation``) and the one engine-specific coroutine that mixin calls,
-:meth:`_generate_inputs`. That makes ``sampler_type='sglang_async'`` able to back
-``/twinkle/sample_to_data_plane``, which plain ``sglang`` cannot because it has no ``submit_generation``.
-"""
+"""SGLang sampler with the non-blocking submission API for the client/server data plane (no native TQ path)."""
 from __future__ import annotations
 
 import asyncio
@@ -24,11 +16,8 @@ from .generation_submissions import GenerationSubmissionMixin
 class SGLangSamplerTQ(SGLangSampler, GenerationSubmissionMixin):
     """:class:`SGLangSampler` that admits generations without blocking the Ray actor.
 
-    The quartet lives in :class:`GenerationSubmissionMixin`; this class only supplies ``_async_loop``
-    (inherited from ``SGLangSampler``), the ``_generation_submissions`` map, and the sglang-specific
-    ``_generate_inputs``. ``SGLangSampler`` already mixes in the (re-exported, single-identity) mixin, so
-    it MUST stay ahead of the explicit mixin base here: listing the mixin first would repeat a base the
-    other parent already inherits and fail C3 linearisation at import.
+    ``SGLangSampler`` must stay ahead of the explicit mixin base: it already inherits the mixin,
+    and listing the mixin first would fail C3 linearisation at import.
     """
 
     def __init__(self, *args, **kwargs):
@@ -56,12 +45,8 @@ class SGLangSamplerTQ(SGLangSampler, GenerationSubmissionMixin):
         if not inputs_list:
             return []
 
-        # token-in-token-out correctness: sglang returns the generated token ids only as a side effect of
-        # asking for logprobs -- without them SGLangEngine._output_token_ids re-tokenises the completion
-        # text, and those ids can drift from what the model actually ran (special tokens, merges). The
-        # data plane trains on new_input_feature's exact ids and pairs them with sampled_logprobs, so
-        # force at least the sampled token's logprob. vLLM needs no such nudge because its engine always
-        # returns token ids. copy() so the caller's params are untouched.
+        # Force logprobs>=1 so sglang returns exact token ids (otherwise it re-tokenises text and ids
+        # can drift); copy() so the caller's params are untouched.
         sampling_params = copy(sampling_params)
         if not sampling_params.logprobs:
             sampling_params.logprobs = 1

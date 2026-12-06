@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""TransferQueue KV storage behind opaque client DataRef values."""
 from __future__ import annotations
 
 import uuid

@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Manager state machine for delta synchronization, driven by mock trainer and sampler actors."""
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -15,7 +14,7 @@ from twinkle.checkpoint_engine.delta.rollout.mixin import VLLMDeltaSamplerMixin
 def manager_pair(sync_backend='delta_sharded', **kwargs):
     model = Mock(_actors=[1, 2], device_mesh=SimpleNamespace(world_size=2))
     sampler = Mock(_actors=[3], device_mesh=SimpleNamespace(data_world_size=1))
-    # Capability contract (58b2b979): actor handlers answer with a pending handle (callable), whose
+    # Capability contract: actor handlers answer with a pending handle (callable); its
     # non-dict shape resolves auto -> standalone. device_type drives the transport platform.
     model.checkpoint_transfer_capabilities.return_value = lambda: {'direct_stream': True, 'device_type': 'GPU'}
     sampler.checkpoint_transfer_capabilities.return_value = lambda: {'direct_stream': True, 'device_type': 'GPU'}
@@ -101,8 +100,8 @@ def test_rpc_timeout_must_be_finite_positive(timeout):
 
 
 def test_delta_rejects_local_deployment():
-    # Local objects declare a plain direct-stream dict -> auto resolves naive; delta_sharded still
-    # requires standalone, so the rejection fires (capability contract, 58b2b979).
+    # Local objects declare a plain direct-stream dict -> auto resolves naive; delta_sharded
+    # still requires standalone, so the rejection fires.
     local = lambda: SimpleNamespace(
         checkpoint_transfer_capabilities=lambda: {'direct_stream': True, 'device_type': 'GPU'})
     with pytest.raises(ValueError, match='standalone'):
@@ -257,9 +256,7 @@ def test_manager_begin_pauses_before_receivers_or_sender_run():
 
 
 def test_delta_session_blocking_methods_run_off_the_actor_loop():
-    """Every remote method of the sampler-side delta session that blocks (gate wait, engine loop,
-    transport barrier) declares ``offload_blocking``; only the instant probes stay on the loop
-    (16-S-2: ``begin_delta_sync`` used to hold the loop while ``pause_generation`` waited)."""
+    """Blocking sampler-side delta session methods must declare ``offload_blocking``; only instant probes stay on the actor loop."""
     from twinkle.checkpoint_engine.delta.rollout.sglang_mixin import SGLangDeltaSamplerMixin
 
     quick = {'validate_delta_sampler', 'delta_sampler_metadata', 'close_delta_sampler'}  # sglang close is a no-op

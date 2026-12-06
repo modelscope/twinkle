@@ -1,26 +1,9 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Megatron implementation of the delta trainer backend.
+"""Megatron delta trainer backend: HF coordinates are probe-derived, per PARAMETER.
 
-The HF coordinate mapping is DERIVED, not declared: the probe pass overwrites every
-mcore parameter this rank holds with unique fp64 position codes -- global
-rank/parameter/element packed into the mantissa bits, exponent set to a subnormal
-range no real weight can reach -- runs one bridge export, and reads back where each
-code lands in the exported HF tensors. Contiguous segments fitted from those
-observations carry the mapping, so every per-model transform the bridge performs
-(QKV split, gate/up split, TP gather, expert restack, padded-vocab trim) is captured
-from the export's own behaviour: there is no hand-written table that could drift
-from it. The mapping is per PARAMETER (not per digit-normalised pattern): a
-pattern's parameters share a shape but not an HF target, so one representative's
-segments cannot serve its same-shaped siblings.
-
-Sharding axes: the steady gather runs on the trainer world group with a global
-parameter/slot order, so every axis the trainer side can take -- TP, ETP, EP, PP, VPP,
-CP/SP (sequence-side, never touches parameter placement) and DP (replicas keep
-lockstep with empty deltas) -- is supported. The export side needs no changes: the
-bridge export already gathers TP/ETP shards and broadcasts across PP/EP holders,
-which is also what makes the seed and the probe observations model-complete on every
-rank. Adapters and quantized parameters are rejected up front (probe codes would not
-survive the PEFT/dequantize paths).
+A probe pass stamps fp64 position codes, runs one bridge export and fits contiguous segments
+from where the codes land; the mapping is per parameter, not per digit-normalised pattern.
+Adapters and quantized parameters are rejected (probe codes would not survive those paths).
 """
 from __future__ import annotations
 
@@ -30,14 +13,8 @@ import torch.distributed as dist
 from ..spec import ShardSpec
 from .base import DeltaTrainerBackend, TensorShards, TensorWeights
 
-# fp64 bit layout of one probe code: [exponent 0x001][param 11b][rank 9b][element 32b].
-# Everything except the exponent bits lives in the mantissa, so the code stays in the
-# ~1e-308 subnormal band no real weight (smallest bf16 denormal ~1e-38) can enter:
-# a simple range test identifies codes on the export side with zero false positives.
-# The rank field is the GLOBAL rank: PP stages, expert holders and DP replicas are all
-# told apart by it, which is what lets one probe pass serve every sharding axis. The
-# param field is a PER-RANK ordinal over that rank's own parameters (each rank decodes
-# only the codes its own rank stamped, so the numbering needs no global agreement).
+# fp64 probe code: [exponent 0x001][param 11b][rank 9b][element 32b], all in the mantissa so codes
+# stay in a subnormal band no real weight reaches; rank is GLOBAL, param a per-rank ordinal.
 _PROBE_EXPONENT = 0x001
 _PROBE_BASE = _PROBE_EXPONENT << 52
 _PROBE_RANK_SHIFT = 32
@@ -50,10 +27,8 @@ _PROBE_ELEMENT_LIMIT = 1 << _PROBE_RANK_SHIFT
 def _fit_segments(i: torch.Tensor, j: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Fit (starts, dsts, lens): maximal runs where BOTH i and j advance by one.
 
-    The export's block structure (reshape + slice + concat) makes the i->j relation
-    piecewise-translation, and the piece boundaries are exactly where a run breaks.
-    ``starts`` carries shard element indices (sorted i has gaps between segments, so
-    array positions would be wrong); ``lens`` is the run length in elements.
+    ``starts`` carries shard element indices (sorted i has gaps between segments, so array
+    positions would be wrong); ``lens`` is the run length in elements.
     """
     keep = torch.ones(i.numel(), dtype=torch.bool, device=i.device)
     keep[:-1] = (i[1:] == i[:-1] + 1) & (j[1:] == j[:-1] + 1)
@@ -72,18 +47,12 @@ class MegatronDeltaBackend(DeltaTrainerBackend):
     emits the same slot sequence with zero counts.
     """
 
-    #: Probe-fitted mapping, {param: {hf_key: (starts, dsts, lens)}} -- tensors stay
-    #: on the trainer device; each entry maps a run of this rank's shard elements to a
-    #: flat run of the HF tensor named by hf_key (the parameter's OWN tensors: the
-    #: codes stamped on it carry its identity, so same-shaped siblings never share).
+    #: Probe-fitted mapping {param: {hf_key: (starts, dsts, lens)}} on the trainer device;
+    #: per parameter -- same-shaped siblings never share.
     _delta_segments: dict = None
     _delta_hf_shapes: dict = None
-    #: Global tables aggregated from every rank's probe view (see _derive_delta_segments):
-    #: the steady emit order over ALL trainer parameters (PP/EP/DP ranks hold subsets),
-    #: the emit dtype each empty stand-in must carry, the global slot key order per
-    #: parameter (an EP expert's keys are the union over expert holders), the holder
-    #: set per parameter, and which parameters are fully replicated on every holder
-    #: (only the smallest holder rank contributes, so the value ships exactly once).
+    #: Global tables from every rank's probe view: emit order, stand-in dtype, slot key order,
+    #: holder sets, and replicated verdicts (only the smallest holder contributes).
     _delta_param_order: list = None
     _delta_param_meta: dict = None
     _delta_slot_keys: dict = None
@@ -127,10 +96,8 @@ class MegatronDeltaBackend(DeltaTrainerBackend):
     def get_per_tensor_param_shard(self) -> tuple[TensorShards, None]:
         from megatron.core import mpu
 
-        # The world group spans every sharding axis, so its rank 0 IS the global
-        # rank 0 the count-matrix gather converges on. A single-process trainer
-        # never initializes the default group; the None group keeps the unsharded
-        # local path (rank 0 consumes its own delta directly).
+        # World-group rank 0 is the global rank 0 the gather converges on; a single-process trainer
+        # has no default group, so None keeps the unsharded local path.
         world_group = dist.group.WORLD if dist.is_initialized() else None
         dp_rank = mpu.get_data_parallel_rank()
         global_rank = dist.get_rank() if dist.is_initialized() else 0
@@ -144,19 +111,16 @@ class MegatronDeltaBackend(DeltaTrainerBackend):
                 # Replicated parameters (dense params the trainer does not shard: MoE
                 # routers, layernorms) carry identical values on every holder.
                 if self._delta_replicated[name]:
-                    # Replicated parameters carry identical values on every holder, so
-                    # the smallest holder contributes -- a replicated param may live
-                    # on a PP subset (e.g. a MoE router on its stage only) that the
-                    # global rank 0 does not even hold.
+                    # The smallest holder contributes: a replicated param may live on a PP subset
+                    # the global rank 0 does not hold.
                     contributes = global_rank == self._delta_holders[name][0]
                 else:
                     # Sharded parameters contribute from the dp_rank-0 chain only:
                     # DP replicas of a shard are byte-identical.
                     contributes = param is not None and dp_rank == 0
                 if param is not None and contributes:
-                    # place=0 keeps the delta in shard-local coordinates: the probe
-                    # segments do the shard->HF translation in _hf_delta_entry, so the
-                    # generic DTensor placement machinery is bypassed on purpose.
+                    # place=0 keeps shard-local coordinates: the probe segments do the shard->HF
+                    # translation in _hf_delta_entry, bypassing the generic placement machinery.
                     spec = ShardSpec(
                         full_shape=tuple(param.data.shape), place=0,
                         gather_group=world_group, contributes=True)
@@ -166,8 +130,7 @@ class MegatronDeltaBackend(DeltaTrainerBackend):
                         # sparsity source (unchanged bf16 bits need no patch).
                         local = local.to(torch.bfloat16)
                 else:
-                    # Non-holder (PP/EP) or replica (DP / non-rank-0 of a replicated
-                    # pattern): an empty stand-in in the emit dtype keeps the
+                    # Non-holder or replica: an empty stand-in in the emit dtype keeps the
                     # count-matrix gather in lockstep and pins no snapshot memory.
                     dtype = getattr(torch, self._delta_param_meta[name])
                     local = torch.empty(0, dtype=dtype, device=self._delta_device)
@@ -188,20 +151,11 @@ class MegatronDeltaBackend(DeltaTrainerBackend):
     def _derive_delta_segments(self) -> None:
         """Probe pass, then aggregate the global tables the steady lockstep needs.
 
-        Probe: overwrite EVERY parameter this rank holds with fp64 codes carrying the
-        GLOBAL rank and a per-rank parameter ordinal, run one bridge export, decode
-        this rank's own landings into contiguous segments. The export gathers TP/ETP
-        shards and broadcasts across PP/EP holders, so every rank's export already
-        carries the whole model -- the observations are model-complete without any
-        extra collective.
-
-        Aggregation: PP/EP ranks hold disjoint parameter subsets and EP holders map
-        into disjoint expert keys, but the steady gather aligns on a count matrix
-        that every rank must fill identically. The global parameter order, the emit
-        dtype of each empty stand-in, the per-parameter slot key order and the
-        replicated-parameter verdict are therefore all-gathered from the ranks' own
-        probe views and merged deterministically -- still an observation of the
-        export, not a hand-written second source of truth.
+        Probe: overwrite every held parameter with fp64 codes (global rank + per-rank ordinal),
+        run one bridge export, decode this rank's landings into segments; the export is
+        model-complete. Aggregation: parameter order, stand-in dtypes, slot key order and
+        replicated verdicts are all-gathered and merged deterministically so every rank fills
+        the count matrix identically.
         """
         models = self.strategy.unwrap_model(self.model)
         global_rank = dist.get_rank() if dist.is_initialized() else 0
@@ -229,10 +183,8 @@ class MegatronDeltaBackend(DeltaTrainerBackend):
                 f'per rank, this rank holds {len(entries)}')
 
         backups: list[tuple[torch.Tensor, torch.Tensor]] = []
-        # The export reads parameters across TP/ETP/PP/EP groups (all-reduce src
-        # selection, gathers, broadcasts), so the overwrite -- and the restore in
-        # the finally below -- must be synchronized over the whole trainer world,
-        # not just this rank's TP group.
+        # The export reads across TP/ETP/PP/EP groups, so the overwrite and the restore in the
+        # finally below must be synchronized over the whole trainer world.
         if world > 1:
             dist.barrier(group=world_group)
         for param_id, (_key, param) in enumerate(entries):
@@ -293,11 +245,8 @@ class MegatronDeltaBackend(DeltaTrainerBackend):
                 starts, dsts, lens = _fit_segments(i_t[order], j_t[order])
                 table[hf_key] = (starts, dsts, lens)
             if not table:
-                # This rank's export is model-complete (the bridge gathers/broadcasts
-                # across TP/ETP/PP/EP): a held parameter observing zero landings means
-                # its shard never reached any HF tensor -- a genuine probe failure,
-                # not a sharding-axis artifact (ranks that hold none of the parameter
-                # never list it here in the first place).
+                # The export is model-complete: a held parameter with zero landings is a genuine
+                # probe failure, not a sharding-axis artifact.
                 raise RuntimeError(
                     f'megatron delta probe found no export mapping for parameter {key!r}; '
                     'the bridge export did not carry this rank\'s shard into any HF tensor')
@@ -335,11 +284,8 @@ class MegatronDeltaBackend(DeltaTrainerBackend):
                 for dim in hf_shapes[hf_key]:
                     numel *= dim
                 total += numel
-            # max(covered) == total: some rank maps the WHOLE parameter -> the values
-            # are replicated on every holder and only the smallest holder contributes.
-            # The strict equality keeps the verdict conservative: a false "sharded"
-            # merely duplicates contributions (harmless), a false "replicated"
-            # would drop them (corrupting).
+            # max(covered)==total means replicated; strict equality is conservative: a false
+            # "sharded" only duplicates contributions, a false "replicated" would drop them.
             self._delta_replicated[name] = bool(total) and (
                 max(v['covered'].get(name, 0) for v in views) == total)
 
@@ -356,10 +302,8 @@ class MegatronDeltaBackend(DeltaTrainerBackend):
         slots: list[tuple[str, tuple]] = []
         idx_parts: list[torch.Tensor] = []
         val_parts: list[torch.Tensor] = []
-        # The GLOBAL key order (identical on every rank -- holders, non-holders and
-        # replicas alike), with every slot always present: that is what keeps the
-        # count-matrix gather aligned when PP/EP split the parameter set and when a
-        # rank's own delta happens to fall entirely outside its segments.
+        # Global key order with every slot always present keeps the count-matrix gather aligned
+        # across PP/EP splits and empty deltas.
         for hf_key in slot_keys:
             shape = self._delta_hf_shapes[hf_key]
             slots.append((hf_key, shape))
@@ -371,9 +315,8 @@ class MegatronDeltaBackend(DeltaTrainerBackend):
             starts, dsts, lens = seg
             pos = torch.searchsorted(starts, lidx, right=True) - 1
             p = pos.clamp(min=0)
-            # searchsorted guarantees lidx >= starts[pos] for pos >= 0, so the lower
-            # bound is the pos >= 0 test itself; pos < 0 marks a shard element no
-            # segment covers (e.g. a padded-vocab row trimmed out of the export).
+            # pos < 0 marks a shard element no segment covers (e.g. a padded-vocab row trimmed
+            # out of the export); the lower bound is the pos >= 0 test itself.
             within = (pos >= 0) & (lidx < starts[p] + lens[p])
             if not int(within.sum()):
                 idx_parts.append(empty_i)

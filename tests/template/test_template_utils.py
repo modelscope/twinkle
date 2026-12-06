@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Unit tests for the pure helpers in twinkle.template.utils."""
 from types import SimpleNamespace
 
 import pytest
@@ -127,10 +126,8 @@ class TestTransferToStandardMessage:
 
 
 class TestConstructTemplateSpecPath:
-    # 8314e88d: construct_template validates template_cls as a Template instance,
-    # subclass or registered name BEFORE the template_spec dispatch; the spec factory
-    # path therefore applies to Template subclasses, and unregistered bare names raise
-    # the 'not registered in this worker' ValueError.
+    # construct_template validates template_cls before the template_spec dispatch; unregistered
+    # bare names raise the 'not registered in this worker' ValueError.
 
     def test_extra_kwargs_with_spec_are_rejected(self):
 
@@ -224,9 +221,8 @@ class TestTokenizeByPlaceHolderLabels:
             _FakeTokenizer(), _placeholder_encode_func, trajectory)
         assert full_ids == [0] + _char_ids('AB') + [1] + [0] + _char_ids('XY') + [1] \
             + [0] + _char_ids('CD') + [1] + [0] + _char_ids('EF') + [1]
-        # Scaffolding before 'XY' (5 tokens), between 'XY' and 'EF' (6 tokens) stays
-        # masked; the tail marker after 'EF' is recovered by the trailing-assistant
-        # fixup so the final assistant turn trains to the very end.
+        # Scaffolding stays masked; the trailing-assistant fixup recovers the tail marker
+        # after 'EF' so the final assistant turn trains to the very end.
         expected = [-100] * 5 + _char_ids('XY') + [-100] * 6 + _char_ids('EF') + [1]
         assert labels == expected
 
@@ -252,9 +248,8 @@ class TestTokenizeByPlaceHolderLabels:
 
 
 def _round_encode_func(trajectory, add_generation_prompt=False, **kwargs):
-    # ChatML-style: an assistant message renders as <assistant-prefix> content <tail>,
-    # and the generation prompt emits the same <assistant-prefix> -- so the prefix
-    # tokens are shared between both encodings, which is what TokenizeByRound relies on.
+    # ChatML-style: assistant turns and the generation prompt share the same prefix tokens,
+    # which is what TokenizeByRound relies on.
     ids = []
     for message in trajectory['messages']:
         if message['role'] == 'assistant':

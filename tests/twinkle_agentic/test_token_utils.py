@@ -1,23 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Unit tests for :func:`twinkle_agentic.utils.token_utils.extend_with_bridge`.
-
-These tests target the pure, ``self``-free bridge-stitching function directly
-(rather than through ``MultiTurnRollout``). They exercise:
-
-    - normal bridge append: tool messages + next generation prompt are
-      appended as ``-100`` bridge tokens, history is preserved verbatim, and
-      ``messages`` is updated to ``messages_before + tool_messages``.
-    - RuntimeError when the template's ``s_after`` rendering is NOT a
-      prefix-extension of ``s_before`` (non-monotonic template).
-    - RuntimeError when the computed bridge text is empty (template adds no
-      tokens for the tool turn).
-    - RuntimeError when ``labels`` length != ``input_ids`` length in the pif.
-
-The fakes mirror the char-level FakeTokenizer / FakeTemplate infrastructure in
-``test_multi_turn_rollout.py``: ``decode(encode(s)) == s`` for any mix of raw
-chars and registered specials, and ``_invoke_post_pipeline`` replays the
-label-roll / attention-mask semantics the real Template applies.
-"""
 from __future__ import annotations
 
 from typing import Any
@@ -30,15 +11,10 @@ from twinkle_agentic.rollout.ledger import TurnLedger
 from twinkle_agentic.utils.token_utils import append_ids, extend_with_bridge
 
 
-# =============================================================================
 # Fakes (mirrors test_multi_turn_rollout.py)
-# =============================================================================
 class FakeTokenizer:
-    """Char-level tokenizer with atomic special tokens.
-
-    Guarantees ``decode(encode(s)) == s`` for any mix of raw chars and
-    registered specials, which keeps the template-space bridge diff exact.
-    """
+    """Char-level tokenizer with atomic special tokens; ``decode(encode(s)) == s`` keeps
+    the template-space bridge diff exact."""
     SPECIALS = ('<|im_start|>', '<|im_end|>')
 
     def __init__(self) -> None:
@@ -97,13 +73,8 @@ class FakeTokenizer:
 
 
 class NonMonotonicTokenizer(FakeTokenizer):
-    """Renders a length-prefix that changes with message count.
-
-    Because the leading ``[<count>]`` marker differs between ``messages_before``
-    and ``messages_after``, ``s_after`` is NOT a prefix-extension of
-    ``s_before`` — this is the non-monotonic template case that
-    ``extend_with_bridge`` must reject.
-    """
+    """Renders a message-count prefix, so ``s_after`` is not a prefix-extension of ``s_before``
+    (the non-monotonic template case ``extend_with_bridge`` must reject)."""
 
     def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=False, **_):
         s = f'[{len(messages)}]'
@@ -114,11 +85,7 @@ class NonMonotonicTokenizer(FakeTokenizer):
 
 
 class EmptyBridgeTokenizer(FakeTokenizer):
-    """Always renders the same constant string regardless of messages.
-
-    ``s_after == s_before`` ⇒ the computed bridge text is empty, which
-    ``extend_with_bridge`` must reject.
-    """
+    """Constant rendering: ``s_after == s_before`` gives an empty bridge, which must be rejected."""
 
     def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=False, **_):
         s = 'CONSTANT'
@@ -132,8 +99,7 @@ class FakeTemplate:
     model_id = 'qwen-fake'
     truncation_strategy = 'right'
     enable_thinking = False
-    # 8314e88d/ef063fc2: Template.render_delta gates the enable_thinking kwarg on this flag
-    # (Template class default False, base.py). Mirror it so the borrowed render_delta works.
+    # render_delta gates the enable_thinking kwarg on this flag; mirror it so the borrowed one works.
     _explicit_enable_thinking = False
     render_delta = Template.render_delta
     _collapse_system_messages = staticmethod(Template._collapse_system_messages)
@@ -154,7 +120,7 @@ class FakeTemplate:
         return self._invoke_post_pipeline([pif])[0]
 
     def encode_prompt(self, trajectory, *, backend='vllm', add_generation_prompt=True):
-        # 012aff34: ledger.open / token-only rollout encode via the public encode_prompt contract.
+        # ledger.open / token-only rollout encode via the public encode_prompt contract.
         return self.encode(trajectory, add_generation_prompt=add_generation_prompt)
 
     def finalize_appended_features(self, inputs: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -182,9 +148,7 @@ class FakeTemplate:
         return out
 
 
-# =============================================================================
 # Helpers
-# =============================================================================
 def _make_pif(template: FakeTemplate, messages: list[dict[str, Any]]) -> dict[str, Any]:
     """Build a post-pipeline pif for ``messages`` in inference mode."""
     return template.encode({'messages': list(messages)}, add_generation_prompt=True)
@@ -194,16 +158,10 @@ def _count_trainable(labels: list[int]) -> int:
     return sum(1 for label in labels if label != -100)
 
 
-# =============================================================================
 # Tests
-# =============================================================================
 def test_normal_bridge_append():
-    """Tool messages + generation prompt are appended as -100 bridge tokens.
-
-    The pre-existing history is preserved verbatim (prefix of the new
-    ``input_ids``), the appended positions are all masked (-100), and
-    ``messages`` is updated to ``messages_before + tool_messages``.
-    """
+    """Tool messages + generation prompt append as -100 bridge tokens; history stays a verbatim
+    prefix and ``messages`` becomes ``messages_before + tool_messages``."""
     tokenizer = FakeTokenizer()
     template = FakeTemplate(tokenizer)
 

@@ -47,11 +47,8 @@ class CompletionRewardMetric(Metric):
 
     @staticmethod
     def _scored(statistic_list: List[float]) -> List[float]:
-        # A reward channel can carry the no-signal NaN sentinel (a scoring that reached no verdict,
-        # e.g. the math_verify hard timeout in twinkle.reward.gsm8k). Such rows carry no reward: they
-        # are excluded from the statistics and reported, never averaged in as 0 -- the same contract
-        # as MathVerifyAccuracyReward.metric_payload. Without the filter, statistics.stdev CRASHES on
-        # NaN (its exact-fraction sum falls back to a float, then stdev reads .numerator on it).
+        # Reward channels may carry a no-signal NaN sentinel; such rows are excluded and reported,
+        # never averaged in as 0 (statistics.stdev would crash on NaN).
         return [value for value in statistic_list if value == value]
 
     @staticmethod

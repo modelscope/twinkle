@@ -1,10 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""The check kinds this package adds beyond the file_* / answer_* basics.
-
-Each kind gets its validation tested as well as its verdict: a malformed task
-should fail at build time, next to whoever wrote it, rather than at grading time
-where the failure reads as a hard task.
-"""
 import json
 import sqlite3
 from pathlib import Path
@@ -43,8 +37,7 @@ def test_answer_one_of_passes_on_any_listed_choice():
 
 
 def test_answer_one_of_is_case_sensitive_like_the_other_answer_kinds():
-    # _norm strips and does not casefold, and answer_contains / answer_equals
-    # behave the same way. A task that wants case-insensitivity has to list the
+    # _norm strips but does not casefold; a task wanting case-insensitivity must list the
     # spellings it accepts rather than have the verifier guess.
     check = Check(kind='answer_one_of', value=['yes', 'no'])
     assert outcome(check, final_answer='NO').passed is False
@@ -310,9 +303,8 @@ def test_web_receipt_accepts_a_url_that_fetch_page_served():
 
 
 def test_web_receipt_fails_on_a_value_that_is_not_a_url_list():
-    # Reported as a failed check with a usable message rather than raised: the
-    # task was already built, and crashing the grading run over one bad check
-    # would take the other checks down with it.
+    # A bad value is reported as a failed check, not raised: crashing the grading run over
+    # one bad check would take the other checks down with it.
     result = outcome(Check(kind='web_receipt', value=42), receipts=())
     assert result.passed is False
     assert 'cited url' in result.detail

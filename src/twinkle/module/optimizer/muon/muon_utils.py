@@ -8,11 +8,8 @@ from twinkle.utils import get_logger
 
 logger = get_logger()
 
-# Parameters that stay on AdamW even though they are 2-D. Orthogonalisation itself would be well defined
-# on them, but Muon's `sqrt(max(rows, cols))` step scaling is calibrated for a hidden-by-hidden matrix, and
-# with a vocabulary as one dimension it inflates the step several-fold. Their gradients are also sparse
-# per step -- only the tokens in the batch -- while the iteration normalises by the whole matrix's norm, so
-# the step a token receives would depend on how many other tokens the batch happened to touch.
+# Parameters that stay on AdamW despite being 2-D: Muon's sqrt(max(rows, cols)) scaling is calibrated
+# for hidden-by-hidden matrices, and embedding gradients are sparse per step (batch-token dependent).
 DEFAULT_EXCLUDE_KEYS = ('embed_tokens', 'lm_head')
 # Q and K projections, the only ones QK-Clip scales. Covers the `*_proj` naming used by the Qwen/Llama
 # families and the `wq`/`wk` naming used by others.
@@ -76,12 +73,10 @@ def create_muon_param_groups(param_groups: List[Dict[str, Any]],
                               model: Optional[nn.Module] = None) -> List[Dict[str, Any]]:
     """Split the given param groups by how :class:`MuonClip` should treat each parameter.
 
-    Each incoming group can yield up to three: the Q/K weights (`apply_muon=True, is_qk=True`), the other
-    matrices (`apply_muon=True`), and everything Muon does not apply to (`apply_muon=False`) -- every
-    non-2D parameter (vectors, conv kernels: Muon orthogonalizes matrices only, the same test the step
-    applies), parameters inside an ``nn.Embedding``, plus whatever `config.exclude_keys` matches. Splitting rather
-    than rebuilding keeps each group's own `lr` and `weight_decay`, which a caller may have set per group
-    and which a flat regrouping would drop.
+    Each incoming group can yield up to three: Q/K weights (`apply_muon=True, is_qk=True`), other
+    matrices (`apply_muon=True`), and everything else (`apply_muon=False`: non-2D params,
+    ``nn.Embedding`` contents, `config.exclude_keys` matches). Splitting rather than rebuilding
+    keeps each group's own `lr` and `weight_decay`.
 
     Args:
         param_groups: The param groups built by the caller, each with `params` and `param_names`.

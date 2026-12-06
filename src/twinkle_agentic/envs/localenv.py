@@ -1,25 +1,9 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""LocalEnv: the training host as an environment.
+"""LocalEnv: the training host as an environment (subprocess with a capped address space, no microVM).
 
-Same interface as the remote sandboxes -- :meth:`step` for the model's tool
-calls, :meth:`run_script` for a verifier's script -- so a task does not have to
-know which kind of environment it is being graded in. What differs is the
-isolation: a subprocess in a new session with a capped address space, not a
-microVM.
-
-That makes it the right environment for a check that is a few asserts over pure
-computation. A microVM round trip costs hundreds of milliseconds and a
-difficulty pass makes one call per candidate per rollout, so the same
-verification that takes minutes here takes hours there, for a script that cannot
-tell the difference.
-
-It makes it the wrong environment for running code against anything you would
-mind that code reading or reaching: there is no filesystem or network isolation,
-and the path checks below stop a mistake, not an attempt. Untrusted code belongs
-in :class:`~twinkle_agentic.envs.agentenv.AgentEnv` or another sandbox.
-
-Every episode gets its own directory under ``root`` as the working directory of all its calls;
-closing the episode removes it, and kills whatever it still had running.
+There is no filesystem or network isolation; untrusted code belongs in
+:class:`~twinkle_agentic.envs.agentenv.AgentEnv` or another sandbox. Each episode gets its own
+directory under ``root``; closing it removes the directory and kills its processes.
 """
 import os
 import resource
@@ -92,9 +76,7 @@ class LocalEnv(Env):
         self._memory_limit_gb = memory_limit_gb
         self._envs = dict(envs or {})
 
-    # ------------------------------------------------------------------
-    # Session hooks
-    # ------------------------------------------------------------------
+    # --- Session hooks ---
 
     def _open(self, trajectory) -> Tuple[_LocalSession, StepResult]:
         workspace = tempfile.mkdtemp(prefix='ep_', dir=self._root)
@@ -114,9 +96,8 @@ class LocalEnv(Env):
     def _run_script(self, state: _LocalSession, source: str, interpreter: str = 'python',
                     timeout: Optional[float] = None, cap_memory: bool = True) -> Tuple[int, str]:
         timeout = self._command_timeout if timeout is None else timeout
-        # The script file is never written into the workspace. A workspace gets read back -- by a
-        # snapshot, or by a check that lists the directory -- and a stray _script.py in there reads
-        # as something the episode created.
+        # Keep the script file out of the workspace: snapshots and directory-listing checks would
+        # read a stray _script.py as something the episode created.
         holder = tempfile.mkdtemp(prefix='twinkle_local_')
         try:
             if interpreter == 'python':
@@ -125,11 +106,8 @@ class LocalEnv(Env):
                     f.write(source + '\n')
                 argv = [sys.executable, path]
             elif interpreter in ('shell', 'bash'):
-                # Not a login shell: sourcing the host's profile prepends whatever
-                # banner it prints to the output of every command, and a check
-                # comparing that output against an expected string then fails on
-                # the banner. PATH and the rest are inherited from the trainer,
-                # which is already in the right environment.
+                # Not a login shell: a profile banner would pollute every command's output; PATH
+                # and the rest are inherited from the trainer.
                 argv = ['/bin/bash', '-c', source]
             else:
                 return 1, f'unsupported interpreter {interpreter!r}; use python or shell'
@@ -159,9 +137,7 @@ class LocalEnv(Env):
     def tools(self) -> List[ToolInfo]:
         return list(DEFAULT_TOOLS)
 
-    # ------------------------------------------------------------------
-    # Tools
-    # ------------------------------------------------------------------
+    # --- Tools ---
 
     def run_command(self, state: _LocalSession, arguments: Dict[str, Any]) -> str:
         """Run a shell command in the episode; public so custom tool handlers can reuse it."""
@@ -187,20 +163,14 @@ class LocalEnv(Env):
         with open(self._resolve(state, arguments['path']), encoding='utf-8', errors='replace') as f:
             return truncate_observation(f.read())
 
-    # ------------------------------------------------------------------
-    # Helpers
-    # ------------------------------------------------------------------
+    # --- Helpers ---
 
     @staticmethod
     def _resolve(state: _LocalSession, path: str) -> str:
-        """Resolve a tool-supplied path inside the episode's workspace.
+        """Resolve a tool-supplied path inside the episode's workspace (absolute paths are workspace-rooted).
 
-        The workspace is the root, so an absolute path means absolute *in here*
-        -- the tool schema is shared with the sandboxed envs, where it genuinely
-        is the filesystem root. An escape raises: with no isolation underneath, a
-        relative path with enough ``..`` in it would otherwise be writing to the
-        training host. This bounds a mistake; it is not a security boundary,
-        since ``run_command`` reaches the same filesystem directly.
+        An escape raises; this bounds a mistake, not a security boundary -- ``run_command``
+        reaches the same filesystem directly.
         """
         root = os.path.realpath(state.workspace)
         target = os.path.realpath(os.path.join(root, str(path).lstrip('/')))

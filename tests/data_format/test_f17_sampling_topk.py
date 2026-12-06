@@ -1,12 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""F17 row P09: topk_head / sampled_token_logprobs keep ragged sampler widths (G57 probe contract).
-
-Kills: P09 -- padding / truncating the ragged k+1 rows, or picking the wrong scalar, breaks the
-score-centering alignment. Reverse: pad every row to a uniform width and the width-preservation
-assertions go red.
-Oracle: hand-built candidate lists; expected ids / scalars looked up by hand (G57 VERDICT probe
-table: uniform k8/k9, ragged 8/9, scalar-only, missing-token raise, length-mismatch raise).
-"""
 import pytest
 
 from twinkle.data_format.sampling import sampled_token_logprobs, topk_head

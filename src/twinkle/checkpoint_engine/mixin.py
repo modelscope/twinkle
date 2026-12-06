@@ -26,11 +26,11 @@ class CheckpointEngineMixin:
 
     @remote_function(dispatch='all', collect='first', lazy_collect=True)
     def checkpoint_transfer_capabilities(self) -> dict:
-        """Domain facts only: the device this role runs on, and whether it supports direct
-        in-process weight streaming. Where the answer EXECUTES is infra's channel -- with
-        lazy collect the call answers with the plain dict only when it ran in the caller's
-        process, and with a pending handle otherwise; the manager reads that shape for the
-        co-execution gate, so no process or actor identity ever enters the declaration.
+        """Domain facts only: this role's device and whether it supports direct in-process streaming.
+
+        Where the answer executes is infra's channel: with lazy collect a local call answers with
+        the plain dict, a remote one with a pending handle; the manager reads that shape for the
+        co-execution gate.
         """
         return {'direct_stream': True, 'device_type': Platform.get_platform().__name__}
 
@@ -38,9 +38,7 @@ class CheckpointEngineMixin:
         if not isinstance(channel, str) or not channel:
             raise ValueError(f'checkpoint channel must be a non-empty string, got {channel!r}.')
         # xccl is a first-class backend here, not just the XPU platform default: _get_or_create
-        # below has an xccl branch, so refusing it in the explicit selector made the documented
-        # `activate_checkpoint_engine(backend='xccl')` path a 422 while the platform-default
-        # route reached the same engine.
+        # below has an xccl branch, so the explicit selector must accept it too.
         if backend not in {'ipc', 'nccl', 'hccl', 'xccl'}:
             raise ValueError(f'checkpoint backend must be ipc/nccl/hccl/xccl, got {backend!r}.')
         self._checkpoint_engine_backend = backend
@@ -73,9 +71,8 @@ class CheckpointEngineMixin:
     def _resolve_bucket_size(self) -> int:
         """Transport bucket bytes; ``TWINKLE_CHECKPOINT_BUCKET_MB`` overrides the class default.
 
-        The NCCL/HCCL/XCCL engines assert a single weight fits one bucket, so a model whose largest
-        tensor exceeds the 3 GB default (e.g. a 9B fp32 embedding ≈ 4 GB) needs a larger bucket. The
-        assertion tells the user to increase bucket_size; this env knob is how they do so.
+        The NCCL/HCCL/XCCL engines require a single weight to fit one bucket; use the env knob
+        when the largest tensor exceeds the default.
         """
         env = os.environ.get('TWINKLE_CHECKPOINT_BUCKET_MB')
         if env:
@@ -101,12 +98,8 @@ class CheckpointEngineMixin:
         if engine is None:
             bucket_size = self._resolve_bucket_size()
             if backend == 'ipc':
-                # Colocated: the sampler is on this GPU, so weights are mapped, not broadcast. NCCL
-                # is not an option here -- it refuses two ranks on one device. The channel reaches
-                # the engine so the endpoint separates colocate managers sharing a GPU pair; the
-                # bucket only passes when the class default was overridden or the env knob is set,
-                # because the IPC default (512 MB) is deliberately smaller than this mixin's
-                # NCCL-tuned 3 GB.
+                # Colocated: weights are mapped, not broadcast (NCCL refuses two ranks per device).
+                # Pass the bucket only when overridden: the IPC default (512 MB) is deliberately smaller.
                 from twinkle.checkpoint_engine import IPCCheckpointEngine
                 overridden = (type(self)._bucket_size != CheckpointEngineMixin._bucket_size
                               or bool(os.environ.get('TWINKLE_CHECKPOINT_BUCKET_MB')))
@@ -215,10 +208,8 @@ class CheckpointEngineMixin:
     def _get_local_ema_source_state(self):
         """Return {name: tensor} this rank's POLICY blends into the reference on the in-process EMA path.
 
-        The names must be the bare reference's. The default is the raw local state, which holds
-        for a plain policy; a policy that spells its tensors differently from a bare model (a PEFT
-        model: ``base_model.model.`` prefix, adapter tensors) overrides this and yields the merged
-        state instead, so blending cannot KeyError on the reference's first weight.
+        Names must be the bare reference's; a policy that spells its tensors differently (e.g. a
+        PEFT model with prefixes and adapter tensors) overrides this to yield the merged state.
         """
         return self._get_local_state_dict()
 
@@ -285,10 +276,8 @@ class CheckpointEngineMixin:
     def _fingerprint_published(pairs, tag: str = ''):
         """Record each weight's exact fingerprint as it enters the transport, if the probe is on.
 
-        Wrapping the stream here rather than inside an engine is what makes one record cover every
-        transport: NCCL, IPC, HCCL and XPU engines all consume the generator this returns, so the
-        published side of a reconciliation is instrumented once. Laziness is preserved -- the engine
-        still pulls one tensor at a time and peak memory stays at one bucket.
+        Wrapping the stream here instruments every transport once; laziness is preserved, so the
+        engine still pulls one tensor at a time and peak memory stays at one bucket.
         """
         from twinkle.checkpoint_engine.weight_keys import record_weight_fingerprint
         for seq, (name, tensor) in enumerate(pairs):
@@ -319,9 +308,8 @@ class CheckpointEngineMixin:
         weight_generator = self._fingerprint_published(
             weight_generator, tag=f'{type(engine).__name__}.rank{engine.rank}')
 
-        # In local (paired EMA) mode every rank is a sender in its own 2-rank group.
-        # In broadcast mode only engine rank 0 actually sends; others consume silently
-        # (they still must iterate the generator for TP allgather collectives to complete).
+        # Local (paired EMA): every rank sends in its own 2-rank group. Broadcast: only rank 0
+        # sends; others must still iterate the generator for TP allgather collectives to complete.
         is_sender = local or (engine.rank is not None and engine.rank == 0)
 
         if not is_sender:
@@ -329,9 +317,8 @@ class CheckpointEngineMixin:
                 pass
             return
 
-        # Run async send_weights in a dedicated event loop thread.
-        # We cannot use the Ray worker's event loop because it may already
-        # be occupied, and send_weights uses run_in_executor internally.
+        # Dedicated event loop thread: the Ray worker's loop may already be occupied,
+        # and send_weights uses run_in_executor internally.
         async def _send():
             await engine.send_weights(weight_generator)
 
@@ -359,11 +346,9 @@ class CheckpointEngineMixin:
     def blend_ema(target, tensor, alpha: float) -> None:
         """Blend ``tensor`` into the live parameter ``target``: ``target = a*target + (1-a)*tensor``.
 
-        A DTensor target keeps its placements: a full tensor (the paired-EMA stream) is wrapped
-        Replicate on the target's mesh and redistributed to the target's own placements, so the
-        slice geometry comes from the parameter itself; a source sharded like the target (the
-        in-process EMA) is used as is. The tensor is staged onto the target's device first: it
-        rode the transport the pair negotiated, which may be another device.
+        A DTensor target keeps its placements: a full tensor is wrapped Replicate on the target's
+        mesh and redistributed to the target's placements; a source sharded like the target is used
+        as is. The tensor is staged onto the target's device first.
         """
         if hasattr(target, 'to_local'):  # DTensor
             if hasattr(tensor, 'to_local'):
@@ -394,10 +379,9 @@ class CheckpointEngineMixin:
     def receive_weights_ema(self, alpha: float, **kwargs):
         """Receive policy weights via checkpoint-engine and apply EMA to local params.
 
-        Streaming: processes one bucket at a time, so peak memory is one bucket
-        (not the full model).  Each received (name, tensor) is matched to the entries of
-        ``_get_local_state_dict`` -- the receiver's LIVE local parameters -- by name and blended
-        in place, so the update reaches the model; a mismatch raises KeyError immediately.
+        Streams one bucket at a time (peak memory is one bucket); each received (name, tensor) is
+        matched by name to the live entries of ``_get_local_state_dict`` and blended in place;
+        a mismatch raises KeyError immediately.
         """
         engine = self._get_or_create_checkpoint_engine()
         local_state = self._get_local_state_dict()

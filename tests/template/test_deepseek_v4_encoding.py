@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Unit tests for the pure helpers in twinkle.template.deepseek_v4_encoding."""
 import json
 
 import pytest
@@ -280,9 +279,8 @@ class TestMergeToolMessages:
         assert merged[1]['content'] == 'b'
 
     def test_user_content_blocks_are_preserved_not_replaced(self):
-        # A user already carrying content_blocks (a multimodal row, or this merge's
-        # own output) keeps its blocks verbatim instead of losing them to a
-        # synthesized text-only block.
+        # A user already carrying content_blocks keeps its blocks verbatim instead of
+        # losing them to a synthesized text-only block.
         messages = [{'role': 'user', 'content': 'q', 'content_blocks': [
             {'type': 'text', 'text': 'q'},
             {'type': 'tool_result', 'tool_use_id': 't1', 'content': 'r'},

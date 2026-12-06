@@ -1,10 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""
-Unified Gateway Server.
-
-A single Ray Serve deployment that serves both Tinker (/tinker/*) and
-Twinkle (/twinkle/*) management and proxy endpoints.
-"""
 from __future__ import annotations
 
 import asyncio
@@ -31,10 +25,8 @@ class GatewayServer(LazyCleanupMixin):
                  server_config: Any = None,
                  http_options: dict[str, Any] | None = None,
                  **kwargs) -> None:
-        # ``server_config`` may be a typed ServerStateArgs (from the launcher), a
-        # raw dict (direct callers), or None. Normalize to the keyword args
-        # ``get_server_state`` expects, dropping unset (None) values so they fall
-        # back to ServerState's own defaults.
+        # server_config may be ServerStateArgs, a raw dict, or None; normalize to
+        # get_server_state kwargs, dropping None so ServerState defaults apply.
         state_kwargs = self._normalize_server_state_args(server_config)
         self.state = get_server_state(**state_kwargs)
         self.route_prefix = kwargs.get('route_prefix', '/api/v1')
@@ -84,12 +76,8 @@ class GatewayServer(LazyCleanupMixin):
 
     @staticmethod
     def _normalize_server_state_args(server_config: Any) -> dict[str, Any]:
-        """Normalize the gateway ``server_config`` into ``get_server_state`` kwargs.
-
-        Accepts a typed ``ServerStateArgs`` (Pydantic), a raw dict, or ``None``.
-        Unset (``None``) values are dropped so ``ServerState`` applies its own
-        defaults rather than receiving an explicit ``None``.
-        """
+        """Normalize server_config (ServerStateArgs, dict, or None) to
+        ``get_server_state`` kwargs, dropping None so ServerState defaults apply."""
         if server_config is None:
             return {}
         if hasattr(server_config, 'model_dump'):
@@ -132,26 +120,18 @@ def build_gateway_app(deploy_options: dict[str, Any],
                       server_config: Any = None,
                       http_options: dict[str, Any] | None = None,
                       **kwargs):
-    """Build and configure the unified gateway server application.
-
-    Serves Tinker endpoints at /* and Twinkle endpoints at /twinkle/*.
+    """Build and bind the unified gateway Ray Serve deployment.
 
     Args:
-        deploy_options: Ray Serve deployment configuration
-        supported_models: List of supported base models for tinker validation
-        server_config: Server configuration options
-        http_options: HTTP server options (host, port) for internal proxy routing
-        **kwargs: Additional keyword arguments (route_prefix, etc.)
-
-    Returns:
-        Configured Ray Serve deployment bound with options
+        deploy_options: Ray Serve deployment options.
+        supported_models: Base models for tinker validation.
+        server_config: ServerState configuration options.
+        http_options: HTTP options (host, port) for internal proxy routing.
+        **kwargs: route_prefix, api_key, owned_by, etc.
     """
 
-    # Build the FastAPI app + middleware stack + routes via the shared scaffold,
-    # then bind the Ray Serve deployment. The Gateway passes its ``proxy.close()``
-    # teardown via ``on_shutdown`` and sets ``attach_cleanup_middleware=True``
-    # because it has no per-handler request hook, so the lazy-cleanup middleware
-    # must cover every route (and stays innermost).
+    # Shared scaffold builds the app; the Gateway has no per-handler request hook,
+    # so the lazy-cleanup middleware (innermost) must cover every route.
     def register_routes(app: FastAPI, get_self: Any) -> None:
         _register_gateway_tinker_routes(app, get_self)
         _register_gateway_twinkle_routes(app, get_self)

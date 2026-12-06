@@ -143,11 +143,8 @@ class SafetensorLazyLoader:
     def partition_keyspace(self, world_size: int):
         """Split the keyspace into ``world_size`` disjoint key lists for data-parallel streaming.
 
-        Keys are grouped by module path (the key minus its trailing ``.weight``/``.bias``/... segment)
-        and whole groups are dealt round-robin, so every tensor of one module lands on the same worker:
-        a per-module transform (a LoRA merge folds a module's weight and bias together) then never needs
-        a tensor held by another worker. The parts are pairwise disjoint and their union is the full
-        keyspace; ``world_size <= 1`` returns the whole keyspace as a single part.
+        Keys are grouped by module path and dealt round-robin whole, so every tensor of one
+        module lands on the same worker; ``world_size <= 1`` returns the whole keyspace as one part.
         """
         if world_size <= 1:
             return [self.keys()]
@@ -196,7 +193,7 @@ class StreamingSafetensorSaver:
             multipliers = {'B': 1, 'KB': 1000, 'MB': 1000**2, 'GB': 1000**3}
             max_shard_size = int(float(match.group(1)) * multipliers[match.group(2)])
         elif isinstance(max_shard_size, int):
-            # Preserve the historical API: integer values are expressed in GB.
+            # Integer max_shard_size values are expressed in GB.
             max_shard_size *= 1000**3
         else:
             raise TypeError('max_shard_size must be a byte count or a size string such as "5GB".')
@@ -206,10 +203,8 @@ class StreamingSafetensorSaver:
         self.total_size = 0
         self.shard_index = 1
         self.weight_map = {}
-        # Multi-writer mode: an explicit (rank, world_size) makes every rank write its OWN shards under
-        # rank-tagged names, and finalize() returns a manifest for the driver to assemble into one global
-        # index (see assemble_sharded_index). It is decoupled from the env-based is_master/is_last_rank,
-        # which every Ray worker would read as True (no torchrun env), so it cannot pick a single writer.
+        # Multi-writer mode: explicit (rank, world_size) makes every rank write rank-tagged shards;
+        # env-based is_master/is_last_rank cannot pick a single writer under Ray.
         self.rank = rank
         self.world_size = world_size
         self.multi_writer = rank is not None and world_size > 1 and not is_peft_format
@@ -308,11 +303,9 @@ class StreamingSafetensorSaver:
     def _finalize_multi_writer(self):
         """Rename this rank's shards to their local totals and return a manifest for the driver.
 
-        Each rank only sees its own shards, so it cannot write the index (the global shard count and the
-        key->file map span every rank). The driver collects all manifests and calls
-        :meth:`assemble_sharded_index` to renumber them into one globally-contiguous layout. The returned
-        ``files`` are ordered by local shard index, and ``weight_map`` maps each key to its file in
-        ``files`` (both use the rank-tagged local name, the input the driver renumbers from).
+        A rank cannot write the global index; the driver collects all manifests and calls
+        :meth:`assemble_sharded_index`. ``files`` are ordered by local shard index; ``weight_map``
+        maps each key to its rank-tagged local file name.
         """
         local_total = self.shard_index - 1
         files = []
@@ -331,12 +324,9 @@ class StreamingSafetensorSaver:
     def assemble_sharded_index(save_dir, manifests):
         """Renumber every rank's shards into one global HF layout and write the single index.
 
-        ``manifests`` is the list returned by each rank's :meth:`_finalize_multi_writer`. Files are
-        concatenated in rank order, so the ``g``-th file across all ranks becomes global shard ``g``,
-        renamed to ``model-{g:05d}-of-{global_total:05d}.safetensors``; the merged weight_map is rewritten
-        to those new names. Stale ``model*.safetensors`` from a previous run are removed here -- the
-        whole-directory cleanup each rank deliberately skipped (a per-rank glob would also catch the other
-        ranks' in-flight shards).
+        ``manifests`` come from each rank's :meth:`_finalize_multi_writer`; files are concatenated
+        in rank order and renamed to ``model-{g:05d}-of-{global_total:05d}.safetensors``. Also
+        removes stale ``model*.safetensors`` -- the whole-directory cleanup each rank skipped.
         """
         manifests = sorted(manifests, key=lambda manifest: manifest['rank'])
         ordered = [name for manifest in manifests for name in manifest['files']]

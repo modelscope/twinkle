@@ -1,12 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Multi-process loopback harness for the HCCL delta-sync protocol (CPU: gloo + zmq, no NPU).
-
-Everything the children need lives here (spawned processes must import it). Real code under test:
-trainer ``DeltaHCCLCheckpointEngine`` (lazy communicator, zmq PUB, ``DeltaSyncMixin``) and receiver
-``connect_subscriber`` + ``build_delta_hccl_communicator`` + ``pump_hccl_delta_session`` +
-``decode_delta_wire``. Only ``PyHccl`` (-> gloo broadcast), ``torch.npu`` and the training engine
-are stand-ins.
-"""
+"""Multi-process loopback harness for the HCCL delta-sync protocol (CPU: gloo + zmq); spawned children import everything from here."""
 from __future__ import annotations
 
 import asyncio
@@ -41,9 +34,8 @@ def make_state(seed: int = 0, shapes=None) -> dict[str, torch.Tensor]:
 def build_rounds(init_state, change_counts: list[dict[str, int]], seed: int = 1):
     """Steady rounds from ``{name: n_changed}`` dicts.
 
-    Returns ``(rounds, expected)``: ``rounds[i] = {name: (idx int64 sorted, val bf16)}`` and
-    ``expected[0]`` = seed state, ``expected[i+1]`` = state after steady round i (independently
-    computed here, so it does not depend on trainer/receiver code).
+    Returns ``(rounds, expected)``: ``rounds[i] = {name: (idx int64 sorted, val bf16)}``,
+    ``expected[i+1]`` = state after round i, computed independently of trainer/receiver code.
     """
     g = torch.Generator().manual_seed(seed)
     cur = {n: t.clone() for n, t in init_state.items()}

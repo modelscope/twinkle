@@ -1,5 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Score centering for training-inference mismatch (arXiv:2609.20807)."""
+
 from typing import Optional
 
 import torch

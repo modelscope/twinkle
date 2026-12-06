@@ -1,23 +1,9 @@
 #!/usr/bin/env python
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Tests for SGLangSampler: sampling in local mode, and weight sync in Ray mode.
+"""SGLangSampler: sampling in local mode and weight sync in Ray mode; also runnable as a script.
 
-The sampling test is the one that pins down SGLangSampler's event loop arrangement -- the engine has
-to be built on the loop that drives it, and every sglang call has to stay on that loop. Anything that
-regresses there fails here rather than deadlocking in training.
-
-Usage:
-    # sampling only (1 GPU)
-    CUDA_VISIBLE_DEVICES=0 python tests/sampler/test_sglang_sampler.py --test sampling
-
-    # weight sync, 1 model GPU + 1 sampler GPU (2 GPUs)
-    CUDA_VISIBLE_DEVICES=0,1 python tests/sampler/test_sglang_sampler.py --test weight_sync
-
-    # both
-    CUDA_VISIBLE_DEVICES=0,1 python tests/sampler/test_sglang_sampler.py
-
-Environment:
-    TEST_MODEL_ID: Model to use (default: Qwen/Qwen2-0.5B-Instruct)
+The engine must be built on the loop that drives it, and every sglang call must stay on that loop.
+Env: TEST_MODEL_ID selects the model.
 """
 
 import argparse

@@ -383,9 +383,8 @@ class SpectralHybridTransformersModel(MultiLoraTransformersModel):
         self.multi_adapter.set_state_dict(adapter_name, adapter_state)
         self.fft_slots.set_fft_state_dict(adapter_name, adapter_state)
         if not resume_only_model:
-            # _restore_training_state loads this rank's RNG state (and falls back, with a warning, to
-            # a checkpoint written before RNG state became per rank); loading it again here repeated
-            # the read and raised on such a checkpoint instead of degrading.
+            # _restore_training_state already loads this rank's RNG state (with a warned fallback
+            # for pre-per-rank checkpoints); loading it again here would raise on those.
             trainer_state = self._restore_training_state(training_dir, adapter_name=adapter_name)
         result = {
             'cur_step': trainer_state['cur_step'],
@@ -398,9 +397,8 @@ class SpectralHybridTransformersModel(MultiLoraTransformersModel):
             result['component_states'] = trainer_state['component_states']
         return result
 
-    # lazy_collect=False: see TransformersModel.resume_from_checkpoint -- the driver consumes the returned
-    # training-state dict immediately, so this override must stay non-lazy too (it either delegates to
-    # super() or returns _resume_spectral_hybrid's dict). Preserves backend equivalence.
+    # lazy_collect=False: the driver consumes the returned training-state dict immediately, so this
+    # override must stay non-lazy like TransformersModel.resume_from_checkpoint.
     @remote_function(dispatch='all', collect='first', sync=True, lazy_collect=False)
     def resume_from_checkpoint(self, checkpoint_dir, *, resume_only_model=False, **kwargs):
         adapter_name = kwargs.get('adapter_name', '')

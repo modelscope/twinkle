@@ -1,6 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-
-"""Exercise real Qwen3.5 template hooks with multiple optimizer-backed groups."""
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -39,10 +37,8 @@ class VisionLanguageModel(torch.nn.Module):
 
 class EncodedProcessor(InputProcessor):
     def __call__(self, inputs, **kwargs):
-        # ``_prepare_forward_only_inputs`` normalizes a lone dict into a one-row list before the
-        # processor sees it, and the contract is that the processor collates the rows back into a
-        # single dict. Passing the list straight through made ``dict(inputs)`` read the row's three
-        # keys as one oversized key-value pair.
+        # The processor receives a one-row list and must collate the rows back into a single
+        # dict; passing the list through would make dict(inputs) misread the row's keys.
         rows = inputs if isinstance(inputs, list) else [inputs]
         assert len(rows) == 1, 'this stand-in collates exactly one row'
         return dict(rows[0])
@@ -53,9 +49,8 @@ def wrapper():
     model = VisionLanguageModel()
     wrapper = object.__new__(TransformersModel)
     torch.nn.Module.__init__(wrapper)
-    # fe9174f3: forward() reads mixed_precision via _compute_precision_autocast; __init__
-    # defaults it, a __new__ shell must carry it. 'no' keeps the fp32 no-autocast behavior
-    # these hook tests had before the autocast lane existed.
+    # forward() reads mixed_precision via _compute_precision_autocast; a __new__ shell must
+    # carry it. 'no' keeps the fp32 no-autocast behavior.
     wrapper.mixed_precision = 'no'
     wrapper.model = model
     wrapper.active_group = 'b'

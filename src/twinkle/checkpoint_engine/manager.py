@@ -31,15 +31,10 @@ def _wait(result: Any) -> Any:
 
 
 def _together(*calls) -> List[Any]:
-    """Run the calls side by side and wait for all of them.
+    """Run the calls side by side and wait for all of them; raise as soon as one fails.
 
-    Rendezvous pairs (a process-group init whose master blocks until every peer connects, a send
-    and its receive) must not run one after the other.
-
-    A failure is raised as soon as one call has failed, without waiting for the others: the survivor
-    of a broken rendezvous blocks forever inside the collective, so waiting for every call to end
-    first turned a diagnosable one-sided error into an unbounded hang with nothing on the console.
-    The blocked sibling is left behind deliberately -- its actor is torn down by the caller.
+    Rendezvous pairs (process-group init, send/receive) must not run one after the other. A
+    blocked sibling is left behind deliberately -- its actor is torn down by the caller.
     """
     pool = ThreadPoolExecutor(len(calls))
     futures = [pool.submit(lambda call=call: _wait(call())) for call in calls]
@@ -57,49 +52,20 @@ def _together(*calls) -> List[Any]:
 class CheckpointEngineManager:
     """Weight synchronization manager for local and Ray deployments; one per model/sampler pair.
 
-    ``mode`` selects one of three synchronization paths:
+    ``mode`` selects the synchronization path: ``naive`` streams a local model's weight generator
+    directly into a local sampler; ``colocate`` connects Ray model and sampler actors sharing GPUs
+    through CUDA IPC; ``standalone`` connects disaggregated Ray actors through NCCL/HCCL. ``auto``
+    uses ``naive`` only when both endpoints share the caller's direct-stream execution context,
+    otherwise ``standalone``; ``colocate`` remains an explicit allocation choice.
 
-    * ``naive`` streams a local model's weight generator directly into a local sampler.
-    * ``colocate`` connects Ray model and sampler actors sharing GPUs through CUDA IPC.
-    * ``standalone`` connects disaggregated Ray actors through NCCL/HCCL.
+    Every completed :meth:`sync_weights` advances the policy version; :meth:`version` reads it
+    without waiting for a sync in progress. Syncs and :meth:`warm` run one at a time. A standalone
+    sync pauses sampler generation for the transfer and rebuilds the transport when the replica
+    set changed; new replicas get the current weights from :meth:`warm` before they serve.
 
-    ``auto`` uses ``naive`` only when both endpoints share the caller's direct-stream execution
-    context; otherwise it uses ``standalone``. ``colocate`` remains an explicit allocation choice.
-
-    The manager owns the policy version: every completed :meth:`sync_weights` adds one, and
-    :meth:`version` reads it without waiting for a sync in progress. Built with a ``remote_group``
-    it is a single actor every process shares (the training loop syncs, the streaming driver reads
-    the version); syncs and :meth:`warm` run one at a time.
-
-    The receivers are the sampler's current replicas. A standalone sync holds their generation
-    (``pause_generation``) for the transfer and releases it after, so running requests continue on
-    the new weights; when the replica set changed since the last sync the transport is rebuilt for
-    the new set. New replicas get the current weights from :meth:`warm` before they serve.
-
-    Architecture (following verl's CheckpointEngineManager):
-
-        Trainer GPU(s)                          Rollout GPU(s)
-        ┌──────────────────┐                    ┌──────────────────┐
-        │ TransformersModel│                    │   vLLMSampler    │
-        │  (Ray actors)    │                    │  (Ray actors)    │
-        │        │         │                    │        │         │
-        │        ▼         │                    │        ▼         │
-        │ CheckpointEngine │ NCCL/HCCL/CUDA IPC │ CheckpointEngine │
-        │  send_weights()  │ ─────────────────► │ receive_weights()│
-        │                  │                    │        │         │
-        │                  │                    │        ▼         │
-        │                  │                    │ VLLMEngine       │
-        │                  │                    │  update_weights()│
-        └──────────────────┘                    └──────────────────┘
-
-    Usage:
-        >>> manager = CheckpointEngineManager(model=model, sampler=sampler)
-        >>> manager.sync_weights()  # Call after each training step
-
-    With colocated Ray actors the sync also moves the device between the two roles, in the order
-    the training loop needs: the sampler's weights are woken (``sleep_level`` > 0), written, the
-    trainer offloads (``offload_kwargs`` go to ``model.offload_to_cpu``), and the sampler's KV cache
-    is woken, ready to generate. The training loop does the other half after it takes a batch:
+    With colocated Ray actors the sync also wakes the sampler's weights (``sleep_level`` > 0),
+    writes them, offloads the trainer (``offload_kwargs`` go to ``model.offload_to_cpu``), then
+    wakes the sampler's KV cache. The training loop does the other half after taking a batch:
     ``sampler.sleep(level)`` and ``model.reload_to_gpu()``.
     """
 
@@ -130,10 +96,9 @@ class CheckpointEngineManager:
             offload_kwargs: Colocate only: keyword arguments of ``model.offload_to_cpu`` after a sync.
             rpc_timeout: Bound in seconds on every RPC of a sync entry (:meth:`sync_weights`,
                 :meth:`warm`, :meth:`sync_ema`, :meth:`close`), so a peer stuck inside a collective
-                raises here instead of blocking the driver forever. ``None`` takes the backend's own
+                raises here instead of blocking the driver forever. ``None`` takes the backend's
                 default: ``delta_config.timeout_seconds`` for ``delta_sharded`` and
-                :data:`FULL_SYNC_RPC_TIMEOUT` for ``full``. A full transfer scales with the model
-                size, so a multi-terabyte weight set on a slow link may need a larger bound.
+                :data:`FULL_SYNC_RPC_TIMEOUT` for ``full``.
         """
         self.model = model
         self.sampler = sampler
@@ -170,11 +135,8 @@ class CheckpointEngineManager:
         if sync_backend == 'delta_sharded':
             # Fail at construction, not mid-sync, when the platform has no delta transport.
             self._delta_platform = Platform.get_platform(platform).__name__
-            # SGLang samplers receive in process (sglang's own update channel is the
-            # transport), so the trainer collects the flush stream instead of broadcasting it.
-            # Probed on the CLASS, not the instance: a unittest.mock.Mock sampler answers
-            # hasattr on every name, and a flipped probe would route the wire lane into the
-            # collect orchestration.
+            # SGLang samplers receive in process, so the trainer collects the flush stream.
+            # Probe the CLASS, not the instance: a Mock sampler answers hasattr on every name.
             self._delta_collect = hasattr(type(self.sampler), 'receive_delta_flushes')
             if self._delta_collect:
                 if self._delta_platform != 'GPU':
@@ -236,11 +198,8 @@ class CheckpointEngineManager:
         receivers = sampler_capabilities if isinstance(sampler_capabilities, list) else [sampler_capabilities]
         if not senders or not receivers:
             raise ValueError('Checkpoint synchronization requires at least one sender and receiver.')
-        # A lazy-collected capability answers with the plain dict ONLY when the call ran in
-        # THIS process; a remote endpoint answers with a pending handle. That shape -- chosen
-        # entirely by the infra transport, never by an identity embedded in the declaration --
-        # is the co-execution test: direct streaming needs both roles as local objects here,
-        # each declaring its half of the capability.
+        # A plain dict means the capability call ran in THIS process; a remote endpoint answers
+        # with a pending handle. Direct streaming needs both roles local, each declaring direct_stream.
         direct = (len(senders) == len(receivers) == 1
                   and isinstance(senders[0], dict) and isinstance(receivers[0], dict)
                   and bool(senders[0].get('direct_stream')) and bool(receivers[0].get('direct_stream')))
@@ -263,10 +222,8 @@ class CheckpointEngineManager:
             return IPCCheckpointEngine
         if mode != 'standalone':
             raise ValueError(f'Cannot select a backend for unresolved mode {mode!r}.')
-        # The platform decides its own engine; a literal 'GPU' would mask NPU/XPU
-        # because ``Platform.get_platform('GPU')`` always resolves to the NVIDIA
-        # platform, so the driver would build an NCCL topology while the workers
-        # instantiate the HCCL/XCCL engine.
+        # Let the platform pick its own engine: a literal 'GPU' always resolves to NVIDIA and
+        # would mask NPU/XPU, mismatching the driver's topology and the workers' engine.
         return Platform.get_platform(platform).checkpoint_engine()[0]
 
     # ── Channel ──────────────────────────────────────────────────────────────
@@ -282,12 +239,8 @@ class CheckpointEngineManager:
     def _close_checkpoint_channel(self, receiver: Any = None, channel: Optional[str] = None) -> None:
         receiver = self.sampler if receiver is None else receiver
         channel = channel or self.channel
-        # NCCL comm teardown is a rendezvous: dropping the model rank0 PG runs
-        # ProcessGroupNCCL::~ProcessGroupNCCL -> abort() -> waitForFutureOrTimeout, which blocks
-        # until the receiver peers abort too. Resetting the model first and the receiver only in
-        # the finally deadlocks -- the model waits for peers that are never told to reset (the
-        # receiver call cannot run until the blocked model call returns). Dispatch both sides
-        # side by side, like the init/send/receive rendezvous in _transfer.
+        # NCCL comm teardown is a rendezvous: resetting the model first deadlocks waiting for
+        # peers never told to reset, so dispatch both sides side by side.
         _together(
             lambda: self.model.reset_checkpoint_engine(channel, self.backend),
             lambda: receiver.reset_checkpoint_engine(channel, self.backend))
@@ -381,15 +334,11 @@ class CheckpointEngineManager:
         self._wake_sampler(['kv_cache'])
 
     def _abandon_channel(self) -> None:
-        """Mark the channel unusable and reset the peers without waiting for them.
+        """Mark the channel unusable and reset the peers on a daemon thread, without waiting.
 
-        Failure path only. A rendezvous one side never reached leaves the other blocked inside a
-        collective, and a Ray call to a blocked actor never returns, so a synchronous teardown here
-        would swallow the original error forever. It would also re-enter this actor through Ray
-        (:meth:`close` is a remote method) and wait on ``_sync_lock``, which the failing
-        :meth:`sync_weights` already holds. The reset is therefore dispatched on a daemon thread: it
-        lands when the peer can serve it and dies with the process when it cannot. Clearing
-        ``_members`` is what makes the next sync rebuild rather than reuse the broken transport.
+        Failure path only: a synchronous teardown would block on a peer stuck inside a collective
+        and re-enter this actor waiting on ``_sync_lock``, which the failing sync already holds.
+        Clearing ``_members`` makes the next sync rebuild rather than reuse the broken transport.
         """
         self._members = None
         self.base_sync_done = False
@@ -417,9 +366,8 @@ class CheckpointEngineManager:
                 self.base_sync_done = False
             self._transfer(self.sampler, len(self._members), merge_and_sync, self.base_sync_done)
         except BaseException:
-            # A failed sync can leave the transport half-torn -- a NCCL group in error state, a
-            # dead socket. Abandon it rather than closing it synchronously, so the original error
-            # reaches the driver and the next attempt rebuilds instead of reusing the broken one.
+            # A failed sync can leave the transport half-torn; abandon it so the original error
+            # reaches the driver and the next attempt rebuilds instead of reusing it.
             self._abandon_channel()
             raise
         if not self.base_sync_done:
@@ -456,8 +404,8 @@ class CheckpointEngineManager:
         """Colocated trainer bucket -> vLLM TP workers, for both full and LoRA-only syncs.
 
         CUDA and NPU share this path; other sampler backends retain the checkpoint-engine
-        protocol. Physical UUIDs, rather than inferred rank strides, pair each receiver
-        with its trainer device. NPU uses SHM buckets if device IPC is unavailable.
+        protocol. Receivers are paired with trainer devices by physical UUID. NPU uses SHM
+        buckets if device IPC is unavailable.
         """
         if (os.environ.get('TWINKLE_DISABLE_DIRECT_VLLM_SYNC', '0') == '1'
                 or not hasattr(self.sampler, 'direct_weight_sync_metadata')
@@ -497,8 +445,7 @@ class CheckpointEngineManager:
 
         ``replicas`` is the per-replica metadata from ``direct_weight_sync_metadata`` (each
         replica a list of TP-worker targets, or a single target); ``devices`` is the trainer's
-        per-rank GPU UUIDs. A flex replica on a distinct GPU returns False (NCCL is correct);
-        a colocated replica on a trainer GPU returns True (NCCL would duplicate the device).
+        per-rank GPU UUIDs. A replica on a distinct GPU returns False (NCCL is correct).
         """
         if not isinstance(replicas, list) or not replicas or any(t is None for t in replicas):
             return False
@@ -513,21 +460,16 @@ class CheckpointEngineManager:
     def _warm_colocated_ipc(self, sub: Any, channel: str) -> bool:
         """Warm colocated new replicas via direct IPC; return False to use checkpoint-engine sync.
 
-        Lend grows sampler replicas onto the trainer's GPUs while the trainer is offloaded
-        (defect118). The NCCL checkpoint PG would assign trainer rank 0 and the new replica
-        rank 1 to the same CUDA device -> "Duplicate GPU detected" -> actor death. Direct IPC
-        pairs by device UUID and streams weights bucket-by-bucket, so it handles same-GPU and
-        an offloaded model (CPU -> GPU per bucket). Reclaim retires the lent replicas before
-        the next sync_weights, so the main NCCL channel never sees a colocated replica.
+        NCCL cannot place a new replica on the trainer's CUDA device ("Duplicate GPU detected");
+        direct IPC pairs by device UUID and handles an offloaded model (CPU -> GPU per bucket).
         """
         if not hasattr(sub, 'direct_weight_sync_metadata') or not hasattr(self.model, 'direct_weight_sync_device'):
             return False
         replicas = sub.direct_weight_sync_metadata()
         devices = self.model.direct_weight_sync_device()
         if not self._is_colocated(replicas, devices):
-            # A partly colocated replica set cannot go through NCCL either: the checkpoint group
-            # would place a new worker on the trainer rank's CUDA device ("Duplicate GPU detected")
-            # and kill the actor. Refuse here with the reason, instead of letting it die there.
+            # A partly colocated replica set cannot go through NCCL either ("Duplicate GPU
+            # detected"); refuse here with the reason instead of letting the actor die there.
             targets = [t for r in (replicas if isinstance(replicas, list) else [])
                        for t in (r if isinstance(r, list) else [r])]
             shared = sorted({t['device_uuid'] for t in targets if t is not None and t['device_uuid'] in devices})
@@ -581,11 +523,9 @@ class CheckpointEngineManager:
 
         ``sub`` is a handle holding only the new replicas (``add_workers`` passes it to its
         ``warmup``). The transfer runs on a channel of its own, closed afterwards; the next
-        :meth:`sync_weights` rebuilds the main channel for the grown replica set.
-
-        Colocated new replicas (adaptive lend onto the trainer's GPUs) take the direct IPC
-        path: NCCL cannot place the trainer rank 0 and a new replica on the same CUDA device
-        ("Duplicate GPU detected", defect118). Flex growth on distinct GPUs keeps NCCL.
+        :meth:`sync_weights` rebuilds the main channel for the grown replica set. Colocated new
+        replicas take the direct IPC path (NCCL cannot share a CUDA device with the trainer);
+        flex growth on distinct GPUs keeps NCCL.
         """
         if self.mode != 'standalone' or self.sync_backend != 'full':
             raise NotImplementedError(
@@ -659,10 +599,8 @@ class CheckpointEngineManager:
         try:
             self.sampler.begin_delta_sync()
             if getattr(self, '_delta_collect', False):
-                # Collect-then-forward: the trainer gathers the flush stream on rank 0 and hands
-                # it back; the sampler then forwards each flush into its TP workers through
-                # sglang's own update channel. The halves are strictly ordered (the stream must
-                # exist before it can be applied), unlike the wire lane's overlapping pair.
+                # Collect-then-forward, strictly ordered: the trainer gathers the flush stream
+                # on rank 0; the sampler forwards it into its TP workers via sglang's channel.
                 if seed:
                     self._delta_replica_count = replica_count
                 sends = _wait(self.model.send_delta_weights())
@@ -710,12 +648,9 @@ class CheckpointEngineManager:
     def _rpc_timeouts(self, *others: Any):
         """Bound every ``ray.get`` of a sync entry on both proxies (and ``others``) for its duration.
 
-        A peer stuck inside a collective (alive, so Ray raises no actor error) otherwise blocks
-        the driver forever inside ``_sync_lock``, and every later sync queues behind it. The
-        bound is written on the proxies' RPC attribute only: the dispatch layer resolves actor
-        creation from its own attribute, so this cannot cut a creation short. The proxies are
-        this manager's own and the entry holds ``_sync_lock``, so no other sync runs under the
-        narrowed bound.
+        A peer stuck inside a collective otherwise blocks the driver forever inside ``_sync_lock``.
+        The bound is written on the proxies' RPC attribute only, so actor creation is unaffected;
+        the entry holds ``_sync_lock``, so no other sync runs under the narrowed bound.
         """
         if self.rpc_timeout is None or self.mode == 'naive':
             yield
@@ -755,8 +690,7 @@ class CheckpointEngineManager:
         """The cached PEFT config for a LoRA-only sync; None for a full transfer.
 
         ``base_sync_done`` is a parameter, not ``self.base_sync_done``: :meth:`warm` stages a
-        new replica's base first (False) and only then the adapter (True), so the two can
-        differ within one manager.
+        new replica's base first (False) and only then the adapter (True).
         """
         if not base_sync_done or merge_and_sync:
             return None
@@ -826,16 +760,11 @@ class CheckpointEngineManager:
     def sync_ema(self, alpha: float):
         """Synchronize reference weights as an EMA of policy weights.
 
-        Each policy rank k and reference rank k form an independent 2-rank NCCL group:
-        policy sends its LOCAL shard parameters, reference receives and applies
-        ``param.mul_(alpha).add_(received, alpha=1-alpha)``.  Peak memory per rank is two engine
-        buckets -- the engine allocates its staging buffers before the send/receive roles split,
-        so the unused direction's buffer is paid for too (configurable, default 2x3 GB),
-        independent of model size.
-
-        Requires policy and reference to have the SAME parallel_spec (identical sharding),
-        so local parameter names and shapes match one-to-one across the pair. ``sampler`` is the
-        reference model here.
+        Each policy rank k and reference rank k form an independent 2-rank NCCL group: policy
+        sends its local shard parameters, reference applies ``ref = alpha*ref + (1-alpha)*policy``.
+        Requires policy and reference to have the SAME parallel_spec (identical sharding), so
+        local parameter names and shapes match one-to-one; ``sampler`` is the reference model.
+        Peak memory per rank is two engine buckets (configurable, default 2x3 GB).
 
         Args:
             alpha: EMA decay factor.  ``ref = alpha * ref + (1 - alpha) * policy``.
@@ -879,8 +808,8 @@ class CheckpointEngineManager:
     def _sync_ema_naive(self, alpha: float):
         """In-process EMA: blend policy's live local parameters into the reference's live ones.
 
-        The policy is read in the reference's key space (``_get_local_ema_source_state``): a PEFT policy
-        arrives with its adapters folded and canonical names, so ``ref_state[name]`` is always found.
+        The policy is read in the reference's key space (``_get_local_ema_source_state``), with
+        PEFT adapters folded and canonical names, so ``ref_state[name]`` is always found.
         """
         import torch
         policy_state = dict(self.model._get_local_ema_source_state())

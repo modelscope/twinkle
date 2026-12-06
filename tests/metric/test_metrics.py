@@ -1,6 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Tests for metric classes: Accuracy, LossMetric, TrainMetric, CompletionRewardMetric, DPOMetric, GRPOMetric,
-EmbeddingMetric, ExactMatch, RougeBleu."""
 import time
 
 import pytest
@@ -22,18 +20,14 @@ from twinkle.metric import (
 )
 
 
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
+# ── Helpers ─────────────────────────────────────────────────────────────────
 
 def _no_dist_metric(cls, **kwargs):
     """Instantiate a metric without distributed groups."""
     return cls(device_mesh=None, process_group=None, **kwargs)
 
 
-# ---------------------------------------------------------------------------
-# Accuracy
-# ---------------------------------------------------------------------------
+# ── Accuracy ────────────────────────────────────────────────────────────────
 
 class TestAccuracy:
 
@@ -217,9 +211,7 @@ class TestAccuracy:
         assert result['total_tokens'] == 2
 
 
-# ---------------------------------------------------------------------------
-# LossMetric
-# ---------------------------------------------------------------------------
+# ── LossMetric ──────────────────────────────────────────────────────────────
 
 class TestLossMetric:
 
@@ -247,22 +239,14 @@ class TestLossMetric:
         assert m.calculate()['grad_norm'] == '0.500000'
 
     def test_loss_zero_grad_norm_is_reported_not_dropped(self):
-        """A measured zero norm is a value, not an absence.
-
-        GRPO reaches it whenever every generation in a group scores the same, so the
-        group-normalized advantage is identically zero and the update contributes nothing. That is
-        precisely the number a user debugging a non-learning run needs, and it must not render the
-        same way as the norm never having been plumbed through.
-        """
+        """A measured zero norm is a value, not an absence, and must be reported; GRPO
+        reaches it whenever a group's normalized advantage is identically zero."""
         m = _no_dist_metric(LossMetric)
         m.accumulate({'labels': torch.tensor([1])}, {'loss': torch.tensor(1.0)}, grad_norm=0.0)
         assert m.calculate()['grad_norm'] == '0.000000'
 
     def test_loss_grad_norm_absent_when_never_accumulated(self):
-        """The other half of the contract: no norm measured means no key, not a fabricated zero.
-
-        Without this the zero case above could be made to pass by emitting unconditionally.
-        """
+        """No norm measured means no key, not a fabricated zero."""
         m = _no_dist_metric(LossMetric)
         m.accumulate({'labels': torch.tensor([1])}, {'loss': torch.tensor(1.0)})
         result = m.calculate()
@@ -270,11 +254,8 @@ class TestLossMetric:
         assert m.grad_norm is None
 
     def test_loss_grad_norm_aggregation_skips_ranks_that_measured_none(self):
-        """A rank that never accumulated contributes no value, and must not poison the reduction.
-
-        ``max`` over a mix of ``None`` and a float raises, so the unset ranks have to be filtered
-        before the reduction rather than carried into it.
-        """
+        """Ranks that never measured a norm must be filtered before the reduction;
+        ``max`` over a mix of ``None`` and a float raises."""
         m = _no_dist_metric(LossMetric)
         rows = [{'loss': 1.0, 'count': 1, 'grad_norm': None, 'num_tokens': 0, 'channel_loss': {}},
                 {'loss': 1.0, 'count': 1, 'grad_norm': 0.0, 'num_tokens': 0, 'channel_loss': {}}]
@@ -412,9 +393,7 @@ class TestLossMetric:
         assert m.total_loss == 3.0
 
 
-# ---------------------------------------------------------------------------
-# TrainMetric
-# ---------------------------------------------------------------------------
+# ── TrainMetric ─────────────────────────────────────────────────────────────
 
 class TestTrainMetric:
 
@@ -473,9 +452,7 @@ class TestTrainMetric:
         assert m.calculate()['total time elapse'].endswith('minutes')
 
 
-# ---------------------------------------------------------------------------
-# CompletionRewardMetric
-# ---------------------------------------------------------------------------
+# ── CompletionRewardMetric ──────────────────────────────────────────────────
 
 class TestCompletionRewardMetric:
 
@@ -525,10 +502,8 @@ class TestCompletionRewardMetric:
         assert m.calculate()['train/accuracy_reward'] == 0.5
 
     def test_nan_rows_are_excluded_from_mean_and_std_not_crashing(self):
-        # V-S11-RFT-NAN-CHANNEL-STD: the math_verify hard timeout leaves a row NaN (no signal).
-        # statistics.stdev on a NaN-bearing list raises AttributeError ('float' object has no
-        # attribute 'numerator') because its exact-fraction sum falls back to float. The guard
-        # follows the scorer's own metric_payload contract: exclude NaN, report the count.
+        # NaN rows carry no signal and make statistics.stdev raise; exclude them from
+        # mean/std and report the unscored count.
         m = _no_dist_metric(CompletionRewardMetric)
         m.accumulate(rewards={'accuracy': [1.0, 0.0, float('nan')]}, completion_lengths=[10, 20, 30])
         result = m.calculate()
@@ -561,9 +536,7 @@ class TestCompletionRewardMetric:
         assert result['train/format_reward_std'] == pytest.approx(0.5)
 
 
-# ---------------------------------------------------------------------------
-# DPOMetric
-# ---------------------------------------------------------------------------
+# ── DPOMetric ───────────────────────────────────────────────────────────────
 
 class TestDPOMetric:
 
@@ -705,9 +678,7 @@ class TestDPOMetric:
         assert result['logps/rejected'] == '-6.00'
 
 
-# ---------------------------------------------------------------------------
-# GRPOMetric / GSPOMetric / CISPOMetric
-# ---------------------------------------------------------------------------
+# ── GRPOMetric / GSPOMetric / CISPOMetric ───────────────────────────────────
 
 class TestGRPOMetric:
 
@@ -745,9 +716,8 @@ class TestGRPOMetric:
         assert 'train/entropy' in result
 
     def test_grpo_metric_old_logps_wider_than_logps(self):
-        """old_logps 来自 forward_only，序列维 pad 到整个 micro batch 的最大长度（dp split 之前），
-        而 logps 只 pad 到本 rank 的最大长度 —— old 比 new 宽是常态，不能因此丢掉 ratio/kl。
-        取值必须落在 mask 位上（不是行首 N 个），所以 mean_old_logp 是错位的判据。
+        """old_logps 来自 forward_only，pad 到整个 micro batch 的最大长度，比 logps 宽是常态，
+        不能因此丢掉 ratio/kl；取值必须落在 mask 位上，mean_old_logp 是错位的判据。
         """
         m = _no_dist_metric(GRPOMetric)
         labels = torch.tensor([[-100, -100, 10, 11, 12, 13],
@@ -805,9 +775,7 @@ class TestCISPOMetric:
         assert 'train/policy_confidence' in result
 
 
-# ---------------------------------------------------------------------------
-# EmbeddingMetric
-# ---------------------------------------------------------------------------
+# ── EmbeddingMetric ─────────────────────────────────────────────────────────
 
 class TestEmbeddingMetric:
 
@@ -910,9 +878,7 @@ class TestEmbeddingMetric:
         assert m.calculate()['pos_sim'] == '1.0000'
 
 
-# ---------------------------------------------------------------------------
-# ExactMatch / RougeBleu (text-level, for evaluation runs)
-# ---------------------------------------------------------------------------
+# ── ExactMatch / RougeBleu (text-level, for evaluation runs) ────────────────
 
 class TestExactMatch:
 

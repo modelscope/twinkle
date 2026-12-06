@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Run the full training matrix on an isolated on-demand server."""
 import argparse
 import atexit
 import json

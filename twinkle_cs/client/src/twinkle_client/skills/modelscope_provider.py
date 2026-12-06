@@ -1,7 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 
-"""ModelScope skill provider - fetches skills from modelscope-skills GitHub repo."""
-
 from __future__ import annotations
 
 import asyncio
@@ -17,11 +15,8 @@ _DEFAULT_BRANCH = 'main'
 
 
 class ModelScopeSkillProvider(SkillProvider):
-    """Fetches skill markdown files from the modelscope-skills GitHub repository.
-
-    Skills are cloned to a local cache directory. On subsequent calls,
-    the repo is pulled to get updates.
-    """
+    """Fetches skill markdown from the modelscope-skills GitHub repo, cloned to
+    a local cache and pulled for updates."""
 
     def __init__(
         self,

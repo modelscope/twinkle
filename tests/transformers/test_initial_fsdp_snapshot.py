@@ -100,9 +100,8 @@ def _save_initial_snapshot(rank, directory, ep_size, export_first=False):
             expected_shapes = normalize_adapter_keys(expected_shapes, 'default')
             expected_replicated = normalize_adapter_keys(expected_replicated, 'default')
 
-            # This is the first model use: no forward may initialize FSDP before v0.
-            # EP-local weights must stay on meta until FSDP has described their
-            # shards; moving all experts first can exceed device memory.
+            # First model use: no forward may initialize FSDP before v0; EP-local weights stay
+            # on meta until FSDP describes their shards (moving all experts first can OOM).
             with patch.object(native_fsdp, '_move_ep_module_to_device',
                               side_effect=AssertionError('EP weights must be sharded before materialization')):
                 if export_first:

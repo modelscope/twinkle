@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Platform -> delta transport resolution."""
 from __future__ import annotations
 
 _HCCL_MODULE = 'twinkle.checkpoint_engine.delta.transport.hccl_engine'

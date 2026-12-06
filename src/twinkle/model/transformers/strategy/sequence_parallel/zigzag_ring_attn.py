@@ -220,9 +220,8 @@ def _fa3_varlen_forward(fwd_op, q, k, v, causal, cu_seqlens_q, cu_seqlens_kv, ma
 
 def _fa2_varlen_forward(fwd_op, q, k, v, causal, cu_seqlens_q, cu_seqlens_kv, max_seqlen_q, max_seqlen_kv,
                         dropout_p, softmax_scale, alibi_slopes, window_size):
-    # Params are seeded from the installed fa2 version's signature defaults to tolerate signature
-    # drift across flash-attn 2.x releases (window_size tuple vs window_size_left/right, extra
-    # knobs like block_table/zero_tensors that we leave at their defaults).
+    # Seed params from the installed fa2 version's signature defaults to tolerate signature drift
+    # across flash-attn 2.x releases (window_size forms, extra knobs left at their defaults).
     params = get_default_args(fwd_op).copy()
     params.update({
         'q': q,

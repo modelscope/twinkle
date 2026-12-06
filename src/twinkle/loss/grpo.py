@@ -36,11 +36,7 @@ class GRPOLoss(Loss):
         enable_sampling_replay: bool = False,
         *,
         # -- advanced on-policy controls --------------------------------------------------------
-        # Every one defaults to "off", so a GRPOLoss built with none of them is byte-for-byte the
-        # plain surrogate above. They are the constructor-parameterised form of the controls the
-        # legacy ``GRPOTrainer`` applied inline (and dev carried in ``_ConfiguredGRPOLoss`` /
-        # ``_AdvancedGRPOLoss``): sequence-level IS, dual-clip, entropy filter/logging, truncated-IS
-        # rollout correction, off-policy sequence masking, FIPO future-KL weighting and SDAR distillation.
+        # All default to "off": a GRPOLoss built with none of them is byte-for-byte the plain surrogate.
         importance_sampling_level: str = 'token',
         delta: Optional[float] = None,
         top_entropy_quantile: float = 1.0,
@@ -88,25 +84,15 @@ class GRPOLoss(Loss):
         self.fipo_safety_threshold = fipo_safety_threshold
         self.sdar_loss_coef = sdar_loss_coef
         self.sdar_gate_beta = sdar_gate_beta
-        # ``_advanced`` selects the configured surrogate pipeline (see ``_configured_grpo``). It covers
-        # exactly the controls the base ``_reduce_loss`` path cannot express: dual-clip, entropy
-        # filter/logging, overlong filtering, truncated-IS rollout correction / off-policy diagnostics,
-        # off-policy sequence masking and FIPO. ``importance_sampling_level`` is deliberately NOT here --
-        # the base ``_compute_log_importance_weights`` already branches on it (token/sequence/sequence_token),
-        # so a plain GSPO run stays on the ±5-clamped base path exactly as before; only when one of the
-        # controls below is active does the ±20-clamped configured pipeline take over (which then also
-        # reads ``importance_sampling_level``).
+        # ``_advanced`` selects the configured surrogate pipeline (see ``_configured_grpo``);
+        # ``importance_sampling_level`` alone stays on the base path and does not set it.
         self._advanced = (loss_type == 'fipo' or delta is not None or top_entropy_quantile < 1.0 or log_entropy
                           or overlong_filter or rollout_importance_sampling_mode is not None
                           or log_rollout_offpolicy_metrics or off_policy_sequence_mask_delta is not None)
         # ``_distill_wrap`` marks the SDAR auxiliary objective, which reads the rollout logits/logps.
         self._distill_wrap = sdar_loss_coef > 0.0
-        # The configured pipeline recomputes the surrogate and aggregation itself and never calls
-        # ``_reduce_loss``, so pairing it with a variant whose objective LIVES in an overridden
-        # ``_reduce_loss`` (REAL / DRO / DPPO / GeoMean / ClipCov / KLCov) would silently downgrade that
-        # variant to plain GRPO. Refuse the combo here -- one drift-free place, and a structural check so
-        # a future ``_reduce_loss`` variant is covered without editing a name list. Variants that override
-        # only ``_compute_per_token_loss`` (e.g. GPG) still compose, since the pipeline calls that hook.
+        # The configured pipeline never calls ``_reduce_loss``, so pairing it with a variant whose
+        # objective lives in an overridden ``_reduce_loss`` would silently downgrade it; refuse here.
         if self._advanced and type(self)._reduce_loss is not GRPOLoss._reduce_loss:
             raise ValueError(
                 f'{type(self).__name__} is a group-/sequence-level objective (it overrides `_reduce_loss`) '
@@ -136,11 +122,8 @@ class GRPOLoss(Loss):
         per_token_old_logps: 'torch.Tensor',
         loss_mask: 'torch.Tensor',
     ) -> 'torch.Tensor':
-        """
-        Compute log importance sampling weights at ``self.importance_sampling_level``.
+        """Compute log importance sampling weights at ``self.importance_sampling_level``.
 
-        Three levels share this one base-path implementation (the advanced ``_configured_grpo``
-        pipeline has its own ±20-clamped ``_advanced_importance_weights`` twin):
           * ``'token'`` (default): per-token log ratio.
           * ``'sequence'``: the mask-averaged log ratio broadcast to every token (GSPO).
           * ``'sequence_token'``: GSPO-token -- grad flows through the per-token logp while the
@@ -220,11 +203,9 @@ class GRPOLoss(Loss):
     def _loss_num_tokens(self, loss_mask: 'torch.Tensor'):
         """Token denominator reported in ``LossOutput.num_tokens``.
 
-        0 (default) => framework uses the PER-TOKEN-MEAN accumulation path, where each
-        micro/dp group is equal-weighted. Subclasses that want a strict GLOBAL token-mean
-        (the SUM-loss path in transformers.py / megatron.py) return ``Σmask`` instead, so
-        the accumulated gradient is divided by the global token count and the result is
-        invariant to how the batch is split into micro/dp groups.
+        0 (default) => PER-TOKEN-MEAN accumulation (each micro/dp group equal-weighted);
+        returning ``Σmask`` selects the SUM-loss path => strict global token-mean, invariant
+        to how the batch is split into micro/dp groups.
         """
         return 0
 
@@ -238,18 +219,13 @@ class GRPOLoss(Loss):
     ) -> 'torch.Tensor':
         """Align data to mask: scalars broadcast, sequences scatter.
 
-        Two valid per-sample sequence forms are supported and disambiguated
-        by length:
-          * Response-only form (e.g. ``old_logps`` from vLLM): length equals
-            the number of trainable positions in ``mask[i]`` and is scattered
-            directly onto those positions.
-          * Full-sequence form (e.g. ``ref_logps`` from a ref-model forward):
-            every trainable mask position must exist in the per-sample row.
-            Rows need not include the batch's right-padding; we index by
-            ``mask[i]`` to extract the trainable positions, then scatter.
+        Two per-sample sequence forms, disambiguated by length:
+          * Response-only (e.g. ``old_logps`` from vLLM): length equals the number of trainable
+            positions in ``mask[i]``; scattered directly onto those positions.
+          * Full-sequence (e.g. ``ref_logps``): every trainable mask position must exist in the
+            row; rows need not include the batch's right-padding.
 
-        Any other length is a real bug and triggers a hard assert — never
-        silently truncate, since that misaligns IS ratios to the wrong tokens.
+        Any other length triggers a hard assert — never silently truncate (misaligns IS ratios).
         """
         import torch
 
@@ -302,9 +278,8 @@ class GRPOLoss(Loss):
                 # Response-only form (e.g. old_logps from vLLM).
                 result[i, pos] = sample
             else:
-                # Variable-length full-sequence form. The processor right-pads the
-                # batch, but per-sample RL fields from Tinker remain unpadded. They
-                # are valid when every selected mask position exists in this row.
+                # Variable-length full-sequence form: per-sample RL fields may be unpadded;
+                # valid when every selected mask position exists in this row.
                 result[i, pos] = sample[pos]
 
         return result
@@ -342,11 +317,9 @@ class GRPOLoss(Loss):
     def validate_inputs(self, inputs, *, old_logps=None, ref_logps=None, advantages=None, **kwargs) -> None:
         """Reject ragged per-sample lengths before any rank starts its forward.
 
-        ``_pad_and_align_to_batch`` already rejects these shapes, but it runs inside
-        the loss on each rank independently. Raising there lets one rank return
-        while the others enter the DDP backward collective, which deadlocks the
-        replica. Running the same rule on the full, unsliced batch first makes
-        every rank fail together before any collective is entered.
+        The same check inside the loss runs per rank; raising there lets one rank return while
+        the others enter the DDP backward collective and deadlock. Validating the full unsliced
+        batch first makes every rank fail together.
         """
         import torch
 
@@ -385,15 +358,9 @@ class GRPOLoss(Loss):
     def _resolve_loss_mask(self, inputs: Dict, labels: 'torch.Tensor') -> 'torch.Tensor':
         """Positions this loss may score: trainable *and* log-prob-bearing.
 
-        ``labels`` alone answers "should this token be scored", which is all SFT
-        needs. A policy-gradient loss also needs a sampling log-prob per token to
-        form an importance ratio, and a turn produced outside the sampled policy
-        (an API, a human, a replayed demonstration) has none. Such turns carry
-        ``completion_mask == 0``: excluded here, yet still trainable for SFT.
-
-        A feature without ``completion_mask`` predates the field, and there every
-        trainable token was the policy's own, so the mask degenerates to
-        ``labels != ignore_index`` and old trajectories train exactly as before.
+        Turns produced outside the sampled policy carry ``completion_mask == 0`` and are
+        excluded here (yet still trainable for SFT). Without ``completion_mask`` the mask
+        degenerates to ``labels != ignore_index``.
         """
         import torch
         trainable = (labels != self.ignore_index).bool()
@@ -470,10 +437,7 @@ class GRPOLoss(Loss):
         device = logps.device
 
         # ── Prepare old_logps ────────────────────────────────────────────
-        # old_logps may be ragged (List[List[float]]) containing only
-        # response-token log-probs, whereas logps covers the full padded
-        # sequence.  _pad_and_align_logps scatters them into the correct
-        # positions using loss_mask.
+        # old_logps may be ragged response-only log-probs; _pad_and_align_logps scatters them via loss_mask.
         if old_logps is None:
             old_logps = logps.detach()
         else:
@@ -493,10 +457,8 @@ class GRPOLoss(Loss):
                 logps.dtype,
             )
 
-        # GRPO loss is ill-defined without advantages (e.g. ref-logps-only forward,
-        # or eval/validation forwards). Return a zero loss that still flows through
-        # autograd so DDP/FSDP do not see unused params, and callers can harvest
-        # outputs['logps'] freely.
+        # Without advantages (eval / ref-only forward) return a zero loss that stays autograd-connected
+        # so DDP/FSDP do not see unused params and callers can harvest outputs['logps'].
         if advantages is None:
             zero = logps.sum() * 0.0
             return LossOutput(loss=zero, num_tokens=0)
@@ -526,10 +488,9 @@ class GRPOLoss(Loss):
     ) -> LossOutput:
         """Reduce the per-token importance weights to the scalar ``LossOutput``.
 
-        This is the extension seam for objectives that reshape the surrogate at the sequence / group
-        level instead of per token (e.g. ``REALLoss``). The base implementation is the standard clipped
-        PPO surrogate plus the optional KL penalty and entropy bonus, aggregated by ``_aggregate_loss``
-        -- byte-for-byte identical to inlining it at the tail of ``__call__``.
+        Extension seam for objectives that reshape the surrogate at the sequence/group level
+        (e.g. ``REALLoss``). The base implementation is the standard clipped PPO surrogate plus
+        the optional KL penalty and entropy bonus, aggregated by ``_aggregate_loss``.
         """
         import torch
         topk_ids = kwargs.pop('rollout_topk_ids', None)
@@ -586,11 +547,7 @@ class GRPOLoss(Loss):
         return centering, sampler_mass, train_mass
 
     # ── Advanced on-policy controls ────────────────────────────────────────────
-    # A faithful port of the legacy ``GRPOTrainer`` surrogate (carried in dev as ``_ConfiguredGRPOLoss``
-    # / ``_AdvancedGRPOLoss``). It runs on the legacy numerics -- a ±20 stability clamp on the log
-    # importance ratio and a clamped (k3) reference-KL -- which deliberately differ from the base path's
-    # ±5 clamp and unclamped KL, so it is kept separate from ``_reduce_loss`` rather than merged into
-    # it. Reached only when an advanced control is on (``self._advanced`` / ``self._distill_wrap``).
+    # Legacy numerics (±20 log-ratio clamp, clamped k3 ref-KL) kept separate from the base path's ±5/unclamped KL.
 
     def __call__(
         self,
@@ -671,9 +628,8 @@ class GRPOLoss(Loss):
         old = (logps.detach() if old_logps is None else self._pad_and_align_to_batch(
             old_logps, alignment_mask, device, dtype))
         if advantages is None:
-            # Mirror _base_grpo's zero-loss contract: a loss-side probe without
-            # advantages (eval/validation, ref-only forward) stays autograd-connected
-            # instead of crashing the advanced controls.
+            # Mirror _base_grpo's zero-loss contract: a probe without advantages stays
+            # autograd-connected instead of crashing the advanced controls.
             return LossOutput(loss=logps.sum() * 0.0, num_tokens=0)
         advantages = self._pad_and_align_to_batch(advantages, alignment_mask, device, dtype)
         mask = alignment_mask.clone()
@@ -695,10 +651,8 @@ class GRPOLoss(Loss):
                 entropy_mask = entropies.ge(threshold)
 
         if self.overlong_filter and truncated is not None:
-            # Overlong completions are excluded from the objective only when overlong_filter is on, matching
-            # the fused-linear path (liger_fused_linear_grpo._fused_call). The per-row ``truncated`` flags are
-            # always supplied by the RL loop, but with the filter off a truncated completion still trains on
-            # its generated tokens -- masking it unconditionally would zero the whole sample's gradient.
+            # Overlong completions are excluded only when overlong_filter is on; with the filter off
+            # a truncated completion still trains on its generated tokens (masking would zero its gradient).
             truncated_mask = torch.as_tensor(truncated, dtype=torch.bool, device=device).reshape(-1, 1)
             mask = mask & ~truncated_mask
 
@@ -836,14 +790,12 @@ class GRPOLoss(Loss):
 class PPOLoss(GRPOLoss):
     """PPO clipped policy loss.
 
-    PPO and GRPO share the same clipped policy objective. The algorithms differ
-    in how advantages are produced, so this class provides the PPO-facing name
-    while using PPO-specific loss aggregation.
+    Same clipped objective as GRPO; the algorithms differ in how advantages are produced,
+    and this class uses PPO-specific loss aggregation.
 
     Args:
-        loss_agg_mode: ``'token-mean'`` averages over every valid response
-            token. ``'seq-mean-token-mean'`` averages tokens within each
-            sequence and then averages the sequences.
+        loss_agg_mode: ``'token-mean'`` averages over every valid response token;
+            ``'seq-mean-token-mean'`` averages within each sequence, then across sequences.
     """
 
     _LOSS_AGG_MODES = {'token-mean', 'seq-mean-token-mean'}
@@ -880,9 +832,8 @@ class PPOLoss(GRPOLoss):
 class GSPOLoss(GRPOLoss):
     """GRPO with sequence-level importance sampling (GSPO).
 
-    A thin alias for ``GRPOLoss(importance_sampling_level='sequence')``: the base
-    ``_compute_log_importance_weights`` already branches on the level, so GSPO only pins the default.
-    Kept as a distinct class because twinkle's loss registry resolves the ``'gspo'`` name to it.
+    Alias for ``GRPOLoss(importance_sampling_level='sequence')``; kept as a distinct class
+    because the loss registry resolves the ``'gspo'`` name to it.
     """
 
     def __init__(self, *args, **kwargs):
@@ -974,18 +925,12 @@ class CISPOLoss(GRPOLoss):
 
 
 class DISLoss(CISPOLoss):
-    """
-    DIS (double-sided importance sampling, SAO) Loss.
+    """DIS (double-sided importance sampling, SAO) Loss.
 
-    From SAO: https://github.com/modelscope/twinkle/pull/269.
-
-    The rejection-form sibling of CISPO: a token whose current/rollout ratio leaves the trust
-    interval ``(1 - epsilon, 1 + epsilon_high)`` gets ZERO weight instead of being clamped to a
-    boundary, so off-policy tokens contribute no gradient at all. The interval is deliberately
-    wider than PPO's clip (defaults 0.3 / 5.0): it rejects only genuinely stale tokens. Shares
-    CISPO's IS-weighted policy-gradient form and token-mean aggregation. Token-level IS only;
-    the base path reads the ratio without the base family's ±5 clamp (rejection is the stability
-    mechanism that clamp replaces).
+    Rejection-form sibling of CISPO: a token whose current/rollout ratio leaves the trust
+    interval ``(1 - epsilon, 1 + epsilon_high)`` gets ZERO weight instead of being clamped.
+    The interval is deliberately wider than PPO's clip; token-level IS only, read without the
+    base family's ±5 clamp (rejection is the stability mechanism).
 
     Args:
         epsilon: Lower trust bound offset; must be in [0, 1).
@@ -1012,12 +957,8 @@ class DISLoss(CISPOLoss):
         self.detach_importance_weight = detach_importance_weight
 
     def _compute_log_importance_weights(self, per_token_logps, per_token_old_logps, loss_mask):
-        # No ±5 clamp: it would cap the ratio at exp(5)≈148 and silently ADMIT tokens a wider
-        # trust bound (epsilon_high > exp(5) - 1) must reject. The ±80 bound only keeps exp finite:
-        # with detach_importance_weight=False, an inf ratio would backprop 0 * inf = nan through
-        # torch.where's unselected branch and poison the whole batch gradient. exp(80)≈5.5e34 stays
-        # rejected for any realistic bound, and trusted tokens (|d| < ~2) are untouched, so the
-        # forward loss is unchanged.
+        # No ±5 clamp: it would admit tokens a wider trust bound must reject. ±80 only keeps exp
+        # finite (an inf ratio would backprop 0*inf=nan through torch.where and poison the batch).
         return (per_token_logps - per_token_old_logps).clamp(min=-80.0, max=80.0)
 
     def _compute_per_token_loss(
@@ -1037,35 +978,16 @@ class DISLoss(CISPOLoss):
 
 
 class BNPOLoss(GRPOLoss):
-    """
-    BNPO (Batch-Normalized Policy Optimization) Loss.
-
-    Normalizes by total completion tokens across batch.
+    """BNPO (Batch-Normalized Policy Optimization) Loss.
 
     ``token_mean_scope``:
-      'micro' (default, matches verl/SEAM): per-(micro÷dp)-group token-mean,
-        equal-weighted across groups (``num_tokens=0`` => PER-TOKEN-MEAN accumulation).
-        This is what verl actually does -- see verl/workers/actor/dp_actor.py: pg_loss =
-        agg_loss(..., 'token-mean') is ``masked_mean`` computed WITHIN each micro-batch,
-        then ``loss = policy_loss * (1/gradient_accumulation)`` before ``backward()``.
-        So verl's effective gradient is the equal-weighted mean of per-micro token-means,
-        NOT a global token-mean.
-      'global': return the UN-normalized token sum and report ``num_tokens=Σmask``, so the
-        framework's SUM-loss path divides the accumulated gradient by the GLOBAL token
-        count => strict token-mean, invariant to micro/dp splitting.
+      'micro' (default): per-(micro÷dp)-group token-mean, equal-weighted across groups
+        (``num_tokens=0`` => PER-TOKEN-MEAN accumulation).
+      'global': return the UN-normalized token sum with ``num_tokens=Σmask`` so the framework
+        divides by the GLOBAL token count => strict token-mean, invariant to micro/dp splitting.
 
-    Why 'global' is NOT the default, despite being the "textbook" token-mean
-    (measured on skill2lora E13, 2026-08-01):
-      Group-relative advantages cancel exactly per group (mean A = 0), but the
-      TOKEN-weighted mean does not: it equals -cov(len, A)/mean(len). With
-      corr(len, A) = -0.42 (long skill-gen responses hit the 8192 budget, lose their
-      closing tag, and score 0), 'global' yields a per-token pg_loss of +0.031 versus
-      verl/SEAM's +3.2e-4 -- a ~100x coherent "emit fewer tokens" gradient. Under
-      'global', E13 collapsed its <think> from 3977 to 1942 tokens in 25 updates
-      (SEAM: -17% in 76 updates) and overshot the optimum: corr(len, correct) flipped
-      from -0.42 to +0.23 while reward fell 0.816 -> 0.734. 'micro' localizes the
-      normalization, so the length coupling largely cancels (it degenerates to
-      sequence-mean as the micro size approaches 1).
+    'global' is not the default: token weighting couples response length with advantage,
+    while 'micro' localizes the normalization.
     """
 
     def __init__(self, *args, token_mean_scope: str = 'micro', **kwargs):
@@ -1073,9 +995,8 @@ class BNPOLoss(GRPOLoss):
         assert token_mean_scope in ('global', 'micro'), \
             f'token_mean_scope must be global|micro, got {token_mean_scope!r}'
         self.token_mean_scope = token_mean_scope
-        # 'global' 返回的是 token 和（梯度在下游按 num_tokens=Σmask 归一）。必须同步告诉展示层
-        # 这是 sum-reduction，否则 LossMetric（metric/loss.py）不会除以 num_tokens，会把每个 micro 的
-        # token 和当均值直接平均，展示出一个被 token 数放大的巨大 loss（梯度不受影响，纯展示失真）。
+        # 'global' 返回 token 和（下游按 num_tokens=Σmask 归一）。必须标记为 sum-reduction，
+        # 否则 LossMetric 会把 token 和当均值平均，展示被 token 数放大的 loss（仅展示失真）。
         self.reduction = 'sum' if token_mean_scope == 'global' else 'mean'
 
     def batch_normalizer(self, inputs):
@@ -1092,14 +1013,9 @@ class BNPOLoss(GRPOLoss):
     def micro_batch_scale(self, inputs, indices):
         """The weight one micro-batch carries, which has to follow ``token_mean_scope``.
 
-        'global' already returns the token SUM and reports ``num_tokens=Σmask``, so the
-        global division happens downstream; scaling here as well would divide twice. Same
-        contract as ``CrossEntropyLoss(reduction='sum')``.
-
-        'micro' *is* the equal-weighted mean of per-micro token-means, so the inherited
-        sample fraction is its weight. A token fraction would make the micro losses sum to
-        the global token-mean and erase the distinction this scope exists to make -- which
-        is the +3.2e-4 vs +0.031 per-token pg_loss measured above.
+        'global' already returns the token SUM with ``num_tokens=Σmask``; scaling here as well
+        would divide twice. 'micro' is the equal-weighted mean of per-micro token-means, so the
+        inherited sample fraction is its weight; a token fraction would erase the distinction.
         """
         if self.token_mean_scope == 'global':
             return 1.0
@@ -1157,12 +1073,10 @@ class DRGRPOLoss(GRPOLoss):
 class REALLoss(GRPOLoss):
     """REAL: a group-level soft-constraint objective (https://arxiv.org/abs/2602.05630).
 
-    Instead of the clipped per-token surrogate, REAL reduces each sequence to a scalar score (its mean
-    token log importance ratio), splits every generation group into positive- and negative-advantage
-    members, and applies a symmetric log-sum-exp soft constraint that pushes positive scores up and
-    negative scores down against a zero baseline, temperature-scaled by ``real_tau``. A group that is
-    all-positive or all-negative carries no contrastive signal and is skipped; if every group is
-    degenerate the loss collapses to a zero that stays connected to autograd.
+    Reduces each sequence to its mean token log importance ratio, splits each generation group
+    into positive/negative-advantage members and applies a symmetric log-sum-exp soft constraint
+    (temperature ``real_tau``). Degenerate groups are skipped; an all-degenerate batch yields a
+    zero loss that stays connected to autograd.
 
     Args:
         real_tau: Softmax temperature scaling the per-group scores (default: 0.5).
@@ -1192,9 +1106,8 @@ class REALLoss(GRPOLoss):
             'into whole groups.')
         mask_sum = loss_mask.sum(-1).clamp(min=1.0)
 
-        # Per-sequence score = mean token log importance ratio. Legacy REAL uses the UNCLAMPED token log
-        # ratio (grpo_trainer.py:1022,1105), so recompute it from logps/old_logps rather than reuse the
-        # base class's clamped log_importance_weights; the group scores then match legacy element-wise.
+        # Per-sequence score = mean token log importance ratio, recomputed UNCLAMPED from
+        # logps/old_logps (not the base class's clamped weights) to match legacy element-wise.
         log_ratio = logps - old_logps
         global_scores = (log_ratio * loss_mask).sum(-1) / mask_sum
         # advantages is per-token [B, T] (constant across tokens without a teacher); reduce to a scalar.

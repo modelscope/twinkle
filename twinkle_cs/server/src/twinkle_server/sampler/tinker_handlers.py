@@ -1,11 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Tinker-compatible routes for the Sampler deployment.
-
-Registered by ``_register_tinker_sampler_routes(app, self_fn)`` -- module-level route
-registration closing over ``self_fn`` via ``Depends``, not a mixin: there is no
-inheritance relationship with the deployment class. Provides POST /tinker/asample using
-schedule_concurrent_task() returning UntypedAPIFuture.
-"""
 from __future__ import annotations
 
 import asyncio
@@ -44,10 +37,10 @@ def _sample_response(*, sequences, prompt_logprobs, topk_prompt_logprobs):
 
 
 def _register_tinker_sampler_routes(app: FastAPI, self_fn: Callable[[], SamplerManagement]) -> None:
-    """Register the tinker sampler route on the given FastAPI app.
+    """Register the tinker sampler route on ``app``.
 
-    self_fn is a zero-argument callable returning the current SamplerManagement replica instance.
-    It is wired in via Depends so it is resolved lazily at request time.
+    ``self_fn`` is a zero-argument callable returning the current SamplerManagement
+    replica, resolved lazily at request time via Depends.
     """
 
     @app.post('/tinker/asample')
@@ -55,12 +48,7 @@ def _register_tinker_sampler_routes(app: FastAPI, self_fn: Callable[[], SamplerM
                       self: SamplerManagement = Depends(self_fn)) -> types.UntypedAPIFuture:
         """Execute text generation (inference) for Tinker clients.
 
-        Args:
-            request: FastAPI request with auth token
-            body: SampleRequest with prompt, sampling params, and adapter info
-
-        Returns:
-            UntypedAPIFuture wrapping SampleResponse with generated sequences
+        Returns an UntypedAPIFuture wrapping SampleResponse with generated sequences.
         """
         token = await self._on_request_start(request)
         base_model, model_path = await resolve_tinker_sampling_target(
@@ -98,9 +86,8 @@ def _register_tinker_sampler_routes(app: FastAPI, self_fn: Callable[[], SamplerM
                     top_p=body.sampling_params.top_p,
                     top_k=body.sampling_params.top_k,
                     stop=body.sampling_params.stop,
-                    # tinker 0.16.1 has no SamplingParams.logprobs field, but its
-                    # SampledSequence contract and GRPO training require one
-                    # chosen-token logprob per generated token.
+                    # tinker 0.16.1 lacks SamplingParams.logprobs, but SampledSequence and
+                    # GRPO training require one chosen-token logprob per generated token.
                     logprobs=1,
                 )
 
@@ -116,9 +103,8 @@ def _register_tinker_sampler_routes(app: FastAPI, self_fn: Callable[[], SamplerM
             responses = await sample_with_checkpoint(self, request, token, model_path, generate, client_type='tinker')
             tinker_sequences = []
             for response in responses:
-                # twinkle logprobs are ``List[List[Tuple[int, float]]]``
-                # (top-k per position); tinker wants ``List[float]``
-                # (chosen-token logprob per position).
+                # twinkle logprobs are top-k per position (List[List[Tuple[int, float]]]);
+                # tinker wants one chosen-token logprob per position (List[float]).
                 for seq in response.sequences:
                     logprobs = None
                     if seq.logprobs is not None:

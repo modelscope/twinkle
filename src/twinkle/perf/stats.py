@@ -1,12 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Raw tensor and process observations for performance instrumentation.
-
-Tensor helpers are plain functions over ``torch.Tensor`` (and nested containers a
-forward may return) so both the built-in :func:`activation_stats` /
-:func:`param_stats` collectors and user collectors can reuse them. Every
-reduction ends in ``.item()``, which forces a device sync -- that is
-intentional and affordable because the profiler only collects on gated steps,
-never on every forward.
+"""Tensor/process observation helpers; every reduction ends in ``.item()`` (a device sync),
+affordable because the profiler only collects on gated steps.
 """
 
 from __future__ import annotations
@@ -20,11 +14,8 @@ __all__ = ['iter_tensors', 'primary_tensor', 'tensor_moments', 'tensor_numel', '
 
 
 def iter_tensors(obj: Any) -> Iterator[torch.Tensor]:
-    """Yield every tensor reachable from a forward input/output.
-
-    Walks tensors, mappings (transformers ``ModelOutput`` is an ordered mapping),
-    sequences and dataclasses; anything else is skipped. Depth is bounded by the
-    container nesting a forward actually returns.
+    """Yield every tensor reachable from a forward input/output (tensors, mappings, sequences,
+    dataclasses); anything else is skipped.
     """
     if isinstance(obj, torch.Tensor):
         yield obj
@@ -47,12 +38,7 @@ def primary_tensor(obj: Any) -> Optional[torch.Tensor]:
 
 
 def tensor_moments(tensor: torch.Tensor) -> Dict[str, float]:
-    """mean / absmax / l2 / std of a tensor, computed in float32.
-
-    Returns all-zero stats for an empty tensor rather than raising, so a module
-    that legitimately emits a zero-element tensor (e.g. an all-padding slice) does
-    not break profiling.
-    """
+    """mean / absmax / l2 / std of a tensor, computed in float32; empty tensors return all-zero stats."""
     detached = tensor.detach()
     if detached.numel() == 0:
         return {'mean': 0.0, 'absmax': 0.0, 'l2': 0.0, 'std': 0.0}
@@ -73,11 +59,7 @@ def tensor_numel(obj: Any) -> float:
 
 
 def describe_shape(obj: Any) -> str:
-    """A compact shape descriptor for display, e.g. ``'2x8x1024'`` or ``'(2x8, 4x16)'``.
-
-    Non-numeric metadata (kept out of the float-only ``collect`` contract) used by
-    ``print_summary`` to show what flowed through a module.
-    """
+    """A compact shape descriptor for display, e.g. ``'2x8x1024'`` or ``'(2x8, 4x16)'``."""
     tensors = list(iter_tensors(obj))
     if not tensors:
         return '-'
@@ -89,14 +71,9 @@ def describe_shape(obj: Any) -> str:
 def memory_stats(*, synchronize: bool = False, device_prefix: str = "cuda") -> dict[str, int]:
     """Raw per-process allocator peaks and host-wide used RAM, in bytes.
 
-    Counters are lifetime peaks, not step peaks. Host usage is not process RSS.
-    Reading never resets counters. Device synchronization is an explicit opt-in
-    measurement barrier, disabled by default.
-    Unsupported counters are absent rather than invented zeroes.
-
-    ``device_prefix`` names the torch device module (``torch.cuda`` etc.); perf stays free of
-    twinkle imports, so platform knowledge enters here as a parameter -- the model layer
-    passes the platform hook's answer. The bare default serves the common CUDA case.
+    Counters are lifetime peaks (reading never resets); host usage is not process RSS; unsupported
+    counters are absent rather than zeroes. ``synchronize`` is an opt-in measurement barrier.
+    ``device_prefix`` names the torch device module (default ``cuda``); perf stays free of twinkle imports.
     """
     import psutil
 

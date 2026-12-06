@@ -1,16 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Pure-logic tests for the ``_not_encoded`` probe on both model backends.
-
-``_not_encoded`` decides whether ``forward`` must run ``template.batch_encode`` on its inputs (a raw
-Trajectory) or hand them straight to the processor (an already-encoded feature). It is a staticmethod
-with no model state, so these cases call it directly on CPU.
-
-The load-bearing case is the GROUP-shaped embedding / reranker row: one row carries an anchor plus its
-candidates under prefixed keys (``anchor_input_ids`` / ``positive_input_ids`` / ``negative0_input_ids``)
-and the processor splits it into flat per-sequence rows later. A bare-``input_ids``-only probe reads
-such a row as raw and re-encodes it, which dies on the missing ``messages`` key. The probe must treat
-ANY ``*input_ids`` / ``*input_embedding`` field as encoded.
-"""
+"""``_not_encoded`` must treat ANY ``*input_ids`` / ``*input_embedding`` field as encoded,
+including GROUP-shaped embedding/reranker rows and packed list-of-list batches."""
 import pytest
 
 from twinkle.model.transformers.transformers import TransformersModel
@@ -37,7 +27,7 @@ _PACKED_GROUP = [[_GROUP, _GROUP]]
     (_RAW, True),  # raw -> must re-encode
     (_FLAT, False),  # bare input_ids -> encoded
     (_INPUT_EMBEDDING, False),  # precomputed embedding -> encoded
-    (_GROUP, False),  # group-shaped encoded row -> encoded (the regression this guards)
+    (_GROUP, False),  # group-shaped encoded row -> encoded
 ])
 def test_transformers_not_encoded(row, expected):
     assert TransformersModel._not_encoded(dict(row)) is expected

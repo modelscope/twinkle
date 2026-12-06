@@ -1,8 +1,7 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 """NCCL backend: a ``ProcessGroupNCCL`` over its own ``TCPStore``, outside the default world.
 
-Serves CUDA devices (NVIDIA GPU and CUDA-compatible platforms such as Metax). One rank per
-device: NCCL refuses two ranks of one group on the same device.
+One rank per device: NCCL refuses two ranks of one group on the same device.
 """
 from __future__ import annotations
 from datetime import timedelta

@@ -1,22 +1,9 @@
 #!/usr/bin/env python
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Real end-to-end tests for the vLLM *Sampler* seam -- one layer above the engine.
+"""End-to-end vLLMSampler.sample() tests: real weights, real tokenizer, real generation (slow, accel(1)).
 
-``test_sampler_e2e.py`` drives ``VLLMEngine`` directly with raw token ids. These tests drive the public
-``vLLMSampler.sample()`` the way training and inference actually call it: a real ``Template`` encodes a
-Trajectory (chat messages), the vLLM engine generates, and the sampler assembles decoded ``SampleResponse``
-objects. Green here means the whole path -- template encode -> engine generate -> response assembly -> the
-InputFeature fast-path that skips the template -- is wired correctly, which is what "the sampler works" has
-to mean. Nothing is stubbed: real weights, real tokenizer, real generation.
-
-Heavy: real model load + GPU. Gated by the project tiering (``slow`` + ``accel(1)``), so a capable box runs
-it while ``pytest -m 'not slow'`` (CI) and CPU-only boxes skip. A warm ModelScope cache lets it run offline.
-
-Environment:
-    TWINKLE_MODEL_ID: model to sample from (default Qwen/Qwen2.5-0.5B-Instruct, small and cache-friendly)
-    TWINKLE_MAX_MODEL_LEN: max model length (default 512)
-    TWINKLE_VL_MODEL_DIR: local Qwen3-VL checkpoint for the remote image resize regression
-    TWINKLE_QWEN35_MODEL_DIR: local Qwen3.5 checkpoint for the same regression
+Env: TWINKLE_MODEL_ID, TWINKLE_MAX_MODEL_LEN, TWINKLE_VL_MODEL_DIR, TWINKLE_QWEN35_MODEL_DIR
+(local checkpoints for the multimodal round-trip cases). A warm ModelScope cache lets it run offline.
 """
 import os
 
@@ -50,11 +37,7 @@ def _model_is_cached() -> bool:
 
 @pytest.fixture(scope='module')
 def sampler():
-    """Build one real vLLMSampler for the whole module; engine startup is the expensive part.
-
-    A single GPU is forced (``tensor_parallel_size=1``) and memory capped so the test coexists with whatever
-    else holds the card. The Template loads only the tokenizer from the same weights.
-    """
+    """One real vLLMSampler for the module: tp=1 and capped memory so it coexists with other card users."""
     if not _model_is_cached():
         try:
             import urllib.request
@@ -110,11 +93,7 @@ def test_sample_from_trajectory_encodes_generates_and_decodes(sampler):
 
 
 def test_greedy_sampling_is_deterministic_through_the_whole_path(sampler):
-    """temperature=0 must give identical tokens across calls -- a real behavioural property, not a smoke test.
-
-    This pins that sampling params actually reach the engine (a wiring break would silently fall back to the
-    engine default and diverge), without asserting brittle exact wording from a 0.5B model.
-    """
+    """temperature=0 must give identical tokens across calls, pinning that sampling params reach the engine."""
     traj = {'messages': [{'role': 'user', 'content': 'Name one primary colour.'}]}
     first, _ = _tokens_of(sampler.sample([traj], sampling_params=_greedy())[0])
     second, _ = _tokens_of(sampler.sample([traj], sampling_params=_greedy())[0])

@@ -1,13 +1,9 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 """Built-in default mapping: target -> replacement (KernelChoice).
 
-Pure data file: never imports transformers / torch_npu / liger_kernel, no side effects;
-targets are uniformly dotted-path strings (class targets are resolved by default_installer into __class__ replacement,
-targets whose family is not installed are skipped at DEBUG level during install).
-
-``kernelize(model)`` ≡ ``kernelize(model, DEFAULT_KERNEL_CONFIG)``。
-User customization = copy + override: ``{**DEFAULT_KERNEL_CONFIG, <target>: <value>}`` --
-the mapping fully replaces the default config, it is not incremental. This dict must not be mutated in place at runtime.
+Pure data: no transformers / torch_npu / liger_kernel imports, no side effects; targets are
+dotted-path strings. A user mapping fully replaces this config (copy + override), it is not
+incremental; this dict must not be mutated in place at runtime.
 """
 from __future__ import annotations
 
@@ -80,9 +76,8 @@ def _build() -> dict[Any, Any]:
             cfg[f'{mod}.{mlp}.forward'] = KernelChoice(op='swiglu', backends=('npu', 'liger'))
 
     # Qwen MoE: dense trio + moe_experts / moe_block
-    # moe_experts default chain ('npu',): liger's LigerExperts class replacement only
-    # takes effect when explicitly chosen by the user; it never blocks the npu CANN
-    # grouped-matmul fast path (absorbs the drop semantics of the old _prefer_cann_on_npu)
+    # moe_experts default chain ('npu',): liger's LigerExperts replacement only applies when
+    # explicitly chosen by the user; it never blocks the npu CANN grouped-matmul fast path.
     for mod, rms, mlp, experts, block in _QWEN_MOE:
         cfg[f'{mod}.{rms}'] = KernelChoice(op='rms_norm', backends=('npu', 'liger'))
         cfg[f'{mod}.apply_rotary_pos_emb'] = KernelChoice(op='rotary', backends=_rope_backends(mod))

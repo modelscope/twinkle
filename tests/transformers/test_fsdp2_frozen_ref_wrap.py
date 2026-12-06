@@ -1,24 +1,7 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""defect110 permanent gate: a frozen FSDP2 reference must wrap WITHOUT an optimizer.
-
-The separate KL reference (GRPO sync_ref_model / full-param separate-ref) is forward-only: it has
-no optimizer and never will. ``Accelerator.prepare``'s FSDP2 guard refuses model-only calls
-("a model and optimizer must be passed together"), so the reference died at its first
-``_lazy_wrap_model`` before any KL was computed. ``wrap_model`` must route the model-only FSDP2
-case through ``_prepare_fsdp2`` (every optimizer step there is conditional) instead.
-
-PLAN (case | input | expected | failure it kills):
-1 frozen model-only wrap | real 2-rank gloo FSDP2, requires_grad_(False) Qwen2, wrap_model(model)
-  | FSDP-managed model, forward runs | the accelerate model-only refusal (defect110 exact old red)
-2 trainable model+optimizer control | same mesh, wrap_model(model, optimizer) | prepared via
-  prepare(), optimizer params are the wrapped model's objects | regression on the training path
-  the fix must not touch
-3 frozen forward value | wrapped frozen model logits vs the pre-wrap eager logits | identical
-  (sharding is lossless) | a wrap that silently changes reference outputs (KL anchor corruption)
-
-Reverse-verify: removing the model-only branch (always prepare()) turns case 1 RED with the
-accelerate ValueError; cases 2/3 stay GREEN.
-"""
+"""A frozen FSDP2 reference must wrap WITHOUT an optimizer: wrap_model routes the
+model-only FSDP2 case through _prepare_fsdp2, since Accelerator.prepare refuses
+model-only calls."""
 import os
 import time
 from datetime import timedelta
@@ -53,9 +36,8 @@ def _wrap_frozen_reference(rank, directory):
             from accelerate.utils import DistributedType
             strategy.accelerator.state.distributed_type = DistributedType.FSDP
             strategy.accelerator.state.fsdp_plugin = strategy._fsdp_config_from_device_mesh(mesh, None, False)
-            # accelerate's fsdp2_prepare_model shards on state.device_mesh; without one, fully_shard
-            # builds its DEFAULT mesh, which current torch pins to cuda whenever CUDA is visible --
-            # moving this CPU/gloo reference to cuda:0. Hand it the CPU mesh the gate runs on.
+            # fsdp2_prepare_model shards on state.device_mesh; without one, fully_shard's default
+            # mesh pins to cuda whenever CUDA is visible -- hand it the CPU mesh the gate runs on.
             from accelerate import ParallelismConfig
             from torch.distributed.device_mesh import init_device_mesh
             strategy.accelerator.state.parallelism_config = ParallelismConfig(dp_shard_size=2)

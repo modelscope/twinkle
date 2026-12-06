@@ -1,15 +1,8 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Engine-agnostic non-blocking generation submission: the retired quartet, archived with TQ.
+"""Engine-agnostic non-blocking generation submission, archived with the TQ samplers.
 
-The live samplers dropped this mixin -- the submit/pause/stop Future contract in
-:class:`~twinkle.sampler.base.Sampler` replaced the two-step ``submit_generation`` /
-``collect_generation`` protocol, so the driver-side ``_generation_owners`` ledger and its lifecycle
-bookkeeping no longer exist in the runtime path. The TransferQueue samplers in this archived package
-still subclass the quartet, so the implementation moved here unchanged; nothing outside ``legacy/``
-should import it.
-
-Contract for a concrete subclass: be decorated with ``@remote_class()``, own a running background event
-loop at ``self._async_loop``, initialise ``self._generation_submissions`` to a dict, and implement
+Concrete subclasses must be ``@remote_class()``-decorated, own a running background event loop at
+``self._async_loop``, initialise ``self._generation_submissions`` to a dict, and implement
 ``async def _generate_inputs(self, inputs, sampling_params, *, adapter_name, adapter_path,
 use_base_model, allow_partial_rollout) -> list[SampleResponse]``.
 """
@@ -85,9 +78,7 @@ class GenerationOwner:
 class GenerationSubmissionMixin:
     """The non-blocking submit/poll/collect/cancel generation API, engine-agnostic.
 
-    See the module docstring for the concrete-subclass contract. Everything except the single
-    ``_generate_inputs`` coroutine is the same ``Future`` bookkeeping regardless of the engine, so it is
-    defined once here.
+    See the module docstring for the concrete-subclass contract.
     """
 
     def _check_generation_control(self):
@@ -288,16 +279,10 @@ class GenerationSubmissionMixin:
     ) -> dict[str, Any]:
         """Submit a sampling shard without blocking the Ray actor.
 
-        The generated responses stay local to this DP worker until :meth:`collect_generation` consumes
-        them. This gives a driver-overlapped RL loop (and the HTTP data-plane service) fast admission:
-        the call returns as soon as the work is scheduled on the sampler's background event loop, so the
-        caller can go train the previous batch while this one generates.
-
-        ``allow_partial_rollout`` makes each generation resumable: when an in-place weight republish aborts
-        it (:meth:`~twinkle.sampler.partial_rollout.PartialRolloutMixin.abort_all_inflight`), the generation
-        continues from the tokens it already produced on the fresh weights instead of returning truncated,
-        so a deep buffer can overwrite the sampler's single live weight copy soundly. Off by default: an
-        abort then simply ends the generation with whatever it produced.
+        Responses stay local to this DP worker until :meth:`collect_generation` consumes them;
+        the call returns as soon as the work is scheduled on the sampler's background event loop.
+        ``allow_partial_rollout`` makes each generation resumable after an in-place weight
+        republish aborts it (off by default: an abort ends the generation with what it produced).
         """
         if submission_id in self._generation_submissions:
             raise KeyError(f'generation submission already exists: {submission_id}')

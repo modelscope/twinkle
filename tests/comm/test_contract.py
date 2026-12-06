@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""The contract ``Communicator`` enforces for every backend, plus single-process Gloo checks."""
 import logging
 import time
 from datetime import timedelta

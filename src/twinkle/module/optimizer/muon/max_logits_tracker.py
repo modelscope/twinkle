@@ -14,30 +14,13 @@ logger = get_logger()
 class MaxLogitsTracker:
     """The largest attention logit seen since the last read, for QK-Clip to scale against.
 
-    QK-Clip needs a quantity the training loop never produces: the peak pre-softmax attention score.
-    Attention implementations do not report it, and there is no argument to ask for it, so it is taken
-    by wrapping the functions that compute it. The wrapping is global and permanent once installed,
-    which is why :class:`MuonClip` only installs it when QK-Clip is actually on.
+    Taken by globally wrapping the attention entry points (installed only when QK-Clip is on).
+    Eager attention records the exact score; SDPA/FlashAttention only allow the bound
+    ``max||q|| * max||k|| * scale`` (errs toward clipping). Kernels outside the wrapped entries
+    record nothing, and :class:`MuonClip` says so.
 
-    What gets recorded depends on the attention implementation:
-
-    - Eager attention reaches ``softmax`` with the scores themselves, so the value is exact.
-    - SDPA and FlashAttention keep the scores internal, so only a bound is available:
-      ``max(qk^T * scale) <= max||q|| * max||k|| * scale``. QK-Clip then triggers earlier than it
-      strictly needs to, which errs toward clipping rather than toward missing a spike.
-
-    FlashAttention is wrapped at every entry that takes ``(q, k, v)``: the dense
-    ``flash_attn_func`` and the varlen / packed ``flash_attn_varlen_func`` /
-    ``_flash_attn_forward``. An attention kernel outside these entry points (Transformer Engine,
-    a platform's fused attention) records nothing; :class:`MuonClip` says so instead of
-    clipping silently never.
-
-    One scalar covers the whole step -- not per layer, not per head -- because that is what the clip
-    decision uses.
-
-    The maximum is kept as a device tensor rather than a Python float: reading it per call would
-    synchronise the device on every attention layer of every step, and the only consumer is
-    ``step()``, once.
+    One scalar covers the whole step. Kept as a device tensor (read once in ``step()``) to avoid
+    a per-attention-layer device sync.
     """
 
     _max_logits: Optional[torch.Tensor] = None
@@ -122,11 +105,8 @@ class MaxLogitsTracker:
 
         F.scaled_dot_product_attention = sdpa
 
-    #: Every FlashAttention entry that starts with ``(q, k, v)``: dense, varlen, the shared
-    #: forward. Wrapping only the dense one left every packed / varlen sequence unrecorded.
-    # ``flash_attn_varlen_func`` / ``_flash_attn_varlen_forward`` are FA2's names of the varlen
-    # entries. FA3 never exported ``_flash_attn_varlen_func``; it routes varlen through
-    # ``flash_attn_varlen_func`` and the unified ``_flash_attn_forward``.
+    #: Every FlashAttention entry starting with ``(q, k, v)``: dense, varlen, the shared forward
+    #: (FA2 and FA3 name the varlen entries differently; wrap them all).
     _FLASH_ENTRIES = ('flash_attn_func', 'flash_attn_varlen_func', '_flash_attn_forward',
                       '_flash_attn_varlen_forward')
 
@@ -134,11 +114,8 @@ class MaxLogitsTracker:
     def _install_flash_attn(cls) -> None:
         import sys
 
-        # The package re-exports the interface's functions; a caller may hold either module's
-        # attribute at call time, so both are wrapped. FA3 ships as the top-level
-        # ``flash_attn_interface`` module instead, which the CP zigzag ring imports its unified op
-        # from, so that namespace is wrapped too. A name already imported into another
-        # module's namespace before ``install`` keeps the original function object.
+        # Wrap both the package and the interface namespaces (callers may hold either), plus FA3's
+        # flash_attn_interface; names imported elsewhere before install keep the original function.
         for module_name in ('flash_attn', 'flash_attn.flash_attn_interface', 'flash_attn_interface'):
             module = sys.modules.get(module_name)
             if module is None:

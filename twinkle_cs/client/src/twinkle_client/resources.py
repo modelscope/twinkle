@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Scoped ownership of a multi-turn rollout's client and execution environments."""
 import threading
 import traceback
 
@@ -9,22 +8,13 @@ from .operations import SequentialOperations, _OperationScope
 class RolloutResources:
     """Create a client and release owned resources after rollout work settles.
 
-    ``with RolloutResources(client_factory) as resources`` creates the client through
-    ``operations``, recording ownership even if the caller is interrupted. A real
-    TwinkleClient is bound to this scope: ordinary model calls and sampler setup
-    automatically wait through interrupts and register results before raising.
-    Model methods expose completed_step_calls and last_checkpoint for local accounting.
-    Sampling keeps the rollout's concurrent execution path. An interrupted or failed
-    managed call stops subsequent managed calls; unscoped clients are unchanged.
-
-    Register the rollout and its driver, in that order, with ``own_rollout``.
-    Register Env components with ``own_environment`` before starting them.
-
-    Exit waits for issued operations, drains the driver and rollout, then shuts down
-    environments and releases training handles before closing the client. Unknown execution
-    or failed closes retain their resource handles on this scope and raise; they are never
-    treated as successful release. Cleanup runs off the caller thread so repeated
-    interrupts cannot skip later resources.
+    Register the rollout and then its driver with ``own_rollout`` (dependents last);
+    register Env components with ``own_environment`` before starting them. Exit waits
+    for issued operations, drains driver and rollout, shuts down environments, releases
+    training handles, then closes the client. Unknown execution or failed closes retain
+    their handles and raise; cleanup runs off the caller thread so repeated interrupts
+    cannot skip later resources. An interrupted or failed managed call stops subsequent
+    managed calls; unscoped clients are unchanged.
     """
 
     def __init__(self, client_factory, **client_kwargs):

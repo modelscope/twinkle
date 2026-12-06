@@ -1,11 +1,8 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 """Twinkle infrastructure: process-level state, ``initialize``, and the remote-call re-exports.
 
-This package keeps the process-level knobs (mode, lazy-collect policy, device groups/mesh,
-notifier) together with :func:`initialize`, the sanctioned setup seam, and :func:`shutdown`. The
-dispatch decorators live in ``.dispatch``, the continuous-work routing in ``.continuous_work`` and the
-replica lifecycle in ``.worker_mixin``; they read the globals above through this module object at call
-time, so a later ``initialize`` is honoured.
+Submodules read the globals through this module object at call time, so a later ``initialize``
+is honoured.
 """
 import json
 import os
@@ -29,10 +26,8 @@ if os.environ.get('TWINKLE_MODE', 'local') == 'ray':
 
 _lazy_collect = True
 
-# Torch process-global init knobs (seed / determinism / tf32), bundled into one dict so a new knob never
-# means a new initialize()/create_workers() argument or a new env var. Each only takes effect in the
-# process that runs the compute, so the set is published to every Ray worker through the
-# EXTRA_TORCH_KWARGS env var and re-applied there; _torch_setup owns the whole mechanism.
+# Torch process-global init knobs (seed / determinism / tf32), published to every Ray worker
+# through EXTRA_TORCH_KWARGS and re-applied there; _torch_setup owns the whole mechanism.
 _extra_torch_kwargs: Dict[str, Any] = _torch_setup.normalize(None)
 
 _device_group: Optional[List[DeviceGroup]] = None
@@ -78,9 +73,8 @@ def initialize(mode: Literal['local', 'ray'] = 'local',
             'local': Run with a single GPU, or torchrun.
             'ray': Run in ray cluster.
         nproc_per_node: The device stride of one node under ``'ray'``: ranks map to (node, device)
-            by ``rank // stride`` / ``rank % stride``. ``None`` (default) reads it from the Ray
-            cluster -- the smaller of the plan's rank span and the largest per-node device count an
-            alive node reports (``ResourceManager.infer_nproc_per_node``). Unused under ``'local'``.
+            by ``rank // stride`` / ``rank % stride``. ``None`` (default) infers it from the Ray
+            cluster (``ResourceManager.infer_nproc_per_node``). Unused under ``'local'``.
         ncpu_proc_per_node: The CPU processes count per node.
         extra_torch_kwargs: Per-process PyTorch init knobs, bundled so a new one needs no new argument
             (see ``_torch_setup``): ``seed`` (seed everything with this), ``full_determinism`` (freeze
@@ -99,9 +93,8 @@ def initialize(mode: Literal['local', 'ray'] = 'local',
     global _mode, _device_group, _extra_torch_kwargs, _lazy_collect, _device_mesh, _name, _notifier
     assert mode in ('local', 'ray')
     if mode == 'ray' and os.environ.get('TORCHELASTIC_USE_AGENT_STORE', '').lower() == 'true':
-        # torchrun sets this on the processes it launches, and the Ray workers inherit the driver's
-        # environment wholesale: their process-group rendezvous then opens no listening store and
-        # blocks to its timeout. A ray driver is ONE plain process; torchrun belongs to mode='local'.
+        # torchrun's TORCHELASTIC_USE_AGENT_STORE is inherited by Ray workers and hangs their
+        # process-group rendezvous; a ray driver must be one plain process (torchrun => mode='local').
         raise ValueError(
             "mode='ray' cannot be started by torchrun: the launcher's TORCHELASTIC_USE_AGENT_STORE=True "
             "is inherited by every Ray worker and hangs their process-group initialisation. Start the "
@@ -118,9 +111,8 @@ def initialize(mode: Literal['local', 'ray'] = 'local',
     if global_device_mesh is not None:
         _device_mesh = global_device_mesh
 
-    # Seed + set determinism/tf32 in THIS process, and publish the knob set for the Ray workers (which
-    # inherit env, not this process's globals). In local/torchrun mode this process does the compute; in
-    # ray mode the driver still runs its own light compute (e.g. collect), so both want it applied here.
+    # Seed + set determinism/tf32 in THIS process and publish the knobs for the Ray workers,
+    # which inherit env, not this process's globals.
     _extra_torch_kwargs = _torch_setup.apply(extra_torch_kwargs)
     encoded = _torch_setup.to_env_value(_extra_torch_kwargs)
     if os.environ.get(_torch_setup.EXTRA_TORCH_KWARGS_ENV) != encoded:

@@ -1,10 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""H02b T7: the lazy export surface of twinkle.model resolves key_belongs_to_adapter.
-
-The predicate itself is covered at tests/model/test_state_dict_utils.py::TestKeyBelongsToAdapter;
-this pins the module-level lazy-export wiring added in the range (a typo there is an ImportError
-at every consumer's `from twinkle.model import key_belongs_to_adapter`).
-"""
+"""The lazy export surface of twinkle.model must resolve key_belongs_to_adapter to the real predicate."""
 from __future__ import annotations
 
 

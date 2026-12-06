@@ -81,9 +81,8 @@ def _force_packed_linear_attention(model: torch.nn.Module, position_ids: torch.T
 
         def _packed_forward(mod, hidden_states, cache_params=None, cache_position=None, attention_mask=None,
                             **kwargs):
-            # transformers >=5.12 forwards the decoder layer's generation-side kwargs (use_cache,
-            # output_attentions, ...) into the token mixer; the packed training baseline never
-            # consumes them, but the signature must admit them.
+            # transformers >=5.12 forwards generation-side kwargs into the token mixer; the
+            # packed baseline never consumes them, but the signature must admit them.
             packed_ctx = SimpleNamespace(
                 world_size=1,
                 sp_world_size=1,
@@ -466,17 +465,9 @@ if __name__ == '__main__':
 
 
 def _pin_cpu_torch_kernels():
-    """Force the pure-torch kernel surface for this CPU worker's process.
-
-    transformers 5.16 wraps the causal_conv1d/fla entry points with
-    use_kernel_func_from_hub_with_fallback: the module global IS the torch fallback
-    body, wrapped so an installed causal_conv1d/fla package (GPU/triton kernels) takes
-    priority over it. Nulling the globals -- the <=5.15 contract, where forward()
-    None-checked an instance binding and fell back to torch -- now kills the fallback
-    itself (TypeError: 'NoneType' object is not callable). Unwrap each global to its
-    pure-torch body instead, and null twinkle's SP kernel selectors so the SP lane
-    takes its torch fallback too. Spawned subprocess only; no leak to other tests.
-    """
+    """Force the pure-torch kernel surface: unwrap each kernel global to its torch fallback
+    body (nulling them kills the fallback under the hub-kernel wrapper), and null twinkle's
+    SP kernel selectors so the SP lane takes its torch fallback too. Subprocess only."""
     from importlib import import_module
     modeling = import_module('transformers.models.qwen3_5.modeling_qwen3_5')
     for name in ('causal_conv1d_fn', 'causal_conv1d_update',

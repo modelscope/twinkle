@@ -1,14 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Clip-rate panels and sampler reconciliation for the GRPO metric family.
-
-The clip panel (``train/clip_ratio*``) only appears when the caller passes ``advantages``,
-and GSPO/CISPO differ from GRPO *only* in how that panel is computed. The sampler
-reconciliation keys (``train/sampler_logp_*`` / ``train/sampler_token_delta``) only appear
-when ``sampler_logps`` is passed; they are assertion-style probes for engine drift.
-
-Every case drives real tensors through ``accumulate`` -> ``calculate`` and pins the reported
-numbers against hand-computed log ratios.
-"""
+"""Clip panels appear only with ``advantages``; sampler reconciliation keys only with ``sampler_logps``."""
 import math
 
 import pytest
@@ -22,9 +13,7 @@ def _metric(cls, **kwargs):
     return cls(device_mesh=None, process_group=None, **kwargs)
 
 
-# ---------------------------------------------------------------------------
-# GRPO: token-level clip rate, gated by advantage sign
-# ---------------------------------------------------------------------------
+# ── GRPO: token-level clip rate, gated by advantage sign ────────────────────
 
 class TestGRPOClipPanel:
 
@@ -84,9 +73,7 @@ class TestGRPOClipPanel:
         assert 'train/clip_ratio' not in result
 
 
-# ---------------------------------------------------------------------------
-# CISPO: token-level clip rate, unconditional on advantage sign
-# ---------------------------------------------------------------------------
+# ── CISPO: token-level clip rate, unconditional on advantage sign ───────────
 
 class TestCISPOClipPanel:
 
@@ -105,9 +92,7 @@ class TestCISPOClipPanel:
         assert result['train/clip_ratio'] == pytest.approx(1.0)
 
 
-# ---------------------------------------------------------------------------
-# GSPO: clip rate over the per-sequence geometric-mean ratio
-# ---------------------------------------------------------------------------
+# ── GSPO: clip rate over the per-sequence geometric-mean ratio ──────────────
 
 class TestGSPOClipPanel:
 
@@ -147,9 +132,7 @@ class TestGSPOClipPanel:
         assert result['train/clip_ratio'] == pytest.approx(0.0)
 
 
-# ---------------------------------------------------------------------------
-# Sampler reconciliation (``sampler_logps``)
-# ---------------------------------------------------------------------------
+# ── Sampler reconciliation (``sampler_logps``) ──────────────────────────────
 
 class TestSamplerReconciliation:
 
@@ -206,9 +189,7 @@ class TestSamplerReconciliation:
         assert 'train/sampler_token_delta' not in result
 
 
-# ---------------------------------------------------------------------------
-# High-KL token probe (``top_k_kl``)
-# ---------------------------------------------------------------------------
+# ── High-KL token probe (``top_k_kl``) ──────────────────────────────────────
 
 class TestHighKLRecords:
 
@@ -259,9 +240,7 @@ class TestHighKLRecords:
         assert [record['token_id'] for record in records] == [10, 11, 12]
 
 
-# ---------------------------------------------------------------------------
-# Temperature rescaling and multi-micro-batch bookkeeping
-# ---------------------------------------------------------------------------
+# ── Temperature rescaling and multi-micro-batch bookkeeping ─────────────────
 
 class TestGRPORescalingAndBatching:
 
@@ -346,9 +325,7 @@ class TestGRPORescalingAndBatching:
         assert result['train/mean_new_logp'] == pytest.approx(-1.0)
 
 
-# ---------------------------------------------------------------------------
-# Input normalisation and defensive skips
-# ---------------------------------------------------------------------------
+# ── Input normalisation and defensive skips ─────────────────────────────────
 
 class TestGRPOInputHandling:
 

@@ -1,11 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""H02b T41: the IPC REP socket is closed on EVERY exit of _receive_weights_from_ipc.
-
-A leaked open socket makes a later GC of the cached context block forever in
-``__del__ -> destroy -> term()``. Both exit legs are driven with REAL zmq over inproc (no peer
-for the timeout leg; a real authenticated REQ peer for the empty-sync leg) -- no socket mocks.
-The recording context only observes which sockets the production code creates.
-"""
+"""The IPC REP socket must be closed on every exit of _receive_weights_from_ipc (a leak blocks GC)."""
 from __future__ import annotations
 
 import threading

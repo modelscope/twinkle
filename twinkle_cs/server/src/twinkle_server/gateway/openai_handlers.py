@@ -1,11 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""
-OpenAI-compatible gateway handlers.
-
-Endpoints /chat/completions and /models registered via _register_openai_routes(app, self_fn).
-Translates OpenAI request/response shapes and proxies to the existing sampler
-/twinkle/sample (non-streaming) or /twinkle/sample_stream (streaming) routes.
-"""
 from __future__ import annotations
 import asyncio
 import logging
@@ -116,16 +109,10 @@ def _sample_wait_timeout() -> float:
 
 async def _resolve_sampler_envelope(gateway: GatewayServer, sampler_data: dict[str, Any],
                                     request: Request) -> types.TaskEnvelope | None:
-    """Resolve the sampler's TaskEnvelope to a terminal state.
-
-    ``/twinkle/sample`` always answers with a TaskEnvelope; a slow sample is
-    still ``queued``/``running`` when the proxy returns. Polling the shared
-    state backend is the only way to obtain its result without changing the
-    upstream wire contract. Returns ``None`` when the future record was lost.
-
-    ``TWINKLE_OPENAI_SAMPLE_TIMEOUT`` bounds the entire terminal-state wait,
-    including state reads. Client disconnection is checked between long polls.
-    """
+    """Resolve the sampler's TaskEnvelope to a terminal state by polling the shared
+    state backend; None when the future record was lost.
+    ``TWINKLE_OPENAI_SAMPLE_TIMEOUT`` bounds the whole wait; client disconnection is
+    checked between long polls."""
     envelope = types.TaskEnvelope.model_validate(sampler_data)
     if envelope.status in types.TERMINAL_STATUSES:
         return envelope
@@ -134,9 +121,8 @@ async def _resolve_sampler_envelope(gateway: GatewayServer, sampler_data: dict[s
         while envelope.status not in types.TERMINAL_STATUSES:
             if await request.is_disconnected():
                 raise SamplerWaitTimeoutError('Client disconnected while waiting for the sampling task.')
-            # ``poll_future`` waits out its whole window before reporting a missing
-            # record, so check once here: a lost record is a terminal answer, not a
-            # reason to keep the coroutine alive.
+            # poll_future waits out its whole window before reporting a missing record;
+            # check once here so a lost record ends the wait immediately.
             if await gateway.state.get_future(envelope.request_id) is None:
                 return None
             outcome = await poll_future(gateway.state, envelope.request_id)
@@ -163,10 +149,7 @@ def _register_openai_routes(app: FastAPI, self_fn: Callable[[], GatewayServer]) 
             request: Request,
             self: GatewayServer = Depends(self_fn),
     ):
-        """OpenAI-compatible chat completions endpoint.
-
-        Translates OpenAI request to SampleRequest and proxies to the sampler.
-        """
+        """OpenAI-compatible chat completions; translates and proxies to the sampler."""
         body = await request.json()
 
         # Validate and translate
@@ -208,12 +191,7 @@ def _register_openai_routes(app: FastAPI, self_fn: Callable[[], GatewayServer]) 
             request: Request,
             self: GatewayServer = Depends(self_fn),
     ):
-        """OpenAI-compatible text completion endpoint.
-
-        The prompt is wrapped as single-user-turn trajectories (see
-        :func:`translate_completion_request`) and served by the same sampler path as chat,
-        streaming and non-streaming alike.
-        """
+        """OpenAI-compatible text completion endpoint, served by the same sampler path as chat."""
         body = await request.json()
         try:
             sample_request, model = translate_completion_request(body)
@@ -242,11 +220,8 @@ def _register_openai_routes(app: FastAPI, self_fn: Callable[[], GatewayServer]) 
             request: Request,
             self: GatewayServer = Depends(self_fn),
     ):
-        """OpenAI-compatible embeddings endpoint.
-
-        Proxies to the sampler's ``/twinkle/encode`` pooling forward. Only a sampler built with a
-        pooling head can serve it; a generation-only sampler returns an error, which is surfaced as-is.
-        """
+        """OpenAI-compatible embeddings; proxies to /twinkle/encode. Requires a sampler
+        with a pooling head; a generation-only sampler's error is surfaced as-is."""
         body = await request.json()
         try:
             encode_request, model = translate_embedding_request(body)
@@ -266,13 +241,8 @@ def _register_openai_routes(app: FastAPI, self_fn: Callable[[], GatewayServer]) 
             request: Request,
             self: GatewayServer = Depends(self_fn),
     ):
-        """Rollout inference: batched token ids + logprobs for RL training.
-
-        Accepts a list of infer requests (or ``{'infer_requests': [...], 'request_config': {...}}``),
-        fans them out to a single batched sampler call, and returns per-prompt token ids, prompt/sequence
-        logprobs and each sequence's ``new_input_feature`` -- the token-in-token-out surface a trainer
-        recomputes ratios against, without re-tokenizing the served text.
-        """
+        """Rollout inference: one batched sampler call returning per-prompt token ids,
+        prompt/sequence logprobs and ``new_input_feature`` (token-in-token-out for RL training)."""
         body = await request.json()
         try:
             sample_request, model = translate_infer_request(body)
@@ -349,11 +319,8 @@ async def _resolve_model_route(
 async def _resolve_sampler_route(
     gateway: GatewayServer, request: Request, model: str, sample_request: dict[str, Any],
 ) -> tuple[_ModelRoute, dict[str, str]] | JSONResponse:
-    """Resolve the sampler behind ``model`` and build the headers its request carries.
-
-    The first step of every OpenAI endpoint, streaming and non-streaming alike, so both answer an
-    unknown model with the same 404: the caller returns the response as is and goes on with the pair.
-    """
+    """Resolve the sampler behind ``model`` and build its request headers; returns
+    the (route, headers) pair or a ready-to-return 404 response."""
     route = await _resolve_model_route(gateway, model, sample_request)
     if route is None:
         return _model_not_found(model)
@@ -406,13 +373,8 @@ def _sampler_http_error(model: str, status: int, message: str) -> JSONResponse:
 
 
 def _deny_without_key(request: Request, api_key: str | None) -> JSONResponse | None:
-    """A 401 when ``api_key`` is configured and the request lacks a matching Bearer token, else None.
-
-    When the gateway was deployed without an ``api_key`` the port is unauthenticated and this is a
-    no-op -- the operator opted out, matching a plain OpenAI server started without ``--api-key``.
-    The comparison is constant-time: a Bearer check on a public port is measurable by anyone who
-    can reach it.
-    """
+    """A 401 when ``api_key`` is configured and the Bearer token does not match, else
+    None (no key = unauthenticated). The comparison is constant-time."""
     if api_key is None:
         return None
     header = request.headers.get('authorization') or ''
@@ -438,19 +400,12 @@ async def _proxy_sample(
     endpoint: str,
     translate: Callable[[dict[str, Any], str], Any],
 ) -> JSONResponse:
-    """Resolve routing, ensure the sampler template, drive one queued task to a terminal state,
-    translate the result.
+    """Resolve routing, ensure the sampler template, drive one queued task to a
+    terminal state, then translate via ``translate(data, model)``.
 
-    The shared body of every non-streaming OpenAI endpoint (chat/completions/infer/embeddings): they
-    differ only in ``endpoint`` and in how the sampler's dict is turned back into an OpenAI shape, which
-    the caller passes as ``translate(data, model)``. Keeping the resolve → template → proxy →
-    wait → error sequence in one place means a fix to routing applies to all of them at once.
-
-    The sampler replies with a TaskEnvelope, and the payload of a completed task rides in
-    ``result`` -- never at the top level. A task that does not settle inside the sampler's inline
-    fast path is long-polled here until it does (see ``_await_terminal_envelope``), so a generation
-    of realistic length still completes within one HTTP call instead of coming back as a pending
-    envelope that would translate into an empty-but-200 response.
+    The completed payload rides in ``envelope.result`` (never at the top level);
+    tasks that miss the sampler's inline fast path are long-polled here so one
+    HTTP call still returns the finished result.
     """
     resolved = await _resolve_sampler_route(gateway, request, model, sample_request)
     if isinstance(resolved, JSONResponse):
@@ -608,26 +563,17 @@ class _SamplerStreamingResponse(Response):
 
 
 def _register_api_key_gate(app: FastAPI, self_fn: Callable[[], GatewayServer]) -> None:
-    """Register the app-level Bearer gate for ``api_key``.
-
-    The gate covers every route, not just the OpenAI endpoints: the tinker training endpoints and
-    the ``/twinkle/*`` task surface are strictly more sensitive than generation, and protecting chat
-    while leaving weight-mutating calls anonymous would be security theater. Liveness probes and
-    the model listing stay open so load balancers can do their job. Registered after the routes
-    (and therefore wrapping the cleanup middleware ``build_deployment_app`` installs) so a rejected
-    request short-circuits before any handler runs.
-    """
+    """Register the app-level Bearer gate covering every route except liveness
+    probes and /models; registered last so a rejected request short-circuits
+    before any handler runs."""
     open_paths = frozenset({'/health', '/ping', '/models', '/twinkle/healthz', '/twinkle/healthz/deep'})
 
     @app.middleware('http')
     async def require_api_key(request: Request, call_next):
         gateway = self_fn()
         if gateway.api_key is not None:
-            # ``request.url.path`` carries the mount prefix (e.g. ``/api/v1/models``) while
-            # ``open_paths`` are app-relative, so strip the gateway's own route_prefix before the
-            # membership test -- otherwise a non-empty prefix (the default) gates the public
-            # discovery/liveness endpoints too, breaking the OpenAI "discovery is open" convention
-            # and load-balancer health probes.
+            # request.url.path includes the mount prefix while open_paths are app-relative;
+            # strip route_prefix first so the default prefix does not gate public endpoints.
             path = request.url.path
             prefix = (gateway.route_prefix or '').rstrip('/')
             if prefix and path.startswith(prefix):
@@ -645,11 +591,8 @@ async def _ensure_template(
     sampler_headers: dict[str, str],
     request: Request,
 ) -> None:
-    """Ensure the sampler has a chat template set for encoding Trajectory inputs.
-
-    Called once per base_model (cached on the ``GatewayServer`` instance). On failure,
-    logs a warning but doesn't block -- the sampler will return its own error if needed.
-    """
+    """Set the sampler chat template once per base_model (cached); failures only
+    log a warning -- the sampler returns its own error if needed."""
     if base_model in gateway._template_initialized:
         return
 

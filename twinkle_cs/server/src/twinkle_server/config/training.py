@@ -1,6 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Training YAML arguments and the controller's validated runtime configuration."""
-
 from __future__ import annotations
 import math
 from typing import TYPE_CHECKING, Any, Literal
@@ -65,22 +63,15 @@ class TrainingArguments(BaseModel):
     task_type: Literal["causal_lm", "embedding", "seq_cls", "reranker", "value", "decision"] | None = None
     num_labels: int | None = Field(default=None, gt=0, strict=True)
     language_model_only: bool | None = Field(default=None, strict=True)
-    # MoE routing replay (R3): build the served model replay-enabled so it can replay
-    # sampler-exported routed_experts. Forwarded verbatim to the model ctor (transformers/
-    # megatron kwargs.pop('enable_router_replay')); the sampler must export routed_experts.
+    # Build the served model replay-enabled so it can replay sampler-exported
+    # routed_experts; forwarded verbatim to the model ctor, and the sampler must export them.
     enable_router_replay: bool = Field(default=False, strict=True)
-    # Attention backend / storage dtype for the served transformers model. Forwarded verbatim to
-    # the model ctor (TransformersModel -> from_pretrained), mirroring the local ModelConfig
-    # ``attn_impl`` / ``torch_dtype`` knobs. A remote packed/padding_free token-level readout (value)
-    # NEEDS this: the processor's packed-batch guard refuses any non-FlashAttention backend, so a
-    # remote value host must be able to request ``flash_attention_2`` (and fp32 storage for the
-    # bf16-autocast precision regime). Without the knob the served model defaults to sdpa and every
-    # packed/padding_free value forward fails (G43 B4).
+    # Attention backend / storage dtype forwarded to the transformers model ctor; a remote
+    # packed/padding_free value readout requires flash_attention_2 (the processor guard refuses others).
     attn_implementation: str | None = None
     torch_dtype: str | None = None
-    # Kernel ops (``DEFAULT_KERNEL_CONFIG`` op names, e.g. ``[fla]``) installed on the served
-    # transformers model. Forwarded verbatim to the model ctor; each op's own availability check
-    # decides the platform, so listing an op another platform lacks is a no-op there.
+    # Kernel op names installed on the served transformers model, forwarded to the ctor;
+    # each op's availability check decides the platform (unsupported ops are a no-op).
     kernels: list[str] | None = None
 
     @field_validator("template")
@@ -139,20 +130,15 @@ class LoraArguments(BaseModel):
     max_loras: int = Field(default=5, gt=0, strict=True)
     max_r: int = Field(default=32, gt=0, strict=True)
     target_modules: str | list[str] = "all-linear"
-    # Label capacity of the pre-allocated classification head on every multi-LoRA slot. A
-    # tenant uses its first ``num_labels`` rows; a tenant with more labels than this is
-    # refused at bind time (raise the capacity and redeploy to serve it).
+    # Label capacity of the pre-allocated head on each multi-LoRA slot; tenants with more
+    # labels are refused at bind time (raise the capacity and redeploy to serve them).
     max_num_labels: int = Field(default=100, gt=0, strict=True)
     hybrid: SpectralHybridArgs | None = None
 
 
 class ModelArgs(TrainingArguments, LoraArguments):
-    """Args for the ``model`` deployment.
-
-    The ``backend`` field selects the model implementation (transformers /
-    megatron / mock) — see ``model/app.py`` for the dispatch site that picks
-    the runtime class based on this value.
-    """
+    """Args for the ``model`` deployment; ``backend`` selects the model
+    implementation (transformers / megatron / mock)."""
 
     model_id: str
     nproc_per_node: int = 1

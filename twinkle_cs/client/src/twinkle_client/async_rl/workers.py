@@ -1,10 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Small client-side lifecycle primitives for composable async-RL workers.
-
-Workers remain concrete long-running roles.  This module deliberately does not
-introduce an algorithm graph or a data-dependency DSL; role implementations
-coordinate through ordinary asyncio queues and server-side DataRefs.
-"""
 from __future__ import annotations
 
 import asyncio

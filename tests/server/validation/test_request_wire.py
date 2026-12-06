@@ -1,11 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Level 1: what a malformed request body looks like on the wire.
-
-Driven through FastAPI's ``TestClient`` against the real route table, so what is asserted
-is the response a client actually receives -- not a schema call in isolation. A rejection
-here happens during body parsing, before any handler runs, which is what makes it free of
-queue and backend side effects.
-"""
 from __future__ import annotations
 
 import pytest
@@ -24,12 +17,8 @@ from twinkle_client._request_builder import request_json
 
 @pytest.fixture(scope='module')
 def client() -> TestClient:
-    """An app carrying the real request models and the shared error handler.
-
-    Handlers are stubs on purpose: the point is that a bad body never reaches one, so a
-    stub that records nothing is the strongest possible witness -- if it is invoked, the
-    check did not happen.
-    """
+    """Real request models plus the shared error handler; stub handlers witness that a bad
+    body never reaches one."""
     app = FastAPI()
     app.add_exception_handler(RequestValidationError, validation_error_handler)
 
@@ -139,22 +128,15 @@ def test_details_locate_the_field_inside_the_body(client):
 
 
 def test_a_token_in_the_body_is_rejected(client):
-    """``token`` comes from the Authorization header only.
-
-    Declaring it as a field would make a body-supplied token *legal* under
-    ``extra='forbid'``, which is a credential-forgery path, not a convenience.
-    """
+    """``token`` comes from the Authorization header only; declaring it as a body field
+    would be a credential-forgery path."""
     assert _post(client, '/forward', _valid_forward(token='stolen')).status_code == 422
     assert 'token' not in model_types.ForwardRequest.model_fields
 
 
 def test_seq_id_is_still_accepted(client):
-    """Strictness must not break the retry idempotency key.
-
-    Were ``seq_id`` undeclared, ``extra='forbid'`` would reject every retried
-    gradient-mutating call -- disabling the dedup that prevents a double-apply. It is
-    declared on the gradient-mutating models only, which is where the client sends it.
-    """
+    """``seq_id`` must stay declared on the gradient-mutating models: ``extra='forbid'``
+    would otherwise reject every retried call, disabling double-apply dedup."""
     assert _post(client, '/forward_backward', _valid_forward(seq_id=4)).status_code == 200
     assert 'seq_id' in model_types.ForwardBackwardTaskRequest.model_fields
     assert 'seq_id' in model_types.AdapterRequest.model_fields
@@ -173,12 +155,8 @@ def test_a_dynamic_plugin_argument_is_accepted_inside_its_region(client):
 
 
 def test_a_non_json_value_fails_in_the_client_before_any_request():
-    """``JsonValue`` earns its keep at Level 0, not Level 1.
-
-    Anything that arrived as JSON is by definition a JSON value, so this annotation can
-    only ever reject something in the caller's own process -- which is the useful place,
-    because the caller still has the offending object and a stack trace pointing at it.
-    """
+    """``JsonValue`` rejects non-JSON values in the caller's own process, where the
+    offending object and stack trace are still available."""
     from pydantic import ValidationError
     with pytest.raises(ValidationError) as raised:
         model_types.SetLossRequest(loss_cls='DPOLoss', adapter_name='a', init_kwargs={'beta': object()}, training_id='training-a')
@@ -186,25 +164,19 @@ def test_a_non_json_value_fails_in_the_client_before_any_request():
 
 
 def test_a_checkpoint_dict_without_its_key_is_a_422_not_a_500(client):
-    """It used to surface as ``KeyError`` -> 500, blaming the server for a bad body."""
+    """A malformed checkpoint dict is a client error (422), not a server crash (500)."""
     response = _post(client, '/save', {'adapter_name': 'a', 'checkpoint_dir': {'wrong': 'shape'}})
     assert response.status_code == 422
 
 
-# --------------------------------------------------------------------------- #
 # Coverage: no twinkle-native route may keep a lax body
-# --------------------------------------------------------------------------- #
 
 # The one twinkle-native route with no request body at all.
 _BODYLESS = {('model', 'GET /healthz')}
 
 
 def test_every_twinkle_route_body_is_strict():
-    """Enumerated from the live route table, not from a hardcoded count.
-
-    A count would have to be updated by whoever adds a route -- exactly the person who
-    would also forget the base class.
-    """
+    """Enumerated from the live route table so newly added routes are covered automatically."""
     from fastapi.routing import APIRoute
     from tests.server.contract.client_api_harness import build_model_app, build_processor_app, build_sampler_app
 
@@ -226,17 +198,8 @@ def test_every_twinkle_route_body_is_strict():
                            f'field reaches the backend instead of failing: {offenders}')
 
 
-# --------------------------------------------------------------------------- #
-# Regression: the sampler routes must bind the sampler-domain models, not model.py's
-#
-# ``sampler.py`` and ``model.py`` once both declared bare ``AddAdapterRequest`` /
-# ``SetTemplateRequest``. Because the handler does ``import twinkle.protocol.types as
-# types`` and the package ``__init__`` re-exported ``model.py`` first,
-# ``types.AddAdapterRequest`` resolved to *model.py*'s model -- whose ``config`` is a
-# ``str``, so it rejected the dict a real ``add_adapter_to_sampler`` call sends. The
-# Sampler-prefixed names remove the collision; this pins the binding so it cannot
-# silently regress.
-# --------------------------------------------------------------------------- #
+# Sampler routes must bind the Sampler-prefixed models: bare names collide with model.py's
+# same-named classes (``config: str``), which reject the dict a real client sends.
 
 
 def _body_model(app, path: str):
@@ -258,15 +221,15 @@ def test_sampler_routes_bind_sampler_domain_models():
 
 
 def test_sampler_add_adapter_accepts_a_dict_config_where_model_rejects_it():
-    """The exact divergence the collision hid: the client sends ``config`` as a dict."""
+    """The sampler model accepts a dict ``config``; model.py's declares ``config: Optional[str]``."""
     from twinkle.protocol.types import model as model_types
     from twinkle.protocol.types import sampler as sampler_types
 
     # The sampler contract (``config: Any``) accepts the LoRA config dict the client sends.
     ok = sampler_types.SamplerAddAdapterRequest(adapter_name='a', config={'r': 8})
     assert ok.config == {'r': 8}
-    # model.py's same-shaped-name model declares ``config: Optional[str]`` and would 422 it,
-    # which is why the two must not share a bare class name.
+    # model.py's same-shaped-name model declares ``config: Optional[str]`` and would 422 it;
+    # the two must not share a bare class name.
     with pytest.raises(ValidationError):
         model_types.AddAdapterRequest(adapter_name='a', config={'r': 8})
 

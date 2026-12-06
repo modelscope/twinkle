@@ -1,6 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""vLLM delta weight transfer based on verl."""
-
 from __future__ import annotations
 
 import inspect
@@ -68,15 +66,8 @@ def require_vllm_delta_support() -> None:
 
 
 def is_moe_model(hf_config) -> bool:
-    """Whether vLLM will treat this HF config as a MoE model.
-
-    Delta updates require the Triton MoE backend, so this check must agree with
-    the engine's own MoE detection: expert counts may live under a different
-    attribute (Dbrx ``moe_num_experts``, DeepSeek ``n_routed_experts``, Mixtral
-    ``num_local_experts``) or on a nested text config (multimodal MoE). The
-    fallback mirrors vLLM's attribute list for configs its convertor cannot
-    process.
-    """
+    """Whether vLLM will treat this HF config as a MoE model; must agree with the engine's own
+    detection (expert counts may live under different attributes or on a nested text config)."""
     try:
         from vllm.transformers_utils.config import get_hf_text_config
         from vllm.transformers_utils.model_arch_config_convertor import (
@@ -340,9 +331,8 @@ class TwinkleDeltaHCCLUpdateInfo(WeightTransferUpdateInfo):
 class TwinkleDeltaHCCLWeightTransferEngine(TwinkleDeltaIPCWeightTransferEngine):
     """Consume Twinkle DeltaFlush payloads straight from the trainer's HCCL broadcasts (Ascend NPU).
 
-    The vLLM worker joins the trainer's broadcast group itself: one manifest subscription plus
-    one or two broadcasts per flush. The SUB is connected before the communicator is built, and
-    both are created once and reused across sessions.
+    The worker joins the trainer's broadcast group itself; the SUB is connected before the
+    communicator is built, and both are created once and reused across sessions.
     """
 
     init_info_cls = TwinkleDeltaHCCLInitInfo

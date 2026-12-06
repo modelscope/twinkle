@@ -1,11 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Tests for the ``Platform`` backend-capability queries.
-
-These pin the contract that replaced the scattered
-``Platform.get_platform().__name__ == 'XPU'`` string comparisons: the base
-class provides the CUDA-like default and each platform overrides only what
-actually differs.
-"""
 import hashlib
 import os
 import sys
@@ -30,7 +23,7 @@ def test_gpu_uses_base_defaults():
 
 
 def test_npu_overrides_device_capability_hooks():
-    """The B-class NPU branches now live on the platform, not in components."""
+    """NPU device-capability hooks live on the platform, not in components."""
     assert NPU.requires_gloo_subgroups() is True
     assert NPU.synthesizes_causal_mask() is True
     assert NPU.packs_padded_cu_seqlens() is True
@@ -45,7 +38,7 @@ def test_npu_overrides_c_class_workarounds():
     group) also route through platform hooks; base defaults keep GPU behaviour."""
     assert NPU.aligns_param_dtype_to_base() is True
     assert GPU.aligns_param_dtype_to_base() is False
-    # resolve_object_collective_group must respect the #185 FSDP guard.
+    # resolve_object_collective_group must respect the FSDP guard.
     fsdp_mesh = SimpleNamespace(has_dim=lambda dim: dim == 'fsdp')
     assert NPU.resolve_object_collective_group(fsdp_mesh) is None
     assert GPU.resolve_object_collective_group(SimpleNamespace()) is None
@@ -90,23 +83,16 @@ def test_accelerators_require_unbound_default_pg(platform_cls):
 
 
 def test_only_xpu_guards_subgroup_creation():
-    """The pre-``new_group`` guard is XPU-only and must stay that way.
-
-    NPU clears the binding once after ``init_process_group`` (to keep Gloo DP
-    subgroups decoupled); it never needed the second guard before Megatron's
-    ``new_group``, so answering ``True`` here would change NPU behaviour.
-    """
+    """The pre-``new_group`` guard is XPU-only: NPU clears the binding once after
+    ``init_process_group``, and answering ``True`` here would change NPU behaviour."""
     assert XPU.requires_unbound_pg_for_subgroups() is True
     assert NPU.requires_unbound_pg_for_subgroups() is False
 
 
 def test_xpu_overrides_capabilities_explicitly():
-    """XPU subclasses GPU for implementation reuse, not behavioural equality.
-
-    Any capability that differs must appear in ``XPU.__dict__``; silently
-    inheriting GPU's answer is the failure mode this guards against (e.g.
-    inheriting the NCCL checkpoint engine deadlocks weight sync on BKCL).
-    """
+    """XPU subclasses GPU for implementation reuse, not behavioural equality: any differing
+    capability must appear in ``XPU.__dict__`` (inheriting the NCCL engine deadlocks weight sync
+    on BKCL)."""
     assert issubclass(XPU, GPU), 'XPU is expected to reuse the cuda-alike GPU implementation'
     for capability in ('bootstrap', 'requires_unbound_default_pg', 'requires_unbound_pg_for_subgroups',
                        'ray_resources', 'checkpoint_engine'):
@@ -161,10 +147,8 @@ def test_xpu_vllm_uuid_passes_through(monkeypatch):
 
 
 def test_metax_keeps_gpu_behaviour():
-    """Metax (MACA) is CUDA-compatible at the torch level, so it inherits GPU
-    wholesale -- including the NCCL checkpoint engine, which ms-swift validated
-    on real Metax hardware. The only Metax-specific override is the vLLM patch
-    hook."""
+    """Metax (MACA) is CUDA-compatible at the torch level, so it inherits GPU wholesale including
+    the NCCL checkpoint engine; the only Metax-specific override is the vLLM patch hook."""
     assert issubclass(Metax, GPU)
     assert Metax.requires_unbound_default_pg() is False
     assert Metax.requires_unbound_pg_for_subgroups() is False
@@ -187,21 +171,14 @@ def test_platform_without_checkpoint_engine_raises():
 
 
 def test_manager_and_worker_agree_on_engine():
-    """Driver-side and worker-side engine selection must resolve to the same class.
-
-    ``CheckpointEngineManager`` used to default to ``platform='GPU'``, which
-    always resolves to the NVIDIA platform and therefore picked the NCCL
-    engine even on XPU/NPU, while the workers built the XCCL/HCCL one.
-    """
+    """Driver-side and worker-side engine selection must resolve to the same class on every
+    platform, not always to the GPU/NCCL engine."""
     assert CheckpointEngineManager.decide_backend_engine() is Platform.get_platform().checkpoint_engine()[0]
 
 
 def test_hccl_socket_env_scope_applies_the_layout_then_restores_the_environment(monkeypatch):
-    """HCCL reads its socket layout when it builds a communicator, not when the group is created.
-
-    So the layout has to stay applied until one collective has run, and it must not survive the
-    group: the next group in the same process may need a different one.
-    """
+    """HCCL reads its socket layout when it builds a communicator, so the layout must stay applied
+    until one collective has run and must not survive the group."""
     for key in HCCL_SOCKET_ENV_KEYS:
         monkeypatch.delenv(key, raising=False)
     layout = dict(zip(HCCL_SOCKET_ENV_KEYS, ('23456', '41000-41511', '51000-51511'), strict=True))

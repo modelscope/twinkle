@@ -1,7 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 
-"""Streaming delivery hands out whole batch_size rows of complete groups; an incomplete tail is dropped, never padded."""
-
 import time
 from collections import Counter
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -450,13 +448,8 @@ def test_sync_during_reclaim_replaces_stale_batch_before_spending_last_step():
 
 
 def test_close_mid_lend_settles_the_reclaim_before_returning():
-    """close() must not declare cleanup settled while a delivery is still in its lend->reclaim cycle.
-
-    The component lifecycle release kills the driver actor as soon as close returns; a close that
-    returns mid-cycle truncates the reclaim and strands the trainer merged and CPU-offloaded
-    (G48-b attempt 11: the next forward died on the cuda/cpu device mix). The grow leg here stands
-    in for a slow first-time engine init -- longer than the episode drain, the common case.
-    """
+    """close() must not declare cleanup settled while a delivery is still in its lend->reclaim cycle:
+    returning mid-cycle truncates the reclaim and strands the trainer merged and CPU-offloaded."""
     lending, released, reclaimed = Event(), Event(), Event()
 
     class Adapter:

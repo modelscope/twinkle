@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Real offline ST pipeline: tenant isolation, optimizer continuation and slot reuse."""
 import copy
 
 import pytest

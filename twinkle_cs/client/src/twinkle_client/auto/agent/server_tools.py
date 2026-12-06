@@ -1,6 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-
-"""Private server lifecycle and cluster tools used by ``ToolExecutor``."""
 from __future__ import annotations
 
 import asyncio
@@ -9,11 +7,7 @@ import os
 
 
 class _ServerTools:
-    """Server-side operations mixed into ``ToolExecutor``.
-
-    ``ToolExecutor`` owns the URL value; declaring it here makes that host
-    requirement visible without assigning runtime state in the mixin.
-    """
+    """Server-side operations mixed into ``ToolExecutor``, which owns ``_server_url``."""
 
     _server_url: str | None
 
@@ -148,15 +142,10 @@ class _ServerTools:
 
     @staticmethod
     def _start_ray_cluster(train_gpus: int, sampler_gpus: int) -> str | None:
-        """Start Ray multi-node cluster with GPU partitioning.
+        """Start Ray multi-node cluster with per-role GPU partitioning.
 
-        Each role gets its own Ray node with dedicated CUDA_VISIBLE_DEVICES
-        so GPUs are indexed from 0 within each node. This prevents the
-        GPU ID mapping issues that occur with a single-node setup.
-
-        On a single machine, multiple raylets need separate --temp-dir to
-        avoid being detected as "already running".
-
+        Each role gets its own Ray node with dedicated CUDA_VISIBLE_DEVICES (GPUs
+        indexed from 0); on one machine, multiple raylets need separate --temp-dir.
         Returns an error message on failure, or None on success.
         """
         import subprocess as _sp
@@ -413,10 +402,8 @@ class _ServerTools:
             }],
         })
 
-        # 2. Build GPU-requiring applications (model + samplers),
-        #    then sort by GPU count DESCENDING before appending.
-        #    Largest PG deploys first → it has the fewest node choices →
-        #    avoids GPU scheduling deadlock on single-machine multi-node.
+        # 2. GPU-requiring apps (model + samplers), sorted by GPU count descending:
+        #    largest PG deploys first to avoid GPU scheduling deadlock.
         gpu_apps: list[tuple[int, dict]] = []  # (gpu_count, app_config)
 
         # 2a. Training model worker (student)
@@ -491,10 +478,7 @@ class _ServerTools:
                 raise ValueError(f'Unsupported sampler engine: {s_engine!r}; supported engine: vllm')
             s_max_len = sampler_cfg.get('max_model_len', 16000)
 
-            # Compute tp / dp / total GPUs:
-            #   tp = tensor parallelism (GPUs per vLLM process, for large models)
-            #   dp = data parallelism (number of independent inference replicas)
-            #   total GPUs = tp * dp
+            # tp = GPUs per vLLM process; dp = independent replicas; total GPUs = tp * dp.
             s_tp = sampler_cfg.get('tp', 1)
             s_dp = sampler_cfg.get('dp', None)
             s_gpus = sampler_cfg.get('gpus', None)
@@ -515,9 +499,8 @@ class _ServerTools:
 
             s_total_gpus = s_tp * s_dp
 
-            # Build device_mesh: include tp_size when tp>1 so that
-            # world_size = tp*dp and slice_dp dispatch computes correct
-            # rank_stride for DP data sharding.
+            # Include tp_size when tp>1 so world_size = tp*dp and slice_dp dispatch
+            # computes the correct rank_stride for DP data sharding.
             mesh_config: dict = {'device_type': 'cuda', 'dp_size': s_dp}
             if s_tp > 1:
                 mesh_config['tp_size'] = s_tp
@@ -674,9 +657,8 @@ class _ServerTools:
         url = base_url or self._server_url or os.environ.get('TWINKLE_SERVER_URL') or 'http://localhost:8000'
 
         def _query():
-            # Use a lightweight HTTP GET instead of init_twinkle_client() which
-            # creates a session + heartbeat thread that would leak since we never
-            # call close().
+            # Lightweight HTTP GET: init_twinkle_client() would leak a session +
+            # heartbeat thread since we never call close().
             import urllib.error
             import urllib.request
 

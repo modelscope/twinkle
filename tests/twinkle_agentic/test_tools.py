@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Tests for twinkle_agentic.tools: base Tool and ToolManager."""
 
 import pytest
 
@@ -11,9 +10,7 @@ from twinkle_agentic.tools.base import Tool
 from twinkle_agentic.tools.tool_manager import ToolManager, _extract_name
 
 
-# ---------------------------------------------------------------------------
 # Mock tools
-# ---------------------------------------------------------------------------
 
 class MockTool(Tool):
 
@@ -52,9 +49,7 @@ class FailingTool(Tool):
         return {'function': {'name': 'failing_tool', 'description': 'Always fails.'}}
 
 
-# ---------------------------------------------------------------------------
 # _extract_name
-# ---------------------------------------------------------------------------
 
 class TestExtractName:
 
@@ -75,9 +70,7 @@ class TestExtractName:
         assert _extract_name({'function': {'name': None}}) is None
 
 
-# ---------------------------------------------------------------------------
 # ToolManager
-# ---------------------------------------------------------------------------
 
 class TestToolManager:
 
@@ -160,10 +153,8 @@ class TestToolManager:
         assert 'Available:' in result
 
     def test_unqualified_name_is_refused_with_the_qualified_one(self):
-        # Measured over 5793 RSI calls: 201 bare 'shell_executor' and 30 filed
-        # under the wrong server, all naming a tool that does exist. The call
-        # still fails -- silently resolving it would train a name that no serving
-        # deployment accepts -- but the reply says which name to use.
+        # A bare or wrong-server name for an existing tool still fails (silently resolving it would
+        # train a name no serving deployment accepts), but the reply says which name to use.
         tm = ToolManager({'code_executor---shell_executor': MockTool()})
         for wrong in ('shell_executor', 'file_system---shell_executor'):
             result = tm({'function': {'name': wrong, 'arguments': {}}})
@@ -180,8 +171,7 @@ class TestToolManager:
         assert 'Did you mean' not in result
 
     def test_no_guess_when_nothing_resembles_the_name(self):
-        # file_system---list_directory, 107 times: the model wants a tool this
-        # line-up does not have. The available list is the only useful answer.
+        # The model wants a tool this line-up does not have; the available list is the only useful answer.
         tm = ToolManager({'file_system---glob': MockTool('file_system---glob')})
         result = tm({'function': {'name': 'file_system---list_directory', 'arguments': {}}})
         assert 'Did you mean' not in result
@@ -249,9 +239,8 @@ class TestToolManager:
             ToolManager([BadTool()])
 
     def test_call_many_keeps_distinct_envs_apart_under_one_episode(self):
-        # Successor to bound_envs' identity-dedup: call_many must group on env
-        # identity too, not just episode_id, or two environments sharing an
-        # episode id would have their calls merged onto one of them.
+        # call_many must group on env identity too, not just episode_id, or two environments
+        # sharing an episode id would have their calls merged onto one of them.
         env_a, env_b = RecordingEnv(), RecordingEnv()
         env_a.reset('ep1')
         env_b.reset('ep1')
@@ -288,11 +277,8 @@ class TestToolManager:
 
 
 class RecordingEnv(Env):
-    """Records each ``step_batch`` dispatch as ``(episode_id, calls)``.
-
-    The grouping under test is invisible from the observations alone -- a batch
-    and a serial loop return the same list -- so the dispatch itself is recorded.
-    """
+    """Records each ``step_batch`` dispatch as ``(episode_id, calls)``; the grouping under test
+    is invisible from the observations alone."""
 
     def __init__(self):
         super().__init__()

@@ -1,13 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Tests for the agentic building blocks: program checks, the Env tool bridge and
-the challenger's statement parser.
-
-No GPU, no microVM and no agent runtime. What each block has to get right is
-narrow and testable on its own: a check's exit status decides whether a task was
-solved, a turn's calls have to reach the environment as one batch under the names
-the prompt advertised, and a statement that describes file content has to keep
-that content.
-"""
 import json
 import os
 import shutil
@@ -26,12 +17,7 @@ from twinkle_agentic.verifier.result_check import (Check, CheckContext,  # noqa:
 
 
 class RecordingEnv(Env):
-    """An Env that records what reached it, one entry per dispatched batch.
-
-    Whether a turn's calls left as one batch is invisible from the observations
-    -- a batch and a serial loop return the same list -- so the dispatch itself
-    is what gets recorded.
-    """
+    """An Env recording dispatched batches; batching is invisible from observations."""
 
     def __init__(self):
         super().__init__()
@@ -177,15 +163,7 @@ class ToolBridgeTest(unittest.TestCase):
 
 
 class ProblemStatementParseTest(unittest.TestCase):
-    """What a statement is allowed to carry.
-
-    A statement that says what a file must contain has to be able to show the
-    content, and the model shows it in a fence. Stripping every fence -- which is
-    what "the statement is prose, not code" had been implemented as -- turned
-    "1. `data.json` containing:" into a sentence that ends there. 7 of ex11's 16
-    measured statements had a fence and 5 of those 7 were solved 0 times out of
-    8, against 1 of the 9 that had none: those tasks were unanswerable, not hard.
-    """
+    """A statement describing required file content must keep the fenced content it shows."""
 
     def setUp(self):
         from twinkle_agentic.challenger.agentic import parse_problem_statement

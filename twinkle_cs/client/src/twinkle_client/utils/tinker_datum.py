@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Encode local training features for the Tinker-compatible HTTP API."""
 from __future__ import annotations
 
 import numpy as np
@@ -9,17 +8,12 @@ from twinkle.data_format.input_feature import InputFeature
 
 
 def input_feature_to_datum(input_feature: InputFeature) -> types.Datum:
-    """Convert an input feature dictionary to a Datum object.
+    """Convert an input feature to a Datum.
 
-    This assumes a single sequence in ``input_ids``. ``labels`` values of
-    ``-100`` are treated as masked positions and will be encoded with
-    zero weights so that converting back via ``datum_to_input_feature``
-    reproduces the same labels.
-
-    For multimodal models, this function can optionally pack already
-    preprocessed image tensors (e.g. ``pixel_values``, ``image_grid_thw``)
-    into ``loss_fn_inputs`` so that the server can restore them without
-    re-running image preprocessing.
+    Assumes a single sequence in ``input_ids``; labels of ``-100`` are masked
+    with zero weights so ``datum_to_input_feature`` round-trips the labels.
+    Preprocessed image tensors (``pixel_values``, ``image_grid_thw``) are packed
+    into ``loss_fn_inputs`` so the server can restore them.
     """
 
     # 1. Build ModelInput from input_ids
@@ -52,9 +46,8 @@ def input_feature_to_datum(input_feature: InputFeature) -> types.Datum:
 
         labels_arr = labels_arr.reshape(-1)
 
-        # Ensure labels length does not exceed token length to avoid shape
-        # mismatches; if shorter, we leave tokens as-is since extra tokens
-        # will simply not have associated loss.
+        # Truncate labels to the token length; shorter labels simply leave
+        # trailing tokens without loss.
         if labels_arr.shape[0] > len(tokens):
             labels_arr = labels_arr[:len(tokens)]
 

@@ -1,20 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""DPO (Direct Preference Optimization) E2E integration tests.
-
-Tests DPO training across all 4 combinations:
-  - Twinkle client x (transformers | megatron)
-  - Tinker client x (transformers | megatron)
-
-Backend selection via env var TWINKLE_TEST_BACKEND (default: transformers).
-
-## How to run
-
-    # Start server
-    python tests/server/start_e2e_server.py --config tests/server/config/server_config_4b_e2e.yaml
-
-    # Run DPO tests
-    TWINKLE_TEST_GPU_E2E=1 TWINKLE_TEST_BACKEND=transformers pytest tests/server/integration/test_dpo_e2e.py -v
-"""
+"""Requires a running server; set TWINKLE_TEST_GPU_E2E=1, backend via TWINKLE_TEST_BACKEND."""
 from __future__ import annotations
 
 import os
@@ -60,22 +45,13 @@ DPO_BETA = 0.1
 DPO_SFT_WEIGHT = 1.0
 
 
-# ═══════════════════════════════════════════════════════════════════════════
 # Test: DPO via Twinkle client
-# ═══════════════════════════════════════════════════════════════════════════
 
 def test_dpo_twinkle():
     """DPO training via Twinkle client (MultiLoraTransformersModel).
 
-    Flow per step:
-      1. forward_only (reference, disable_lora=True) -> ref_outputs
-      2. forward_backward (DPO loss with ref_outputs)
-      3. clip_grad_and_step
-
-    Pass criteria:
-    - All steps complete without timeout (< 120s each)
-    - DPO metrics are valid (non-NaN/Inf)
-    - No NCCL hang
+    Per step: reference forward_only (disable_lora), DPO forward_backward, clip_grad_and_step.
+    Pass criteria: no per-step timeout, valid DPO metrics, no NCCL hang.
     """
     import torch
     from twinkle.dataloader import DataLoader
@@ -162,23 +138,14 @@ def test_dpo_twinkle():
     log(f'test_dpo_twinkle PASSED (backend={backend})')
 
 
-# ═══════════════════════════════════════════════════════════════════════════
 # Test: DPO via Tinker client
-# ═══════════════════════════════════════════════════════════════════════════
 
 def test_dpo_tinker():
-    """DPO training via Tinker client (ServiceClient + forward/forward_backward).
+    """DPO training via Tinker client (ServiceClient).
 
-    Flow per step:
-      1. forward (cross_entropy, disable_lora=True) -> ref logps
-      2. Attach ref_logps to datums
-      3. forward_backward (importance_sampling) -> DPO loss
-      4. optim_step
-
-    Pass criteria:
-    - All steps complete without timeout (< 120s each)
-    - Metrics are valid
-    - No NCCL hang
+    Per step: reference forward (disable_lora), attach ref_logps to datums,
+    DPO forward_backward (importance_sampling), optim_step.
+    Pass criteria: no per-step timeout, valid metrics, no NCCL hang.
     """
     from tinker import types
     from twinkle.dataloader import DataLoader

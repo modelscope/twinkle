@@ -97,27 +97,13 @@ def _sweep_processor_transform(existing: Any, *, now: float) -> dict[str, dict[s
 
 
 class ServerState:
-    """Unified server state management class.
+    """Unified server state composing session, model, sampling-session and future managers.
 
-    Composes four resource managers:
-
-    - :class:`SessionManager` — client sessions
-    - :class:`ModelManager` — registered models
-    - :class:`SamplingSessionManager` — sampling sessions
-    - :class:`FutureManager` — async task futures
-
-    Each Ray Serve worker owns one process-local instance, bound directly to a
-    shared :class:`StateBackend`.
-
-    Cleanup start-up: NOT from FastAPI lifespan startup. Ray Serve binds
-    ``servable_object`` *after* lifespan startup, so ``start_cleanup_task()`` is
-    lazy-started on the first request by
-    ``deployment.LazyCleanupMixin._ensure_state_cleanup_started`` (the reason is
-    spelled out in ``build_deployment_app``'s lifespan comment). Cleanup
-    orchestration and cleanup-leader election live in
-    :class:`ResourceCleanupCoordinator`; resource-count publishing lives in
-    :class:`ResourceSnapshotPublisher`. ``start_cleanup_task`` is idempotent, which is
-    what makes per-request invocation safe.
+    Each Ray Serve worker owns one process-local instance bound to a shared StateBackend.
+    Cleanup is NOT started from FastAPI lifespan startup (Serve binds the servable after
+    it); ``start_cleanup_task()`` is lazy-started on the first request and is idempotent.
+    Cleanup/leader election live in ResourceCleanupCoordinator, publishing in
+    ResourceSnapshotPublisher.
     """
 
     def __init__(
@@ -141,12 +127,8 @@ class ServerState:
         self.expiration_timeout = expiration_timeout
         self.cleanup_interval = cleanup_interval
 
-        # Cleanup orchestration, leader election and resource-count publishing are
-        # delegated. ``metrics_update_interval`` controls how often the leader pushes
-        # counts into the MetricsRegistry cache. ``on_become_leader`` /
-        # ``on_lose_leader`` wire leader identity to the publisher's lifecycle so only
-        # the leader publishes, while keeping the coordinator itself free
-        # of any telemetry dependency.
+        # Cleanup, leader election and publishing are delegated; the leader callbacks gate
+        # the publisher so only the leader publishes and the coordinator avoids telemetry.
         _managers = {
             'sessions': self._session_mgr,
             'models': self._model_mgr,
@@ -202,14 +184,7 @@ class ServerState:
     # ----- Session Management -----
 
     async def create_session(self, payload: dict[str, Any]) -> str:
-        """Create a new session with the given payload.
-
-        Args:
-            payload: Session configuration containing optional session_id, tags, etc.
-
-        Returns:
-            The session_id for the created session.
-        """
+        """Create a new session from the payload; returns the session_id."""
         session_id = payload.get('session_id') or f'session_{uuid.uuid4().hex}'
         with traced_operation(
                 'server_state.create_session',
@@ -225,19 +200,11 @@ class ServerState:
             return session_id
 
     async def touch_session(self, session_id: str) -> bool:
-        """Update session heartbeat timestamp.
-
-        Returns:
-            True if the session exists and was touched, False otherwise.
-        """
+        """Update the session heartbeat; returns True if the session exists."""
         return await self._session_mgr.touch(session_id)
 
     async def get_session_last_heartbeat(self, session_id: str) -> float | None:
-        """Get the last heartbeat timestamp for a session.
-
-        Returns:
-            Last heartbeat timestamp, or None if the session does not exist.
-        """
+        """Return the session's last heartbeat timestamp, or None if it does not exist."""
         return await self._session_mgr.get_last_heartbeat(session_id)
 
     async def get_session_last_heartbeats(self, session_ids: list[str]) -> dict[str, float | None]:
@@ -246,11 +213,7 @@ class ServerState:
     # ----- Model Registration -----
 
     async def unload_model(self, model_id: str) -> bool:
-        """Remove a model from the registry.
-
-        Returns:
-            True if the model was found and removed, False otherwise.
-        """
+        """Remove a model from the registry; returns True if found and removed."""
         return await self._model_mgr.remove(model_id)
 
     async def get_model_metadata(self, model_id: str) -> dict[str, Any] | None:
@@ -261,12 +224,7 @@ class ServerState:
     # ----- Replica Management -----
 
     async def register_replica(self, replica_id: str, max_loras: int) -> None:
-        """Register a replica and its LoRA capacity.
-
-        Args:
-            replica_id: Unique identifier for the replica.
-            max_loras: Maximum number of LoRA adapters the replica can hold.
-        """
+        """Register a replica and its LoRA capacity (``max_loras`` adapters it can hold)."""
         with traced_operation(
                 'server_state.register_replica',
                 attrs={REPLICA_ID: replica_id},
@@ -274,11 +232,7 @@ class ServerState:
             await self._model_mgr.register_replica(replica_id, max_loras)
 
     async def unregister_replica(self, replica_id: str) -> None:
-        """Remove a replica from the registry.
-
-        Args:
-            replica_id: Unique identifier for the replica to remove.
-        """
+        """Remove a replica from the registry."""
         await self._model_mgr.unregister_replica(replica_id)
 
     # ----- Processor Quota Management -----
@@ -362,15 +316,7 @@ class ServerState:
     # ----- Sampling Session Management -----
 
     async def create_sampling_session(self, payload: dict[str, Any], sampling_session_id: str | None = None) -> str:
-        """Create a new sampling session.
-
-        Args:
-            payload: Session configuration.
-            sampling_session_id: Optional explicit ID.
-
-        Returns:
-            The sampling_session_id.
-        """
+        """Create a new sampling session (optional explicit ID); returns the sampling_session_id."""
         _sampling_session_id: str = sampling_session_id or payload.get(
             'sampling_session_id') or f'sampling_{uuid.uuid4().hex}'
         with traced_operation(
@@ -422,10 +368,9 @@ class ServerState:
     async def claim_seq(self, dedup_key: str, request_id: str, ttl: int | None) -> str | None:
         """Idempotency claim for a client seq_id.
 
-        Atomically records ``dedup_key -> request_id`` if unseen and returns ``None``
-        (caller proceeds to enqueue). If the key already exists, returns the prior
-        ``request_id`` so the caller can return that task's envelope instead of
-        enqueuing a duplicate. ``ttl`` bounds the dedup window.
+        Atomically records ``dedup_key -> request_id`` if unseen and returns None (caller
+        enqueues); otherwise returns the prior request_id so the caller can reuse that
+        task's envelope. ``ttl`` bounds the dedup window.
         """
         if await self._backend.set_nx(dedup_key, request_id, ttl=ttl):
             return None
@@ -453,9 +398,8 @@ class ServerState:
     async def cancel_future(self, request_id: str) -> dict[str, Any]:
         """Best-effort cancel: drop the task iff it has not started running.
 
-        Returns ``{'cancelled': bool, 'state': str}`` where ``state`` is the task's
-        status after the attempt (``cancelled`` if just dropped or already cancelled,
-        ``running``/``completed``/``failed`` if too late, ``not_found`` if unknown).
+        Returns ``{'cancelled': bool, 'state': str}`` with the post-attempt status
+        (cancelled/running/completed/failed/not_found).
         """
         status = await self._future_mgr.cancel_if_pending(request_id)
         if status is None:
@@ -476,24 +420,10 @@ class ServerState:
         absolute_deadline: float | None = None,
         owner_token: str | None = None,
     ) -> None:
-        """Store task status with either a success result or domain failure.
+        """Store task status with either a success result or a domain failure.
 
-        Supports the full task lifecycle:
-        - PENDING: Task created, waiting to be processed
-        - QUEUED: Task in queue waiting for execution
-        - RUNNING: Task currently executing
-        - COMPLETED: Task completed successfully (result required)
-        - FAILED: Task failed (failure contains protocol-independent details)
-
-        Args:
-            request_id: Unique identifier for the request.
-            status: Task status string (pending/queued/running/completed/failed).
-            model_id: Optional associated model_id.
-            reason: Optional reason string.
-            result: Optional success result data.
-            failure: Optional protocol-independent failure record.
-            queue_state: Optional queue state for tinker client (active/paused_rate_limit/paused_capacity).
-            queue_state_reason: Optional reason for the queue state.
+        completed requires ``result``; failed carries a protocol-independent ``failure``.
+        ``queue_state`` (active/paused_rate_limit/paused_capacity) serves tinker clients.
         """
         await self._future_mgr.store_status(
             request_id=request_id,
@@ -512,10 +442,7 @@ class ServerState:
     # ----- Resource Cleanup -----
 
     async def cleanup_expired_resources(self) -> dict[str, int]:
-        """Clean up expired sessions, models, sampling_sessions, and futures.
-
-        Delegates to :class:`ResourceCleanupCoordinator`.
-        """
+        """Clean up expired sessions, models, sampling_sessions and futures (delegated)."""
         return await self._cleanup.cleanup_expired_resources()
 
     async def touch_replica_last_seen(self, replica_id: str) -> None:
@@ -536,19 +463,11 @@ class ServerState:
         await self._cleanup._try_acquire_or_renew()
 
     async def start_cleanup_task(self) -> bool:
-        """Start the background cleanup + leader-election tasks.
-
-        Returns True if tasks were started, False if already running. The
-        idempotency guard lives inside the coordinator's ``start`` so a
-        per-request lazy invocation cannot double-start.
-        """
+        """Start the cleanup + leader-election tasks; idempotent, returns False if already running."""
         return await self._cleanup.start()
 
     async def stop_cleanup_task(self) -> bool:
-        """Stop the background cleanup + leader-election tasks.
-
-        Returns True if tasks were stopped, False if not running.
-        """
+        """Stop the cleanup + leader-election tasks; returns False if not running."""
         return await self._cleanup.stop()
 
     async def get_cleanup_stats(self) -> dict[str, Any]:
@@ -559,13 +478,8 @@ class ServerState:
 # ---------------------------------------------------------------------------
 # Per-process ServerState cache
 # ---------------------------------------------------------------------------
-#
-# Each Ray Serve worker binds one ``ServerState`` instance to the shared
-# ``StateBackend`` for the lifetime of the process — the cleanup loop and
-# leader-election loop are started exactly once per worker (see
-# ``start_cleanup_task``). Callers use ``cache_key`` purely for per-process
-# deduplication; cross-worker coordination happens inside the shared backend,
-# not in this dict.
+# One ServerState per worker process; ``cache_key`` only deduplicates within the
+# process -- cross-worker coordination happens inside the shared backend.
 
 _PROCESS_STATE_CACHE: dict[str, ServerState] = {}
 
@@ -584,26 +498,12 @@ def get_server_state(cache_key: str = 'twinkle_server_state',
                      cleanup_interval: float | None = None,
                      per_token_model_limit: int | None = None,
                      metrics_update_interval: float | None = None) -> ServerState:
-    """Return a process-local :class:`ServerState` bound directly to the backend.
+    """Return a process-local ServerState bound directly to the backend.
 
-    Within one process the same ``cache_key`` returns the same cached instance
-    so repeated callers share one ``ServerState`` and the cleanup loop is
-    started exactly once. Cross-worker consistency comes from the shared
-    :class:`StateBackend` rather than from any singleton in this process.
-
-    Args:
-        cache_key: Cache key for the per-process ``ServerState`` instance.
-            (Formerly ``actor_name``; the parameter never carried actor
-            semantics.)
-        backend: Optional :class:`StateBackend` to inject. When ``None`` a
-            backend is built from ``persistence_config`` (or env vars) via
-            :func:`create_backend`.
-        persistence_config: Optional :class:`PersistenceConfig`. Accepted as a
-            raw dict for YAML compatibility.
-        expiration_timeout: Forwarded to :class:`ServerState`.
-        cleanup_interval: Forwarded to :class:`ServerState`.
-        per_token_model_limit: Forwarded to :class:`ServerState`.
-        metrics_update_interval: Forwarded to :class:`ServerState`.
+    The same ``cache_key`` returns the same cached instance within one process;
+    cross-worker consistency comes from the shared StateBackend. With ``backend=None``
+    a backend is built from ``persistence_config`` (a raw dict is accepted for YAML)
+    or env vars; the remaining arguments are forwarded to ServerState.
     """
     if isinstance(persistence_config, dict):
         persistence_config = PersistenceConfig(**persistence_config)
@@ -615,9 +515,8 @@ def get_server_state(cache_key: str = 'twinkle_server_state',
     if cached is not None:
         return cached
 
-    # Resolve the ServerState policy: an explicit argument wins, else the
-    # launcher-propagated env (so a non-gateway worker honours the operator's
-    # YAML instead of the hardcoded default), else the module default.
+    # Policy resolution: explicit argument wins, else launcher-propagated env (honours
+    # the operator's YAML on non-gateway workers), else the module default.
     from twinkle_server.config.application_spec import ServerStateArgs
     env_policy = ServerStateArgs.from_env() or ServerStateArgs()
 
@@ -648,17 +547,12 @@ def get_server_state(cache_key: str = 'twinkle_server_state',
         'ServerState policy in effect: per_token_model_limit=%s expiration_timeout=%s '
         'cleanup_interval=%s metrics_update_interval=%s (resolution: explicit>env>default)', per_token_model_limit,
         expiration_timeout, cleanup_interval, metrics_update_interval)
-    # Cleanup task is started by the deployment's FastAPI ``lifespan`` hook
-    # via ``await state.start_cleanup_task()`` — that's the single async
-    # entry point each worker has, so we don't need any sync-context
-    # detection here.
+    # Cleanup is started via ``await state.start_cleanup_task()`` from the deployment's
+    # FastAPI lifespan hook -- the single async entry point each worker has.
     return state
 
 
 def reset_server_state_cache() -> None:
-    """Clear the per-process ServerState cache.
-
-    Test-only helper. Production code should never need to reset state across
-    requests — workers reuse one instance for the lifetime of the process.
-    """
+    """Test-only: clear the per-process ServerState cache; production workers reuse
+    one instance for the lifetime of the process."""
     _PROCESS_STATE_CACHE.clear()

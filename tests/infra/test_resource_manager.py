@@ -9,10 +9,8 @@ from twinkle.infra._ray.resource_manager import ResourceManager, _gpu_placement_
 
 
 def _stub_publish_addresses(self):
-    # 58b2b979 added _publish_addresses, which probes each placement group's node address with a Ray
-    # actor and keys a dict by the (hashable) Ray placement group. These tests fake placement groups as
-    # SimpleNamespace/object and assert device ORDER, not address discovery, so attach a stub node_ip
-    # directly -- preserving the placement['node_ip'] contract without the Ray probe.
+    # Fake placement groups skip the Ray address probe; stub node_ip directly to preserve
+    # the placement['node_ip'] contract.
     for placements in self.device_groups.values():
         for placement in placements:
             placement['node_ip'] = '127.0.0.1'
@@ -42,8 +40,7 @@ def test_gpu_placement_group_cpus_can_be_configured(monkeypatch):
 def test_worker_device_order_preserves_group_allocation(monkeypatch, device_type):
     import ray
 
-    # Ray's accelerator IDs need not arrive in ascending order. This allocation reproduces
-    # R06's sampler ASCEND_RT_VISIBLE_DEVICES=10,11,7,12 (device_count=0).
+    # Ray's accelerator IDs need not arrive in ascending order.
     ray_devices = '6,13,8,9,10,11,7,12'
 
     class Remote:
@@ -110,8 +107,8 @@ def test_worker_visibility_preserves_devices_and_orders_npu_ids(
 
     pg = object()
     devices = ['13', '6', '12', '7']
-    # 58b2b979: create_workers awaits worker._twinkle_ready.remote() via ray.get; this test drives the
-    # placement/visibility seam with Mock workers, so resolve refs by identity.
+    # create_workers awaits readiness via ray.get; Mock workers drive the placement/visibility
+    # seam, so resolve refs by identity.
     monkeypatch.setattr(ray, 'get', lambda value, **kwargs: value)
     table = {rank: {'gpu_rank': device, 'placement_group': pg, 'node_ip': '127.0.0.1'}
              for rank, device in enumerate(devices)}

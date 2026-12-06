@@ -1,17 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 
-"""Base class for skill providers.
-
-A SkillProvider is responsible for fetching skill files (typically markdown)
-from a remote source (Git repo, API, local directory, etc.) and making their
-content available for injection into the agent's system prompt.
-
-To create a new provider, subclass SkillProvider and implement:
-- `name` property: human-readable provider name
-- `fetch()`: download/update skill files to local cache
-- `load_skills()`: read cached files and return list of Skill objects
-"""
-
 from __future__ import annotations
 
 import dataclasses
@@ -66,11 +54,7 @@ class SkillProvider(ABC):
 
     @abstractmethod
     async def fetch(self) -> None:
-        """Fetch or update skill files from the remote source.
-
-        Should clone/pull a git repo, download files, etc.
-        Results should be stored in self.cache_dir.
-        """
+        """Fetch or update skill files from the source into self.cache_dir."""
         ...
 
     async def load_skills(self) -> list[Skill]:
@@ -115,9 +99,6 @@ class SkillProvider(ABC):
         return skills
 
     async def get_skills(self) -> list[Skill]:
-        """Convenience method: fetch then load.
-
-        Can be overridden if a provider wants custom logic.
-        """
+        """Fetch then load; override for custom logic."""
         await self.fetch()
         return await self.load_skills()

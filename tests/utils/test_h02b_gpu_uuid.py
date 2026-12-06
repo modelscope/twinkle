@@ -1,12 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""H02b T50: GPU.get_vllm_device_uuid falls back to the torch CUDA UUID without vllm.
-
-A SGLang-only deployment has no vllm, but the colocate IPC rendezvous still needs a device id
-both peers derive identically: torch reports the same CUDA UUID vllm does, minus the 'GPU-'
-prefix. The XPU/NPU twins are covered by test_platform_capabilities / test_npu_ipc_support;
-the GPU one was not. vllm's import is blocked exactly as those tests do; the device-properties
-read is a recorder (no card touched).
-"""
+"""Without vllm, GPU.get_vllm_device_uuid falls back to the torch CUDA UUID plus the 'GPU-' prefix,
+so both colocate IPC peers derive the same device id."""
 from __future__ import annotations
 
 import sys

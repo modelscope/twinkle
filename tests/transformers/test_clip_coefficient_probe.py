@@ -1,13 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""The clip-coefficient probe channel must record the factor the engine actually applies.
-
-``combined_scale`` is local to DeepSpeed's ``unscale_and_clip_grads``; the probe mirrors its
-expression from the same live attributes and the actual ``total_norm`` argument. The oracle
-here is the REAL DeepSpeed method bound to a carrier: after a wrapped call the gradient must
-equal ``grad_before / recorded_combined_scale`` bit-for-bit, which kills any drift between the
-recorded coefficient and the multiplicative factor the engine applies. ``engine_grad_norm``
-(the bf16-rounded print aggregate) is explicitly NOT the identity channel (QUEUE3486).
-"""
+"""The probe records the factor the engine actually applies;
+``engine_grad_norm`` (the bf16-rounded print aggregate) is NOT the identity channel."""
 from types import SimpleNamespace
 
 import pytest

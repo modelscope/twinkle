@@ -1,7 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 
-"""Agent core - async LLM tool-calling loop using OpenAI-compatible API."""
-
 from __future__ import annotations
 
 import asyncio
@@ -20,11 +18,7 @@ if TYPE_CHECKING:
 
 
 class AgentLoop:
-    """Async tool-calling agent loop using OpenAI-compatible API.
-
-    Manages conversation history, LLM calls, and tool execution.
-    Includes automatic history pruning to prevent context overflow.
-    """
+    """Async tool-calling agent loop: conversation history, LLM calls, tool execution, history pruning."""
 
     MAX_TOOL_ROUNDS = 10  # prevent infinite tool loops
     MAX_HISTORY_MESSAGES = 50  # keep last N messages (excluding system prompt)
@@ -192,21 +186,14 @@ class AgentLoop:
         self._tool_executor.on_run_selected = callback
 
     def inject_skills(self, skills_prompt: str) -> None:
-        """Inject skills into the system prompt after initial load.
-
-        Called asynchronously once skills finish loading, so the agent
-        is usable immediately even before skills are ready.
-        """
+        """Append skills to the system prompt once they finish loading."""
         if not skills_prompt:
             return
         self.history[0]['content'] = f"{self.history[0]['content']}\n\n{skills_prompt}"
 
     def _prune_history(self) -> None:
-        """Prune conversation history to prevent context overflow.
-
-        Keeps the system prompt (index 0) and the most recent messages.
-        Cuts at a 'user' message boundary to avoid splitting tool_call sequences.
-        """
+        """Keep the system prompt and recent messages; cut at a 'user' boundary
+        to avoid splitting tool_call sequences."""
         if len(self.history) <= self.MAX_HISTORY_MESSAGES + 1:
             return
         # Find the nearest 'user' message at or after the ideal cut point

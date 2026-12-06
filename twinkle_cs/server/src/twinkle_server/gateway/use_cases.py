@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Shared future polling and checkpoint deletion for gateway routes."""
 from __future__ import annotations
 
 import asyncio

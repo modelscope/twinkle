@@ -1,7 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 
-"""CPU-only coverage for the device-neutral parts of the IPC checkpoint engine."""
-
 import pickle
 from unittest.mock import Mock
 

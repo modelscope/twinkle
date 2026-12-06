@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Initialize server configuration, deploy applications, and own their shutdown."""
 from __future__ import annotations
 import os
 import signal
@@ -25,13 +24,8 @@ logger = get_logger()
 
 
 def build_ray_runtime_env() -> dict[str, Any]:
-    """The ``runtime_env`` every Ray worker in a twinkle server needs.
-
-    Bundles the worker setup hook with the telemetry/persistence env vars
-    propagated from the driver. Shared by the launcher's own ``ray.init`` and by any caller that starts
-    a local Ray head before handing off to :func:`launch_server` (e.g. swift's deploy recipe), so both
-    seed worker processes identically rather than each re-deriving the merge.
-    """
+    """The ``runtime_env`` every Ray worker needs: the setup hook plus propagated
+    env vars; shared by the launcher and callers pre-starting a local Ray head."""
     runtime_env = {'worker_process_setup_hook': WORKER_SETUP_HOOK}
     propagated_env_vars = build_propagated_env_vars()
     if propagated_env_vars:
@@ -42,15 +36,9 @@ def build_ray_runtime_env() -> dict[str, Any]:
 
 
 def ensure_ray_cluster(*, namespace: str, address: str | None = None, persistent: bool = False) -> None:
-    """Bring up (or attach to) the Ray runtime a Serve deployment needs.
-
-    The deploy-side entry for Ray bring-up: with no cluster running this starts a local head seeded
-    with :func:`build_ray_runtime_env`; ``address='auto'``
-    attaches to an existing cluster instead. Idempotent -- an already-initialized runtime is left
-    untouched. Both the launcher itself and a caller that starts the head before handing off to
-    :func:`launch_server` (e.g. swift's deploy recipe) go through here, so worker seeding stays
-    single-sourced.
-    """
+    """Bring up (or attach to) the Ray runtime; idempotent. With no cluster running,
+    starts a local head seeded with :func:`build_ray_runtime_env`; ``address='auto'``
+    attaches to an existing cluster."""
     import ray
 
     if ray.is_initialized():
@@ -67,11 +55,8 @@ def ensure_ray_cluster(*, namespace: str, address: str | None = None, persistent
 
         from ray._private.services import find_bootstrap_address
 
-        # A detached deployment needs a head whose lifetime is independent of this driver.
-        # Attach by the head's CONCRETE recorded address (whatever host/port it actually uses,
-        # read from Ray's own session record -- not a hardcoded 6379): ray.init('auto') lets
-        # RAY_ADDRESS=local spawn a driver-owned ephemeral head, and ray.shutdown() at driver
-        # exit would then kill the "detached" deployment. A concrete address is never overridden.
+        # Attach by the head's concrete recorded address: 'auto' can spawn a driver-owned
+        # ephemeral head that ray.shutdown() would kill, breaking a detached deployment.
         def _head_alive(addr: str | None) -> bool:
             if not addr:
                 return False
@@ -159,12 +144,10 @@ class ServerLauncher:
     def _update_gateway_models(gateway_name: str, *, add: list | None = None,
                                remove: list[str] | None = None, replace: list | None = None,
                                aliases: dict[str, str] | None = None) -> list[str]:
-        """Persist discovery through Serve reconfiguration while preserving all existing deployment settings.
+        """Persist discovery via Serve reconfiguration, preserving existing settings.
 
-        Returns the names now registered to the given ``add`` entries (newly added or already
-        identical). A name registered to a DIFFERENT entry is a cross-deployment collision:
-        the registry routes a name to one deployment, so keeping the first writer silently
-        would misroute the second -- fail loudly instead.
+        Returns the names registered to the ``add`` entries; a name already
+        registered to a different entry raises (one name routes to one deployment).
         """
         from ray import serve
         from ray.serve.deployment import Application, Deployment
@@ -207,12 +190,10 @@ class ServerLauncher:
         return published
 
     def _publish_models(self, base_names: list[str]) -> None:
-        """Register this launcher's samplers and their adapter aliases on every gateway.
+        """Register this launcher's samplers and adapter aliases on every gateway.
 
-        A reused gateway kept its original registry, so the freshly built spec is the only
-        place the adapter aliases exist: publish the full entries (dict aliases carry
-        base_model routing), not just the base names, and own exactly the names that got
-        registered so shutdown removes only this launcher's entries.
+        Publish full entries (dict aliases carry base_model routing) and own
+        exactly the registered names so shutdown removes only them.
         """
         for app in self.config.applications:
             if app.import_path != 'server':
@@ -290,9 +271,8 @@ class ServerLauncher:
         remaining = [name for name in self._model_names() if name != model_name]
         if gateway.name in applications:
             try:
-                # Adapter aliases route to this sampler through base_model; leaving them
-                # behind would advertise a model whose engine is gone. Derive them from
-                # the LIVE registry (this launcher may not be the one that published them).
+                # Remove adapter aliases routing to this sampler (derived from the LIVE
+                # registry) so the gateway does not advertise a model whose engine is gone.
                 _, _, _, current = ServerLauncher._gateway_state(gateway.name)
                 aliases = [item['model_name'] for item in current
                            if isinstance(item, dict) and item.get('base_model') == model_name]
@@ -361,14 +341,9 @@ class ServerLauncher:
         self._ray_initialized = True
 
     def _start_serve(self) -> None:
-        """Start Ray Serve with http_options from config, or attach to a running instance.
-
-        Serve's http_options are cluster-scoped: when a Serve instance is already running on
-        the cluster (another deployment started it), it is REUSED -- shutting it down here
-        would kill every live application, which is exactly wrong for coexisting deployments.
-        The running instance's listener (host/port/TLS) wins; the request is logged so the
-        operator can see which knobs were ignored.
-        """
+        """Start Ray Serve, or reuse a running instance. http_options are cluster-scoped:
+        a running instance's listener (host/port/TLS) wins -- shutting it down would kill
+        every live application; ignored knobs are logged."""
         if self._serve_started:
             return
         from ray import serve
@@ -387,9 +362,8 @@ class ServerLauncher:
 
         http_options = self.config.http_options.model_dump()
         serve_kwargs: dict[str, Any] = {'http_options': http_options}
-        # ``proxy_location`` controls where the Ray Serve HTTP proxy runs
-        # (``EveryNode`` / ``HeadOnly`` / ``Disabled``). The example configs
-        # set this field, so honour it here instead of silently ignoring.
+        # proxy_location controls where the Serve HTTP proxy runs
+        # (EveryNode / HeadOnly / Disabled); honour it instead of silently ignoring.
         if self.config.proxy_location:
             serve_kwargs['proxy_location'] = self.config.proxy_location
         serve.start(**serve_kwargs)
@@ -585,27 +559,14 @@ class ServerLauncher:
             raise BaseExceptionGroup('Owned application cleanup is incomplete', failures)
 
     def _shutdown_owned_serve_instance(self) -> None:
-        """Release the cluster-scoped HTTP listener when this launcher started Serve itself.
-
-        Deleting the owned applications leaves the Serve controller and its HTTP proxy alive, so
-        the listener (host/port) stays bound after the deployment is gone: a later deployment on
-        the same cluster attaches to the zombie instance, its requested port is silently ignored
-        ("reusing it ... take effect only through route prefixes"), and its readiness probe polls
-        a port that never opens. The deploy contract (stop -> port released -> restart on the same
-        port) requires the owner to shut the instance down once nothing is deployed on it anymore.
-        Coexisting deployments are preserved: an attached (non-owner) launcher never shuts Serve
-        down, and an owner keeps the instance alive while any other application still remains.
-        """
+        """Release the cluster-scoped HTTP listener when this launcher started Serve
+        itself and nothing remains deployed, so a later deployment can bind the same
+        port. An attached (non-owner) launcher never shuts Serve down, and an owner
+        keeps the instance alive while any other application remains."""
         if not self._serve_instance_owner:
             return
-        # ``serve.delete()`` is asynchronous: the applications this launcher just deleted linger in
-        # the route table (status DELETING, or a stale RUNNING snapshot) until their replicas stop.
-        # Reading the table once right after the delete calls raced that teardown -- the dying apps
-        # counted as "still deployed", the owner skipped ``serve.shutdown()``, and the zombie listener
-        # silently pinned every later deployment's port. Wait until the table is free of in-flight
-        # deletions AND stable (two consecutive identical snapshots) before deciding whether anything
-        # remains; a bounded wait keeps a stuck deletion from hanging teardown. A genuinely coexisting
-        # deployment's apps are stable immediately, so this does not delay the shared-listener case.
+        # serve.delete() is async: wait until the route table has no DELETING apps and is
+        # stable (two identical snapshots); bounded so a stuck deletion cannot hang teardown.
         deadline = time.monotonic() + 60.0
         previous = None
         while time.monotonic() < deadline:
@@ -678,9 +639,8 @@ class ServerLauncher:
                 self._wait_for_application(f'sampler-{model_name.replace("/", "_")}')
                 self._publish_models([model_name])
             else:
-                # Plain config launches share the same discovery path: a reused gateway
-                # never sees this config's args, so its samplers must be published here
-                # too -- otherwise they run but no request can route to them.
+                # A reused gateway never sees this config's args, so publish its samplers
+                # here too -- otherwise they run but no request can route to them.
                 self._publish_models([alias for app in self.config.applications
                                       if app.import_path == 'sampler'
                                       and (alias := extract_model_alias(app.route_prefix, 'sampler'))])
@@ -695,13 +655,8 @@ class ServerLauncher:
 
 
 def _warn_public_unauthenticated(config: ServerConfig) -> None:
-    """Loudly flag a 0.0.0.0 listener with no gateway ``api_key`` anywhere.
-
-    Every inference route would be reachable without credentials from any host that
-    can route to this machine -- the advisory class where an open deployment becomes
-    free compute plus an internal-network pivot. Keeping the check here (the single
-    launch choke point) covers YAML and programmatic configs alike.
-    """
+    """Warn when a 0.0.0.0 listener has no gateway ``api_key``: every route would be
+    reachable unauthenticated by any network peer."""
     if config.http_options.host != '0.0.0.0':
         return
     if any(app.import_path == 'server' and getattr(app.args, 'api_key', None)
@@ -722,24 +677,15 @@ def launch_server(
     persistent_cluster: bool = False,
     model_name: str | None = None,
 ) -> None:
-    """Launch a twinkle server — the single launch choke point.
+    """Launch a twinkle server; blocks until SIGINT/SIGTERM unless ``blocking=False``
+    (detached deployment: the driver exits, applications stay up on the cluster).
 
-    Exactly one of ``config`` (a :class:`ServerConfig` instance) or
-    ``config_path`` (a YAML file) must be provided. When a path is given the
-    config is loaded via :meth:`ServerConfig.from_yaml` here, so there is one
-    construction path: load config → ``ServerLauncher(config=...)`` →
-    ``launch()``. The call blocks until a SIGINT/SIGTERM signal is received,
-    unless ``blocking=False`` (detached deployment: the driver exits and the
-    applications stay up on the Ray cluster).
+    Exactly one of ``config`` (a ServerConfig) or ``config_path`` (YAML) must be
+    provided.
 
     Raises:
         ValueError: neither ``config`` nor ``config_path`` was provided.
-        TypeError: ``config`` is not a :class:`ServerConfig` instance — raw
-            dicts are not accepted.
-
-    Examples:
-        launch_server(config_path="server_config.yaml")
-        launch_server(config=ServerConfig(...))
+        TypeError: ``config`` is not a ServerConfig instance (raw dicts rejected).
     """
     if config is None and config_path is None:
         raise ValueError("Either 'config' or 'config_path' must be provided")

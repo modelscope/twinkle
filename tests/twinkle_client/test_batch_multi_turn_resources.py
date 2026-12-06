@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Run the three Blackjack entry points without model weights or external services."""
 
 import json
 import re
@@ -27,10 +26,8 @@ from twinkle_client.manager import TwinkleClient
 
 
 class OfflineTemplate(FakeTemplate):
-    """Token-only wire contract (75e969ab/012aff34): the server receives only ``input_ids``,
-    so the tool bridge must carry the real observation text (inherited ``Template.render_delta``
-    over the char-level FakeTokenizer) and the client rebuilds the extended feature through
-    ``append_completion`` / ``decode`` instead of a server-returned ``new_input_feature``."""
+    """Token-only wire contract: the server receives only ``input_ids``, so the tool bridge carries
+    the real observation text and the client rebuilds the feature via ``append_completion``/``decode``."""
 
     def finalize_appended_features(self, rows):
         return [shift(row) for row in rows]
@@ -139,11 +136,8 @@ def test_blackjack_cookbooks_offline(entry, outcome, monkeypatch, request):
         ClientContext(base_url='http://offline-test', api_key='offline-test-key'), session=session))
 
     def sample(inputs, params, *, adapter_uri, **kwargs):
-        # Token-only contract: the wire entry carries just the encoded prompt ids. The scripted
-        # server recovers the tool observations by decoding the prompt (a real engine sees the
-        # same text), and alternates hit/stand per member of the same opening deal: members of
-        # one group share the identical opening prompt, so the n-th first-turn call for an
-        # opening is that group's n-th member (the old per-episode index parity).
+        # Token-only contract: the scripted server recovers tool observations by decoding the prompt
+        # and alternates hit/stand per member of the same opening deal (members share the opening prompt).
         (entry,) = inputs
         assert kwargs.get('token_only') is True
         prompt_ids = list(entry['input_ids'])

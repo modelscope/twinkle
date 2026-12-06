@@ -97,9 +97,8 @@ class DevicePool:
                 raise RuntimeError("Ray allocation did not return the requested unique device IDs")
             return DeviceAllocation(name, pg.id.hex(), node, tuple(devices), node_name)
         except BaseException as exc:
-            # Cancellation cannot stop a synchronous GCS create. Keep its task
-            # owned until removal has observed the late result; a close timeout
-            # leaves the enclosing instance quarantined for a later retry.
+            # Cancellation cannot stop a synchronous GCS create: keep the task owned until removal
+            # observes the late result; a close timeout quarantines the instance for a later retry.
             await self.remove(name)
             if isinstance(exc, TimeoutError):
                 raise CapacityUnavailableError(

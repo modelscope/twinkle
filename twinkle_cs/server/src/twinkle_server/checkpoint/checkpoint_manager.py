@@ -1,12 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Shared checkpoint storage workflows for both client protocols.
-
-Handlers bind backend arguments and construct Tinker or Twinkle responses.
-The checkpoint manager owns names, token-scoped paths, metadata and publication.
-
-Both checkpoint kinds stage files before publishing a version link and
-committing the run metadata. Unnamed sampler saves publish an ephemeral URI that points directly to its version.
-"""
 from __future__ import annotations
 
 import asyncio
@@ -129,9 +121,8 @@ class _CheckpointWeightSaver(Protocol):
 class _CheckpointFiles:
     """Filesystem publication and rollback for one save.
 
-    The public checkpoint path is a link to an immutable physical version.
-    Keep its previous target until the caller commits the run metadata. A
-    failure before that commit restores the old link.
+    The public path links to an immutable version; keep the previous target
+    until the caller commits run metadata (a failure before commit rolls back).
     Staging-directory lifetime and save serialization belong to the caller.
     """
 
@@ -185,41 +176,17 @@ class CheckpointManager:
     path_prefix = 'twinkle://'
 
     def __init__(self, token: str, training_run_manager: TrainingRunManager):
-        """
-        Initialize the manager with a user token.
-
-        Args:
-            token: User's authentication token for directory isolation
-            training_run_manager: Associated training run manager
-        """
+        """Bind the user token (directory isolation) and its training-run manager."""
         self.token = token
         self.training_run_manager = training_run_manager
 
     def get_ckpt_dir(self, model_id: str, checkpoint_id: str) -> Path:
-        """
-        Get checkpoint directory with token-based isolation.
-
-        Args:
-            model_id: The model identifier
-            checkpoint_id: The checkpoint identifier
-
-        Returns:
-            Path to checkpoint directory
-        """
+        """Token-isolated checkpoint directory for model_id/checkpoint_id."""
         model_dir = self.training_run_manager.get_model_dir(model_id)
         return ensure_inside(model_dir, model_dir / checkpoint_id)
 
     def get_save_dir(self, model_id: str, is_sampler: bool = False) -> str:
-        """
-        Get save directory with token-based isolation.
-
-        Args:
-            model_id: The model identifier
-            is_sampler: Whether this is for sampler weights
-
-        Returns:
-            String path to save directory
-        """
+        """Token-isolated save directory; ``is_sampler`` selects sampler_weights."""
         weights_type = 'sampler_weights' if is_sampler else 'weights'
         save_path = self.training_run_manager.get_model_dir(model_id) / weights_type
         return save_path.as_posix()
@@ -234,16 +201,7 @@ class CheckpointManager:
         return datetime.now().strftime('%Y%m%d_%H%M%S')
 
     def _read_ckpt_info(self, model_id: str, checkpoint_id: str) -> dict[str, Any] | None:
-        """
-        Read checkpoint metadata from disk.
-
-        Args:
-            model_id: The model identifier
-            checkpoint_id: The checkpoint identifier
-
-        Returns:
-            Dictionary with checkpoint metadata or None if not found
-        """
+        """Read checkpoint metadata from disk, or None if not found."""
         return self._read_checkpoint_record(self.get_ckpt_dir(model_id, checkpoint_id))
 
     @staticmethod
@@ -409,16 +367,7 @@ class CheckpointManager:
                 logger.warning('Could not reclaim retired sampler checkpoint %s', pending.name, exc_info=True)
 
     def get(self, model_id: str, checkpoint_id: str) -> Checkpoint | None:
-        """
-        Get checkpoint metadata.
-
-        Args:
-            model_id: The model identifier
-            checkpoint_id: The checkpoint identifier
-
-        Returns:
-            Checkpoint object or None if not found
-        """
+        """Get checkpoint metadata, or None if not found."""
         data = self._read_ckpt_info(model_id, checkpoint_id)
         if not data:
             return None
@@ -498,15 +447,7 @@ class CheckpointManager:
         self.training_run_manager.set_last_checkpoint(model_id, latest, is_sampler=weight_dir.name == 'sampler_weights')
 
     def parse_path(self, path: str) -> ParsedCheckpointTwinklePath | None:
-        """
-        Parse a path into its components.
-
-        Args:
-            path: The path string (e.g., twinkle://model_id/weights/name)
-
-        Returns:
-            ParsedCheckpointPath or None if invalid format
-        """
+        """Parse ``twinkle://model_id/weights/name`` into components; None if invalid."""
         if not path.startswith(self.path_prefix):
             return None
         parts = path[len(self.path_prefix):].split('/')
@@ -539,15 +480,7 @@ class CheckpointManager:
         return ckpt_data
 
     def _get_weights_info_from_hub(self, hub_model_id: str) -> dict[str, Any] | None:
-        """
-        Download and parse checkpoint_metadata.json from hub.
-
-        Args:
-            hub_model_id: The hub model ID (e.g., 'user/model-name')
-
-        Returns:
-            Checkpoint metadata, or None if unavailable.
-        """
+        """Download and parse checkpoint_metadata.json from the Hub; None if unavailable."""
         try:
             # Download only the checkpoint_metadata.json file from hub
             local_dir = HubOperation.download_model(
@@ -662,12 +595,7 @@ class CheckpointManager:
             checkpoint_id=checkpoint_id)
 
     def resolve_checkpoint_dir(self, path: str) -> str:
-        """Resolve a full directory for resume/upload; preserve external paths.
-
-        ``resolve_load_path`` supplies parent/name arguments to model.load.
-        Resume and upload instead consume the full checkpoint directory.
-        Sampler caching uses ``parse_adapter_uri`` to resolve version symlinks.
-        """
+        """Resolve a full checkpoint directory for resume/upload; external paths pass through."""
         # A hub repo id never reaches this method: the resume route downloads it itself
         # (twinkle_handlers) and the upload holder only passes managed or filesystem paths.
         return self.resolve_load_path(path).managed_directory or path

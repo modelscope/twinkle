@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Exercise dev task entry points on real tiny decoder models without downloads."""
 import copy
 
 import pytest

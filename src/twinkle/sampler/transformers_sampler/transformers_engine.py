@@ -16,14 +16,10 @@ logger = get_logger()
 
 
 def _resolve_model_cls(model_cls: Any):
-    """The transformers class to ``from_pretrained`` with.
+    """The transformers class to ``from_pretrained`` with; defaults to ``AutoModelForCausalLM``.
 
-    Defaults to ``AutoModelForCausalLM`` (plain text generation). A vision-language checkpoint's
-    config is not a causal-LM config, so ``AutoModelForCausalLM`` rejects it -- the caller supplies
-    the family's real ``...ForConditionalGeneration`` class instead, either as the class object or as
-    a string: ``'module:ClassName'`` (the form dev's model loaders declare, and safe to ship through
-    Ray ``engine_args``) or a bare name resolved against ``transformers`` (twinkle's
-    ``TransformersModel.model_cls`` convention).
+    Accepts a class object, ``'module:ClassName'``, or a bare ``transformers`` name; a vision-language
+    checkpoint needs its own ``...ForConditionalGeneration`` class.
     """
     from transformers import AutoModelForCausalLM
     if model_cls is None:
@@ -61,12 +57,9 @@ class TransformersEngine(BaseSamplerEngine):
         Args:
             model_id: HuggingFace model id or local path.
             dtype: Torch dtype (or its string name) for the weights. Defaults to ``'auto'``.
-            device_map: Passed to ``from_pretrained``. Defaults to the current accelerator, i.e. a
-                single-device load -- ``'auto'`` would shard the model across every visible GPU,
-                which is wrong under data parallelism where each rank owns one device.
-            max_model_len: Prompt+completion budget. Prompts longer than this are rejected rather
-                than silently truncated, because a truncated prompt produces a plausible-looking but
-                meaningless completion.
+            device_map: Passed to ``from_pretrained``. Defaults to the current accelerator (single-device
+                load); ``'auto'`` would shard across GPUs, wrong under data parallelism.
+            max_model_len: Prompt+completion budget. Longer prompts are rejected, never truncated.
             attn_implementation: e.g. ``'flash_attention_2'``, ``'sdpa'``.
             trust_remote_code: Allow custom modelling code from the checkpoint.
             model_cls: The transformers class to load with (class object, ``'module:ClassName'`` or a
@@ -88,12 +81,8 @@ class TransformersEngine(BaseSamplerEngine):
         # the lock is what turns concurrent callers into a queue instead of a corrupted forward.
         self._generate_lock = asyncio.Lock()
         self._adapters: Dict[str, str] = {}
-        # Serializes adapter loading across caller threads: sample() dispatches one thread per
-        # prompt, so without this lock N concurrent first-requests all miss the _adapters cache
-        # and run PeftModel.from_pretrained on the SAME nn.Module simultaneously -- concurrent
-        # parameter injection/.to() corrupts the allocator (glibc 'corrupted double-linked list')
-        # or double-wraps the model. threading.Lock (not the asyncio generate lock): load_lora is
-        # called from synchronous dispatch threads.
+        # Serializes adapter loading across caller threads: concurrent PeftModel.from_pretrained on the
+        # SAME nn.Module corrupts it. threading.Lock because load_lora runs on sync dispatch threads.
         self._lora_lock = threading.Lock()
         self._active_adapter: Optional[str] = None
 
@@ -105,14 +94,11 @@ class TransformersEngine(BaseSamplerEngine):
 
             model_dir = HubOperation.download_model(model_id, revision=model_kwargs.get('revision'))
             loader = _resolve_model_cls(model_loader).from_model_dir(model_dir)
-            # `prepare` is the loader's one config -> processor sequence (the training builder uses the
-            # same seam), so dtype / attention-implementation reach the config here too. An engine
-            # default of trust_remote_code=False is NOT forced on the family: None lets a family that
-            # declared itself remote-code turn it on, and the rest pass nothing.
+            # `prepare` is the loader's config -> processor seam (shared with the training builder).
+            # trust_remote_code=None lets a family that declared itself remote-code turn it on.
             config_dtype = getattr(torch, dtype, None) if isinstance(dtype, str) else dtype
-            # The checkpoint's rope override (same source the training builder reads), so the sampler
-            # config initializes with the training-side position encoding (D05). The served length
-            # wins over the checkpoint's when the caller set one.
+            # The checkpoint's rope override, so the sampler config matches the training-side position
+            # encoding; a caller-set served length wins over the checkpoint's.
             ckpt_args = loader.checkpoint_load_args(model_dir)
             config, processor = loader.prepare(
                 model_dir,
@@ -125,9 +111,8 @@ class TransformersEngine(BaseSamplerEngine):
             )
             loader.model_info.config = config
             if tokenizer is None:
-                # ``MistralCommonBackend`` IS a ``PreTrainedTokenizerBase`` (carries pad/eos ids) yet
-                # also exposes a ``.tokenizer`` holding the raw ``mistral_common`` object, which has no
-                # ``pad_token_id``/``eos_token_id``; the rule lives in ``unwrap_tokenizer``.
+                # ``MistralCommonBackend`` is a tokenizer but its ``.tokenizer`` is the raw
+                # mistral_common object without pad/eos ids; the rule lives in ``unwrap_tokenizer``.
                 tokenizer = unwrap_tokenizer(processor)
         if tokenizer is None:
             tokenizer = AutoTokenizer.from_pretrained(model_id, trust_remote_code=trust_remote_code)
@@ -148,28 +133,21 @@ class TransformersEngine(BaseSamplerEngine):
                 load_kwargs['attn_implementation'] = attn_implementation
             load_kwargs['device_map'] = device_map if device_map is not None else torch_util.get_device(None)
             if loader is not None and ckpt_args.get('experts_impl') is not None:
-                # build_model maps the raw experts_impl to from_pretrained's experts_implementation,
-                # matching the training builder's MoE kernel choice (D05).
+                # Map the raw experts_impl to from_pretrained's experts_implementation, matching the
+                # training builder's MoE kernel choice.
                 load_kwargs['experts_impl'] = ckpt_args['experts_impl']
             logger.info(f'TransformersEngine loading {model_id} with {model_cls_resolved.__name__} and {load_kwargs}')
             if loader is not None:
                 model = loader.process_model(loader.build_model(model_dir, config, processor, **load_kwargs))
-                # The shared post-build seam the training builder also calls: model_info /
-                # model_meta / model_dir, the training new special tokens (resolved from the
-                # checkpoint args.json), generation_config and the pad_token_id write. Without it
-                # the sampler tokenizer encoded new tokens as subwords and the model carried no
-                # family metadata (D05).
+                # Shared post-build seam with the training builder: family metadata, training new
+                # special tokens, generation_config and the pad_token_id write.
                 loader.finalize_load(model, processor, loader.model_info, model_dir)
             else:
                 model = model_cls_resolved.from_pretrained(model_id, **load_kwargs)
         self.model = model
         self.model.eval()
-        # transformers' `_keep_in_fp32_modules_strict` contract (modeling_utils dtype plan): when a
-        # model declares strict fp32 modules (e.g. DeepseekV4's norms/hyper-connections) and is
-        # loaded in fp16/bf16, those weights stay fp32 and the model's forward is only dtype-safe
-        # under AMP -- plain eager calls hit `expected mat1 and mat2 to have the same dtype`
-        # (fp32 norm output into a bf16 linear). Training gets autocast from the trainer; inference
-        # must supply it here. Models without the strict list keep the exact previous behavior.
+        # Models with `_keep_in_fp32_modules_strict` loaded in fp16/bf16 keep some weights fp32, so
+        # plain eager forwards hit dtype mismatches; inference must supply autocast (training has it).
         self._amp_dtype = None
         if getattr(model, '_keep_in_fp32_modules_strict', None):
             mdtype = getattr(getattr(model, 'config', None), 'dtype', None)
@@ -233,20 +211,12 @@ class TransformersEngine(BaseSamplerEngine):
         use_base_model: bool = False,
         **kwargs,
     ) -> List[SampleResponse]:
-        """Generate for several prompts in one padded forward, synchronously.
+        """Generate for several prompts in one padded forward, synchronously; the blocking core behind
+        :meth:`batch_sample`, also driven inline by training workers.
 
-        The blocking core behind :meth:`batch_sample`. A caller with no event loop to keep responsive --
-        a training model's worker generating inline (see ``TransformersModel.generate``) -- drives this
-        directly rather than paying for a loop and a thread hop it has no use for.
-
-        ``extra_model_inputs`` carries the already-processed multimodal tensors (``pixel_values`` and
-        friends). Unlike vLLM, this engine cannot accept raw images -- the template's processor has to
-        run first -- which is the contract note in ``BaseSamplerEngine.sample``.
-
-        ``use_base_model`` generates from the base weights even when a peft adapter is loaded. It is
-        explicit because a bare ``adapter_uri=None`` means "keep the current adapter" for in-place
-        generation on a live training model (``TransformersModel.generate``), while a sampler request
-        with no adapter must sample the base -- the two callers need opposite defaults.
+        ``extra_model_inputs`` must carry already-processed multimodal tensors; this engine cannot
+        accept raw images. ``use_base_model`` forces base weights: a bare ``adapter_uri=None`` means
+        "keep the current adapter", so a base-model request needs the explicit switch.
         """
         if not prompt_token_ids:
             return []
@@ -279,15 +249,8 @@ class TransformersEngine(BaseSamplerEngine):
         use_base_model: bool = False,
         **kwargs,
     ) -> List[SampleResponse]:
-        """Async :meth:`generate_batch`: serialized behind a lock and run off the caller's event loop.
-
-        Not part of :class:`BaseSamplerEngine`, but the reason this engine is usable at all: routing
-        every prompt through :meth:`sample` would serialize them behind :attr:`_generate_lock` and
-        give up the only batching transformers has. The lock turns concurrent callers into a queue
-        instead of a corrupted forward (a single nn.Module cannot run two generate loops at once), and
-        off-loading the blocking generate keeps the caller's loop responsive (the deploy recipe streams
-        other requests on it).
-        """
+        """Async :meth:`generate_batch`: serialized behind a lock (one nn.Module cannot run two generate
+        loops at once) and run off the caller's event loop to keep it responsive."""
         async with self._generate_lock:
             return await asyncio.to_thread(
                 self.generate_batch,
@@ -314,9 +277,8 @@ class TransformersEngine(BaseSamplerEngine):
     ):
         """Yield ``(delta_text, finish_reason)`` as tokens are produced.
 
-        ``TextIteratorStreamer`` only speaks to a blocking ``generate()`` running in another thread,
-        so the bridge here is a thread + a thread-safe queue drained from the event loop. finish_reason
-        is only known once generation ends, hence the final ``('', reason)`` tuple.
+        ``TextIteratorStreamer`` needs a blocking ``generate()`` in another thread; finish_reason is
+        only known at the end, hence the final ``('', reason)`` tuple.
         """
         from transformers import StoppingCriteria, StoppingCriteriaList, TextIteratorStreamer
 
@@ -336,12 +298,8 @@ class TransformersEngine(BaseSamplerEngine):
         async with self._generate_lock:
             self._activate_adapter(lora_request)
             with self._base_model_context(use_base_model):
-                # Same seeded-request contract as _generate_batch: to_transformers spells the seed as
-                # torch.manual_seed, which is process-global. Snapshot before building the gen kwargs
-                # (that is where the reseed happens) and restore once model.generate has really ended,
-                # so a seeded stream stays reproducible without clobbering the caller's RNG (training
-                # dropout / data order share this process). The restore sits in the finally AFTER the
-                # join, covering normal completion, errors and a consumer that closes the stream early.
+                # A seeded request reseeds the process-global torch RNG (torch.manual_seed): snapshot
+                # before the gen kwargs reseed and restore in the finally after the thread join.
                 seeded = params.seed is not None
                 if seeded:
                     cpu_rng_state = torch.get_rng_state()
@@ -352,16 +310,11 @@ class TransformersEngine(BaseSamplerEngine):
                                                 clean_up_tokenization_spaces=False if params.stop else None)
                 gen_kwargs = self._build_gen_kwargs(params, num_samples=1, logprobs=False)
                 gen_kwargs['streamer'] = streamer
-                # Cooperative stop for an abandoned stream: a consumer that closes the stream early
-                # cancels the loop-side drain (Sampler._iter_in_loop), which reaches this coroutine at
-                # its await and runs the finally below while model.generate is still decoding -- the
-                # criteria ends it at the next step instead of letting it run out of tokens. Appended,
-                # not assigned: ``to_transformers`` already installs a ``StopStringCriteria`` when
-                # ``params.stop`` is a string list.
+                # Cooperative stop for an early-closed stream: the criteria ends generate at the next
+                # step. Appended, not assigned: to_transformers may already install a StopStringCriteria.
                 aborted = threading.Event()
-                # A generate() failure in the thread below cannot be raised there (nothing joins the
-                # thread for its exception): it is parked here and re-raised to the consumer once the
-                # stream has drained, instead of ending the stream as if generation had completed.
+                # A generate() failure in the thread is parked here and re-raised to the consumer once
+                # the stream has drained, instead of ending the stream as if generation had completed.
                 failure: List[BaseException] = []
                 criteria = gen_kwargs.get('stopping_criteria')
                 if criteria is None:
@@ -408,12 +361,8 @@ class TransformersEngine(BaseSamplerEngine):
                     if pending:
                         yield pending, None
                 finally:
-                    # Whatever ends the stream -- completion, a consumer that closed it early (a
-                    # CancelledError at the await above), an error -- ``model.generate`` must have
-                    # stopped before the lock is released, or the next generate / weight sync runs
-                    # concurrently with this one on the same nn.Module. On completion the criteria is
-                    # already satisfied and the join is immediate; on an early close the abort above
-                    # ends it at the next decoding step.
+                    # However the stream ends, generate must have stopped before the lock is released,
+                    # or the next generate / weight sync runs concurrently on the same nn.Module.
                     aborted.set()
                     thread.join()
                     if seeded:
@@ -447,21 +396,9 @@ class TransformersEngine(BaseSamplerEngine):
     async def load_full_weights(self, weights) -> int:
         """Install a full checkpoint streamed as ``(name, tensor)`` pairs, atomically.
 
-        Unlike :meth:`update_weights` -- a non-strict refresh for colocated training that
-        silently ignores mismatched names -- this is a base-weight swap read from disk, so
-        it must not half-apply or no-op:
-
-        - the generate lock is held for the WHOLE load, so no request runs on partially
-          installed weights (a single ``nn.Module`` cannot serve a torn state);
-        - every checkpoint key must land on a live parameter. ``load_state_dict(strict=False)``
-          would drop an unknown name without a word, turning a wrong-architecture checkpoint
-          into a silent no-op; here an unmatched key raises before more weights are touched;
-        - tensors are copied one at a time (``assign=False`` casts dtype/device onto the live
-          parameter), so host memory never holds more than a single tensor.
-
-        A peft-wrapped model namespaces its base weights under ``base_model.model.`` while
-        safetensors checkpoints store canonical HF names; the prefix is added transparently.
-        Returns the number of tensors installed.
+        The generate lock is held for the whole load; every checkpoint key must match a live parameter
+        (an unmatched key raises, never a silent no-op); tensors are copied one at a time. A peft-wrapped
+        model gets the ``base_model.model.`` prefix transparently. Returns the number of tensors installed.
         """
         try:
             from peft import PeftModel
@@ -503,11 +440,9 @@ class TransformersEngine(BaseSamplerEngine):
     # ------------------------------------------------------------------ LoRA
 
     def load_lora(self, adapter_path: str, adapter_name: Optional[str] = None) -> str:
-        """Load a peft adapter and return the name to pass as ``adapter_uri``.
+        """Load a peft adapter and return the name to pass as ``adapter_uri``; cached by path.
 
-        Cached by path: peft raises on a duplicate name, and reloading the same weights is pure waste.
-        Note that peft can hold many adapters but activates one at a time, so mixing adapters within a
-        single batch is impossible here -- callers must group requests by adapter.
+        peft activates one adapter at a time, so callers must group requests by adapter.
         """
         with self._lora_lock:
             if adapter_path in self._adapters:
@@ -516,15 +451,8 @@ class TransformersEngine(BaseSamplerEngine):
             from peft import PeftModel, PeftConfig
 
             name = adapter_name or f'adapter_{len(self._adapters)}'
-            # This is an inference-only load: the sampler freezes the adapter and calls eval() below.
-            # Dropout is identity under eval(), but peft's lora.ParamWrapper -- dispatched for fused MoE
-            # expert nn.Parameter targets (e.g. Qwen3-Next) once peft's transformers-v5 conversion folds
-            # the per-expert LoRA into fused target_parameters -- hard-rejects lora_dropout != 0 even in
-            # inference_mode. A megatron LoRA trained with the swift default dropout (0.05) and saved in
-            # peft format therefore cannot be reloaded by the product (or by plain peft). Normalize the
-            # dropout to 0 for this frozen inference load: computation-preserving (eval disables dropout,
-            # so outputs are identical), and neither training-time dropout nor the on-disk artifact is
-            # touched -- the checkpoint's args.json keeps the true training value.
+            # Normalize lora_dropout to 0 for this frozen inference load: peft's ParamWrapper rejects
+            # nonzero dropout even in inference_mode; eval() disables dropout so outputs are identical.
             config = PeftConfig.from_pretrained(adapter_path)
             if getattr(config, 'lora_dropout', 0):
                 config.lora_dropout = 0.0
@@ -550,21 +478,16 @@ class TransformersEngine(BaseSamplerEngine):
                 raise ValueError(f'adapter {adapter_uri!r} requested but no LoRA is loaded; call load_lora() first.')
             return
         if adapter_uri is None:
-            # disable_adapter() is a context manager, so base-model sampling is expressed by the
-            # caller passing use_base_model, handled in the sampler. Here None means "keep whatever
-            # single adapter is loaded" only if exactly one exists.
+            # None means "keep the current adapter"; base-model sampling is expressed via
+            # use_base_model, handled in the sampler.
             return
         if adapter_uri != self._active_adapter:
             self.model.set_adapter(adapter_uri)
             self._active_adapter = adapter_uri
 
     def _base_model_context(self, use_base_model: bool):
-        """Disable any loaded peft adapter for the duration of a base-model request.
-
-        peft activates one adapter at a time and ``_activate_adapter(None)`` deliberately keeps the
-        current one (in-place generation on a live training model must keep its adapter), so a
-        sampler request that explicitly asks for the base weights needs this separate switch.
-        """
+        """Disable any loaded peft adapter for the duration of a base-model request;
+        ``_activate_adapter(None)`` deliberately keeps the current one, so this is a separate switch."""
         import contextlib
         from peft import PeftModel
         if use_base_model and isinstance(self.model, PeftModel):
@@ -589,12 +512,8 @@ class TransformersEngine(BaseSamplerEngine):
         gen_kwargs['num_return_sequences'] = num_samples
         if logprobs:
             gen_kwargs['output_scores'] = True
-            # Request dict output on a GenerationConfig copy, not as a call kwarg: generate()
-            # wrappers that hardcode return_dict_in_generate when delegating to a submodel
-            # (qwen-asr's Qwen3ASRForConditionalGeneration.generate -> thinker.generate) forward
-            # the caller's same-named kwarg too and raise TypeError 'multiple values for keyword
-            # argument'. GenerationMixin merges config values with call kwargs (kwargs win), so
-            # standard models keep identical behavior; the copy never mutates the model's config.
+            # Set return_dict_in_generate on a GenerationConfig copy, not as a call kwarg: generate()
+            # wrappers that hardcode it when delegating raise TypeError on the duplicate kwarg.
             import copy
             generation_config = copy.copy(self.model.generation_config)
             generation_config.return_dict_in_generate = True
@@ -628,12 +547,8 @@ class TransformersEngine(BaseSamplerEngine):
         passthrough: Dict[str, Any],
     ) -> List[SampleResponse]:
         inputs = self._to_model_inputs(prompts, extra_model_inputs)
-        # A seeded request seeds torch for the generate call only: to_transformers spells
-        # the seed as torch.manual_seed, which is process-global. This engine also runs
-        # inside training workers (TransformersModel.generate), where leaving the global
-        # RNG reseeded would silently change every later consumer (dropout, data order).
-        # Snapshot and restore around the seeded section so the request stays reproducible
-        # without clobbering anyone else's randomness.
+        # A seeded request reseeds the process-global torch RNG; snapshot and restore around the
+        # seeded section so later consumers (dropout, data order) are not clobbered.
         seeded = params.seed is not None
         if seeded:
             cpu_rng_state = torch.get_rng_state()
@@ -711,10 +626,8 @@ class TransformersEngine(BaseSamplerEngine):
         return text[:end], True
 
     def _trim_stop_tokens(self, tokens: List[int], text: str) -> List[int]:
-        """The token prefix that stays inside a trimmed stop ``text`` (the same rule as the vLLM engine:
-        the sampled ``tokens`` never carry the stop string when it is excluded from the output).
-        ``generate()`` runs on to the EOS after a stop string appears, so the tail can be long; the
-        decoded prefix grows monotonically with the token count, hence the binary search."""
+        """The token prefix that stays inside a trimmed stop ``text``; sampled tokens never carry an
+        excluded stop string. The decoded prefix grows monotonically, hence the binary search."""
         def decoded(count: int) -> str:
             return self.tokenizer.decode(tokens[:count], skip_special_tokens=True, clean_up_tokenization_spaces=False)
 
@@ -730,16 +643,9 @@ class TransformersEngine(BaseSamplerEngine):
     def _prompt_logprobs(self, inputs: Dict[str, Any], topk: int):
         """Score the prompt itself -- ``generate()`` never does, so this is a second forward pass.
 
-        Each row is scored on its OWN real tokens, with no padding and no batch neighbours. A
-        batched bf16 forward is not numerically identical to a single-row forward on this stack:
-        the attention / chunked-recurrence kernels pick their reduction order from the batch
-        shape, and hybrid linear-attention layers amplify the drift (measured up to ~0.6 logits /
-        ~0.08 nats and even top-k id flips on Qwen3.5-0.8B, runs/H07 g41). Scoring a padded batch
-        would therefore make a prompt's score depend on which OTHER prompts share the batch --
-        unacceptable for RL prompt scoring, where the score must be a function of the prompt alone
-        (the vLLM backend's per-sequence contract). Per-row forwards restore that independence at
-        the cost of one forward per prompt; scoring is opt-in (``prompt_logprobs``), and callers
-        that need batched throughput at scale use the vLLM backend.
+        Each row is scored on its OWN real tokens, unpadded and unbatched: batched bf16 kernels pick
+        reduction order from the batch shape, so a padded batch would make a prompt's score depend on
+        its batch neighbours, violating the per-sequence contract RL prompt scoring needs.
         """
         input_ids = inputs['input_ids']
         attention = inputs['attention_mask']
@@ -747,8 +653,7 @@ class TransformersEngine(BaseSamplerEngine):
         for row in range(input_ids.shape[0]):
             keep = attention[row].bool()
             row_inputs = self._score_row_inputs(inputs, row, keep)
-            # Score without building a KV cache this pass never reads (tw 3cb3c4dc contract):
-            # the forward defaults to caching, which for a long prompt allocates a full cache.
+            # No KV cache: this pass never reads it, and caching a long prompt allocates a full cache.
             row_inputs['use_cache'] = False
             with torch.inference_mode(), self._amp_context():
                 logits = self.model(**row_inputs).logits
@@ -768,12 +673,9 @@ class TransformersEngine(BaseSamplerEngine):
     def _score_row_inputs(self, inputs: Dict[str, Any], row: int, keep: torch.Tensor) -> Dict[str, Any]:
         """One row's real (unpadded) model inputs, sliced out of the collated batch.
 
-        Per-token companions (``mm_token_type_ids``, M-RoPE ``position_ids``, ...) keep their row
-        and lose the padding. Vision payloads (``pixel_values`` + ``image_grid_thw``, and the video
-        pair) are concatenated across rows by the template's collator, so they are split by walking
-        the grids in row order and matching each row's placeholder-token count; the merge factor is
-        derived from the data (total patches / total placeholders) rather than assumed. Anything
-        that cannot be attributed to a single row fails loudly instead of being scored wrongly.
+        Per-token companions keep their row and lose padding; vision payloads are split by walking the
+        grids in row order and matching placeholder-token counts. Anything not attributable to a single
+        row fails loudly instead of being scored wrongly.
         """
         batch, width = inputs['input_ids'].shape
         row_inputs = {
@@ -819,12 +721,8 @@ class TransformersEngine(BaseSamplerEngine):
                 spans.append((start, cursor))
             start, end = spans[row]
             if payload_key == 'pixel_values_videos':
-                # ``second_per_grid_ts`` holds one entry per video (seconds per temporal grid),
-                # collated in row order exactly like the grids. The template collator hands it over
-                # as a list[float], which the generic tensor loop below would silently drop -- and
-                # without it the model's internal M-RoPE falls back to the default 1.0 spacing,
-                # scoring fps != 1 videos wrongly whenever position_ids are not supplied. Slice it
-                # with the same video spans so the complete model-ready inputs survive.
+                # ``second_per_grid_ts`` is a list[float] (one entry per video) the generic tensor loop
+                # would drop; slice it with the video spans or M-RoPE falls back to 1.0 spacing.
                 spg = inputs.get('second_per_grid_ts')
                 if spg is not None:
                     handled.add('second_per_grid_ts')
@@ -840,19 +738,12 @@ class TransformersEngine(BaseSamplerEngine):
             row_inputs[grid_key] = grids[start:end]
         audio = inputs.get('input_features')
         if audio is not None:
-            # Audio payloads (input_features + input_features_mask / feature_attention_mask) are
-            # concatenated across rows by the template collator with ONE entry per audio, like the
-            # vision grids -- but they carry no grid tensor, so attribute them by the audio
-            # placeholder tokens: every audio expands to the same number of soft tokens (the
-            # processor's fixed audio sequence), so total placeholders / audios gives the factor
-            # and each row's share follows from its own placeholder count. Without this the
-            # generic tensor loop below either dies on a mixed audio+text batch (leading dim !=
-            # batch) or silently misattributes when the audio count happens to equal the batch.
+            # Audio payloads carry one entry per audio and no grid tensor: attribute them by audio
+            # placeholder tokens (each audio expands to the same fixed number of soft tokens).
             handled.add('input_features')
             mask_keys = [k for k in ('input_features_mask', 'feature_attention_mask') if inputs.get(k) is not None]
-            # Mark every audio companion handled up front: a text-only row in a mixed batch carries
-            # no audio slice, but the batched mask tensor must still not fall through to the generic
-            # per-row loop (its leading dim is the audio count, not the batch size).
+            # Mark audio companions handled up front: the batched mask's leading dim is the audio
+            # count, not the batch size, so it must not fall through to the generic per-row loop.
             handled.update(mask_keys)
             token_id = self._model_config_value('audio_token_id')
             if token_id is None:
@@ -880,9 +771,8 @@ class TransformersEngine(BaseSamplerEngine):
                 for mask_key in mask_keys:
                     row_mask = inputs[mask_key][start:end]
                     if not bool(row_mask.all()):
-                        # The collator pads unequal-length audios to the batch longest with the
-                        # mask marking valid frames; restore this row's own (unpadded-to-batch)
-                        # processor layout by dropping the trailing padding common to the row.
+                        # The collator pads unequal-length audios to the batch longest; drop the
+                        # trailing padding via the mask to restore this row's processor layout.
                         keep_len = int(row_mask.sum(dim=-1).max())
                         if feats.shape[-2] == row_mask.shape[-1]:
                             feats = feats[..., :keep_len, :]  # (audios, time, mel), e.g. gemma3n
@@ -924,8 +814,8 @@ class TransformersEngine(BaseSamplerEngine):
 def _step_logprobs(output: Any, params: SamplingParams) -> List[List[List[Tuple[int, float]]]]:
     """``generate()`` scores -> per-row, per-step ``[(token_id, logprob), ...]``.
 
-    ``params.logprobs`` follows vLLM's meaning: 0 (or None) asks only for the token actually sampled,
-    k > 0 additionally asks for the k most likely alternatives at that step.
+    ``params.logprobs`` follows vLLM's meaning: 0/None = sampled token only, k > 0 adds the k most
+    likely alternatives per step.
     """
     topk = params.logprobs or 0
     rows = output.sequences.shape[0]

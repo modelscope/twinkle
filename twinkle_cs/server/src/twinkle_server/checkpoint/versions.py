@@ -1,6 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Keep managed checkpoint versions available while consumers hold a version."""
-
 import shutil
 from pathlib import Path
 from uuid import uuid4

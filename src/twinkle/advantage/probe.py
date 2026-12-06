@@ -1,11 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Env-gated probe files for the advantage step: diagnostic JSON lines a user opts into when debugging a run.
-
-The bad-score contract is per row -- an unscored member must land at exactly zero advantage while the
-group statistics stay computed over the scored members only -- and the run's printed ``adv=`` /
-``zero_adv=`` are batch aggregates that a polluted group mean can still reproduce. Pairing each row's
-landed target against its own score row is what distinguishes those two cases.
-"""
 import os
 from typing import TYPE_CHECKING, Any, Dict, List
 
@@ -30,9 +23,7 @@ _TOKEN_TARGETS = ('advantages', 'returns', 'old_values')
 def _summarize(value: Any) -> Any:
     """A token-level target as ``len`` / ``sum`` / ``absmax``; anything else as it is.
 
-    A per-token list would spend the file on one row, and the sum alone cannot prove a row is all
-    zeros (equal positive and negative entries cancel), which is exactly what the unscored-row
-    contract asserts.
+    ``absmax`` is needed because cancelling entries can make a non-zero row sum to 0.
     """
     if isinstance(value, torch.Tensor):
         return {'len': value.numel(), 'sum': float(value.sum()),
@@ -45,11 +36,10 @@ def _summarize(value: Any) -> Any:
 
 def record_probe(estimator: 'Advantage', global_step: int, trajs: List['Trajectory'],
                  scores: List[Dict[str, Any]], new_trajs: List['Trajectory']) -> None:
-    """Append one line per trajectory: the score row and estimator inputs it was estimated from, and the targets it got.
+    """Append one line per trajectory: its score row, estimator inputs, and the targets it got.
 
-    A no-op unless ``TWINKLE_ADVANTAGE_PROBE`` names a directory. Only the columns the estimator
-    ADDED are recorded, so the probe reports the training targets rather than echoing the whole
-    trajectory; the estimator's own inputs come from its ``_probe_inputs`` hook.
+    A no-op unless ``TWINKLE_ADVANTAGE_PROBE`` names a directory. Only columns the estimator ADDED
+    are recorded; inputs come from its ``_probe_inputs`` hook.
     """
     suffix = f'{os.getpid()}.jsonl'
     with ProbeFile(ENV_VAR, f'advantage.{suffix}') as summary:

@@ -1,19 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""
-OpenAI-compatible translation bridge.
-
-Pure functions that translate between OpenAI API shapes and Twinkle's
-internal SampleRequest/SampleResponseModelList types. No FastAPI or
-server dependency — fully unit-testable in isolation.
-
-The response is OpenAI's shape and nothing else. Training on what an endpoint
-served needs the token ids the sampler emitted, not the text re-tokenized -- but
-that is not this gateway's job: a rollout that trains on an agent's own requests
-serves them itself (``twinkle_agentic.rollout.PolicyEndpoint``), in the trainer's
-process, and reports each round through a callback. An extra field here would be a
-second, weaker way to do the same thing, over a hop that has already lost the
-sampler's own objects.
-"""
+"""Pure OpenAI ↔ Twinkle translation functions (no server dependency); responses
+keep OpenAI's exact shape — no extra fields."""
 from __future__ import annotations
 
 import time
@@ -22,13 +9,9 @@ from typing import Any
 
 
 def _extract_sampling_params(body: dict[str, Any]) -> dict[str, Any]:
-    """Pull the sampling knobs out of an OpenAI request body into a twinkle ``sampling_params`` dict.
-
-    Shared by the chat and completion translators so both read the same fields with the same OpenAI →
-    twinkle name mapping (``n`` → ``num_samples``, ``frequency_penalty`` → ``repetition_penalty``, the
-    ``logprobs`` bool + ``top_logprobs`` int pair → twinkle's single int). Only fields the body actually
-    sets are carried, so twinkle's own defaults stand for the rest.
-    """
+    """Extract OpenAI sampling knobs into a twinkle ``sampling_params`` dict
+    (``n`` → ``num_samples``, ``frequency_penalty`` → ``repetition_penalty``,
+    ``logprobs``+``top_logprobs`` → one int); only fields the body sets are carried."""
     sampling_params: dict[str, Any] = {}
     if body.get('temperature') is not None:
         sampling_params['temperature'] = body['temperature']
@@ -65,11 +48,8 @@ def _is_token_ids(value: Any) -> bool:
 
 
 def _text_trajectory(text: str) -> dict[str, Any]:
-    """One bare text as a single-user-turn Trajectory.
-
-    The gateway has no tokenizer, so text prompts run through the model's own chat template;
-    token-id prompts skip it entirely by arriving as a pre-encoded InputFeature.
-    """
+    """One bare text as a single-user-turn Trajectory; the gateway has no tokenizer,
+    so text runs through the model's chat template while token ids skip it."""
     return {'messages': [{'role': 'user', 'content': text}]}
 
 
@@ -108,15 +88,10 @@ def translate_chat_request(body: dict[str, Any]) -> tuple[dict[str, Any], str]:
 
 
 def _chat_logprobs(seq: dict[str, Any]) -> dict[str, Any] | None:
-    """OpenAI ``choices[i].logprobs`` from one sampled sequence's per-position logprob rows.
-
-    The request side already forwards ``logprobs``/``top_logprobs`` (see
-    :func:`_extract_sampling_params`), and the sampler returns rows only when they were asked
-    for -- so rows present means the caller wants them. Each row carries the sampled token
-    first, then its top-k alternatives, exactly OpenAI's ``content[i].top_logprobs`` order.
-    Token pieces come from the backend's ``logprob_tokens`` (the gateway has no tokenizer);
-    a backend that cannot detokenize falls back to the token id string with ``bytes`` null.
-    """
+    """OpenAI ``choices[i].logprobs`` from a sequence's per-position logprob rows:
+    the sampled token first, then its top-k alternatives. Token pieces come from
+    the backend's ``logprob_tokens``; without them, fall back to the token id
+    string with ``bytes`` null."""
     rows = seq.get('logprobs')
     if rows is None:
         return None
@@ -172,9 +147,8 @@ def translate_response(
                     'content': decoded,
                 },
                 'finish_reason': finish_reason,
-                # Null when the request did not ask for logprobs (OpenAI's own shape); the
-                # per-token evidence must not be dropped when it did -- a served LoRA adapter
-                # is only demonstrably active through its logprob shift.
+                # Null when logprobs were not requested (OpenAI's shape); keep the per-token
+                # evidence when they were -- it demonstrates a served LoRA adapter is active.
                 'logprobs': _chat_logprobs(seq),
             }
             choices.append(choice)
@@ -250,22 +224,18 @@ def _map_stop_reason(stop_reason: str | None) -> str:
 
 
 def translate_completion_request(body: dict[str, Any]) -> tuple[dict[str, Any], str]:
-    """Translate an OpenAI text-completion request body to a SampleRequest dict.
+    """Translate an OpenAI text-completion body to a SampleRequest dict.
 
-    ``prompt`` takes any of OpenAI's four forms -- a string, a list of strings, a list of token
-    ids, or a list of such lists. Text prompts are wrapped as single-user-turn ``Trajectory``
-    entries (the gateway has no tokenizer, and running the prompt through the model's own chat
-    template is what a served chat model expects); token-id lists arrive as pre-encoded
-    ``InputFeature`` entries instead. ``logprobs`` here is OpenAI's completion-style bare int (not
-    the chat bool + ``top_logprobs`` pair), so it is mapped on its own after the shared extractor.
+    ``prompt`` accepts a string, list of strings, token-id list, or list of such
+    lists; text becomes single-user-turn Trajectories, token ids pre-encoded
+    InputFeatures. Completion-style ``logprobs`` is a bare int mapped separately.
 
     Returns:
-        ``(sample_request_dict, model)`` -- same contract as :func:`translate_chat_request`.
+        ``(sample_request_dict, model)``.
 
     Raises:
-        ValueError: If ``model`` or ``prompt`` is missing or invalid, or ``echo`` / ``suffix`` is
-            set (this gateway does not echo the prompt or generate mid-prompt, and silently
-            dropping either would return a response that is not what was asked for).
+        ValueError: missing/invalid ``model`` or ``prompt``, or ``echo``/``suffix``
+            set (unsupported; silently dropping them would change the request).
     """
     model = _require_model(body)
 
@@ -306,13 +276,8 @@ def translate_completion_response(
     model: str,
     request_id: str | None = None,
 ) -> dict[str, Any]:
-    """Translate a SampleResponseModelList dict to an OpenAI ``text_completion`` dict.
-
-    The completion counterpart of :func:`translate_response`: one choice per sampled sequence, carrying
-    the decoded text under ``text`` instead of a chat ``message``. ``logprobs`` is left null -- OpenAI's
-    completion logprobs shape (token/bytes/top_logprobs arrays) is not what a rollout needs; ``/infer``
-    returns the raw per-token logprobs instead.
-    """
+    """Translate to an OpenAI ``text_completion`` dict: one choice per sequence with
+    decoded ``text``; ``logprobs`` stays null (use /infer for raw per-token logprobs)."""
     if request_id is None:
         request_id = f'cmpl-{uuid.uuid4().hex[:24]}'
 
@@ -353,11 +318,8 @@ def translate_completion_stream_chunk(
     finish_reason: str | None,
     request_id: str | None = None,
 ) -> dict[str, Any]:
-    """Translate one sampler stream delta to an OpenAI ``text_completion.chunk``.
-
-    The streaming counterpart of :func:`translate_completion_response`. The sampler's NDJSON lines
-    carry ``{"delta", "finish_reason"}``; each becomes one chunk whose ``text`` is the delta.
-    """
+    """Translate one sampler NDJSON delta (``{"delta", "finish_reason"}``) to an
+    OpenAI ``text_completion.chunk``."""
     if request_id is None:
         request_id = f'cmpl-{uuid.uuid4().hex[:24]}'
     return {
@@ -374,17 +336,14 @@ def translate_completion_stream_chunk(
 
 
 def translate_embedding_request(body: dict[str, Any]) -> tuple[dict[str, Any], str]:
-    """Translate an OpenAI embeddings request body to a ``/twinkle/encode`` request dict.
+    """Translate an OpenAI embeddings body to a ``/twinkle/encode`` request dict.
 
-    ``input`` is a string or a list of strings; each becomes a single-user-turn ``Trajectory`` so the
-    pooling model applies its own chat/pool template. ``dimensions`` (Matryoshka truncation) is carried
-    into ``pooling_params`` when set; ``task`` is fixed to ``embed``.
-
-    Returns:
-        ``(encode_request_dict, model)``.
+    ``input`` is a string or list of strings (token ids also accepted); each text
+    becomes a single-user-turn Trajectory. ``dimensions`` (Matryoshka truncation)
+    goes into ``pooling_params``; ``task`` is fixed to ``embed``.
 
     Raises:
-        ValueError: If ``model`` or ``input`` is missing or invalid.
+        ValueError: missing or invalid ``model`` / ``input``.
     """
     model = _require_model(body)
 
@@ -436,18 +395,13 @@ class InferModelConflictError(ValueError):
 
 
 def translate_infer_request(body: Any) -> tuple[dict[str, Any], str]:
-    """Translate a rollout ``/infer`` body to a batched SampleRequest dict.
-
-    Accepts either a bare list of infer requests or ``{'infer_requests': [...], 'request_config': {...}}``.
-    All supplied model names must match. Each entry contributes one ``Trajectory`` (its ``messages``).
-    ``request_config`` supplies the shared sampling parameters. Logprobs are always enabled because rollout
-    uses them to recompute importance ratios.
-
-    Returns:
-        ``(sample_request_dict, model)`` where model is the resolved model name.
+    """Translate a rollout ``/infer`` body (bare list or
+    ``{'infer_requests': [...], 'request_config': {...}}``) to a batched SampleRequest
+    dict; all model names must match. Logprobs are always enabled because rollout
+    recomputes importance ratios from them.
 
     Raises:
-        ValueError: If requests, messages or model names are missing, invalid or inconsistent.
+        ValueError: missing, invalid or inconsistent requests, messages or model names.
     """
     if isinstance(body, list):
         infer_requests, request_config = body, {}
@@ -499,12 +453,9 @@ def translate_infer_request(body: Any) -> tuple[dict[str, Any], str]:
 
 
 def translate_infer_response(sampler_response: dict[str, Any]) -> list[dict[str, Any]]:
-    """Translate a SampleResponseModelList dict to rollout's token-level records.
-
-    One record per sampled prompt, carrying the exact ids the model ran on (``prompt_token_ids``), the
-    prompt's own logprobs, and per-sequence ``tokens`` / ``logprobs`` / ``new_input_feature``. This is
-    the token-in-token-out surface: a trainer gets trainable features back without re-tokenizing text.
-    """
+    """Translate to rollout's token-level records: one per prompt with the exact
+    ``prompt_token_ids``, prompt logprobs and per-sequence tokens / logprobs /
+    new_input_feature (token-in-token-out; no re-tokenization)."""
     records = []
     for sample in sampler_response.get('samples', []):
         records.append({

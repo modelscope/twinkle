@@ -1,7 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 
-"""Agent tool definitions for training control, search, and metrics."""
-
 from __future__ import annotations
 
 import json

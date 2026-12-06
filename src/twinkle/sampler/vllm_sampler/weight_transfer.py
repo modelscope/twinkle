@@ -1,6 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""One bucketed IPC sender for local samplers and colocated training workers."""
-
 import asyncio
 import contextlib
 import os
@@ -19,12 +17,8 @@ logger = get_logger()
 
 
 class VLLMWeightSender:
-    """Keep a reusable device bucket in the process that owns the source weights.
-
-    With ``engine`` set, launch the receiver through the local AsyncLLM. A remote
-    colocated sender instead receives an endpoint and the manager starts the
-    vLLM receivers separately; the sampler actor carries control messages only.
-    """
+    """Keep a reusable device bucket in the process that owns the source weights; with ``engine`` set,
+    launch the receiver through the local AsyncLLM, otherwise the manager starts remote receivers."""
 
     def __init__(self, engine=None):
         self.engine = engine
@@ -56,11 +50,8 @@ class VLLMWeightSender:
 
     @staticmethod
     async def _fingerprint_published(pairs, tag: str = ''):
-        """Record each weight's exact fingerprint as it is packed for the worker, if the probe is on.
-
-        Streaming is preserved: this yields each pair as it arrives rather than collecting the model,
-        so the bucket-by-bucket memory bound the caller relies on is unchanged.
-        """
+        """Record each weight's fingerprint as it is packed for the worker, if the probe is on;
+        yields pairs as they arrive so the streaming memory bound is unchanged."""
         from twinkle.checkpoint_engine.weight_keys import record_weight_fingerprint
         seq = 0
         async for name, tensor in pairs:
@@ -80,15 +71,10 @@ class VLLMWeightSender:
         direct_large_tensors: bool = False,
         **kwargs,
     ) -> None:
-        """Update model weights via ZMQ + device IPC to worker extension.
+        """Update model weights via ZMQ + device IPC to the worker extension.
 
-        Accepts **either** a ``dict[str, Tensor]`` (legacy) **or** an async
-        generator / sync generator of ``(name, tensor)`` pairs (streaming).
-
-        The streaming path avoids accumulating a full model copy on GPU:
-        tensors are consumed one-by-one from the generator, copied into a
-        device IPC bucket, and flushed to the vLLM worker subprocess when the
-        bucket is full.
+        Accepts a dict or an (async) generator of ``(name, tensor)`` pairs; tensors are consumed one
+        at a time into a device IPC bucket, so no full model copy accumulates on GPU.
 
         Args:
             weights: Weights to transfer.  ``dict[str, Tensor]`` or
@@ -123,12 +109,8 @@ class VLLMWeightSender:
 
             weight_aiter = _sync_iter()
 
-        # The publish point of the direct-to-vLLM path: the trainer's export generator is consumed
-        # here and packed into zmq buckets, so this is where the bytes leave the training process.
-        # Its counterpart is TwinkleWorkerExtension._load_weights, where the same bytes become the
-        # worker's own weights; equal fingerprints for a name across the two mean the transport was
-        # lossless -- the question a checkpoint cannot answer. Wrapped before the peek below so the
-        # first tensor, which the peek consumes, is recorded like every other.
+        # The publish point of the direct-to-vLLM path (counterpart: the worker's _load_weights).
+        # Wrapped before the peek below so the first tensor is recorded like every other.
         weight_aiter = self._fingerprint_published(weight_aiter, tag=zmq_handle or '')
 
         # Peek first tensor to detect device (supported accelerator → IPC, CPU → SHM).
@@ -140,9 +122,8 @@ class VLLMWeightSender:
                 await self._send_empty(zmq_handle, auth_key)
             return
 
-        # Initial HF export can still be on the host, before lazy FSDP wrapping.
-        # A direct receiver always maps a device bucket; stage host tensors into
-        # that bucket rather than silently switching its wire format to SHM.
+        # A direct receiver always maps a device bucket: stage host tensors into it rather than
+        # silently switching its wire format to SHM.
         transfer_device = first_tensor.device if device is None else torch.device(device)
         # Device IPC only on this platform's own accelerator, and only when the platform supports it.
         use_device_ipc = (transfer_device.type == Platform.device_prefix()
@@ -173,10 +154,8 @@ class VLLMWeightSender:
             Platform.get_platform().ensure_ipc_reducer()
             from torch.multiprocessing.reductions import reduce_tensor
 
-            # Reuse a long-lived IPC bucket whenever the requested size
-            # fits. The handle is produced once and shipped to every
-            # subsequent sync so each worker's ``shared_cache`` stays warm
-            # and no new device IPC mapping is created per sync.
+            # Reuse a long-lived IPC bucket whenever the requested size fits: the handle is shipped
+            # to every subsequent sync so each worker's cache stays warm (no per-sync mapping).
             need_realloc = (
                 self._ipc_buffer is None
                 or self._ipc_buffer_size < bucket_size
@@ -209,11 +188,8 @@ class VLLMWeightSender:
 
         loop = asyncio.get_running_loop()
 
-        # Non-blocking ZMQ helpers — run blocking socket ops in the
-        # default executor so the event loop stays responsive.  This is
-        # critical when TP > 1: collective_rpc is an async task on the
-        # same loop, and blocking socket.recv() would prevent it from
-        # being scheduled, causing a deadlock.
+        # Run blocking socket ops in the default executor: with TP > 1, collective_rpc is an async
+        # task on the same loop and a blocking recv() would deadlock it.
         def _zmq_send_recv(payload, where: str):
             try:
                 send_auth_pyobj(socket, payload, auth_key)

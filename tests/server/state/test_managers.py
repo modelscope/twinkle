@@ -1,6 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-
-"""Tests for state managers using RayActorBackend as integration backend."""
 from __future__ import annotations
 
 import asyncio
@@ -19,9 +17,7 @@ from twinkle_server.state.sampling_manager import SamplingSessionManager
 from twinkle_server.state.session_manager import SessionManager
 from .fake_backend import FakeBackend
 
-# ============================================================
 # SessionManager Tests
-# ============================================================
 
 
 class TestSessionManager:
@@ -118,9 +114,7 @@ class TestSessionManager:
         assert removed_count == 1
 
 
-# ============================================================
 # ModelManager Tests
-# ============================================================
 
 
 class TestModelManager:
@@ -228,9 +222,7 @@ class TestModelManager:
         assert removed == 1
         assert await manager.get('m1') is None
 
-# ============================================================
-# Model Limit Race (merged from test_model_limit_race)
-# ============================================================
+# Model Limit Race
 
 
 class TestModelLimitRace:
@@ -289,9 +281,7 @@ class TestModelLimitRace:
             await state._model_mgr.add('m4', ModelRecord(base_model='b', token='tok'))
 
 
-# ============================================================
 # Cluster-wide Processor Quota Tests
-# ============================================================
 
 
 class TestProcessorQuota:
@@ -336,9 +326,7 @@ class TestProcessorQuota:
             await state.reserve_processor_quota('token', 'replacement', 's2', limit=1, lease_seconds=10.0)
 
 
-# ============================================================
 # SamplingSessionManager Tests
-# ============================================================
 
 
 class TestSamplingSessionManager:
@@ -390,9 +378,7 @@ class TestSamplingSessionManager:
         assert await manager.get('samp1') is None
 
 
-# ============================================================
 # FutureManager Tests
-# ============================================================
 
 
 class TestFutureManager:
@@ -476,9 +462,7 @@ class TestFutureManager:
         assert result.queue_state_reason == 'Rate limit hit'
 
 
-# ============================================================
-# Cascade Cleanup Consistency (merged from test_cleanup_cascade_consistency)
-# ============================================================
+# Cascade Cleanup Consistency
 
 
 class TestCascadeCleanup:

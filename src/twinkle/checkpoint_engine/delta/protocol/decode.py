@@ -1,9 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Device-agnostic decoding of one received ``DeltaFlush`` (no vLLM dependency).
-
-Shared by the vLLM weight-transfer adapter (which converts :class:`DeltaPatch` into vLLM's
-``CheckpointWeightPatch``) and by tests.
-"""
+"""Device-agnostic decoding of one received ``DeltaFlush`` (no vLLM dependency)."""
 from __future__ import annotations
 
 import json

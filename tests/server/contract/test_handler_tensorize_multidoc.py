@@ -1,17 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""The remote seam must tensorize FLAT numeric lists only, like the local InputProcessor.
-
-``twinkle_handlers.tensorize_flat_lists`` is the remote counterpart of
-``twinkle/processor/base.py:217`` (``isinstance(value[0], (int, float, np.number))``). The previous
-implementation drilled THROUGH nesting to the first scalar, so a multi-doc reranker row -- one token
-list per positive/negative, with DIFFERENT lengths -- reached ``torch.tensor`` as a ragged nested
-list and raised ``ValueError: expected sequence of length 26 at dim 1 (got 27)``. Locally the same
-row stays a list and the processor's per-candidate flatten splits it, so the two seams disagreed.
-
-Reverse control included: the old drill-down rule is replayed here and MUST raise on the same row,
-so the test demonstrably kills the defect rather than merely describing the fix.
-Pure CPU: no model, no ray, no network.
-"""
+"""The remote seam tensorizes FLAT numeric lists only, like the local InputProcessor: a ragged
+multi-doc row must stay a list for the processor's per-candidate flatten. Pure CPU."""
 import pytest
 import torch
 
@@ -19,7 +8,7 @@ from twinkle_server.model.twinkle_handlers import tensorize_flat_lists
 
 
 def _reranker_row():
-    # 1 positive (26 tokens) + 2 negatives (27, 26) -- the real RHR-1e payload shape.
+    # 1 positive (26 tokens) + 2 negatives (27, 26) -- a real reranker payload shape.
     return {
         'input_ids': [[1] * 26, [2] * 27, [3] * 26],
         'labels': [1, 0, 0],

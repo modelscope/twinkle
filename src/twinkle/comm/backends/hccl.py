@@ -1,17 +1,9 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 """HCCL backend: a ``ProcessGroupHCCL`` over its own ``TCPStore``, outside the default world.
 
-Serves Ascend NPU devices. One rank per device: HCCL refuses two ranks of one group on the
-same device.
-
-HCCL derives its internal listen/connect ports from a base port, so every rank of a group
-must agree on ``HCCL_IF_BASE_PORT`` and the host/NPU socket port ranges. Ranks that already
-pinned a different layout (a trainer whose default process group derived it from
-``MASTER_PORT``) time out in the group's first collective, so a rank that knows the layout
-(usually rank 0) publishes it and every rank passes it as ``socket_env``. Without it a rank
-applies the layout derived from the rendezvous port *only if it has not pinned one already*,
-so a process that pinned a layout earlier would silently disagree with its peers: pass
-``socket_env`` whenever any rank may have pinned one.
+One rank per device: HCCL refuses two ranks of one group on the same device. Every rank must
+share the HCCL socket port layout: pass ``socket_env`` whenever any rank may have pinned one,
+or ranks with different layouts time out in the group's first collective.
 """
 from __future__ import annotations
 import uuid
@@ -29,13 +21,8 @@ _GROUP_ID_KEY = '__twinkle_hccl_group_id__'
 def _group_id(rendezvous: Rendezvous, rank: int, store: dist.Store) -> str:
     """A communicator name that agrees across the group's ranks and is unique per group.
 
-    HCCL names its communicator after ``Options.group_id``, and the default id is empty for
-    everyone: a second live group in one process therefore fails ``hcclCommInitRootInfoConfig``
-    with a parameter error. Deriving the name from the rendezvous address is not enough, because
-    the API only requires the ranks to agree on the *address*, not on how they spell it
-    (``0.0.0.0``/``localhost``/IPv6 long forms), and an unbounded ``group_name`` can exceed HCCL's
-    name limit. Rank 0 mints the token and the peers read it from the store, so the name is
-    identical by construction and bounded.
+    HCCL's default empty group id makes a second live group in one process fail init; rank 0
+    mints a bounded token and peers read it from the store, so the name is identical by construction.
     """
     if rank == 0:
         store.set(_GROUP_ID_KEY, uuid.uuid4().hex)
@@ -46,9 +33,8 @@ def _group_id(rendezvous: Rendezvous, rank: int, store: dist.Store) -> str:
 def _bind_layout(pg: dist.ProcessGroup, device: torch.device) -> None:
     """Run one tiny collective so the HCCL communicator is really built.
 
-    HCCL builds its communicator -- and reads the socket layout environment -- on the group's
-    first collective, not in the constructor. Waiting for one collective here is what lets
-    :func:`hccl_socket_env_scope` restore the process environment as soon as ``_create`` returns.
+    HCCL builds its communicator and reads the socket layout env on the first collective, not
+    in the constructor; this lets the env scope be restored as soon as ``_create`` returns.
     """
     from twinkle.utils.framework import Torch
 

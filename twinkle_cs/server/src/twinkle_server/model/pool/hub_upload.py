@@ -1,6 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Submit a checkpoint upload and reattach retries to its recorded future."""
-
 import asyncio
 import hashlib
 import hmac

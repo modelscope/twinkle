@@ -1,21 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""End-to-end tests for ``LigerFusedLinearGRPOLoss`` (``liger_fused_linear_grpo.py``).
-
-This loss subclasses ``GRPOLoss`` and fuses the final ``lm_head`` matmul with the GRPO
-objective so the ``(B, T, V)`` logits are never materialised. Two paths must both be correct:
-
-* **Fused path** -- Liger's chunked kernel computes per-token log-probs from the hidden states
-  and ``lm_head.weight`` internally. Verified against an independent ``GRPOLoss`` on logits we
-  materialise ourselves with ``F.linear`` (the correctness assertion is ours, not the library's).
-  Liger's fused GRPO kernel runs on CPU as well as CUDA, so this needs no accelerator.
-* **Defensive fallback** -- when the fused path is unusable the loss degrades transparently to the
-  pure-torch GRPO objective, materialising logits via ``F.linear(hidden, lm_head.weight)``. It is
-  skipped when ``outputs['lm_head']`` is absent, when ``advantages is None``, or when
-  ``liger_kernel`` is missing / the kernel raises (simulated here by monkeypatching the lazy
-  import to raise ``ImportError``).
-
-No stubs of the loss internals; every case drives the real ``__call__`` with ``backward()``.
-"""
 import pytest
 import torch
 import torch.nn.functional as F

@@ -1,36 +1,7 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""defect111 permanent gate: the paired-EMA sender must emit bare-ref names, LoRA merged locally.
-
-The EMA reference is a bare (non-PEFT) frozen model. A LoRA policy's ``state_dict()`` carries
-``base_model.model.*`` prefixes plus ``lora_A/lora_B`` keys, so the old ``_get_local_weight_generator``
-yielded names the receiver's ``local_state[name]`` lookup could never match -- the first sync died
-with KeyError on the first key (GPU e2e: Qwen3.5-4B visual.patch_embed). The fix folds the adapter
-into the base weight in the transport's tensor space (``Torch.to_local_tensor`` gathers a DTensor to
-its full tensor, the same call the receiver makes) and yields canonical names.
-
-PLAN (case | input | expected | failure it kills):
-1 lora_name_match | real 2-rank gloo FSDP2 LoRA policy + bare ref, nonzero lora_B | sent name set ==
-  ref canonical keys, per-name full shape matches, values bit-equal an independent unsharded
-  merged oracle (the stream carries full tensors; the receiver slices to its own placement) | the
-  exact defect111 KeyError (0/15 name matches) AND a vacuous/wrong merge (names right, values left
-  unmerged or mis-sharded)
-2 full_identity | plain (non-PEFT) policy + bare ref, same shard layout | names == ref keys, local
-  values identical | over-normalizing the full-param path that already worked
-3 tied_once | tie_word_embeddings=True, unsharded LoRA policy | lm_head.weight absent, embed sent
-  exactly once | tied double-send (the receiver would EMA the shared storage twice)
-4 merge_restore | policy local-shard snapshot before/after exhausting the generator | bit-equal |
-  an in-place merge leaking into the live training weights
-5 receiver_blend | real receive_weights_ema over the sender's actual pairs, alpha=0.6 | ref ==
-  0.6*ref_before + 0.4*sent element-wise, and the adapter delta actually propagated | EMA
-  direction/alpha errors, and a sync that silently sends unmerged base weights
-6 reverse-verify (procedure, not a test) | restore the pre-fix generator | cases 1/3/5 RED, 2/4
-  GREEN | a gate that passes without the fix proves nothing
-
-Oracle independence: the merged reference values come from a second UNSHARDED PeftModel merged by
-peft's own merge_adapter and read by MODULE NAVIGATION (get_submodule + base_layer), never through
-the sender's name transform; the blend oracle is hand-computed. Only the transport is a seam (an
-in-process async pair feed) -- the real NCCL pairing is covered by the GPU EMA e2e arm.
-"""
+"""The paired-EMA sender must emit bare-reference names with the LoRA merged locally
+in the transport's full-tensor space; a tied lm_head is sent only once, and the merge
+must not mutate the live policy shards."""
 import os
 import time
 from datetime import timedelta
@@ -55,9 +26,8 @@ def _shard_fsdp2(model):
     from peft import PeftModel
     from torch.distributed.device_mesh import init_device_mesh
     from torch.distributed.fsdp import fully_shard
-    # Explicit CPU mesh: current torch's fully_shard default mesh picks cuda whenever CUDA is
-    # visible, even over a gloo PG -- the cuda collective on gloo then SIGSEGVs. This gate's
-    # contract is the CPU/gloo transport math, so pin the mesh to the PG's actual device.
+    # Pin the mesh to CPU: fully_shard's default mesh picks cuda whenever CUDA is visible,
+    # and a cuda collective over a gloo PG SIGSEGVs.
     cpu_mesh = init_device_mesh('cpu', (2,))
     base = model.base_model.model if isinstance(model, PeftModel) else model
     for layer in base.model.layers:
@@ -138,10 +108,8 @@ def _ema_gate(rank, directory):
             ref_shell = _shell(ref, cfg)
             ref_local = ref_shell._get_local_state_dict()
 
-            # case 1: lora_name_match (names + shapes + bit-level merged values).
-            # The paired-EMA stream carries FULL tensors (the receiver's blend_ema redistributes
-            # each to its own placement), so the sent weight is compared bit-exact against the
-            # FULL unsharded merged oracle -- not a per-rank slice.
+            # case 1: the stream carries FULL tensors (the receiver redistributes each to its
+            # own placement), so compare bit-exact against the FULL unsharded merged oracle.
             pairs = list(policy_shell._get_local_weight_generator())
             sent = dict(pairs)
             assert len(sent) == len(pairs), 'duplicate names in EMA stream'
@@ -184,10 +152,8 @@ def _ema_gate(rank, directory):
                 assert torch.equal(value, before[key]), f'generator mutated live weight {key}'
             dist.barrier()
 
-            # case 5: receiver_blend (real receive_weights_ema math over the real sender pairs).
-            # The ref is UNSHARDED so the receiver mutates live params: a sharded ref's
-            # _get_local_state_dict gathers throwaway full copies, and that gather is a collective
-            # which must not run inside the receive thread. The blend code path is the real one.
+            # case 5: the ref is UNSHARDED so the receiver mutates live params; a sharded ref's
+            # _get_local_state_dict gather is a collective that must not run in the receive thread.
             torch.manual_seed(7)
             blend_ref = Qwen2ForCausalLM(cfg)
             blend_shell = _shell(blend_ref, cfg)

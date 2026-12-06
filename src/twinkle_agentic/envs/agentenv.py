@@ -1,25 +1,9 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""AgentENV adapter: Env over an AgentENV (AENV) deployment, one microVM sandbox per episode.
+"""AgentENV adapter: Env over an AgentENV deployment, one microVM sandbox per episode.
 
-AgentENV (https://github.com/kvcache-ai/AgentENV) runs Firecracker microVM
-sandboxes behind an E2B-compatible HTTP API. Sandbox placement, load balancing,
-pause/resume and node failover are all handled server-side by AgentENV's
-gateway/scheduler/orchestrator; this component only holds the sandbox handles of
-the episodes it serves, and keeps the sandboxes of finished episodes (emptied) to
-hand to the next ones instead of booting a fresh microVM every time.
-
-Prerequisites (done once, outside training):
-    1. Deploy the AgentENV server (single node) or gateway+scheduler cluster.
-    2. Build a template, e.g. ``aenv pull ubuntu:22.04 --name my-env``.
-    3. ``pip install 'e2b>=2.7'`` on the training side (the version that takes
-       the endpoint as an argument rather than only from the environment).
-
-Usage::
-
-    env = AgentEnv(template='my-env', api_url='http://gateway:8080')
-    env.reset(episode_id)
-    result = env.step(episode_id, 'run_command', {'command': 'echo hello'})
-    env.close(episode_id)
+Requires a deployed AgentENV server/gateway, a built template (``aenv pull ... --name ...``),
+and ``pip install 'e2b>=2.7'`` on the training side. Finished episodes' sandboxes are emptied
+and reused instead of booting a fresh microVM.
 """
 import json
 import os
@@ -37,20 +21,16 @@ from .base import (DEFAULT_TOOLS, ENV_MAX_CONCURRENCY, TIMEOUT_EXIT_CODE, Env, S
 
 logger = get_logger()
 
-# Uploaded scripts land here, never in the workspace. The workspace is read back
-# -- by a snapshot, by a check that lists it -- and a stray _script.py in there
-# reads as something the episode created.
+# Uploaded scripts land here, never in the workspace: snapshots and directory-listing checks
+# would read a stray _script.py as something the episode created.
 _SCRIPT_DIR = '/tmp/twinkle_scripts'
 
 
 def _as_file_content(content: Any) -> Union[str, bytes]:
-    """Coerce a ``write_file`` payload to something the sandbox FS accepts.
+    """Coerce a ``write_file`` payload to something the sandbox FS accepts (str/bytes).
 
-    A model calling ``write_file`` routinely hands back structured content -- a
-    dict or list, not a string -- while e2b's ``files.write`` takes only
-    str/bytes/IO. That is a data shape, not a failure: JSON-encode containers
-    and stringify everything else so the write lands rather than sinking the
-    whole step (and, downstream, the episode as ``empty_workspace``).
+    Containers are JSON-encoded and everything else stringified, so a structured payload
+    lands instead of failing the step.
     """
     if isinstance(content, (str, bytes)):
         return content
@@ -59,9 +39,8 @@ def _as_file_content(content: Any) -> Union[str, bytes]:
     return str(content)
 
 
-# Emptied entry by entry and then asserted empty, rather than `rm -rf`: a clear
-# that silently did nothing hands the next episode the previous one's files,
-# which lets a solver pass without having done anything.
+# Emptied entry by entry and asserted empty, not `rm -rf`: a silent no-op clear would hand
+# the next episode the previous one's files.
 _CLEAR_WORKSPACE = '''
 import os, shutil
 root = {root!r}
@@ -122,10 +101,7 @@ class AgentSandbox:
     def execute(self, command: str, cwd: Optional[str], timeout: float) -> Tuple[int, str]:
         """One command in the sandbox as ``(exit_code, stdout + stderr)``.
 
-        Never raises. Everything that can go wrong here -- the script failed, the
-        command hung, the sandbox is gone -- is reported as a non-zero exit with
-        the output that explains it: a check reads the status, and the health probe
-        reads it to decide whether this sandbox still exists.
+        Never raises: every failure is reported as a non-zero exit with explanatory output.
         """
         with self._running_lock:
             self.running += 1
@@ -135,9 +111,8 @@ class AgentSandbox:
                 return 1, 'AgentEnv returned no exit code for the command.'
             return int(result.exit_code), _merge(result.stdout, result.stderr)
         except Exception as e:  # noqa
-            # The SDK raises on a non-zero exit, carrying the streams on the
-            # exception; that is the script's own failure and belongs to the
-            # caller, not to error handling.
+            # The SDK raises on a non-zero exit, carrying the streams on the exception; that is
+            # the script's own failure and belongs to the caller.
             exit_code = getattr(e, 'exit_code', None)
             if exit_code is not None:
                 return int(exit_code), _merge(getattr(e, 'stdout', ''), getattr(e, 'stderr', ''))
@@ -151,9 +126,7 @@ class AgentSandbox:
     def run_command(self, arguments: Dict[str, Any]) -> str:
         """Run a shell command in the sandbox; public so custom handlers can reuse it.
 
-        Defaults to the workspace rather than the sandbox's login directory, so a
-        command the model writes without a path acts on the same files the check
-        will read.
+        Defaults to the workspace so a command without a path acts on the files the check reads.
         """
         command = arguments.get('command')
         if not command:
@@ -165,13 +138,7 @@ class AgentSandbox:
         return format_command_output(output, '', exit_code)
 
     def resolve(self, path: str) -> str:
-        """A tool-supplied path, relative ones taken from the workspace.
-
-        An absolute path is left alone: inside a microVM it means what it says,
-        and a template's own directories are fair game. Relative is where the
-        episode and its check have to agree, so it is anchored rather than left
-        to whatever directory the SDK defaults to.
-        """
+        """A tool-supplied path; relative ones are anchored at the workspace, absolute ones left alone."""
         path = str(path)
         return path if path.startswith('/') else posixpath.join(self.workspace, path)
 
@@ -180,27 +147,13 @@ class AgentSandbox:
 class AgentEnv(Env):
     """Env backed by one AgentENV sandbox per episode.
 
-    Lifecycle mapping:
-        * ``reset``  -> take an emptied sandbox from the finished episodes, or create a fresh one
-          from ``template`` (AgentENV's scheduler picks the node), and run ``setup_commands``.
-        * ``step``   -> execute a tool inside the sandbox (sticky-routed to
-          the owning node via the sandbox id header, handled by the SDK).
-        * ``close``  -> empty the workspace and keep the sandbox for the next episode; one that
-          cannot be emptied, or more than ``max_sessions`` kept, is killed.
-
-    Everything an episode does happens under ``workspace``: tool calls run there
-    and :meth:`run_script` runs there, which is what lets a verifier observe the
-    filesystem the episode actually wrote to.
-
-    Built-in tools (can be disabled via ``include_default_tools=False``):
-    ``run_command``, ``write_file``, ``read_file``. Task-specific tools can
-    be added with :meth:`register_tool` (arbitrary python handler) or
-    :meth:`register_command_tool` (shell command template), or by
-    subclassing. Tool errors never raise; they come back as observations so
-    the rollout loop can continue or let the model recover.
-
-    Note: rewards are not produced by the sandbox; score trajectories with a separate reward
-    function, or subclass and override ``_step``.
+    ``reset`` takes an emptied sandbox or creates one from ``template`` and runs
+    ``setup_commands``; ``step`` executes a tool inside it; ``close`` empties the workspace and
+    keeps the sandbox (or kills it). Everything happens under ``workspace``. Built-in tools:
+    run_command / write_file / read_file (disable via ``include_default_tools=False``); add
+    tools with :meth:`register_tool` or :meth:`register_command_tool`. Tool errors come back as
+    observations, never raise. Rewards are not produced by the sandbox: score trajectories
+    separately or override ``_step``.
     """
 
     def __init__(self,
@@ -259,20 +212,12 @@ class AgentEnv(Env):
             raise ValueError("AgentEnv requires 'template'. Build one first, e.g. "
                              '`aenv pull ubuntu:22.04 --name my-env`.')
         super().__init__(max_sessions, session_wait_timeout=session_wait_timeout)
-        # Where this deployment lives travels with the instance, as arguments to
-        # the SDK, rather than through the E2B_* environment variables the SDK
-        # would otherwise read: those are process-global, so two AgentEnvs
-        # pointing at different deployments would overwrite each other and the
-        # last one constructed would decide for all of them. A key left out is
-        # left for the SDK to resolve, so a deployment configured entirely
-        # through the environment keeps working. Passed once, at create: the
-        # sandbox keeps this configuration for every later call on it.
+        # Deployment config travels as SDK arguments, not process-global E2B_* env vars, so two
+        # AgentEnvs on different deployments do not overwrite each other; omitted keys fall back to env.
         self._api_params: Dict[str, Any] = {
             'api_key': api_key or os.environ.get('E2B_API_KEY') or 'dummy',
-            # AgentENV issues no e2b-format keys, and the SDK used to assert a
-            # key matched ``e2b_[0-9a-f]+`` before it ever sent a request, which
-            # rejects placeholders like 'dummy'. Newer SDKs dropped the check
-            # and ignore this.
+            # AgentENV issues no e2b-format keys; older SDKs rejected placeholders like 'dummy'
+            # before sending a request.
             'validate_api_key': False,
         }
         if api_url:
@@ -296,9 +241,7 @@ class AgentEnv(Env):
         self._idle: List[AgentSandbox] = []
         self._idle_lock = threading.Lock()
 
-    # ------------------------------------------------------------------
-    # Tool registration
-    # ------------------------------------------------------------------
+    # --- Tool registration ---
 
     @remote_function(dispatch='all', collect='first', lazy_collect=False)
     def register_tool(self, tool_info: ToolInfo, handler: Callable[[AgentSandbox, Dict[str, Any]], str]) -> None:
@@ -310,8 +253,8 @@ class AgentEnv(Env):
                 ``sandbox`` is the episode's :class:`AgentSandbox` (``sandbox.run_command(...)``,
                 ``sandbox.sandbox``). Overrides a built-in tool if the name collides.
 
-        Replicas added later are built from the constructor arguments only, so a deployment that
-        grows its env replicas declares its tools in a subclass instead.
+        Replicas added later are built from constructor arguments only; growing deployments
+        should declare tools in a subclass.
         """
         name = tool_info.get('function', {}).get('name')
         if not name:
@@ -324,16 +267,8 @@ class AgentEnv(Env):
     def register_command_tool(self, tool_info: ToolInfo, command_template: str) -> None:
         """Register a tool whose handler is a shell command template.
 
-        The template is formatted with the tool arguments, e.g.::
-
-            env.register_command_tool(
-                {'type': 'function', 'function': {
-                    'name': 'run_tests',
-                    'description': 'Run the task test suite.',
-                    'parameters': {'type': 'object', 'properties': {
-                        'test_file': {'type': 'string'}}, 'required': ['test_file']},
-                }},
-                'cd /workspace && pytest {test_file} -x -q')
+        The template is formatted with the tool arguments,
+        e.g. ``'cd /workspace && pytest {test_file} -x -q'``.
         """
 
         def handler(sandbox: AgentSandbox, arguments: Dict[str, Any]) -> str:
@@ -350,9 +285,7 @@ class AgentEnv(Env):
         self._custom_tools.append(tool_info)
         self._custom_handlers[name] = handler
 
-    # ------------------------------------------------------------------
-    # Session hooks
-    # ------------------------------------------------------------------
+    # --- Session hooks ---
 
     def _open(self, trajectory) -> Tuple[AgentSandbox, StepResult]:
         state = self._take_idle() or self._create()
@@ -372,9 +305,7 @@ class AgentEnv(Env):
     def _close(self, state: AgentSandbox) -> None:
         """Empty the workspace and keep the sandbox for the next episode; kill it if that fails.
 
-        A sandbox with a command still running (an agent program the episode was stopped under) is
-        killed: emptying the workspace would not stop the program, which would go on in the next
-        episode's sandbox.
+        A sandbox with a command still running is killed: emptying would not stop the program.
         """
         with self._idle_lock:
             keep = len(self._idle) < self._max_sessions and not state.running
@@ -420,11 +351,9 @@ class AgentEnv(Env):
                     timeout: Optional[float] = None, cap_memory: bool = True) -> Tuple[int, str]:
         """Run a whole script in the workspace; returns ``(exit_code, output)``.
 
-        A python script is uploaded and run by path rather than passed to
-        ``python -c``: a traceback then carries real line numbers, and nothing
-        has to survive shell quoting. A sandbox that has gone away comes back as
-        a non-zero exit like any other failure. ``cap_memory`` names LocalEnv's
-        host-level rlimit; here the sandbox boundary contains the program either way.
+        Python scripts are uploaded and run by path (real traceback line numbers, no shell
+        quoting). ``cap_memory`` names LocalEnv's host rlimit; here the sandbox boundary
+        contains the program either way.
         """
         timeout = self._command_timeout if timeout is None else timeout
         if interpreter == 'python':
@@ -445,12 +374,7 @@ class AgentEnv(Env):
         return self._tool_infos()
 
     def _tool_infos(self) -> List[ToolInfo]:
-        """What the model is told it can call here.
-
-        Registered handlers stand alongside the defaults and take precedence over
-        one of the same name, since a caller adding one is naming a tool this env
-        is to execute itself.
-        """
+        """What the model is told it can call here; registered handlers take precedence over defaults."""
         tools: List[ToolInfo] = []
         if self._include_default_tools:
             custom_names = set(self._custom_handlers)
@@ -467,9 +391,7 @@ class AgentEnv(Env):
         for state in idle:
             self._kill(state)
 
-    # ------------------------------------------------------------------
-    # Sandboxes
-    # ------------------------------------------------------------------
+    # --- Sandboxes ---
 
     def _create(self) -> AgentSandbox:
         sandbox_cls = _require_e2b()
@@ -481,9 +403,8 @@ class AgentEnv(Env):
             **self._api_params,
         )
         state = AgentSandbox(sandbox, self._workspace_dir, self._command_timeout)
-        # Before the setup commands, because they are written against it, and
-        # because commands.run(cwd=...) fails outright on a missing directory --
-        # a template without this path would otherwise break every call.
+        # Before the setup commands: they are written against the workspace, and
+        # commands.run(cwd=...) fails outright on a missing directory.
         exit_code, output = state.execute(
             f'mkdir -p {shlex.quote(self._workspace_dir)} {shlex.quote(_SCRIPT_DIR)}', '/', self._command_timeout)
         if exit_code != 0:
@@ -495,9 +416,7 @@ class AgentEnv(Env):
     def _take_idle(self) -> Optional[AgentSandbox]:
         """A kept sandbox that still answers, or None.
 
-        A command rather than a status field: AgentENV pauses an idle sandbox and
-        resumes it on access, so what matters is whether it can be reached and
-        made to run something, not what a list API last recorded about it.
+        Probed with a command: AgentENV pauses idle sandboxes and resumes them on access.
         """
         while True:
             with self._idle_lock:
@@ -512,13 +431,7 @@ class AgentEnv(Env):
             self._kill(state)
 
     def _touch(self, state: AgentSandbox) -> None:
-        """Push the sandbox's expiry back, best effort.
-
-        Called after tool work rather than on a timer: the idle clock is what
-        reclaims a slot, and a slot busy running an episode's tools is exactly
-        the one that must not be reclaimed. Failing here is not worth an
-        episode -- the next call reports the loss with something to say about it.
-        """
+        """Push the sandbox's expiry back, best effort, after tool work rather than on a timer."""
         if not self._refresh_timeout:
             return
         try:

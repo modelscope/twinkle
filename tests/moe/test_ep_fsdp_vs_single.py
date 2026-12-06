@@ -1,24 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""
-Test EP+FSDP vs single-GPU precision:
-1. Forward Logits & Loss
-2. Gradients (non-expert and expert layers)
-3. Updated Weights after optimizer step
-
-Requirements:
-  - 4 CUDA GPUs
-  - Model weights accessible via QWEN3_MOE_MODEL_ID (default: Qwen/Qwen3.5-4B)
-
-Launch (requires 4 CUDA GPUs; skipped automatically if fewer GPUs are available):
-
-    pytest tests/moe/test_ep_fsdp_vs_single.py -v -s
-
-    # To use a local model:
-    QWEN3_MOE_MODEL_ID=/path/to/model pytest tests/moe/test_ep_fsdp_vs_single.py -v -s
-
-Note: nproc_per_node=1 is intentional — the test internally spawns 4 worker processes via
-mp.spawn (1 for the single-GPU baseline and 4 for the EP+FSDP run).
-"""
+"""EP+FSDP vs single-GPU precision: needs 4 CUDA GPUs and a model via QWEN3_MOE_MODEL_ID.
+Workers are spawned internally via mp.spawn, so launch with nproc_per_node=1."""
 
 import os
 import pytest
@@ -122,9 +104,7 @@ def _match_single_tensor_for_compare(mapped_name: str, multi_tensor: torch.Tenso
     if multi_tensor.shape == single_tensor.shape:
         return single_tensor
 
-    # EP/FSDP expert parameter sharding rules:
-    # - dim0 sharded by EP: single=[num_experts,...] -> local experts
-    # - dim1 sharded by FSDP: local experts slice then cut dim1
+    # Expert sharding: dim0 sharded by EP (local experts), then dim1 cut by FSDP.
     if 'experts.' not in mapped_name:
         return None
     if multi_tensor.ndim < 1 or single_tensor.ndim < 1:
@@ -240,8 +220,8 @@ def _run_multi_gpu(rank, world_size, port, model_id, local_only):
         torch.manual_seed(1234)
         torch.cuda.manual_seed_all(1234)
 
-        # Current design: the twinkle DeviceMesh carries ep_size/ep_fsdp_size as attributes; the
-        # strategy builds the separate ('ep', 'ep_fsdp') torch mesh from them.
+        # The twinkle DeviceMesh carries ep_size/ep_fsdp_size; the strategy builds the
+        # separate ('ep', 'ep_fsdp') torch mesh from them.
         ep_size = 2
         device_mesh = DeviceMesh.from_sizes(world_size=world_size, fsdp_size=world_size, ep_size=ep_size)
 
@@ -255,8 +235,7 @@ def _run_multi_gpu(rank, world_size, port, model_id, local_only):
         labels = input_ids.clone()
         labels[:, 0] = -100
 
-        # The strategy owns the ('ep', 'ep_fsdp') torch mesh (built from the twinkle mesh's
-        # ep_size/ep_fsdp_size); the old manual build_ep_fsdp_device_mesh call is gone.
+        # The strategy owns the ('ep', 'ep_fsdp') torch mesh built from ep_size/ep_fsdp_size.
         fsdp = NativeFSDPStrategy(
             device_mesh=device_mesh,
             mixed_precision='no',

@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Per-token KL estimates between a policy and a reference logp lane."""
 from typing import Any, List, Literal, Sequence
 
 import torch

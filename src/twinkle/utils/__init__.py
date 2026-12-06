@@ -1,26 +1,16 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Lazy re-exports: importing ``twinkle.utils`` must stay dependency-light.
-
-The server-config import path (``twinkle_server.config`` -> ``hub.model_alias`` ->
-``get_logger``) is guarded by tests/server/test_dependencies.py to never load torch/ray;
-eagerly re-exporting the torch-dependent helpers (kl/torch_utils/safetensors/...) here
-dragged torch into that path. Same _LazyModule pattern as the twinkle root package.
-"""
+"""Lazy re-exports: importing ``twinkle.utils`` must stay dependency-light (the server-config import
+path must never load torch/ray); same _LazyModule pattern as the twinkle root package."""
 import sys
 from typing import TYPE_CHECKING
 
 from twinkle._lazy_module import _LazyModule
-# Import-time side effect that must stay eager: the detected platform's one-shot runtime
-# fixups (see platforms/__init__). The vLLM EngineCore subprocess only *imports*
-# twinkle.utils through the worker extension and never accesses an attribute, yet it needs
-# XPU's torch.xpu stub installed before vLLM probes for an Intel XPU. platforms itself is
-# torch-free at module level (torch imports live inside methods), so this stays light.
+# Import-time side effect that must stay eager: the platform's one-shot runtime fixups (e.g. XPU's
+# torch.xpu stub before vLLM probes); platforms is torch-free at module level, so this stays light.
 from . import platforms  # noqa: F401
 
-# Renamed re-exports (``Framework as framework_util``) cannot go through _import_structure:
-# _LazyModule resolves a name with getattr(source_module, name), and the source module only
-# defines the original class name. framework/device_mesh are torch-free at module level, so
-# binding the aliases eagerly keeps the package light.
+# Renamed re-exports cannot go through _import_structure (_LazyModule getattrs the original name);
+# framework/device_mesh are torch-free at module level, so binding the aliases eagerly stays light.
 from .framework import Framework as framework_util
 from .framework import Torch as torch_util
 

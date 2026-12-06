@@ -1,11 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""
-Base sampler engine abstract class.
-
-This module defines the interface that all sampler engines must implement.
-Engines are the low-level components that handle token-based inference.
-"""
-
 import torch
 from abc import ABC, abstractmethod
 from typing import Any, Dict, List, Optional
@@ -43,10 +36,8 @@ class BaseSamplerEngine(ABC):
             topk_prompt_logprobs: If > 0, returns top-k logprobs for each prompt token.
             adapter_uri: URI of LoRA adapter to use (for multi-tenant mode).
             request_id: Optional request ID for tracking.
-            images: Optional list of images for multimodal models.
-                    Can be PIL.Image, file paths, URLs, or bytes.
-                    VLLMEngine passes these directly to vLLM.
-                    TransformersEngine requires pre-processed inputs via extra_model_inputs.
+            images: Optional list of images for multimodal models (PIL.Image, paths, URLs, or bytes);
+                TransformersEngine requires pre-processed inputs via extra_model_inputs.
             videos: Optional list of videos for multimodal models.
             **kwargs: Additional engine-specific arguments.
 
@@ -67,11 +58,7 @@ class BaseSamplerEngine(ABC):
     ) -> PoolingResponse:
         """Run a pooling (non-generative) forward and return the pooled output.
 
-        The pooling counterpart of :meth:`sample`: one forward, no decoding, producing an embedding
-        vector / class scores / a relevance score instead of tokens. Only engines whose backend can
-        serve a pooling head (vLLM, SGLang) implement this. The default raises so a backend without
-        pooling support fails loudly here rather than silently returning hidden states that look like
-        embeddings and rank nothing correctly.
+        Only engines with a pooling-capable backend (vLLM, SGLang) implement this; the default raises.
 
         Args:
             prompt_token_ids: Input token IDs (or, for a cross-encoder ``score`` task on SGLang, the

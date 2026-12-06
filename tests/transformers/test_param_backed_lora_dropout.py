@@ -1,16 +1,8 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 
-"""peft routes fused-MoE expert targets to nn.Parameter (ParamWrapper), which rejects lora_dropout>0.
-
-The conversion happens inside get_peft_model, i.e. AFTER strategy.prepare_adapter_config runs --
-so the guard asks peft's converter on a copy what the config will become and judges that. Before
-it did not, swift's default lora_dropout=0.05 reached ParamWrapper and
-`swift sft --tuner lora --target_modules all-linear` on Qwen3-Next died with
-`lora.ParamWrapper does not work with lora_dropout != 0.` (Z08, 0 steps, no checkpoint).
-
-These run on the meta device: no weights, no GPU. Each test builds its own model because
-get_peft_model injects into the base module graph in place.
-"""
+"""peft routes fused-MoE expert targets to nn.Parameter (ParamWrapper), which rejects
+lora_dropout>0; the guard asks peft's converter on a copy what the config will become.
+Meta device only; each test builds its own model because get_peft_model injects in place."""
 
 import pytest
 import torch
@@ -62,7 +54,7 @@ def _dense_model():
 
 
 def test_fused_moe_default_dropout_injects():
-    """New green: the documented default path builds an adapter instead of raising."""
+    """The documented default path builds an adapter instead of raising."""
     model = _next_model()
     config = _config()
     assert _prepare(config, model) is config
@@ -71,13 +63,9 @@ def test_fused_moe_default_dropout_injects():
 
 
 def test_without_guard_param_wrapper_raises():
-    """Reverse leg: the failure is real and the guard is what removes it.
-
-    peft 0.19 runs its MoE weight converter BEFORE the all-linear expansion, so the raw
-    sentinel string would be char-split and get_peft_model would fail with "target modules
-    not found" instead of reaching ParamWrapper. Expand first (as the production guard now
-    does) so the dropout guard is the only difference under test.
-    """
+    """Reverse leg: expand all-linear FIRST -- peft runs its MoE converter before the
+    expansion, so the raw sentinel would be char-split -- leaving the dropout guard as the
+    only difference under test."""
     from peft.tuners.tuners_utils import _maybe_include_all_linear_layers
     model = _next_model()
     config = _maybe_include_all_linear_layers(_config(), model)

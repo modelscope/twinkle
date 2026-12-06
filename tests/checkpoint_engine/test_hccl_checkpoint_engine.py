@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""HCCL full-sync checkpoint engine: group lifecycle with fakes, plus a CPU multi-process loopback."""
 from __future__ import annotations
 
 import asyncio

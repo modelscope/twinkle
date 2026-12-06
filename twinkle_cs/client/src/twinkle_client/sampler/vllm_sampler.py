@@ -25,27 +25,20 @@ if TYPE_CHECKING:
     from peft import PeftConfig
 
 
-# Intentionally does NOT subclass ``twinkle.sampler.base.Sampler``: importing
-# that base pulls ``twinkle.sampler.__init__`` → ``VLLMEngine`` → torch + zmq,
-# which the mock / CPU-only client environments don't have.
+# Intentionally NOT subclassing ``twinkle.sampler.base.Sampler``: that import pulls
+# VLLMEngine → torch + zmq, unavailable in mock / CPU-only client environments.
 def _json_safe(obj: Any) -> Any:
     """Recursively coerce numpy arrays / torch tensors to JSON-serialisable lists.
 
-    ``sample()`` accepts pre-encoded ``InputFeature`` dicts (e.g. from a multi-turn
-    rollout's ``template.encode``) whose values are numpy arrays or torch tensors;
-    these are not JSON-serialisable and would break the HTTP POST. Detection is by
-    duck-typing (``.tolist()``) so this stays free of a hard torch/numpy import,
-    honouring the CPU-only client contract noted above.
+    Detection is by duck-typing (``.tolist()``) to avoid a hard torch/numpy import
+    (CPU-only client contract).
     """
     return wire_trajectory(obj)
 
 
 class vLLMSampler:
-    """Client wrapper for Sampler that calls server HTTP endpoints.
-
-    This client manages sampling operations and adapter synchronization with the sampler server.
-    The server-side session (managed by TwinkleClient) keeps the sampler alive.
-    """
+    """Client wrapper for Sampler over server HTTP endpoints; the TwinkleClient
+    session keeps the server-side sampler alive."""
 
     def __init__(
         self,
@@ -104,15 +97,12 @@ class vLLMSampler:
             inputs: List of Trajectory or InputFeature to sample from.
             sampling_params: Sampling parameters mapping or Twinkle ``SamplingParams``.
             adapter_name: Adapter name for LoRA inference.
-            adapter_uri: Adapter URI (twinkle:// path or local path) for LoRA inference; ``None`` falls
-                back to the URI the weight-sync engine last stamped on this sampler
-                (``self.adapter_uri``), so a rollout that never names an adapter samples with the
-                freshest synced weights.
-            adapter_path: Alias of ``adapter_uri`` (the LOCAL sampler's spelling): the multi-turn
-                rollout passes its per-call adapter through this name, so the client face mirrors
-                the local one and the rollout stays mode-blind.
-            session_id: Accepted for signature parity with the local sampler and ignored: replica
-                routing is a server-side concern (the served engine routes sessions itself).
+            adapter_uri: Adapter URI (twinkle:// path or local path) for LoRA inference; ``None``
+                falls back to the URI the weight-sync engine last stamped (``self.adapter_uri``).
+            adapter_path: Alias of ``adapter_uri`` matching the local sampler's spelling, so the
+                multi-turn rollout stays mode-blind.
+            session_id: Accepted for signature parity with the local sampler; ignored (the
+                served engine routes sessions itself).
             num_samples: Number of completions to generate per prompt.
             token_only: Return the sampled tokens and logprobs only (no ``new_input_feature``); the
                 inputs are the ids the engine runs on, with their media alongside.

@@ -1,25 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""defect115 permanent gate: receive_weights_ema must update the LIVE sharded reference.
-
-Torch.to_local_tensor gathers a DTensor to a FULL copy (full_tensor(), not to_local()). The old
-receive_weights_ema built local_state from _get_local_state_dict() and blended into those gathered
-throwaway copies, so a sharded (FSDP2) reference's live parameters never changed -- a vacuous EMA
-(CPU probe: 0/15 live params changed). The fix blends into the live local shard, slicing the
-received full tensor to this rank's placement (redistribute against the target's own placements).
-
-PLAN (case | input | expected | failure it kills):
-1 sharded_live_blend | real 2-rank gloo FSDP2 sharded bare ref + real receive_weights_ema over known
-  full tensors | each live local shard == 0.6*before + 0.4*received_shard (hand oracle, dim-0 slice
-  per rank) | the exact defect115 vacuous EMA (live params untouched)
-2 replicated_control | unsharded bare ref, same feed | live param == 0.6*before + 0.4*received_full |
-  over-correcting the replicated path that already worked
-3 reverse-verify (procedure) | restore the pre-fix receiver | case 1 RED (live unchanged), case 2
-  GREEN | a gate that passes without the fix proves nothing
-
-Oracle independence: the expected blend is hand-computed from the pre-blend live shard and the
-received tensor sliced by the rank's dim-0 geometry, never through the receiver's own math. Only
-the transport is a seam; the real NCCL pairing + KL sawtooth are the GPU EMA e2e sign-off.
-"""
+"""receive_weights_ema must blend into the LIVE local shard, slicing the received full
+tensor to this rank's placement -- not into gathered throwaway copies."""
 import os
 import time
 import zlib
@@ -42,9 +23,8 @@ class _Feed:
 def _shard(ref):
     from torch.distributed.device_mesh import init_device_mesh
     from torch.distributed.fsdp import fully_shard
-    # Explicit CPU mesh: current torch's fully_shard default mesh picks cuda whenever CUDA is
-    # visible, even over a gloo PG -- the cuda collective on gloo then SIGSEGVs. This gate's
-    # contract is the CPU/gloo blend math, so pin the mesh to the PG's actual device.
+    # Pin the mesh to CPU: fully_shard's default mesh picks cuda whenever CUDA is visible,
+    # and a cuda collective over a gloo PG SIGSEGVs.
     cpu_mesh = init_device_mesh('cpu', (2,))
     for layer in ref.model.layers:
         fully_shard(layer, mesh=cpu_mesh)

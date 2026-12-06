@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Training persistence and retry receipts, composed from shared state managers."""
 
 from __future__ import annotations
 import functools

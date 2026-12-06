@@ -1,15 +1,7 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Backend conformance: the same multi-process scenarios must pass on every communicator backend.
-
-Each case spawns ``world_size`` processes that build groups through ``create_communicator`` and
-run every scenario against them. A backend joins by adding a ``_BACKEND_DEVICE_TYPES`` entry; an
-accelerator backend gets an ``accel(world_size, backend=...)`` mark, so boxes that cannot run it
-skip it, and one device per rank (NCCL-style libraries refuse two ranks on one device).
-
-The backend in the mark matters as much as the device count: Kunlunxin mounts BKCL under torch's
-``cuda`` namespace, so 'nccl' and 'xccl' claim the same device type and only the box's own
-platform answer tells them apart.
-"""
+"""Backends join via a ``_BACKEND_DEVICE_TYPES`` entry plus an ``accel(world_size, backend=...)``
+mark with one device per rank; the mark's backend matters because Kunlunxin mounts BKCL under
+torch's ``cuda`` namespace."""
 import json
 import math
 import multiprocessing as mp
@@ -180,9 +172,8 @@ def _run_worker(backend, device_type, rank, world_size, ports, out_dir):
 
         # A second live group (full sync next to delta sync) must not interfere with the first.
         other = build(ports[1], 'other')
-        # ...and a third that deliberately REUSES the first one's name: the backends must tell
-        # groups apart by more than the name (HCCL names its communicator after the group id, and
-        # the checkpoint mixin really does keep several groups called 'twinkle_ckpt' alive).
+        # A third group REUSES the first one's name: backends must tell groups apart by more than
+        # the name (several groups called 'twinkle_ckpt' can be alive at once).
         twin = build(ports[2], 'main')
         for round_ in range(3):
             a = _payload(rank, torch.float32, device)

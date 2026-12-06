@@ -1,6 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 
-# FormatReward / MultiModalAccuracyReward / OlympiadBench rewards (plan T1-29..T1-32).
 import pytest
 
 from twinkle.reward.format_reward import FormatReward
@@ -20,7 +19,7 @@ def _traj(content, gt=None, extra_user_data=()):
 
 
 class TestFormatReward:
-    """T1-29: both the think and the answer tag are required."""
+    """Both the think and the answer tag are required."""
 
     def test_both_tags_score_one(self):
         assert FormatReward()([_traj('<think>so</think><answer>42</answer>')]) == [1.0]
@@ -32,7 +31,7 @@ class TestFormatReward:
 
 
 class TestMultiModalAccuracyReward:
-    """T1-30: <answer> extraction, case-insensitive match, numeric tolerance."""
+    """<answer> extraction, case-insensitive match, numeric tolerance."""
 
     def test_answer_tag_extraction_case_insensitive(self):
         reward = MultiModalAccuracyReward()
@@ -57,7 +56,7 @@ class TestMultiModalAccuracyReward:
 
 
 class TestOlympiadBenchAccuracyReward:
-    """T1-31: normalization, numeric tolerance with partial credit, and multi-answer split."""
+    """Normalization, numeric tolerance with partial credit, and multi-answer split."""
 
     def test_single_answer_exact_and_normalization(self):
         reward = OlympiadBenchAccuracyReward()
@@ -94,7 +93,7 @@ class TestOlympiadBenchAccuracyReward:
 
 
 class TestOlympiadBenchFormatReward:
-    """T1-32 (format half): presence + near-end + consistency scoring, hand-computed."""
+    """Presence + near-end + consistency scoring, hand-computed."""
 
     def test_perfect_format(self):
         # boxed present (0.4) + near end (0.3) + single consistent answer (0.3) = 1.0
@@ -109,7 +108,7 @@ class TestOlympiadBenchFormatReward:
 
 
 class TestOlympiadBenchQualityReward:
-    """T1-32 (quality half): the three scoring components, hand-computed."""
+    """The three scoring components, hand-computed."""
 
     def test_reasoning_markers_score(self):
         reward = OlympiadBenchQualityReward()

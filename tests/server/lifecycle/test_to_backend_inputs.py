@@ -1,9 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Characterization tests for the shared ``to_backend_inputs`` seam (F003 / P003).
-
-Pins the input-shape rules that the sampler handlers used to re-implement inline,
-so the three call sites (``sample`` / ``sample_to_data_plane`` batch form, and
-``sample_stream`` single form) now share one definition.
+"""Pins the shared to_backend_inputs input-shape rules for sample / sample_to_data_plane
+(batch form) and sample_stream (single form).
 """
 from __future__ import annotations
 

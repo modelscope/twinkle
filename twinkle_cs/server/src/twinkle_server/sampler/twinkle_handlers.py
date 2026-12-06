@@ -1,11 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Twinkle-native routes for the Sampler deployment.
-
-Registered by ``_register_twinkle_sampler_routes(app, self_fn)`` -- module-level route
-registration closing over ``self_fn`` via ``Depends``, not a mixin: there is no
-inheritance relationship with the deployment class. Provides /twinkle/* sampler
-endpoints.
-"""
 from __future__ import annotations
 
 import asyncio
@@ -64,12 +57,9 @@ _JSON_PRIMITIVES = (str, int, float, bool, type(None))
 def _json_safe_value(value):
     """Recursively convert one InputFeature value into JSON-safe form.
 
-    numpy arrays and torch tensors become nested lists and mappings/sequences are walked, so a media
-    field nested inside ``messages`` is reached too. Anything else that JSON cannot represent -- above
-    all the raw ``PIL.Image`` objects a multimodal encode leaves in ``messages``/``images`` -- is
-    dropped (``_DROP``): the token-level features (``input_ids``/``labels``/``completion_mask``/...) are
-    what a token-in-token-out caller re-feeds, and the client already holds the media it sent, so the
-    un-serializable pixels add nothing to the response and would otherwise fail ``dump_json``.
+    Arrays/tensors become nested lists and mappings/sequences are walked; anything JSON
+    cannot represent (e.g. raw PIL images) is dropped (``_DROP``) -- callers re-feed the
+    token-level features and already hold the media they sent.
     """
     if isinstance(value, np.ndarray):
         return value.tolist()
@@ -94,8 +84,8 @@ def _json_safe_value(value):
 
 
 def _serialize_input_feature(feature: dict) -> dict:
-    """A returned trajectory without the media and ``user_data`` the request already carries: the
-    client restores them from its own copy, so the heavy payload never travels back."""
+    """Return the trajectory without media and ``user_data``; the client restores them
+    from its own copy, so the heavy payload never travels back."""
     return _json_safe_value(
         json_safe({key: value for key, value in feature.items() if key not in ('images', 'videos', 'audios', 'user_data')})
     )
@@ -172,10 +162,8 @@ def _to_sample_response_models(
         sample_models.append(
             types.SampleResponseModel(
                 sequences=sequences,
-                # The prompt's own ids, which is what makes a reply served over
-                # HTTP trainable: paired with a sequence's tokens they are the
-                # exact ids the model ran on, so a caller never has to re-encode
-                # the text and hope the tokenizer agrees with itself.
+                # The prompt's exact ids make an HTTP reply trainable: paired with the
+                # sequence tokens, callers never re-encode and hope the tokenizer agrees.
                 prompt_token_ids=(list(response.prompt_token_ids) if response.prompt_token_ids is not None else None),
                 prompt_token_ids_echoed=prompt_token_ids_echoed,
                 prompt_logprobs=response.prompt_logprobs,
@@ -221,10 +209,8 @@ async def _stream_queue(q, sentinel, request_id: str, total_timeout: float, sing
 async def _await_futures(service: SamplerManagement, futures: List[Any], request_ids: List[str]):
     """Collect submit futures off the event loop (``result()`` blocks); the first failure is raised.
 
-    Each future is the sampler's submit return: waiting on it is a LOCAL operation on the handle --
-    no per-status RPC round trip. On failure the group's result is discarded, so its siblings are
-    aborted instead of running to an end nobody reads; each stop is isolated so one failure cannot
-    block the rest, and the original exception is what propagates.
+    Waiting is a local operation on the handle (no per-status RPC). On failure the group's
+    siblings are aborted with isolated stops and the original exception propagates.
     """
     loop = asyncio.get_running_loop()
     waiters = [loop.run_in_executor(None, future.result) for future in futures]
@@ -273,10 +259,8 @@ def _submit_group(service: SamplerManagement, inputs: List[Any], params: Any, *,
                   request_ids: Optional[List[str]] = None) -> tuple[List[Any], List[str]]:
     """Submit one generation per input; returns (futures, request_ids) in input order.
 
-    Synchronous on purpose: the caller wraps it in ``call_backend`` (the backend gate's executor),
-    which is also what hands each future back across the event-loop boundary. Each trajectory gets
-    a request_id here, which the engine uses as its request id; the ids come back alongside the
-    futures so a failed group can abort its siblings by the same ids.
+    Synchronous on purpose: the caller wraps it in ``call_backend``. The request_ids double
+    as engine request ids so a failed group can abort its siblings by the same ids.
     """
     futures = [] if futures is None else futures
     request_ids = [] if request_ids is None else request_ids
@@ -290,10 +274,10 @@ def _submit_group(service: SamplerManagement, inputs: List[Any], params: Any, *,
 
 
 def _register_twinkle_sampler_routes(app: FastAPI, self_fn: Callable[[], SamplerManagement]) -> None:
-    """Register all /twinkle/* sampler routes on the given FastAPI app.
+    """Register all /twinkle/* sampler routes on ``app``.
 
-    self_fn is a zero-argument callable returning the current SamplerManagement replica instance.
-    It is wired in via Depends so it is resolved lazily at request time.
+    ``self_fn`` is a zero-argument callable returning the current SamplerManagement
+    replica, resolved lazily at request time via Depends.
     """
 
     @app.post('/twinkle/create', response_model=sampler_types.SamplerCreateResponse)
@@ -383,11 +367,8 @@ def _register_twinkle_sampler_routes(app: FastAPI, self_fn: Callable[[], Sampler
         token = await self._on_request_start(request)
         if not self.data_plane.enabled:
             raise EndpointUnavailableError('sample_to_data_plane requires data_plane_url')
-        # The deployment contract (sampler/app.py): only the *_async variants carry the
-        # non-blocking submit/pause/stop interface this endpoint drives. submit() itself lives on
-        # the Sampler base class, so a callable() probe was always True -- it admitted plain
-        # vllm/sglang (which the contract says cannot back the data plane) and admitted torch,
-        # which then failed inside the task instead of as a 4xx admission error here.
+        # Only the *_async variants carry the non-blocking submit/pause/stop interface this
+        # endpoint drives; plain vllm/sglang/torch cannot back the data plane.
         if getattr(self, 'sampler_type', None) not in ('vllm_async', 'sglang_async'):
             raise EndpointUnavailableError('sampler_type must be vllm_async or sglang_async')
 
@@ -401,10 +382,8 @@ def _register_twinkle_sampler_routes(app: FastAPI, self_fn: Callable[[], Sampler
         params = SamplingParams.from_dict(params_dict)
 
         async def _generate_and_store():
-            # The async engine owns generation concurrency, so the whole submit -> await -> store
-            # sequence runs as one background future (outside the serial compute queue) and its
-            # result is the DataRef. One submit per input (num_samples rides SamplingParams),
-            # each handing back a future the handler awaits locally -- no per-status RPC.
+            # The async engine owns concurrency: submit -> await -> store runs as one background
+            # future; one submit per input, each future awaited locally (no per-status RPC).
             async def generate(lora_path):
                 futures, request_ids = [], []
                 submission = asyncio.create_task(self.call_backend(
@@ -453,13 +432,10 @@ def _register_twinkle_sampler_routes(app: FastAPI, self_fn: Callable[[], Sampler
             body: types.EncodeRequest,
             self: SamplerManagement = Depends(self_fn),
     ) -> types.TaskEnvelope:
-        """Run a pooling forward (embedding / classify) and return the pooled output per input.
+        """Run a pooling forward (embedding / classify); return one flat float list per input.
 
-        The pooling counterpart of ``/twinkle/sample``: it accepts the same Trajectory / InputFeature
-        ``inputs`` plus a ``pooling_params`` block, calls ``sampler.encode``, and returns one flat float
-        list per input under ``data``. Only a sampler built with a pooling head (vLLM ``runner='pooling'``
-        / SGLang ``is_embedding``) can serve it; a generation-only sampler raises inside the queued
-        task, which comes back as a failed envelope.
+        Accepts the same ``inputs`` as /twinkle/sample plus ``pooling_params``. Only a sampler
+        built with a pooling head can serve it; generation-only samplers fail the queued task.
         """
         token = await self._on_request_start(request)
         adapter_path = _deployed_adapter_uri(self, body.adapter_name, body.require_deployed_adapter)
@@ -517,13 +493,8 @@ def _register_twinkle_sampler_routes(app: FastAPI, self_fn: Callable[[], Sampler
                     key in pinned and pinned[key] == value for key, value in requested.items()):
                 return sampler_types.SamplerSetTemplateResponse()
             raise RequestRejectedError('sampler template is pinned; a different template configuration cannot be applied')
-        # Multi-tenant safety: this sampler replica is shared, and set_template mutates a single
-        # self.template (it is not keyed per adapter), so one client's call would otherwise change the
-        # encoding every other client sees. The guard above is what makes this safe: a deployment pins
-        # its template at construction (SamplerArgs.template -> _template_pinned), so this mutable path is
-        # only reachable for a deployment that deliberately did NOT pin one. The supported model is one
-        # fixed template per sampler, set once at construction; a per-adapter/per-LoRA template would need
-        # set_template to key by adapter, which is future work.
+        # Shared replica: set_template mutates one self.template for all clients, so this path
+        # is only reachable (and safe) when the deployment deliberately did not pin a template.
         with traced_operation('sampler.set_template'):
             await self.sampling_guard.run(
                 lambda: self.call_backend(self.sampler.set_template, body.template_cls, **backend_kwargs(body)),
@@ -537,9 +508,8 @@ def _register_twinkle_sampler_routes(app: FastAPI, self_fn: Callable[[], Sampler
             self: SamplerManagement = Depends(self_fn),
     ) -> sampler_types.SamplerAddAdapterResponse:
         """Add a LoRA adapter to the sampler."""
-        # Raised, not asserted: decidable from the request body alone, so it owes the caller
-        # a real 400 rather than an AssertionError surfacing as a 500 -- and a bare assert
-        # would vanish under `python -O`, letting an empty adapter_name reach the backend.
+        # Raised, not asserted: the caller deserves a real 400, and a bare assert vanishes
+        # under `python -O`, letting an empty adapter_name reach the backend.
         if not body.adapter_name:
             raise RequestRejectedError('`adapter_name` is required and must be non-empty.')
         full_adapter_name = resolve_twinkle_adapter_name(request, body.adapter_name)
@@ -575,11 +545,8 @@ def _register_twinkle_sampler_routes(app: FastAPI, self_fn: Callable[[], Sampler
     ):
         """Stream token deltas as newline-delimited JSON.
 
-        Each line is a JSON object: {"delta": "text", "finish_reason": null|"stop"|"length"}.
-
-        Uses ``ray.util.queue.Queue`` to bridge the sampler's Actor process
-        boundary — the sampler pushes deltas into the queue as they are
-        generated, and this handler yields them to the HTTP response.
+        Each line is {"delta": "text", "finish_reason": null|"stop"|"length"}; a
+        ``ray.util.queue.Queue`` bridges the sampler actor's process boundary.
         """
         token = await self._on_request_start(request)
 
@@ -589,9 +556,8 @@ def _register_twinkle_sampler_routes(app: FastAPI, self_fn: Callable[[], Sampler
         deployed_uri = None if body.adapter_uri else _deployed_adapter_uri(
             self, adapter_name, body.require_deployed_adapter)
 
-        # Streaming accepts exactly one input; the shared seam enforces that and
-        # returns a single parsed object. Its ValueError maps to the same 400 this
-        # endpoint has always returned.
+        # Streaming accepts exactly one input; the shared seam enforces that and its
+        # ValueError maps to this endpoint's 400.
         try:
             inputs_parsed = to_backend_inputs(body.inputs, single=True)
         except ValueError as e:

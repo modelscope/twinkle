@@ -1,14 +1,8 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Model-free trajectory transforms: field write-back, row filtering, and the privileged teacher view.
+"""Model-free trajectory transforms; field contracts live in ``twinkle.data_format.trajectory``.
 
-This is a decoration carrier for plain-value functions, not a transport service: the field
-contracts and validation live in ``twinkle.data_format.trajectory``. ``TrajectoryUpdate`` writes
-columns onto copies of the trajectories; ``TrajectoryFilter`` selects rows by a caller-supplied
-rule. Both return ``(new_trajs, summary)`` -- the caller replaces its old references with the new
-ones; nothing mutates an already-published ObjectRef. The summary stays light (row identity,
-lengths, versions, named scalars) so it rides the collect while the stashed trajectories stay
-references. :class:`PrivilegedView` re-encodes rows under their ``teacher_prompt`` column for the
-teacher forward and publishes the encoded rows one by one.
+Transforms return ``(new_trajs, summary)`` on copies -- nothing mutates an already-published
+ObjectRef; the caller replaces its old references with the new ones.
 """
 import copy
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -22,10 +16,8 @@ from twinkle.data_format import Trajectory, ground_truth, turn_token_spans, vali
 
 
 def response_positions(feature: Dict[str, Any]) -> List[int]:
-    """Indices of the trainable (response) tokens in ``feature``, i.e. where ``labels != -100``.
-
-    This is the exact frame the loss mask uses, so scores extracted at these positions (a teacher's
-    log-probs, a critic's values) align one-to-one with the policy's per-token loss.
+    """Indices of the trainable (response) tokens in ``feature`` (``labels != -100``) -- the exact
+    frame the loss mask uses, so scores extracted here align one-to-one with the per-token loss.
     """
     labels = feature.get('labels')
     if labels is None:
@@ -36,22 +28,16 @@ def response_positions(feature: Dict[str, Any]) -> List[int]:
 
 
 def batch_summary(trajs: Sequence[Trajectory]) -> Dict[str, Any]:
-    """Light batch facts only: row identity, lengths, versions, truncation -- never payloads.
-
-    Row-level facts (per-row lengths, ``truncated`` / ``turns``) are small metadata the consumer
-    folds into its rollout metrics without materialising the trajectories; the aggregates are
-    kept too so a caller that only logs totals reads one key. ONE summary shape for every
-    row-based producer here (the streaming driver's own delivery facts are sample-based -- its
-    rows are references it never opens).
+    """Light batch facts only: row identity, lengths, versions, truncation -- never payloads
+    (except the named ORM score column consumers need for reward metrics).
     """
     response_lengths = [len(traj.get('response_token_ids') or ()) for traj in trajs]
     prompt_lengths = [(len(traj.get('input_ids') or ()) - length if traj.get('input_ids') is not None else 0)
                       for traj, length in zip(trajs, response_lengths)]
     versions = sorted({v for v in (traj.get('policy_version') for traj in trajs) if v is not None})
     truncated = [bool(traj.get('truncated')) for traj in trajs]
-    # The named ORM score column (scorer name -> one float-or-None per row): the one payload-adjacent
-    # statistic a consumer legitimately needs without materialising the trajectories -- reward
-    # metrics. Every other fact here is length / identity / version metadata.
+    # Named ORM score column (scorer name -> one value per row): the one payload-adjacent
+    # statistic consumers need for reward metrics without materialising trajectories.
     orm_scores: Dict[str, List[Any]] = {}
     for traj in trajs:
         for name, value in ((traj.get('rewards') or {}).get('orm') or {}).items():
@@ -102,12 +88,9 @@ class TrajectoryUpdate:
     def pad_rows(self, template: Trajectory, *, pad_count: int) -> List[Trajectory]:
         """Inert DP pad rows: marked copies of one real row for the remainder slots.
 
-        A rollout batch's row count carries no divisibility invariant, while the fixed
-        micro-batch forward lanes require equal per-rank counts. Each pad row copies a real
-        row's encoded features so the lanes can process it; the marker fields let the
-        advantage (excluded from group stats) and the training-side strip drop these rows
-        without inspecting content. Stashed element-wise, the pad rows stay object
-        references end to end.
+        Pad rows copy a real row's encoded features so fixed micro-batch lanes stay equal per
+        rank; marker fields let advantage stats and the training-side strip drop them without
+        inspecting content. Stashed element-wise as object references.
         """
         if pad_count < 1:
             raise ValueError('pad_rows requires a positive pad count.')
@@ -261,12 +244,9 @@ class TrajectoryFilter:
                ) -> Tuple[List[Trajectory], Dict[str, Any]]:
         """Select rows by ``indices`` or a ``where`` rule as ``(kept, summary)``.
 
-        ``where`` is one row-level rule (``lambda traj: ...``); it runs here in the worker on the
-        materialised rows, so it may read any trajectory field -- the nonempty-response rule is
-        ``where=lambda traj: bool(traj.get('response_token_ids'))``. The summary describes the
-        original batch as well, so a caller filtering rows can log both sides without
-        materialising them; ``indices`` reports which rows were kept, so a row-aligned side
-        column (the driver's score rows) can be sliced to match.
+        ``where`` runs in the worker on materialised rows and may read any trajectory field.
+        The summary also describes the original batch; ``indices`` reports the kept rows so a
+        row-aligned side column can be sliced to match.
         """
         if indices is not None and where is not None:
             raise ValueError('select takes one rule: indices or where, not both.')
@@ -309,13 +289,9 @@ def encode_privileged_view(
 ) -> Dict[str, Any]:
     """Encode a privileged teacher view (``messages`` carrying the shared ``response_ids``) and assert alignment.
 
-    Shared by GRPO's RLSD/SDAR teacher view and OPSD's, which differ only in HOW ``messages`` is
-    built (multi-turn reconstruction vs. a single privileged user turn) but not in the
-    encode-and-check tail. Encoded in ``train`` mode with ``add_eos=False`` so the assistant turn
-    is exactly ``response_ids`` (no extra end-of-sequence token), then checked: the encoded
-    feature must score the SAME response tokens -- the ``response_positions`` count and every
-    position's label must match ``response_ids``. A template or tokenizer difference that changes
-    any of them would silently grade different tokens -- a hard error, not a truncation.
+    Encoded in ``train`` mode with ``add_eos=False`` so the assistant turn is exactly ``response_ids``;
+    the encoded feature must score the SAME response tokens (count and per-position labels), else a
+    hard error -- a template/tokenizer drift would silently grade different tokens.
     """
     if template is None:
         raise ValueError('teacher_prompt requires a template to build the privileged teacher view.')
@@ -340,12 +316,11 @@ def encode_privileged_view(
 
 def encode_privileged_feature(template: Any, prompt_messages: List[dict], teacher_prompt: Any,
                               response_ids: List[int], extra: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    """Encode one single-turn privileged teacher view (RLSD / OPSD share the exact contract).
+    """Encode one single-turn privileged teacher view.
 
-    Replaces the FIRST user turn's content with the privileged ``teacher_prompt``, appends the
-    assistant turn carrying the student's response token ids verbatim, then delegates the
-    encode-and-align-check tail to :func:`encode_privileged_view` -- teacher and student must
-    score exactly the same response tokens.
+    Replaces the FIRST user turn's content with ``teacher_prompt``, appends the assistant turn
+    carrying the student's response ids verbatim, then delegates the encode-and-align-check tail
+    to :func:`encode_privileged_view`.
     """
     messages = [dict(message) for message in prompt_messages]
     if messages and messages[-1].get('role') == 'assistant':
@@ -364,11 +339,8 @@ def _messages_with_token_ids(messages: List[dict], response_ids: List[int],
                              encoded: Dict[str, Any]) -> List[dict]:
     """Splice each assistant turn's exact sampled tokens back into the messages.
 
-    The teacher view re-encodes under a different prompt but must score the *same* tokens the
-    policy produced, so each turn carries its ids verbatim rather than its text (re-encoding text
-    can drift to different ids). ``encoded`` is the policy's flat feature: ``turn_token_spans``
-    splits ``response_ids`` into one contiguous slice per assistant turn, and the newest slice
-    maps to the newest assistant message.
+    Turns carry ids verbatim (re-encoding text can drift to different ids); ``turn_token_spans``
+    splits ``response_ids`` per assistant turn, newest slice to newest assistant message.
     """
     turn_token_ids = [list(response_ids[start:end]) for start, end in turn_token_spans(encoded)]
     result = [dict(message) for message in messages]
@@ -394,14 +366,10 @@ def _messages_with_token_ids(messages: List[dict], response_ids: List[int],
 class PrivilegedView:
     """Re-encode each response under its privileged ``teacher_prompt`` column, for the teacher forward.
 
-    A trajectory without a ``teacher_prompt`` is returned unchanged; with one, the SAME response
-    tokens are re-encoded from the privileged view (the first user turn carries the hint), so the
-    teacher grades the policy's answer hint-augmented. Single-turn rows go through
-    :func:`encode_privileged_feature`, multi-turn rows pin every assistant turn to its sampled ids.
-    The encoded rows keep each student row's identity and original response ids; the policy's own
-    trajectories are never touched. ``stash=True`` publishes the rows one by one so the teacher
-    forward consumes them as references. ``require_teacher_prompt=True`` turns the pass-through into
-    a hard error (OPSD's contract: every row must carry the privileged context).
+    Rows without ``teacher_prompt`` pass through unchanged (a hard error with
+    ``require_teacher_prompt=True``). The SAME response tokens are re-encoded; student identity
+    and response ids are kept and the policy's trajectories are never touched. ``stash=True``
+    publishes the encoded rows one by one as references.
     """
 
     def __init__(self, *, template: Any):

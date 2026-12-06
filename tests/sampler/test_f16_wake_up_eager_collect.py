@@ -1,19 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""F16(a) / T05-1: sleep/wake_up must collect EAGERLY so a worker exception reaches the caller.
-
-U4_report.md T05-1 (gap_20261129): the three backends' sleep/wake_up were lazy under the global
-``infra._lazy_collect=True`` default, so a colocate weight-sync's sleep/wake_up handed back an
-uncollected handle and a worker-side failure surfaced only at some later, unrelated read.
-
-Oracle (independent of the dispatch implementation):
-  (a) the declared contract -- ``method._lazy_collect is False`` on all six entries;
-  (b) behaviour -- a ray worker whose wake_up/sleep raises ``RuntimeError('boom')`` must make the
-      UNBOUND ``SGLangSampler.wake_up(driver)`` call raise at the caller, even with the global
-      lazy-collect default True. The exception type/message is the oracle, not a second product path.
-
-Reverse control: force ``_call_replicas`` to ignore the declared flag (follow the global) -> the
-caller receives a lazy handle instead of the exception -> RED; restore -> GREEN.
-"""
+"""sleep/wake_up must collect eagerly (``_lazy_collect is False``) so a worker exception
+reaches the caller even under the global lazy-collect default."""
 import shutil
 import tempfile
 from types import SimpleNamespace
@@ -54,9 +41,8 @@ class ProgressWorker:
 def workers():
     owns_runtime = not ray.is_initialized()
     if owns_runtime:
-        # Ray's plasma socket path must stay under the 107-byte AF_UNIX limit. Deriving _temp_dir from
-        # tmp_path_factory puts it under the caller's TMPDIR, and a long one (e.g. a /dev/shm/<tag>
-        # sandbox) pushes session_<ts>_<pid>/sockets/plasma_store past the limit and errors at setup.
+        # Ray's plasma socket path must stay under the 107-byte AF_UNIX limit; a long TMPDIR
+        # would push session_<ts>_<pid>/sockets/plasma_store past it, so use /dev/shm.
         ray_dir = tempfile.mkdtemp(prefix='f16a', dir='/dev/shm')
         ray.init(address='local', num_cpus=2, include_dashboard=False, log_to_driver=False,
                  _temp_dir=ray_dir)

@@ -1,7 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 
-"""Skill manager - orchestrates multiple skill providers and formats for LLM injection."""
-
 from __future__ import annotations
 
 from twinkle.utils.logger import get_logger
@@ -11,30 +9,15 @@ logger = get_logger()
 
 
 class SkillManager:
-    """Manages multiple SkillProviders and aggregates their skills.
-
-    The SkillManager is the single entry point for the agent to load skills.
-    It supports registering multiple providers (ModelScope, HuggingFace, local, etc.)
-    and produces a combined prompt section for LLM injection.
-
-    Usage:
-        manager = SkillManager()
-        manager.register(ModelScopeSkillProvider())
-        manager.register(HuggingFaceSkillProvider())  # future
-        await manager.load_all()
-        prompt_section = manager.format_for_prompt()
-    """
+    """Single entry point for loading skills: registers providers and produces
+    a combined prompt section for LLM injection."""
 
     def __init__(self):
         self._providers: list[SkillProvider] = []
         self._skills: list[Skill] = []
 
     def register(self, provider: SkillProvider) -> None:
-        """Register a skill provider.
-
-        Args:
-            provider: An instance of a SkillProvider subclass.
-        """
+        """Register a SkillProvider instance."""
         self._providers.append(provider)
         logger.info(f'Registered skill provider: {provider.name}')
 
@@ -60,12 +43,7 @@ class SkillManager:
         return self._skills
 
     def format_for_prompt(self) -> str:
-        """Format all loaded skills into a single text block for LLM system prompt.
-
-        Returns:
-            A formatted string containing all skills, ready to be appended
-            to the system prompt. Returns empty string if no skills loaded.
-        """
+        """Format loaded skills into one system-prompt text block; empty string if none."""
         if not self._skills:
             return ''
 

@@ -1,5 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Real vLLM pool acceptance. Run only on two or four dedicated devices with the PPU SDK loaded."""
+"""Run only on two or four dedicated devices with the PPU SDK loaded."""
 import asyncio
 import json
 import math

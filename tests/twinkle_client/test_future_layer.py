@@ -1,9 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Client future-layer unit tests.
-
-``resolve`` is exercised against fabricated envelopes and a monkeypatched
-``_post_retrieve``; no server or network is involved.
-"""
 from __future__ import annotations
 
 from types import SimpleNamespace
@@ -74,7 +69,7 @@ def test_terminal_failure_keeps_remote_traceback(monkeypatch):
 
 
 def test_model_cls_none_returns_none_result(monkeypatch):
-    """A method that returned None before still returns None (not swallowed)."""
+    """A None result resolves to None (not swallowed)."""
     monkeypatch.setattr(_future, '_post_retrieve', lambda _r, _transport: pytest.fail('no retrieve'))
     assert _future.resolve(_completed(None), model_cls=None) is None
 

@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Sequential blocking calls whose results remain owned across caller interrupts."""
 import threading
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
@@ -30,11 +29,9 @@ def _invoke(operation, args, kwargs, on_result, worker):
 class SequentialOperations:
     """Keep one blocking call alive until its outcome is recorded, then propagate interrupts.
 
-    ``on_result`` records successful side effects (for example a new checkpoint or
-    optimizer step) even if the caller was interrupted while waiting. Calls remain
-    sequential. The short ``on_result`` callback runs on the worker before completion;
-    it must not touch thread-affine UI/event-loop state. This helper provides no
-    remote cancellation or completion guarantee.
+    ``on_result`` records successful side effects even if the caller was interrupted;
+    it runs on the worker and must not touch thread-affine UI/event-loop state.
+    Calls remain sequential; no remote cancellation or completion guarantee.
     """
 
     def __init__(self):
@@ -112,12 +109,10 @@ class SequentialOperations:
 
 
 class _OperationScope:
-    """Guard one client's training/control operations, including local result registration.
+    """Guard one client's training/control operations, bound explicitly by RolloutResources.
 
-    Bound explicitly by RolloutResources; ordinary clients remain unchanged. Nested
-    calls run inline on the same worker, so an adapter's handle is registered before
-    a caller interrupt is raised. Sampling stays under the rollout's own execution
-    tracking and is never serialized through this sequence.
+    Nested calls run inline on the same worker so an adapter's handle is registered
+    before a caller interrupt is raised; sampling is never serialized through this sequence.
     """
 
     def __init__(self, operations, close):
@@ -141,10 +136,8 @@ class _OperationScope:
         try:
             return operation(*args, **kwargs)
         except BaseException as error:
-            # Cancellation confirms a pending task was dropped. A submission 4xx
-            # rejects the request; a polling 4xx leaves its earlier execution unknown.
-            # Other errors after sending (including a failed task record) do not
-            # certify physical settlement of remote execution.
+            # Cancellation or a submission 4xx certifies settlement; a polling 4xx or
+            # other post-send error leaves remote execution unknown.
             status = getattr(error.response, 'status_code', 0) if isinstance(error, HTTPError) else 0
             path = self._local.request_path
             rejected = (path is not None and 400 <= (status or 0) < 500 and status not in (408, 499)

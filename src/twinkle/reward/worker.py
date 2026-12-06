@@ -1,14 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Scorer workers: one component per ORM / PRM, ``worker(trajectories) -> one score each``.
-
-Each worker is its own pool -- the driver hands it trajectory references, the list is spread over
-its replicas, and the cluster adapter reads its ``pressure()`` like any other role. ``None`` (or a
-NaN) is a score the scorer could not produce, so the caller's nan-aware sums skip it.
-
-- :class:`FunctionWorker` runs a plain callable (a rule, a twinkle ``Reward``, a model handle).
-- :class:`ClassifyRMWorker` scores with a pooling sampler's classify head (``sampler.encode``).
-- :class:`GenerativeWorker` asks a generative judge and parses the number out of its answer.
-"""
+"""Scorer workers: ``None``/NaN means no score could be produced, so nan-aware sums skip it."""
 import os
 import threading
 from typing import Any, Callable, Dict, List, Optional, Union
@@ -68,11 +59,7 @@ class FunctionWorker(_Scorer):
 
 @remote_class(max_concurrency=SCORER_MAX_CONCURRENCY)
 class ClassifyRMWorker(_Scorer):
-    """Score with a classifier reward model served by a pooling sampler (``runner='pooling'``).
-
-    The score is entry ``label`` of the classify head's output; the sampler re-encodes each
-    conversation with its own template.
-    """
+    """Score with a classifier reward model served by a pooling sampler; the score is entry ``label`` of the head."""
 
     def __init__(self,
                  sampler: Any,

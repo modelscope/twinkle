@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""A supplied loader owns external architectures, including empty-weight construction."""
 import pytest
 import torch
 

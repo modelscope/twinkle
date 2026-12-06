@@ -1,6 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Bucketed weight transfer based on verl.
-
+"""
 TODO(code review 16-D-1 follow-up): every ``send_pyobj`` / ``recv_pyobj`` on this channel is an
 unauthenticated pickle round trip (bucket metadata, the reduced CUDA IPC handle, the shared-memory
 name). The trainer -> ``CudaDeltaReceiver`` leg is HMAC-protected; this last hop
@@ -79,11 +78,7 @@ def rebuild_shared_memory(name: str, size: int, dtype=torch.uint8):
 
 
 class BucketedWeightSender:
-    """
-    Send model weights via bucketed IPC transfer over ZMQ.
-
-    Packs weight tensors into a fixed-size communication buffer and sends them
-    in buckets to the receiver. Supports CUDA IPC and shared memory fallback.
+    """Send model weights via bucketed IPC transfer over ZMQ (CUDA IPC or shared memory).
 
     Args:
         zmq_handle: ZMQ IPC socket path (e.g., "ipc:///tmp/rl-colocate-zmq-<uuid>.sock")
@@ -236,11 +231,7 @@ class BucketedWeightSender:
 
 
 class BucketedWeightReceiver:
-    """
-    Receive model weights via bucketed IPC transfer over ZMQ.
-
-    Receives weight tensors from BucketedWeightSender and passes each
-    bucket to a callback for processing (e.g., loading into the model).
+    """Receive model weights via bucketed IPC transfer over ZMQ, passing each bucket to a callback.
 
     Args:
         zmq_handle: ZMQ IPC socket path (must match sender)
@@ -269,11 +260,9 @@ class BucketedWeightReceiver:
         Receive weights from sender and process each bucket via callback.
 
         Args:
-            on_bucket_received: Callback function(weights: list[(name, tensor)],
-            is_last: bool) called per bucket. ``is_last`` marks the final bucket
-            of a weight-sync round so consumers that need the complete tensor set
-            (e.g. vLLM ``add_lora``, which takes one adapter dict per call) can
-            defer their finalization until the whole adapter has arrived.
+            on_bucket_received: Callback(weights: list[(name, tensor)], is_last: bool) per bucket;
+            ``is_last`` marks the final bucket of a round so consumers needing the complete tensor
+            set (e.g. vLLM ``add_lora``) can defer finalization.
         """
         try:
             self._init_socket()
@@ -341,11 +330,8 @@ class BucketedWeightReceiver:
         if is_support_ipc():
             get_torch_device().ipc_collect()
         get_torch_device().empty_cache()
-        # Ack last, after the buffer is released: the sender reclaims its bucket
-        # buffer the moment this ack returns, and CUDA IPC only frees the sender's
-        # block once our ref counter reaches zero. Acking earlier strands it in
-        # CudaIPCSentDataLimbo until some later round drains the limbo.
-        # The guard keeps the REP socket's strict recv/send alternation valid.
+        # Ack last, after the buffer is released: the sender reclaims its bucket on ack, and CUDA IPC
+        # frees the sender's block only at zero refs. The guard keeps REP recv/send alternation valid.
         if self.socket is not None:
             if self._ack_pending:
                 self.socket.send(b"")

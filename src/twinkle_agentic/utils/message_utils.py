@@ -1,24 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Reading what messages carry.
-
-A message's ``content`` is a plain string in the simple case and a list of typed
-parts when it is multimodal, so every caller that wants the text has to handle
-both shapes. ``tool_calls`` has the same problem one level up: a round trip
-through PyArrow or a JSONL dataset can leave it as a string holding JSON, or a
-list of such strings, so asking "did the model call a tool" means decoding
-before looking. A whole conversation raises the same kind of question -- which
-turn is the model's answer, did it use tools at all -- answered the same way,
-by looking rather than trusting the shape.
-
-These live here rather than under any one consumer because none of the questions
-is a preprocessing one: a challenger reading a model's reply, a reward scoring
-one, and a cleaning step filtering one all ask them. Each place that answered on
-its own answered differently -- handing back the raw list, or raising on it.
-
-Kept to a plain ``Dict`` rather than :class:`~twinkle.data_format.Message` on
-purpose: rows read straight off disk go through these too, before anything has
-promised they match the type.
-"""
+"""Read message content/tool_calls tolerantly: plain dicts, string or list shapes (PyArrow/JSONL artifacts included)."""
 import json
 from typing import Any, Dict, List, Optional
 
@@ -84,11 +65,7 @@ def normalize_tool_calls(msg: Dict[str, Any]) -> Optional[List[Any]]:
 
 
 def is_agent_row(messages) -> bool:
-    """Return True if the conversation contains tool interactions (agent trace).
-
-    After MessageNormalizer runs, all non-standard formats are already converted
-    to standard tool_calls / role=tool — so checking those two signals suffices.
-    """
+    """True if the conversation contains tool interactions (role=tool or normalized tool_calls)."""
     if not isinstance(messages, list):
         return False
     for m in messages:
@@ -102,9 +79,5 @@ def is_agent_row(messages) -> bool:
 
 
 def assistant_text(trajectory: Dict[str, Any]) -> str:
-    """The last assistant message's text, or '' if the model produced none.
-
-    Thin alias of :func:`twinkle.data_format.last_assistant_text` -- the one
-    implementation both twinkle rewards and agentic consumers share.
-    """
+    """The last assistant message's text, or '' if none; alias of :func:`twinkle.data_format.last_assistant_text`."""
     return last_assistant_text(trajectory)

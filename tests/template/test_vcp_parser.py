@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Unit tests for VCPParser and the ToolCallParser base-class defaults."""
 import pytest
 
 from twinkle.template.tools.base import ToolCallParser, ToolCallRegistry

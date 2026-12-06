@@ -1,28 +1,7 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""A :class:`~twinkle.sampler.Sampler` on plain transformers ``generate()``.
-
-Drop-in for :class:`~twinkle.sampler.vLLMSampler`: same constructor shape
-(``model_id, engine_args, device_mesh``), same ``sample`` / ``sample_stream`` / ``shutdown`` surface,
-same synchronous-blocking convention. Swapping backends should not require touching call sites.
-
-Two capabilities exist here that the vLLM path does not have:
-
-- ``strict=False`` degrades **per input** instead of failing the batch. Offline sampling over a large
-  corpus routinely hits a handful of rows that cannot be encoded (over-length, broken media refs); the
-  legacy sampler set ``engine.strict = False`` for exactly this, and losing it would mean one bad row
-  discards a whole run's worth of work.
-- batching is explicit. transformers has no continuous batching, so inputs are grouped and padded up
-  front by the engine's ``batch_sample``.
-
-Not provided, deliberately: colocated weight sync. ``vLLMSampler`` mixes in ``CheckpointEngineMixin``
-to receive NCCL-broadcast weights mid-training; this backend is for inference, evaluation and offline
-sampling, and a half-working ``receive_weights`` would be worse than an absent one. ``update_weights``
-on the engine covers the simple in-process refresh.
-
-And not needed, in the one case where it would otherwise be: passing ``model=<TransformersModel>``
-instead of ``model_id`` makes this a facade over a model that already exists, generating inside its
-workers. Nothing is loaded and nothing is synced, because there is only ever one set of weights.
-"""
+"""A :class:`~twinkle.sampler.Sampler` on plain transformers ``generate()``; inference/eval only,
+no colocated weight sync. Passing ``model=<TransformersModel>`` makes it a facade generating inside
+that model's workers (one set of weights, nothing loaded or synced)."""
 
 from __future__ import annotations
 import atexit
@@ -63,23 +42,17 @@ class TransformersSampler(Sampler):
         """
         Args:
             model_id: HuggingFace model id or local path. Mutually exclusive with ``model``.
-            engine_args: Forwarded to :class:`~twinkle.sampler.TransformersEngine` -- ``dtype``,
-                ``device_map``, ``max_model_len``, ``attn_implementation``, ``trust_remote_code``, plus
-                anything ``from_pretrained`` accepts. Also accepts ``max_batch_size`` (see below).
-                Note that its ``model`` entry is a different thing from the ``model`` argument here: it
-                is a bare ``nn.Module`` for the engine to generate with in this process, whereas ``model``
-                below is a ``TransformersModel`` whose workers do the generating. Both avoid a reload;
-                the first is what ``TransformersModel.generate`` uses internally.
+            engine_args: Forwarded to :class:`~twinkle.sampler.TransformersEngine` (``dtype``,
+                ``device_map``, ``max_model_len``, ``attn_implementation``, ``trust_remote_code``,
+                anything ``from_pretrained`` accepts, plus ``max_batch_size``). Its ``model`` entry is
+                a bare ``nn.Module`` for in-process generation, unlike the ``model`` argument here.
             device_mesh: Data-parallel layout of this sampler's replicas.
             template: The chat template (instance, class or registered name) that encodes Trajectory
                 inputs. In facade mode it is handed to the model, where encoding happens.
             template_kwargs: Keyword arguments for building ``template``.
-            model: A ``TransformersModel`` to generate from instead of loading one. Sampling is then
-                done by its workers, on the weights they already hold -- no second copy of the model,
-                and no weight sync, which is what makes this worth having during training. Construct
-                this facade on the driver without a ``remote_group``: it holds no weights itself, so it
-                needs no workers of its own, and the model's ``generate`` does the data-rank slicing.
-                ``engine_args`` and ``device_mesh`` belong to the model in this mode and are ignored.
+            model: A ``TransformersModel`` to generate from instead of loading one; its workers sample
+                on the weights they already hold. Construct this facade on the driver without a
+                ``remote_group``; ``engine_args`` and ``device_mesh`` are ignored in this mode.
             **kwargs: Accepted and ignored, for signature parity with the other samplers.
         """
         super().__init__()
@@ -120,12 +93,8 @@ class TransformersSampler(Sampler):
 
     @remote_function(dispatch="all", collect="first", lazy_collect=False)
     def set_template(self, template_cls, **kwargs):
-        """Set the template that turns messages into token ids.
-
-        Handed to the model in facade mode, because that is where encoding happens. It would not work
-        here in any case: the base implementation defaults ``model_id`` from this object, and a facade
-        has none.
-        """
+        """Set the template that turns messages into token ids; handed to the model in facade mode,
+        where encoding happens (a facade has no ``model_id`` for the base implementation)."""
         if self.model is not None:
             return self.model.set_template(template_cls, **kwargs)
         return super().set_template(template_cls, **kwargs)
@@ -158,42 +127,27 @@ class TransformersSampler(Sampler):
                 backend: one token is generated and discarded so the prompt gets its logprobs.
             adapter_name: Name for the adapter loaded from ``adapter_path``.
             adapter_path: peft adapter to apply to every input in this call.
-            adapter_paths: Per-input adapters, one entry per input. Accepted for parity with
-                ``vLLMSampler``, but served differently: peft activates one adapter at a time, so
-                inputs are grouped by adapter and each group gets its own batch. Correct, and slower
-                than vLLM in proportion to the number of distinct adapters -- there is no way to mix
-                adapters inside a single transformers forward. Mutually exclusive with ``adapter_path``.
+            adapter_paths: Per-input adapters, one entry per input. peft activates one adapter at a
+                time, so inputs are grouped by adapter, one batch per group. Mutually exclusive with
+                ``adapter_path``.
             use_base_model: Ignore any loaded adapter for this call.
-            strict: When False, an input that fails to encode or generate yields an empty
-                ``SampleResponse`` with ``stop_reason='error'`` instead of aborting the batch, so one
-                bad row cannot discard a long offline run. Positions are preserved: the result list
-                always lines up with ``inputs``.
+            strict: When False, a failing input yields an empty ``SampleResponse`` with
+                ``stop_reason='error'`` instead of aborting the batch; positions stay aligned with
+                ``inputs``.
             session_id: Routing key: calls sharing it go to the same replica.
 
         Returns:
             One ``SampleResponse`` per input, each holding ``num_samples`` sequences.
         """
-        # Hold the generation gate for the whole call, exactly like the vLLM/SGLang samplers:
-        # this backend has no native engine pause, so pause_generation() falls back to the gate,
-        # and a sample that never reads it would let the pause spin silently while generation runs.
+        # Hold the generation gate for the whole call: this backend has no native engine pause, so
+        # pause_generation() falls back to the gate and a sample must read it.
         with self._gate().read():
             if self.model is not None:
-                # Everything below -- encoding, adapter grouping, chunking -- is what the model runs on its
-                # own side, so it is forwarded whole rather than half-done here. This does not double-slice:
-                # a facade owns no actors, so the decorator above runs it in place and only the model's
-                # ``generate`` dispatches. ``inputs`` is normalized to a list first because ``generate``
-                # slices by data rank at its own decorator boundary: a bare ``Trajectory`` dict would be
-                # recursed into and its ``messages`` split across ranks, whereas a list is sliced as the
-                # batch it is.
+                # Forwarded whole to the model's ``generate`` (a facade owns no actors, no double-slice).
+                # Normalize to a list first: slice_dp would recurse into a bare Trajectory dict.
                 inputs_list = self._normalize_inputs(inputs)
-                # ``generate`` dispatches ``slice_dp``: every data rank must receive an element (the
-                # dispatch guard refuses an empty shard -- a collective on the workers would hang).
-                # EvalScope submits per-sample, so a batch smaller than the model's DP width is a
-                # normal call here, not a caller error. Replicate the last input up to that width and
-                # trim the collected responses back -- the same replicate-and-trim the evaluator's
-                # ``SamplerBatcher._complete_batch`` applies for meshed samplers. ``dp_flatten``
-                # collects in input order, so the first ``len(inputs_list)`` responses are the
-                # caller's; generation is per-input, the replicated rows cannot change their results.
+                # Every data rank must receive an element (an empty shard hangs the workers' collective):
+                # replicate the last input up to the DP width, then trim; dp_flatten keeps input order.
                 width = data_parallel_width(getattr(self.model, 'device_mesh', None))
                 padded = inputs_list + [inputs_list[-1]] * (width - len(inputs_list)) if 0 < len(inputs_list) < width \
                     else inputs_list
@@ -273,11 +227,7 @@ class TransformersSampler(Sampler):
     # ------------------------------------------------------------------ engine passthrough
 
     def _own_engine(self):
-        """The engine this sampler loaded, or a clear failure when it is a facade over a model.
-
-        A facade has no memory of its own to control, and quietly doing nothing would be worse: a caller
-        putting a sampler to sleep to free the device would believe it had.
-        """
+        """The engine this sampler loaded; raises for a facade, which has no memory of its own to control."""
         if self.engine is None:
             raise RuntimeError(
                 "This sampler generates through the model it was given, which owns those "
@@ -310,19 +260,8 @@ class TransformersSampler(Sampler):
     def load_full_weights_from_path(self, path: Optional[str] = None) -> int:
         """Load a full (non-LoRA) HF checkpoint into the engine's base model.
 
-        The transformers counterpart of :meth:`vLLMSampler.load_full_weights_from_path`, with
-        the same contract: weights are read from disk and streamed straight into the live
-        model -- no trainer round-trip, so training weights and optimizer state are never
-        touched. Full-parameter training uses the same entry point: its checkpoint is a plain
-        HF directory (no ``adapter_config.json``), so it replaces the base weights instead of
-        loading as a LoRA adapter. The served ``torch`` backend reaches this through
-        ``twinkle_server.sampler.weights.resolve_sampler_weights``.
-
-        Tensors are yielded lazily one at a time (never materialising a full state dict) and
-        installed under the engine's generate lock; every checkpoint key must match a live
-        parameter, so a wrong-architecture checkpoint fails loud instead of silently no-op'ing
-        through ``strict=False``. Shard headers are validated BEFORE any live weight changes.
-
+        Weights stream from disk one tensor at a time under the engine's generate lock; every key must
+        match a live parameter and shard headers are validated before any live weight changes.
         Idempotent: repeated calls with the same resolved path are skipped.
 
         Args:

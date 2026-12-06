@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Device-agnostic XOR-tree delta wire checksum (CPU only)."""
 import importlib.util
 import json
 import sys

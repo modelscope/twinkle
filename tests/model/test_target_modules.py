@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Unit tests for twinkle.model.transformers.target_modules (LoRA target expansion)."""
 import re
 from types import SimpleNamespace
 
@@ -49,9 +48,8 @@ class TestFindLayers:
         assert find_layers(model, lambda name, module: isinstance(module, nn.Linear)) == ['only']
 
     def test_conflicting_inner_node_forces_parent_disambiguation(self):
-        # 'b.proj' is a non-linear module, so it lands in inner_nodes; the linear leaf
-        # 'a.proj' must then be lengthened from bare 'proj' to stay unique for PEFT's
-        # endswith matching.
+        # A conflicting non-linear inner node 'b.proj' forces the linear leaf 'a.proj'
+        # to be lengthened from bare 'proj' to stay unique for PEFT's endswith matching.
         model = nn.Module()
         model.a = nn.Module()
         model.a.proj = nn.Linear(2, 2)

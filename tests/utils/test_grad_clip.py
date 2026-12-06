@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Unit tests for gradient normalization + clipping (single-process standard path)."""
 import os
 import socket
 
@@ -77,16 +76,8 @@ class TestNormalizeAndClipGradNorm:
             [plain], num_tokens=2, max_grad_norm=1.0, norm_type=2.0) == 0.0
 
 
-# ---------------------------------------------------------------------------
-# DDP replicated grads must not be SUM-reduced across ranks (regression #225).
-# The transformers backend clips with an explicit dp group; under DDP the backward
-# allreduce already replicated the gradients, so every rank holds the SAME grads and
-# the local norm IS the global norm. A SUM over identical per-rank square sums inflates
-# the reported norm (and over-clips) by sqrt(world_size) -- silent at world_size=1,
-# which is why the single-process tests above and the single-card parity grid missed it.
-# FSDP2 (fully_shard) keeps shards as DTensors and takes the all_dtensor branch, so only
-# replicated-local grads reach the code under test here.
-# ---------------------------------------------------------------------------
+# DDP backward allreduce already replicates grads, so the local norm IS the global norm: a SUM
+# over identical per-rank square sums inflates the norm (and over-clips) by sqrt(world_size).
 def _ddp_worker(rank: int, world: int, port: int, out) -> None:
     os.environ['MASTER_ADDR'] = '127.0.0.1'
     os.environ['MASTER_PORT'] = str(port)
@@ -110,7 +101,7 @@ def test_ddp_replicated_grads_not_sum_reduced(world):
     manager = mp.Manager()
     out = manager.dict()
     mp.spawn(_ddp_worker, args=(world, _free_port(), out), nprocs=world, join=True)
-    # (9+16)/4 + 144/4 = 42.25 -> sqrt = 6.5; the pre-fix SUM path returned sqrt(world * 42.25).
+    # (9+16)/4 + 144/4 = 42.25 -> sqrt = 6.5; a SUM reduce would return sqrt(world * 42.25).
     expected = 42.25 ** 0.5
     for rank in range(world):
         assert out[rank] == pytest.approx(expected), (

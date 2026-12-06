@@ -8,9 +8,8 @@ from typing import Any, Literal
 
 
 def _now_iso() -> str:
-    # UTC-aware so _parse_timestamp (which reads timestamps back as UTC) agrees with
-    # it and with time.time(); a naive local string would be misread as UTC and skew
-    # every expiry comparison by the host's UTC offset.
+    # UTC-aware so _parse_timestamp and time.time() agree; a naive local string would be
+    # misread as UTC and skew every expiry comparison by the host's UTC offset.
     return datetime.now(timezone.utc).isoformat()
 
 

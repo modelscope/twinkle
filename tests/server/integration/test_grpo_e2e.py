@@ -1,21 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""GRPO (Group Relative Policy Optimization) E2E integration tests.
-
-Tests GRPO training across all 4 combinations:
-  - Twinkle client x (transformers | megatron)
-  - Tinker client x (transformers | megatron)
-
-Backend selection via env var TWINKLE_TEST_BACKEND (default: transformers).
-Requires sampler service to be running.
-
-## How to run
-
-    # Start server (must include sampler)
-    python tests/server/start_e2e_server.py --config tests/server/config/server_config_4b_e2e.yaml
-
-    # Run GRPO tests
-    TWINKLE_TEST_GPU_E2E=1 TWINKLE_TEST_BACKEND=transformers pytest tests/server/integration/test_grpo_e2e.py -v
-"""
+"""Requires a running server with sampler; set TWINKLE_TEST_GPU_E2E=1, backend via TWINKLE_TEST_BACKEND."""
 from __future__ import annotations
 
 import os
@@ -66,9 +50,7 @@ SYSTEM_PROMPT = ('You are a helpful math assistant. Solve the problem with minim
                  'and put your final answer within \\boxed{}.')
 
 
-# ═══════════════════════════════════════════════════════════════════════════
 # Reward Functions (lightweight versions for E2E testing)
-# ═══════════════════════════════════════════════════════════════════════════
 
 def compute_rewards(trajectories: List[Dict[str, Any]]) -> Tuple[List[float], List[float]]:
     """Compute accuracy and brevity rewards for GSM8K.
@@ -103,25 +85,14 @@ def compute_rewards(trajectories: List[Dict[str, Any]]) -> Tuple[List[float], Li
     return total_rewards, accuracy_rewards
 
 
-# ═══════════════════════════════════════════════════════════════════════════
 # Test: GRPO via Twinkle client
-# ═══════════════════════════════════════════════════════════════════════════
 
 def test_grpo_twinkle():
     """GRPO training via Twinkle client (model.save + sampler + forward_backward).
 
-    Flow per step:
-      1. model.save(is_sampler=True) -> adapter_uri
-      2. sampler.sample(inputs, adapter_uri, num_samples=N)
-      3. Compute rewards + advantages
-      4. model.forward_backward(inputs, advantages, old_logps)
-      5. model.clip_grad_and_step()
-
-    Pass criteria:
-    - Sampling returns non-empty completions
-    - forward_backward completes without timeout
-    - Metrics are valid (non-NaN/Inf)
-    - No NCCL hang
+    Per step: save sampler weights, sample, compute rewards/advantages,
+    forward_backward, clip_grad_and_step. Pass criteria: non-empty completions,
+    no timeouts, valid metrics, no NCCL hang.
     """
     from twinkle.advantage import GRPOAdvantage
     from twinkle.dataloader import DataLoader
@@ -242,26 +213,14 @@ def test_grpo_twinkle():
     log(f'test_grpo_twinkle PASSED (backend={backend})')
 
 
-# ═══════════════════════════════════════════════════════════════════════════
 # Test: GRPO via Tinker client
-# ═══════════════════════════════════════════════════════════════════════════
 
 def test_grpo_tinker():
     """GRPO training via Tinker client (save_weights_and_get_sampling_client).
 
-    Flow per step:
-      1. save_weights_and_get_sampling_client() -> sampling_client
-      2. sampling_client.sample(prompt, params, num_samples=N)
-      3. Compute rewards + advantages
-      4. Build Datums with logprobs + advantages
-      5. forward_backward (importance_sampling)
-      6. optim_step
-
-    Pass criteria:
-    - Sampling returns non-empty completions
-    - forward_backward completes without timeout
-    - Metrics are valid
-    - No NCCL hang
+    Per step: get sampling client, sample, compute rewards/advantages, build Datums,
+    forward_backward (importance_sampling), optim_step. Pass criteria: non-empty
+    completions, no timeouts, valid metrics, no NCCL hang.
     """
     from tinker import types
     from twinkle.advantage import GRPOAdvantage

@@ -22,14 +22,8 @@ _FINISH_REASONS: Dict[str, StopReason] = {
 
 
 def sglang_engine_arg_names() -> Optional[set]:
-    """Names of the engine arguments the installed sglang accepts, or ``None`` when it cannot be probed.
-
-    Public so the config side can drop its own default-valued knobs before they reach the sampler:
-    both lanes (this module's warn-and-drop filter for twinkle-injected keys, the sampler's
-    fail-loud guard for user-set keys, the config's default filter) judge against one source of
-    truth. ``None`` only when sglang is not importable -- a probe that errors for any other reason
-    must raise, not disable every check downstream.
-    """
+    """Names of the engine arguments the installed sglang accepts, or ``None`` only when sglang is not
+    importable; a probe erroring for any other reason must raise, not disable downstream checks."""
     try:
         from sglang.srt.server_args import ServerArgs
     except ImportError:
@@ -43,37 +37,12 @@ def sglang_engine_arg_names() -> Optional[set]:
 
 
 class SGLangEngine(BaseSamplerEngine):
-    """Token-level inference on sglang's offline engine.
+    """Token-level inference on sglang's offline engine: token ids in, SampleResponse out.
 
-    Same role as :class:`VLLMEngine`: take token ids, return a
-    :class:`~twinkle.data_format.SampleResponse`. The differences that matter are all in how sglang
-    states things, not in what it can do:
-
-    - Sampling parameters are a plain dict, and the token budget is called ``max_new_tokens``. See
-      :meth:`SamplingParams.to_sglang`.
-    - Logprobs are requested per request (``return_logprob``/``top_logprobs_num``/``logprob_start_len``)
-      rather than through the sampling parameters, and come back as ``(logprob, token_id, text)`` --
-      logprob first, the opposite of vLLM's mapping.
-    - Weight updates land through ``update_weights_from_tensor``, which does its own serialisation out to
-      the TP workers. The whole ZMQ-and-CUDA-IPC layer :class:`VLLMEngine` has to implement by hand is
-      internal to sglang here.
-    - Releasing memory is by region (``kv_cache``/``weights``) rather than by level, and needs the engine
-      to have been started with ``enable_memory_saver=True``.
-
-    Event loop contract:
-        Every method here goes through ``engine.tokenizer_manager`` rather than the same-named methods on
-        ``sglang.Engine``. This is not stylistic. ``sglang.Engine``'s non-generate methods are sync
-        wrappers shaped like ``self.loop.run_until_complete(self.tokenizer_manager.foo(...))``, and
-        ``Engine.__init__`` binds ``self.loop`` to the running loop if there is one. So once this engine
-        is built inside the loop that drives it -- which is what :class:`SGLangSampler` does, and what
-        sglang needs in order to pin its tokenizer_manager handle loop to that same loop -- every one of
-        those wrappers raises ``RuntimeError: This event loop is already running``. Awaiting the
-        tokenizer_manager coroutines directly keeps all traffic on the one loop, which is also the only
-        arrangement sglang's handle loop tolerates.
-
-        The corollary is a construction requirement: **build this engine inside the event loop that will
-        drive it.** Building it outside gives sglang a second, idle loop, and requests awaited on the
-        driving loop then deadlock against a handle loop attached elsewhere.
+    Every request goes through ``engine.tokenizer_manager``, not ``sglang.Engine``'s sync wrappers
+    (they call ``run_until_complete`` and fail on an already-running loop). **Build this engine inside
+    the event loop that will drive it**, or requests deadlock against a handle loop attached elsewhere.
+    Sleep/wake require ``enable_memory_saver=True`` at startup.
     """
 
     def __init__(
@@ -91,8 +60,7 @@ class SGLangEngine(BaseSamplerEngine):
             tensor_parallel_size: sglang's ``tp_size``.
             data_parallel_size: sglang's ``dp_size``. Note this is sglang-internal data parallelism,
                 distinct from the data parallelism twinkle does across sampler actors.
-            enable_memory_saver: Required for :meth:`sleep`/:meth:`wake_up` to do anything. Off by
-                default because it costs a memory-saver allocator on every allocation.
+            enable_memory_saver: Required for :meth:`sleep`/:meth:`wake_up` to do anything.
             **engine_kwargs: Passed through to ``sglang.Engine``.
         """
         requires('sglang')
@@ -117,15 +85,10 @@ class SGLangEngine(BaseSamplerEngine):
 
     @staticmethod
     def _accepted_engine_kwargs(engine_kwargs: Dict[str, Any]) -> Dict[str, Any]:
-        """The caller's passthrough args minus the ones the installed sglang does not have.
+        """The caller's passthrough args minus ones the installed sglang does not accept (retired/renamed knobs).
 
-        sglang retires and renames engine knobs across releases -- ``enable_ep_moe`` is gone from
-        0.5.x, which spells expert parallelism ``ep_size`` -- and ``Engine`` accepts ``**kwargs``
-        only to reject unknown names at startup. A caller therefore cannot forward a config block
-        wholesale: one retired knob, even left at its default, stops the engine before it starts.
-        This warn-and-drop lane is for twinkle's own injected/defaulted keys only; keys the USER
-        set are validated fail-loud by SGLangSampler before the merge (same contract as vLLM's
-        engine_kwargs guard), so a purpose-set knob is never silently discarded here.
+        Warn-and-drop applies to twinkle-injected/defaulted keys only; user-set keys are validated
+        fail-loud by SGLangSampler before the merge.
         """
         accepted = sglang_engine_arg_names()
         if accepted is None:
@@ -141,11 +104,7 @@ class SGLangEngine(BaseSamplerEngine):
 
     @property
     def _manager(self):
-        """sglang's tokenizer_manager, which is where the awaitable form of every request lives.
-
-        See the event loop contract in the class docstring for why this is used in place of the
-        same-named ``sglang.Engine`` methods.
-        """
+        """sglang's tokenizer_manager, where the awaitable form of every request lives (see class docstring)."""
         return self.engine.tokenizer_manager
 
     async def get_tokenizer(self):
@@ -158,20 +117,13 @@ class SGLangEngine(BaseSamplerEngine):
             self._tokenizer = tokenizer
         return self._tokenizer
 
-    # =========================================================================
     # Core Sampling API
-    # =========================================================================
 
     async def abort_request(self, request_id: str) -> None:
-        """Abort an in-flight request so it comes back with finish reason ``'abort'`` + partial tokens.
+        """Abort an in-flight request (``rid`` from :meth:`sample`); it returns finish reason ``'abort'`` + partial tokens.
 
-        The sglang counterpart of :meth:`VLLMEngine.abort_request`, and the trigger half of partial rollout.
-        Routed through ``tokenizer_manager`` (``self._manager``) rather than ``sgl.Engine.abort_request`` for
-        the same event-loop reason as every other request here (see the class docstring): the ``Engine``
-        wrapper would call ``run_until_complete`` on a loop that is already running. sglang's abort API has
-        been sync in some releases and a coroutine in others, so await only an awaitable result rather than
-        blindly awaiting -- a sync abort returns ``None`` and awaiting that raises ``TypeError``.
-        ``request_id`` is the ``rid`` passed to :meth:`sample`.
+        sglang's abort API is sync in some releases and a coroutine in others, so await only an
+        awaitable result -- awaiting a sync abort's ``None`` raises ``TypeError``.
         """
         abort = getattr(self._manager, 'abort_request', None)
         if abort is None:
@@ -273,20 +225,9 @@ class SGLangEngine(BaseSamplerEngine):
     ) -> PoolingResponse:
         """Run a pooling forward on sglang and return the pooled output.
 
-        The pooling counterpart of :meth:`sample`. sglang has no separate offline ``encode`` coroutine
-        that takes token ids -- its ``Engine.encode``/``async_encode`` wrap ``EmbeddingReqInput`` and
-        only expose a *text* argument -- so this goes straight to ``tokenizer_manager.generate_request``
-        with an ``EmbeddingReqInput`` built here, which is the same handle :meth:`update_weights` and
-        :meth:`sleep` already use and the only way to feed sglang pre-tokenised input. The pooled output
-        comes back under ``embedding`` for every non-cross-encoder task (an embedding vector, or the
-        class logits for a classify model).
-
-        The engine must have been started with ``is_embedding=True`` for these models; that flag is what
-        routes the model to sglang's pooling forward, and it is passed through ``engine_kwargs``.
-
-        A cross-encoder request (``pooling_params.is_cross_encoder``) is the exception: sglang scores a
-        *pair* of texts, not token ids, so ``prompt`` must then be the text pair(s) (``[query, doc]`` or
-        a list of them) and is passed as ``is_cross_encoder_request=True``.
+        The engine must have been started with ``is_embedding=True`` (via ``engine_kwargs``) for these
+        models. A cross-encoder request (``pooling_params.is_cross_encoder``) scores a *pair* of texts:
+        ``prompt`` must then be the text pair(s) (``[query, doc]`` or a list of them), not token ids.
 
         Args:
             prompt: Token ids or text for embed/classify; a text pair (or list of pairs) when
@@ -345,10 +286,6 @@ class SGLangEngine(BaseSamplerEngine):
     ) -> List[List[float]]:
         """Score the options of every record in one decision (System-1 scoring) request batch.
 
-        SGLang's decision pooler reads pre-tokenised input plus the packed ``decision_layout`` of each
-        record, so like :meth:`encode` this goes to ``tokenizer_manager.generate_request``. The
-        per-request ``embedding`` is the flat per-option logit list of that record, in layout order.
-
         Args:
             input_ids: Token ids of each record.
             layouts: The packed decision layout of each record, one per ``input_ids`` entry.
@@ -385,9 +322,7 @@ class SGLangEngine(BaseSamplerEngine):
                               **kwargs):
         """Yield ``(delta_text, finish_reason)`` as sglang produces tokens.
 
-        sglang's streaming sends the *cumulative* text on every chunk, not the increment, so the delta
-        has to be derived by remembering how much was already emitted. Forwarding the raw chunk instead
-        would replay the whole completion on each event.
+        sglang streams *cumulative* text per chunk, so the delta is derived from what was already emitted.
 
         Yields:
             ``(delta_text, None)`` per chunk, then a final ``('', reason)`` once sglang reports one.
@@ -419,11 +354,7 @@ class SGLangEngine(BaseSamplerEngine):
 
     @staticmethod
     def _map_finish_reason(reason: Any) -> StopReason:
-        """Twinkle's stop reason for whatever sglang reported.
-
-        sglang gives a dict (``{'type': 'stop', 'matched': ...}``) in most versions and a bare string in
-        others. Anything unrecognised becomes ``error`` rather than being quietly called a normal stop.
-        """
+        """Twinkle's stop reason for sglang's finish reason (a dict or bare string); unrecognised becomes ``error``."""
         if isinstance(reason, dict):
             reason = reason.get('type')
         if reason is None:
@@ -450,12 +381,8 @@ class SGLangEngine(BaseSamplerEngine):
     def _sequence_logprobs_and_tokens(
         cls, meta: dict[str, Any], tokens: list[int], logprobs_k: int | None
     ) -> tuple[list[list[tuple[int, float]]] | None, list[list[str]] | None]:
-        """``(logprobs, token_texts)`` built in one pass so the texts stay aligned entry-for-entry.
-
-        sglang's ``(logprob, token_id, text)`` triples carry the decoded piece the OpenAI gateway
-        needs for ``logprobs.content`` (it has no tokenizer); a triple without text falls back to
-        the token id string rather than dropping the position.
-        """
+        """``(logprobs, token_texts)`` built in one pass so the texts stay aligned entry-for-entry;
+        a triple without text falls back to the token id string."""
         if logprobs_k is None:
             return None, None
         token_logprobs = meta.get('output_token_logprobs')
@@ -484,11 +411,8 @@ class SGLangEngine(BaseSamplerEngine):
 
     @classmethod
     def _prompt_logprobs(cls, meta: Dict[str, Any], prompt_logprobs_k: int):
-        """Prompt-token logprobs, in the two forms :class:`SampleResponse` carries them.
-
-        The first prompt token has no logprob -- nothing preceded it -- and sglang reports that as
-        ``None``, which is passed through rather than filled in.
-        """
+        """Prompt-token logprobs, in the two forms :class:`SampleResponse` carries them; the first
+        prompt token's logprob is ``None`` and passed through."""
         if prompt_logprobs_k is None:
             return None, None
         token_logprobs = meta.get('input_token_logprobs')
@@ -507,11 +431,8 @@ class SGLangEngine(BaseSamplerEngine):
 
     @staticmethod
     def _to_token_logprobs(entries: Sequence[Any]) -> List[Tuple[int, float]]:
-        """sglang's ``(logprob, token_id, text)`` entries as twinkle's ``(token_id, logprob)`` pairs.
-
-        The order is reversed between the two, so the token id is asserted to be an integer: a silent
-        swap here would put logprobs where token ids are expected and corrupt every downstream ratio.
-        """
+        """sglang's ``(logprob, token_id, text)`` entries as twinkle's ``(token_id, logprob)`` pairs;
+        the reversed order is asserted so a silent swap cannot corrupt downstream ratios."""
         result = []
         for entry in entries:
             logprob, token_id = entry[0], entry[1]
@@ -521,9 +442,7 @@ class SGLangEngine(BaseSamplerEngine):
             result.append((token_id, float(logprob)))
         return result
 
-    # =========================================================================
     # Weight synchronisation
-    # =========================================================================
 
     async def update_weights(
         self,
@@ -535,13 +454,8 @@ class SGLangEngine(BaseSamplerEngine):
     ) -> None:
         """Load new weights into the running engine, in buckets.
 
-        Accepts a ``dict[str, Tensor]`` or an (async) generator of ``(name, tensor)``. The generator is
-        consumed a tensor at a time into a bucket and handed to sglang once the bucket is full, so peak
-        extra memory is one bucket rather than a second copy of the model -- the same reason
-        :class:`VLLMEngine` streams.
-
-        The KV cache is flushed once, after the last bucket. Flushing per bucket would be correct but
-        pays the cost N times for a model that is only consistent again at the end anyway.
+        Accepts a ``dict[str, Tensor]`` or an (async) generator of ``(name, tensor)``; peak extra memory
+        is one bucket. The KV cache is flushed once, after the last bucket.
 
         Args:
             weights: The new weights.
@@ -550,10 +464,8 @@ class SGLangEngine(BaseSamplerEngine):
             bucket_size_mb: How much to accumulate before handing a bucket to sglang.
 
         Raises:
-            NotImplementedError: For a LoRA-only sync. sglang's tensor path updates base weights only;
-                its adapters are registered by ``load_lora_adapter``, which reads from a path, so an
-                incremental LoRA sync would have to write the adapter to disk first. Use
-                ``sync_weights(merge_and_sync=True)``, which sends merged base weights.
+            NotImplementedError: For a LoRA-only sync; sglang loads adapters from a path, not tensors.
+                Use ``sync_weights(merge_and_sync=True)`` to send merged base weights instead.
         """
         if base_sync_done and peft_config:
             raise NotImplementedError(
@@ -591,13 +503,9 @@ class SGLangEngine(BaseSamplerEngine):
     async def update_weights_delta(self, flushes: list[tuple[list[tuple[str, torch.Tensor]], bool]]) -> None:
         """Apply the delta engine's collected flushes: one tensor update per flush.
 
-        ``flushes`` is the trainer's collected ``(named_tensors, is_last)`` stream (see
-        :class:`twinkle.checkpoint_engine.delta.transport.collect_engine.DeltaCollectEngine`):
-        each flush carries ``__delta_spec__`` / ``__positions__`` / ``__values__`` and is handed
-        to sglang with ``load_format`` pointing at twinkle's delta loader, which decodes and
-        masked-applies it inside every TP worker process. The KV cache is flushed once, on the
-        stream's last flush -- the model is only consistent again at the end of the stream, the
-        same reason :meth:`update_weights` buckets with ``flush_cache=False``.
+        ``flushes`` is the trainer's ``(named_tensors, is_last)`` stream; each flush carries
+        ``__delta_spec__`` / ``__positions__`` / ``__values__`` and is decoded and masked-applied inside
+        every TP worker by twinkle's delta loader. The KV cache is flushed once, on the last flush.
         """
         from twinkle.checkpoint_engine.delta.rollout.sglang_loader import LOADER_FQN
 
@@ -614,25 +522,17 @@ class SGLangEngine(BaseSamplerEngine):
                             load_format: Optional[str] = None) -> None:
         """Hand one bucket to sglang, which forwards it to the TP workers as device IPC handles.
 
-        ``monkey_patch_torch_reductions`` swaps the device index inside each handle for the physical
-        device UUID (the flow sglang's own weight sync and verl's integration use): a TP worker whose
-        CUDA enumeration differs from this process's then maps the handle onto its own card instead
-        of whatever carries the same index here. Idempotent, so calling it per flush is free.
-
-        When sglang exposes begin/end weight-update sessions, bracket exactly one bucket to restore
-        packed weights before loading and finalize them afterwards. Older versions expose only
-        update_weights_from_tensor and receive the same bucket directly.
+        ``monkey_patch_torch_reductions`` (idempotent) maps handles by physical device UUID so TP workers
+        with a different CUDA enumeration map them onto the right card. When sglang exposes begin/end
+        weight-update sessions, bracket exactly one bucket; older versions take the bucket directly.
         """
         from sglang.srt.managers.io_struct import UpdateWeightsFromTensorReqInput
         from sglang.srt.utils import MultiprocessingSerializer
         from sglang.srt.utils.patch_torch import monkey_patch_torch_reductions
 
         monkey_patch_torch_reductions()
-        # Every tensor must be in device memory before it is serialized: the payload each TP worker
-        # receives is a device IPC handle, and a host tensor's reduction tuple carries no device index
-        # at all, which sglang's patched reducer indexes unconditionally. The collect transport
-        # returns its flush stream on the host, so stage it here -- the same reason the vLLM lane
-        # stages host tensors into its device bucket instead of switching the wire format.
+        # Every tensor must be in device memory before serialization: the IPC payload carries a device
+        # index that sglang's patched reducer indexes unconditionally; host flush streams are staged here.
         device = torch.device(Platform.get_local_device())
         staged = [(name, tensor.detach().to(device)) for name, tensor in bucket]
         request = UpdateWeightsFromTensorReqInput(
@@ -673,17 +573,11 @@ class SGLangEngine(BaseSamplerEngine):
             for item in weights:
                 yield item
 
-    # =========================================================================
     # Memory and lifecycle
-    # =========================================================================
 
     async def sleep(self, level: int = 1, **kwargs) -> None:
-        """Give back device memory while training runs.
-
-        sglang releases by region rather than by level, so the vLLM-style ``level`` is read as how much
-        to give up: level 1 drops the KV cache and keeps the weights resident, level 2 and above drops
-        both.
-        """
+        """Give back device memory while training runs: level 1 drops the KV cache and keeps weights
+        resident; level 2 and above drops both."""
         if not self._memory_saver_enabled:
             logger.warning('sleep() does nothing unless the engine was created with '
                            'enable_memory_saver=True; skipping.')
@@ -698,11 +592,10 @@ class SGLangEngine(BaseSamplerEngine):
         self._offloaded_tags = tags
 
     async def wake_up(self, tags: Optional[List[str]] = None, **kwargs) -> None:
-        """Take the memory back.
+        """Take the memory back; defaults to resuming exactly what :meth:`sleep` gave up.
 
-        Defaults to resuming exactly what :meth:`sleep` gave up. sglang reads ``tags=None`` as every
-        region and then removes each from its offload set unconditionally, so passing None after a
-        level-1 sleep raises ``KeyError: 'weights'`` -- the weights were never offloaded.
+        Passing ``tags=None`` through to sglang after a level-1 sleep raises ``KeyError: 'weights'``
+        (weights were never offloaded), so only offloaded tags are requested.
         """
         if not self._memory_saver_enabled:
             logger.warning('wake_up() does nothing unless the engine was created with '

@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Contract of the transport-neutral metric record."""
 
 import dataclasses
 

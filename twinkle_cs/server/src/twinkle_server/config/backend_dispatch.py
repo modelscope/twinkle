@@ -1,14 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Generic validate-then-dispatch helper for backend selectors.
-
-The Model backend selector (``mock | transformers | megatron``) and the Sampler
-type selector (``mock | vllm | torch``) share one validate-then-dispatch shape.
-``BackendSelector`` expresses it once, parameterized by the permitted value set
-and the per-value construction callbacks. The callbacks stay defined in
-``model/app.py`` and ``sampler/app.py`` so the lazy backend imports remain local
-— importing the mock backend on a CPU-only host must not pull in
-torch/vllm/megatron.
-"""
+"""Validate-then-dispatch backend selector; construction callbacks stay in the
+app modules so lazy backend imports never pull torch/vllm/megatron on CPU-only hosts."""
 from __future__ import annotations
 
 from collections.abc import Callable
@@ -28,13 +20,8 @@ class BackendSelector:
         self.builders = builders
 
     def validate(self, value: Any) -> str:
-        """Pure validation; raises :class:`ConfigError` on absent/empty/non-string/unknown.
-
-        Preserves the current failure behavior: the same exception class
-        (``ConfigError``) carrying ``field``, ``value``, and
-        ``allowed=list(self.builders)``. No imports, no side effects — so the
-        builders can fail fast at build time before any backend object exists.
-        """
+        """Pure validation; raises ``ConfigError`` (with field, value, allowed)
+        on absent/empty/non-string/unknown values. No imports, no side effects."""
         if not isinstance(value, str) or value == '' or value not in self.builders:
             raise ConfigError(field=self.field, value=value, allowed=list(self.builders))
         return value

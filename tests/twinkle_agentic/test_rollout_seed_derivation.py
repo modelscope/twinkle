@@ -1,31 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""defect52b (QUEUE3195): the run seed reaches the rollout half as a per-(group, sample) request seed.
-
-``--seed`` used to act only on the data shuffle; the rollout's ``SamplingParams.seed`` stayed None
-(the sampler's advancing RNG), so the seed was a dead parameter for generation. The fix derives a
-per-episode seed from the stable ``(group_key, sample_index)`` identity the driver stamps. The hard
-constraint: a group's ``num_generations`` samples MUST get pairwise-distinct seeds -- a constant seed
-collapses them to one identical trajectory, zeroing the group's reward variance and advantage (the
-VL color fixture degeneracy signature).
-
-PLAN (case | input | expected | failure it kills):
-  distinct_within_group   | base 42, group '7', sample_index 0..3 | 4 pairwise-distinct seeds in [0,2^31) | constant-seed degeneracy (the trap)
-  deterministic           | same (group,sample) twice           | identical seed                        | non-reproducible derivation
-  base_seed_changes       | base 42 vs 43, same identity        | different seed                        | base seed ignored
-  group_changes           | group '7' vs '8', same sample       | different seed                        | group identity ignored
-  no_identity_none        | traj without group_key/sample_index | None                                  | seeding display/bare episodes
-  non_int_group_none      | group_key='abc'                     | None                                  | crash on non-int identity
-  episode_params_seeds    | base set + identity traj            | params.seed == _derive_seed(traj)     | seed not reaching SamplingParams
-  episode_params_unseeded | base_seed=None                      | params.seed is None                   | default path altered (regression)
-  override_seed_wins      | user_data sampling_params seed=99   | params.seed == 99                     | derived clobbering explicit override
-  driver_stamps_index     | real driver, generations=4          | each group's rows sample_index={0,1,2,3} | fan-out not stamping positional identity
-  reverse_constant        | all sample_index=0                  | seeds identical                       | proves distinctness detects degeneracy
-
-The derivation oracles are independent properties (pairwise distinctness, determinism, base/group
-sensitivity, range), not a recomputation of the crc32 formula. The driver case runs the REAL
-fan-out/_start_attempt/_submit stamping over a fake single-turn rollout (only the engine step is
-faked; the identity stamping under test is product code).
-"""
+"""The run seed reaches the rollout as a per-(group, sample, attempt) request seed derived from
+the driver-stamped identity; a group's num_generations samples MUST get pairwise-distinct seeds."""
 from __future__ import annotations
 
 import concurrent.futures as cf
@@ -58,20 +33,15 @@ def test_deterministic():
 
 
 def test_same_triple_replays_identical_seed():
-    """T16-2: the identity is (group, sample, attempt); an attempt stamped explicitly as 0 is the default."""
+    """The identity is (group, sample, attempt); an attempt stamped explicitly as 0 is the default."""
     r = _rollout(42)
     explicit = {'group_key': '7', 'sample_index': 2, 'group_attempt': 0}
     assert r._derive_seed(explicit) == r._derive_seed(_traj('7', 2))
 
 
 def test_attempt_changes_seed():
-    """T16-2: a regenerated group must draw samples DIFFERENT from the ones it already produced.
-    ``group_attempt`` was left out of the identity, so ``dynamic_sample`` re-drew the per-sample seeds of
-    the trajectories it had just rejected.
-
-    Kills: the attempt dropped from the identity. Reverse: remove ``group_attempt`` from the identity
-    string -> the seeds collide.
-    """
+    """A regenerated group must draw samples DIFFERENT from the ones it already produced:
+    ``group_attempt`` is part of the seed identity."""
     r = _rollout(42)
     first = r._derive_seed({'group_key': '7', 'sample_index': 2, 'group_attempt': 0})
     again = r._derive_seed({'group_key': '7', 'sample_index': 2, 'group_attempt': 1})
@@ -119,8 +89,8 @@ def test_override_seed_wins():
 
 
 def test_reverse_constant_sample_index_collapses():
-    """Reverse verification: if every sample carries the same index (a constant seed), the seeds
-    collapse to one -- exactly the degeneracy the distinctness assertion above detects."""
+    """If every sample carries the same index (a constant seed), the seeds collapse to one --
+    exactly the degeneracy the distinctness assertion above detects."""
     r = _rollout(42)
     seeds = [r._derive_seed(_traj('7', 0)) for _ in range(4)]
     assert len(set(seeds)) == 1

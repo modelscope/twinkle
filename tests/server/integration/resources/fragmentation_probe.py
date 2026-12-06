@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Exercise single-node admission with real Ray nodes and logical devices."""
 import asyncio
 import json
 import os

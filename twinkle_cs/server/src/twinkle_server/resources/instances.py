@@ -1,6 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Shared instance supervision and bounds, with feature-owned records and policies."""
-
 from __future__ import annotations
 import asyncio
 import logging

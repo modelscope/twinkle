@@ -42,9 +42,8 @@ class MCoreBridgeBackend:
         # MoE dispatch: variable_seq_lengths gates alltoall vs allgather (MoE models only).
         if 'moe_token_dispatcher_type' not in config_kwargs:
             config_kwargs['moe_token_dispatcher_type'] = ('alltoall' if strategy.variable_seq_lengths else 'allgather')
-        # Align fusion flags with legacy (mcore defaults them False); bias_activation_fusion
-        # changes SwiGLU arithmetic in low precision. gradient_accumulation_fusion is excluded
-        # because it hard-fails without APEX, which legacy tolerates.
+        # Align fusion flags with legacy (mcore defaults False); bias_activation_fusion changes
+        # low-precision SwiGLU arithmetic; gradient_accumulation_fusion excluded (hard-fails without APEX).
         for _fusion_flag in ('bias_activation_fusion', 'masked_softmax_fusion', 'bias_dropout_fusion'):
             config_kwargs.setdefault(_fusion_flag, True)
         # This backend builds on CPU and moves shards to GPU in create_model, so it owns

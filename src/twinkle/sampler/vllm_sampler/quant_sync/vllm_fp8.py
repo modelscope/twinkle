@@ -1,23 +1,7 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Refit support for vLLM's ``Fp8LinearMethod`` and ``Fp8MoEMethod``.
-
-refer: verl (``verl/utils/vllm/vllm_fp8_utils.py``).
-
-Two independent problems have to be solved for an RL weight refit to land
-correctly on a block-FP8 layer:
-
-* vLLM's post-load hooks rebuild parameters as plain ``torch.nn.Parameter``,
-  dropping the subclass metadata (``ModelWeightParameter`` and friends) that the
-  weight loaders dispatch on. The helpers here carry that metadata across.
-* Kernel post-processing rewrites weights and scales into an inference layout
-  that the checkpoint tensors no longer fit (DeepGEMM packs an ``(N/128, K/128)``
-  fp32 block scale into an ``(N, K/512)`` int32 UE8M0 tensor). The staging
-  helpers hand ``load_weights`` a checkpoint-layout buffer and then fold the
-  re-derived result back into the original storage, so pointers captured by a
-  CUDA graph stay valid.
-
-``manager.py`` is the entry point that drives all of this.
-"""
+"""Refit support for vLLM's ``Fp8LinearMethod`` / ``Fp8MoEMethod``: carry parameter subclass metadata
+across rebuilds, and stage checkpoint-layout buffers so kernel post-processing can fold results back
+into the storage a CUDA graph captured. refer: verl (``verl/utils/vllm/vllm_fp8_utils.py``)."""
 import contextlib
 import inspect
 import math
@@ -33,10 +17,8 @@ logger = get_logger()
 _FP8_PRISTINE_ATTR = '_swift_fp8_pristine'
 _FP8_LIVE_ATTR = '_swift_fp8_live_params'
 
-# ``Fp8LinearMethod`` owns the first group, ``Fp8MoEMethod`` the second. The MoE
-# scale is named ``w13_weight_scale_inv`` under block quant and
-# ``w13_weight_scale`` otherwise (``self.weight_scale_name``), so both spellings
-# are listed; only the names a layer actually has get recorded.
+# ``Fp8LinearMethod`` owns the first group, ``Fp8MoEMethod`` the second; the MoE scale is named
+# ``*_scale_inv`` under block quant and ``*_scale`` otherwise, so both spellings are listed.
 _FP8_LINEAR_PARAM_NAMES = ('weight', 'weight_scale_inv', 'weight_scale')
 _FP8_MOE_PARAM_NAMES = (
     'w13_weight',
@@ -52,18 +34,9 @@ _FP8_REFIT_PARAM_NAMES = (*_FP8_LINEAR_PARAM_NAMES, *_FP8_MOE_PARAM_NAMES)
 def _iter_transferable_param_attrs(src_param):
     """Yield the attributes worth moving onto a rebuilt parameter.
 
-    Methods bound to a tensor are excluded, and that exclusion is the whole point
-    of this helper. ``dir()`` reports vLLM's loader entry points
-    (``load_merged_column_weight`` and friends) alongside the data attributes,
-    and copying one lands a method whose ``self`` is some *other* tensor in the
-    destination's instance dict, where it shadows the class. Every later load
-    then writes into that stale tensor instead of the parameter it was handed --
-    silently, because the shapes still agree.
-
-    Note the test is "bound to a tensor", not "bound to the source": these
-    methods are copied forward from rebuild to rebuild, so by the time one does
-    damage its ``self`` is usually a temporary from several rebuilds back.
-    ``weight_loader`` is bound to the layer, so it survives.
+    Methods bound to a tensor are excluded: copying one lands a method whose ``self`` is a stale
+    tensor that shadows the class, so later loads write into the wrong storage. ``weight_loader``
+    is bound to the layer, so it survives.
     """
     base_param_attrs = dir(torch.nn.Parameter)
     for attr in dir(src_param):
@@ -79,13 +52,8 @@ def _iter_transferable_param_attrs(src_param):
 
 
 def copy_param_subclass_attrs(dst_param, src_param):
-    """Carry vLLM's parameter metadata across a parameter rebuild.
-
-    vLLM stores loader dispatch information (``output_dim``, ``weight_loader``,
-    tp state, ...) as plain attributes on ``Parameter`` subclasses. Anything that
-    re-wraps a tensor has to bring them along or the next refit will not know how
-    to shard the incoming weight.
-    """
+    """Carry vLLM's parameter metadata (``output_dim``, ``weight_loader``, tp state, ...) across a
+    parameter rebuild, or the next refit will not know how to shard the incoming weight."""
     if src_param is None:
         return
 
@@ -120,13 +88,9 @@ def replace_parameter_preserve_subclass(layer: torch.nn.Module,
                                         prefer_copy: bool = False) -> None:
     """Stand-in for vLLM's ``replace_parameter`` inside the fp8 quant module.
 
-    During a refit of a staged layer this folds the result into the live
-    parameter and reinstates it immediately, rather than after
-    ``process_weights_after_loading`` returns. That timing is required for MoE:
-    the tail of ``Fp8MoEMethod._setup_kernel`` rebuilds ``moe_quant_config`` and
-    ``moe_kernel`` from whatever is on the layer at that moment, and those cache
-    tensor references, so a later swap would leave the kernel pointing at the
-    staging buffers.
+    For a staged layer, folds the result into the live parameter and reinstates it immediately:
+    the MoE kernel setup caches tensor references, so a later swap would leave the kernel pointing
+    at the staging buffers.
     """
     live = getattr(layer, _FP8_LIVE_ATTR, None) or {}
     param = live.get(param_name)
@@ -156,18 +120,9 @@ def _restore_layer_param_subclass_attrs(layer: torch.nn.Module, old_params: Dict
 
 
 def _record_pristine_fp8_layout(layer, params) -> None:
-    """Remember the checkpoint layout of a layer's FP8 weights and scales.
-
-    Kernel post-processing rewrites these into inference layouts that the
-    checkpoint tensors no longer fit, so a refit feeding checkpoint-layout scales
-    hits a shape assert. Keep enough state to rebuild the original buffers before
-    each reload.
-
-    Only the layout is recorded, never a tensor. This runs during model load,
-    inside the memory pool vLLM tags as ``weights``, so any buffer kept here
-    would be subject to that pool's discard-and-rezero across a sleep and would
-    not survive to the next refit anyway.
-    """
+    """Remember the checkpoint layout of a layer's FP8 weights and scales, to rebuild the original
+    buffers before each reload. Only the layout is recorded, never a tensor: this runs inside the
+    memory pool vLLM discards across a sleep, so a kept buffer would not survive anyway."""
     if hasattr(layer, _FP8_PRISTINE_ATTR):
         return
 
@@ -183,17 +138,9 @@ def _record_pristine_fp8_layout(layer, params) -> None:
 
 
 def _record_post_process_fp8_layout(layer) -> None:
-    """Record FP8 params that only APPEAR during post-processing (online quant).
-
-    vLLM's online FP8 methods (``quantization/online/fp8.py``) create the weight in
-    checkpoint dtype and register ``weight_scale`` / ``weight_scale_inv`` only inside
-    ``process_weights_after_loading``, so the pre-process pristine record misses them.
-    Their post-process layout IS the reload layout (a scalar / block-grid scale the
-    method recomputes on every refit), so recording it lets staging reuse the live
-    storage and fold the re-derived scale back without reallocating what a CUDA graph
-    captured. Entries already recorded pre-process (the weight's checkpoint layout)
-    are never overwritten.
-    """
+    """Record FP8 params that only APPEAR during post-processing (online quant creates the scales
+    there); their post-process layout IS the reload layout. Entries recorded pre-process are never
+    overwritten."""
     pristine = getattr(layer, _FP8_PRISTINE_ATTR, None)
     if pristine is None:
         return
@@ -216,16 +163,9 @@ def _layer_needs_fp8_staging(layer, pristine) -> bool:
 def _fp8_staging_data(param: torch.nn.Parameter, shape, dtype) -> torch.Tensor:
     """Checkpoint-layout tensor that ``load_weights`` can write into.
 
-    Reuses the live storage whenever the kernel transform only reshaped it, so
-    those writes land straight in the tensor the CUDA graph points at. Otherwise
-    the buffer is allocated fresh for this refit and dropped with it, which keeps
-    nothing alive across the engine's sleep.
-
-    An all-ones byte fill is NaN in every dtype staged here, so a buffer the
-    incoming stream fails to write blows up on the first forward instead of being
-    repacked into the live weights. Uninitialized memory would instead carry
-    whatever the caching allocator last held, which for a scale is most likely a
-    plausible-looking value from a previous refit.
+    Reuses the live storage when the kernel transform only reshaped it (CUDA graph pointers stay
+    valid). A fresh buffer is filled with 0xFF -- NaN in every dtype staged here -- so an unwritten
+    buffer blows up on the first forward instead of being repacked into the live weights.
     """
     if param.dtype == dtype and param.numel() == math.prod(shape):
         return param.data.reshape(shape)
@@ -237,13 +177,8 @@ def _fp8_staging_data(param: torch.nn.Parameter, shape, dtype) -> torch.Tensor:
 def stage_fp8_params_for_loading(model) -> List[torch.nn.Module]:
     """Expose checkpoint-layout buffers so ``load_weights`` can write into them.
 
-    Covers both quant methods: ``Fp8LinearMethod`` layers keyed on ``weight`` /
-    ``weight_scale*`` and ``Fp8MoEMethod`` expert modules keyed on ``w13_*`` /
-    ``w2_*``. The live parameters are set aside and reinstated by
-    ``process_fp8_weights_after_loading``, which puts the re-derived inference
-    layout back into their original storage. No storage the CUDA graph captured
-    is reallocated -- only tensor contents change -- and no forward pass runs
-    between the two calls.
+    Live parameters are set aside and reinstated by ``process_fp8_weights_after_loading``. No storage
+    the CUDA graph captured is reallocated, and no forward pass may run between the two calls.
     """
     staged_layers = []
     for layer in model.modules():
@@ -275,13 +210,9 @@ def stage_fp8_params_for_loading(model) -> List[torch.nn.Module]:
 def process_fp8_weights_after_loading(layers, model=None, loaded_params=None) -> None:
     """Re-derive the inference layout in place and reinstate the live params.
 
-    ``loaded_params`` names the parameters ``load_weights`` actually wrote. A staged
-    layer absent from it received nothing and must be restored rather than re-derived:
-    its staged view reinterprets the live packed scale bytes as the checkpoint dtype
-    (DeepSeek-V4 keeps ``weight_scale_inv`` as strided int32 while the checkpoint
-    layout is ``(12, 32) float8_e8m0fnu``), so re-deriving from unwritten staged data
-    fills the scale with 0xFF and the layer then emits NaN. ``None`` keeps the previous
-    unconditional behaviour.
+    ``loaded_params`` names what ``load_weights`` actually wrote: a staged layer absent from it must
+    be restored, not re-derived (its staged view misreads packed scale bytes and would produce NaN).
+    ``None`` keeps the previous unconditional behaviour.
     """
     layer_prefix = {}
     if loaded_params is not None and model is not None:
@@ -304,18 +235,14 @@ def process_fp8_weights_after_loading(layers, model=None, loaded_params=None) ->
         quant_method = getattr(layer, 'quant_method', None)
         process = getattr(quant_method, 'process_weights_after_loading', None)
         if process is not None:
-            # vLLM's online quant methods guard against duplicate processing with this
-            # flag; a refit IS an intentional re-process, so clear it exactly like vLLM's
-            # own layerwise reload does (model_loader/reload/layerwise.py). Without this
-            # the staged checkpoint-layout buffers would never be re-quantized.
+            # Online quant methods guard duplicate processing with this flag; a refit IS an
+            # intentional re-process, so clear it like vLLM's own layerwise reload does.
             if hasattr(layer, '_already_called_process_weights_after_loading'):
                 delattr(layer, '_already_called_process_weights_after_loading')
             process(layer)
 
-        # Anything routed through the patched ``replace_parameter`` has already
-        # been folded and dropped from ``live``; what remains was rewritten by a
-        # kernel that imported ``replace_parameter`` into its own module, out of
-        # reach of the patch. The block-scaled linear kernels all do that.
+        # What remains in ``live`` was rewritten by a kernel that imported ``replace_parameter``
+        # into its own module, out of reach of the patch; fold it back here.
         for name, param in list(live.items()):
             _fold_into_live_param(layer, name, param, getattr(layer, name))
 
@@ -327,11 +254,9 @@ def _make_process_weights_after_loading_wrapper(original_fn,
                                                 replace_param_modules=('vllm.model_executor.layers.quantization.fp8',)):
     """Wrap a quant method's post-load hook so a later refit can restore the checkpoint layout.
 
-    ``replace_param_modules`` lists every module namespace whose ``replace_parameter``
-    the hook may call: vLLM's online FP8 methods import it into their OWN module
-    (``quantization/online/fp8.py``), out of reach of a patch on the offline module
-    alone, and an unpatched call rebuilds the parameter as a plain ``Parameter`` with
-    fresh storage -- dropping both the loader metadata and the CUDA graph's pointer.
+    ``replace_param_modules`` must list every namespace whose ``replace_parameter`` the hook may
+    call (online FP8 methods import it into their own module); an unpatched call drops both the
+    loader metadata and the CUDA graph's pointer.
     """
 
     def _patched_process_weights_after_loading(self, layer) -> None:
@@ -348,12 +273,8 @@ def _make_process_weights_after_loading_wrapper(original_fn,
 
 
 def _process_weights_after_loading_for_vllm14(self, layer) -> None:
-    """Linear post-load for vLLM 0.18-0.19.
-
-    Same transformation as upstream, but without creating new
-    ``torch.nn.Parameter`` objects, which would drop the ``weight_loader``
-    attribute the refit needs.
-    """
+    """Linear post-load for older vLLM: same transformation as upstream, but without creating new
+    ``Parameter`` objects that would drop the ``weight_loader`` attribute the refit needs."""
     from torch.nn import Parameter
     from vllm.model_executor.layers.quantization.utils.fp8_utils import (
         maybe_post_process_fp8_weight_block,
@@ -386,10 +307,8 @@ def _process_weights_after_loading_for_vllm14(self, layer) -> None:
             weight_loader=layer.weight_scale_inv.weight_loader,
         ))
 
-    # vLLM v0.17 removed the `else: register_parameter("input_scale", None)` from
-    # create_weights() for dynamic activation, but apply() still accesses
-    # layer.input_scale. Since block_quant always uses dynamic activation, ensure
-    # the attribute exists.
+    # apply() still accesses layer.input_scale even though create_weights no longer registers it
+    # for dynamic activation; ensure the attribute exists.
     if not hasattr(layer, 'input_scale'):
         layer.input_scale = None
 
@@ -397,17 +316,9 @@ def _process_weights_after_loading_for_vllm14(self, layer) -> None:
 
 
 def _build_online_fp8_patchers(wrap) -> list:
-    """Patchers for vLLM's ONLINE FP8 quant methods (``quantization/online/fp8.py``).
-
-    Since vLLM 0.27 a bf16 checkpoint served under ``Fp8Config`` is quantized by
-    ``Fp8PerTensorOnline*Method`` / ``Fp8PerBlockOnline*Method`` / ``Fp8PtpcOnline*Method``
-    (see ``Fp8Config.get_quant_method``), NOT by the offline ``Fp8LinearMethod`` /
-    ``Fp8MoEMethod``. Patching only the offline classes left every online layer without
-    a pristine layout: staging found 0 layers and the refit streamed checkpoint-orientation
-    tensors into the transposed inference-layout parameters (shape assert on the first
-    fused weight, e.g. the visual tower's ``attn.qkv``). Empty on vLLM builds without the
-    online module.
-    """
+    """Patchers for vLLM's ONLINE FP8 quant methods: a bf16 checkpoint under ``Fp8Config`` may be
+    quantized by these instead of the offline classes, so they need the same pristine-layout
+    recording. Empty on vLLM builds without the online module."""
     try:
         from vllm.model_executor.layers.quantization.online import fp8 as online_fp8
     except ImportError:
@@ -442,8 +353,7 @@ def build_fp8_method_patchers(vllm_ge_020: bool) -> list:
     linear_path = 'vllm.model_executor.layers.quantization.fp8.Fp8LinearMethod.process_weights_after_loading'
     moe_path = 'vllm.model_executor.layers.quantization.fp8.Fp8MoEMethod.process_weights_after_loading'
 
-    # vLLM 0.20 refactored FP8 post-load handling and removed
-    # maybe_post_process_fp8_weight_block. Keep its native transformation logic,
+    # Newer vLLM removed maybe_post_process_fp8_weight_block: keep its native transformation logic
     # but preserve parameter subclass metadata for RL weight reloads.
     if vllm_ge_020:
         from vllm.model_executor.layers.quantization.fp8 import Fp8LinearMethod, Fp8MoEMethod

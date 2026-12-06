@@ -1,26 +1,8 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""An OpenAI-shaped door onto the rollout, for agents that drive their own loop.
+"""OpenAI-shaped endpoint in front of the rollout, for agents that drive their own loop.
 
-A coding agent that ships as its own program cannot be called turn by turn: it
-owns its loop, its tools and its context, and the only thing it will accept from
-us is a base URL. This puts one in front of the rollout that holds the episode --
-which is the whole point. Point such an agent at a model served somewhere else
-and it trains on a policy that is not the one being updated; every generation is
-off-policy by however far the two have drifted, and nothing reports it.
-
-The endpoint never samples. A request is parsed into an :class:`EndpointRequest`
-and put on the queue of the episode its API key names; the rollout's next step
-takes it, samples (token-in: only the part of the conversation it has not seen
-is encoded), records the round, and completes ``reply``. The endpoint then writes
-that reply out in its protocol's wire format. So one step of the episode is one
-request of the agent, and everything about accounting lives in the rollout.
-
-Which episode a request belongs to is decided by the API key, never by matching
-the conversation. Two episodes on the same task open with the same messages, so a
-prefix match would hand one episode's tokens to the other.
-
-Two protocols, one subclass each: :class:`ChatEndpoint` (``/v1/chat/completions``)
-and :class:`ResponsesEndpoint` (``/v1/responses``).
+The endpoint never samples: a request is queued to the episode its API key names
+(never matched by conversation) and answered by the rollout's next step.
 """
 import asyncio
 import json
@@ -59,14 +41,7 @@ class EndpointRequest:
 
 
 def _tool_calls_for_wire(parsed: List[Dict[str, Any]], turn_id: str) -> List[Dict[str, Any]]:
-    """Make parsed calls satisfy the wire contract clients validate against.
-
-    The template's parser returns ``arguments`` as a dict, which is what a jinja
-    chat template wants. The OpenAI protocol says it is a *string* of JSON, and
-    clients unconditionally ``json.loads`` it -- handing them a dict raises inside
-    the client, before the agent's own error handling can see it. An ``id`` is
-    likewise assumed present, and tool results are addressed by it.
-    """
+    """Make parsed calls satisfy the wire contract: ``arguments`` must be a JSON string (clients json.loads it) and every call needs an ``id``."""
     calls = []
     for index, call in enumerate(parsed):
         function = dict(call.get('function') or {})
@@ -100,16 +75,14 @@ def _bearer(authorization: Optional[str]) -> str:
 
 
 class PolicyEndpoint(ABC):
-    """An OpenAI-protocol server whose requests are answered by rollout steps.
+    """An OpenAI-protocol server whose requests are answered by rollout steps; one per rollout shard.
 
-    One per rollout shard, started on first use. :meth:`open` gives an episode
-    its queue under its key, :meth:`close` takes it away (failing whatever was
-    still waiting); a request under an unknown key is refused with 401.
+    :meth:`open` gives an episode its queue under its key, :meth:`close` fails
+    whatever was still waiting; a request under an unknown key is refused with 401.
 
     Args:
-        host: where to bind; defaults to this node's address, which an agent in
-            a sandbox on another machine can route back to.
-        port: 0 picks a free one, which is what lets many endpoints coexist.
+        host: where to bind; defaults to this node's address.
+        port: 0 picks a free one, which lets many endpoints coexist.
     """
 
     #: The route this protocol serves.
@@ -129,8 +102,7 @@ class PolicyEndpoint(ABC):
     def open(self, key: str) -> 'queue.Queue':
         """Start taking requests under ``key``; returns the queue they arrive on.
 
-        The episode may put its own markers on the same queue (an agent that exited, say), so that
-        one ``get`` waits for whichever comes first.
+        The episode may put its own markers on the same queue.
         """
         with self._lock:
             return self._queues.setdefault(key, queue.Queue())
@@ -163,9 +135,8 @@ class PolicyEndpoint(ABC):
     def start(self) -> str:
         """Bring the server up and return :attr:`base_url`.
 
-        The listening socket is bound here, before the server thread starts, so
-        ``port=0`` can be resolved to a real port without racing: bind, read the
-        port, then hand the already-bound socket to uvicorn.
+        The socket is bound before the server thread starts, so ``port=0`` resolves
+        to a real port without racing.
         """
         if self._server is not None:
             raise RuntimeError('the endpoint is already running')
@@ -235,9 +206,8 @@ class PolicyEndpoint(ABC):
                 return JSONResponse({'error': {'message': str(e)}}, status_code=400)
             request = EndpointRequest(messages=messages, tools=tools, params=params)
             with self._lock:
-                # Re-check under the lock: close(key) pops the queue under this same lock, and a
-                # put landing after its drain would orphan the request -- its reply would never
-                # resolve and this coroutine would hang forever.
+                # Re-check under the lock: close(key) drains under this same lock, and a put
+                # landing after its drain would orphan the request forever.
                 if self._queues.get(key) is not pending:
                     return JSONResponse(
                         {'error': {'message': f'episode {key!r} ended before this request was answered'}},
@@ -258,9 +228,8 @@ class PolicyEndpoint(ABC):
     def parse(self, payload: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], Dict[str, Any]]:
         """``(messages, tools, params)`` in chat shape, from one request body; ValueError when malformed.
 
-        ``params`` holds only the decoding knobs the request may adjust (``max_tokens``,
-        ``temperature``, ``top_p``, ``stop``) -- never ``logprobs``, whose collection is a
-        training decision an agent must not change.
+        ``params`` holds only decoding knobs (``max_tokens``, ``temperature``, ``top_p``,
+        ``stop``) -- never ``logprobs``, which an agent must not change.
         """
 
     @abstractmethod
@@ -269,12 +238,7 @@ class PolicyEndpoint(ABC):
 
     @abstractmethod
     def stream(self, body: Dict[str, Any]) -> Iterator[str]:
-        """The rendered body re-served as the protocol's event stream.
-
-        There is nothing to stream incrementally: a step returns a generation
-        whole. So the reply goes out as one complete stream of events, which is a
-        valid stream, not a partial implementation of a different protocol.
-        """
+        """The rendered body re-served as one complete event stream; a step returns a generation whole, so nothing streams incrementally."""
 
 
 def _decoding_params(payload: Dict[str, Any], max_tokens_keys: Tuple[str, ...]) -> Dict[str, Any]:
@@ -362,10 +326,8 @@ class ResponsesEndpoint(PolicyEndpoint):
     """``/v1/responses``, plain and as SSE events.
 
     Stateless: every request must carry the whole conversation in ``input``
-    (``store=false``, which is what agents like codex send), since the episode's
-    history lives in the rollout, not here. ``function_call`` items are produced;
-    ``reasoning`` items in the input (encrypted or not) are dropped; tools other
-    than ``type: function`` are not advertised to the policy.
+    (``store=false``). ``reasoning`` input items are dropped; only
+    ``type: function`` tools are advertised to the policy.
     """
 
     path = '/v1/responses'

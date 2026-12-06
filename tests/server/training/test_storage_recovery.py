@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""The lifecycle uses the same recovery semantics on real memory and Redis backends."""
 import os
 import uuid
 

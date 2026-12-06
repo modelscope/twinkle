@@ -1,25 +1,9 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Collect-only delta pipeline: the trainer's gathered flushes are RETURNED, not broadcast.
+"""Collect-only delta pipeline: gathered flushes are RETURNED (pinned to host), not broadcast.
 
-Used when the rollout side is an SGLang engine. SGLang has no external NCCL group, no ZMQ
-manifest channel and no receiver actors -- its own ``update_weights_from_tensor`` already
-serializes tensors into every TP worker process as CUDA IPC handles. So this engine keeps only
-the transport-agnostic half of :class:`DeltaSyncMixin` (per-shard diff on every trainer rank,
-sparse gather to rank 0, bucketing) and overrides the three publish hooks to collect each flush
-as the ``(named_tensors, is_last)`` item the rollout adapter consumes:
-
-* ``__delta_spec__``  -- uint8 tensor holding the JSON manifest (encoding/params/checksum)
-* ``__positions__``  -- uint8 blob of packed int32 positions (absent for dense flushes)
-* ``__values__``     -- the flush's values
-
-The manager then hands the collected stream to the sampler actor, which forwards it through
-sglang with ``load_format`` pointing at :data:`..rollout.sglang_loader.LOADER_FQN`.
-
-Collected flushes are pinned to host memory: the trainer keeps at most two GPU buckets alive
-(the bucket pipeline releases each one as soon as it is published), and a full seed -- a whole
-model's worth of flushes collected at once -- must not sit in trainer GPU memory while it waits
-for the manager to pick the stream up. Host peak during the seed is therefore one model copy,
-the same order as a full sync's offload.
+Each flush is a ``(named_tensors, is_last)`` item with ``__delta_spec__`` (uint8 JSON manifest),
+``__positions__`` (packed int32 positions, absent for dense flushes) and ``__values__``. The
+manager hands the stream to the SGLang sampler via ``sglang_loader.LOADER_FQN``.
 """
 from __future__ import annotations
 
@@ -37,11 +21,10 @@ def _spec_tensor(spec: dict, device: str) -> torch.Tensor:
 
 
 class DeltaCollectEngine(DeltaSyncMixin):
-    """Gather-to-rank-0 delta engine whose flush stream is returned to the caller.
+    """Gather-to-rank-0 delta engine whose flush stream is returned via :meth:`take_flushes`.
 
-    The trainer constructs it with the same two knobs as the wire engines
-    (``bucket_size`` / ``batch_gather``) and sets ``is_master`` afterwards, exactly as with the
-    NCCL/HCCL engines; ``send_weights`` then deposits the flush stream in :meth:`take_flushes`.
+    Construct with ``bucket_size`` / ``batch_gather`` and set ``is_master`` afterwards, exactly
+    as with the NCCL/HCCL wire engines.
     """
 
     def __init__(self, bucket_size: int = 64 << 20, rollout_dtype: torch.dtype | None = None,

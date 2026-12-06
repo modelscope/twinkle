@@ -1,30 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""The token account of one episode, separated from the policy that grows it.
-
-``MultiTurnRollout`` is two things braided together. One is policy --
-how many turns, what a malformed reply costs, when a follow-up stage is granted.
-The other is bookkeeping: which token ids the trajectory now consists of, which
-of them the policy produced, and the logprob for each of those. This file is the
-second one, and only the second one.
-
-They are split because the policy is not shared and the bookkeeping is. An agent
-that ships as its own program drives its own loop and reaches the policy over
-HTTP (see ``endpoint.py``), so none of the turn accounting above applies to it --
-but the account below applies unchanged, because it is what makes a run trainable
-at all:
-
-    the tokens trained on are the tokens the sampler returned
-
-Not text re-encoded afterwards. A tokenizer is free to encode the same string to
-different ids depending on what precedes it, so a trajectory rebuilt from its own
-transcript can differ from what was sampled -- and every logprob then belongs to
-a position that has moved. The gradient is still computed, against the wrong
-tokens, and nothing raises. That is why :meth:`record` takes a ``SampledSequence``
-and reads ``new_input_feature`` off it rather than encoding anything, and why an
-episode driven from outside appends only what extends the recorded conversation
-(:meth:`observe`) and starts a fresh account when it does not, rather than
-re-encoding to make it fit.
-"""
+"""Token account of one episode: the tokens trained on are exactly the sampler-returned ids, never re-encoded text."""
 
 from collections.abc import Sequence
 from dataclasses import replace
@@ -42,11 +17,7 @@ from twinkle_agentic.utils.token_utils import append_ids
 
 
 def last_assistant_text(messages: list[dict] | None) -> str:
-    """The newest assistant turn's text, for logging / rule-based reward.
-
-    Delegates to the shared trajectory helper; multimodal content (a list of parts) is
-    flattened to its text parts rather than read as a plain string.
-    """
+    """The newest assistant turn's text (multimodal parts flattened to text), for logging / rule-based reward."""
     return _traj_last_assistant_text({"messages": messages})
 
 
@@ -109,19 +80,11 @@ class _TrajectoryLedger:
 
 
 class TurnLedger(_TrajectoryLedger):
-    """Token ids, labels and logprobs for one episode, and nothing else.
+    """Token ids, labels and logprobs for one episode; not thread-safe (one episode steps at a time).
 
-    Not thread-safe and not meant to be: one ledger belongs to one episode, and
-    an episode takes one step at a time.
-
-    Usage is one :meth:`open`, then :meth:`record` after each generation and
-    :meth:`observe` for each thing appended that the model did not write, then
-    :meth:`merge` to read the episode out. Both appending methods answer False
-    when the append did not fit, which is the caller's cue to stop -- the ledger
-    is left holding the last state that did fit, so a trajectory that overflowed
-    is still complete up to the turn before.
-
-    ``input_feature`` is the complete current trajectory.
+    Usage: :meth:`open`, then :meth:`record` per generation and :meth:`observe` per
+    non-model append, then :meth:`merge`. Appending methods answer False when the
+    append did not fit, leaving the last fitting state intact.
     """
 
     def __init__(
@@ -129,14 +92,11 @@ class TurnLedger(_TrajectoryLedger):
     ) -> None:
         """
         Args:
-            template: encodes the opening turn and every bridge after it. One
-                template for the whole episode: two would disagree about special
-                tokens and the disagreement would land mid-trajectory.
-            label: how this episode is named in error messages. The alignment
-                failures raised here are found by reading them, so an index or
-                task id is worth passing.
-            max_tokens: the length past which the episode is over. None lets it
-                run to whatever the template's own limit is.
+            template: encodes the opening turn and every bridge after it; one
+                template for the whole episode (two would disagree on special tokens).
+            label: how this episode is named in error messages; pass an index or task id.
+            max_tokens: the length past which the episode is over; None uses the
+                template's own limit.
         """
         self.template = template
         self.label = label
@@ -170,12 +130,8 @@ class TurnLedger(_TrajectoryLedger):
     def unfit(self, params: Any) -> bool:
         """Would this turn's completion budget overrun the template's ``max_length``?
 
-        The sampler caps a TURN at its own ``max_tokens``; nothing caps the EPISODE at
-        ``max_length`` before an append runs out of room. Checked before each turn so a
-        budget that no longer fits ends the episode as truncated -- with the turns it
-        already banked -- instead of dying inside the append. A dict or object
-        ``params`` both work; one without ``max_tokens`` (an API default) is not
-        checkable and answers False.
+        Checked before each turn so an over-budget turn ends the episode truncated.
+        ``params`` without ``max_tokens`` is not checkable and answers False.
         """
         max_length = getattr(self.template, "max_length", None)
         turn_budget = params.get("max_tokens") if isinstance(params, dict) else getattr(params, "max_tokens", None)
@@ -186,15 +142,8 @@ class TurnLedger(_TrajectoryLedger):
     def capped_turn_params(self, params: Any) -> Any | None:
         """Cap the turn's completion budget to the room left under ``max_length``.
 
-        :meth:`unfit` answers whether the FULL turn budget overruns ``max_length``. When it
-        does on the FIRST turn (nothing banked yet), ending the episode there emits a
-        zero-response sample: no labels, so nothing trainable, and it breaks the driver-side
-        length statistic and the worker forward (under ray the sample's ``encoded`` is an
-        ObjectRef the driver must not dereference). Capping the budget to the remaining room
-        yields a truncated partial response instead -- the standard "``max_length`` truncates
-        the generation" semantics. Returns the capped params, or ``None`` when not even one
-        token fits (the prompt alone is at/over ``max_length``: a degenerate sample with
-        nothing trainable, which the caller ends truncated rather than forcing a generation).
+        Returns the capped params, or ``None`` when not even one token fits (the caller
+        ends the episode truncated rather than emitting a zero-response sample).
         """
         max_length = getattr(self.template, "max_length", None)
         turn_budget = params.get("max_tokens") if isinstance(params, dict) else getattr(params, "max_tokens", None)
@@ -209,14 +158,7 @@ class TurnLedger(_TrajectoryLedger):
         return replace(params, max_tokens=capped)
 
     # ------------------------------------------------------- text operations
-    #
-    # The loop needs three things that only the template knows how to do: read a
-    # tool call out of a reply's text, report markup that did not parse, and
-    # decode a generation back to text. They are delegated here so the loop talks
-    # to one mode-aware collaborator (the ledger) instead of reaching for
-    # ``self.template`` directly -- :class:`MessageLedger` answers the same three
-    # trivially, because it has no template. The implementations stay in the
-    # template; nothing is moved, this is a forwarding surface.
+    # Forwarding surface to the template's text operations; MessageLedger answers the same three without a template.
 
     def parse_tool_call(self, decoded: str) -> list[dict[str, Any]]:
         """Structured tool calls, with arguments restored from this episode's tool schemas."""
@@ -229,11 +171,7 @@ class TurnLedger(_TrajectoryLedger):
         return self.template.tool_call_errors(decoded)
 
     def decode_tokens(self, seq: SampledSequence) -> str:
-        """Text of a generation, decoded from its tokens without the special tokens.
-
-        Falls back to ``seq.decoded`` when there is no tokenizer or no tokens, so
-        the loop's ``content`` rewrite works for a reply that carries text only.
-        """
+        """Text of a generation decoded from its tokens without special tokens; falls back to ``seq.decoded`` when there is no tokenizer or no tokens."""
         tokenizer = getattr(self.template, "tokenizer", None)
         if tokenizer is None or not seq.tokens:
             return seq.decoded or ""
@@ -316,12 +254,7 @@ class TurnLedger(_TrajectoryLedger):
         self._sampling_masks = SamplingMask(token_ids=tokens, offsets=offsets)
 
     def _extend_logprobs(self, seq: SampledSequence) -> None:
-        """Append one generation's logprobs -- one per sampled token, or raise.
-
-        The check that keeps an account honest: a logprob array slipped by a
-        token trains against the wrong positions and nothing else would notice.
-        ``None`` means the run was unsampled, which is allowed.
-        """
+        """Append one generation's logprobs -- one per sampled token, or raise; ``None`` (unsampled) is allowed."""
         if seq.logprobs is None:
             return
         if len(seq.logprobs) != len(seq.tokens):
@@ -361,17 +294,11 @@ class TurnLedger(_TrajectoryLedger):
     # ---------------------------------------------------------------- closing
 
     def merge(self, trajectory: Trajectory, **fields: Any) -> Trajectory:
-        """The trajectory plus the account, with the account checked first.
+        """The trajectory plus the account, audited first; token fields land at top level (already encoded).
 
-        Token fields land at top level, which is what tells a sampler downstream
-        that this is already encoded and must not be encoded again. The TRAINING
-        VIEW comes with it: ``response_token_ids`` (the policy-produced tokens,
-        input order), ``response_positions`` (the prediction positions those
-        tokens are scored at -- ``labels[position]`` IS the token, the shifted-labels
-        contract ``validate_trajectory`` asserts), ``rollout_logps`` (one scalar per
-        response token -- the old_logps a consumer like GRPO needs), and
-        ``replay_mask`` beside a routed ``routed_experts`` -- so no caller has to
-        re-derive them from the labels.
+        Also emits the training view: ``response_token_ids``, ``response_positions``
+        (shifted-labels scoring positions), ``rollout_logps`` (one scalar per response
+        token), and ``replay_mask`` beside a routed ``routed_experts``.
         """
         self.audit()
         out = {**copy_trajectory(trajectory), **copy_trajectory(self._trajectory)}
@@ -383,10 +310,8 @@ class TurnLedger(_TrajectoryLedger):
         completion_mask = self._trajectory.get("completion_mask")
         positions = _trainable_positions(input_ids, labels, completion_mask)
         if positions and positions[0] == 0:
-            # A trainable input-order position 0 means the very first token of the
-            # input is policy-produced: there is no prompt. Its label lives nowhere
-            # under the shifted convention (``labels[-1]`` is the last position's
-            # target), so refusing beats guessing an index that scores nothing.
+            # Trainable position 0 means no prompt: its label lives nowhere under the
+            # shifted convention, so refuse instead of guessing an index that scores nothing.
             raise RuntimeError(
                 f"the first input token of {self.label} is policy-produced; an episode with no "
                 "prompt has no response position to score."
@@ -394,10 +319,8 @@ class TurnLedger(_TrajectoryLedger):
         out["response_token_ids"] = [input_ids[j] for j in positions]
         out["response_positions"] = [j - 1 for j in positions]
         if self._logprobs:
-            # An engine that returns no logprobs leaves the field ABSENT, not empty: ``rollout_logps``
-            # is response-framed, so an empty list reads as "this response has zero tokens" and
-            # ``validate_trajectory`` rejects it, while an absent field is the documented signal that
-            # this trajectory simply carries no sampling logps.
+            # No logprobs leaves the field ABSENT, not empty: an empty rollout_logps reads
+            # as a zero-token response and validate_trajectory rejects it.
             out["rollout_logps"] = sampled_token_logprobs(out["response_token_ids"], self._logprobs)
             out["rollout_topk_ids"], out["rollout_topk_logps"] = topk_head(out["response_token_ids"],
                                                                               self._logprobs)
@@ -410,24 +333,13 @@ class TurnLedger(_TrajectoryLedger):
             out["sampling_masks"] = SamplingMask(token_ids=list(self._sampling_masks.token_ids),
                                                   offsets=list(self._sampling_masks.offsets))
         out.update(fields)
-        # The response contract is asserted HERE, at the trajectory's producer: the driver's
-        # hand-out merge stays row-level work, and a bad encoding fails this episode's step
-        # instead of a training batch far downstream.
+        # Assert the response contract at the producer so a bad encoding fails this
+        # episode's step instead of a training batch far downstream.
         validate_trajectory(out)
         return out
 
     def audit(self) -> None:
-        """Raise unless there is exactly one logprob per trainable token.
-
-        The one check that catches a drifted account, and the reason it is worth
-        raising over: a trajectory whose logprobs have slipped by one position
-        trains perfectly well against the wrong tokens. Nothing downstream can
-        notice, because both arrays are the length they are supposed to be.
-
-        Skipped when nothing was sampled -- an episode that never got a reply has
-        no logprobs to align, and demanding them would turn an empty run into a
-        crash.
-        """
+        """Raise unless there is exactly one logprob per trainable token; skipped when nothing was sampled."""
         if not self._logprobs:
             return
         labels = self._trajectory.get("labels") or []
@@ -449,30 +361,12 @@ class TurnLedger(_TrajectoryLedger):
 
 
 class MessageLedger(_TrajectoryLedger):
-    """The message-level counterpart of :class:`TurnLedger`: an episode account
-    with no tokens in it.
+    """Message-level counterpart of :class:`TurnLedger` for text-only backends; never encodes.
 
-    Some backends produce text only -- a remote OpenAI-compatible teacher, say,
-    returns a finished reply and no token ids, and there is no local tokenizer to
-    encode with. Such a backend cannot feed :class:`TurnLedger`, whose
-    :meth:`record` requires ``new_input_feature.input_ids`` and whose whole reason
-    for existing is that a trajectory is trainable down to the sampled id. It can
-    still drive a multi-turn conversation, and the loop that does so is identical
-    down to the bookkeeping -- so this keeps the same call surface (``open`` /
-    ``record`` / ``observe`` / ``merge`` / ``input_feature`` / ``turns`` / ``full``
-    plus the three text operations) and accounts in messages instead of tokens.
-
-    What it deliberately does not do: it never encodes; ``merge`` emits no
-    ``input_ids`` / ``labels`` / ``logprobs``; ``audit`` is a no-op (there is no
-    logprob-to-token alignment to check); ``full`` is always False (there is no
-    token budget to hit). A trajectory it produces is a transcript, not a
-    trainable sample. Tool calls cannot be parsed from text without a template,
-    so they must arrive structurally: the backend puts them on the assistant
-    message it returns (through ``new_input_feature['messages']``), which the loop
-    already reads before falling back to text parsing.
-
-    Shares trajectory ownership and message operations with :class:`TurnLedger`;
-    token budgets and logprob accounting remain exclusive to the encoded path.
+    Same call surface, but ``merge`` emits no ``input_ids`` / ``labels`` / ``logprobs``,
+    ``audit`` is a no-op and ``full`` is always False: the output is a transcript, not a
+    trainable sample. Without a template, tool calls must arrive structurally on the
+    assistant message.
     """
 
     def __init__(
@@ -482,17 +376,11 @@ class MessageLedger(_TrajectoryLedger):
         # Taken for signature parity with TurnLedger and ignored: there are no
         # tokens to budget at the message level.
         self.max_tokens = max_tokens
-        # An optional template used ONLY for its text operations (parse_tool_call / tool_call_errors /
-        # decode_tokens), so a message-level episode that nonetheless has a local template -- the TUI's
-        # streaming tool turn -- can read tool-call markup out of a reply's text. Accounting stays at the
-        # message level either way: this never encodes, never banks token ids, and ``merge`` still emits
-        # no ``input_ids`` / ``labels`` / ``logprobs``. Without a template (a text-only remote teacher)
-        # the three text operations fall back to their structural-only behaviour.
+        # Optional template used ONLY for text operations (parse_tool_call / tool_call_errors /
+        # decode_tokens); accounting stays message-level and never encodes.
         self._template = template
-        # One live dict, handed out by ``input_feature`` and annotated in place by
-        # the loop (it withdraws tool schemas with ``['tools'] = []`` and rewrites
-        # the last message). ``messages`` is the very list the writer methods
-        # append to, so those annotations stay visible.
+        # One live dict handed out by ``input_feature`` and annotated in place by the loop;
+        # ``messages`` is the very list the writer methods append to.
         self._trajectory: dict[str, Any] = {"messages": [], "tools": []}
         self._turns = 0
 
@@ -521,12 +409,7 @@ class MessageLedger(_TrajectoryLedger):
     # ------------------------------------------------------- text operations
 
     def parse_tool_call(self, decoded: str) -> list[dict[str, Any]]:
-        """Tool calls in ``decoded``: parsed via the template when one is present, else structural-only.
-
-        A message-level episode with a local template (the TUI streaming tool turn) can read markup out
-        of the reply text; a text-only backend has no parser, so its tool calls must arrive structurally
-        on the assistant message (which the loop reads before falling back to this).
-        """
+        """Tool calls in ``decoded``: parsed via the template when present, else structural-only (empty)."""
         if self._template is not None:
             return self._template.parse_tool_call(decoded)
         return []
@@ -586,12 +469,7 @@ class MessageLedger(_TrajectoryLedger):
     # ---------------------------------------------------------------- closing
 
     def merge(self, trajectory: Trajectory, **fields: Any) -> Trajectory:
-        """The trajectory plus the transcript. No token fields, and no audit.
-
-        ``audit`` is a no-op because there is no logprob-to-token alignment to
-        check, and ``input_ids`` / ``labels`` / ``logprobs`` are absent so a
-        downstream consumer sees a transcript rather than an encoded feature.
-        """
+        """The trajectory plus the transcript; no token fields and no audit (nothing to align)."""
         out = {**copy_trajectory(trajectory), **copy_trajectory(self._trajectory)}
         out["messages"] = self.messages
         out["tools"] = self.tools

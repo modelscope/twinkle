@@ -1,6 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Checkpoint file I/O shared by the Twinkle and Tinker protocols."""
-
 from twinkle_server.checkpoint.checkpoint_manager import hold_checkpoint_for_read
 from twinkle_server.telemetry.tracing import traced_operation
 

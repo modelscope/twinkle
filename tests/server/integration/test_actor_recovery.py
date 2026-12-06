@@ -1,9 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Post-timeout liveness probe and health status bit.
-
-Binds the real ``ModelManagement`` health methods onto a minimal harness with a
-toggleable mock ``ping`` and a direct ``call_backend``. No GPU/Ray/full server.
-"""
 from __future__ import annotations
 
 import pytest

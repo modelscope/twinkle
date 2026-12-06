@@ -71,11 +71,8 @@ def permute(tokens: torch.Tensor, expert_mask: torch.Tensor):
     token_indices = torch.arange(num_tokens, device=expert_mask.device).view(1, 1, num_tokens).expand_as(expert_mask)
     sorted_indices = token_indices.masked_select(expert_mask)
 
-    # use the mapping to permute the tokens
-    # NOTE: use advanced indexing instead of index_select — index_select's
-    # backward (index_add) is broken on some torch_npu/CANN versions
-    # (aclnnIndexAdd fails for any dtype), while x[idx] backward (index_put)
-    # works. Mathematically identical.
+    # Permute via advanced indexing, not index_select: index_select's backward (index_add)
+    # is broken on some torch_npu/CANN versions; x[idx] backward (index_put) works.
     permuted_input = tokens[sorted_indices]
 
     return permuted_input, sorted_indices
@@ -166,10 +163,8 @@ def preprocess(
     )
     dist.all_gather_into_tensor(num_global_tokens_per_expert, num_local_tokens_per_expert, group=ep_group)
 
-    # The collective may run on a separate stream (e.g. HCCL on NPU) whose
-    # completion is not always ordered with the host reads (.tolist()/.item())
-    # below — observed in practice as garbage split sizes. Force a device sync
-    # before reading gathered results back on the host.
+    # The collective may run on a separate stream (e.g. HCCL on NPU) unordered with host
+    # reads; force a device sync before reading gathered results back on the host.
     torch_util.synchronize()
 
     # [ep_size, num_local_experts]
@@ -179,10 +174,8 @@ def preprocess(
     # [ep_size]
     output_splits = num_global_tokens_per_local_expert.sum(dim=1).tolist()
 
-    # [num_local_expert]
-    # NOTE: keep these copies synchronous. With non_blocking=True the CPU
-    # tensors are read (tolist()/item()) before the async D2H copy lands,
-    # producing garbage split sizes (observed on NPU).
+    # [num_local_expert] Keep these D2H copies synchronous: with non_blocking=True the host
+    # reads the CPU tensors before the copy lands, producing garbage split sizes (NPU).
     num_global_sum_tokens_per_local_expert = num_global_tokens_per_local_expert.sum(dim=0).to(torch.device('cpu'))
 
     num_global_tokens_per_local_expert = num_global_tokens_per_local_expert.view(-1, num_local_experts).to(

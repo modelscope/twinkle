@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Worker-side HCCL delta receiver: decode, pump, vLLM engine, worker extension (CPU, fakes)."""
 from __future__ import annotations
 
 import hashlib

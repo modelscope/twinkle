@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Ray composition for the sampling controller and its owned driver."""
 
 import asyncio
 import logging
@@ -55,10 +54,8 @@ def create_sampler_controller(spec, namespace, budgets, env, *, base_model):
     runtime_env["env_vars"] = {**env, **runtime_env.get("env_vars", {}), "TWINKLE_STATE_RAY_NAMESPACE": namespace}
     pool_id = sampling_pool_id(spec.route_prefix)
     name = sampler_controller_name(namespace, pool_id)
-    # Detached: a `--detach` driver exits once Serve reports RUNNING, and a named
-    # non-detached actor dies with its owner job ("all references removed including
-    # lineage ref count") -- the router's get_actor handle cannot keep it alive.
-    # The controller must outlive the driver until `stop_sampler_controller` kills it.
+    # Detached so the controller outlives a --detach driver job: a named non-detached
+    # actor dies with its owner, and get_actor handles cannot keep it alive.
     controller = (
         create_controller_actor()
         .options(name=name, namespace=namespace, lifetime="detached", runtime_env=runtime_env)
@@ -68,12 +65,11 @@ def create_sampler_controller(spec, namespace, budgets, env, *, base_model):
 
 
 def stop_sampler_controller(namespace, route_prefix, *, timeout_s=60):
-    """Stop the pool controller named for ``route_prefix`` (``--stop`` on a detached deploy).
+    """Stop the pool controller for ``route_prefix`` and kill it by name.
 
-    ``serve.delete`` only removes the router application. The detached controller owns
-    the sampling instances, engine deployments and placement groups -- its ``shutdown``
-    releases them, then the actor itself is killed by name. Returns whether a controller
-    was found; the resources default ``shutdown_timeout_s`` bounds the wait.
+    ``serve.delete`` only removes the router; the detached controller's ``shutdown``
+    releases instances, deployments and placement groups. Returns whether a controller
+    was found; ``timeout_s`` bounds the shutdown wait.
     """
     import ray
 

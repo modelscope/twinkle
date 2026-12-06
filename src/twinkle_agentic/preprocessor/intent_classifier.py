@@ -186,12 +186,9 @@ def _pair_assistant(messages: List[Dict[str, Any]], idx: int, role: str) -> Opti
 
 
 class IntentDetector:
-    """Base class. Each subclass sets ``intent`` and implements ``__call__``.
+    """Base class; subclasses set ``intent`` and implement ``__call__(messages)`` returning matched assistant indices.
 
-    ``__call__(messages)`` returns a list of assistant indices (key rounds) that
-    match this intent within the given trajectory. An empty list means no match.
-    Set ``definitive = True`` so the pipeline short-circuits on this detector
-    (used for hard signals such as tool calls).
+    Set ``definitive = True`` to short-circuit the pipeline on this detector.
     """
 
     intent: str = ''
@@ -205,12 +202,8 @@ class _RegexDetector(IntentDetector):
     """Common scaffolding: scan messages, run ``_match`` on each text, pair to assistant."""
 
     role_filter: Optional[str] = None
-    # Whether ``<think>`` reasoning blocks are stripped before matching an
-    # assistant message. Content-signature detectors (code / math / logic) set
-    # this so scratch-pad markdown fences or LaTeX inside the model's private
-    # reasoning don't misclassify the task (e.g. a copywriting answer whose
-    # <think> happens to contain a ``` fence being tagged as ``code``). User
-    # messages are never stripped — a code/latex request there is a real signal.
+    # Strip <think> blocks before matching assistant text so private reasoning doesn't
+    # misclassify the task; user messages are never stripped (a request there is a real signal).
     strip_think_in_assistant: bool = False
 
     def _match(self, text: str) -> bool:
@@ -350,25 +343,15 @@ class UserDissatisfactionDetector(_RegexDetector):
 
 
 class IntentClassifier(Preprocessor):
-    """Annotate each trajectory with its primary intent.
+    """Annotate each trajectory with its primary intent (pure heuristic, no LLM).
 
-    Pure-heuristic, no LLM. Each intent is a pluggable :class:`IntentDetector`;
-    pass ``detectors=[...]`` to extend or override.
-
-    This is an *annotator*: by default it never drops rows
-    (``drop_no_key_rounds=False``), and rows with no detected round are simply
-    tagged ``INTENT_OTHER``. Set ``drop_no_key_rounds=True`` to also filter.
-
-    Annotates per row::
-
-        row['intent']                            # primary intent string
-        row['user_data'] += [('intents', dict[str, str])] # per-round intent
+    By default never drops rows (``drop_no_key_rounds=False``); unmatched rows get
+    ``INTENT_OTHER``. Sets ``row['intent']`` and appends per-round intents to
+    ``row['user_data']``. Pass ``detectors=[...]`` to extend or override.
     """
 
-    # Default to detectors with a live downstream consumer. The heavier
-    # heuristics (ComplexLogic / Reasoning / UserDissatisfaction) are kept as
-    # importable classes but dropped from the default set — their outputs had no
-    # active consumer. Pass ``detectors=[...]`` to re-enable them.
+    # Heavier detectors (ComplexLogic / Reasoning / UserDissatisfaction) stay importable
+    # but are off by default; pass ``detectors=[...]`` to enable them.
     DEFAULT_DETECTORS: List[IntentDetector] = [
         ToolCallDetector(),
         CodeDetector(),

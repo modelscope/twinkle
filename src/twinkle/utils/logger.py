@@ -44,8 +44,6 @@ def _is_local_master():
 
 init_loggers = {}
 
-# old format
-# formatter = logging.Formatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s')
 logger_format = logging.Formatter("[%(asctime)s][%(levelname)s:%(name)s] %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
 
 info_set = set()
@@ -103,9 +101,8 @@ def warning_if(self, msg, cond, *args, **kwargs):
 
 
 def info_once(self, msg, *args, **kwargs):
-    # ``args`` are the printf-style substitutions for ``msg``; dropping them here (as an earlier
-    # version did by calling ``self.info(msg)``) left the raw ``%s`` in the output. The hash id
-    # stays the unformatted template so every call site logs exactly once regardless of its args.
+    # Forward printf-style ``args`` to info; the hash id stays the unformatted template so each
+    # call site logs exactly once regardless of its args.
     hash_id = kwargs.get("hash_id") or msg
     if hash_id in info_set:
         return
@@ -145,13 +142,8 @@ def get_logger(
         add_file_handler_if_needed(logger, log_file, file_mode, log_level)
         return logger
 
-    # handle duplicate logs to the console
-    # Starting in 1.8.0, PyTorch DDP attaches a StreamHandler <stderr> (NOTSET)
-    # to the root logger. As logger.propagate is True by default, this root
-    # level handler causes logging messages from rank>0 processes to
-    # unexpectedly show up on the console, creating much unwanted clutter.
-    # To fix this issue, we set the root logger's StreamHandler, if any, to log
-    # at the ERROR level.
+    # PyTorch DDP attaches a StreamHandler to the root logger; raise it to ERROR so propagated
+    # rank>0 messages do not duplicate on the console.
     for handler in logger.root.handlers:
         if type(handler) is logging.StreamHandler:
             handler.setLevel(logging.ERROR)

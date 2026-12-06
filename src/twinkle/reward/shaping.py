@@ -1,17 +1,14 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Reward shaping: subtract a baseline and a KL penalty, per row or per response token."""
 from typing import Any, List, Literal, Optional, Sequence, Union
 
 
 class RewardShape:
     """``r' = r - baseline - beta * KL``, per row (``'outcome'``) or per response token (``'token'``).
 
-    ``rewards`` holds one scalar per row and ``baseline`` is a scalar or one value per row. ``kl`` is
-    a lane from :class:`twinkle.utils.KLEstimator`: one sequence value per row for ``'outcome'``,
-    per-token rows for ``'token'``. ``'outcome'`` returns one shaped scalar per row; ``'token'``
-    returns ``-beta * kl_t`` on every response token with ``r - baseline`` added on the row's last
-    token -- the terminal-reward form a token-level estimator such as GAE consumes. An absent
-    ``kl`` / ``baseline`` is an absent term.
+    ``rewards``: one scalar per row; ``baseline``: scalar or per-row; ``kl``: a KLEstimator lane
+    (one value per row for 'outcome', per-token rows for 'token'). 'token' returns ``-beta * kl_t``
+    per response token with ``r - baseline`` on the row's last token (terminal-reward form for GAE).
+    An absent ``kl`` / ``baseline`` is an absent term.
     """
 
     def __call__(self,

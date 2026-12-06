@@ -1,7 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 
-"""Atomic observations carry units and stay independent of recipe policy."""
-
 from types import SimpleNamespace
 
 import torch

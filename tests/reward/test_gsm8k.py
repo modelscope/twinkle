@@ -1,6 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 
-# GSM8K-family reward tests (plan T1-01..T1-13, T1-14..T1-15).
 import pytest
 
 from twinkle.reward.gsm8k import (GSM8KAccuracyBrevityReward, GSM8KAccuracyReward, GSM8KBrevityReward,
@@ -12,7 +11,7 @@ def _traj(content, gt):
 
 
 class TestExtractLastBoxed:
-    """T1-01/T1-02: nested-brace depth counting and the unbalanced guard."""
+    """Nested-brace depth counting and the unbalanced guard."""
 
     def test_nested_braces_extracted_intact(self):
         # Depth counting must return the FULL inner span, not stop at the first '}'.
@@ -29,7 +28,7 @@ class TestExtractLastBoxed:
 
 
 class TestGSM8KExtractAnswer:
-    """T1-03/T1-04/T1-05: precedence, the 500-char tail window, and the #### regex classes."""
+    """Precedence, the 500-char tail window, and the #### regex classes."""
 
     def test_boxed_preferred_over_hash(self):
         assert GSM8KAccuracyReward.extract_answer('#### 41 and \\boxed{99}') == '99'
@@ -47,7 +46,7 @@ class TestGSM8KExtractAnswer:
 
 
 class TestGSM8KAccuracyReward:
-    """T1-06/T1-07/T1-08: numeric tolerance, string fallback, empty inputs."""
+    """Numeric tolerance, string fallback, empty inputs."""
 
     def test_numeric_tolerance(self):
         reward = GSM8KAccuracyReward()
@@ -67,7 +66,7 @@ class TestGSM8KAccuracyReward:
 
 
 class TestGSM8KBrevityReward:
-    """T1-09/T1-10: the answer gate and the linear decay, hand-computed."""
+    """The answer gate and the linear decay, hand-computed."""
 
     def test_no_answer_zero(self):
         assert GSM8KBrevityReward()([_traj('pure reasoning, no answer', '42')]) == [0.0]
@@ -85,7 +84,7 @@ class TestGSM8KBrevityReward:
 
 
 class TestGSM8KAccuracyBrevityReward:
-    """T1-11/T1-12: weighted composition and the metric payload keys."""
+    """Weighted composition and the metric payload keys."""
 
     def test_weighted_composition_hand_computed(self):
         reward = GSM8KAccuracyBrevityReward(accuracy_weight=2.0, brevity_weight=0.5)
@@ -103,7 +102,7 @@ class TestGSM8KAccuracyBrevityReward:
 
 
 class TestGSM8KFormatReward:
-    """T1-13: format presence for either anchor."""
+    """Format presence for either anchor."""
 
     def test_either_anchor_scores_one(self):
         reward = GSM8KFormatReward()
@@ -113,7 +112,7 @@ class TestGSM8KFormatReward:
 
 
 class TestMathVerifyAccuracyReward:
-    """T1-14/T1-15: symbolic equivalence and the never-raises guarantee."""
+    """Symbolic equivalence and the never-raises guarantee."""
 
     def test_symbolic_equivalence(self):
         pytest.importorskip('math_verify')

@@ -1,13 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Archived pipelineTQ surface. Collected by nothing: see ``collect_ignore_glob`` in tests/conftest.py.
-
-``PartialRolloutMixin`` lived in ``twinkle/sampler/partial_rollout.py`` until the streaming RL rewrite
-(75e969ab) removed it along with the pipeline that used it, and ``f1d396a5`` restored that pipeline
-verbatim under ``async_rl/pipelineTQ/`` as a code archive -- unreferenced and without an
-``__init__.py``, so the package never imports it. This test is kept beside the archived code it
-exercised rather than deleted, because the archive is the reference for what the retry/resume/merge
-loop did; it cannot be imported, which is exactly why it lives under an ignored glob.
-"""
+"""Archived pipelineTQ test; not collected (see ``collect_ignore_glob`` in tests/conftest.py)."""
 import asyncio
 
 from twinkle.data_format import SampledSequence, SampleResponse, SamplingParams

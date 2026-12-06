@@ -1,6 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 
-# perf package tests (plan T4-01..T4-13): CounterRegistry, stats helpers, TimeRecorder gates.
 import dataclasses
 import threading
 
@@ -13,7 +12,7 @@ from twinkle.perf.stats import describe_shape, iter_tensors, primary_tensor, ten
 
 
 class TestCounterRegistry:
-    """T4-01..T4-05: accumulate, defaults, snapshot isolation, exception timing, concurrency."""
+    """Accumulate, defaults, snapshot isolation, exception timing, concurrency."""
 
     def test_add_accumulates(self):
         counters = CounterRegistry()
@@ -59,7 +58,7 @@ class TestCounterRegistry:
 
 
 class TestStatsHelpers:
-    """T4-06..T4-12: tensor walking, empty-tensor guards, dtype stability, shape strings."""
+    """Tensor walking, empty-tensor guards, dtype stability, shape strings."""
 
     def test_iter_tensors_walks_nested_containers(self):
         @dataclasses.dataclass
@@ -106,7 +105,7 @@ class TestStatsHelpers:
 
 
 class TestTimeRecorder:
-    """T4-13: span aggregation and the enable/disable gate."""
+    """Span aggregation and the enable/disable gate."""
 
     def test_span_records_and_summary_lists_it(self):
         recorder = TimeRecorder(enabled=True)

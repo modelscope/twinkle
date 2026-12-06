@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Real two-process CPU regression for resident Multi-LoRA slot switching."""
 from datetime import timedelta
 from types import SimpleNamespace
 

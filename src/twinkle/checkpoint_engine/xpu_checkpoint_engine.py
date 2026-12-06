@@ -1,17 +1,8 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 """XCCL-based checkpoint engine for Kunlunxin XPU.
 
-Weight payloads travel over a standalone ``twinkle.comm`` 'xccl' communicator (a
-``ProcessGroupXCCL`` on its own rendezvous store, outside any default process group) and
-bucket metadata over a reliable ZMQ REQ/REP control channel.
-
-Independent of :class:`NCCLCheckpointEngine` on purpose. A directly built
-``ProcessGroupNCCL`` deadlocks on XPU when two ranks share a local device index (every
-single-card Ray worker reports local index 0), so XPU needs its own group construction; and
-subclassing the GPU engine would mean every XPU need shows up as a seam inside the GPU path.
-Same shape as the Ascend engine instead: one platform, one engine, no cross-platform
-inheritance. The REQ/REP control channel also means there is no publisher/subscriber
-slow-joiner race to vote on, so ``broadcast`` is the only collective this engine needs.
+Kept independent of the NCCL engine: a directly built ``ProcessGroupNCCL`` deadlocks on XPU when
+two ranks share a local device index. REQ/REP control channel; broadcast is the only collective.
 """
 
 from __future__ import annotations
@@ -77,9 +68,8 @@ class XCCLCheckpointEngine(CheckpointEngine):
             # torch_xmlir symbol-rewrites torch.cuda onto XPU, so the cards are 'cuda:N'.
             self.device = torch.cuda.current_device()
         except Exception:
-            # No XPU visible (e.g. device-neutral construction): keep a placeholder so
-            # __init__ succeeds. It is never silently USED -- prepare() allocates on
-            # _buffer_device and the communicator binds to it, both of which fail loudly.
+            # No XPU visible: placeholder so __init__ succeeds; prepare() and the communicator
+            # bind to _buffer_device and fail loudly without a device.
             self.device = 0
 
         self.is_master = False
@@ -110,11 +100,7 @@ class XCCLCheckpointEngine(CheckpointEngine):
         return socket
 
     def _recv_pyobj(self, where: str) -> Any:
-        """Receive a pickled object after verifying its HMAC signature.
-
-        The raw bytes are received first and the HMAC checked *before* ``pickle.loads``
-        runs, so a crafted pickle from an untrusted peer never reaches the deserializer.
-        """
+        """Receive a pickled object; the HMAC is verified before ``pickle.loads`` runs."""
         assert self.socket is not None
         return recv_auth_pyobj(self.socket, self.auth_key, where=where, timeout_s=self.meta_timeout_s)
 
@@ -275,9 +261,8 @@ class XCCLCheckpointEngine(CheckpointEngine):
             self._connect_zmq_client(master_metadata)
 
         try:
-            # Readiness point: every rank has joined before the first bucket handshake. The
-            # xccl backend answers this through the rendezvous store, so it is valid here even
-            # though the group has not run a device collective yet.
+            # Readiness point: every rank has joined before the first bucket handshake; the xccl
+            # backend answers the barrier through the rendezvous store, valid before any collective.
             self._comm.barrier()
         except BaseException:
             # A half-initialized group must not be picked up by the next init_process_group
@@ -344,11 +329,7 @@ class XCCLCheckpointEngine(CheckpointEngine):
         return metadata
 
     def _broadcast_bucket(self, buf: torch.Tensor) -> None:
-        """Broadcast one bucket from group rank 0, then wait for the device to drain it.
-
-        The caller refills (sender) or reads (receiver) the buffer right after, so the host
-        must wait, not just the stream.
-        """
+        """Broadcast one bucket from group rank 0; the host waits so the caller can reuse the buffer."""
         self._comm.broadcast(buf, src=0)
         self._comm.synchronize()
 

@@ -1,7 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 
-"""Numerical coverage of the loss families used by backend-owned fixed micro-batches."""
-
 from types import SimpleNamespace
 
 import pytest
@@ -156,7 +154,7 @@ def test_native_megatron_mean_losses_keep_existing_micro_batch_reduction(
             return inputs
 
         def unpack_packed_sequences(self, inputs, outputs=None, task='causal_lm'):
-            # ec901187: the megatron forward seam now forwards task= to the unpack hook.
+            # The megatron forward seam forwards task= to the unpack hook.
             return inputs, outputs
 
     class Chunk(torch.nn.Module):

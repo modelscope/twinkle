@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Stateless metrics specific to async RL policy and advantage semantics."""
 
 from __future__ import annotations
 

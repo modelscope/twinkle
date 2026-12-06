@@ -7,9 +7,8 @@ from .trajectory import Trajectory
 
 StopReason = Literal["length", "stop", "abort", "error"]
 
-#: Generation budget applied when ``max_tokens`` is left unset. The engines' own defaults for the
-#: unset case disagree -- vLLM caps an unspecified request at 16 tokens -- so the unset case is
-#: normalised here once, instead of each backend inheriting its engine's surprise.
+#: Generation budget when ``max_tokens`` is unset; the engines' own defaults disagree (vLLM caps
+#: an unspecified request at 16 tokens), so the unset case is normalised here once.
 DEFAULT_MAX_TOKENS = 2048
 
 
@@ -18,11 +17,8 @@ class SamplingParams:
     max_tokens: int | None = None
     seed: int | None = None
     stop: str | Sequence[str] | Sequence[int] | None = None
-    # Whether what ``stop`` matched stays in the output. vLLM drops it by
-    # default -- both the string form and the token-id form, since v1's
-    # detokenizer excludes the final token whenever a stop terminated the
-    # request -- which is wrong for a stop that is part of the syntax being
-    # generated. Stopping a tool-using agent at '</tool_call>' so it reads one
+    # Whether what ``stop`` matched stays in the output; vLLM drops it by default, which breaks
+    # stops that are part of the generated syntax (e.g. an agent stopping at '</tool_call>').</tool_call>' so it reads one
     # observation before deciding the next call is exactly that case: without
     # this, every turn the policy is trained on ends on an unclosed
     # '<tool_call>' block.
@@ -95,10 +91,8 @@ class SamplingParams:
         if self.seed is not None:
             kwargs["seed"] = self.seed
 
-        # Always carried, including -1 ("disabled"): omitting it would let the engine's
-        # default sampling params -- which vLLM may seed from the model's
-        # generation_config.json (e.g. gemma's top_k=50) -- silently keep filtering even
-        # though the request asked for no top-k cut. An explicit caller override wins.
+        # Always carried, including -1 ("disabled"): omitting it would let engine defaults
+        # (possibly seeded from generation_config.json) keep filtering; a caller override wins.
         kwargs.setdefault("top_k", self.top_k)
 
         if self.repetition_penalty != 1.0:
@@ -184,10 +178,8 @@ class SamplingParams:
         if self.seed is not None:
             torch.manual_seed(self.seed)
 
-        # HF spells "disabled" as 0. Carry it explicitly: omitting top_k would let
-        # model.generation_config's own top_k (loaded from the checkpoint's
-        # generation_config.json, e.g. gemma's 50) keep filtering a request that asked
-        # for no top-k cut.
+        # HF spells "disabled" as 0; carry it explicitly so generation_config's own top_k
+        # cannot keep filtering a request that asked for no top-k cut.
         gen_kwargs["top_k"] = self.top_k if self.top_k > 0 else 0
 
         if self.repetition_penalty != 1.0:
@@ -211,12 +203,9 @@ class SamplingParams:
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "SamplingParams":
-        """Create SamplingParams from a dict.
+        """Create SamplingParams from a dict; keys that are not fields are ignored.
 
-        The caller's dict is never mutated: the max_new_tokens -> max_tokens rename
-        happens on a copy, so a config dict reused across requests (or shared with
-        other consumers that still read max_new_tokens) keeps its original keys.
-        Keys that are not fields are ignored.
+        The caller's dict is never mutated: the max_new_tokens -> max_tokens rename happens on a copy.
         """
         d = dict(d)
         if "max_new_tokens" in d and "max_tokens" not in d:
@@ -244,8 +233,7 @@ class SampledSequence:
     tokens: list[int]
     logprobs: list[list[tuple[int, float]]] | None = None
     #: Decoded text pieces aligned entry-for-entry with ``logprobs`` (sampled token first, then
-    #: the top-k alternatives). The OpenAI gateway needs them for ``choices[i].logprobs.content``
-    #: and has no tokenizer of its own; backends that cannot detokenize leave this ``None``.
+    #: the top-k alternatives); backends that cannot detokenize leave this ``None``.
     logprob_tokens: list[list[str]] | None = None
     decoded: str = None
     new_input_feature: Trajectory | None = None
@@ -263,15 +251,8 @@ class SampleResponse:
     topk_prompt_logprobs: list[list[tuple[int, float]] | None] | None = None
 
 
-#: The pooling heads a backend can serve, in vLLM's vocabulary -- and deliberately only the two vLLM's
-#: engine accepts for a whole-sequence forward. ``embed`` returns a sentence vector, ``classify`` the
-#: per-class logits/probs. A cross-encoder relevance *score* is NOT a separate task: vLLM serves it as
-#: ``classify`` on a scoring model (its own score/rerank API builds ``PoolingParams(task='classify')``),
-#: and it is flagged with :attr:`PoolingParams.is_cross_encoder` for the backend (sglang) that routes on
-#: the flag rather than inferring it from the model. dev maps its ``task_type`` onto these
-#: (embedding->embed, seq_cls/reranker->classify). A *generative* reranker is not a pooling task at all
-#: -- it is a decoder-only causal LM scored by the yes/no logprob difference of its first generated
-#: token, so it runs on the generation path, never through ``encode``.
+#: Pooling heads in vLLM's vocabulary; a cross-encoder relevance score is served as ``classify``
+#: (flagged via is_cross_encoder), while a generative reranker runs on the generation path.
 PoolingTask = Literal["embed", "classify", "decision"]
 
 #: The decision (System-1 scoring) checkpoint families a serving engine scores natively.
@@ -281,13 +262,8 @@ DECISION_FAMILIES = ("kev", "clef")
 def pooling_to_list(raw: Any, normalize: bool = False) -> list[float]:
     """Coerce a backend's pooled output to a flat ``List[float]``.
 
-    The three pooling backends disagree on the container: vLLM hands back a torch tensor under
-    ``outputs.data``, sglang a python list / numpy array under ``embedding``, and a scalar score arrives
-    as a bare number rather than a one-element list. Everything downstream (Ray's result boundary, jsonl
-    output) wants plain floats, so the lot is flattened here once instead of at each call site.
-
-    ``normalize`` L2-normalises the vector, which is what an embedding model served for retrieval needs
-    and what the backends do not all do by default.
+    Backends disagree on the container (tensor, list/array, bare scalar); everything downstream
+    wants plain floats. ``normalize`` L2-normalises the vector, as retrieval embeddings need.
     """
     values = raw
     if hasattr(values, "detach"):
@@ -321,20 +297,12 @@ def pooling_to_list(raw: Any, normalize: bool = False) -> list[float]:
 class PoolingParams:
     """Parameters for a pooling (non-generative) forward -- the counterpart of :class:`SamplingParams`.
 
-    Where ``SamplingParams`` says how to decode tokens, this says which pooled head to run and how to
-    post-process it. ``task`` uses vLLM's pooling vocabulary directly so the mapping to a backend is a
-    pass-through rather than a second translation table.
-
-    ``use_activation`` applies the head's activation (sigmoid on a cross-encoder score, softmax on
-    class logits); the backends spell it differently (vLLM ``use_activation``/older ``activation``), so
-    :meth:`to_vllm` picks whichever the installed version takes. ``is_cross_encoder`` marks the request
-    as a (query, document) relevance score rather than a plain classify; vLLM infers this from the
-    scoring model so the flag is a no-op there, but sglang routes on it explicitly (it wants the raw
-    text pair, not token ids). ``dimensions`` truncates an embedding (Matryoshka-style); ``normalize``
-    L2-normalises the returned vector. ``decision`` is a System-1 scoring forward: the options of each
-    record are scored by the model's decision head and the response carries one logit per option.
-    Only SGLang serves it, and only for the checkpoint families ``decision_family`` names (``kev`` /
-    ``clef``); the layout the engine reads is built from the template's ``decision_meta``.
+    ``task`` uses vLLM's pooling vocabulary directly. ``use_activation`` applies the head's
+    activation (sigmoid on a cross-encoder score, softmax on class logits). ``is_cross_encoder``
+    marks a (query, document) relevance score; sglang routes on it explicitly, vLLM infers it
+    from the model. ``dimensions`` truncates an embedding (Matryoshka-style); ``normalize``
+    L2-normalises the vector. ``decision`` is a System-1 scoring forward (one logit per option),
+    served only by SGLang for the ``decision_family`` checkpoint families (``kev`` / ``clef``).
     """
 
     task: PoolingTask = "embed"
@@ -395,11 +363,10 @@ class PoolingParams:
 class PoolingResponse:
     """Response from a pooling (encode) request.
 
-    ``data`` is a flat list of floats whose meaning follows ``task``: an embedding vector for ``embed``,
-    or the per-class logits/probs for ``classify`` (a cross-encoder relevance score is the single value
-    a ``classify`` scoring model returns), or one logit per option of the record for ``decision``. Plain
-    python so it crosses Ray's result boundary and
-    serialises to jsonl without further conversion.
+    ``data`` is a flat list of floats whose meaning follows ``task``: an embedding vector for
+    ``embed``, per-class logits/probs for ``classify`` (a cross-encoder score is the single value),
+    or one logit per option for ``decision``. Plain python so it crosses Ray's result boundary
+    and serialises to jsonl without further conversion.
     """
 
     data: list[float]

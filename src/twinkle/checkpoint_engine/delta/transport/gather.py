@@ -1,6 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Sparse gather of per-rank deltas to rank 0, based on verl."""
-
 from __future__ import annotations
 
 import torch
@@ -16,12 +14,9 @@ def gather_slot_entries_to_rank0(
 ) -> list | None:
     """Variable-length sparse gather, batched: one collective round for K parameters.
 
-    Each rank passes its K per-parameter deltas concatenated (``idx_concat``,
-    ``val_concat``) plus the per-parameter length vector ``counts`` ([K] int64).
-    One all_gather exchanges the K x world count matrix; two padded gathers move
-    the blobs. Rank 0 slices per (rank, param) and returns K ``(idx, val)`` pairs
-    (None elsewhere) -- bit-identical to K individual gathers, ~K x fewer
-    collectives and host syncs.
+    Each rank passes its K per-parameter deltas concatenated (``idx_concat``, ``val_concat``)
+    plus the per-parameter length vector ``counts`` ([K] int64). Rank 0 slices per (rank, param)
+    and returns K ``(idx, val)`` pairs (None elsewhere).
     """
     rank = dist.get_rank(group)
     world = dist.get_world_size(group)
@@ -34,9 +29,8 @@ def gather_slot_entries_to_rank0(
     counts_cpu = torch.stack(counts_all).cpu().tolist()  # one D2H sync instead of `world`
 
     if max_round_bytes is not None and k > 1:
-        # Deterministic sub-rounds: every rank sees the same counts matrix, so all
-        # ranks derive the SAME slot partition (no per-rank trigger asymmetry) and
-        # each padded round's largest blob stays within the byte budget.
+        # Deterministic sub-rounds: every rank derives the SAME slot partition from the counts
+        # matrix, and each padded round's largest blob stays within the byte budget.
         per_elem = idx_concat.element_size() + val_concat.element_size()
         budget = max(int(max_round_bytes) // per_elem, 1)  # elements per rank per round
         cuts = [0]

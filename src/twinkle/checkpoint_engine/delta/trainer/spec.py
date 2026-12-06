@@ -1,6 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Shard placement metadata"""
-
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -26,13 +24,8 @@ class ShardSpec:
     # Distribution: torch DeviceMesh + per-mesh-dim Placement. None = unsharded.
     mesh: Optional[DeviceMesh] = None
     placements: Optional[tuple] = None
-    # Explicit placement override for trainers whose sharding is not fully captured
-    # by DTensor placements (e.g. veomni's manual expert-dim split): ``place`` is an
-    # int flat offset or a BlockPlacement in a *virtual* full tensor, and
-    # ``gather_group`` is the ProcessGroup covering every rank that holds a block
-    # (pass a real group object -- the engine treats ``None`` as "unsharded").
-    # ``contributes=False`` marks a rank whose block is a replica owned by a
-    # peer (e.g. HSDP replicate dims): it keeps lockstep with an empty delta.
+    # Explicit override for sharding DTensor placements cannot capture: ``place`` is a flat offset
+    # or BlockPlacement, ``gather_group`` a real group (None = unsharded); contributes=False = replica.
     place: Optional[int | BlockPlacement] = None
     gather_group: Optional[ProcessGroup] = None
     contributes: bool = True
@@ -62,10 +55,7 @@ def _row_major_strides(shape: tuple | list) -> tuple:
 class BlockPlacement:
     """This rank's local shard is one hyper-rectangular block of the full tensor:
     ``full[o0:o0+l0, o1:o1+l1, ...]`` with ``local_shape=(l0, l1, ...)`` and
-    ``global_offset=(o0, o1, ...)``. Produced by :func:`derive_dtensor_placement` for every
-    sharded geometry, including the dim-0 cut (FSDP2 ``Shard(0)``): that block is
-    flat-contiguous, and :func:`translate_flat_indices` detects it via
-    ``is_flat_contiguous`` and keeps the single-add fast path."""
+    ``global_offset=(o0, o1, ...)``."""
 
     local_shape: tuple
     global_offset: tuple
@@ -81,11 +71,8 @@ class BlockPlacement:
 
     @property
     def is_flat_contiguous(self) -> bool:
-        """True when the block is one contiguous flat range (only dim 0 is cut).
-
-        Then every trailing dim is whole, so the trailing offsets are all zero
-        and the block occupies flat positions ``[flat_offset, flat_offset+numel)``.
-        """
+        """True when the block is one contiguous flat range (only dim 0 is cut): flat positions
+        ``[flat_offset, flat_offset+numel)``."""
         return all(int(lo) == int(fu) for lo, fu in zip(self.local_shape[1:], self.full_shape[1:], strict=False))
 
     @property
@@ -122,13 +109,9 @@ def _assert_even_strided(spec: ShardSpec, placements: tuple) -> None:
 def translate_flat_indices(lidx: torch.Tensor, place: int | BlockPlacement) -> torch.Tensor:
     """Map shard-local flat positions to full-tensor flat positions.
 
-    ``place`` is what the caller's dispatch produced (``spec.place`` or
-    :func:`derive_dtensor_placement`): an ``int`` for the
-    identity cases (unsharded / replicated / explicit exporter overrides, translate
-    = add), or a :class:`BlockPlacement`. A flat-contiguous block (only dim 0 cut,
-    e.g. FSDP2 ``Shard(0)``) keeps the single-add fast path; any other block does a
-    mixed-radix decompose by the local shape, adds the per-dim offset, and recomposes
-    with the full-tensor strides -- a few divmods on the nnz tensor, no collectives.
+    ``place`` is an ``int`` (identity cases, translate = add) or a :class:`BlockPlacement`;
+    a flat-contiguous block keeps the single-add fast path, others do a mixed-radix
+    decompose/recompose with no collectives.
     """
     if isinstance(place, int):
         return lidx + place if place else lidx
@@ -145,30 +128,12 @@ def translate_flat_indices(lidx: torch.Tensor, place: int | BlockPlacement) -> t
 
 
 def derive_dtensor_placement(spec: ShardSpec) -> tuple[int | BlockPlacement, bool, Optional[ProcessGroup]]:
-    """Derive ``(place, contributes, gather_group)`` for THIS rank from a spec
-    whose distribution is fully declared by ``mesh`` + ``placements`` (or is
-    unsharded). Specs carrying an explicit exporter override (``spec.place``)
-    never reach this function -- the caller dispatches on ``spec.place`` and
-    reads the exporter's own ``(place, contributes, gather_group)`` triple
-    verbatim, because a hybrid geometry (e.g. veomni's manual ep split) is not
-    derivable from the DTensor facts alone.
+    """Derive ``(place, contributes, gather_group)`` for THIS rank from ``mesh`` + ``placements``.
 
-    ``place`` feeds :func:`translate_flat_indices`:
-
-    * unsharded (``mesh is None``) or fully replicated: ``0``; no group (the local
-      tensor is already the full parameter).
-    * any sharded geometry: a :class:`BlockPlacement` computed from
-      ``compute_local_shape_and_global_offset`` (pure math, no collective). For a
-      single Shard dim, only ranks at coordinate 0 of every Replicate dim
-      contribute and the gather group is the Shard dim's subgroup; the FSDP2
-      default ``Shard(0)`` yields a flat-contiguous block, which keeps the add
-      fast path in :func:`translate_flat_indices`. With several Shard dims (e.g.
-      automodel's EP x FSDP ``(Shard(0), Shard(1))`` expert mesh) every rank holds
-      a distinct block and the gather group spans every Shard dim at once; a
-      Replicate dim beside them is held fixed rather than spanned.
-
-    ``_StridedShard`` is a block too: it permutes which block a rank gets, and
-    ``compute_local_shape_and_global_offset`` returns the permuted offset.
+    Specs with an explicit ``spec.place`` never reach this function (the caller dispatches on
+    the exporter's own triple). Unsharded or fully replicated: ``0``, no group. Sharded: a
+    :class:`BlockPlacement`; only coordinate-0 ranks of Replicate dims contribute, and the
+    gather group spans the Shard dims (a single Shard dim uses its subgroup).
     """
     import torch.distributed as dist
 

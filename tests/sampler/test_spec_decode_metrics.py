@@ -1,11 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Rollout-side spec-decode counters: what the stat logger folds in, and what a drain returns.
-
-vLLM hands drafts/accepts to the stat-logger channel per scheduler step, never per request, so
-these counters are the only in-process signal that a spec rollout is still paying off. The tests
-pin the ratio definitions and -- the part that actually bites -- that a drain resets, because a
-cumulative read would report a monotonically rising "acceptance" that never falls again.
-"""
+"""Rollout-side spec-decode counters: ratio definitions, and a drain must reset the window
+(a cumulative read would report an acceptance that never falls)."""
 
 from __future__ import annotations
 

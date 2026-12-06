@@ -1,9 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Lightweight queue bridge shared by real and mock sampling backends.
-
-Kept independent of the HTTP runtime so backend workers do not import FastAPI
-or depend on the mock backend. Both consumers import this defining module.
-"""
+"""Queue bridge shared by real and mock sampling backends; must stay independent of the HTTP runtime."""
 from __future__ import annotations
 
 STREAM_SENTINEL = '__STREAM_END__'

@@ -1,19 +1,9 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 """``trainer_state.json`` with tensor-bearing ``component_states``.
 
-The training state of a checkpoint is a dict written as JSON. Online-RL recipes also persist
-their resume state under ``component_states`` (``StreamingDriver.state_dict``), and those states
-hold the prompt rows a resume re-submits -- which for a multimodal run carry tensors. JSON cannot
-hold a tensor, so the state is split at write time into two files beside each other:
-
-* ``trainer_state.json``: the dict itself, every tensor leaf replaced by ``{"__tensor__": key}``;
-* ``component_states.safetensors``: those tensors under their keys, written only when there are any.
-
-Reading puts them back together. Everything else in the state stays plain JSON (bytes and PIL
-images travel as base64), so a text-only checkpoint is byte-for-byte what it was before, and the
-checkpoint keeps one binary format: safetensors, like the weights. Two things do not survive as
-their exact Python type, as they never did under plain JSON: a tuple comes back a list, and an
-ndarray comes back a tensor.
+Tensor leaves are replaced by ``{"__tensor__": key}`` and stored in a
+``component_states.safetensors`` sidecar; reading rejoins them. Tuples come back as lists
+and ndarrays as tensors.
 """
 
 import base64
@@ -34,9 +24,7 @@ _JSON_KEYS = (str, int, float, bool, type(None))
 def dump_trainer_state(trainer_state: Dict[str, Any], path: str, **json_kwargs: Any) -> None:
     """Write ``trainer_state`` to ``path`` as JSON, with its ``component_states`` tensors in the sidecar.
 
-    ``json_kwargs`` go to ``json.dump``. Call it in the place of the plain ``json.dump`` of the
-    trainer state: the sidecar lands before the JSON, so a directory whose ``trainer_state.json``
-    is there holds everything the state refers to.
+    ``json_kwargs`` go to ``json.dump``; the sidecar lands before the JSON.
     """
     states = trainer_state.get('component_states')
     if states:

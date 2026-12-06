@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Sampling pool decisions; generation ownership outlives HTTP and future timeouts."""
 
 from __future__ import annotations
 import asyncio
@@ -254,12 +253,8 @@ class SamplerController:
                     response, applied = await asyncio.wait_for(
                         broadcast(), self.args.queue_config.effective_execution_timeout)
                     if response is not None and response["status"] >= 400:
-                        # A 4xx is a Decision_Boundary-left rejection (see RequestRejectedError):
-                        # the replica validated the request and changed nothing. While no replica
-                        # has applied the op, the pool is still homogeneous -- return the rejection
-                        # to the caller WITHOUT fencing healthy replicas. Fence only when a
-                        # server-side failure left replica state unknown (>=500) or an earlier
-                        # replica in the sequential broadcast already applied (state diverged).
+                        # A 4xx rejection changed nothing: return it without fencing while the
+                        # pool is homogeneous; fence only on >=500 or after a replica applied.
                         if response["status"] >= 500 or applied:
                             await self._fence(replicas)
                         return response
@@ -397,9 +392,8 @@ class SamplerController:
                     reply_ready.set_exception(error)
                 raise
 
-        # Ray Serve cancels downstream calls carrying the HTTP request context,
-        # even if the asyncio waiter is shielded. This job owns GPU resources
-        # beyond that request. Its trace parent comes from the forwarded headers.
+        # Ray Serve cancels downstream calls with the HTTP request context even when
+        # shielded; a fresh Context keeps this GPU-owning job alive past the request.
         Context().run(self.lifecycle.spawn, guarded())
         return await asyncio.shield(reply_ready)
 

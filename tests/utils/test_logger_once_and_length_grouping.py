@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Unit tests for logger once-semantics and length-grouped batch indices."""
 import uuid
 
 import torch
@@ -33,9 +32,8 @@ class TestLogOnce:
         assert calls == [message]
 
     def test_once_helpers_forward_the_printf_args(self, monkeypatch):
-        """``info_once(logger, "x %s", value)`` must log the formatted text: the once-set is keyed on the
-        unformatted template (so the message logs exactly once whatever the args), and the args still
-        reach the underlying call. Reverse: drop ``*args`` from the forwarded call -> the raw ``%s`` stays."""
+        """The once-set is keyed on the unformatted template (logs once whatever the args), and
+        the printf args still reach the underlying call."""
         seen = []
         monkeypatch.setattr(get_logger(), 'info', lambda msg, *args, **kwargs: seen.append(msg % args if args else msg),
                             raising=False)

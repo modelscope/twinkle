@@ -1,14 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Rollout-side delta lifecycle for SGLang samplers.
-
-Unlike the vLLM lane (:mod:`.mixin`), there are no receiver actors and no external NCCL group:
-SGLang's own ``update_weights_from_tensor`` serializes each flush into every TP worker process
-as CUDA IPC handles, and the custom weight loader (:mod:`.sglang_loader`) decodes and
-masked-applies it inside the worker. The sampler actor only drives lifecycle and forwards the
-flush stream the manager hands it (see :class:`~..manager.CheckpointEngineManager`): no
-``delta_sampler_metadata``, no transport endpoint, no sidecars.
-"""
-
 from __future__ import annotations
 from typing import Any
 
@@ -46,14 +36,8 @@ class SGLangDeltaSamplerMixin:
 
     @remote_function(dispatch="all", lazy_collect=False, offload_blocking=True)
     def begin_delta_sync(self) -> None:
-        # SGLang serializes ``update_weights_from_tensor`` against generation inside the engine,
-        # but NOT ``release_memory_occupation`` (what ``sleep(level=1)`` calls): the scheduler
-        # asserts a fully idle server there and the worker dies if any request is still running
-        # or queued. So drain generation first through the same gate the full-sync lane uses --
-        # ``pause_generation`` blocks new ``sample`` calls and waits for the running ones -- and
-        # only then free the KV region. ``publish_delta_sampler`` (or ``fail_delta_sampler`` on
-        # the error path) reopens the gate. SGLang's sleep level 1 keeps the weights resident, so
-        # unlike vLLM there is nothing to wake back before the flush stream arrives.
+        # sleep(level=1) is NOT serialized against generation: drain via pause_generation first or
+        # the worker dies on running/queued requests; publish/fail_delta_sampler reopens the gate.
         self.pause_generation()
 
         async def begin():
@@ -74,10 +58,8 @@ class SGLangDeltaSamplerMixin:
 
     @remote_function(dispatch="all", lazy_collect=False, offload_blocking=True)
     def fail_delta_sampler(self) -> None:
-        # The weights may be half updated: refuse every later delta round. ``begin_delta_sync``
-        # drained generation before the update, so nothing of ours is in flight here; reopen the
-        # gate (idempotent) so teardown is not stuck behind a paused sampler. The manager raises
-        # out of the failed sync and the job stops.
+        # Weights may be half updated: refuse later rounds; reopen the gate (idempotent) so
+        # teardown is not stuck behind a paused sampler.
         self._delta_job_failed = True
         self.resume_generation()
 

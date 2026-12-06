@@ -13,10 +13,8 @@ def test_worker_uses_destination_raylet_pid(monkeypatch):
 
     monkeypatch.setenv('RAY_RAYLET_PID', '12345')
     monkeypatch.setenv('TWINKLE_RAY_REGISTRY_NAME', 'test-registry')
-    # 58b2b979: placements carry node_ip (published by ResourceManager._publish_addresses)
-    # and create_workers awaits worker._twinkle_ready via ray.get. This test drives the
-    # env-var seam with a Mock worker, so supply the address directly and resolve refs
-    # by identity -- the assertions below (raylet PID / registry / RANK) are unchanged.
+    # Placements carry node_ip; drive the env-var seam with a Mock worker, supplying the
+    # address directly and resolving refs by identity.
     placements = [{'placement_group': None, 'node_ip': '127.0.0.1'}]
     monkeypatch.setattr(ray, 'get', lambda value, **kwargs: value)
     monkeypatch.setattr(RayHelper, 'group_info', lambda group: {'device_type': 'CPU', 'placements': placements})
@@ -34,11 +32,8 @@ def test_worker_uses_destination_raylet_pid(monkeypatch):
 
 
 def test_ray_mode_refuses_a_torchrun_driver(monkeypatch):
-    """torchrun's TORCHELASTIC_USE_AGENT_STORE reaches every Ray worker and hangs its process-group
-    rendezvous; the mismatch is refused before anything is created.
-
-    Kills: a ray driver started under torchrun (the hang instead of this error). Reverse: drop the
-    check in ``initialize`` -> the raise is gone and the row goes red.
+    """torchrun's TORCHELASTIC_USE_AGENT_STORE would hang Ray workers' rendezvous;
+    the mismatch is refused before anything is created.
     """
     import twinkle
 

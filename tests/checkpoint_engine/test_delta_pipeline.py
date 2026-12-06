@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""DeltaSyncMixin driven by a fake CPU transport (no GPU, ray, zmq or NCCL)."""
 from __future__ import annotations
 
 import asyncio
@@ -215,10 +214,8 @@ def test_nccl_engine_wiring():
     assert e._ensure_wire() is None
 
 
-# ---- delta flush transport fingerprint (C2⑵, task#281) ----
-# The delta wire carries flushes (raw uint8 position/value blobs), not per-param tensors, so the
-# fingerprint pairs send/recv by (name, flush occurrence). These tests guard that the rows are
-# written, pair bit-for-bit, detect corruption, and stay a no-op when the probe is off.
+# ---- delta flush transport fingerprint ----
+# The delta wire carries flushes, so the fingerprint pairs send/recv by (name, flush occurrence).
 def _flush_fp_rows(root):
     import glob
     import json

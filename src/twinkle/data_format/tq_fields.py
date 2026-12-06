@@ -1,22 +1,8 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 """TransferQueue field packing and the field-name schema both async-RL modes share.
 
-Lives in ``data_format/`` because "rows/columns -> TensorDict" is a data-format
-conversion, alongside ``input_feature`` / ``trajectory`` / ``encoding`` / ``message`` /
-``output`` / ``sampling``. It used to sit at the package root as ``twinkle/tq_utils.py``
--- the only domain module there, unreachable via ``twinkle.<attr>``, under an unexplained
-abbreviation and a ``_utils`` suffix that undersold what it does (it validates field
-consistency and raises).
-
-The field lists moved here from ``twinkle_agentic/async_rl/tq_utils.py``: the schema and
-the packing logic belong in one file, and that shim existed only to re-export this
-module. This deliberately means ``twinkle`` holds the RL training field names
-(``logprobs`` / ``rewards`` / ``advantages`` / ``returns``) while ``twinkle_agentic``
-only consumes them.
-
-``torch`` / ``tensordict`` stay inside the functions: ``tensordict`` arrives with
-``TransferQueue``, which is installed separately from twinkle-kit, so this module
-must import cleanly without it. Do NOT hoist them.
+``torch`` / ``tensordict`` must stay inside the functions: ``tensordict`` is installed separately
+from twinkle-kit, so this module must import cleanly without it. Do NOT hoist them.
 """
 from __future__ import annotations
 

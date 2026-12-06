@@ -31,9 +31,8 @@ class MasterMetadata:
 class BroadcastOperation:
     """Async broadcast operation in a separate thread.
 
-    Runs the bucket broadcast on an executor thread so the main thread can
-    continue processing (e.g. filling the next bucket) while the current
-    bucket is being broadcast.
+    Runs the bucket broadcast on an executor thread so the main thread can keep filling the
+    next bucket while the current one is being broadcast.
 
     Args:
         rank: The rank of the current process.
@@ -155,19 +154,8 @@ class NCCLCheckpointEngine(CheckpointEngine):
     # ── Core lifecycle ───────────────────────────────────────────────────
 
     def _rendezvous_subscribers(self, timeout: float = 60.0) -> None:
-        # ZMQ PUB/SUB drops messages published before a subscriber's subscription reaches the
-        # publisher (the slow-joiner race): the first manifest after init would vanish for a late
-        # subscriber and hang the first weight sync. Each round rank 0 publishes a numbered wire
-        # probe on a topic the SUB prefix already matches, every receiver consumes its whole queue,
-        # and the ranks all-reduce the highest probe number each receiver consumed together with the
-        # number rank 0 just sent. The loop ends on the collective of a round in which every receiver
-        # consumed that probe: nothing is published between it and the collective, so a receiver's
-        # queue is empty when this returns and the first manifest is read without any stale-probe
-        # skip. The receivers only learn the sent number from the collective, so the ready test
-        # compares the summed consumed numbers against it: no receiver can hold a probe newer than
-        # the one sent before the collective. Rank 0 alone owns the deadline and signals the abort
-        # through the same collective, so all ranks leave the loop together instead of stranding
-        # peers in it.
+        # PUB/SUB slow-joiner race: numbered wire probes plus an all-reduce confirm every receiver
+        # is subscribed before the first manifest; rank 0 owns the deadline and aborts via the collective.
         probe_topic = self.topic + '__wire_probe__'
         deadline = time.monotonic() + timeout
         probes_sent = 0  # rank 0: probes published so far
@@ -365,10 +353,8 @@ class NCCLCheckpointEngine(CheckpointEngine):
 
         # Fast path: group already initialized, skip all setup
         if self._group_initialized and not self.rebuild_group:
-            # _nccl_store_port is set only in prepare() by the master (rank 0); every rank
-            # receives it through master_metadata instead, so log it from there -- a non-master
-            # rank never touches the master-only attribute, keeping the diagnostic line from
-            # being able to fail the very call it reports.
+            # Log the store port from master_metadata: _nccl_store_port is master-only, and a
+            # non-master rank must not touch it in the diagnostic line.
             logger.info(f'init_process_group: rank={rank} reusing the existing group '
                         f'(world_size={self.world_size}, store_port={master_metadata.nccl_store_port})')
             return
@@ -387,9 +373,8 @@ class NCCLCheckpointEngine(CheckpointEngine):
         if self.rank > 0 and self.socket is None:
             self._connect_zmq_client(master_metadata)
 
-        # The barrier is the one place a missing participant turns into an infinite wait, so record
-        # the arrival with the store it is rendezvousing against. A sampler actor spanning several
-        # GPUs has an ambiguous ambient device, so record which one the communicator is bound to.
+        # The barrier is where a missing participant becomes an infinite wait; record the arrival
+        # with the rendezvous store and the device the communicator is bound to.
         logger.info(f'init_process_group: rank={rank} entering the barrier '
                     f'(world_size={world_size}, store={master_metadata.nccl_store_host}:'
                     f'{master_metadata.nccl_store_port}, current_device={torch.cuda.current_device()}, '
@@ -527,9 +512,8 @@ class NCCLCheckpointEngine(CheckpointEngine):
 
         send_buf, recv_buf = self.send_buf, self.recv_buf
         total_bytes, total_params = 0, 0
-        # Receive-side transport fingerprint (env-gated, no-op unless TWINKLE_WEIGHT_SYNC_FINGERPRINT):
-        # mirrors the publisher's mixin._fingerprint_published so offline reconciliation can pair
-        # send/recv by (name, occurrence). side='recv' is the field the reconciler reads.
+        # Receive-side transport fingerprint (env-gated by TWINKLE_WEIGHT_SYNC_FINGERPRINT);
+        # mirrors mixin._fingerprint_published so reconciliation can pair send/recv by (name, occurrence).
         from twinkle.checkpoint_engine.weight_keys import record_weight_fingerprint
         fp_seq = 0
 

@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""vLLM weight-transfer adapter: flush decoding, native patch loading, tied weights and Mamba sparse loaders."""
 import importlib.util
 import json
 import sys

@@ -1,11 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Static check: no silent-degradation symbols remain.
-
-One wildcard search covering eight symbols; each must occur zero times in its scope.
-The symbols are matched as identifiers (word boundaries) so that ``nccl_safe_megatron``
-(the retained decorator), the ``twinkle.utils.nccl_safe`` module path, and unrelated
-test names like ``test_zero_loss_...`` are not counted.
-"""
+"""Silent-degradation symbols must occur zero times, matched as whole identifiers (see _IDENT)."""
 from __future__ import annotations
 
 import pathlib

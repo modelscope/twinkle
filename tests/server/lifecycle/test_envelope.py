@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Unit tests for the single FutureRecord -> TaskEnvelope mapping point."""
 from __future__ import annotations
 
 import pytest
@@ -9,9 +8,8 @@ from twinkle_server.lifecycle.envelope import envelope_from_record
 
 
 def test_wire_maps_cover_exactly_the_canonical_reason_codes():
-    """The Twinkle and Tinker failure maps must both stay in lockstep with the
-    canonical reason-code set, so a newly added domain reason cannot silently
-    fall back to 500 on one protocol face."""
+    """Both failure maps must stay in lockstep with the canonical reason-code set,
+    so a new domain reason cannot silently fall back to 500 on one protocol face."""
     from twinkle_server.gateway.tinker_handlers import _tinker_error_from_failure
     from twinkle_server.lifecycle.envelope import error_payload_from_failure
     from twinkle_server.task_errors import FailureResponse

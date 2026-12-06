@@ -1,10 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""F17 row P08: GPG score_centering numerics, hand-computed (oracle independent of the product).
-
-Kills: P08 -- the centering correction could silently stop biting. Reverse: zero the correction
-term and the hand-computed loss equality goes red.
-Oracle: the published formula (residual = p_sampler - tail_ratio * p_train, centering =
-sum(residual * logp_train)) evaluated with plain Python math on a 2-token, vocab-3 batch.
+"""GPG score_centering checked against a hand-computed oracle:
+residual = p_sampler - tail_ratio * p_train, centering = sum(residual * logp_train).
 """
 import math
 

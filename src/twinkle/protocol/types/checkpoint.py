@@ -1,7 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""
-Server-specific Pydantic models for checkpoint path resolution.
-"""
 from pathlib import Path
 from typing import Optional
 

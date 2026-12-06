@@ -1,6 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Ray/Serve resource effects shared by training and sampling owners."""
-
 from __future__ import annotations
 import asyncio
 import logging

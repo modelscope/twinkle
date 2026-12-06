@@ -1,13 +1,7 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 
-"""Twinkle Server unified exception hierarchy.
-
-Every exception carries an ``error_code`` (an HTTP-status-shaped int in 400-599) and
-a ``category`` (:class:`ErrorCategory`). A single ``TwinkleServerError`` exception
-handler (see the gateway/model/sampler apps) reads these two attributes to build a
-structured response whose fields sit at the top level of the body -- not nested
-under ``detail``.
-"""
+"""Unified exception hierarchy: every exception carries an HTTP-shaped ``error_code``
+(400-599) and an ``ErrorCategory`` used to build the structured top-level response body."""
 
 from __future__ import annotations
 
@@ -48,13 +42,7 @@ class StateBackendError(TwinkleServerError):
 
 
 class ConfigError(TwinkleServerError):
-    """Invalid configuration value for a known field.
-
-    Used when a field is present and parseable but its value is not in the
-    permitted set (e.g. ``backend`` is ``""`` or ``"hf"``). Carries enough
-    detail for the operator to find and fix the offending YAML entry without
-    re-running the server.
-    """
+    """Invalid value for a known, parseable config field (outside the permitted set)."""
 
     error_code = 500
     category = ErrorCategory.Server
@@ -76,12 +64,8 @@ class ConfigError(TwinkleServerError):
 
 
 class ConfigParseError(TwinkleServerError):
-    """The configuration source could not be parsed (malformed YAML, ...).
-
-    Distinct from ``pydantic.ValidationError`` (which signals that a parsed
-    value violates a field/cross-field rule) and from ``FileNotFoundError``
-    (which signals that the source could not be read at all).
-    """
+    """Configuration source could not be parsed (malformed YAML); distinct from
+    ValidationError (rule violation) and FileNotFoundError (unreadable source)."""
 
     error_code = 500
     category = ErrorCategory.Server
@@ -102,15 +86,9 @@ class EndpointUnavailableError(TwinkleServerError):
 
 
 class RequestRejectedError(TwinkleServerError):
-    """Decision_Boundary-left failure: rejectable from the request body, deployment
-    config, and loaded schema alone, so it is returned with a real HTTP status code
-    and writes NO future record.
-
-    Named ``RequestRejectedError`` rather than ``RequestValidationError`` to avoid a
-    collision with ``fastapi.exceptions.RequestValidationError``. The default is a
-    400/User rejection; the subclasses below pin the specific status codes from the
-    Decision_Boundary placement table.
-    """
+    """Rejectable from the request body, deployment config and loaded schema alone:
+    returned with a real HTTP status and writes NO future record. Default 400/User;
+    subclasses pin specific status codes."""
 
     error_code = 400
     category = ErrorCategory.User
@@ -152,25 +130,16 @@ class ResourceQuotaExceededError(RequestRejectedError):
 
 
 class ResourceNotFoundError(RequestRejectedError):
-    """A well-formed request names a resource (adapter / session) that is absent.
-
-    Distinct from a malformed request (400): the request itself is valid but the
-    referenced resource does not exist or is expiring, so it is a 404 on the
-    Decision_Boundary left. Raised (never ``assert``-ed) so the check survives
-    ``python -O`` and is classified as user-facing rather than a 500.
-    """
+    """A well-formed request names an absent or expiring resource: 404, not 400.
+    Raised (never ``assert``-ed) so the check survives ``python -O``."""
 
     error_code = 404
     category = ErrorCategory.User
 
 
 class FullModeBusyError(RequestRejectedError):
-    """A full-parameter (exclusive) model deployment already has a holder.
-
-    Full-parameter training rewrites the shared base-model weights, so a single
-    deployment can only host one training task at a time. It is a request rejection
-    (a second tenant is turned away), hence a 409 on the Decision_Boundary left.
-    """
+    """Full-parameter training rewrites shared base-model weights, so a deployment
+    hosts only one training task at a time; a second tenant gets a 409."""
 
     error_code = 409
     category = ErrorCategory.User

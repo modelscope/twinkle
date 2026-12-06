@@ -1,7 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 
-"""Twinkle Auto - Minimal chat interface for ML training control."""
-
 import logging
 from pathlib import Path
 
@@ -12,10 +10,7 @@ _LOG_FILE = Path.cwd() / 'auto.log'
 
 
 def _configure_logging(verbose: bool = False) -> None:
-    """Configure file-only logging for auto.
-
-    All logs go to ./auto.log, not stdout (avoids mixing with chat output).
-    """
+    """File-only logging to ./auto.log, keeping stdout clean for chat output."""
     from logging.handlers import RotatingFileHandler
 
     handler = RotatingFileHandler(
@@ -43,11 +38,7 @@ def _configure_logging(verbose: bool = False) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Programmatic entry point for ``twinkle-auto``.
-
-    Mirrors the pattern of ``twinkle_server.cli:main`` — runs the Typer app
-    in standalone mode and converts SystemExit to a plain return code.
-    """
+    """Programmatic entry point for ``twinkle-auto``; converts SystemExit to a return code."""
     import sys
     import typer
 
