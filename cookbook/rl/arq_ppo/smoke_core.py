@@ -79,10 +79,7 @@ def build_trajectory(tokenizer, value_token_ids, index=0):
 
 def main():
     if FSDP_SIZE <= 0 or WORLD_SIZE % FSDP_SIZE:
-        raise ValueError(
-            f"ARQ_SMOKE_FSDP_SIZE must divide ARQ_SMOKE_WORLD_SIZE, "
-            f"got {FSDP_SIZE} and {WORLD_SIZE}"
-        )
+        raise ValueError(f"ARQ_SMOKE_FSDP_SIZE must divide ARQ_SMOKE_WORLD_SIZE, got {FSDP_SIZE} and {WORLD_SIZE}")
     mesh = DeviceMesh.from_sizes(
         world_size=WORLD_SIZE,
         fsdp_size=FSDP_SIZE,
@@ -147,10 +144,7 @@ def main():
         vf_coef=1.0,
     )
 
-    trajectories = [
-        build_trajectory(tokenizer, set(arq.value_token_ids), index)
-        for index in range(WORLD_SIZE)
-    ]
+    trajectories = [build_trajectory(tokenizer, set(arq.value_token_ids), index) for index in range(WORLD_SIZE)]
     value_out = policy.forward_only(
         inputs=trajectories,
         output_frame="response",

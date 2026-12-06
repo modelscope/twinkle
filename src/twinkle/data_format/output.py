@@ -60,8 +60,8 @@ class ModelOutput(TypedDict, total=False):
     loss: Optional[OutputType]
     logps: Optional[OutputType]
     values: Optional[OutputType]
-    arq_v_values: Optional[OutputType]
-    arq_q_values: Optional[OutputType]
+    arq_v_values: OutputType | None
+    arq_q_values: OutputType | None
     num_tokens: Optional[OutputType]
     embeddings: Optional[OutputType]
     routed_experts: Optional[OutputType]

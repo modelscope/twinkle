@@ -76,7 +76,7 @@ class ToolManager:
         self._stateful_call_lock = threading.Lock()
         if tools is None:
             self._tools: Dict[str, Tool] = {}
-            self.last_results: List[Any] = []
+            self.last_results: list[Any] = []
             return
         if isinstance(tools, dict):
             self._tools = dict(tools)
@@ -121,7 +121,7 @@ class ToolManager:
         self.last_results = [result]
         return observation
 
-    def _call_one(self, tool_call: Union[ToolCall, Dict[str, Any]]) -> Tuple[str, Any]:
+    def _call_one(self, tool_call: ToolCall | dict[str, Any]) -> tuple[str, Any]:
         """Run one call and capture its result without touching manager-level state."""
         name, args, err = _unpack_tool_call(tool_call)
         if err:
@@ -167,7 +167,7 @@ class ToolManager:
         if not calls:
             self.last_results = []
             return []
-        step_results: List[Any] = [None] * len(calls)
+        step_results: list[Any] = [None] * len(calls)
         if len(calls) == 1:
             observation = self(calls[0])
             step_results[0] = self.last_results[0]
@@ -198,8 +198,8 @@ class ToolManager:
         self.last_results = step_results
         return ['' if x is None else x for x in out]
 
-    def _run_batch(self, batched: List[Tuple[int, str, Dict[str, Any]]], out: List[Optional[str]],
-                   step_results: List[Any]) -> None:
+    def _run_batch(self, batched: list[tuple[int, str, dict[str, Any]]], out: list[str | None],
+                   step_results: list[Any]) -> None:
         """Run the calls bound to one env session as one ``step_batch``, writing observations into ``out``."""
         tool = self._tools[batched[0][1]]
         env, episode_id = tool.session

@@ -142,8 +142,10 @@ class ARQPPOLoss(Loss):
         if labels is None or input_ids is None:
             raise ValueError("ARQPPOLoss requires input_ids and labels")
         if inputs.get("_sequence_layout") is not None:
-            raise ValueError("ARQPPOLoss requires padded turn boundaries; padding-free and "
-                             "sequence/context parallel layouts are not supported")
+            raise ValueError(
+                "ARQPPOLoss requires padded turn boundaries; padding-free and "
+                "sequence/context parallel layouts are not supported"
+            )
         labels = torch.as_tensor(labels)
         input_ids = torch.as_tensor(input_ids)
         if labels.ndim == 1:

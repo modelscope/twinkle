@@ -101,7 +101,7 @@ class CountingEnv(Env):
         state["value"] += delta
         solved = state["value"] == state["target"]
         exhausted = state["steps"] >= MAX_TURNS - 1
-        reward = (-0.1 if not solved else REWARD_MAX - 0.1)
+        reward = -0.1 if not solved else REWARD_MAX - 0.1
         if exhausted and not solved:
             reward -= 1.0
         done = solved or exhausted
@@ -113,28 +113,27 @@ class CountingEnv(Env):
         )
 
     def tools(self):
-        return [{
-            "type": "function",
-            "function": {
-                "name": "adjust",
-                "description": (
-                    f"Add an integer delta in [{MIN_DELTA}, {MAX_DELTA}] "
-                    "to the current value."
-                ),
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "delta": {
-                            "type": "integer",
-                            "minimum": MIN_DELTA,
-                            "maximum": MAX_DELTA,
-                            "description": "Integer amount to add.",
+        return [
+            {
+                "type": "function",
+                "function": {
+                    "name": "adjust",
+                    "description": (f"Add an integer delta in [{MIN_DELTA}, {MAX_DELTA}] to the current value."),
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "delta": {
+                                "type": "integer",
+                                "minimum": MIN_DELTA,
+                                "maximum": MAX_DELTA,
+                                "description": "Integer amount to add.",
+                            },
                         },
+                        "required": ["delta"],
                     },
-                    "required": ["delta"],
                 },
-            },
-        }]
+            }
+        ]
 
 
 SYSTEM_PROMPT = (
@@ -160,22 +159,24 @@ def make_prompts(
         direction = rng.choice((-1, 1))
         target = start + direction * distance
         episode_id = f"{split}-{seed}-{task_index:06d}"
-        prompts.append({
-            "episode_id": episode_id,
-            "group_key": index,
-            "messages": [
-                {"role": "system", "content": SYSTEM_PROMPT},
-                {
-                    "role": "user",
-                    "content": (
-                        f"start={start}, target={target}, distance={distance}. "
-                        f"Each adjust call must use delta in [{MIN_DELTA}, {MAX_DELTA}]. "
-                        "Use multiple calls to reach the target."
-                    ),
-                },
-            ],
-            "user_data": pack_user_data({"start": start, "target": target}),
-        })
+        prompts.append(
+            {
+                "episode_id": episode_id,
+                "group_key": index,
+                "messages": [
+                    {"role": "system", "content": SYSTEM_PROMPT},
+                    {
+                        "role": "user",
+                        "content": (
+                            f"start={start}, target={target}, distance={distance}. "
+                            f"Each adjust call must use delta in [{MIN_DELTA}, {MAX_DELTA}]. "
+                            "Use multiple calls to reach the target."
+                        ),
+                    },
+                ],
+                "user_data": pack_user_data({"start": start, "target": target}),
+            }
+        )
     return prompts
 
 
@@ -213,14 +214,10 @@ def summarize_rollouts(rows: list[dict[str, Any]], value_token_ids: set[int]) ->
             for call in message.get("tool_calls") or ():
                 tool_calls += 1
                 function = call.get("function") or {}
-                if (function.get("name") != "adjust"
-                        or not _tool_arguments_valid(function.get("arguments"))):
+                if function.get("name") != "adjust" or not _tool_arguments_valid(function.get("arguments")):
                     invalid_tool_calls += 1
         solved.append(row_solved)
-        value_token_hits += sum(
-            token_id in value_token_ids
-            for token_id in row.get("response_token_ids", ())
-        )
+        value_token_hits += sum(token_id in value_token_ids for token_id in row.get("response_token_ids", ()))
         rewards.append(sum(row.get("arq_turn_rewards") or ()))
         turns.append(len(row.get("arq_turn_rewards") or ()))
 
@@ -239,26 +236,26 @@ def main() -> None:
     random.seed(SEED)
     if FSDP_SIZE <= 0 or POLICY_DEVICES % FSDP_SIZE:
         raise ValueError(
-            f"ARQ_FSDP_SIZE must be a positive divisor of ARQ_POLICY_DEVICES, "
-            f"got {FSDP_SIZE} and {POLICY_DEVICES}"
+            f"ARQ_FSDP_SIZE must be a positive divisor of ARQ_POLICY_DEVICES, got {FSDP_SIZE} and {POLICY_DEVICES}"
         )
     template_name = get_template_for_model(MODEL_ID)
     template_cls = Qwen3_5Template if template_name == "Qwen3_5Template" else Template
     groups = [DeviceGroup(name="policy", ranks=list(range(POLICY_DEVICES)), device_type=DEVICE_TYPE)]
     if SAMPLER_BACKEND == "vllm":
-        groups.append(DeviceGroup(
-            name="sampler",
-            ranks=list(range(POLICY_DEVICES, NUM_DEVICES)),
-            device_type=DEVICE_TYPE,
-        ))
+        groups.append(
+            DeviceGroup(
+                name="sampler",
+                ranks=list(range(POLICY_DEVICES, NUM_DEVICES)),
+                device_type=DEVICE_TYPE,
+            )
+        )
     policy_mesh = DeviceMesh.from_sizes(
         world_size=POLICY_DEVICES,
         fsdp_size=FSDP_SIZE,
         dp_size=POLICY_DEVICES // FSDP_SIZE,
     )
     sampler_mesh = (
-        DeviceMesh.from_sizes(world_size=SAMPLER_DEVICES, dp_size=SAMPLER_DEVICES)
-        if SAMPLER_DEVICES else None
+        DeviceMesh.from_sizes(world_size=SAMPLER_DEVICES, dp_size=SAMPLER_DEVICES) if SAMPLER_DEVICES else None
     )
     if SAMPLER_BACKEND == "transformers" and NUM_DEVICES == 1:
         twinkle.initialize(mode="local", global_device_mesh=policy_mesh)
@@ -386,8 +383,7 @@ def main() -> None:
             summary = summarize_rollouts(rows, value_token_ids)
             if summary["arq_value_token_hits"]:
                 raise RuntimeError(
-                    f"ARQ value tokens leaked into {label} rollout output: "
-                    f"{summary['arq_value_token_hits']} hit(s)"
+                    f"ARQ value tokens leaked into {label} rollout output: {summary['arq_value_token_hits']} hit(s)"
                 )
             metrics = {
                 "event": "eval",
@@ -441,7 +437,7 @@ def main() -> None:
                 order = list(range(len(trajectories)))
                 random.shuffle(order)
                 for start in range(0, len(order), max(POLICY_DEVICES, BATCH_PROMPTS)):
-                    selected = order[start:start + max(POLICY_DEVICES, BATCH_PROMPTS)]
+                    selected = order[start : start + max(POLICY_DEVICES, BATCH_PROMPTS)]
                     if not selected:
                         continue
                     outputs = policy.forward_backward(

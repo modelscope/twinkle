@@ -204,8 +204,7 @@ def _draw_panel(
         draw.line((x, plot_bottom, x, plot_bottom + 5), fill=(150, 157, 166), width=1)
         text = str(step)
         text_box = draw.textbbox((0, 0), text, font=tick_font)
-        draw.text((x - (text_box[2] - text_box[0]) / 2, plot_bottom + 9), text,
-                  fill=(91, 99, 108), font=tick_font)
+        draw.text((x - (text_box[2] - text_box[0]) / 2, plot_bottom + 9), text, fill=(91, 99, 108), font=tick_font)
 
     for algorithm, series in series_by_algorithm.items():
         if not series:
@@ -236,10 +235,7 @@ def _write_summary(
 ) -> None:
     output = {}
     for algorithm, rows in algorithms:
-        train_rows = [
-            row for row in rows
-            if row.get("event") in (None, "train") and isinstance(row.get("step"), int)
-        ]
+        train_rows = [row for row in rows if row.get("event") in (None, "train") and isinstance(row.get("step"), int)]
         evaluations = {
             str(row.get("phase")): {
                 key: row.get(key)
@@ -289,15 +285,16 @@ def main() -> None:
         )
 
     series_by_metric = {
-        metric: {
-            algorithm: _training_series(rows, metric)
-            for algorithm, rows in grouped_rows.items()
-        }
+        metric: {algorithm: _training_series(rows, metric) for algorithm, rows in grouped_rows.items()}
         for metric, *_ in METRICS
     }
     max_step = max(
-        (step for series_by_algorithm in series_by_metric.values()
-         for series in series_by_algorithm.values() for step, _ in series),
+        (
+            step
+            for series_by_algorithm in series_by_metric.values()
+            for series in series_by_algorithm.values()
+            for step, _ in series
+        ),
         default=1,
     )
 

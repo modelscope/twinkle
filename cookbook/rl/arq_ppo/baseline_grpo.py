@@ -69,13 +69,10 @@ def _validate_configuration() -> None:
             f"ARQ_MODEL_ID resolved to {MODEL_ID!r}"
         )
     if SAMPLER_BACKEND != "vllm" or SAMPLER_DEVICES < 1:
-        raise ValueError(
-            "baseline_grpo.py requires ARQ_SAMPLER_BACKEND=vllm and at least one sampler device"
-        )
+        raise ValueError("baseline_grpo.py requires ARQ_SAMPLER_BACKEND=vllm and at least one sampler device")
     if FSDP_SIZE <= 0 or POLICY_DEVICES % FSDP_SIZE:
         raise ValueError(
-            f"ARQ_FSDP_SIZE must be a positive divisor of ARQ_POLICY_DEVICES, "
-            f"got {FSDP_SIZE} and {POLICY_DEVICES}"
+            f"ARQ_FSDP_SIZE must be a positive divisor of ARQ_POLICY_DEVICES, got {FSDP_SIZE} and {POLICY_DEVICES}"
         )
     if POLICY_DEVICES > GROUP_SIZE:
         raise ValueError(
@@ -311,7 +308,7 @@ def main() -> None:
                 order = list(range(len(trajectories)))
                 random.shuffle(order)
                 for start in range(0, len(order), GROUP_SIZE):
-                    selected = order[start:start + GROUP_SIZE]
+                    selected = order[start : start + GROUP_SIZE]
                     outputs = policy.forward_backward(
                         inputs=[trajectories[index] for index in selected],
                         old_logps=[old_logps[index] for index in selected],
@@ -323,9 +320,7 @@ def main() -> None:
                     optimizer_steps += 1
                     loss = outputs.get("loss")
                     if loss is not None:
-                        train_losses.append(
-                            float(loss.detach().cpu() if hasattr(loss, "detach") else loss)
-                        )
+                        train_losses.append(float(loss.detach().cpu() if hasattr(loss, "detach") else loss))
 
             rollout_summary = summarize_grpo_rollouts(trajectories, value_token_ids)
             if rollout_summary["arq_value_token_hits"]:
@@ -343,9 +338,7 @@ def main() -> None:
                 "optimizer_steps": optimizer_steps,
                 **advantage_summary,
                 **rollout_summary,
-                "mean_train_loss": (
-                    sum(train_losses) / len(train_losses) if train_losses else None
-                ),
+                "mean_train_loss": (sum(train_losses) / len(train_losses) if train_losses else None),
                 "step_seconds": time.monotonic() - step_started,
                 "arq_positive_token_id": arq.positive_token_id,
                 "arq_negative_token_id": arq.negative_token_id,

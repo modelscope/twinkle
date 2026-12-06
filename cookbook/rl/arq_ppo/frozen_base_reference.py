@@ -54,9 +54,7 @@ FROZEN_BASE_METRICS_PATH = os.environ.get(
 def main() -> None:
     random.seed(SEED)
     if POLICY_DEVICES != 1 or SAMPLER_DEVICES != 1:
-        raise ValueError(
-            "frozen_base_reference.py expects one device and one vLLM sampler device"
-        )
+        raise ValueError("frozen_base_reference.py expects one device and one vLLM sampler device")
 
     template_name = get_template_for_model(MODEL_ID)
     template_cls = Qwen3_5Template if template_name == "Qwen3_5Template" else Template
@@ -151,8 +149,7 @@ def main() -> None:
             summary = summarize_rollouts(rows, value_token_ids)
             if summary["arq_value_token_hits"]:
                 raise RuntimeError(
-                    "ARQ value tokens leaked into baseline training rollout: "
-                    f"{summary['arq_value_token_hits']} hit(s)"
+                    f"ARQ value tokens leaked into baseline training rollout: {summary['arq_value_token_hits']} hit(s)"
                 )
             metrics = {
                 "event": "train",

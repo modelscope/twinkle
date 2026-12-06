@@ -20,7 +20,7 @@ class EnvTool:
         self._description = description
         self._parameters = parameters or {'type': 'object', 'properties': {}}
         self.last_result: Optional[StepResult] = None
-        self.last_results: List[StepResult] = []
+        self.last_results: list[StepResult] = []
 
     @property
     def session(self) -> Tuple[Env, str]:

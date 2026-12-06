@@ -51,13 +51,13 @@ class Trajectory(InputFeature, total=False):
     old_values: List[float]
     # ARQ-PPO turn-frame state/value targets.  Each list has one entry per
     # trainable assistant turn, aligned with ``turn_token_spans``.
-    arq_turn_rewards: List[float]
-    arq_turn_dones: List[bool]
-    arq_old_v_values: List[float]
-    arq_old_q_values: List[float]
-    arq_v_targets: List[float]
-    arq_q_targets: List[float]
-    arq_turn_advantages: List[float]
+    arq_turn_rewards: list[float]
+    arq_turn_dones: list[bool]
+    arq_old_v_values: list[float]
+    arq_old_q_values: list[float]
+    arq_v_targets: list[float]
+    arq_q_targets: list[float]
+    arq_turn_advantages: list[float]
     # Teacher signals: single-teacher logps response-framed; multi-teacher is K x T_i per trajectory.
     teacher_logps: List[float]
     multi_teacher_logps: List[List[float]]

@@ -12,7 +12,7 @@ from twinkle.arq import (
     readout_turn_values,
     selected_log_probs,
 )
-from twinkle.data_format import turn_token_spans, trainable_runs
+from twinkle.data_format import trainable_runs, turn_token_spans
 from twinkle.model.base import TrainableModel
 from twinkle.model.transformers.transformers import TransformersModel
 
@@ -30,9 +30,9 @@ def test_turn_layout_uses_pre_action_v_and_post_action_q_positions():
     input_ids = [10, 11, 2, 3, 12, 13, 4, 14]
     labels, completion_mask = _encoded_actions(input_ids, [2, 3, 6])
     encoded = {
-        'input_ids': input_ids,
-        'labels': labels,
-        'completion_mask': completion_mask,
+        "input_ids": input_ids,
+        "labels": labels,
+        "completion_mask": completion_mask,
     }
     layout = build_turn_layout(encoded)
     assert turn_token_spans(encoded) == [(0, 2), (2, 3)]
@@ -63,9 +63,10 @@ def test_readout_projects_only_two_value_rows_at_each_turn_boundary():
         lm_head=lm_head,
         config=ARQConfig(0, 1, value_temperature=1.0, reward_max=1.0),
     )
-    assert output['arq_v_values'][0].detach().tolist() == pytest.approx([0.9640276, 1.0], abs=1e-6)
-    assert output['arq_q_values'][0].detach().tolist() == pytest.approx(
-        torch.tanh(torch.tensor([6.0, 12.0])).tolist(), abs=1e-6)
+    assert output["arq_v_values"][0].detach().tolist() == pytest.approx([0.9640276, 1.0], abs=1e-6)
+    assert output["arq_q_values"][0].detach().tolist() == pytest.approx(
+        torch.tanh(torch.tensor([6.0, 12.0])).tolist(), abs=1e-6
+    )
 
 
 def test_selected_log_probs_mask_both_value_tokens_and_backpropagate():
@@ -162,58 +163,62 @@ def test_transformers_postprocess_emits_turn_framed_v_q():
     completion_mask = torch.tensor([completion_mask])
     hidden = torch.randn(1, 5, 4)
     head = nn.Linear(4, 12, bias=False)
-    outputs = {'logits': hidden, 'lm_head': head}
+    outputs = {"logits": hidden, "lm_head": head}
     TransformersModel._postprocess_forward_outputs(
         None,
         outputs,
         labels=labels,
-        task='causal_lm',
+        task="causal_lm",
         temperature=1.0,
         sampling_masks=None,
         return_logits=False,
         loss_instance=_ARQLossProbe(),
         inputs={
-            'input_ids': input_ids,
-            'labels': labels,
-            'completion_mask': completion_mask,
+            "input_ids": input_ids,
+            "labels": labels,
+            "completion_mask": completion_mask,
         },
-        output_fields=frozenset({'arq_v_values', 'arq_q_values'}),
+        output_fields=frozenset({"arq_v_values", "arq_q_values"}),
     )
-    assert outputs['arq_v_values'][0].shape == (1,)
-    assert outputs['arq_q_values'][0].shape == (1,)
+    assert outputs["arq_v_values"][0].shape == (1,)
+    assert outputs["arq_q_values"][0].shape == (1,)
 
 
 def test_response_projection_keeps_variable_turn_rows_as_lists():
     labels = torch.tensor([[-100, 2, -100], [-100, 3, -100]])
     rows = [
-        {'episode_id': 'ep', 'response_token_ids': [2]},
-        {'episode_id': 'ep2', 'response_token_ids': [3]},
+        {"episode_id": "ep", "response_token_ids": [2]},
+        {"episode_id": "ep2", "response_token_ids": [3]},
     ]
     projected = TrainableModel.project_response_frame(
         {
-            'arq_v_values': [torch.tensor([0.1, 0.2]), torch.tensor([0.3])],
-            'arq_q_values': [torch.tensor([0.4, 0.5]), torch.tensor([0.6])],
+            "arq_v_values": [torch.tensor([0.1, 0.2]), torch.tensor([0.3])],
+            "arq_q_values": [torch.tensor([0.4, 0.5]), torch.tensor([0.6])],
         },
         labels=labels,
         completion_mask=None,
         rows=rows,
         tokenizer=None,
     )
-    assert projected['field_frames']['arq_v_values'] == 'turn'
-    assert projected['arq_v_values'][0] == pytest.approx([0.1, 0.2])
-    assert projected['arq_v_values'][1] == pytest.approx([0.3])
+    assert projected["field_frames"]["arq_v_values"] == "turn"
+    assert projected["arq_v_values"][0] == pytest.approx([0.1, 0.2])
+    assert projected["arq_v_values"][1] == pytest.approx([0.3])
 
 
 def test_arq_value_outputs_require_the_turn_framed_public_projection():
     with pytest.raises(ValueError, match='output_frame="response"'):
-        TrainableModel.resolve_output_frame_request({
-            'output_fields': ('arq_v_values', 'arq_q_values'),
-            'output_frame': 'sequence',
-        })
-    frame, fields, task = TrainableModel.resolve_output_frame_request({
-        'output_fields': ('arq_v_values', 'arq_q_values'),
-        'output_frame': 'response',
-    })
-    assert frame == 'response'
-    assert fields == frozenset({'arq_v_values', 'arq_q_values'})
-    assert task == 'causal_lm'
+        TrainableModel.resolve_output_frame_request(
+            {
+                "output_fields": ("arq_v_values", "arq_q_values"),
+                "output_frame": "sequence",
+            }
+        )
+    frame, fields, task = TrainableModel.resolve_output_frame_request(
+        {
+            "output_fields": ("arq_v_values", "arq_q_values"),
+            "output_frame": "response",
+        }
+    )
+    assert frame == "response"
+    assert fields == frozenset({"arq_v_values", "arq_q_values"})
+    assert task == "causal_lm"

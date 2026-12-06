@@ -270,14 +270,9 @@ def main() -> None:
                 raise RuntimeError(f"token-level PPO step {step} produced no trajectories")
 
             summary = benchmark.summarize_rollouts(rollout_rows, set())
-            trajectories = [
-                row for row in rollout_rows
-                if row.get("response_token_ids") and row.get("rollout_logps")
-            ]
+            trajectories = [row for row in rollout_rows if row.get("response_token_ids") and row.get("rollout_logps")]
             if not trajectories:
-                raise RuntimeError(
-                    f"token-level PPO step {step} produced no trainable trajectories"
-                )
+                raise RuntimeError(f"token-level PPO step {step} produced no trainable trajectories")
 
             # The sampler's rollout_logps are the old-policy lane. GAEAdvantage
             # reads and writes them onto the trajectories for PPOLoss.
@@ -307,7 +302,7 @@ def main() -> None:
             for _ in range(PPO_EPOCHS):
                 random.shuffle(indices)
                 for start in range(0, len(indices), MINI_BATCH_SIZE):
-                    chosen = indices[start:start + MINI_BATCH_SIZE]
+                    chosen = indices[start : start + MINI_BATCH_SIZE]
                     mini_batch = [trajectories[index] for index in chosen]
                     old_logps = [trajectories[index]["old_logps"] for index in chosen]
                     old_values = [trajectories[index]["old_values"] for index in chosen]
@@ -350,12 +345,8 @@ def main() -> None:
                 "optimizer_steps": optimizer_steps,
                 "ppo_epochs": PPO_EPOCHS,
                 "mini_batch_size": MINI_BATCH_SIZE,
-                "mean_policy_loss": (
-                    sum(policy_losses) / len(policy_losses) if policy_losses else None
-                ),
-                "mean_critic_loss": (
-                    sum(critic_losses) / len(critic_losses) if critic_losses else None
-                ),
+                "mean_policy_loss": (sum(policy_losses) / len(policy_losses) if policy_losses else None),
+                "mean_critic_loss": (sum(critic_losses) / len(critic_losses) if critic_losses else None),
                 "kl_coef": KL_COEF,
                 "reference": "policy.forward_only(disable_lora=True)",
                 "critic_model": "TransformersValueModel(full-parameter)",
@@ -364,8 +355,7 @@ def main() -> None:
             metrics_stream.write(json.dumps(metrics, ensure_ascii=False) + "\n")
             metrics_stream.flush()
             logger.info(
-                "step=%s rows=%s success=%.3f reward=%.3f turns=%.2f "
-                "policy_loss=%s critic_loss=%s",
+                "step=%s rows=%s success=%.3f reward=%.3f turns=%.2f policy_loss=%s critic_loss=%s",
                 step,
                 metrics["rows"],
                 metrics["success_rate"],

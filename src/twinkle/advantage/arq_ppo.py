@@ -219,9 +219,9 @@ class ARQPPOAdvantage(Advantage):
         # and the same ORM/check/env reward is counted once per row.
         for episode, rows in episode_rows.items():
             marked = [
-                row for row in rows
-                if trajs[row[1]].get("is_final_segment") is not None
-                and bool(trajs[row[1]]["is_final_segment"])
+                row
+                for row in rows
+                if trajs[row[1]].get("is_final_segment") is not None and bool(trajs[row[1]]["is_final_segment"])
             ]
             if len(marked) > 1:
                 raise ValueError(f"episode {episode!r} carries more than one final segment")
@@ -233,7 +233,8 @@ class ARQPPOAdvantage(Advantage):
                 captured_step_reward=captured_any_step_reward,
             )
             target_entries = [
-                entry for entry in episode_entries[episode]
+                entry
+                for entry in episode_entries[episode]
                 if entry["row"] == final_row and entry["segment"] == final_segment
             ]
             if not target_entries:

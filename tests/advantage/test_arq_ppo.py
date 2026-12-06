@@ -24,15 +24,15 @@ def _encoded_actions(input_ids, action_positions):
 def _trajectory(input_ids, action_positions, **fields):
     labels, completion_mask = _encoded_actions(input_ids, action_positions)
     row = {
-        'episode_id': 'episode-1',
-        'group_key': 1,
-        'messages': [],
-        'input_ids': input_ids,
-        'labels': labels,
-        'completion_mask': completion_mask,
-        'response_token_ids': [input_ids[position] for position in action_positions],
-        'response_positions': [position - 1 for position in action_positions],
-        'rollout_logps': [0.0] * len(action_positions),
+        "episode_id": "episode-1",
+        "group_key": 1,
+        "messages": [],
+        "input_ids": input_ids,
+        "labels": labels,
+        "completion_mask": completion_mask,
+        "response_token_ids": [input_ids[position] for position in action_positions],
+        "response_positions": [position - 1 for position in action_positions],
+        "rollout_logps": [0.0] * len(action_positions),
     }
     row.update(fields)
     return row
@@ -82,11 +82,11 @@ def test_advantage_writes_turn_targets_and_broadcasts_tokens():
     assert turn_token_spans(trajectory) == [(0, 2), (2, 3)]
 
     value_out = {
-        'arq_v_values': [torch.tensor([0.2, 0.3])],
-        'arq_q_values': [torch.tensor([0.4, 0.5])],
-        'field_frames': {'arq_v_values': 'turn', 'arq_q_values': 'turn'},
+        "arq_v_values": [torch.tensor([0.2, 0.3])],
+        "arq_q_values": [torch.tensor([0.4, 0.5])],
+        "field_frames": {"arq_v_values": "turn", "arq_q_values": "turn"},
     }
-    scores = [{'rewards': {'orm': {'task': 1.0}}}]
+    scores = [{"rewards": {"orm": {"task": 1.0}}}]
     advantage = ARQPPOAdvantage(gamma=1.0, gae_lambda=0.95, normalize=False, reward_max=10.0)
     rows, summary = advantage._estimate(
         [trajectory],
@@ -98,14 +98,14 @@ def test_advantage_writes_turn_targets_and_broadcasts_tokens():
         value_out=value_out,
     )
     row = rows[0]
-    assert row['arq_turn_rewards'] == pytest.approx([0.0, 1.0])
-    assert row['arq_turn_dones'] == [False, False]
-    assert row['arq_turn_advantages'] == pytest.approx([0.765, 0.7])
-    assert row['advantages'] == pytest.approx([0.765, 0.765, 0.7])
-    assert row['returns'] == pytest.approx([0.965, 0.965, 1.0])
-    assert row['arq_v_targets'] == pytest.approx([0.965, 1.0])
-    assert row['arq_q_targets'] == pytest.approx([0.5, 1.0])
-    assert summary['num_turns'] == 2
+    assert row["arq_turn_rewards"] == pytest.approx([0.0, 1.0])
+    assert row["arq_turn_dones"] == [False, False]
+    assert row["arq_turn_advantages"] == pytest.approx([0.765, 0.7])
+    assert row["advantages"] == pytest.approx([0.765, 0.765, 0.7])
+    assert row["returns"] == pytest.approx([0.965, 0.965, 1.0])
+    assert row["arq_v_targets"] == pytest.approx([0.965, 1.0])
+    assert row["arq_q_targets"] == pytest.approx([0.5, 1.0])
+    assert summary["num_turns"] == 2
     validate_trajectory(row)
 
 
@@ -116,24 +116,24 @@ def test_env_close_is_not_double_counted_after_step_rewards():
         [2, 4],
         arq_turn_rewards=[1.0, 0.0],
         arq_turn_dones=[False, True],
-        rewards={'env': 3.0},
+        rewards={"env": 3.0},
     )
     value_out = {
-        'arq_v_values': [torch.tensor([0.0, 0.0])],
-        'arq_q_values': [torch.tensor([0.0, 0.0])],
-        'field_frames': {'arq_v_values': 'turn', 'arq_q_values': 'turn'},
+        "arq_v_values": [torch.tensor([0.0, 0.0])],
+        "arq_q_values": [torch.tensor([0.0, 0.0])],
+        "field_frames": {"arq_v_values": "turn", "arq_q_values": "turn"},
     }
     advantage = ARQPPOAdvantage(normalize=False, reward_max=10.0)
     rows, _ = advantage._estimate(
         [trajectory],
         [[0.0, 0.0]],
-        [{'rewards': {'orm': {}}}],
+        [{"rewards": {"orm": {}}}],
         ref_out=None,
         teacher_out=None,
         old_out=None,
         value_out=value_out,
     )
-    assert rows[0]['arq_turn_rewards'] == pytest.approx([1.0, 0.0])
+    assert rows[0]["arq_turn_rewards"] == pytest.approx([1.0, 0.0])
 
 
 def test_episode_outcome_is_added_once_to_the_final_collected_segment():
@@ -154,23 +154,23 @@ def test_episode_outcome_is_added_once_to_the_final_collected_segment():
         is_final_segment=True,
     )
     value_out = {
-        'arq_v_values': [torch.tensor([0.0]), torch.tensor([0.0])],
-        'arq_q_values': [torch.tensor([0.0]), torch.tensor([0.0])],
-        'field_frames': {'arq_v_values': 'turn', 'arq_q_values': 'turn'},
+        "arq_v_values": [torch.tensor([0.0]), torch.tensor([0.0])],
+        "arq_q_values": [torch.tensor([0.0]), torch.tensor([0.0])],
+        "field_frames": {"arq_v_values": "turn", "arq_q_values": "turn"},
     }
     advantage = ARQPPOAdvantage(normalize=False, reward_max=10.0)
     rows, summary = advantage._estimate(
         [first, second],
         [[0.0], [0.0]],
         [
-            {'rewards': {'orm': {'task': 1.0}}},
-            {'rewards': {'orm': {'task': 1.0}}},
+            {"rewards": {"orm": {"task": 1.0}}},
+            {"rewards": {"orm": {"task": 1.0}}},
         ],
         ref_out=None,
         teacher_out=None,
         old_out=None,
         value_out=value_out,
     )
-    assert rows[0]['arq_turn_rewards'] == pytest.approx([0.25])
-    assert rows[1]['arq_turn_rewards'] == pytest.approx([1.5])
-    assert summary['mean_reward'] == pytest.approx(0.875)
+    assert rows[0]["arq_turn_rewards"] == pytest.approx([0.25])
+    assert rows[1]["arq_turn_rewards"] == pytest.approx([1.5])
+    assert summary["mean_reward"] == pytest.approx(0.875)

@@ -160,9 +160,7 @@ def main() -> None:
         def evaluate(phase: str, rows: list[dict[str, Any]]) -> None:
             summary = summarize_rollouts(rows, value_token_ids)
             if summary["arq_value_token_hits"]:
-                raise RuntimeError(
-                    f"ARQ value tokens leaked into aligned evaluation {phase!r}"
-                )
+                raise RuntimeError(f"ARQ value tokens leaked into aligned evaluation {phase!r}")
             metrics = {
                 "event": "eval",
                 "algorithm": "aligned_vllm_policy",

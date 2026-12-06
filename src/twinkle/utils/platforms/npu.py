@@ -93,7 +93,7 @@ def _resolve_ascend_physical_device_id(device_id: int) -> int:
     return int(parts[device_id])
 
 
-def _get_npu_board_id_from_smi_mapping(device_id: int) -> Optional[int]:
+def _get_npu_board_id_from_smi_mapping(device_id: int) -> int | None:
     """Resolve the board index used by `npu-smi info -t board` from the chip mapping."""
     try:
         result = subprocess.run(

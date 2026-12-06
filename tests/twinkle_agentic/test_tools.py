@@ -1,9 +1,9 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 
 import time
-import pytest
-
 from types import SimpleNamespace
+
+import pytest
 
 from twinkle.data_format import ToolCall
 from twinkle.data_format.message import Tool as ToolInfo
@@ -11,7 +11,6 @@ from twinkle_agentic.envs.base import Env, StepResult
 from twinkle_agentic.envs.env_tool import EnvTool
 from twinkle_agentic.tools.base import Tool
 from twinkle_agentic.tools.tool_manager import ToolManager, _extract_name
-
 
 # Mock tools
 

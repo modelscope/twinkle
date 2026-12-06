@@ -792,7 +792,8 @@ class TrainableModel(ABC):
             raise ValueError(f'task {task!r} has no token-level labels; output_frame="response" does not apply')
         if output_fields and 'embeddings' in output_fields and task != 'embedding':
             raise ValueError(f'output_fields requested "embeddings" but task {task!r} does not produce them')
-        if output_fields and {'arq_v_values', 'arq_q_values'}.intersection(output_fields) and output_frame != 'response':
+        if (output_fields and {'arq_v_values', 'arq_q_values'}.intersection(output_fields)
+                and output_frame != 'response'):
             raise ValueError('ARQ V/Q outputs are turn-framed and require output_frame="response"')
         return output_frame, (frozenset(output_fields) if output_fields else None), task
 
@@ -853,7 +854,7 @@ class TrainableModel(ABC):
             positions_rows.append(positions.tolist())
             token_rows.append(token_ids)
         projected = dict(outputs)
-        frames: Dict[str, str] = {}
+        frames: dict[str, str] = {}
         for key in ('arq_v_values', 'arq_q_values'):
             channel = outputs.get(key)
             if channel is None:
