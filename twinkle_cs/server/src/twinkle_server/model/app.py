@@ -385,6 +385,7 @@ class ModelManagement(TrainingRuntime, TaskQueueMixin):
             deployment_name='Model',
             enable_admission_gate=True,
             on_backend_timeout=self._probe_after_timeout,
+            on_distributed_failure=self.mark_unhealthy,
             collect_width=len(actors) if actors else 1,
             telemetry_base_model=self._telemetry_base_model,
             compute_node=allocation_node,
@@ -445,17 +446,15 @@ class ModelManagement(TrainingRuntime, TaskQueueMixin):
 
     async def check_model_health(self) -> dict:
         """Run one coalesced actor probe outside the event loop."""
+        if self._model_unhealthy:
+            return {'healthy': False, 'detail': 'model runtime unavailable'}
         current = getattr(self, '_health_probe_task', None)
         if current is None or current.done():
             self._health_probe_task = asyncio.create_task(self._run_model_health_probe())
         return await asyncio.shield(self._health_probe_task)
 
-    def mark_unhealthy(self) -> None:
-        """Flag this training runtime unhealthy until the controller replaces it."""
-        self._model_unhealthy = True
-
     async def _probe_after_timeout(self) -> None:
-        self._model_unhealthy = True
+        self.mark_unhealthy()
 
     @property
     def is_full_mode(self) -> bool:

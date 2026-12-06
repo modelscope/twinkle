@@ -148,7 +148,7 @@ class RPC:
 
 class RuntimeQueue(TrainingRuntime, TaskQueueMixin):
 
-    def __init__(self, controller, state, instance):
+    def __init__(self, controller, state, instance, *, execution_timeout=0.1):
         self.state, self.replica_id = state, instance.instance_id
         from twinkle_server.state.training_records import TrainingRuntimeContext
         self.training_context = TrainingRuntimeContext(
@@ -158,11 +158,15 @@ class RuntimeQueue(TrainingRuntime, TaskQueueMixin):
             registry_name='test',
             controller_name='test')
         self._model_unhealthy = False
+        self.node_local_checkpoints = False
         self._training_controller = SimpleNamespace(
             **{name: RPC(getattr(controller, name))
                for name in ('admit', 'finish_operation', 'fail_instance')})
         self._init_task_queue(
-            TaskQueueConfig(execution_timeout=0.1, inline_fast_path_timeout=0.01), enable_admission_gate=True)
+            TaskQueueConfig(execution_timeout=execution_timeout, inline_fast_path_timeout=0.01),
+            enable_admission_gate=True,
+            on_distributed_failure=self.mark_unhealthy,
+        )
 
 
 async def settle(state, request_id):

@@ -38,6 +38,8 @@ from twinkle_server.telemetry.metrics import MetricsRegistry, TrainingInstanceMe
 
 logger = logging.getLogger(__name__.replace('twinkle_server', 'twinkle.server', 1))
 
+_RESIDENT_REBUILD_INTERVAL_S = 30
+
 
 class InstanceDriver(Protocol):
     async def allocate(self, instance: InstanceRecord, spec: TrainingModelConfig) -> dict[str, Any]: ...
@@ -96,6 +98,7 @@ class TrainingController:
         self._cleaning: set[str] = set()
         self._reconciling: set[str] = set()
         self._failed_instances: dict[str, FutureFailureRecord] = {}
+        self._resident_rebuild_after: dict[tuple[str, str], float] = {}
         self._lock = asyncio.Lock()
         self._ready = False
         self._metrics = MetricsRegistry.get()
@@ -170,9 +173,12 @@ class TrainingController:
             raise
         self._ready = True
 
-    @property
-    def residents_ready(self) -> bool:
-        return all(self.residents_ready_for(spec) for spec in self.config.models)
+    def residents_ready(self, base_model: str | None = None) -> bool:
+        return all(
+            self.residents_ready_for(spec)
+            for spec in self.config.models
+            if base_model is None or spec.name == base_model
+        )
 
     def residents_ready_for(self, spec: TrainingModelConfig) -> bool:
         return (
@@ -748,6 +754,10 @@ class TrainingController:
                 instance.state = "DRAINING"
                 instance.failure = failure.message
                 self._report_instance_metrics()
+                logger.warning(
+                    "Retiring training replica %s for %s (%s): %s",
+                    instance_id, instance.base_model, instance.mode, failure.reason_code,
+                )
         try:
             async with self._lock:
                 for training_id in instance.training_ids:
@@ -821,6 +831,9 @@ class TrainingController:
         # Rebuilding one specification must not stop expiry or other models.
         for spec in self.config.models:
             async with self._lock:
+                now = self.clock()
+                if now < self._resident_rebuild_after.get(spec.key, now):
+                    continue
                 matching = [item for item in self.instances.values() if (item.base_model, item.mode) == spec.key]
                 missing = self.lifecycle.missing(
                     matching,
@@ -832,6 +845,8 @@ class TrainingController:
                 )
                 for _ in range(missing):
                     await self._new_instance(spec, resident=True)
+                    # A repeatedly failing resident must not reallocate at every sweep.
+                    self._resident_rebuild_after[spec.key] = now + _RESIDENT_REBUILD_INTERVAL_S
         await self.store.cleanup_receipts()
         # Terminal diagnostics expire like their backend tombstones. Repeated
         # model creation must not grow controller memory for the server lifetime.
