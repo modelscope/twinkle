@@ -74,9 +74,16 @@ CHECKPOINT_ADAPTER_NAME = 'default'
 def _tied_duplicate_names(config, model) -> set:
     """State-dict names repeated because they share one tensor (tie_word_embeddings).
 
-    Keyed off the config (checking nested ``text_config`` too), not runtime storage identity,
-    which can be broken mid-run. Drop the head, keep the embedding; walk back over tuner wrapper
-    segments (``base_layer`` / ``modules_to_save.<adapter>``) to find the owning module.
+    Keyed off the config rather than runtime storage identity: the sharing can be broken apart
+    mid-run (an optimizer step or an FSDP all-gather may materialise the head as its own tensor).
+    The flag can sit on a nested ``text_config`` for multimodal shells, so check both. Drop the
+    head, keep the embedding: the receiver's traversal reaches the nested embedding first.
+
+    A tuner wrapper spells the untied reusable base as ``lm_head.base_layer.weight`` (LoRA /
+    trainable_tokens), so the direct-parent check alone lets the tied duplicate escape and the
+    shared storage gets EMA-blended twice. Walk back over the wrapper segments to find the owning
+    module. In contrast, ``modules_to_save`` owns an independent trainable copy even when the
+    surrounding config still says ``tie_word_embeddings=True``; those parameters must survive.
     """
     tied = getattr(config, 'tie_word_embeddings', None)
     if tied is None:
@@ -85,13 +92,15 @@ def _tied_duplicate_names(config, model) -> set:
         return set()
     names = set()
     for name in model.state_dict():
+        # modules_to_save keeps an independent trainable copy. It is not the tied
+        # storage even when the owning model config still says tie_word_embeddings.
+        if '.modules_to_save.' in name:
+            continue
         parts = name.split('.')
         i = len(parts) - 2  # owning module of the leaf parameter/buffer
         while i >= 0:
             if parts[i] in ('base_layer', 'original_module'):
                 i -= 1
-            elif i >= 1 and parts[i - 1] == 'modules_to_save':
-                i -= 2  # skip the adapter-name segment together with 'modules_to_save'
             else:
                 break
         if i >= 0 and parts[i] == 'lm_head':
@@ -982,7 +991,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             inputs['completion_mask'] = completion_mask
 
     def _postprocess_forward_outputs(self, outputs, *, labels, task, temperature, sampling_masks, return_logits,
-                                     loss_instance, replay=None, output_fields=frozenset()):
+                                     loss_instance, inputs=None, replay=None, output_fields=frozenset()):
         """Shared forward/forward_only tail: derive logps/entropy/values, then reclaim logits memory.
 
         ``replay`` is the ``(loss_mask, masked_labels, metadata)`` tuple from ``_prepare_sampling_replay``
@@ -996,6 +1005,10 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         loss_require_logps = (
             getattr(loss_instance, 'require_logps', True) or bool({'logps', 'entropies'}.intersection(output_fields)))
         loss_require_values = getattr(loss_instance, 'require_values', False) or 'values' in output_fields
+        loss_require_arq = (
+            getattr(loss_instance, 'require_arq_values', False)
+            or bool({'arq_v_values', 'arq_q_values'}.intersection(output_fields))
+        )
         if get_task_spec(task).requires_logps and labels is not None and loss_require_logps:
             if replay is not None:
                 loss_mask, masked_labels, replay_metadata = replay
@@ -1029,6 +1042,37 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         if loss_require_values:
             values = outputs['logits']
             outputs['values'] = values.squeeze(-1) if values.dim() == 3 and values.shape[-1] == 1 else values
+        if loss_require_arq:
+            from twinkle.arq import ARQConfig, readout_turn_values
+
+            if inputs is None:
+                raise ValueError('ARQ value outputs require the forward inputs')
+            required = ('positive_token_id', 'negative_token_id', 'value_temperature', 'reward_max')
+            missing = [name for name in required if getattr(loss_instance, name, None) is None]
+            if missing:
+                raise ValueError(
+                    f'ARQ value outputs require an ARQ loss configured with {missing}; '
+                    'set ARQPPOLoss before this forward')
+            if labels is None:
+                raise ValueError('ARQ value outputs require labels')
+            if outputs.get('lm_head') is None:
+                raise ValueError('ARQ value outputs require the fused LM-head forward context')
+            input_ids = inputs.get('input_ids')
+            if input_ids is None:
+                raise ValueError('ARQ value outputs require input_ids')
+            outputs.update(readout_turn_values(
+                input_ids=input_ids,
+                labels=labels,
+                completion_mask=inputs.get('completion_mask'),
+                hidden_states=outputs['logits'],
+                lm_head=outputs['lm_head'],
+                config=ARQConfig(
+                    positive_token_id=int(loss_instance.positive_token_id),
+                    negative_token_id=int(loss_instance.negative_token_id),
+                    value_temperature=float(loss_instance.value_temperature),
+                    reward_max=float(loss_instance.reward_max),
+                ),
+            ))
         outputs['past_key_values'] = None
         # Raw encoder-tower features are token-axis intermediates, not per-sample channels: the
         # sample-order merger cannot carry them; reclaim unconditionally so output key sets agree.
@@ -1208,7 +1252,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             **kwargs:
                 adapter_name: Lora adapter name.
                 output_fields: Explicitly request channels (logps/values/entropies/logits/
-                    embeddings/routed_experts), same contract as forward_only: derivation
+                    embeddings/routed_experts/arq_v_values/arq_q_values), same contract as forward_only: derivation
                     follows the request instead of the loss's require_* flags, and a field
                     this forward cannot produce fails loudly.
         Returns:
@@ -1317,6 +1361,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             sampling_masks=sampling_masks,
             return_logits=return_logits,
             loss_instance=loss_instance,
+            inputs=inputs,
             replay=(replay_loss_mask, replay_masked_labels, replay_metadata) if enable_sampling_replay else None,
             output_fields=output_fields,
         )
@@ -1360,7 +1405,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                     response_token_ids, frames declared in field_frames). The internal
                     training chain is never reshaped.
                 output_fields: Explicitly request channels (logps/values/entropies/logits/
-                    embeddings/routed_experts); derivation follows the request instead of the
+                    embeddings/routed_experts/arq_v_values/arq_q_values); derivation follows the request instead of the
                     loss's require_* flags. Requesting a field this forward cannot produce
                     fails loudly.
         Returns:
@@ -1372,7 +1417,8 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             # tuple rides dispatch untouched: a list would be sliced as a batch dimension.
             kwargs['output_fields'] = tuple(output_fields)
         response_rows = self._capture_response_rows(inputs)
-        inputs, kwargs = self._rollout_features(inputs, kwargs, lift=False)
+        lift_arq = bool({'arq_v_values', 'arq_q_values'}.intersection(output_fields or ()))
+        inputs, kwargs = self._rollout_features(inputs, kwargs, lift=lift_arq)
         if response_rows is not None:
             # Row identity for the response projection, captured before the feature split.
             kwargs['_response_rows'] = response_rows
@@ -1539,6 +1585,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                 sampling_masks=sampling_masks,
                 return_logits=return_logits,
                 loss_instance=loss_instance,
+                inputs=inputs,
                 replay=(replay_loss_mask, replay_masked_labels, replay_metadata) if enable_sampling_replay else None,
                 output_fields=output_fields,
             )
