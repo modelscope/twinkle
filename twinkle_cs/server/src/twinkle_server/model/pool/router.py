@@ -257,10 +257,20 @@ def build_training_router(config, model, namespace, http_options, deploy_options
         async def health(self=Depends(get_self)):
             diagnostic = await self.controller.diagnostics.remote(self.model.name)
             active = [item for item in diagnostic["instances"] if item["state"] != "STOPPED"]
+            # Adapter-free served DP width: a remote driver reads it before attaching an adapter to size
+            # its global batch by the DP the server's slice_dp shards by (the spec mesh is that width).
+            spec = next((m for m in self.config.models if m.name == self.model.name), None)
+            data_world_size = 1
+            if spec is not None:
+                from twinkle.utils.device_mesh import DeviceMesh
+
+                data_world_size = DeviceMesh.from_sizes(
+                    **spec.config.device_mesh.model_dump(exclude_none=True)).data_world_size
             return {
                 "healthy": diagnostic["ready"] and not any(item["state"] == "QUARANTINED" for item in active),
                 "status": "unloaded" if not active else "loaded",
                 "instances": active,
+                "data_world_size": data_world_size,
             }
 
         @app.post("/twinkle/{endpoint}")

@@ -221,18 +221,29 @@ class TransformerStrategyBase(ABC):
         from copy import deepcopy
 
         from peft import LoraConfig
+        from peft.tuners.tuners_utils import _maybe_include_all_linear_layers
 
         if not isinstance(config_or_dir, LoraConfig):
             return config_or_dir
         config = config_or_dir
         try:
+            from peft.utils import transformers_weight_conversion as _twc
             from peft.utils.transformers_weight_conversion import (
                 convert_peft_config_for_transformers,
                 get_model_conversion_mapping,
             )
         except ImportError:  # peft without the transformers-v5 weight conversion: nothing to probe
             return config
+        # Match the installed peft's injection order. peft >= 0.22 resolves the "all-linear" sentinel
+        # inside the MoE converter itself (_resolve_string_target_modules, fused-expert aware) and runs
+        # that converter BEFORE _maybe_include_all_linear_layers; pre-expanding here collects only
+        # nn.Linear modules and hides the fused-expert parameter targets, so the probe keeps the
+        # sentinel intact. peft 0.19 has no string resolver and char-splits the sentinel, so there the
+        # sentinel must already be module names before the converter runs.
+        string_resolving = hasattr(_twc, '_resolve_string_target_modules')
         probe = deepcopy(config)
+        if not string_resolving:
+            probe = _maybe_include_all_linear_layers(probe, model)
         convert_peft_config_for_transformers(probe, model, get_model_conversion_mapping(model))
         target_params = getattr(probe, 'target_parameters', None) or []
         if not target_params:
@@ -247,6 +258,10 @@ class TransformerStrategyBase(ABC):
                 f'lora_dropout={config.lora_dropout} is dropped: peft targets the fused expert parameters '
                 f'{sorted(target_params)} through ParamWrapper, which cannot apply dropout.')
             config.lora_dropout = 0.0
+        # Pre-expand the real config only for peft 0.19, whose get_peft_model converter char-splits the
+        # sentinel; peft >= 0.22 resolves the sentinel itself, so leave it intact for that converter.
+        if not string_resolving:
+            config = _maybe_include_all_linear_layers(config, model)
         return config
 
     def pretrained_load_context(self):

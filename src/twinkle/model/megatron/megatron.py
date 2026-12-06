@@ -218,7 +218,9 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         self.device_mesh = device_mesh
         self.mixed_precision = mixed_precision
         self._model_path = HubOperation.download_model(model_id, revision=kwargs.pop('revision', None))
-        self.tokenizer_id = kwargs.pop('tokenizer_id', self.model_id)
+        # Default to the resolved local dir, not the raw id: a hub scheme (ms://) is not a valid
+        # AutoTokenizer repo id, and the decision head / vocab-resize paths load the tokenizer directly.
+        self.tokenizer_id = kwargs.pop('tokenizer_id', self._model_path)
         self._default_tokenizer = None
         self.use_distributed_optimizer = kwargs.pop('use_distributed_optimizer', True)
         self.variable_seq_lengths = kwargs.get('variable_seq_lengths', True)
@@ -226,10 +228,12 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         self._router_replay_applied = False
         if self._router_replay_enabled:
             kwargs['moe_enable_routing_replay'] = True
-        # MTP switches are consumed HERE, not by the bridge: ``mtp_freeze`` is twinkle's
-        # "carry the heads, don't train them" switch and is not an mcore-bridge ModelConfig field,
-        # so forwarding it would raise TypeError at build time. Training itself needs no switch --
-        # ``mtp_num_layers`` (a real config field) turning the heads on is the whole contract.
+        # MTP switches forward to the bridge: ``mtp_freeze`` is an mcore-bridge ModelConfig field
+        # (gpt_model._freeze_mtp freezes the heads at build time, before the optimizer snapshots
+        # requires_grad). twinkle reads the intent non-destructively (get, not pop) so the value
+        # reaches the bridge, and keeps only the ``_mtp.frozen`` bookkeeping the LoRA warn/export
+        # reads -- the freeze itself has a single owner (the bridge). Training itself needs no
+        # switch -- ``mtp_num_layers`` (a real config field) turning the heads on is the whole contract.
         torch_util.set_device()
         # mcore requires an initialised process group even at world_size==1.
         self._try_init_process_group(force=True)
@@ -265,7 +269,7 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         # ``_attach_task_head``.
         task_head_loader = kwargs.pop('task_head_loader', None)
         task = kwargs.pop('task', None)
-        self._mtp_freeze_intent = bool(kwargs.pop('mtp_freeze', False))
+        self._mtp_freeze_intent = bool(kwargs.get('mtp_freeze', False))
         # Non-destructive: num_labels must stay in kwargs to reach ModelConfig for the seq_cls head
         # (popping it left num_labels=None and crashed OutputLayerLinear; defect68).
         num_labels = kwargs.get('num_labels', None)
@@ -311,11 +315,11 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         # MTP bookkeeping (pass gating, one-shot trainability warning, loss-tracker draining)
         # lives in the MtpTrainingState instance; the model keeps thin same-named shells below.
         self._mtp = MtpTrainingState()
+        # The bridge froze the MTP heads at build time (config.mtp_freeze -> gpt_model._freeze_mtp),
+        # before the optimizer_group snapshots requires_grad below, so a frozen head costs no Adam
+        # state while still riding the HF export the rollout weight sync reads. twinkle only records
+        # the intent for the LoRA warn_if_not_trainable / export paths (single freeze owner: bridge).
         self._mtp.frozen = self._mtp_freeze_intent
-        if self._mtp_freeze_intent:
-            # Before optimizer_group snapshots requires_grad below, so a frozen head costs no Adam
-            # state while still riding the HF export the rollout weight sync reads.
-            self._mtp.freeze(self.strategy.unwrap_model(self.model))
         # This correctly handles vocab sharding in Tensor Parallelism
         self.optimizer_group: Dict[str, MegatronOptimizerGroup] = {
             _default_adapter_name: self._construct_default_optimizer_group()
