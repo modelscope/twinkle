@@ -112,7 +112,9 @@ class MultiLoraMegatronModel(MegatronModel):
         self.mixed_precision = mixed_precision
 
         self._model_path = HubOperation.download_model(model_id, revision=kwargs.pop('revision', None))
-        self.tokenizer_id = kwargs.pop('tokenizer_id', self.model_id)
+        # Default to the resolved local dir, not the raw id: a hub scheme (ms://) is not a valid
+        # AutoTokenizer repo id, and the decision head / vocab-resize paths load the tokenizer directly.
+        self.tokenizer_id = kwargs.pop('tokenizer_id', self._model_path)
         self._default_tokenizer = None
         self.use_distributed_optimizer = False
         kwargs.pop('use_distributed_optimizer', None)
@@ -123,9 +125,44 @@ class MultiLoraMegatronModel(MegatronModel):
         self._router_replay_applied = False
         if self._router_replay_enabled:
             kwargs['moe_enable_routing_replay'] = True
-        # Same twinkle-side MTP switch the parent pops: it is not an mcore-bridge ModelConfig field,
-        # so letting it through is a TypeError at build time.
-        self._mtp_freeze_intent = bool(kwargs.pop('mtp_freeze', False))
+        # Same twinkle-side MTP intent the parent reads: non-destructive (get, not pop) so mtp_freeze
+        # forwards to the bridge ModelConfig, which freezes the heads at build time (single owner).
+        self._mtp_freeze_intent = bool(kwargs.get('mtp_freeze', False))
+        # Multi-tenant compile determinism (A-02 residual root cause).
+        # The shared backbone's torch.compile regions (megatron jit_fuser, TE lazy_compile,
+        # mcore-bridge helpers) default to static-first + automatic_dynamic_shapes: the FIRST
+        # tenant's first micro-batch shape compiles a STATIC kernel, the next distinct shape
+        # recompiles a DYNAMIC one, and dynamo's cache is matched newest-first -- so once a dynamic
+        # entry exists, even a later call whose shape EQUALS the original static entry runs the
+        # DYNAMIC kernel. Which kernel a tenant's step-1 micro-batch gets therefore depends on the
+        # OTHER tenants' fb arrival order (task-queue round-robin): a same-slot B reproduced step-1
+        # grad_norm 12.587186 (static, B-first/solo) vs 12.582106 (dynamic, A-first) across otherwise
+        # identical rounds. Pin every shape to its own STATIC specialization (no automatic dynamic
+        # entry to shadow it) so kernel choice -- and training numerics -- cannot depend on tenant
+        # arrival order. Static inductor reductions are deterministic; the dynamic-from-start path
+        # was measured to introduce run-to-run drift, so it is deliberately NOT used here. The
+        # recompile cache is raised so variable-length micro-batches keep hitting static kernels
+        # instead of falling back to eager. Single-tenant MegatronModel keeps the default.
+        import torch._dynamo
+        _dc = torch._dynamo.config
+        _dc.automatic_dynamic_shapes = False
+        # Write the CANONICAL recompile-limit knobs directly, exactly like the
+        # automatic_dynamic_shapes write above. The deprecated ``cache_size_limit`` /
+        # ``accumulated_cache_size_limit`` aliases resolve their target through
+        # ``importlib.import_module('torch._dynamo.config')`` + ``setattr``; in the Ray compute
+        # actor that alias path did NOT persist to the forward_backward compile context (server
+        # warnings still showed ``config.recompile_limit (8)`` while the direct
+        # automatic_dynamic_shapes=False write WAS effective), so variable-length micro-batches
+        # fell back to eager in an fb-arrival-order-dependent way and step2+ numerics diverged
+        # across rounds. Setting the canonical names uses the same direct ContextVar write path
+        # as automatic_dynamic_shapes, which is proven effective here. Older torch (<2.9) keeps
+        # the canonical ``cache_size_limit`` name, so fall back to it when recompile_limit is absent.
+        if hasattr(_dc, 'recompile_limit'):
+            _dc.recompile_limit = max(_dc.recompile_limit, 256)
+            _dc.accumulated_recompile_limit = max(_dc.accumulated_recompile_limit, 1024)
+        else:
+            _dc.cache_size_limit = max(_dc.cache_size_limit, 256)
+            _dc.accumulated_cache_size_limit = max(_dc.accumulated_cache_size_limit, 1024)
         torch_util.set_device()
         # mcore requires an initialised process group even at world_size==1.
         self._try_init_process_group(force=True)
@@ -179,20 +216,23 @@ class MultiLoraMegatronModel(MegatronModel):
         self.task_head_slots = MultiLoraTaskHeadSlots(
             max_loras, max_num_labels=max_num_labels, decision_loader=task_head_loader)
         self._build_task_head_slots()
-        self.model = self.strategy.wrap_model(self.model)
-        self.strategy.finish_param_config(self.model, None)
-        self.multi_adapter.save_initial_weights()
-        # The wrap broadcast the parameters across DP; a release must restore that basis.
-        self.task_head_slots.refresh_initial_weights(self._task_head_host(), self.multi_adapter._read_param_tensor)
+        # Head leaves must be trainable while mcore DDP wraps (the reducer discovers them once),
+        # then freeze every unbound leaf -- the head-side twin of the LoRA slot mask.
+        with self.task_head_slots.trainable_slots(self._task_head_host()):
+            self.model = self.strategy.wrap_model(self.model)
+            self.strategy.finish_param_config(self.model, None)
+            self.multi_adapter.save_initial_weights()
+            # The wrap broadcast the parameters across DP; a release must restore that basis.
+            self.task_head_slots.refresh_initial_weights(self._task_head_host(), self.multi_adapter._read_param_tensor)
         self._model_wrapped = True
         self._finish_config = True
         # Active group for compatibility with single adapter
         self.active_group = None
         # Inherited forward_backward reads this before any tenant adapter is added.
         self._mtp = MtpTrainingState()
+        # The bridge froze the heads at build time (config.mtp_freeze); twinkle only records the
+        # intent for the LoRA warn/export paths (single freeze owner: the bridge).
         self._mtp.frozen = self._mtp_freeze_intent
-        if self._mtp_freeze_intent:
-            self._mtp.freeze(self.strategy.unwrap_model(self.model))
         self.multi_adapter.reset_adapter_status()
         # Per-tenant gradients parked between requests; see ``_stashed_gradients``.
         self._tenant_grads: Dict[str, Dict[nn.Parameter, Optional[torch.Tensor]]] = {}

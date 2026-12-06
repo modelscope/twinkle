@@ -248,6 +248,23 @@ class NativeFSDPStrategy(TransformerStrategyBase):
             if ep_enabled and layer_pairs and self.fsdp_config.get('manual_prefetch', False):
                 _setup_manual_prefetch([lp[0] for lp in layer_pairs])
 
+            # Frozen towers are passed as ignored_params, so FSDP2 neither shards nor device-places
+            # them; they stay on the CPU/meta device from_pretrained left them on while CUDA inputs
+            # reach the tower (conv/embedding device checks fail). Place them on the worker's local
+            # device explicitly. Under rank0 meta broadcast their weights are restored from the
+            # captured source state dict first, since the sharded broadcast skips ignored params.
+            local_device = torch.device(Platform.get_local_device())
+            for path in self.fsdp_config.get('ignored_modules') or ():
+                tower = model.get_submodule(path)
+                if use_meta:
+                    tower_sd = {
+                        k[len(path) + 1:]: v
+                        for k, v in (original_sd or {}).items() if k.startswith(path + '.')
+                    }
+                    if tower_sd:
+                        tower.load_state_dict(tower_sd, strict=False, assign=True)
+                tower.to(local_device)
+
             if ep_enabled:
                 _rebuild_ep_param_groups(model)
 
@@ -331,12 +348,14 @@ class NativeFSDPStrategy(TransformerStrategyBase):
         from torch.distributed.checkpoint.state_dict import set_optimizer_state_dict
 
         optim_state = {}
-        empty_states = None
+        empty_states = set()
         if Platform.is_master():
             optim_state = torch.load(input_path, map_location='cpu', weights_only=True)
             remap_optimizer_state_names(optim_state, param_name_mapping or {})
-        if param_state_transform is not None:
-            transform_optimizer_state_tensors(optim_state, param_state_transform)
+            # The save side writes an empty snapshot for every uninitialized Adam slot; collect
+            # them here so the load side can keep those slots lazy. This path is only reached with
+            # param_state_transform=None (the transform branch above returns early), so the
+            # collection must not be guarded on it.
             empty_states = {name for name, value in optim_state['state'].items() if not value}
         if dist.is_initialized():
             payload = [empty_states]
@@ -643,7 +662,17 @@ def _get_decoder_layers(model: nn.Module) -> Optional[List[nn.Module]]:
             if module is not model and module.__class__.__name__ in no_split_modules
         ]
         if layers:
-            return layers
+            # Composite checkpoints (e.g. Qwen2.5-Omni) declare both whole sub-models and their
+            # inner layers in _no_split_modules, so the union matches nested ancestors and
+            # descendants. fully_shard on an ancestor and then its descendant with the same mesh
+            # raises "Cannot concatenate overlapping meshes". Keep only the innermost split units;
+            # the ancestors are sharded by the final fully_shard(model).
+            layer_set = set(layers)
+            layers = [
+                m for m in layers
+                if not ((set(m.modules()) - {m}) & layer_set)
+            ]
+            return layers or None
 
     inner_model = getattr(model, 'model', None)
     if inner_model is not None:

@@ -217,9 +217,16 @@ class ModelLoaderProtocol(Protocol):
     """
 
     def prepare(self, model_dir: str, *, trust_remote_code: Optional[bool] = None, revision: Optional[str] = None,
-                torch_dtype: Optional['torch.dtype'] = None, attn_implementation: Optional[str] = None) -> Tuple['PretrainedConfig', Any]:
+                torch_dtype: Optional['torch.dtype'] = None, attn_implementation: Optional[str] = None,
+                rope_scaling: Optional[Any] = None, max_model_len: Optional[int] = None) -> Tuple['PretrainedConfig', Any]:
         """config -> processor as one sequence (``build_config``/``process_config``/``build_processor``/
-        ``process_tokenizer`` under the loader's remote-code module lock)."""
+        ``process_tokenizer`` under the loader's remote-code module lock), with the rope override applied
+        to the config before the model builds."""
+        ...
+
+    def checkpoint_load_args(self, model_dir: str) -> Dict[str, Any]:
+        """The load-affecting keys (new_special_tokens / rope_scaling / max_model_len) a checkpoint
+        persisted in its args.json, so the engine reaches prepare/finalize_load with training-side values."""
         ...
 
     def build_config(self, model_dir: str, **kwargs) -> 'PretrainedConfig':
@@ -244,6 +251,15 @@ class ModelLoaderProtocol(Protocol):
         ...
 
     def process_model(self, model: 'PreTrainedModel') -> 'PreTrainedModel':
+        ...
+
+    def finalize_load(self, model: Optional['PreTrainedModel'], processor: Any, info: Any, model_dir: str,
+                      *, new_special_tokens: Optional[list] = None, pad_token_id: Optional[int] = None) -> int:
+        """Post-build steps shared by the training builder and the transformers sampler engine:
+        grow the encoding tokenizer with the training new special tokens, normalize pad/eos, attach
+        model_info / model_meta / model_dir, initialize generation_config and write pad_token_id.
+        ``model=None`` finalizes the processor alone; ``new_special_tokens=None`` resolves them from
+        the checkpoint args.json. Returns the resolved pad id. Training-only steps stay in the builder."""
         ...
 
     def prepare_model_for_training(self, model: 'PreTrainedModel', strategy: Any) -> None:

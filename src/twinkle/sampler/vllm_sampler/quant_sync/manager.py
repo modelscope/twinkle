@@ -52,10 +52,42 @@ class _QuantState:
 _quant_state = _QuantState()
 
 
+def _online_fp8_weight_keys(quant_config):
+    """Yield the weight QuantKeys an ``OnlineQuantizationConfig`` resolves to.
+
+    Covers the ``linear``/``moe`` specs (the ``fp8_per_tensor``/``fp8_per_block``/
+    ``fp8_per_channel`` shorthands) and per-layer ``targets`` overrides, resolved
+    through vLLM's own shorthand table so a target naming an fp8 recipe is seen too.
+    """
+    args = getattr(quant_config, 'args', None)
+    if args is None:
+        return
+    for attr in ('linear', 'moe'):
+        spec = getattr(args, attr, None)
+        if spec is not None:
+            yield getattr(spec, 'weight', None)
+    targets = getattr(args, 'targets', None)
+    if targets:
+        from vllm.config.quantization import _ONLINE_SHORTHANDS
+        for shorthand in targets.values():
+            sub = _ONLINE_SHORTHANDS.get(shorthand)
+            if sub is None:
+                continue
+            for attr in ('linear', 'moe'):
+                spec = getattr(sub, attr, None)
+                if spec is not None:
+                    yield getattr(spec, 'weight', None)
+
+
 def is_quantized_sync_model(vllm_config) -> bool:
     """Whether weight sync into this engine has to go through quantization.
 
-    True when vLLM built the model with a block-FP8 quant config
+    True when vLLM built the model with a block-FP8 quant config, or with an
+    online FP8 config (vLLM 0.33 resolves the deprecated ``--quantization fp8``
+    and the ``fp8_per_tensor``/``fp8_per_block``/``fp8_per_channel`` shorthands to
+    ``OnlineQuantizationConfig``). The online methods quantize the bf16 checkpoint
+    at load; the refit pipeline already stages and re-quantizes them, so only this
+    detection has to recognize the config for the quantized sync path to engage.
     """
     if vllm_config is None:
         return False
@@ -66,6 +98,19 @@ def is_quantized_sync_model(vllm_config) -> bool:
             from vllm.model_executor.layers.quantization.fp8 import Fp8Config
             if isinstance(quant_config, Fp8Config):
                 return True
+        except ImportError:
+            pass
+        try:
+            from vllm.model_executor.layers.quantization.online.base import OnlineQuantizationConfig
+            if isinstance(quant_config, OnlineQuantizationConfig):
+                from vllm.model_executor.layers.quantization.utils.quant_utils import (
+                    kFp8Static128BlockSym,
+                    kFp8StaticChannelSym,
+                    kFp8StaticTensorSym,
+                )
+                fp8_keys = {kFp8StaticTensorSym, kFp8Static128BlockSym, kFp8StaticChannelSym}
+                if any(key in fp8_keys for key in _online_fp8_weight_keys(quant_config)):
+                    return True
         except ImportError:
             pass
 
