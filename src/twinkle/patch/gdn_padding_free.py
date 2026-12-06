@@ -23,8 +23,11 @@ def _find_gdn_class_pairs(module: Optional[torch.nn.Module], enable_sp: bool):
         # Match concrete classes without inheriting support through the MRO.
         if not is_gated_delta_net(gdn):
             continue
-        # Qwen4Exp forwards varlen kwargs natively; its decoder also owns PLE and hyper-connections.
-        decoder_cls = None if type(gdn).__name__ == 'Qwen4ExpTextGatedDeltaNet' else type(layer)
+        # Qwen4Exp and Qwen4Moe forward varlen kwargs natively; their decoder layers also own
+        # PLE and 4-stream hyper-connections, so leave the decoder layer unpatched.
+        decoder_cls = (
+            None if type(gdn).__name__ in {'Qwen4ExpTextGatedDeltaNet', 'Qwen4MoeTextGatedDeltaNet'} else type(layer)
+        )
         pair = (decoder_cls, type(gdn))
         if pair not in class_pairs:
             class_pairs.append(pair)

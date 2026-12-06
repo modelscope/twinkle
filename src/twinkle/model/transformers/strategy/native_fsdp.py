@@ -118,6 +118,11 @@ class NativeFSDPStrategy(TransformerStrategyBase):
             return (model, *optimizers)
         fsdp_mesh = _build_fsdp_mesh(self.device_mesh)
         if fsdp_mesh is None:
+            # Pin frozen host-resident tables (e.g. Qwen4 20B PLE n-gram table) on CPU
+            # before moving the rest of the model to the local accelerator.
+            from twinkle.model.host_embedding import HostEmbedding
+
+            HostEmbedding.pin_frozen_ple_embeddings(model)
             # FSDP has nothing to shard with a single rank, but callers still expect the model
             # placed on the worker's local device before CUDA inputs reach it.
             model = model.to(torch.device(Platform.get_local_device()))
@@ -130,6 +135,10 @@ class NativeFSDPStrategy(TransformerStrategyBase):
                     _unbind_optimizer_params(optimizer)
 
             use_meta = self.use_rank0_pretrained_broadcast()
+            if not use_meta:
+                from twinkle.model.host_embedding import HostEmbedding
+
+                HostEmbedding.pin_frozen_ple_embeddings(model)
 
             original_sd = None
             saved_buffers = None

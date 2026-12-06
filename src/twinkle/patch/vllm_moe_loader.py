@@ -2,59 +2,81 @@
 # reference from https://github.com/volcengine/verl/blob/main/verl/utils/vllm/patch.py
 
 # Register each MoE model separately so an unsupported vLLM version only skips that model.
+import importlib
+import logging
+from collections.abc import Iterable
+
 from .base import Patch
+
+logger = logging.getLogger(__name__)
 
 SUPPORTED_MOE_MODELS = []
 
-try:
-    from vllm.model_executor.models.deepseek_v2 import DeepseekV2ForCausalLM, DeepseekV3ForCausalLM
 
-    SUPPORTED_MOE_MODELS.append(DeepseekV2ForCausalLM)
-    SUPPORTED_MOE_MODELS.append(DeepseekV3ForCausalLM)
-except ImportError:
-    pass
+def _register_moe_models(module_path: str, class_names: Iterable[str]) -> None:
+    try:
+        module = importlib.import_module(module_path)
+    except ImportError:
+        return
+    except Exception as exc:
+        logger.warning('Skipping optional MoE model registration from %s: %s', module_path, exc)
+        return
+    for class_name in class_names:
+        cls = getattr(module, class_name, None)
+        if cls is not None and cls not in SUPPORTED_MOE_MODELS:
+            SUPPORTED_MOE_MODELS.append(cls)
 
-try:
-    from vllm.model_executor.models.mixtral import MixtralForCausalLM
 
-    SUPPORTED_MOE_MODELS.append(MixtralForCausalLM)
-except ImportError:
-    pass
+_register_moe_models('vllm.model_executor.models.deepseek_v2', ('DeepseekV2ForCausalLM', 'DeepseekV3ForCausalLM'))
+_register_moe_models('vllm.model_executor.models.mixtral', ('MixtralForCausalLM',))
+_register_moe_models('vllm.model_executor.models.qwen2_moe', ('Qwen2MoeForCausalLM',))
+_register_moe_models('vllm.model_executor.models.qwen3_moe', ('Qwen3MoeForCausalLM',))
+_register_moe_models('vllm.model_executor.models.qwen3_vl_moe', ('Qwen3MoeLLMForCausalLM',))
+_register_moe_models('vllm.model_executor.models.qwen3_next', ('Qwen3NextForCausalLM',))
+_register_moe_models('vllm.model_executor.models.kimi_vl', ('KimiVLForConditionalGeneration',))
+_register_moe_models(
+    'vllm.models.qwen4_exp.amd.model',
+    (
+        'Qwen4ExpForCausalLM',
+        'Qwen4ExpForConditionalGeneration',
+        'Qwen4MoeForCausalLM',
+        'Qwen4MoeForConditionalGeneration',
+    ),
+)
+_register_moe_models(
+    'vllm.models.qwen4_exp.nvidia.model',
+    (
+        'Qwen4ExpForCausalLM',
+        'Qwen4ExpForConditionalGeneration',
+        'Qwen4MoeForCausalLM',
+        'Qwen4MoeForConditionalGeneration',
+    ),
+)
+_register_moe_models(
+    'vllm_ascend.models.qwen4_exp.model',
+    (
+        'AscendQwen4ExpForCausalLM',
+        'AscendQwen4ExpForConditionalGeneration',
+        'AscendQwen4MoeForCausalLM',
+        'AscendQwen4MoeForConditionalGeneration',
+    ),
+)
 
-try:
-    from vllm.model_executor.models.qwen2_moe import Qwen2MoeForCausalLM
 
-    SUPPORTED_MOE_MODELS.append(Qwen2MoeForCausalLM)
-except ImportError:
-    pass
-
-try:
-    from vllm.model_executor.models.qwen3_moe import Qwen3MoeForCausalLM
-
-    SUPPORTED_MOE_MODELS.append(Qwen3MoeForCausalLM)
-except ImportError:
-    pass
-
-try:
-    from vllm.model_executor.models.qwen3_vl_moe import Qwen3MoeLLMForCausalLM
-
-    SUPPORTED_MOE_MODELS.append(Qwen3MoeLLMForCausalLM)
-except ImportError:
-    pass
-
-try:
-    from vllm.model_executor.models.qwen3_next import Qwen3NextForCausalLM
-
-    SUPPORTED_MOE_MODELS.append(Qwen3NextForCausalLM)
-except ImportError:
-    pass
-
-try:
-    from vllm.model_executor.models.kimi_vl import KimiVLForConditionalGeneration
-
-    SUPPORTED_MOE_MODELS.append(KimiVLForConditionalGeneration)
-except ImportError:
-    pass
+def _resolve_moe_weight_owner(experts):
+    """Unwrap LoRA / MoERunner wrappers to find the module owning ``weight_loader``."""
+    seen: set[int] = set()
+    cur = experts
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        loader = getattr(cur, 'weight_loader', None)
+        if callable(loader):
+            return cur
+        next_mod = getattr(cur, 'base_layer', None)
+        if next_mod is None:
+            next_mod = getattr(cur, 'routed_experts', None)
+        cur = next_mod
+    return None
 
 
 def patch_qwen35_moe_is_3d_moe_weight_false() -> None:
@@ -65,6 +87,8 @@ def patch_qwen35_moe_is_3d_moe_weight_false() -> None:
         Qwen3_5MoeForConditionalGeneration.is_3d_moe_weight = False
     except ImportError:
         pass
+    except Exception as exc:
+        logger.warning('Skipping Qwen3.5 MoE is_3d_moe_weight patch due to backend init error: %s', exc)
 
 
 class VLLMMoEWeights(Patch):
@@ -88,7 +112,7 @@ class VLLMMoEWeights(Patch):
             from vllm.model_executor.models.mixtral import MixtralForCausalLM
 
             MLP_ATTR_MAPPING[MixtralForCausalLM] = 'block_sparse_moe'
-        except ImportError:
+        except Exception:
             pass
 
         DEFAULT_MLP_ATTR = 'mlp'
@@ -106,23 +130,24 @@ class VLLMMoEWeights(Patch):
         if inner_model is None:
             raise ValueError("The provided model does not have a valid 'model' or 'language_model' attribute.")
 
-        # TODO(@leisuzz): class Qwen3MoeLLMForCausalLM is not available if VLLM version < 0.11.0,
-        # will update the 'if statement' with 'isinstance' when verl commonly use VLLM version >= 0.11.0
-        if type(inner_model).__name__ == 'Qwen3MoeLLMForCausalLM':
-            inner_model = inner_model.model  # Reassign inner_model in Qwen3-vl
+        # Multimodal wrappers (Qwen3-VL, Qwen4ExpForConditionalGeneration, etc.) nest the
+        # text backbone under ``language_model.model.layers``.
+        if not hasattr(inner_model, 'layers') and hasattr(inner_model, 'model'):
+            inner_model = inner_model.model
 
-        for layer_idx, layer in enumerate(inner_model.layers):
+        for layer in inner_model.layers:
             mlp_attr = MLP_ATTR_MAPPING.get(original_model_type, DEFAULT_MLP_ATTR)
 
             mlp = getattr(layer, mlp_attr, None)
             if not mlp:
                 continue
 
-            experts = getattr(mlp, 'experts', None)
-            if not experts or not hasattr(experts, 'weight_loader'):
+            experts = _resolve_moe_weight_owner(getattr(mlp, 'experts', None))
+            if experts is None:
                 continue
 
-            # Patch the weight loaders
+            # Patch missing weight loaders without clobbering native per-parameter loaders.
             for name, param in mlp.named_parameters():
-                if 'w13_weight' in name or 'w2_weight' in name:
+                is_moe_weight = 'w13_weight' in name or 'w2_weight' in name
+                if is_moe_weight and not callable(getattr(param, 'weight_loader', None)):
                     param.weight_loader = experts.weight_loader

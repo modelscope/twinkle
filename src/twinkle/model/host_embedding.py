@@ -1,7 +1,41 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
+import os
 
 import torch
 from torch import nn
+
+from twinkle import get_logger
+
+logger = get_logger()
+
+_FALSEY_ENV = frozenset({'', '0', 'false', 'no', 'off'})
+
+
+def _parse_offload_override() -> bool | None:
+    """Resolve optional ``NGRAM_EMBEDDING_CPU_OFFLOAD`` / ``PLE_CPU_OFFLOAD`` override."""
+    raw = os.environ.get('NGRAM_EMBEDDING_CPU_OFFLOAD')
+    if raw is None:
+        raw = os.environ.get('PLE_CPU_OFFLOAD')
+    if raw is None:
+        return None
+    return raw.strip().lower() not in _FALSEY_ENV
+
+
+def _iter_ple_ngram_embeddings(model: nn.Module):
+    """Yield ``(ple_embedding_container, ngram_embedding)`` pairs for Qwen4 PLE layers."""
+    seen: set[int] = set()
+    for module in model.modules():
+        ple_embedding = getattr(module, 'ple_embedding', None)
+        if not isinstance(ple_embedding, nn.Module):
+            continue
+        ngram_mod = getattr(ple_embedding, 'ngram_embedding', None)
+        if not isinstance(ngram_mod, nn.Embedding) or isinstance(ngram_mod, HostEmbedding):
+            continue
+        mod_id = id(ple_embedding)
+        if mod_id in seen:
+            continue
+        seen.add(mod_id)
+        yield ple_embedding, ngram_mod
 
 
 class HostEmbedding(nn.Module):
@@ -48,6 +82,35 @@ class HostEmbedding(nn.Module):
         if event is not None:
             event.record()
         return rows.view(*input_ids.shape, table.shape[-1])
+
+    @classmethod
+    def pin_frozen_ple_embeddings(cls, model: nn.Module) -> int:
+        """Pin Qwen4 PLE n-gram tables on CPU so FSDP2/device placement never moves them.
+
+        Default (env unset): offloads only materialized frozen tables (e.g. LoRA), keeping
+        trainable tables on the accelerator under full fine-tuning.
+        ``NGRAM_EMBEDDING_CPU_OFFLOAD=1`` (or legacy ``PLE_CPU_OFFLOAD=1``) forces offload
+        and freezes trainable tables; ``=0`` disables host pinning completely.
+        """
+        forced = _parse_offload_override()
+        if forced is False:
+            return 0
+        pinned = 0
+        for ple_embedding, ngram_mod in _iter_ple_ngram_embeddings(model):
+            weight = getattr(ngram_mod, 'weight', None)
+            if weight is None or weight.is_meta:
+                continue
+            offload = forced if forced is not None else not weight.requires_grad
+            if not offload:
+                continue
+            if weight.requires_grad:
+                weight.requires_grad_(False)
+                logger.warning(
+                    'NGRAM_EMBEDDING_CPU_OFFLOAD: freezing and pinning PLE n-gram table on CPU host memory.'
+                )
+            ple_embedding.ngram_embedding = cls(ngram_mod)
+            pinned += 1
+        return pinned
 
     @staticmethod
     def load_host_state(model, state_dict):
