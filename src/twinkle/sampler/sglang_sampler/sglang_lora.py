@@ -94,9 +94,6 @@ def transform_state_dict(state_dict: Dict[str, Any], model_config: Dict[str, Any
     """
     import torch
 
-    cfg = _text_config(model_config)
-    key_dim = int(cfg['linear_key_head_dim']) * int(cfg['linear_num_key_heads'])
-    value_dim = int(cfg['linear_value_head_dim']) * int(cfg['linear_num_value_heads'])
     out: Dict[str, Any] = {}
     # group keys by (prefix, module, factor) so we can find the qkv/z and b/a partners
     for name, tensor in state_dict.items():
@@ -126,6 +123,11 @@ def transform_state_dict(state_dict: Dict[str, Any], model_config: Dict[str, Any
             for sub in ('q', 'k', 'v'):
                 out[f'{prefix}in_proj_{sub}.lora_A.weight'] = tensor.clone()
         else:
+            # The GDN head dims are read only once a GDN factor is met: a non-GDN adapter (regex
+            # target_modules included) never gets here and its config carries no such keys.
+            cfg = _text_config(model_config)
+            key_dim = int(cfg['linear_key_head_dim']) * int(cfg['linear_num_key_heads'])
+            value_dim = int(cfg['linear_value_head_dim']) * int(cfg['linear_num_value_heads'])
             b_q, b_k, b_v = torch.split(tensor, [key_dim, key_dim, value_dim], dim=0)
             out[f'{prefix}in_proj_q.lora_B.weight'] = b_q.clone()
             out[f'{prefix}in_proj_k.lora_B.weight'] = b_k.clone()

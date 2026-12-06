@@ -2,38 +2,36 @@
 """The torch (pt) backend must satisfy the server's streaming actor contract.
 
 ``/twinkle/sample_stream`` drives generation through ``actor.sample_stream_to_queue``
-(twinkle_handlers.py). The bare TransformersSampler only declares the ``sample_stream``
-generator, so the server-side wrapper must supply the queue bridge -- regression for the
-A-06 pt_stream zero-delta failure (HTTP 200, one error event, no token deltas).
+(twinkle_handlers.py). TransformersSampler declares that queue bridge itself, the same
+place vLLMSampler / SGLangSampler do -- regression for the A-06 pt_stream zero-delta
+failure (HTTP 200, one error event, no token deltas).
 """
 
 from __future__ import annotations
 
-import pytest
 from twinkle_server.sampler import app as sampler_app
-from twinkle_server.sampler.backends import transformers_server
-from twinkle_server.sampler.backends.transformers_server import ServerTransformersSampler
 
 from twinkle.sampler import TransformersSampler
 
 
-def test_torch_selector_constructs_server_wrapper(monkeypatch):
+def test_torch_selector_constructs_transformers_sampler(monkeypatch):
     built = {}
 
     class Stub:
         def __init__(self, **kw):
             built.update(kw)
 
-    monkeypatch.setattr(transformers_server, "ServerTransformersSampler", Stub)
+    import twinkle.sampler
+
+    monkeypatch.setattr(twinkle.sampler, "TransformersSampler", Stub)
     out = sampler_app._make_torch_sampler({"model_id": "mid", "engine_args": {"dtype": "auto"}})
     assert isinstance(out, Stub)
     assert built == {"model_id": "mid", "engine_args": {"dtype": "auto"}}
 
 
-def test_wrapper_declares_the_streaming_actor_bridge():
-    assert issubclass(ServerTransformersSampler, TransformersSampler)
+def test_sampler_declares_the_streaming_actor_bridge():
     # The exact method name the sample_stream handler calls on the actor handle.
-    assert callable(getattr(ServerTransformersSampler, "sample_stream_to_queue", None))
+    assert callable(getattr(TransformersSampler, "sample_stream_to_queue", None))
 
 
 def test_bridge_delegates_to_shared_stream_to_queue(monkeypatch):
@@ -54,7 +52,7 @@ def test_bridge_delegates_to_shared_stream_to_queue(monkeypatch):
     monkeypatch.setattr(streaming, "stream_to_queue", fake_stream_to_queue)
     dummy_self = object()
     queue, inputs, params = object(), [{"messages": []}], {"max_tokens": 8}
-    ServerTransformersSampler.sample_stream_to_queue(dummy_self, queue, inputs, params, "adapter-1", "/some/path")
+    TransformersSampler.sample_stream_to_queue(dummy_self, queue, inputs, params, "adapter-1", "/some/path")
     assert recorded == {
         "sampler": dummy_self,
         "queue": queue,
@@ -66,9 +64,9 @@ def test_bridge_delegates_to_shared_stream_to_queue(monkeypatch):
 
 
 def test_other_backend_builders_unchanged():
-    # The fix is scoped to the torch seam; vllm/sglang/mock keep their constructors.
+    # The torch seam constructs the sampler directly; vllm/sglang/mock keep their constructors.
     import inspect
 
     for name in ("_make_vllm_sampler", "_make_sglang_sampler", "_make_mock_sampler"):
         src = inspect.getsource(getattr(sampler_app, name))
-        assert "ServerTransformersSampler" not in src
+        assert "TransformersSampler" not in src

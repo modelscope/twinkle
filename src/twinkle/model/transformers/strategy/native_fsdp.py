@@ -310,8 +310,8 @@ class NativeFSDPStrategy(TransformerStrategyBase):
             if Platform.is_master():
                 optim_state = optimizer.state_dict()
                 remap_optimizer_state_names(optim_state, param_name_mapping or {})
-            if param_state_transform is not None:
-                transform_optimizer_state_tensors(optim_state, param_state_transform)
+                if param_state_transform is not None:
+                    transform_optimizer_state_tensors(optim_state, param_state_transform)
                 torch.save(optim_state, output_path)
             return
 
@@ -328,6 +328,8 @@ class NativeFSDPStrategy(TransformerStrategyBase):
                 for name in group['params']:
                     optim_state['state'].setdefault(name, {})
             remap_optimizer_state_names(optim_state, param_name_mapping or {})
+            if param_state_transform is not None:
+                transform_optimizer_state_tensors(optim_state, param_state_transform)
             torch.save(optim_state, output_path)
 
     def load_optimizer_checkpoint(self, model, optimizer, input_path: str, *, param_name_mapping=None,
@@ -340,8 +342,8 @@ class NativeFSDPStrategy(TransformerStrategyBase):
             # hostile checkpoint's pickle payload never reaches an unrestricted unpickler.
             optim_state = torch.load(input_path, map_location='cpu', weights_only=True)
             remap_optimizer_state_names(optim_state, param_name_mapping or {})
-        if param_state_transform is not None:
-            transform_optimizer_state_tensors(optim_state, param_state_transform)
+            if param_state_transform is not None:
+                transform_optimizer_state_tensors(optim_state, param_state_transform)
             optimizer.load_state_dict(optim_state)
             return
 
@@ -352,10 +354,10 @@ class NativeFSDPStrategy(TransformerStrategyBase):
         if Platform.is_master():
             optim_state = torch.load(input_path, map_location='cpu', weights_only=True)
             remap_optimizer_state_names(optim_state, param_name_mapping or {})
+            if param_state_transform is not None:
+                transform_optimizer_state_tensors(optim_state, param_state_transform)
             # The save side writes an empty snapshot for every uninitialized Adam slot; collect
-            # them here so the load side can keep those slots lazy. This path is only reached with
-            # param_state_transform=None (the transform branch above returns early), so the
-            # collection must not be guarded on it.
+            # them here so the load side can keep those slots lazy.
             empty_states = {name for name, value in optim_state['state'].items() if not value}
         if dist.is_initialized():
             payload = [empty_states]

@@ -737,39 +737,14 @@ class vLLMSampler(Sampler, CheckpointEngineMixin, VLLMDeltaSamplerMixin):
         Returns:
             1 if weights were (re)loaded, 0 if that path was already loaded.
         """
-        import glob
-        import json
-        from safetensors import safe_open
-
         path = path or self.model_id
         resolved = path if os.path.exists(path) else HubOperation.download_model(path)
         if getattr(self, '_loaded_full_weights_path', None) == resolved:
             return 0
-
-        # Resolve the shard list eagerly so a bad path fails here rather than
-        # part-way through streaming tensors into a live engine.
-        index_path = os.path.join(resolved, 'model.safetensors.index.json')
-        if os.path.exists(index_path):
-            with open(index_path, encoding='utf-8') as f:
-                weight_map = json.load(f)['weight_map']
-            shards = [os.path.join(resolved, s) for s in sorted(set(weight_map.values()))]
-        else:
-            shards = sorted(glob.glob(os.path.join(resolved, '*.safetensors')))
-        if not shards:
-            raise FileNotFoundError(f'No .safetensors weights found under {resolved}')
-        # Check every shard header before changing any live weights.
-        for shard in shards:
-            with safe_open(shard, framework='pt', device='cpu') as f:
-                if not list(f.keys()):
-                    raise ValueError(f'Empty checkpoint shard: {shard}')
+        shards = generation.full_weight_shards(resolved)
 
         def _iter_weights():
-            # safe_open + get_tensor reads one tensor at a time (mmap-backed), so peak
-            # host memory is a single tensor rather than the whole shard.
-            for shard in shards:
-                with safe_open(shard, framework='pt', device='cpu') as f:
-                    for name in f.keys():
-                        yield name, f.get_tensor(name)
+            return generation.iter_shard_tensors(shards)
 
         async def _load():
             await self.engine.update_weights(_iter_weights(), peft_config=None, base_sync_done=False)

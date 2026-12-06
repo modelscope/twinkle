@@ -18,6 +18,43 @@ from twinkle.protocol.json_utils import json_safe
 logger = get_logger()
 
 
+def full_weight_shards(model_dir: str) -> list[str]:
+    """The safetensors shard files of an HF checkpoint under ``model_dir``, each header checked.
+
+    Resolved eagerly so a bad path fails before any tensor is streamed into a live engine.
+    """
+    import glob
+    import json
+    import os
+
+    from safetensors import safe_open
+
+    index_path = os.path.join(model_dir, 'model.safetensors.index.json')
+    if os.path.exists(index_path):
+        with open(index_path, encoding='utf-8') as f:
+            weight_map = json.load(f)['weight_map']
+        shards = [os.path.join(model_dir, s) for s in sorted(set(weight_map.values()))]
+    else:
+        shards = sorted(glob.glob(os.path.join(model_dir, '*.safetensors')))
+    if not shards:
+        raise FileNotFoundError(f'No .safetensors weights found under {model_dir}')
+    for shard in shards:
+        with safe_open(shard, framework='pt', device='cpu') as f:
+            if not list(f.keys()):
+                raise ValueError(f'Empty checkpoint shard: {shard}')
+    return shards
+
+
+def iter_shard_tensors(shards: list[str]):
+    """Yield ``(name, tensor)`` from each shard; one tensor is held in host memory at a time."""
+    from safetensors import safe_open
+
+    for shard in shards:
+        with safe_open(shard, framework='pt', device='cpu') as f:
+            for name in f.keys():
+                yield name, f.get_tensor(name)
+
+
 def not_encoded(inputs: Any) -> bool:
     """Whether ``inputs`` is still a raw ``Trajectory`` rather than an encoded ``InputFeature``.
 

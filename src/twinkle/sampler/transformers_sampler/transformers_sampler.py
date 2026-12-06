@@ -300,6 +300,11 @@ class TransformersSampler(Sampler):
     def wake_up(self, tags: list[str] = None) -> None:
         self._run_in_loop(self._own_engine().wake_up(tags=tags))
 
+    def sample_stream_to_queue(self, queue, inputs, sampling_params=None, adapter_name='', adapter_path=None):
+        """Push streaming deltas to a cross-process Ray queue."""
+        from twinkle.utils.streaming import stream_to_queue
+        stream_to_queue(self, queue, inputs, sampling_params, adapter_name, adapter_path)
+
     @remote_function(dispatch="all", collect="first", lazy_collect=False, timeout=3600)
     @timed
     def load_full_weights_from_path(self, path: Optional[str] = None) -> int:
@@ -327,10 +332,6 @@ class TransformersSampler(Sampler):
         Returns:
             1 if weights were (re)loaded, 0 if that path was already loaded.
         """
-        import glob
-        import json
-        from safetensors import safe_open
-
         engine = self._own_engine()
         path = path or self.model_id
         resolved = path if os.path.exists(path) else HubOperation.download_model(path)
@@ -339,31 +340,10 @@ class TransformersSampler(Sampler):
         if os.path.isfile(os.path.join(resolved, 'adapter_config.json')):
             raise ValueError(f'{resolved} is a LoRA adapter directory, not a full checkpoint; '
                              'pass it as adapter_path to sample() instead')
-
-        # Resolve the shard list eagerly so a bad path fails here rather than part-way
-        # through streaming tensors into a live model.
-        index_path = os.path.join(resolved, 'model.safetensors.index.json')
-        if os.path.exists(index_path):
-            with open(index_path, encoding='utf-8') as f:
-                weight_map = json.load(f)['weight_map']
-            shards = [os.path.join(resolved, s) for s in sorted(set(weight_map.values()))]
-        else:
-            shards = sorted(glob.glob(os.path.join(resolved, '*.safetensors')))
-        if not shards:
-            raise FileNotFoundError(f'No .safetensors weights found under {resolved}')
-        # Check every shard header before changing any live weights.
-        for shard in shards:
-            with safe_open(shard, framework='pt', device='cpu') as f:
-                if not list(f.keys()):
-                    raise ValueError(f'Empty checkpoint shard: {shard}')
+        shards = generation.full_weight_shards(resolved)
 
         def _iter_weights():
-            # safe_open + get_tensor reads one tensor at a time (mmap-backed), so peak
-            # host memory is a single tensor rather than the whole shard.
-            for shard in shards:
-                with safe_open(shard, framework='pt', device='cpu') as f:
-                    for name in f.keys():
-                        yield name, f.get_tensor(name)
+            return generation.iter_shard_tensors(shards)
 
         logger.info(f'Loading full-parameter weights into sampler base model from {resolved}')
         try:

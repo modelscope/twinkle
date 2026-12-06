@@ -1392,8 +1392,8 @@ class SequenceParallelStrategy:
         if Platform.is_master():
             optim_state = optimizer.state_dict()
             remap_optimizer_state_names(optim_state, param_name_mapping or {})
-        if param_state_transform is not None:
-            transform_optimizer_state_tensors(optim_state, param_state_transform)
+            if param_state_transform is not None:
+                transform_optimizer_state_tensors(optim_state, param_state_transform)
             torch.save(optim_state, output_path)
 
     def load_optimizer_checkpoint(self, model, optimizer, input_path: str, *, param_name_mapping=None,
