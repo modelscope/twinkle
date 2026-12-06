@@ -128,6 +128,41 @@ class MultiLoraMegatronModel(MegatronModel):
         # Same twinkle-side MTP intent the parent reads: non-destructive (get, not pop) so mtp_freeze
         # forwards to the bridge ModelConfig, which freezes the heads at build time (single owner).
         self._mtp_freeze_intent = bool(kwargs.get('mtp_freeze', False))
+        # Multi-tenant compile determinism (A-02 residual root cause).
+        # The shared backbone's torch.compile regions (megatron jit_fuser, TE lazy_compile,
+        # mcore-bridge helpers) default to static-first + automatic_dynamic_shapes: the FIRST
+        # tenant's first micro-batch shape compiles a STATIC kernel, the next distinct shape
+        # recompiles a DYNAMIC one, and dynamo's cache is matched newest-first -- so once a dynamic
+        # entry exists, even a later call whose shape EQUALS the original static entry runs the
+        # DYNAMIC kernel. Which kernel a tenant's step-1 micro-batch gets therefore depends on the
+        # OTHER tenants' fb arrival order (task-queue round-robin): a same-slot B reproduced step-1
+        # grad_norm 12.587186 (static, B-first/solo) vs 12.582106 (dynamic, A-first) across otherwise
+        # identical rounds. Pin every shape to its own STATIC specialization (no automatic dynamic
+        # entry to shadow it) so kernel choice -- and training numerics -- cannot depend on tenant
+        # arrival order. Static inductor reductions are deterministic; the dynamic-from-start path
+        # was measured to introduce run-to-run drift, so it is deliberately NOT used here. The
+        # recompile cache is raised so variable-length micro-batches keep hitting static kernels
+        # instead of falling back to eager. Single-tenant MegatronModel keeps the default.
+        import torch._dynamo
+        _dc = torch._dynamo.config
+        _dc.automatic_dynamic_shapes = False
+        # Write the CANONICAL recompile-limit knobs directly, exactly like the
+        # automatic_dynamic_shapes write above. The deprecated ``cache_size_limit`` /
+        # ``accumulated_cache_size_limit`` aliases resolve their target through
+        # ``importlib.import_module('torch._dynamo.config')`` + ``setattr``; in the Ray compute
+        # actor that alias path did NOT persist to the forward_backward compile context (server
+        # warnings still showed ``config.recompile_limit (8)`` while the direct
+        # automatic_dynamic_shapes=False write WAS effective), so variable-length micro-batches
+        # fell back to eager in an fb-arrival-order-dependent way and step2+ numerics diverged
+        # across rounds. Setting the canonical names uses the same direct ContextVar write path
+        # as automatic_dynamic_shapes, which is proven effective here. Older torch (<2.9) keeps
+        # the canonical ``cache_size_limit`` name, so fall back to it when recompile_limit is absent.
+        if hasattr(_dc, 'recompile_limit'):
+            _dc.recompile_limit = max(_dc.recompile_limit, 256)
+            _dc.accumulated_recompile_limit = max(_dc.accumulated_recompile_limit, 1024)
+        else:
+            _dc.cache_size_limit = max(_dc.cache_size_limit, 256)
+            _dc.accumulated_cache_size_limit = max(_dc.accumulated_cache_size_limit, 1024)
         torch_util.set_device()
         # mcore requires an initialised process group even at world_size==1.
         self._try_init_process_group(force=True)

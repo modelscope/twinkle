@@ -185,14 +185,21 @@ corrupt an MoE policy's importance ratio."""
     def get_local_replay_mask_for_current_rank(global_replay_mask: Optional[torch.Tensor],
                                                tf_config: Any,
                                                packed_seq_params: Any = None) -> Optional[torch.Tensor]:
-        """Slice a whole-model ``[bs, seq]`` replay mask to this rank's ``[local_seq*bs]`` tokens.
+        """Scatter a CP-local ``[bs, cp_local_seq]`` replay mask to this rank's ``[local_seq*bs]`` tokens.
 
-        mcore tokens are seq-major (row = s*bs + b), so the sliced mask is transposed before
-        flattening to align with the router's scores; None means whole-sequence replay.
+        The replay mask mirrors ``completion_mask``, which the processor's ``split_cp`` has ALREADY cut
+        to the CP-local shard; ``routed_experts`` instead arrives whole-model (the R2 RECORD all-gathers
+        it, and R3's sampler export is per-whole-trajectory). So the mask needs ONLY the SP scatter here.
+        Running it through ``_slice_seq_for_cp_sp`` (which CP-cuts the whole-model indices) would CP-cut
+        the already-CP-local mask a SECOND time, halving it relative to the router's scores and tripping
+        the ``replay_mask.numel() != scores.shape[0]`` alignment guard (e.g. cp2 reports mask=22 against
+        scores=44). mcore tokens are seq-major (row = s*bs + b), so the scattered mask is transposed
+        before flattening; None means whole-sequence replay.
         """
         if global_replay_mask is None:
             return None
-        local = RouterReplay._slice_seq_for_cp_sp(global_replay_mask, packed_seq_params)  # [bs, local_seq]
+        from megatron.core.tensor_parallel import scatter_to_sequence_parallel_region
+        local = scatter_to_sequence_parallel_region(global_replay_mask.transpose(0, 1)).transpose(0, 1)
         return local.transpose(0, 1).flatten(0, 1)  # [local_seq*bs], seq-major to match the router's scores
 
     @staticmethod
@@ -220,6 +227,28 @@ corrupt an MoE policy's importance ratio."""
         return torch.cat(gathered, dim=0)
 
     @staticmethod
+    def _unpack_packed_routing(tensor: torch.Tensor, cu_seqlens: Any) -> torch.Tensor:
+        """Split a packed RECORD micro-batch into one row per trajectory.
+
+        padding_free/packing concatenates a micro-batch's trajectories into a single ``[1, total_seq,
+        num_layers, topk]`` row (``cu_seqlens`` marks the boundaries). The R2 RECORD contract is one row
+        per TRAJECTORY -- ``RoutingReplay`` stitches ``routed[:length]`` into each trajectory -- so a
+        packed record must be split here, or the driver receives one row per MICRO-BATCH and the
+        per-row alignment fails (e.g. cp2/packing reports 16 rows for 32 trajectories). Non-packed
+        batches (``batch_size>1``, or a single segment) already carry one row per trajectory and pass
+        through unchanged. Padding rows are cut off by the consumer's ``routed[:length]``.
+        """
+        if cu_seqlens is None or tensor.shape[0] != 1:
+            return tensor
+        bounds = [int(x) for x in cu_seqlens.tolist()]
+        if len(bounds) <= 2:
+            return tensor
+        segs = [tensor[0, bounds[i]:bounds[i + 1]] for i in range(len(bounds) - 1)]
+        max_len = max(s.shape[0] for s in segs)
+        padded = [torch.nn.functional.pad(s, (0, 0, 0, 0, 0, max_len - s.shape[0])) for s in segs]
+        return torch.stack(padded, dim=0)
+
+    @staticmethod
     def get_router_replay_data(model: Any, batch_size: int = 1, packed_seq_params: Any = None,
                                full_seq: Optional[int] = None) -> Optional[torch.Tensor]:
         """Collect one micro-batch's recorded routing as a whole-model all-layer tensor.
@@ -227,12 +256,14 @@ corrupt an MoE policy's importance ratio."""
         Returns ``[batch_size, full_seq, num_layers, topk]`` with only this chunk's MoE slots
         filled (slot ``layer_number - 1``); disjoint slots turn the VPP/PP merge into a plain
         SUM. A zero-MoE chunk contributes zeros built from *full_seq*; None only when there
-        is nothing to record and no *full_seq* to build zeros from.
+        is nothing to record and no *full_seq* to build zeros from. A packed micro-batch
+        (``batch_size==1``, multiple ``cu_seqlens`` segments) is split into per-trajectory rows.
         """
         RouterReplay._require_available()
         tf_config = RouterReplay._tf_config(model)
         from megatron.core import mpu
 
+        cu_seqlens = getattr(packed_seq_params, 'cu_seqlens_q', None) if packed_seq_params is not None else None
         num_layers = tf_config.num_layers
         topk = getattr(tf_config, 'moe_router_topk', None)
         # Same dtype in every chunk: the PP merge all-reduces them.
@@ -244,8 +275,9 @@ corrupt an MoE policy's importance ratio."""
             if full_seq is None or not isinstance(topk, int) or topk <= 0:
                 return None
             from twinkle import Platform
-            return torch.zeros((batch_size, full_seq, num_layers, topk), dtype=index_dtype,
-                               device=Platform.get_local_device())
+            zeros = torch.zeros((batch_size, full_seq, num_layers, topk), dtype=index_dtype,
+                                device=Platform.get_local_device())
+            return RouterReplay._unpack_packed_routing(zeros, cu_seqlens)
         # Distinct layer_numbers required: the scatter writes slots by assignment, so a
         # duplicate would silently overwrite and corrupt the record.
         layer_numbers = [layer_number for layer_number, _ in routers]
@@ -290,6 +322,7 @@ corrupt an MoE policy's importance ratio."""
                     f'router replay RECORD got an out-of-range layer_number {layer_number} '
                     f'(num_layers={num_layers}).')
             all_layer[:, :, idx, :] = local[:, :, slot, :]
+        all_layer = RouterReplay._unpack_packed_routing(all_layer, cu_seqlens)
         return all_layer
 
     @staticmethod
