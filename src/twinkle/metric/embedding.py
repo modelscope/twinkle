@@ -46,10 +46,8 @@ class EmbeddingMetric(Metric):
             inputs = [inputs]
         labels = torch.cat([inp['labels'].view(-1) for inp in inputs], dim=0)
 
-        # Gather embeddings and labels across DP for in-batch stats.
-        # NCCL ``all_gather`` requires every rank to send the same tensor size,
-        # but ``slice_dp`` dispatch (``divmod`` split) can leave per-rank dim-0
-        # uneven. Pad to the global max along dim-0, gather, then strip padding.
+        # Gather embeddings/labels across DP: NCCL all_gather needs equal sizes, but slice_dp can
+        # leave dim-0 uneven — pad to the global max along dim-0, gather, then strip padding.
         if dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1:
             world_size = dist.get_world_size()
             assert sentences.shape[0] == labels.shape[0], (

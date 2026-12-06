@@ -1,7 +1,6 @@
-"""Real training and named-checkpoint sampling against an external server.
+# Copyright (c) ModelScope Contributors. All rights reserved.
 
-Use the same external-server environment as test_tinker_rl_correctness_e2e.
-"""
+"""Use the same external-server environment as test_tinker_rl_correctness_e2e."""
 import json
 import os
 

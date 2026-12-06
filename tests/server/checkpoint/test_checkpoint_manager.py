@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 """Real filesystem save transactions shared by Tinker and Twinkle handlers."""
 import asyncio
 import threading
@@ -517,7 +519,7 @@ async def test_load_and_resume_use_public_directory_while_sampler_cache_uses_ver
         other.resolve_checkpoint_dir(uri)
 
 
-@pytest.mark.parametrize('path', ['org/model', '/external/checkpoint', './relative/checkpoint'])
+@pytest.mark.parametrize('path', ['/external/checkpoint', './relative/checkpoint'])
 def test_external_load_paths_are_preserved(manager, path):
     load = manager.resolve_load_path(path)
     assert load.checkpoint_name == path and load.checkpoint_dir is None

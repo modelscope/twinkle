@@ -29,6 +29,7 @@ class TransformersModel:
                  init_strategy: Optional[str] = None,
                  use_liger_kernel: bool = False,
                  liger_kernel_config: Optional[Dict[str, Any]] = None,
+                 kernels: Optional[List[str]] = None,
                  **kwargs):
         ...
 
@@ -50,6 +51,7 @@ class TransformersModel:
 - new_special_tokens: 新增的特殊 token，构造时扩展词表与 embedding
 - init_strategy: 对从 config 初始化、尚未加载权重的参数做重新初始化（只处理尺度非有限或大于 1e7 的参数）
 - use_liger_kernel / liger_kernel_config: 用 Liger Kernel 替换部分算子
+- kernels: 按 `DEFAULT_KERNEL_CONFIG` 中的 op 名安装 kernel，例如昇腾 FLA 用 `['fla']`；当前设备不支持的 op 保留原实现
 - ddp_config: strategy为`accelerate`时的DDP配置，参见：[DDPKwargs](https://github.com/huggingface/accelerate/blob/main/src/accelerate/utils/dataclasses.py#L155)
 - fsdp_config: strategy为`accelerate`时的FSDP配置，参见：[FSDPConfig](https://github.com/huggingface/accelerate/blob/main/src/accelerate/utils/dataclasses.py#L1566)。strategy为`native_fsdp`时额外支持`mixed_precision`子配置（独立精度配置，字段对应FSDP2的[MixedPrecisionPolicy](https://docs.pytorch.org/docs/stable/distributed.fsdp.fully_shard.html#torch.distributed.fsdp.MixedPrecisionPolicy)）：
   - `param_dtype`: 计算精度。前向/反向前，FSDP将all-gather出的完整参数cast到该精度参与计算；

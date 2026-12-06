@@ -1,19 +1,9 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Parsing of the user-facing FSDP mixed-precision overrides.
+"""Parsing of the user-facing FSDP mixed-precision overrides (``fsdp_config['mixed_precision']``).
 
-``fsdp_config['mixed_precision']`` configures the precision of each FSDP field
-independently, e.g. BF16 computation with FP32 gradient reduction::
-
-    fsdp_config={'mixed_precision': {'param_dtype': 'bf16', 'reduce_dtype': 'fp32'}}
-
-Every key is optional. Only the native FSDP2 path consumes this sub-config: it
-resolves the dict through :func:`parse_mp_overrides` and maps the resolved
-dtypes onto torch's ``MixedPrecisionPolicy`` (FSDP1's ``buffer_dtype`` has no
-counterpart here because only FSDP2 is supported). The accelerate path is not
-adapted and keeps its own plugin-level handling. Combinations whose effective
-``output_dtype`` differs from ``param_dtype`` are rejected at strategy
-construction (see ``native_fsdp._check_mp_dtypes``): such a unit-boundary dtype
-cast breaks gradient-checkpointing recompute.
+Only the native FSDP2 path consumes this sub-config; combinations whose effective
+``output_dtype`` differs from ``param_dtype`` are rejected at strategy construction
+(see ``native_fsdp._check_mp_dtypes``).
 """
 from typing import Any
 

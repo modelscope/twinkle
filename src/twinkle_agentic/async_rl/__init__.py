@@ -1,17 +1,12 @@
-"""Control-plane primitives for async RL: the streaming driver and the cluster adapter.
+# Copyright (c) ModelScope Contributors. All rights reserved.
 
-The public names resolve LAZILY (PEP 562 ``__getattr__``): ``StreamingDriver`` and
-``ClusterAdapter`` sit on heavier dependency chains than a consumer that only needs one of them
-should be forced to import. Each name is imported from its defining submodule on first access.
-"""
+"""Control-plane primitives for async RL; public names resolve lazily via PEP 562 ``__getattr__``."""
 
 from __future__ import annotations
 
 import importlib
 
-#: Maps each public name to the submodule that defines it, so ``__getattr__`` imports only what is
-#: accessed, and only when. Kept next to ``__all__`` so the two cannot drift. Only names with real
-#: consumers OUTSIDE this package live here; the rest is reachable via its defining submodule.
+#: Public name -> defining submodule; only names with consumers outside this package live here.
 _EXPORTS = {
     'ClusterAdapter': 'cluster_adapter',
     'StreamingDriver': 'streaming_driver',

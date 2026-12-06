@@ -1,4 +1,4 @@
-"""trainer_state.json + component_states.safetensors: what the checkpoint writes and a resume reads back."""
+# Copyright (c) ModelScope Contributors. All rights reserved.
 
 import json
 import os
@@ -22,8 +22,7 @@ def _image():
 
 
 def test_trainer_state_round_trips_multimodal_component_states(tmp_path):
-    """Kills: a resume that loses a tensor / image / bytes of a re-submitted prompt row.
-    Oracle: the values written by hand, compared by content and dtype, not by the codec's own output."""
+    """Multimodal component states round-trip by content and dtype, not by the codec's own output."""
     path = str(tmp_path / 'trainer_state.json')
     tensor = torch.arange(12, dtype=torch.bfloat16).reshape(3, 4)
     grid = torch.tensor([[1, 2, 3]], dtype=torch.int64)
@@ -63,8 +62,7 @@ def test_trainer_state_round_trips_multimodal_component_states(tmp_path):
 
 
 def test_text_only_trainer_state_is_unchanged_and_writes_no_sidecar(tmp_path):
-    """Kills: a checkpoint format change for every non-RL run (the file must stay what json.dump wrote).
-    Reverse: the same state with one tensor does write the sidecar."""
+    """Text-only state stays plain json.dump output with no sidecar; a tensor writes the sidecar."""
     state = {'cur_step': 2, 'consumed_train_samples': 8, 'component_states': {'loader': {'cursor': 4}}}
     path = str(tmp_path / 'trainer_state.json')
     dump_trainer_state(state, path, indent=2)
@@ -78,8 +76,7 @@ def test_text_only_trainer_state_is_unchanged_and_writes_no_sidecar(tmp_path):
 
 
 def test_tensor_keys_do_not_collide_across_paths(tmp_path):
-    """Kills: a flat key derived from the path (``a.b``) shadowing a nested one (``a`` -> ``b``),
-    which would hand one position the other's tensor. Reverse: with shared keys the assertion fails."""
+    """A flat key (``a.b``) must not shadow a nested one (``a`` -> ``b``)."""
     path = str(tmp_path / 'trainer_state.json')
     state = {'component_states': {'s': {'a.b': torch.tensor([1]), 'a': {'b': torch.tensor([2])}, 'l': [torch.tensor([3])]}}}
     dump_trainer_state(state, path)
@@ -89,8 +86,7 @@ def test_tensor_keys_do_not_collide_across_paths(tmp_path):
 
 @pytest.mark.parametrize('case', ['missing_sidecar', 'unknown_key', 'extra_tensor'])
 def test_resume_refuses_a_trainer_state_and_sidecar_that_do_not_match(tmp_path, case):
-    """Kills: a resume that silently trains on with a component state missing a tensor.
-    Reverse: the untouched pair loads."""
+    """Resume must fail when trainer_state and sidecar disagree; a matching pair loads."""
     path = str(tmp_path / 'trainer_state.json')
     state = {'component_states': {'s': {'w': torch.ones(2)}}}
     dump_trainer_state(state, path)
@@ -118,7 +114,7 @@ def test_resume_refuses_a_trainer_state_and_sidecar_that_do_not_match(tmp_path, 
     ('quantized', r'quantized'),
 ])
 def test_dump_names_the_field_it_cannot_write(tmp_path, kind, message):
-    """Kills: a TypeError without the path, found at save time on a deep row nobody can locate."""
+    """Unsupported values raise a TypeError naming the field path."""
     quantized = torch.quantize_per_tensor(torch.ones(1), 0.1, 0, torch.quint8)
     bad = {
         'object': {'queries': [{'row': {'bad': object()}}]},

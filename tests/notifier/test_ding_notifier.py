@@ -1,4 +1,5 @@
-# notifier tests (plan T6-01..T6-08).
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 import base64
 import hashlib
 import hmac
@@ -12,7 +13,7 @@ from twinkle.notifier.base import Notifier
 
 
 class TestDingNotifierConstruction:
-    """T6-01: the empty-URL guard."""
+    """The empty-URL guard."""
 
     def test_empty_url_rejected(self):
         with pytest.raises(ValueError, match='non-empty'):
@@ -24,7 +25,7 @@ class TestDingNotifierConstruction:
 
 
 class TestSerialization:
-    """T6-02: to_dict/from_dict round-trip with and without a secret."""
+    """to_dict/from_dict round-trip with and without a secret."""
 
     @pytest.mark.parametrize('secret', [None, 'SEC'])
     def test_round_trip(self, secret):
@@ -38,7 +39,7 @@ class TestSerialization:
 
 
 class TestSigning:
-    """T6-03/T6-04/T6-05: HMAC-SHA256 signature against an independent computation."""
+    """HMAC-SHA256 signature against an independent computation."""
 
     def test_no_secret_no_signature(self):
         assert DingNotifier(ding_url='https://x/y')._sign() == {}
@@ -54,7 +55,7 @@ class TestSigning:
         digest = hmac.new(secret.encode('utf-8'), string_to_sign.encode('utf-8'), hashlib.sha256).digest()
         expected = urllib.parse.quote_plus(base64.b64encode(digest))
         assert out == {'timestamp': str(timestamp), 'sign': expected}
-        # T6-05: the base64 signature is URL-escaped (no raw + / characters).
+        # The base64 signature is URL-escaped (no raw + / characters).
         assert '+' not in out['sign'] and '/' not in out['sign']
 
     def test_build_url_appends_signature(self, monkeypatch):
@@ -65,7 +66,7 @@ class TestSigning:
 
 
 class TestSend:
-    """T6-06/T6-07: markdown payload and the failure path."""
+    """Markdown payload and the failure path."""
 
     def _notifier(self):
         return DingNotifier(ding_url='https://x/y')
@@ -105,7 +106,7 @@ class TestSend:
 
 
 class TestNotifierDispatch:
-    """T6-08: the class dispatch on to_dict."""
+    """The class dispatch on to_dict."""
 
     def test_unknown_class_returns_none(self):
         assert Notifier.from_dict({'class': 'NoSuchNotifier'}) is None

@@ -1,17 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""
-Backend model implementations for the unified model deployment.
-
-Contains the shared Tinker/Twinkle compatibility mixin and two concrete
-wrappers:
-- TwinkleCompatTransformersModel: multi-LoRA training (default), wraps
-  MultiLoraTransformersModel.
-- TwinkleCompatFullTransformersModel: exclusive full-parameter training, wraps
-  the plain TransformersModel (no PEFT/MultiLora).
-
-Both handle tinker (Datum-based I/O) via /tinker/* endpoints and twinkle-native
-(InputFeature/Trajectory-based I/O) via /twinkle/* endpoints.
-"""
 from tinker import types
 
 from twinkle import DeviceMesh, remote_class, remote_function
@@ -27,24 +14,20 @@ from twinkle_server.model.tinker_datum import datum_to_input_feature, extract_rl
 class _TransformersTinkerCompatMixin(TwinkleCompatModelBase):
     """Tinker/Twinkle-compat methods shared by LoRA and full-parameter wrappers.
 
-    Method bodies only call ``super()``, so they work against either
-    ``MultiLoraTransformersModel`` (LoRA) or ``TransformersModel`` (full) as the
-    next class in the MRO. For full-parameter training the ``adapter_name`` is
-    the empty-string default optimizer group.
+    Bodies only call ``super()`` so either ``MultiLoraTransformersModel`` or
+    ``TransformersModel`` can be next in the MRO; full-parameter training uses the
+    empty-string default optimizer group as ``adapter_name``.
     """
 
-    # ------------------------------------------------------------------
-    # Tinker-compat methods (Datum-based I/O)
-    # ------------------------------------------------------------------
+    # Tinker-compat methods (Datum-based I/O).
 
     @remote_function(dispatch='slice_dp', collect=collect_forward_backward_results)
     def tinker_forward_only(self, *, inputs: list[types.Datum], adapter_name: str = None, **kwargs):
         template = self.get_template(adapter_name)
         input_features = datum_to_input_feature(inputs, template)
         outputs = super().forward_only(inputs=input_features, adapter_name=adapter_name, **kwargs)
-        # Tinker contract: one logprob per input token. Return the unpadded slice;
-        # the DPO reference round-trip stays intact because the server re-pads
-        # ragged client-supplied ref_logps in extract_rl_features_for_loss.
+        # Tinker contract: one logprob per input token; return the unpadded slice (the server
+        # re-pads ragged client-supplied ref_logps in extract_rl_features_for_loss).
         results = self._tinker_build_output(inputs, outputs)
         return [results, 0.0]
 
@@ -82,9 +65,7 @@ class _TransformersTinkerCompatMixin(TwinkleCompatModelBase):
         metric = super().calculate_metric(is_training, **kwargs)
         return clean_metrics(metric)
 
-    # ------------------------------------------------------------------
-    # Twinkle-native methods (InputFeature/Trajectory-based I/O)
-    # ------------------------------------------------------------------
+    # Twinkle-native methods (InputFeature/Trajectory-based I/O).
 
     @remote_function(dispatch='slice_dp', collect='tensor_dict')
     def forward_only(self, *, inputs: InputFeature | list[InputFeature] | Trajectory | list[Trajectory],
@@ -147,11 +128,8 @@ class TwinkleCompatSpectralHybridTransformersModel(_TransformersTinkerCompatMixi
 
 @remote_class()
 class TwinkleCompatFullTransformersModel(_TransformersTinkerCompatMixin, TransformersModel):
-    """Full-parameter (non-LoRA) wrapper around the plain TransformersModel.
-
-    Used by exclusive full-parameter server deployments. All training operations
-    target the empty-string default optimizer group created by
-    ``TransformersModel.__init__``.
+    """Full-parameter (non-LoRA) wrapper around the plain TransformersModel; all training
+    operations target the empty-string default optimizer group.
     """
 
     def __init__(self, *args, device_mesh: DeviceMesh = None, task=None, num_labels=None,

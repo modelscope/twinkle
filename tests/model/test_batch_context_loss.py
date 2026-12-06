@@ -1,4 +1,4 @@
-"""Batch-dependent objectives use the statistics of each physical micro-batch."""
+# Copyright (c) ModelScope Contributors. All rights reserved.
 import sys
 from inspect import unwrap
 from types import ModuleType, SimpleNamespace
@@ -106,15 +106,13 @@ def megatron_model(monkeypatch):
     from twinkle import Platform
     from twinkle.model.megatron.megatron import MegatronModel
 
-    # CPU-tier contract (same pin as the transformers harness tests in test_grpo_micro_batch):
-    # the processor moves tensors to Platform.get_local_device(), which on a GPU host resolves
-    # to cuda even under CUDA_VISIBLE_DEVICES=''.
+    # CPU-tier contract: pin get_local_device to cpu; on a GPU host it resolves to cuda
+    # even under CUDA_VISIBLE_DEVICES=''.
     monkeypatch.setattr(Platform, 'get_local_device', lambda *args, **kwargs: torch.device('cpu'))
     # MCore is optional on CPU; stop after input batching and before scheduler setup.
     core = ModuleType('megatron.core')
-    # 03ad7e56: forward_backward now reads the DP group before checking its size for every
-    # token-level task (packed micro-batch counts are equalized across DP ranks). A faithful
-    # single-rank group answers dist.get_world_size(group) == 1, keeping the fixed-stride split.
+    # forward_backward reads the DP group for token-level tasks; a single-rank group
+    # (world_size 1) keeps the fixed-stride split.
     core.parallel_state = SimpleNamespace(
         get_data_parallel_group=lambda with_context_parallel=False: SimpleNamespace(size=lambda: 1),
     )

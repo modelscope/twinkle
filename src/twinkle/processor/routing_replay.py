@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Carry a recorded MoE routing into the trajectories the training forward replays."""
 from typing import Any, Dict, List, Sequence, Tuple
 
 from twinkle import remote_class, remote_function
@@ -9,18 +8,15 @@ from twinkle import remote_class, remote_function
 class RoutingReplay:
     """Stitch a RECORD forward's MoE routing (``router_replay_mode='R2'``) into new trajectories.
 
-    ``recorded`` is the record pass's whole-batch return; its ``routed_experts`` rows follow the
-    batch order. Each trajectory is copied with ``routed_experts`` cut to its own input length and
-    ``replay_mask`` mirroring its ``completion_mask``. The copies ride the ``stash`` channel as
-    per-row references, so a caller swaps them in positionally without materialising them.
+    ``recorded`` rows follow batch order; each trajectory copy gets ``routed_experts`` cut to its
+    own input length and ``replay_mask`` mirroring ``completion_mask``. Copies ride the ``stash``
+    channel as per-row references for positional swap-in without materialising them.
     """
 
     @remote_function(dispatch='all', collect='first', sync=True)
     def verify(self, trajs: Sequence[Dict[str, Any]], **kwargs) -> None:
-        """R3's admission check: every trajectory carries the sampler-exported routing.
-
-        The real ``routed_experts`` field, read where the trajectories live -- a trajectory
-        without one fails loudly here rather than silently replaying a dense forward.
+        """R3 admission check: every trajectory must carry the sampler-exported ``routed_experts``;
+        missing ones fail loudly here rather than silently replaying a dense forward.
         """
         missing = [traj.get('episode_id') for traj in trajs if traj.get('routed_experts') is None]
         if missing:

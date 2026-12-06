@@ -1,23 +1,7 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""defect110: chat-protocol continue-on-length in ``MultiTurnRollout._serve``.
-
-A chat-protocol agent (ms-agent) answers ``finish_reason='length'`` by appending the
-partial assistant message to its history and re-requesting: the endpoint must CONTINUE
-that open turn from the ledger's current state -- not open a segment, which re-encodes
-an assistant-ending prompt with ``add_generation_prompt=True`` and crashes (the template
-contract refuses it), or silently resets the turn/token account on the message face.
-The agent's merged view of the split replies follows its send-time strip recurrence
-(``echo_k = strip(echo_{k-1} + piece_k)``), NOT the raw concatenation -- boundary
-whitespace is gone, and a raw-concatenation view reads the second continuation as a
-rewrite (the attempt4 crash).
-
-Both ledger faces are driven through the real ``_serve``: message-level (template=None)
-and token-in (a char-level fake template enforcing the real encode contract). The fakes
-are confined to the engine's sampled reply and the tokenizer; detection, canonicalisation
-and the segment/turn bookkeeping are the product code under test. The full oracle matrix
-and its two-layer HEAD-worktree reverse-verification live in the regression campaign's
-``check2/tools/probe_defect110_continuation.py`` / ``probe_defect110_reverse.py``.
-"""
+"""Chat-protocol continue-on-length in ``MultiTurnRollout._serve``: a continuation extends the
+open turn from ledger state (never re-encodes), and merged echoes follow the send-time strip
+recurrence ``echo_k = strip(echo_{k-1} + piece_k)``, not raw concatenation."""
 from __future__ import annotations
 
 from types import SimpleNamespace
@@ -36,9 +20,8 @@ def _a(content):
 
 
 class _Engine:
-    """Scripted sampling oracle. token_face builds the sampler's new_input_feature
-    (prompt + sampled ids, labelled, post-pipeline shifted order as the real sampler
-    returns it); else the message-level path."""
+    """Scripted sampling oracle; token_face builds new_input_feature (prompt + sampled ids,
+    labelled, post-pipeline shifted order), else the message-level path."""
 
     def __init__(self, script, token_face=False, tokenizer=None):
         self.script = list(script)
@@ -56,8 +39,7 @@ class _Engine:
         feature['input_ids'] = list(state['input_ids']) + tokens
         # shifted order: drop the trailing -100, append the new labels, re-mask the tail
         feature['labels'] = list(state.get('labels') or [])[:-1] + tokens + [-100]
-        # 012aff34: the ledger validates a complete trajectory incl. completion_mask, derived
-        # from labels exactly like the product (template/contract/encoding.py:250).
+        # The ledger validates completion_mask, derived from labels exactly like the product.
         feature['completion_mask'] = [0 if label == -100 else 1 for label in feature['labels']]
         feature['messages'] = list(state.get('messages') or []) + [_a(text)]
         return SampledSequence(stop_reason=stop, tokens=tokens, decoded=text,
@@ -108,14 +90,12 @@ class _CharTokenizer:
 
 
 class _FakeTemplate:
-    """Char-level template enforcing the REAL encode contract: a conversation ending
-    with an assistant turn refuses add_generation_prompt=True (swift intent.py).
-    finalize_appended_features rolls labels left by one (the post-pipeline shift the
-    real Template applies), so features stay in the sampler's shifted order."""
+    """Char-level template enforcing the real encode contract: an assistant-ending conversation
+    refuses add_generation_prompt=True; finalize_appended_features shifts labels left by one."""
     model_id = 'qwen-fake'
     truncation_strategy = 'right'
     enable_thinking = False
-    # 8314e88d/ef063fc2: borrowed Template.render_delta gates enable_thinking on this flag.
+    # Template.render_delta gates enable_thinking on this flag.
     _explicit_enable_thinking = False
     max_length = None
     render_delta = Template.render_delta
@@ -130,9 +110,8 @@ class _FakeTemplate:
         self.encode_calls = 0
 
     def encode_prompt(self, trajectory, *, backend='vllm', add_generation_prompt=True):
-        # 012aff34: ledger.open encodes the opening via the public template.encode_prompt
-        # contract (backend/add_generation_prompt keywords) instead of the old encode().
-        # Delegate to the fake's encode contract unchanged.
+        # ledger.open encodes via the public template.encode_prompt contract
+        # (backend/add_generation_prompt keywords); delegate to the fake's encode unchanged.
         return self.encode(trajectory, add_generation_prompt=add_generation_prompt)
 
     def encode(self, trajectory, add_generation_prompt=False):
@@ -182,9 +161,8 @@ def _make(script, token_face=False, segment_policy='drop', max_length=None, merg
         template.max_length = max_length
     engine = _Engine(script, token_face=token_face, tokenizer=tokenizer)
     rollout = MultiTurnRollout(response_callback=engine, template=template, segment_policy=segment_policy)
-    # A test that feeds ms-agent-style stripped merged echoes must declare the harness whose
-    # echo_fold strips, else the rollout folds raw concatenation and reads the continuation as
-    # a rewrite. noise_reply=None keeps every request a generation, exactly as harness=None did.
+    # Stripped merged echoes require a harness whose echo_fold strips, else the continuation
+    # reads as a rewrite; noise_reply=None keeps every request a generation.
     rollout.harness = (SimpleNamespace(echo_fold=str.strip, noise_reply=lambda *a, **k: None)
                        if merge_strips else None)
     return rollout, engine, template, tokenizer
@@ -278,9 +256,8 @@ def test_m7_normal_two_turn():
 
 
 def test_m8_whitespace_boundary_repeated():
-    # The attempt4 crash shape: ms-agent strips stored content at send time, so the merged
-    # echo LOSES boundary whitespace ('answer = ' + '42 and ' echoes as 'answer =42 and').
-    # A raw-concatenation merged view reads the second continuation as a rewrite.
+    # ms-agent strips stored content at send time, so the merged echo loses boundary whitespace;
+    # a raw-concatenation merged view reads the second continuation as a rewrite.
     rollout, engine, _, _ = _make([('answer = ', 'length'), ('42 and ', 'length'), ('done.', 'stop')],
                                   merge_strips=True)
     ep = _ep([U1])
@@ -325,13 +302,12 @@ def test_t1_token_accounting():
 
 
 def test_t2_no_reencode_crash():
-    # The defect110 crash shape: pre-fix the continuation request re-encodes an
-    # assistant-ending prompt and the template contract raises. Same drive as T1,
-    # asserted on the absence of the raise and of any second encode.
+    # A continuation must not re-encode an assistant-ending prompt (the template contract
+    # raises); assert no raise and no second encode.
     rollout, engine, template, _ = _make([('p1', 'length'), ('p2', 'stop')], token_face=True)
     ep = _ep([U1])
     _serve(rollout, ep, [U1])
-    _serve(rollout, ep, [U1, _a('p1')])  # pre-fix: ValueError here
+    _serve(rollout, ep, [U1, _a('p1')])
     assert template.encode_calls == 1 and engine.calls == 2
 
 
@@ -399,8 +375,8 @@ def test_t6_normal_two_turn_token():
 
 
 def test_t7_whitespace_boundary_token():
-    # Token face of the attempt4 crash: pre-follow-up the second continuation re-encodes
-    # an assistant-ending prompt and the template contract raises.
+    # Token face of the whitespace-boundary case: the second continuation must not re-encode
+    # an assistant-ending prompt.
     rollout, engine, template, tok = _make([('answer = ', 'length'), ('42 and ', 'length'), ('done.', 'stop')],
                                            token_face=True, merge_strips=True)
     ep = _ep([U1])

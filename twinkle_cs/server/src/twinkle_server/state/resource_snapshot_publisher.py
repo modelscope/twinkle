@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Resource counts and current Redis views published by the cleanup leader."""
 
 import asyncio
 import math

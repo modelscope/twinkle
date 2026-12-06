@@ -13,7 +13,6 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Checkpoint update filtering from VERL and sparse loader adaptations for vLLM."""
 from __future__ import annotations
 
 import inspect
@@ -46,9 +45,7 @@ def drop_tied_alias_patches(
 ) -> list[CheckpointWeightPatch]:
     """Drop redundant tied embedding names before each checkpoint patch batch.
 
-    Canonical patches update the shared storage even when the alias arrives in
-    another flush. Map checkpoint names only for filtering; vLLM still receives
-    the original names and owns checkpoint-to-runtime loading.
+    Names are mapped only for filtering; vLLM still receives the original names.
     """
     aliases = tied_embedding_aliases(model)
     if not aliases:
@@ -63,12 +60,8 @@ def drop_tied_alias_patches(
 
 
 def prepare_sparse_weight_loaders(model: torch.nn.Module) -> None:
-    """Adapt vLLM's Mamba slice writes to the sparse patch copy_ contract.
-
-    The native loader assigns slices directly, which bypasses vLLM's NaN mask
-    and overwrites unchanged positions. Keep its TP geometry, but write through
-    copy_ so the checkpoint patch API can preserve those positions.
-    """
+    """Adapt vLLM's Mamba slice writes to the sparse patch copy_ contract: keep the loader's TP
+    geometry but write through copy_ so unchanged positions survive the NaN mask."""
     for _, parameter in model.named_parameters():
         loader = getattr(parameter, 'weight_loader', None)
         if getattr(loader, '_twinkle_sparse_copy', False):
@@ -105,18 +98,16 @@ def _mamba_copy_weight_loader(original_loader):
     return copy_weight_loader
 
 
-# vllm-ascend (ops/gdn.py, ops/kimi_kda.py) keeps a kernel-layout copy of each linear-attention conv1d
-# weight: ``[D, 1, W]`` source -> ``[W, D]`` contiguous parameter, repacked only by
-# ``process_weights_after_loading``. Sparse patches never run that hook, so the copy must be refreshed here.
+# vllm-ascend keeps a kernel-layout copy of each linear-attention conv1d weight ([D,1,W] -> [W,D]),
+# repacked only by process_weights_after_loading; sparse patches must refresh the copy here.
 _ASCEND_PACKED_CONV_WEIGHT = 'ascend_conv1d_weight'
 
 
 def refresh_derived_weights(model: torch.nn.Module) -> int:
     """Re-derive runtime copies of source weights after a sparse checkpoint patch.
 
-    Dense updates rebuild these in ``finalize_layerwise_reload``; sparse updates only write the source
-    parameters. Copies are refreshed in place so captured graphs keep their addresses. Returns the number
-    of refreshed tensors.
+    Copies are refreshed in place so captured graphs keep their addresses. Returns the number of
+    refreshed tensors.
     """
     refreshed = 0
     for name, module in model.named_modules():

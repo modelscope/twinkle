@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 """Start telemetry in Ray workers, which do not inherit the driver's providers."""
 from __future__ import annotations
 from typing import TYPE_CHECKING

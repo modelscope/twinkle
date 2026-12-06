@@ -1,5 +1,4 @@
-# Copyright (c) Twinkle Contributors. All rights reserved.
-"""Private ModelScope Hub search tools used by ``ToolExecutor``."""
+# Copyright (c) ModelScope Contributors. All rights reserved.
 from __future__ import annotations
 
 import asyncio
@@ -32,7 +31,7 @@ class _SearchTools:
 
     @staticmethod
     def _search_datasets_impl(query: str, limit: int) -> list[dict]:
-        """Search datasets via ModelScope SDK (new API)."""
+        """Search datasets via the ModelScope SDK."""
         from modelscope.hub.api import HubApi
         api = HubApi()
         result = api.list_datasets('', search=query, page_size=limit)

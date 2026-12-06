@@ -1,4 +1,4 @@
-"""Atomic observations carry units and stay independent of recipe policy."""
+# Copyright (c) ModelScope Contributors. All rights reserved.
 
 from types import SimpleNamespace
 

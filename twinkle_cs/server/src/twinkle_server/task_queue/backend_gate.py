@@ -1,18 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""The blocking-backend-call boundary and the per-replica admission gate.
-
-Conceptually unrelated to "task queue": this is where an event-loop coroutine hands
-work to a thread and waits. It was welded onto ``TaskQueueMixin`` because
-``tests/server/static/test_no_direct_backend_call.py`` forces every backend call
-through ``call_backend``, which made that mixin the sole path to the backend -- one
-static check binding two concepts.
-
-This class is a pure callable wrapper: it receives an already-bound ``fn`` from the
-caller and only does ``executor.submit(functools.partial(fn, ...))``. It never writes a
-``self.model.<method>`` attribute chain and never holds a backend reference, so it is
-invisible to the AST scan in ``test_no_direct_backend_call.py`` and needs no exemption
-entry.
-"""
+"""Blocking-backend-call boundary and per-replica admission gate; a pure callable wrapper
+over an already-bound ``fn`` that never holds a backend reference."""
 from __future__ import annotations
 
 import asyncio
@@ -33,10 +21,8 @@ BACKEND_TIMEOUT_EXCEPTIONS = (TimeoutError, GetTimeoutError)
 class BackendGate:
     """Owns the two executors, the admission lock, and the poison event.
 
-    ``_init_task_queue`` runs in the deployment's SYNCHRONOUS constructor (Ray
-    Serve's ingress wrapper never awaits an async ``__init__``). On Python 3.10+
-    ``asyncio.Lock()`` / ``asyncio.Event()`` bind to the running loop lazily at
-    first use, so constructing them outside a loop is safe.
+    Constructed in the deployment's synchronous constructor; on Python 3.10+
+    asyncio.Lock/Event bind to the running loop lazily, so this is safe outside a loop.
     """
 
     def __init__(self, *, enable_admission_gate: bool = False) -> None:
@@ -82,11 +68,9 @@ class BackendGate:
                    wait_on_cancel: bool = False, fence_on_error: bool = False, **kwargs: Any) -> Any:
         """Run one backend call outside the event loop.
 
-        Normal model calls serialize through the admission gate. If the awaiting task
-        times out while its thread is still running, the gate is poisoned: waiters fail
-        immediately. An uncertain checkpoint keeps the gate closed for replica teardown.
-        Health probes bypass the gate and use a
-        reserved executor thread. Sampler deployments disable the gate because their
+        Model calls serialize through the admission gate; a timeout while the thread is
+        still running poisons the gate so waiters fail immediately. Health probes bypass
+        the gate on a reserved thread; sampler deployments disable the gate because their
         backend owns request concurrency.
         """
         loop = asyncio.get_running_loop()

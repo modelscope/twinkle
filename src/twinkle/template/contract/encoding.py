@@ -324,13 +324,9 @@ def render_delta(
 ) -> List[int]:
     """Tokens the appended turns add after ``messages_before`` as it was rendered before.
 
-    ``render_text``/``encode`` let the caller re-tokenize around the seam: a chat template may
-    open the assistant turn with ``<think>\\n`` while the closed turn renders ``<think>\\n\\n``,
-    and a BPE vocabulary tokenizes the two newlines as one token -- the SAME text, a different
-    token boundary. The served prefix ends on ``\\n``; the bridge is then tokenized from the
-    served text onward, so the appended ids are what a decoder continuing the served prefix
-    produces rather than the canonical re-rendering of it. ``render_text`` answers ``None`` when
-    the template cannot render the conversation as text; the anchors below then decide.
+    ``render_text``/``encode`` let the caller re-tokenize around the seam when the divergence is a
+    token boundary rather than a render change; ``render_text`` returns ``None`` when the template
+    cannot render text, and the anchors below then decide.
     """
     if any(_has_media(message) for message in appended):
         raise NotImplementedError("render_delta does not render media in appended turns.")
@@ -343,18 +339,14 @@ def render_delta(
         before_text = render_text(history, gen_prompt_before)
         after_text = None if before_text is None else render_text(history + list(appended), gen_prompt_after)
         if before_text is not None and after_text is not None and after_text.startswith(before_text):
-            # Same text up to the seam: the divergence is a token boundary, not a render change.
-            # Tokenize the bridge TEXT from the boundary the served prefix ends on -- not the
-            # canonical ids after the common token prefix, which would merge across the seam and
-            # re-count the served tail (``<think>\n`` + ``\n</think>`` -> ``\n\n`` + ``</think>``).
+            # Same text up to the seam: tokenize the bridge TEXT from the served prefix's boundary,
+            # not the canonical ids after the common token prefix (which would merge across the seam).
             return list(encode(after_text[len(before_text) :]))
     anchors = [_ANCHOR if gen_prompt_before else _ANCHOR + [{"role": "assistant", "content": "x"}]]
     if not gen_prompt_before:
         anchors.append(_ANCHOR)
-    # A template may render the appended turns relative to the last assistant turn of the
-    # history (a tool block that depends on the ``tool_calls`` it answers, a thinking block
-    # that only the final turn carries). Keep that turn in the anchor so the bridge is
-    # computed under the same condition the real render imposes on it.
+    # Keep the last assistant turn in the anchor: a template may render the appended turns
+    # relative to it (a tool block answering its tool_calls, a final-turn thinking block).
     last_assistant = [message for message in history if message.get("role") == "assistant"]
     if last_assistant:
         anchors.append([_ANCHOR[0], last_assistant[-1]])
@@ -371,11 +363,8 @@ def render_delta(
             rejected.append(f'{len(anchor)}-message anchor: not a prefix extension')
             continue
         bridge = anchor_after[len(anchor_before) :]
-        # The anchor stands in for a history whose own render is not monotonic, so the bridge it
-        # yields is trustworthy only if the appended turns render the same way after the real
-        # history. A tool turn does not: its block depends on the assistant tool_calls turn it
-        # answers, which the anchor lacks. Reject and fail loudly rather than return a bridge that
-        # would silently splice the wrong tokens into a training sequence.
+        # The anchor's bridge is trustworthy only if the appended turns render the same way after
+        # the real history; otherwise reject and fail loudly rather than splice wrong tokens.
         if bridge and after[-len(bridge) :] == bridge:
             return bridge
         rejected.append(f'{len(anchor)}-message anchor: bridge differs from the history render')

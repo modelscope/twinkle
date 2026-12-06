@@ -1,10 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""run_submit seq_id dedup: the release-on-failure decision must be driven by whether
-a future record exists (i.e. whether the task was enqueued), NOT by exception type.
-
-The load-bearing case: if submit_and_peek raises *after* the task was enqueued (e.g. a
-transient state error inside the inline peek), the seq claim must be KEPT -- releasing
-it would let a retry enqueue a duplicate, the exact double-apply the dedup prevents.
+"""Release-on-failure must be driven by whether a future record exists (task enqueued),
+NOT by exception type: releasing after enqueue would let a retry double-apply.
 """
 from __future__ import annotations
 
@@ -59,10 +55,8 @@ def _request():
 
 
 def _body(adapter_name: str = 'ad', seq_id: int = 7) -> ForwardBackwardTaskRequest:
-    """A real request model, not a stand-in.
-
-    ``run_submit`` now reads field roles off the body to build the backend kwargs and to
-    run preflight, so a ``SimpleNamespace`` would exercise a shape production never sees.
+    """A real request model: run_submit reads field roles off the body for backend kwargs
+    and preflight, so a SimpleNamespace would exercise a shape production never sees.
     """
     return ForwardBackwardTaskRequest(inputs=[{'input_ids': [1, 2]}], adapter_name=adapter_name, seq_id=seq_id, training_id='training-' + adapter_name)
 
@@ -103,10 +97,9 @@ async def test_dedup_uses_training_sequence_retention():
 async def test_dedup_key_is_scoped_per_adapter():
     """Two adapters in ONE session must not collide on the same seq_id.
 
-    Every client model object owns its own seq counter starting at 1 while ``session_id``
-    is process-global, so multi-LoRA training from one process issues seq_id=1 twice. If
-    the adapter were missing from the key, the second adapter's forward_backward would be
-    swallowed as a duplicate and handed the first adapter's loss -- a silent wrong result.
+    Each client model owns a seq counter starting at 1 while session_id is process-global;
+    without the adapter in the key, the second adapter's request would be swallowed as a
+    duplicate and handed the first adapter's loss.
     """
     mgmt = _FakeManagement(record_after_claim={'status': 'queued'})
     for adapter in ('lora-A', 'lora-B'):

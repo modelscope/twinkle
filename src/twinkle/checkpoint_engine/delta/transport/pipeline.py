@@ -1,22 +1,9 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 """Transport-agnostic delta sync pipeline: bucketing, batching and the seed/steady state machine.
 
-Everything here is plain torch plus ``torch.distributed`` (the trainer-side gather
-runs on the training engine's own process groups), so any transport can share it.
-A concrete engine combines ``DeltaSyncMixin`` (FIRST in the MRO) with a transport
-parent that contributes the zmq PUB/SUB manifest channel, rendezvous and topology
-(e.g. ``NCCLCheckpointEngine``), and implements the transport hooks:
-
-* ``_wire_device`` -- device (str or torch.device) where flush tensors live
-* ``_ensure_wire()`` -- transport lazy-init before each manifest (no-op default)
-* ``_broadcast_flush(pos_u8, val_u8)`` -- put one flush's raw buffers on the wire
-* ``_release_after_round(phase)`` -- release transport scratch memory after a round
-
-Data ladder (sender side, steady)::
-
-    backend HF delta ENTRY (slots, dtype, counts, hf_idx, hf_val, group)
-    --_GatherQueue--> per-SLOT delta on rank 0 --_bucket_*--> _FlushPiece
-    --_FlushBucket--> FLUSH (DeltaFlush) --_publish_flush--> wire
+A concrete engine combines ``DeltaSyncMixin`` (FIRST in the MRO) with a transport parent and
+implements the hooks: ``_wire_device``, ``_ensure_wire()``, ``_broadcast_flush(pos_u8, val_u8)``
+and ``_release_after_round(phase)``.
 """
 
 from __future__ import annotations
@@ -66,13 +53,9 @@ class _ValuesPiece:
 
 
 class _FlushBucket:
-    """One-flush-lookahead bucket pipeline, shared by the steady loop and both
-    seed streams. Pieces accumulate until ``cap`` bytes; ``seal`` assembles them
-    into the single pending flush, first emitting the previous pending with
-    ``is_last=False`` (the lookahead: only the caller's finale knows which flush
-    is last and emits it with ``is_last=True``). ``assemble`` and ``publish``
-    carry the only real differences between the streams -- the wire format
-    (indexed flush vs values-only flush) and the flush counters."""
+    """One-flush-lookahead bucket pipeline: pieces accumulate until ``cap`` bytes; ``seal``
+    assembles the pending flush, first emitting the previous one with ``is_last=False`` (only
+    the caller's finale knows which flush is last)."""
 
     __slots__ = ("cap", "pieces", "nbytes", "pending", "_assemble", "_publish")
 
@@ -104,10 +87,9 @@ class _FlushBucket:
 
 
 def _bucket_sliced(bkt: _FlushBucket, name: str, dtype_str: str, shape, aidx: torch.Tensor, aval: torch.Tensor) -> None:
-    """Slice one param's (idx, val) delta into <= MAX_ENTRY_ELEMS pieces and bucket
-    them (bounds the receiver-side decode transient; the masked apply is sequential,
-    so splitting is transparent). Bucket bytes = actual wire bytes (int32 positions
-    + values)."""
+    """Slice one param's (idx, val) delta into <= MAX_ENTRY_ELEMS pieces and bucket them
+    (bounds the receiver-side decode transient). Bucket bytes = actual wire bytes (int32
+    positions + values)."""
     max_elems = DeltaSyncMixin.MAX_ENTRY_ELEMS
     for s in range(0, aidx.numel(), max_elems):
         e = min(s + max_elems, aidx.numel())
@@ -118,19 +100,12 @@ def _bucket_sliced(bkt: _FlushBucket, name: str, dtype_str: str, shape, aidx: to
 
 
 class _GatherQueue:
-    """Per-gather-group batching of slot-keyed queue entries
-    ``(slots, dtype_str, counts, idx, val)``. Entries carry FINAL-coordinate
-    payloads (identity specs: one slot = the param itself; converter specs: the
-    backend HF slots), so rank 0 never converts -- ``consume`` receives assembled
-    per-slot pieces straight from the gather.
+    """Per-gather-group batching of slot-keyed entries ``(slots, dtype_str, counts, idx, val)``
+    in FINAL coordinates, so rank 0 never converts.
 
-    One queue per ProcessGroup: separate queues stop pg alternation (dense fsdp
-    group vs expert world group per layer) from shattering batches. The flush
-    trigger is COUNT-ONLY: entry counts are identical on every rank while byte
-    totals are not, so a count trigger is the only one that keeps the collective
-    sequence identical across ranks (a per-rank byte trigger desyncs the gathers
-    and deadlocks NCCL). Byte bounding happens INSIDE the batched gather via
-    ``max_round_bytes``, decided from the all-gathered counts every rank sees."""
+    One queue per ProcessGroup. The flush trigger is COUNT-ONLY: entry counts are identical on
+    every rank while byte totals are not, so a byte trigger would desync the gathers and
+    deadlock NCCL; byte bounding happens inside the gather via ``max_round_bytes``."""
 
     __slots__ = ("batch_k", "max_round_bytes", "is_r0", "_consume", "_queues")
 
@@ -187,12 +162,8 @@ class _GatherQueue:
 class DeltaSyncMixin:
     """Transport-agnostic sparse delta sync pipeline (see module docstring for the hooks)."""
 
-    # Cap on changed elements per DeltaParam entry. The receiver-side decode
-    # densifies per entry with an int64 index transient (8 B/element), so an
-    # uncapped entry (e.g. a 7B model's whole embedding on the full seed, ~545M
-    # elements) would spike several GiB at once. Oversized per-param deltas are
-    # sliced into multiple entries (the masked apply is sequential, so splitting
-    # is transparent); 64M elements bounds the transient to ~512 MiB.
+    # Cap on changed elements per entry: the receiver densifies with an int64 transient (8 B/elem),
+    # so 64M elements bounds it to ~512 MiB; oversized deltas are sliced (the apply is sequential).
     MAX_ENTRY_ELEMS = 64 << 20
 
     # ---- transport hooks (implemented by the concrete engine) ----
@@ -222,9 +193,8 @@ class DeltaSyncMixin:
 
     # ---- trainer side ----
     # ---- shared STREAMING wire ----
-    # Stream each flush as soon as it is produced so trainer peak memory stays near two buckets,
-    # including during the full seed. Each ZMQ manifest + NCCL broadcast carries ``is_last``;
-    # rollout adapters then forward that flush over same-GPU IPC to their backend-specific consumer.
+    # Stream each flush as soon as it is produced so trainer peak memory stays near two buckets;
+    # each manifest + broadcast carries ``is_last`` for the rollout adapters.
     def _publish_flush(self, flush: DeltaFlush, first: bool, is_last: bool) -> None:
         meta = {
             "is_full": first,
@@ -290,21 +260,15 @@ class DeltaSyncMixin:
         assert encoding == "indices", f"delta_sharded ships only the 'indices' position encoding; got {encoding!r}"
         self.encoding = encoding
         self._shard_seeded = False
-        # Gather the per-param sparse deltas in groups of this many parameters
-        # (one count-matrix all_gather + two padded gathers per group instead of
-        # three collectives per parameter).
+        # Gather per-param deltas in groups of this many parameters (one count-matrix all_gather
+        # + two padded gathers per group instead of three collectives per parameter).
         self.batch_gather = int(batch_gather)
 
     def _assemble_flush(self, per_param: list[_FlushPiece]) -> DeltaFlush:
         """Build one DeltaFlush (indices encoding) from rank 0's gathered per-param deltas.
 
-        ``per_param``: :class:`_FlushPiece` entries whose ``idx`` are within-parameter
-        flat positions (== what the receiver decodes).
-
-        Positions stay on the GPU end to end (int32 pieces -> one cat -> uint8 view);
-        the wire broadcasts from the GPU anyway, and a host round-trip here
-        (``.cpu().numpy().tobytes()`` + join) dominated the whole send at scale
-        (~2.4s/sync at 7B steady state, ~83s on the full seed).
+        ``per_param`` entries' ``idx`` are within-parameter flat positions (what the receiver
+        decodes). Positions stay on the GPU end to end; the wire broadcasts from the GPU.
         """
         idx_pieces: list[torch.Tensor] = []
         val_pieces: list[torch.Tensor] = []
@@ -312,9 +276,8 @@ class DeltaSyncMixin:
         pos_off = val_off = 0
         for piece in per_param:
             nnz = int(piece.idx.numel())
-            # positions ride the wire as int32 (pos_width=4); a parameter bigger than
-            # 2^31 elements would silently wrap, so fail loud instead. DeltaParam
-            # carries pos_width for a future 8-byte escalation if a model needs it.
+            # Positions ride the wire as int32 (pos_width=4); a parameter >= 2^31 elements would
+            # silently wrap, so fail loud. pos_width allows a future 8-byte escalation.
             assert _prodshape(piece.shape) < (1 << 31), (
                 f"{piece.name}: {_prodshape(piece.shape)} elements exceeds the int32 position encoding"
             )
@@ -353,12 +316,8 @@ class DeltaSyncMixin:
     ) -> dict[str, float] | None:
         """First sync: stream the backend's FULL HF export over the values-only wire.
 
-        ``weights`` is ``get_per_tensor_param()`` -- every backend already knows how
-        to assemble and convert its own full tensors (FSDP all-gather, veomni expert
-        restack, Megatron TP/PP fusion), so the seed inherits all of that for free
-        and this engine only buckets and broadcasts. Every trainer rank iterates the
-        generator (the per-tensor assembly is collective); rank 0 buckets. Resume
-        works by construction: whatever the trainer restored is what ships."""
+        Every trainer rank iterates the generator (the per-tensor assembly is collective);
+        rank 0 buckets and broadcasts. Whatever the trainer restored is what ships."""
         is_r0 = self.is_master
         t0 = time.time()
         n_flushes = 0
@@ -396,10 +355,8 @@ class DeltaSyncMixin:
 
         seen_names: set = set()
         for name, tensor in weights:
-            # duplicate names in a full export mean two source params mapped to
-            # the same HF tensor -- the receiver would apply whichever came last
-            # and the delta diff base would silently disagree with the trainer
-            # (observed: NemotronH A_log). Fail loud instead.
+            # Duplicate names mean two source params mapped to the same HF tensor; the receiver
+            # would apply whichever came last and the diff base would disagree. Fail loud.
             assert name not in seen_names, f"full export yields duplicate HF tensor {name!r}"
             seen_names.add(name)
             tensor = tensor.detach()
@@ -444,18 +401,13 @@ class DeltaSyncMixin:
         engine,
         global_steps: int | None = None,
     ) -> dict[str, float] | None:
-        """Drive one weight sync from the TRAINING ENGINE (unlike the full-sync
-        engines, which consume a weights iterator): the seed/steady phase choice
-        and the snapshot prime are this engine's own state machine, so the worker
-        stays delta-agnostic. The seed (first sync) streams the backend's full
-        ``get_per_tensor_param()`` export over the values-only wire, then pins the
-        diff base via ``engine.prime_delta_snapshots()``; every later sync consumes
+        """Drive one weight sync from the TRAINING ENGINE: the seed/steady choice and the snapshot
+        prime are this engine's own state machine. The seed streams ``get_per_tensor_param()`` over
+        the values-only wire then primes the diff base; later syncs consume
         ``get_per_tensor_param_delta_shard()`` (backend-computed final-HF deltas).
         """
-        # All actor ranks participate (gather-v is collective); only torch rank 0 broadcasts.
-        # rank 0 accumulates the gathered per-param deltas into bucket_size-sized flushes and streams
-        # each one as soon as it fills (then frees it), so peak memory is ~2 buckets rather than the
-        # whole model.
+        # All actor ranks participate (gather-v is collective); only rank 0 buckets and streams
+        # each flush as it fills, so peak memory is ~2 buckets rather than the whole model.
         assert self.rank <= 0, "Trainer workers other than rank 0 should not send weights."
         if not self._shard_seeded:
             full, _ = engine.get_per_tensor_param()
@@ -501,10 +453,8 @@ class DeltaSyncMixin:
 
         gq = _GatherQueue(batch_k, self.bucket_size, is_r0, _bucket_slot_delta)
 
-        # ``weights`` is the BACKEND's HF delta stream (hf_delta_export): entries
-        # already carry final HF coordinates -- naming, conversion, diff and
-        # snapshot all happened on the backend side. This engine only batches,
-        # gathers and ships.
+        # ``weights`` is the backend's HF delta stream: entries already carry final HF coordinates;
+        # this engine only batches, gathers and ships.
         for slots, dtype_str, counts, hf_idx, hf_val, pg in weights:
             gq.put(pg, slots, dtype_str, counts, hf_idx, hf_val)
         gq.flush_all()

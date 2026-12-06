@@ -1,19 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""F16(b) / T05-2: encode / sample_stream must hold the generation gate like sample does.
-
-U4_report.md T05-2 (gap_20261129): four entries (SGLang encode/sample_stream, vLLM
-encode/sample_stream) did not hold ``_gate().read()``, so a weight-sync pause neither waited for
-them nor held new calls -- weights could be swapped under a running pooling forward or stream.
-
-Oracle (gate semantics, independent of the engine): after ``_gate().pause()``, a child thread
-calling the entry must NOT reach the engine within ``join(0.3)``; after ``resume()`` it returns.
-The engine is the row-prescribed ``SimpleNamespace`` + ``AsyncMock`` stand-in (the gate is the
-product path under test, not a model). Controls: SGLang ``sample`` and Transformers
-``sample_stream`` already held the gate and must keep holding it.
-
-Reverse control: drop the ``with self._gate().read():`` hold from one entry -> the engine is called
-during the pause -> RED; restore -> GREEN.
-"""
+"""encode / sample_stream must hold ``_gate().read()`` like sample: after ``_gate().pause()``
+a call must not reach the engine until ``resume()``."""
 import threading
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -31,7 +18,7 @@ FEAT = {'input_ids': [1, 2, 3]}
 
 
 def _bare(cls):
-    """The row's construction: no engine build, just the Sampler shell + its background loop."""
+    """No engine build: just the Sampler shell + its background loop."""
     inst = object.__new__(cls)
     Sampler.__init__(inst)
     inst._start_async_loop()

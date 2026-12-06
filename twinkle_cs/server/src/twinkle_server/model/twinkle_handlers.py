@@ -1,17 +1,8 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Twinkle-native routes for the Model deployment.
-
-Registered by ``_register_model_twinkle_routes(app, self_fn)`` -- module-level route
-registration closing over ``self_fn`` via ``Depends``, not a mixin: there is no
-inheritance relationship with the deployment class. All queued endpoints are prefixed
-/twinkle/... and return a Task_Envelope via the shared ``run_submit`` judgment sequence:
-the handler submits work and returns immediately, and the client's Client_Future_Layer
-resolves the envelope to a terminal state. ``self_fn`` is injected via FastAPI Depends to
-obtain the ModelManagement instance at request time.
-"""
 from __future__ import annotations
 
 import asyncio
+import os
 import torch
 from collections.abc import Callable
 from fastapi import Depends, FastAPI, HTTPException, Request
@@ -22,6 +13,7 @@ if TYPE_CHECKING:
     from .app import ModelManagement
 
 import twinkle.protocol.types as types
+from twinkle.hub import HubOperation
 from twinkle.protocol.serialize import deserialize_object
 from twinkle_server.checkpoint import create_checkpoint_manager
 from twinkle_server.exceptions import RequestRejectedError
@@ -42,12 +34,9 @@ _TENSOR_LIST_KEYS = ('position_ids', 'completion_mask', 'mm_token_type_ids', 'ro
 def tensorize_flat_lists(inputs: dict) -> None:
     """Tensorize one backend input record's FLAT numeric lists, in place.
 
-    Mirrors the local contract in ``twinkle/processor/base.py:217``: the generic rule fires only
-    when ``value[0]`` is itself a scalar. Drilling THROUGH nesting (the previous ``first_element``)
-    also caught multi-doc rows -- a reranker row carries one token list per positive/negative and
-    those lengths differ -- so ``torch.tensor`` got a ragged nested list and raised
-    ``expected sequence of length 26 at dim 1 (got 27)``. Those rows must stay lists so the
-    processor's per-candidate flatten can split them, exactly as they do locally.
+    The generic rule fires only when ``value[0]`` is a scalar: nested rows (e.g. reranker
+    per-candidate token lists of differing lengths) must stay lists so the processor's
+    per-candidate flatten can split them.
     """
     for key in inputs:
         value = inputs[key]
@@ -101,10 +90,8 @@ def _restore_teacher_topk(kwargs, inputs):
 
 
 def _register_model_twinkle_routes(app: FastAPI, self_fn: Callable[[], ModelManagement]) -> None:
-    """Register all /twinkle/* routes on the given FastAPI app.
-
-    self_fn is a zero-argument callable that returns the current ModelManagement
-    replica instance. It is wired in via Depends so it is resolved lazily at request time.
+    """Register all /twinkle/* routes; ``self_fn`` returns the current ModelManagement
+    replica, resolved lazily via Depends at request time.
     """
 
     @app.get('/healthz')
@@ -124,9 +111,7 @@ def _register_model_twinkle_routes(app: FastAPI, self_fn: Callable[[], ModelMana
                      self: ModelManagement = Depends(self_fn)) -> types.CreateResponse:
         raise RequestRejectedError('Training lifecycle operations must use the catalog endpoint')
 
-    # ------------------------------------------------------------------ #
-    # Inline data / forward family
-    # ------------------------------------------------------------------ #
+    # Inline data / forward family.
 
     @app.post('/twinkle/forward', response_model=types.TaskEnvelope)
     async def forward(request: Request, body: types.ForwardRequest,
@@ -201,18 +186,21 @@ def _register_model_twinkle_routes(app: FastAPI, self_fn: Callable[[], ModelMana
         async def _call(self, body, adapter_name, token):
 
             all_inputs = to_backend_inputs(body.inputs)
-            for inputs in all_inputs:
+            # Packed groups stay whole (they are the unit the backend slices); the per-row
+            # restores below address their members.
+            rows = [row for group in all_inputs for row in (group if isinstance(group, list) else [group])]
+            for inputs in rows:
                 tensorize_flat_lists(inputs)
             kwargs = backend_kwargs(body)
             has_teacher_topk = 'teacher_topk_indices' in kwargs or 'teacher_topk_logprobs' in kwargs
             teacher_logits = kwargs.get('teacher_logits')
             if has_teacher_topk:
-                kwargs.update(await asyncio.to_thread(_restore_teacher_topk, kwargs, all_inputs))
+                kwargs.update(await asyncio.to_thread(_restore_teacher_topk, kwargs, rows))
             elif isinstance(teacher_logits, list):
                 # Restore the dense GKD tensor on CPU before splitting the batch across workers.
                 teacher_logits = await asyncio.to_thread(torch.as_tensor, teacher_logits, dtype=torch.float32,
                                                          device='cpu')
-                if teacher_logits.ndim != 3 or teacher_logits.shape[0] != len(all_inputs) or not teacher_logits.numel():
+                if teacher_logits.ndim != 3 or teacher_logits.shape[0] != len(rows) or not teacher_logits.numel():
                     raise ValueError('teacher_logits must have shape [batch_size, sequence_length, vocab_size] '
                                      'with one row per input and non-empty sequence and vocabulary axes.')
                 kwargs['teacher_logits'] = teacher_logits
@@ -264,9 +252,7 @@ def _register_model_twinkle_routes(app: FastAPI, self_fn: Callable[[], ModelMana
         return await run_submit(
             self, request, body, task_type='backward', backend_call=_call, capability=BackendCapability.Backward)
 
-    # ------------------------------------------------------------------ #
-    # Data-plane forward family (DataRef inputs; response only enters the contract)
-    # ------------------------------------------------------------------ #
+    # Data-plane forward family (DataRef inputs; response only enters the contract).
 
     @app.post('/twinkle/forward_from_data_plane', response_model=types.TaskEnvelope)
     async def forward_from_data_plane(
@@ -349,9 +335,7 @@ def _register_model_twinkle_routes(app: FastAPI, self_fn: Callable[[], ModelMana
             backend_call=_call,
             metrics=_data_plane_metrics)
 
-    # ------------------------------------------------------------------ #
-    # Optimizer / control plane
-    # ------------------------------------------------------------------ #
+    # Optimizer / control plane.
 
     @app.post('/twinkle/clip_grad_norm', response_model=types.TaskEnvelope)
     async def clip_grad_norm(
@@ -558,9 +542,7 @@ def _register_model_twinkle_routes(app: FastAPI, self_fn: Callable[[], ModelMana
 
         return await run_submit(self, request, body, task_type='calculate_metric', backend_call=_call)
 
-    # ------------------------------------------------------------------ #
-    # Checkpoint I/O (need the caller token)
-    # ------------------------------------------------------------------ #
+    # Checkpoint I/O (need the caller token).
 
     @app.post('/twinkle/save', response_model=types.TaskEnvelope)
     async def save(request: Request, body: types.SaveRequest,
@@ -608,8 +590,12 @@ def _register_model_twinkle_routes(app: FastAPI, self_fn: Callable[[], ModelMana
             checkpoint_manager = create_checkpoint_manager(token)
             resolved = checkpoint_manager.resolve_load_path(body.name)
             model_adapter = self.resolve_model_adapter_name(adapter_name)
+            checkpoint_dir = resolved.managed_directory or resolved.checkpoint_name
+            if resolved.managed_directory is None and not os.path.isdir(checkpoint_dir):
+                # A Hub repo id: the network I/O of its download stays off the event loop.
+                checkpoint_dir = await asyncio.to_thread(HubOperation.download_model, checkpoint_dir, token=token)
             ret = await restore_checkpoint_weights(
-                self, 'resume_from_checkpoint', resolved.managed_directory or resolved.checkpoint_name,
+                self, 'resume_from_checkpoint', checkpoint_dir,
                 managed_directory=resolved.managed_directory,
                 resume_only_model=body.resume_only_model, adapter_name=model_adapter)
             return {'result': ret}
@@ -618,9 +604,7 @@ def _register_model_twinkle_routes(app: FastAPI, self_fn: Callable[[], ModelMana
             self, request, body, task_type='resume', backend_call=_call,
             checkpoint_kind='restore')
 
-    # ------------------------------------------------------------------ #
-    # Adapter lifecycle (create / drop the adapter itself: no resource assert)
-    # ------------------------------------------------------------------ #
+    # Adapter lifecycle (create / drop the adapter itself: no resource assert).
 
     @app.post('/twinkle/remove_adapter', response_model=types.TaskEnvelope)
     async def remove_adapter(

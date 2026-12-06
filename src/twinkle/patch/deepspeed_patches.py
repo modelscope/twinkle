@@ -1,27 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""DeepSpeed ZeRO-3 compatibility patches.
-
-Four patches that make PEFT and multimodal hooks work correctly under
-DeepSpeed ZeRO-3 parameter partitioning. All inherit from twinkle's
-``Patch`` base class and are applied via ``apply_patch`` / ``apply_context``.
-
-1. **DeepSpeedLeafModulesPatch** — marks MoE blocks as ZeRO-3 leaf modules
-   so that expert parameters are partitioned as a unit, not individually.
-
-2. **DeepSpeedParamWrapperPatch** — patches ``ParamWrapper.get_param`` so
-   that NOT_AVAILABLE ZeRO-3 params return a stride-0 placeholder with
-   correct metadata (shape/ndim/dtype) using O(1) memory instead of
-   gathering the full parameter.
-
-3. **DeepSpeedModulesToSavePatch** — patches ``ModulesToSaveWrapper.__setattr__``
-   so that ``ds_grads_remaining`` is propagated to all ``modules_to_save``
-   sub-modules, keeping ZeRO-3 gradient tracking consistent.
-
-4. **DeepSpeedHookReorderPatch** — wraps ``deepspeed.initialize`` so that
-   application-level forward pre-hooks (e.g. multimodal input preprocessing)
-   are moved to the end of ``_forward_pre_hooks`` after DeepSpeed adds its
-   own hooks, ensuring they execute last.
-"""
 from functools import wraps
 from typing import TYPE_CHECKING, Dict, List, Optional, Tuple, Type
 
@@ -54,18 +31,11 @@ _MARKER = '_twinkle_deepspeed_patch'
 
 
 class DeepSpeedLeafModulesPatch(Patch):
-    """Mark MoE blocks as ZeRO-3 leaf modules.
+    """Mark MoE blocks as ZeRO-3 leaf modules so expert parameters are partitioned as a group.
 
-    DeepSpeed ZeRO-3 partitions parameters at the leaf-module level. For MoE
-    models, the sparse MoE block must be a leaf module so that expert
-    parameters are partitioned as a group, not individually (which would
-    break expert routing).
-
-    Resolves the MoE block class by ``model.config.model_type`` via a static
-    map. For trust_remote_code models not in the map, scans ``model.modules()``
-    for classes whose name ends with ``MoE`` or ``SparseMoeBlock``.
-
-    Permanent patch: ``unpatch`` is a no-op.
+    Resolves the MoE block class by ``model.config.model_type`` via a static map; for
+    trust_remote_code models not in the map, scans for class names ending ``MoE`` /
+    ``SparseMoeBlock``. Permanent patch: ``unpatch`` is a no-op.
     """
 
     def __call__(self, module: 'nn.Module', *args, **kwargs):
@@ -95,10 +65,8 @@ class DeepSpeedLeafModulesPatch(Patch):
             except (ImportError, AttributeError):
                 pass
             else:
-                # A mapped family may have dense variants without the MoE class
-                # (e.g. gemma4 with text_config.enable_moe_block=False has no
-                # Gemma4TextExperts). Only mark leaf modules that actually exist,
-                # otherwise set_z3_leaf_modules raises ValueError on dense models.
+                # A mapped family may have dense variants without the MoE class; only mark leaf
+                # modules that actually exist, or set_z3_leaf_modules raises on dense models.
                 if any(isinstance(sub, leaf_cls) for sub in model.modules()):
                     return [leaf_cls]
 
@@ -116,12 +84,8 @@ class DeepSpeedLeafModulesPatch(Patch):
 class DeepSpeedParamWrapperPatch(Patch):
     """Patch ``ParamWrapper.get_param`` for ZeRO-3 compatibility.
 
-    When a parameter is ``NOT_AVAILABLE`` in ZeRO-3, ``param.data`` is a
-    placeholder with wrong shape/ndim. Callers of ``get_param()`` only need
-    metadata (shape, ndim, dtype, device, requires_grad), so we use
-    ``ds_shape`` + ``expand`` to create a stride-0 tensor with correct
-    metadata using O(1) memory instead of gathering the full parameter.
-
+    A ``NOT_AVAILABLE`` param's ``.data`` placeholder has wrong shape/ndim; callers only need
+    metadata, so build a stride-0 tensor from ``ds_shape`` + ``expand`` (O(1) memory, no gather).
     Temporary patch: ``unpatch`` restores the original method.
     """
 
@@ -165,14 +129,10 @@ class DeepSpeedParamWrapperPatch(Patch):
 
 
 class DeepSpeedModulesToSavePatch(Patch):
-    """Patch ``ModulesToSaveWrapper.__setattr__`` for ZeRO-3 compatibility.
+    """Patch ``ModulesToSaveWrapper.__setattr__`` to propagate ``ds_grads_remaining`` to all
+    ``modules_to_save`` sub-modules, keeping ZeRO-3 gradient tracking consistent.
 
-    Propagates ``ds_grads_remaining`` from the wrapper to all
-    ``modules_to_save`` sub-modules, so ZeRO-3 gradient tracking stays
-    consistent when modules are saved outside the main model.
-
-    Permanent patch: ``_patched`` class flag prevents double-application.
-    ``unpatch`` is a no-op.
+    Permanent patch: ``_patched`` class flag prevents double-application; ``unpatch`` is a no-op.
     """
 
     def __call__(self, module: 'nn.Module', *args, **kwargs):
@@ -201,12 +161,8 @@ class DeepSpeedModulesToSavePatch(Patch):
 class DeepSpeedHookReorderPatch(Patch):
     """Reorder forward pre-hooks after ``deepspeed.initialize``.
 
-    ``deepspeed.initialize`` adds its own forward pre-hooks to the model.
-    Application-level hooks (e.g. multimodal input preprocessing) registered
-    before initialization must run *after* DeepSpeed's hooks, so we record
-    pre-existing hook IDs, call the original ``deepspeed.initialize``, then
-    move those hooks to the end of ``_forward_pre_hooks``.
-
+    Application-level hooks registered before initialization must run after DeepSpeed's own
+    hooks: record pre-existing hook IDs, call the original initialize, move them to the end.
     Temporary patch: ``unpatch`` restores ``deepspeed.initialize``.
     """
 

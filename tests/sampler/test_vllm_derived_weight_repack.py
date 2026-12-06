@@ -1,11 +1,7 @@
-"""A runtime weight update must refresh parameters the backend derives from source weights.
+# Copyright (c) ModelScope Contributors. All rights reserved.
 
-vllm-ascend keeps its GDN convolutions in a kernel layout (``conv1d.ascend_conv1d_weight``) and only
-refreshes that copy from ``conv1d.weight`` through ``_pack_conv_weights``, which it wires to
-``process_weights_after_loading`` -- i.e. model build time. Training-side weight sync only writes the
-source tensor, so without an explicit repack every hybrid layer keeps convolving with the random
-weights it was built with while the rest of the model matches the trainer exactly.
-"""
+"""A runtime weight update must repack backend-derived parameters (e.g. vllm-ascend's packed
+conv1d kernel copy), which the backend only refreshes at model build time."""
 import pytest
 import torch
 from torch import nn

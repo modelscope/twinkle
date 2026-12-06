@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Exercise the full-sync bucket protocol with CPU buffers."""
 
 import asyncio
 from collections import deque
@@ -84,9 +83,8 @@ def _protocol_engine(monkeypatch, sizes):
 
 
 def test_receive_fingerprint_records_every_tensor(monkeypatch, tmp_path):
-    # Multi-bucket ([3,2,3] -> buckets [12,8,12]): the recv probe must cover BOTH yield loops
-    # (mid-bucket and final-bucket), with side='recv' (the field the reconciler reads), via='engine',
-    # and bits equal to the published weight -- not a fabricated or partial record.
+    # Multi-bucket ([3,2,3]): the recv probe must cover both yield loops (mid- and final-bucket),
+    # with side='recv', via='engine', and bits equal to the published weight.
     import json
 
     from twinkle.utils.torch_utils import bits_fingerprint

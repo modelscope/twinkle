@@ -1,12 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""SGLang delta lane: KV release must drain generation first (release_memory_occupation asserts idle).
-
-SGLang serializes ``update_weights_from_tensor`` against generation inside the engine, but
-``sleep(level=1)`` goes through ``release_memory_occupation``, whose scheduler handler asserts a
-fully idle server and kills the worker otherwise. These tests pin the drain-before-release
-contract of ``begin_delta_sync`` against the real base-class generation gate, including a
-single-point reverse control (remove the pause -> the idle assert fires with a request in flight).
-"""
+"""begin_delta_sync must drain generation before KV release: sglang's release_memory_occupation
+asserts a fully idle server and kills the worker otherwise."""
 import asyncio
 import threading
 from types import SimpleNamespace
@@ -110,10 +104,10 @@ def test_begin_drains_running_generation_before_kv_release():
 
 
 def test_reverse_control_without_pause_kv_release_hits_idle_assert():
-    """Single-point revert: drop ONLY the pause call (the pre-fix code) -> sglang's idle assert."""
+    """Without the pause call, KV release hits sglang's idle assert."""
     events, inflight = [], {'count': 1}
     sampler = make_sampler(events, inflight)
-    sampler.pause_generation = Mock()  # no-op pause == the old gate-less begin_delta_sync
+    sampler.pause_generation = Mock()  # no-op pause
     with pytest.raises(AssertionError, match='release_memory_occupation should be called only when server is idle'):
         sampler.begin_delta_sync()
     assert events == [('sleep', 1)]

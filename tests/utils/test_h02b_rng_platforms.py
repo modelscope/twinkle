@@ -1,12 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""H02b T48/T49/T51/T52: the all-devices RNG snapshot/restore platform family.
-
-``torch.manual_seed`` reseeds every visible device; the new ``get/set_device_rng_state_all``
-statics must dispatch to the resolved platform, return None / no-op without an accelerator,
-and keep the list shape on the single-device (MPS) and old-torch_npu degradation paths.
-All hardware boundaries are faked (no card touched): torch.cuda.is_available and the rng
-entries are recorders, torch.mps / torch.npu are fake namespaces.
-"""
+"""The all-devices RNG snapshot/restore statics dispatch to the resolved platform, return None /
+no-op without an accelerator, and keep the list shape on single-device and old-torch_npu paths."""
 from __future__ import annotations
 
 import sys
@@ -31,7 +25,7 @@ def _fake_cuda(monkeypatch, available):
 
 
 def test_platform_statics_dispatch_to_the_resolved_platform(monkeypatch):
-    """T48: the Platform statics route to the resolved platform's all-devices methods."""
+    """The Platform statics route to the resolved platform's all-devices methods."""
     states, record = _fake_cuda(monkeypatch, available=True)
     assert Platform.get_device_rng_state_all() is states
     Platform.set_device_rng_state_all(states)
@@ -39,7 +33,7 @@ def test_platform_statics_dispatch_to_the_resolved_platform(monkeypatch):
 
 
 def test_platform_statics_without_an_accelerator(monkeypatch):
-    """T48: no accelerator -> None, and set(None) is a no-op (never dispatches)."""
+    """No accelerator -> None, and set(None) is a no-op (never dispatches)."""
     states, record = _fake_cuda(monkeypatch, available=False)
     assert Platform.get_device_rng_state_all() is None
     Platform.set_device_rng_state_all(None)
@@ -47,7 +41,7 @@ def test_platform_statics_without_an_accelerator(monkeypatch):
 
 
 def test_gpu_all_devices_guards_and_delegates(monkeypatch):
-    """T49: GPU delegates to torch.cuda's all-devices API only when available."""
+    """GPU delegates to torch.cuda's all-devices API only when available."""
     states, record = _fake_cuda(monkeypatch, available=False)
     assert GPU.get_device_rng_state_all() is None
     GPU.set_device_rng_state_all(states)
@@ -59,7 +53,7 @@ def test_gpu_all_devices_guards_and_delegates(monkeypatch):
 
 
 def test_mps_single_device_list_shape(monkeypatch):
-    """T51: MPS wraps the current-device state in a list; set restores states[0]."""
+    """MPS wraps the current-device state in a list; set restores states[0]."""
     state = torch.ByteTensor([7, 8])
     restored = []
     fake = types.SimpleNamespace(get_rng_state=lambda: state,
@@ -88,7 +82,7 @@ def _fake_npu(monkeypatch, with_all_api):
 
 
 def test_npu_old_torch_npu_degrades_to_the_current_device(monkeypatch):
-    """T52: without the all-API the get side degrades to [current-device state] and the set
+    """Without the all-API the get side degrades to [current-device state] and the set
     side restores states[0] -- the list shape stays symmetric."""
     state, record = _fake_npu(monkeypatch, with_all_api=False)
     assert NPU.get_device_rng_state_all() == [state]

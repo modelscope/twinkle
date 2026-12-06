@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Context selection policies used independently by rollout/advantage/training."""
 
 from __future__ import annotations
 

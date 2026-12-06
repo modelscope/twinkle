@@ -32,18 +32,10 @@ def _derive_hccl_socket_env_defaults(master_port: int) -> dict:
 
 
 def ensure_hccl_socket_env(master_port: int, environ: Optional[dict] = None) -> None:
-    """Set deterministic HCCL socket env defaults to avoid port collisions.
+    """Set deterministic HCCL socket env defaults derived from ``master_port`` to avoid port collisions.
 
-    In multi-job environments, HCCL's default base port (60000) can collide
-    across concurrent jobs and lead to:
-    `ra_hdc_socket_listen_start ... ret(-98)`.
-
-    We derive a per-job port layout from `master_port` so all ranks use the
-    same values while reducing cross-job conflicts. Explicit user settings are
-    preserved and never overwritten.
+    Explicit user settings are preserved and never overwritten.
     """
-    # fix: We hit `ra_hdc_socket_listen_start ... ret(-98)` due to HCCL port collisions.
-    # fix: Derive stable ranges from master_port and preserve explicit user overrides.
     env = os.environ if environ is None else environ
     for key, value in _derive_hccl_socket_env_defaults(master_port).items():
         env.setdefault(key, value)
@@ -52,9 +44,8 @@ def ensure_hccl_socket_env(master_port: int, environ: Optional[dict] = None) -> 
 def hccl_socket_env(master_port: int, environ: Optional[dict] = None) -> dict:
     """Return the HCCL socket env this process will use for a group rendezvoused on ``master_port``.
 
-    Read-only counterpart of :func:`ensure_hccl_socket_env`: explicit or previously set values win
-    over the defaults derived from ``master_port``. Processes joining one HCCL group must agree on
-    these values, so a master can publish this dict and peers apply it before joining.
+    Read-only counterpart of :func:`ensure_hccl_socket_env`; explicit values win over derived
+    defaults. All processes of one HCCL group must agree on these values.
     """
     env = os.environ if environ is None else environ
     return {key: env.get(key, value) for key, value in _derive_hccl_socket_env_defaults(master_port).items()}
@@ -72,15 +63,9 @@ HCCL_SOCKET_ENV_KEYS = (
 def hccl_socket_env_scope(layout: dict | None = None, *, master_port: int = 0):
     """Apply an HCCL socket layout for the duration of the block, then restore the process env.
 
-    HCCL reads these variables when it *builds* a communicator, which happens on the group's first
-    collective -- not when the process group object is constructed. So a caller that has to control
-    the layout must (a) keep it in place until one collective has run and (b) not leave it behind:
-    the next group in this process (delta sync next to full sync, a rebuilt group, the default
-    process group of another actor in the same process) may need a different layout, and
-    :func:`ensure_hccl_socket_env` would silently keep the stale one.
-
-    ``layout`` wins over the derived defaults, since agreement between ranks matters more than what
-    any one rank derived on its own. Pass ``master_port`` instead to apply the derived defaults.
+    HCCL reads these variables when it builds a communicator (the group's first collective), so
+    keep the layout until one collective has run and do not leave it behind for the next group.
+    ``layout`` wins over derived defaults; pass ``master_port`` to apply the derived defaults.
     """
     previous = {key: os.environ.get(key) for key in HCCL_SOCKET_ENV_KEYS}
     try:
@@ -125,10 +110,8 @@ def _get_npu_bus_id_from_npu_smi(device_id: int) -> Optional[str]:
     except Exception:
         return None
 
-    # fix: vllm-ascend may not implement get_device_uuid, but we still need a reproducible cross-process device id.
-    # fix: Prefer physical Bus-Id parsed from npu-smi instead of unstable/random identifiers.
-    # Typical line:
-    # | 0     0                   | 0000:9D:00.0  | ...
+    # Prefer the physical Bus-Id from npu-smi for a reproducible cross-process device id.
+    # Typical line: | 0     0                   | 0000:9D:00.0  | ...
     pattern = re.compile(
         r'^\|\s*\d+\s+(\d+)\s*\|\s*'
         r'([0-9A-Fa-f]{4}:[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}\.[0-9A-Fa-f])\s*\|',
@@ -170,9 +153,8 @@ class NPU(Platform):
                     check=True,
                 )
             except subprocess.CalledProcessError:
-                # Last resort: dual-chip Ascend boards (e.g. Atlas 300I Duo) expose two chip-level
-                # ids per physical card, and `npu-smi info -t board` is indexed by the physical card,
-                # so the board index is half the visible (chip-level) device id.
+                # Dual-chip Ascend boards (e.g. Atlas 300I Duo) index boards by physical card, so
+                # the board index is half the visible (chip-level) device id.
                 result = subprocess.run(
                     ['npu-smi', 'info', '-t', 'board', '-i', str(device_id // 2)],
                     capture_output=True,
@@ -239,9 +221,7 @@ class NPU(Platform):
             # torch_npu can return a native _CUuuid, which RPC queues cannot pickle.
             return str(current_platform.get_device_uuid(device_id))
         except NotImplementedError:
-            # fix: Root cause was NPU platform calling vLLM base placeholder and raising NotImplementedError.
-            # fix: Use Bus-Id fallback first so sender/receiver compute the same IPC endpoint.
-            # NPU special case: prefer stable PCIe Bus-Id from npu-smi.
+            # Prefer the stable PCIe Bus-Id from npu-smi so both peers compute the same IPC endpoint.
             bus_id = _get_npu_bus_id_from_npu_smi(device_id)
             if bus_id:
                 return bus_id
@@ -281,8 +261,7 @@ class NPU(Platform):
         if hasattr(torch, 'npu') and torch.npu.is_available():
             if hasattr(torch.npu, 'get_rng_state_all'):
                 return torch.npu.get_rng_state_all()
-            # Older torch_npu builds without the all-devices API can only cover the current
-            # device; degrade to that (single-device pods are the common NPU layout) and keep
+            # Older torch_npu lacks the all-devices API: cover the current device only, keeping
             # the list shape so set_device_rng_state_all restores the same structure.
             return [torch.npu.get_rng_state()]
         return None
@@ -303,9 +282,8 @@ class NPU(Platform):
 
     @staticmethod
     def requires_unbound_default_pg() -> bool:
-        # If the default HCCL PG keeps a bound device id, PyTorch propagates
-        # that binding into later Gloo subgroup creation, which breaks the
-        # metrics/object-gather path on NPU.
+        # A bound device id on the default HCCL PG propagates into later Gloo subgroup creation,
+        # breaking the metrics/object-gather path on NPU.
         return True
 
     @staticmethod
@@ -388,11 +366,8 @@ class NPU(Platform):
 
     @staticmethod
     def resolve_object_collective_group(device_mesh):
-        # Object collectives over the default HCCL group hang; reuse Megatron's
-        # dedicated Gloo DP group instead. When CP is enabled we must pick the
-        # DP+CP variant, otherwise the rank span for metric aggregation is wrong.
-        # FSDP meshes have no Megatron mpu to borrow from (#185): keep the caller's
-        # group there.
+        # Object collectives over the default HCCL group hang; reuse Megatron's Gloo DP group
+        # (DP+CP variant when CP is enabled). FSDP meshes have no Megatron mpu: keep the caller's group.
         if getattr(device_mesh, 'has_dim', None) and device_mesh.has_dim('fsdp'):
             return None
         # find_spec for a submodule imports its parent, which is optional.

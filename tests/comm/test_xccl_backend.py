@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Non-device tests for the XCCL backend's registration and contract."""
 import importlib
 import pytest
 from twinkle.comm import Rendezvous, create_communicator, get_communicator_cls

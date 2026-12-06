@@ -1,12 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Tinker-compatible routes for the Model deployment.
-
-Registered by ``_register_model_tinker_routes(app, self_fn)`` -- module-level route
-registration closing over ``self_fn`` via ``Depends``, not a mixin: there is no
-inheritance relationship with the deployment class. All endpoints are prefixed
-/tinker/... and use schedule_task() returning UntypedAPIFuture. ``self_fn`` is injected
-via FastAPI Depends to obtain the ModelManagement instance at request time.
-"""
 from __future__ import annotations
 from collections.abc import Callable
 from functools import partial
@@ -30,10 +22,8 @@ logger = get_logger()
 
 
 def _register_model_tinker_routes(app: FastAPI, self_fn: Callable[[], ModelManagement]) -> None:
-    """Register all /tinker/* routes on the given FastAPI app.
-
-    self_fn is a zero-argument callable that returns the current ModelManagement
-    replica instance. It is wired in via Depends so it is resolved lazily at request time.
+    """Register all /tinker/* routes; ``self_fn`` returns the current ModelManagement
+    replica, resolved lazily via Depends at request time.
     """
 
     @app.post('/tinker/create_model')
@@ -128,9 +118,8 @@ def _register_model_tinker_routes(app: FastAPI, self_fn: Callable[[], ModelManag
             preflight = getattr(self.model, 'preflight_loss_inputs', None)
             if preflight is not None and loss_fn == 'importance_sampling' and not validate_tinker_loss(
                     loss_fn, datum_list, data_world_size=self.data_world_size):
-                # GRPO datums carry ragged per-sample targets; the loss check inside
-                # the sliced backend would deadlock the peer ranks (BUG-05), so the
-                # full batch is validated on every rank first.
+                # GRPO datums carry ragged targets; a loss check inside the sliced backend would
+                # deadlock peer ranks, so validate the full batch on every rank first.
                 await self.call_backend(
                     preflight, inputs=datum_list, adapter_name=model_adapter, loss_fn=loss_fn, **loss_fn_config)
             output, loss = await self.call_backend(
@@ -257,9 +246,8 @@ def _register_model_tinker_routes(app: FastAPI, self_fn: Callable[[], ModelManag
             if metadata.get('base_model'):
                 payload['base_model'] = metadata['base_model']
             sampling_session_id = await self.state.create_sampling_session(payload)
-            # Tinker SDK distinguishes two modes by whether sampling_session_seq_id is set:
-            # 1. save_weights_for_sampler(name): expects path != None
-            # 2. save_weights_and_get_sampling_client(): expects path == None, sampling_session_id != None
+            # Tinker SDK modes: sampling_session_seq_id set => path None + sampling_session_id;
+            # a named save (unset) expects a path.
             if body.sampling_session_seq_id is not None:
                 return types.SaveWeightsForSamplerResponseInternal(path=None, sampling_session_id=sampling_session_id)
             else:
@@ -289,9 +277,8 @@ def _register_model_tinker_routes(app: FastAPI, self_fn: Callable[[], ModelManag
             assert self.model is not None, 'Model not loaded, please load model first'
             adapter_name = body.model_id
             self.assert_resource_exists(adapter_name)
-            # Path resolution (token isolation, twinkle-vs-external path shapes) is a
-            # server storage policy and belongs in the handler, not in the GPU-side
-            # backend actor. The backend receives an already-resolved location.
+            # Path resolution (token isolation, path shapes) is server storage policy: resolve
+            # here; the GPU-side backend receives an already-resolved location.
             checkpoint_manager = create_checkpoint_manager(token)
             resolved = checkpoint_manager.resolve_load_path(body.path)
             model_adapter = self.resolve_model_adapter_name(adapter_name)

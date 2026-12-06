@@ -31,9 +31,8 @@ class GPU(Platform):
         try:
             from vllm.platforms import current_platform
         except ImportError:
-            # A SGLang-only deployment has no vllm, but the colocate IPC rendezvous still needs a
-            # device id both peers derive identically. torch reports the same CUDA UUID vllm does,
-            # minus vllm's 'GPU-' prefix, so the endpoint agrees whichever side has vllm.
+            # No vllm in SGLang-only deployments: torch reports the same CUDA UUID minus vllm's
+            # 'GPU-' prefix, so both IPC peers derive the same device id.
             import torch
             return f'GPU-{torch.cuda.get_device_properties(device_id).uuid}'
         return current_platform.get_device_uuid(device_id)
@@ -53,9 +52,8 @@ class GPU(Platform):
 
     @staticmethod
     def get_device_rng_state_all():
-        # All visible devices: torch.manual_seed reseeds every one of them, so a temporary
-        # reseed must be undone everywhere. XPU (torch_xmlir) and Metax (MACA) inherit this
-        # through their CUDA-compat torch.cuda namespace.
+        # All visible devices: torch.manual_seed reseeds every one, so a temporary reseed must be
+        # undone everywhere (XPU/Metax inherit this via their CUDA-compat torch.cuda namespace).
         import torch
         if torch.cuda.is_available():
             return torch.cuda.get_rng_state_all()

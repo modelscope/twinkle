@@ -1,10 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Wire schema behaviour for the inline ``inputs`` data plane.
-
-These assertions are made against the schema directly, not through a mock backend: the
-mock accepts ``**kwargs`` without inspecting anything, so "the mock did not complain"
-is evidence of nothing about validation.
-"""
 from __future__ import annotations
 
 import pytest
@@ -22,9 +16,7 @@ def _parse(payload):
     return _INPUTS.validate_python(payload)
 
 
-# --------------------------------------------------------------------------- #
 # Classification and homogeneity
-# --------------------------------------------------------------------------- #
 
 
 def test_encoded_entry_parses_as_input_feature():
@@ -33,12 +25,8 @@ def test_encoded_entry_parses_as_input_feature():
 
 
 def test_embedding_only_entry_is_encoded_not_a_trajectory():
-    """An embedding-only batch is already encoded.
-
-    Reading it as a ``Trajectory`` would send it through ``template.batch_encode`` and
-    fail far from the cause, which is why ``input_embedding`` is part of the shared
-    predicate rather than only ``input_ids``.
-    """
+    """An embedding-only batch is already encoded; ``input_embedding`` must be part of the
+    shared predicate, or it would be re-encoded as a ``Trajectory`` and fail."""
     (entry, ) = _parse([{'input_embedding': [[0.1, 0.2]]}])
     assert isinstance(entry, wire.WireInputFeature)
 
@@ -69,11 +57,7 @@ def test_a_single_entry_is_accepted_as_a_one_element_batch():
 
 
 def test_required_key_rule_matches_the_shared_predicate():
-    """The schema's required-key rule and ``is_encoded`` must stay the same rule.
-
-    If they drifted, an entry could be an ``InputFeature`` to one and a ``Trajectory``
-    to the other -- the exact divergence the single shared predicate exists to prevent.
-    """
+    """The schema's required-key rule and ``is_encoded`` must stay the same rule."""
     for key in ENCODED_INPUT_KEYS:
         entry = {key: [1] if key == 'input_ids' else [[0.5]]}
         assert is_encoded(entry)
@@ -81,9 +65,7 @@ def test_required_key_rule_matches_the_shared_predicate():
     assert not is_encoded({'messages': []})
 
 
-# --------------------------------------------------------------------------- #
 # Strictness on declared numeric fields
-# --------------------------------------------------------------------------- #
 
 
 def test_bool_tokens_are_rejected():
@@ -124,17 +106,12 @@ def test_routed_experts_require_exactly_three_dimensions():
         _parse([{'input_ids': [1, 2], 'routed_experts': [0, 1]}])
 
 
-# --------------------------------------------------------------------------- #
 # Extension data and export
-# --------------------------------------------------------------------------- #
 
 
 def test_unknown_json_fields_survive_a_round_trip():
-    """A preprocessor's leftover columns must reach the backend, not be dropped.
-
-    ``extra='ignore'`` would accept the request and then silently strip these on export,
-    which loses data the caller sent -- a worse outcome than rejecting it.
-    """
+    """Leftover columns must reach the backend; ``extra='ignore'`` would silently strip
+    them on export."""
     payload = {'input_ids': [1, 2], 'source_id': 'row-7', 'score': 0.5}
     exported = wire.export(_parse([payload])[0])
     assert exported == payload
@@ -180,9 +157,7 @@ def test_round_trip_is_idempotent():
         assert once == twice, sample
 
 
-# --------------------------------------------------------------------------- #
 # Structural invariants
-# --------------------------------------------------------------------------- #
 
 
 def _depth(annotation) -> int:
@@ -195,11 +170,7 @@ def _depth(annotation) -> int:
 
 @pytest.mark.parametrize('alias', ['Ints1to2', 'Ints1to3', 'Numbers1to2', 'Numbers1to4'])
 def test_union_members_are_declared_shallowest_first(alias):
-    """Deepest-first is ~41x slower on a 2-D input, so the order is load-bearing.
-
-    Asserted structurally rather than by timing: a timing assertion would have to build
-    the anti-pattern to compare against, take seconds, and could fail on a busy runner.
-    """
+    """Shallowest-first union order is load-bearing: deepest-first is ~41x slower on 2-D input."""
     annotation = getattr(wire, alias)
     union = get_args(annotation)[0]  # unwrap Annotated
     assert get_origin(union) is Union
@@ -213,11 +184,7 @@ def test_schema_covers_every_key_core_reads():
 
 
 def test_vlm_field_set_matches_the_processor():
-    """Kept as a test, not an import, so this module stays free of Twinkle_Core's deps.
-
-    A field added to ``VLM_CONCAT_FIELDS`` and not here would be silently absent from
-    the wire while the batching code still expects it.
-    """
+    """Kept as a test, not an import, so this module stays free of Twinkle_Core's deps."""
     assert wire.VLM_TENSOR_FIELDS == frozenset(InputProcessor.VLM_CONCAT_FIELDS)
 
 

@@ -17,7 +17,7 @@ class Framework(ABC):
     @staticmethod
     @abstractmethod
     def get_current_device() -> int:
-        """Set the current device"""
+        """Get the current device"""
         ...
 
     @staticmethod
@@ -40,9 +40,8 @@ class Framework(ABC):
     def all_gather_object(object: Any, device_mesh: Optional[DeviceMesh] = None, process_group=None) -> list:
         """``object`` from every rank, one entry per rank (a single-process run answers ``[object]``).
 
-        The ONE object collective callers use: it resolves the platform's group (platforms whose device
-        backend cannot carry Python objects, e.g. HCCL, answer with a Gloo group; None keeps the caller's
-        group), so no caller reaches for a bare ``dist.all_gather_object`` and silently loses that.
+        The ONE object collective callers use: it resolves a group that can carry Python objects
+        (e.g. Gloo on HCCL platforms); a bare ``dist.all_gather_object`` would silently lose that.
         """
         import torch.distributed as dist
         if not (dist.is_available() and dist.is_initialized()):
@@ -54,10 +53,8 @@ class Framework(ABC):
 
     @staticmethod
     def gather_object(object: Any, device_mesh: DeviceMesh, process_group=None):
-        """Every rank's ``object``, nested lists/tuples flattened into one list; ``None`` entries dropped.
-
-        Built on :meth:`all_gather_object`; callers that need the per-rank shape (an ``(error, value)``
-        pair per rank, a ``None`` that means "unknown") read that one instead."""
+        """Every rank's ``object``, nested lists/tuples flattened, ``None`` entries dropped; callers
+        needing the per-rank shape read :meth:`all_gather_object` instead."""
         output_objects = Framework.all_gather_object(object, device_mesh, process_group)
         _x = []
         for y in output_objects:
@@ -75,11 +72,8 @@ class Torch(Framework):
     @staticmethod
     @lru_cache
     def _device_module():
-        """The current platform's torch.<x> device namespace, or ``None`` on CPU.
-
-        Cached like the old availability probes: the platform is resolved once per
-        process and device hot paths (``synchronize`` etc.) must not re-detect it.
-        """
+        """The current platform's torch.<x> device namespace, or ``None`` on CPU; cached so device
+        hot paths do not re-detect the platform."""
         return Platform.get_platform().device_module()
 
     @staticmethod
@@ -129,10 +123,8 @@ class Torch(Framework):
 
     @staticmethod
     def get_current_device() -> 'Union[int, str, "torch.device"]':
-        # NOT cached: the current device is mutable process state (torch.cuda.set_device).
-        # An lru_cache here froze the first device forever, so e.g. the IPC endpoint derived
-        # the same GPU UUID for every device in the process and non-colocated ranks collided
-        # on one socket. current_device() is a cheap C call; only the platform probe below is cached.
+        # NOT cached: the current device is mutable process state (torch.cuda.set_device); caching
+        # it would freeze the first device forever. Only the platform probe below is cached.
         device_module = Torch._device_module()
         if device_module is None:
             return 'cpu'
@@ -221,11 +213,8 @@ class Torch(Framework):
 
     @staticmethod
     def synchronize(device=None):
-        """Wait for all queued work on ``device``, defaulting to the LOCAL_RANK device.
-
-        Pass ``device`` explicitly in subprocesses (e.g. vLLM TP workers) that inherit the
-        parent's LOCAL_RANK but are bound to a different device.
-        """
+        """Wait for all queued work on ``device``, defaulting to the LOCAL_RANK device; pass
+        ``device`` explicitly in subprocesses bound to a different device (e.g. vLLM TP workers)."""
         device_module = Torch._device_module()
         if device_module is None:
             return

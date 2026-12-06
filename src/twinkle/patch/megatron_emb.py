@@ -1,21 +1,12 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 """Patch a Megatron causal LM into a sentence-embedding model.
 
-Two mutations applied to every pipeline-last-stage chunk (``post_process=True``):
-
-1. ``output_layer.forward`` (a ``ColumnParallelLinear``) is replaced with an
-   identity that returns ``(hidden_states, None)``. When ``sequence_parallel``
-   is enabled, the gather across the TP group that ``ColumnParallelLinear``
-   normally performs is mirrored, so the chunk's forward hook always sees a
-   full-length ``[s, b, h]`` tensor.
-2. A forward hook on the chunk gathers across CP (when ``cp_size > 1``),
-   pools the last valid token (per-segment via ``packed_seq_params.cu_seqlens_q``
-   for padding-free batches; per-row via ``position_ids`` for padded batches),
-   L2-normalises and returns ``[n_seqs, hidden]`` embeddings.
-
-Intermediate PP stages (``post_process=False``) are left untouched.
-
-Both mutations are reverted by ``unpatch``.
+On every pipeline-last-stage chunk (``post_process=True``): ``output_layer.forward`` becomes an
+identity returning ``(hidden_states, None)`` (mirroring ColumnParallelLinear's seq-parallel
+gather), and a forward hook gathers across CP, pools the last valid token (per-segment via
+``cu_seqlens_q`` for padding-free batches, per-row via ``position_ids`` for padded ones),
+L2-normalises and returns ``[n_seqs, hidden]``. Intermediate PP stages are untouched; both
+mutations are reverted by ``unpatch``.
 """
 import torch
 import torch.nn.functional as F
@@ -109,10 +100,8 @@ def _iter_chunks(module) -> List[torch.nn.Module]:
 def _find_post_process_owner(chunk: torch.nn.Module) -> Optional[torch.nn.Module]:
     """Locate the GPTModel-like owner of ``output_layer`` inside a chunk.
 
-    Walks all submodules and matches only modules that *directly* register
-    ``output_layer`` as a child (i.e., it appears in ``sub._modules``), so
-    proxies via ``__getattr__`` on wrappers like ``Float16Module`` /
-    ``DistributedDataParallel`` / ``PeftModel`` do not steal the match.
+    Matches only modules that directly register ``output_layer`` in ``_modules``, so
+    ``__getattr__`` proxies (Float16Module / DDP / PeftModel) do not steal the match.
     """
     for sub in chunk.modules():
         if 'output_layer' not in sub._modules:
@@ -125,12 +114,8 @@ def _find_post_process_owner(chunk: torch.nn.Module) -> Optional[torch.nn.Module
 
 class MegatronHiddenPassthroughPatch(Patch):
     """Replace the last-PP chunk's ``output_layer`` with an identity, leaving the chunk's
-    forward output as the last hidden states ``[b, s, h]`` (full length: the identity
-    mirrors ColumnParallelLinear's seq-parallel gather).
-
-    The hidden-readout head tasks (seq_cls / reranker / value over an attached head) use
-    this per forward; the sentence-embedding task composes it with its pooling hook below.
-    Reversible via ``unpatch``.
+    forward output as the last hidden states ``[b, s, h]`` (full length: the identity mirrors
+    ColumnParallelLinear's seq-parallel gather). Reversible via ``unpatch``.
     """
 
     def __call__(self, module, *args, **kwargs):

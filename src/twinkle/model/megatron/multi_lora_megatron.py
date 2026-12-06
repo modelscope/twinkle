@@ -66,6 +66,30 @@ def _seq_cls_head_lora_load_gate(bridge):
         bridge._convert_post_process = original
 
 
+def _pin_dynamo_static_defaults():
+    """Pin the multi-tenant static-specialization knobs as PROCESS-GLOBAL dynamo defaults.
+
+    torch>=2.9 keeps config overrides in a per-context ContextVar that the Ray actor's compile-time
+    recompile-limit check does not inherit, so set each entry's ``default`` (the shared fallback):
+    static specialization (no automatic dynamic entry to shadow a static one) plus a large recompile
+    cache then hold wherever the compile runs. torch < 2.9 uses plain module attributes, written
+    directly. Only this multi-LoRA host calls it; a single-tenant MegatronModel keeps the defaults.
+    """
+    import torch._dynamo
+    config = torch._dynamo.config
+    if not hasattr(config, '_config'):
+        config.automatic_dynamic_shapes = False
+        config.cache_size_limit = max(config.cache_size_limit, 256)
+        config.accumulated_cache_size_limit = max(config.accumulated_cache_size_limit, 1024)
+        return
+    entries = config._config
+    rl = "recompile_limit" if "recompile_limit" in entries else "cache_size_limit"
+    arl = "accumulated_recompile_limit" if "recompile_limit" in entries else "accumulated_cache_size_limit"
+    entries["automatic_dynamic_shapes"].default = False
+    entries[rl].default = max(entries[rl].default, 256)
+    entries[arl].default = max(entries[arl].default, 1024)
+
+
 @remote_class(execute='all')
 class MultiLoraMegatronModel(MegatronModel):
     # Class-level defaults (_head_task / task_head_slots) are inherited from TrainableModel
@@ -112,7 +136,9 @@ class MultiLoraMegatronModel(MegatronModel):
         self.mixed_precision = mixed_precision
 
         self._model_path = HubOperation.download_model(model_id, revision=kwargs.pop('revision', None))
-        self.tokenizer_id = kwargs.pop('tokenizer_id', self.model_id)
+        # Default to the resolved local dir, not the raw id: a hub scheme (ms://) is not a valid
+        # AutoTokenizer repo id, and the decision head / vocab-resize paths load the tokenizer directly.
+        self.tokenizer_id = kwargs.pop('tokenizer_id', self._model_path)
         self._default_tokenizer = None
         self.use_distributed_optimizer = False
         kwargs.pop('use_distributed_optimizer', None)
@@ -123,9 +149,12 @@ class MultiLoraMegatronModel(MegatronModel):
         self._router_replay_applied = False
         if self._router_replay_enabled:
             kwargs['moe_enable_routing_replay'] = True
-        # Same twinkle-side MTP switch the parent pops: it is not an mcore-bridge ModelConfig field,
-        # so letting it through is a TypeError at build time.
-        self._mtp_freeze_intent = bool(kwargs.pop('mtp_freeze', False))
+        # Same twinkle-side MTP intent the parent reads: non-destructive (get, not pop) so mtp_freeze
+        # forwards to the bridge ModelConfig, which freezes the heads at build time (single owner).
+        self._mtp_freeze_intent = bool(kwargs.get('mtp_freeze', False))
+        # Multi-tenant compile determinism: every shape gets its own STATIC specialization and a large
+        # recompile cache, pinned as process-global dynamo defaults (see _pin_dynamo_static_defaults).
+        _pin_dynamo_static_defaults()
         torch_util.set_device()
         # mcore requires an initialised process group even at world_size==1.
         self._try_init_process_group(force=True)
@@ -162,35 +191,39 @@ class MultiLoraMegatronModel(MegatronModel):
             **kwargs)
         self.model: List[nn.Module] = self.strategy.create_megatron_model(load_weights)
         MegatronPeft().__call__()
+        from twinkle.patch.megatron_clip_chunk import patch_megatron_clip_chunk
+
+        patch_megatron_clip_chunk()
         self.multi_adapter = MultiLora(max_loras=max_loras, max_r=max_r, max_length=max_length)
         self.model = self.multi_adapter.patch(self.model, target_modules=target_modules)
-        # Head slots -- the head-side mirror of the LoRA slot pre-allocation above: one slot
-        # module per LoRA slot on the last-PP chunk, built BEFORE the wrap below so every slot's
-        # parameters enter the DDP / mcore machinery (reducers only discover parameters at wrap
-        # time). Every slot carries the standard classifier at the deployment's label capacity;
-        # a deployment whose model loader names a family head adds that family head too.
-        # ``task`` / ``num_labels`` only DEFAULT a tenant that names none.
+        # Head slots: one slot module per LoRA slot on the last-PP chunk, built BEFORE the wrap so every
+        # slot's parameters enter the DDP machinery; task/num_labels only DEFAULT a tenant that names none.
         self._default_head_task = task or ('decision' if task_head_loader is not None else None)
         self._default_num_labels = num_labels
         self.max_num_labels = max_num_labels
         self.task_head_slots = MultiLoraTaskHeadSlots(
             max_loras, max_num_labels=max_num_labels, decision_loader=task_head_loader)
         self._build_task_head_slots()
-        self.model = self.strategy.wrap_model(self.model)
-        self.strategy.finish_param_config(self.model, None)
-        self.multi_adapter.save_initial_weights()
-        # The wrap broadcast the parameters across DP; a release must restore that basis.
-        self.task_head_slots.refresh_initial_weights(self._task_head_host(), self.multi_adapter._read_param_tensor)
+        # Head leaves must be trainable while mcore DDP wraps (the reducer discovers them once),
+        # then freeze every unbound leaf -- the head-side twin of the LoRA slot mask.
+        with self.task_head_slots.trainable_slots(self._task_head_host()):
+            self.model = self.strategy.wrap_model(self.model)
+            self.strategy.finish_param_config(self.model, None)
+            self.multi_adapter.save_initial_weights()
+            # The wrap broadcast the parameters across DP; a release must restore that basis.
+            self.task_head_slots.refresh_initial_weights(self._task_head_host(), self.multi_adapter._read_param_tensor)
         self._model_wrapped = True
         self._finish_config = True
         # Active group for compatibility with single adapter
         self.active_group = None
         # Inherited forward_backward reads this before any tenant adapter is added.
         self._mtp = MtpTrainingState()
+        # The bridge froze the heads at build time (config.mtp_freeze); twinkle only records the
+        # intent for the LoRA warn/export paths (single freeze owner: the bridge).
         self._mtp.frozen = self._mtp_freeze_intent
-        if self._mtp_freeze_intent:
-            self._mtp.freeze(self.strategy.unwrap_model(self.model))
         self.multi_adapter.reset_adapter_status()
+        # Per-tenant gradients parked between requests; see ``_stashed_gradients``.
+        self._tenant_grads: Dict[str, Dict[nn.Parameter, Optional[torch.Tensor]]] = {}
 
     def _check_adapter_valid(self, adapter_name: str):
         assert adapter_name and adapter_name in self.optimizer_group, (f'Use a valid adapter_name first, '
@@ -259,19 +292,19 @@ class MultiLoraMegatronModel(MegatronModel):
                          inputs: Union[InputFeature, List[InputFeature], Trajectory, List[Trajectory]],
                          **kwargs):
         self._check_adapter_valid(kwargs.get('adapter_name'))
-        with self.multi_adapter.adapter(kwargs.get('adapter_name')):
+        with self.multi_adapter.adapter(kwargs.get('adapter_name')), self._stashed_gradients(kwargs.get('adapter_name')):
             return super().forward_backward(inputs=inputs, **kwargs)
 
     @remote_function(dispatch='all')
     def step(self, **kwargs):
         self._check_adapter_valid(kwargs.get('adapter_name'))
-        with self.multi_adapter.adapter(kwargs.get('adapter_name')):
+        with self.multi_adapter.adapter(kwargs.get('adapter_name')), self._stashed_gradients(kwargs.get('adapter_name')):
             return super().step(**kwargs)
 
     @remote_function(dispatch='all')
     def zero_grad(self, **kwargs):
         self._check_adapter_valid(kwargs.get('adapter_name'))
-        with self.multi_adapter.adapter(kwargs.get('adapter_name')):
+        with self.multi_adapter.adapter(kwargs.get('adapter_name')), self._stashed_gradients(kwargs.get('adapter_name')):
             return super().zero_grad(**kwargs)
 
     @remote_function()
@@ -287,15 +320,13 @@ class MultiLoraMegatronModel(MegatronModel):
 
     @contextmanager
     def optimizer_context(self, tenant_adapter_name: str):
-        """Temporarily replace named_parameters on each module in self.model
-        so that only parameters belonging to the tenant are visible: its LoRA slot
-        parameters plus its bound task head slot (a head-task tenant trains both).
+        """Temporarily replace named_parameters so only the tenant's parameters are visible:
+        its LoRA slot parameters plus its bound task head slot (a head-task tenant trains both).
 
-        Takes the TENANT name. The LoRA pattern needs the physical slot name, the head
-        pattern keys on the tenant (``MultiLoraTaskHeadSlots.bindings``); passing the
-        physical name -- the value ``multi_adapter.adapter()`` yields -- silently dropped
-        the head from every optimizer build: the head trained gradients that never
-        updated."""
+        Takes the TENANT name: the LoRA pattern needs the physical slot name, but the head pattern
+        keys on the tenant (``MultiLoraTaskHeadSlots.bindings``); passing the physical name would
+        drop the head from every optimizer build.
+        """
         physical = self.multi_adapter.find_lora_by_tenant(tenant_adapter_name).adapter_name
         pattern = re.compile(rf'\.lora_\w+\.{re.escape(physical)}\.')
         head_pattern = (self.task_head_slots.optimizer_pattern(tenant_adapter_name)
@@ -321,6 +352,35 @@ class MultiLoraMegatronModel(MegatronModel):
         finally:
             for module, orig in originals:
                 module.named_parameters = orig
+
+    @contextmanager
+    def _stashed_gradients(self, tenant_adapter_name: str):
+        """Keep a tenant's accumulated gradients out of the shared grad buffer between requests.
+
+        Every tenant's parameters live in the one mcore grad buffer, whose zeroing and
+        all-reduce cover the whole buffer. A request of another tenant interleaving between
+        this tenant's backward and step would then wipe or re-reduce its gradients. So a
+        gradient request starts by moving the tenant's stash into the buffer and ends by
+        moving the buffer back into the stash and zeroing the tenant's slots. The parameters
+        are the tenant's optimizer view (``optimizer_context``): its LoRA slot and head slot. A
+        parameter created after the wrap keeps its gradients on ``.grad`` and is already private.
+        """
+        stash = self._tenant_grads.get(tenant_adapter_name)
+        if stash is None:
+            with self.optimizer_context(tenant_adapter_name):
+                stash = self._tenant_grads[tenant_adapter_name] = {
+                    param: None for module in self.model for _, param in module.named_parameters() if hasattr(param, 'main_grad')}
+        for param, saved in stash.items():
+            if saved is not None:
+                param.main_grad.copy_(saved)
+        yield
+        for param, saved in stash.items():
+            main_grad = param.main_grad
+            if saved is None:
+                stash[param] = main_grad.detach().clone()
+            else:
+                saved.copy_(main_grad)
+            main_grad.zero_()
 
     @remote_function(dispatch='all')
     def set_optimizer(self, optimizer_cls: Union[Optimizer, Type[Optimizer], str], **kwargs):
@@ -409,12 +469,8 @@ class MultiLoraMegatronModel(MegatronModel):
                             group_state[k] = v.to(device)
             if optimizer_config.lr_scheduler is not None and 'opt_param_scheduler' in state_dict:
                 optimizer_config.lr_scheduler.load_state_dict(state_dict['opt_param_scheduler'])
-        # RNG is intentionally not restored: the global RNG is shared across tenants, and
-        # restoring it would silently affect other active adapters' dropout / init. The skip
-        # must never be silent: the checkpoint DOES carry rng_state, and this path drops it
-        # even when the caller asked for restoration (no_load_rng=False) -- and the default
-        # here (True) plus the remote resume protocol (no no_load_rng field) reach the same
-        # skip without any explicit opt-out, so warn on every dropped rng_state.
+        # RNG is intentionally not restored (shared across tenants); the skip must never be silent:
+        # warn on every dropped rng_state, even when the caller asked for restoration.
         if 'rng_state' in state_dict:
             if not no_load_rng:
                 logger.warning('Skipping RNG state restoration in multi-tenant mode. '
@@ -448,9 +504,8 @@ class MultiLoraMegatronModel(MegatronModel):
         self.task_head_slots.import_state(
             adapter_name, self._task_head_host(), state, self.multi_adapter._write_param_tensor)
 
-    # lazy_collect=False: a checkpoint write the caller acts on immediately (asserting the
-    # directory, uploading it, loading it back) must block until it lands; the lazy default
-    # would return the path while the actors are still inside _save_hf_format.
+    # lazy_collect=False: a checkpoint write the caller acts on immediately must block until it lands;
+    # the lazy default would return the path while the actors are still inside _save_hf_format.
     @remote_function(dispatch='all', collect='first', sync=True, lazy_collect=False, timeout=3600)
     def save(self, name, output_dir: Optional[str] = None, interval=1, **kwargs):
         adapter_name = kwargs.pop('adapter_name', None)
@@ -609,9 +664,8 @@ class MultiLoraMegatronModel(MegatronModel):
         config_or_dir.bias = 'none'
         config_or_dir.init_lora_weights = False
         config_or_dir.trainable_token_indices = None
-        # ``task`` names the head this tenant trains. A tenant that names none takes the
-        # deployment's default; a head-less task binds no slot. Checked BEFORE any state
-        # mutation so a mismatched add leaves no half-initialized tenant behind.
+        # ``task`` names the head this tenant trains (default: the deployment's; head-less binds no slot).
+        # Checked BEFORE any state mutation so a mismatched add leaves no half-initialized tenant.
         task = kwargs.pop('task', None) or self._default_head_task
         task_head_loader = kwargs.pop('task_head_loader', None)
         # A tenant that names a task inherits the deployment's num_labels only when it IS the
@@ -626,6 +680,8 @@ class MultiLoraMegatronModel(MegatronModel):
         self.optimizer_group[adapter_name] = self._construct_default_optimizer_group()
         self.optimizer_group[adapter_name].adapter_name = adapter_name
         self.optimizer_group[adapter_name].adapter_config = config_or_dir
+        # Not expanded on this host: the tenant's request is its config as it stands.
+        config_or_dir._requested_target_modules = config_or_dir.target_modules
         self.optimizer_group[adapter_name].gradient_accumulation_steps = kwargs.get('gradient_accumulation_steps', 1)
         self._default_tokenizer = self.optimizer_group[adapter_name].template.processor
         try:
@@ -654,5 +710,6 @@ class MultiLoraMegatronModel(MegatronModel):
     def remove_adapter(self, adapter_name: str):
         if adapter_name in self.optimizer_group:
             self.optimizer_group.pop(adapter_name)
+        self._tenant_grads.pop(adapter_name, None)
         self.multi_adapter.release_lora(adapter_name)
         self._release_task_head_slot(adapter_name)

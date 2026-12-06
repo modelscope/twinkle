@@ -1,10 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Rollout-side lifecycle for the delta checkpoint engine.
-
-CUDA: receiver components (:mod:`.cuda_receiver`) sharing each vLLM worker's device feed it over IPC. Ascend NPU:
-no receiver actors; the vLLM workers join the trainer's HCCL group themselves (:mod:`.hccl_receiver`) and the
-sampler only drives vLLM's lifecycle RPCs.
-"""
 from __future__ import annotations
 
 import asyncio
@@ -38,12 +32,10 @@ class VLLMDeltaSamplerMixin:
 
     @staticmethod
     def _delta_actor_replica_rank() -> int:
-        """Replica index of this sampler actor.
+        """Replica index of this sampler actor: ``Platform.get_rank()`` is its position in ``_actors``.
 
-        ``RayHelper.create_workers`` starts actor ``i`` of ``sampler._actors`` with ``RANK=i`` and
-        ``WORLD_SIZE=len(_actors)``, and ``dispatch='all'`` results are collected in ``_actors`` order, so
-        ``Platform.get_rank()`` is the actor's position in the manager's replica list. ``DeviceMesh`` lookups
-        are not used: they index by GPU id and are wrong when an actor owns several GPUs (TP).
+        DeviceMesh lookups are not used: they index by GPU id and are wrong when an actor owns
+        several GPUs (TP).
         """
         rank = Platform.get_rank()
         world_size = Platform.get_world_size()
@@ -155,11 +147,8 @@ class VLLMDeltaSamplerMixin:
                     self._delta_config, endpoint, placement, remote_group=group,
                     instance_id=uuid.uuid4().hex, call_timeout=self._delta_config.timeout_seconds)
                 self._delta_receivers.append(receiver)
-            # Construct every participant before readiness waits on the common rendezvous,
-            # then submit every readiness wait CONCURRENTLY: a receiver's ready() blocks
-            # inside the group's broadcast barrier until the remaining receivers reach it,
-            # so a serial submit would deadlock on the members whose ready() is never
-            # submitted behind the first blocking call.
+            # Submit every readiness wait CONCURRENTLY: ready() blocks in the group's broadcast
+            # barrier until all receivers reach it, so a serial submit would deadlock.
             with ThreadPoolExecutor(max_workers=len(self._delta_receivers)) as pool:
                 futures = [pool.submit(receiver.ready) for receiver in self._delta_receivers]
                 for future in futures:
@@ -191,10 +180,9 @@ class VLLMDeltaSamplerMixin:
     async def _receive_delta_weights_npu(self) -> dict[str, bool]:
         """One NPU round: the vLLM workers pump the whole HCCL session inside ``update_twinkle_delta_weights``.
 
-        That RPC blocks until the session is received and applied, and runs concurrently with the trainer's
-        send (the manager launches both before waiting). A zero-change round cannot be told apart here (the
-        worker pump just returns on the terminal manifest), so it is reported as changed; the cache clear is
-        harmless.
+        That RPC blocks until the session is applied and must run concurrently with the trainer's
+        send. A zero-change round is indistinguishable here and reported as changed (the cache
+        clear is harmless).
         """
         endpoint = self._delta_endpoint
         if endpoint is None:

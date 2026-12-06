@@ -74,9 +74,8 @@ def _require_rollout_logprobs(sample: dict[str, Any], *, sample_key: str) -> lis
         values.append(float(value))
     labels = sample.get('labels')
     if labels is not None:
-        # Only policy-generated tokens carry a sampling log-prob. A turn written by
-        # an API or a human is trainable yet has none, and is marked
-        # completion_mask=0 -- the same basis GRPOLoss restricts itself to.
+        # Only policy-generated tokens carry a sampling log-prob; API/human turns are trainable
+        # but marked completion_mask=0, matching GRPOLoss.
         completion_mask = sample.get('completion_mask')
         if completion_mask is None:
             expected = sum(1 for label in labels if label != -100)

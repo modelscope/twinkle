@@ -1,4 +1,4 @@
-"""Real Tinker and Twinkle concurrency, weight isolation and recovery."""
+# Copyright (c) ModelScope Contributors. All rights reserved.
 from __future__ import annotations
 
 import concurrent.futures
@@ -155,10 +155,8 @@ def _assert_adapter_isolation(clients, adapters, dialect):
                         for path in adapters] if dialect == 'tinker' else [None, *adapters])
     ids = _prompt(clients, 'Choose one word: apple, banana, orange, purple.')
     solo = [_sample(clients, dialect, ids, 8, adapter=handle)[0] for handle in handles]
-    # Default vLLM kernels do not guarantee batch-invariant continuations or
-    # logprobs. Homogeneous PPU batches also diverge after this stable prefix.
-    # Require distinct adapter fingerprints, then check routing against them;
-    # _sample still validates every generated token's finite, aligned logprob.
+    # vLLM kernels are not batch-invariant, so require distinct adapter fingerprints
+    # and check routing against them; _sample validates finite, aligned logprobs.
     fingerprints = [tuple(tokens[:2]) for tokens, _logprobs in solo]
     assert all(len(fingerprint) == 2 for fingerprint in fingerprints)
     assert len(set(fingerprints)) == 3, 'the adapters must change the result, rather than silently falling back to base'

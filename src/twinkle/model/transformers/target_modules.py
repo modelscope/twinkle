@@ -1,20 +1,9 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 """Model-agnostic multimodal LoRA target expansion for the transformers backend.
 
-When a LoRA run targets ``'all-linear'`` on a multimodal model, "all linear layers" has to respect the
-``freeze_llm`` / ``freeze_vit`` / ``freeze_aligner`` partition: by default only the language model is
-adapted, leaving the vision tower and the aligner frozen. PEFT's own ``'all-linear'`` expansion has no
-notion of towers, so it is replaced here by a regex anchored at the *unfrozen* towers' name prefixes.
-
-The partition is passed in as a plain ``model_arch`` mapping -- ``language_model`` / ``vision_tower`` /
-``aligner`` name-prefix lists plus an optional ``lm_head`` scalar -- which is serializable data threaded
-from the caller's model loader. That keeps this model-agnostic: it reads the partition and walks the real
-modules (``deep_getattr``) but hardcodes no family. The expansion itself runs worker-side, because under
-Ray the driver only holds a PROXY model with no modules to inspect.
-
-Ported from legacy swift's ``get_multimodal_target_regex`` / ``find_all_linears`` / ``find_layers``
-(swift/utils/transformers_utils.py), with the ``model.model_meta`` / ``model.model_info`` reads replaced
-by the explicit ``model_arch`` argument so nothing here depends on a swift model wrapper.
+Replaces PEFT's ``'all-linear'`` expansion with a regex anchored at the *unfrozen* towers'
+prefixes (the ``freeze_llm`` / ``freeze_vit`` / ``freeze_aligner`` partition arrives as the
+``model_arch`` mapping). Runs worker-side: under Ray the driver only holds a proxy model.
 """
 from __future__ import annotations
 
@@ -36,12 +25,8 @@ __all__ = [
 #: the all-linear search nor PEFT's own all-linear expansion may treat them as "invisible" linears.
 GLU_LINEAR_CLS = ('glulinear', 'gemma4clippablelinear')  # phi4-mm, gemma4
 
-#: ``nn.Linear`` subclasses whose forward is NOT a plain matmul over the last dim, so the standard
-#: LoRA residual ``lora_B(lora_A(x))`` (shape ``[..., out_features]``) does not match the base
-#: output. DeepseekV4GroupedLinear (DSV4 ``self_attn.o_a_proj``) is block-diagonal: weight is
-#: ``[n_groups * out_per_group, in_per_group]`` and forward maps ``[..., n_groups, in_per_group]``
-#: to ``[..., n_groups, out_per_group]`` -- plain LoRA on it raises a shape mismatch. The multi-LoRA
-#: preallocation default already excludes ``o_a_proj``; the single-adapter all-linear path must too.
+#: ``nn.Linear`` subclasses whose forward is not a plain matmul (e.g. block-diagonal
+#: DeepseekV4GroupedLinear): the standard LoRA residual shape-mismatches, so exclude them.
 NON_PLAIN_LINEAR_CLS = ('deepseekv4groupedlinear',)
 
 
@@ -51,11 +36,9 @@ def find_layers(model: nn.Module,
                 min_name_len: Optional[int] = None) -> List[str]:
     """The *leaf* module names under ``sub_module`` satisfying ``cond``, disambiguated against inner nodes.
 
-    PEFT matches a list target by ``key.endswith('.' + name)``, so a bare leaf like ``qkv`` would also
-    hit an unrelated ``qkv`` elsewhere. Walking the whole model first to collect the non-matching
-    ("inner") node paths lets a leaf be lengthened with just enough parents to stay unique -- the same
-    disambiguation legacy swift relies on. ``sub_module`` scopes the search to one tower while the names
-    stay relative to it (the caller anchors them at the tower prefix).
+    PEFT matches a list target by ``key.endswith('.' + name)``, so a leaf is lengthened with just
+    enough parents to stay unique. Names stay relative to ``sub_module`` (the caller anchors them
+    at the tower prefix).
     """
     sub_module_str = sub_module
     if sub_module is None:
@@ -76,9 +59,8 @@ def find_layers(model: nn.Module,
             module_name = module_name_list.pop()
             i = 1
             for inner_node in inner_nodes:
-                # module_name_list must gate BOTH branches: with min_name_len on a
-                # top-level single-segment leaf the list is already empty, and popping
-                # it would raise IndexError -- the name stays as long as it can be.
+                # module_name_list must gate BOTH branches: popping an already-empty list on a
+                # top-level single-segment leaf would raise IndexError.
                 while module_name_list and (inner_node.endswith(re.sub(
                         r'\d+\.', '{}.', module_name)) or (min_name_len and i < min_name_len)):
                     module_name = f'{module_name_list.pop()}.{module_name}'
@@ -93,11 +75,9 @@ def find_all_linears(model: nn.Module,
                      sub_module: Optional[str] = None) -> List[str]:
     """Every LoRA-able linear leaf under ``model`` (or ``sub_module``), by class-name heuristic.
 
-    Matching on ``'linear' in class_name`` (rather than ``isinstance(nn.Linear)``) is deliberate: it also
-    catches the parallel / fused linears a family defines in remote code. The output head and the
-    classification / reward heads are excluded by name -- adapting them is both useless (they are the
-    model's own read-out) and, for a freshly-initialized head, harmful. ``lm_head`` is the loader's
-    declared head name, so a family that does not call it ``lm_head`` is still excluded.
+    Matching ``'linear' in class_name`` also catches parallel / fused linears defined in remote
+    code. Output / classification / reward heads are excluded by name (``lm_head`` is the loader's
+    declared head name).
     """
     if lm_head:
         lm_head_name = lm_head[lm_head.rfind('.') + 1:]
@@ -127,10 +107,8 @@ def find_all_linears(model: nn.Module,
 def find_norm(model: nn.Module) -> List[str]:
     """Every normalization leaf under ``model``, by class identity / name heuristic.
 
-    Used to expand the ``'all-norm'`` shorthand in ``modules_to_save``: PEFT keeps those modules as
-    full-precision trainable copies, so the norm layers have to be named explicitly. Matching
-    ``nn.LayerNorm`` plus a ``'rmsnorm'`` class-name check (rather than ``isinstance`` alone) also
-    catches the fused RMSNorm a family defines in remote code -- the same rule legacy swift uses.
+    Expands the ``'all-norm'`` shorthand in ``modules_to_save``; matching ``nn.LayerNorm`` plus a
+    ``'rmsnorm'`` class-name check also catches fused RMSNorm defined in remote code.
     """
     return find_layers(
         model,
@@ -152,16 +130,11 @@ def get_multimodal_target_regex(model: nn.Module,
                                 include_embedding: bool = False) -> str:
     """A PEFT target regex covering exactly the linear layers of the *unfrozen* towers.
 
-    Each unfrozen tower contributes an alternative anchored at its name prefix (``re.escape(module)``
-    followed by ``(?=\\.)``) and ending in that tower's linear leaf names. The aligner nests under the
-    vision tower (``model.visual.merger`` under ``model.visual``), so when the vision tower is targeted
-    the aligner prefixes are added as a negative lookahead -- the regex form of legacy's
-    ``get_param_startswith(vision_tower, rejected=aligner)``, which keeps aligner params out of the vit
-    group and lets the aligner's own alternative claim them when it is unfrozen.
+    Each unfrozen tower contributes an alternative anchored at its name prefix; when the vision
+    tower is targeted, aligner prefixes are added as a negative lookahead (the aligner nests under
+    it, and its own alternative claims it when unfrozen).
 
-    Raises when the flags freeze every tower (nothing left to adapt) or when the declared towers resolve
-    to no linear at all (a ``model_arch`` that does not match the real model) -- both are louder than
-    PEFT's downstream "no modules to save".
+    Raises when every tower is frozen or the declared towers resolve to no linear at all.
     """
     modules: List[str] = []
     if not freeze_llm:
@@ -252,9 +225,8 @@ def expand_multimodal_lora_target(model: nn.Module,
             and type(module).__name__.lower() not in GLU_LINEAR_CLS
             and not any(part in name for part in ('lora_A', 'lora_B', 'base_layer'))
             for name, module in base_model.named_modules())
-        # nn.Linear subclasses with a non-plain forward ARE visible to PEFT's native all-linear
-        # expansion but cannot carry the standard LoRA residual (shape mismatch at forward);
-        # switch to the explicit expansion, which skips NON_PLAIN_LINEAR_CLS.
+        # Non-plain nn.Linear subclasses are visible to PEFT's native all-linear but cannot carry
+        # the standard LoRA residual; switch to the explicit expansion, which skips them.
         non_plain = [
             name for name, module in base_model.named_modules()
             if type(module).__name__.lower() in NON_PLAIN_LINEAR_CLS

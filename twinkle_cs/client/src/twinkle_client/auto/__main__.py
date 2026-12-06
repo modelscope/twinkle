@@ -1,5 +1,4 @@
-# Copyright (c) Twinkle Contributors. All rights reserved.
-"""Allow running as `python -m twinkle_client.auto`."""
+# Copyright (c) ModelScope Contributors. All rights reserved.
 
 import sys
 

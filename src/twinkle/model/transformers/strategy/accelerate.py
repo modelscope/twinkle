@@ -36,9 +36,8 @@ class AccelerateStrategy(TransformerStrategyBase):
         self.device_mesh = device_mesh
         self.mixed_precision = mixed_precision
         self._memory_efficient_init = memory_efficient_init
-        # Tensor parallelism state. The actual sharding is done by transformers at load time
-        # (see `init_kwargs`); here we only record the degree and reject mesh shapes
-        # the current transformers version cannot honor.
+        # Tensor parallelism state: transformers does the sharding at load time (see init_kwargs);
+        # here we only record the degree and reject unsupported mesh shapes.
         self._tp_size = device_mesh.get_dim_size('tp') if (device_mesh is not None and device_mesh.has_dim('tp')) else 1
         self._tp_enabled = self._tp_size > 1
         if self._tp_enabled:
@@ -68,12 +67,9 @@ class AccelerateStrategy(TransformerStrategyBase):
     def init_kwargs(self) -> Dict[str, Any]:
         """Extra kwargs the model construction call needs for this strategy.
 
-        For TP this is what makes transformers shard the model at load time. accelerate does not
-        apply TP itself: `Accelerator.prepare` only checks that the model was already sharded
-        (`model.tp_size == parallelism_config.tp_size`) and replicates whatever is left on its own
-        device mesh. We also hand transformers accelerate's own device mesh so both sides operate on
-        a single mesh -- otherwise the sharded and the replicated params end up on different meshes
-        and forward fails with a cross-mesh DTensor error.
+        For TP, transformers shards the model at load time; accelerate only checks it was already
+        sharded. Hand transformers accelerate's own device mesh so sharded and replicated params
+        share one mesh (otherwise forward fails with a cross-mesh DTensor error).
         """
         if not self._tp_enabled:
             return {}
@@ -100,12 +96,8 @@ class AccelerateStrategy(TransformerStrategyBase):
 
     @staticmethod
     def _validate_tp_device_mesh(device_mesh) -> None:
-        """Fail fast on TP mesh shapes this integration does not yet support.
-
-        v1 of transformers-backend TP handles pure tensor parallelism only (`tp_size ==
-        world_size`); composing TP with FSDP/DP is not validated yet. So a TP mesh must not carry
-        any other non-trivial parallel dimension.
-        """
+        """Fail fast on TP mesh shapes this integration does not yet support: pure TP only
+        (``tp_size == world_size``); a TP mesh must not carry any other non-trivial dimension."""
         offending = {}
         for name in (device_mesh.mesh_dim_names or ()):
             if name == 'tp':
@@ -198,12 +190,9 @@ class AccelerateStrategy(TransformerStrategyBase):
     def offload_to_cpu(self, model, optimizer=None, *, offload_model: bool = True) -> None:
         """Move parameters/buffers and/or optimizer state to host memory for colocation.
 
-        Under colocation the trainer shares its GPU with a vLLM sampler. ``offload_model=False``
-        leaves the module resident and moves only ``optimizer`` when one is passed. Only placement
-        changes -- nothing is discarded. The device moved off is recorded so the reverse lands
-        exactly where the params were. Re-calling either direction is harmless: ``.to`` on an
-        already-resident tensor is a no-op, and :meth:`reload_to_gpu` restores only what moved.
-        Passing neither piece still releases the caching allocator before return.
+        ``offload_model=False`` leaves the module resident and moves only ``optimizer``. Only
+        placement changes; the device moved off is recorded so the reverse lands exactly there.
+        Re-calling either direction is harmless. Passing neither piece still releases the cache.
         """
         import torch
         from twinkle.model.offload import move_optimizer_state, record_offload, release_caching_allocator
@@ -236,11 +225,8 @@ class AccelerateStrategy(TransformerStrategyBase):
 
     @staticmethod
     def _duplicate_names(model):
-        """Map each name that shares its parameter object with an earlier name to that earlier name.
-
-        ``named_parameters(remove_duplicate=False)`` lists a tied weight under every name that
-        references it, so the duplicates are exactly the names a tie is hiding.
-        """
+        """Map each name that shares its parameter object with an earlier name to that earlier name
+        (``named_parameters(remove_duplicate=False)`` lists a tied weight under every name)."""
         seen, duplicate = {}, {}
         for fqn, param in model.named_parameters(remove_duplicate=False):
             if id(param) in seen:
@@ -259,16 +245,14 @@ class AccelerateStrategy(TransformerStrategyBase):
             self._untie_shared_weights(model, [obj for obj in args if isinstance(obj, torch.optim.Optimizer)],
                                        duplicates)
         if fsdp2 and self.accelerator.is_fsdp2 and not any(isinstance(obj, torch.optim.Optimizer) for obj in args):
-            # A frozen forward-only model (the separate KL reference) never has an optimizer, and
-            # Accelerator.prepare's FSDP2 guard refuses model-only calls. _prepare_fsdp2 is the same
-            # preparation with every optimizer step conditional, so model-only is exact there.
+            # A frozen forward-only model never has an optimizer and Accelerator.prepare's FSDP2
+            # guard refuses model-only calls; _prepare_fsdp2 handles model-only exactly.
             result = self.accelerator._prepare_fsdp2(model, *args)[0]
             result._is_accelerate_prepared = True
         else:
             result = self.accelerator.prepare(model, *args)
-        # ``Accelerator.prepare`` ends with ``return result if len(result) > 1 else result[0]``, and
-        # ``result`` is a list, so the container's type says nothing about what was prepared and a
-        # lone argument comes back bare. Testing for a tuple here silently skipped the repair.
+        # ``Accelerator.prepare`` returns a lone argument bare, so the container's type says
+        # nothing about what was prepared; do not test for a tuple here.
         prepared = result if isinstance(result, (tuple, list)) else (result,)
         for optimizer in prepared[1:]:
             if isinstance(optimizer, torch.optim.Optimizer):
@@ -283,12 +267,9 @@ class AccelerateStrategy(TransformerStrategyBase):
     def readout_forward(self, model, inputs):
         """The forward, with torch DDP's output clone off while no gradient is being taken.
 
-        torch DDP's ``_post_forward`` clones every output tensor whenever
-        ``find_unused_parameters=True`` WITHOUT checking grad mode, then discards all of those
-        clones under no_grad (every output has ``grad_fn is None``, so the placeholder keeps the
-        original). A forward_only logits pass therefore pays a second full vocab-sized copy for
-        nothing: OPSD's self-distillation teacher died allocating an 11.96 GiB ``inp.clone()``
-        with 8.26 GiB free. Training keeps the clone -- there the loss may be modified in place.
+        DDP's ``_post_forward`` clones every output when ``find_unused_parameters=True`` even
+        under no_grad, where the clones are discarded -- a wasted vocab-sized copy on forward_only
+        passes. Training keeps the clone (the loss may be modified in place).
         """
         import torch
 
@@ -304,23 +285,15 @@ class AccelerateStrategy(TransformerStrategyBase):
 
     @staticmethod
     def _init_fsdp_dtype_bookkeeping(model):
-        """Capture FSDP2 dtype bookkeeping while trainable adapters are ENABLED (defect78-s2).
+        """Capture FSDP2 dtype bookkeeping while trainable adapters are ENABLED.
 
-        torch FSDP2 captures each param group's ``_orig_dtype``/``_reduce_dtype`` ONCE at the first
-        forward (``_lazy_init``'s ``_is_root`` guard is never reset) from the requires_grad-filtered
-        trainable params. A LoRA run's first forward is the ``disable_adapter()`` reference forward
-        (KL ref_logps), which flips lora ``requires_grad=False``; every lora-bearing group then
-        captures ``trainable=0 -> _orig_dtype=None``, and the later training backward reduce-scatters
-        in the autograd dtype (bf16) and, with ``_orig_dtype=None``, skips the cast back to the fp32
-        storage dtype -- assigning a bf16 grad into a ``grad_dtype=Float`` sharded param, which torch
-        raises on. Pre-running the ROOT state's ``_lazy_init`` here (adapters still enabled) makes
-        that first reference forward's ``_lazy_init`` a no-op and keeps ``_orig_dtype=fp32``.
+        FSDP2 captures each param group's ``_orig_dtype``/``_reduce_dtype`` once at the first
+        forward; if that is a ``disable_adapter()`` reference forward, lora groups capture
+        ``_orig_dtype=None`` and the later backward skips the cast back to fp32 storage, which
+        torch raises on. Pre-running the ROOT state's ``_lazy_init`` here keeps ``_orig_dtype=fp32``.
 
-        ``Accelerator.prepare`` applies FSDP2 but never initializes this bookkeeping ahead of the
-        first forward. The prepared ``model`` may be a wrapper (e.g. a multimodal PeftModel) that is
-        not itself an ``FSDPModule`` instance, so locate the outermost FSDP-managed module in the
-        tree rather than relying on ``isinstance(model, FSDPModule)`` alone. No-op for non-FSDP2
-        (DeepSpeed / FSDP1 / single rank) models, which have no such lazy dtype bookkeeping.
+        The prepared model may be a wrapper, so locate the outermost FSDP-managed module in the
+        tree. No-op for non-FSDP2 models.
         """
         import torch
         from torch.distributed.fsdp import FSDPModule
@@ -335,18 +308,12 @@ class AccelerateStrategy(TransformerStrategyBase):
     def _untie_shared_weights(model, optimizers, duplicates):
         """Give each name of a tied weight its own parameter, before sharding splits them anyway.
 
-        ``fully_shard`` converts every module's parameters on its own, so a weight two modules share
-        comes out of ``prepare`` as two objects whether or not anything asked for it. Left tied, the
-        optimizer -- built over the tied view -- keeps only one of them, so the other stays at its
-        pretrained value while the forward pass computes with it. The checkpoint then carries a head
-        that differs from the embedding it claims to be tied to, and a reload that honors
-        ``tie_word_embeddings`` binds the head back to the embedding and throws the trained one away:
-        the model that resumes is not the model that trained. Declaring the untie up front makes both
-        weights real, trainable and saveable, and the config written beside them agrees with what is
-        on disk -- the resolution accelerate's own tied-embedding error message advises.
+        ``fully_shard`` converts each module's parameters separately, so a shared weight comes out
+        of ``prepare`` as two objects; left tied, the optimizer keeps only one and the other stays
+        pretrained, and a reload honoring ``tie_word_embeddings`` throws the trained one away.
+        Untying up front makes both weights real, trainable and saveable.
 
-        The new parameter joins the group that holds its partner, so it inherits the partner's
-        learning rate and weight decay, which is what the tie would have implied.
+        The new parameter joins its partner's group, inheriting its learning rate and weight decay.
         """
         import torch
 
@@ -372,13 +339,8 @@ class AccelerateStrategy(TransformerStrategyBase):
                 group = groups[0]
             if group is not None:
                 group['params'].append(fresh)
-                # ``param_names`` is the parallel list of FQNs that the checkpoint's state-dict
-                # mapping is built from. Appending the parameter without its name leaves the two
-                # lists different lengths inside the saved artifact -- measured on a 4B run: group 0
-                # held 398 params against 397 names -- and anything that pairs them by position then
-                # associates the wrong name with the wrong tensor. That is how the untied head ends
-                # up under a different weight_decay group on resume than it had in the run that
-                # produced the checkpoint, which changes the update without changing the forward.
+                # ``param_names`` is the parallel FQN list the checkpoint mapping is built from;
+                # append the name with the parameter or positional pairing misaligns on resume.
                 names = group.get('param_names')
                 if isinstance(names, list):
                     names.append(fqn)
@@ -390,12 +352,9 @@ class AccelerateStrategy(TransformerStrategyBase):
     def _remember_optimizer_params(self, model, optimizer):
         """Record the name each optimizer parameter had while the model and the optimizer agreed.
 
-        Right after ``prepare`` every optimizer parameter IS one of the model's own objects, so
-        ``named_parameters`` gives each entry an exact name. A later mixed-precision cast can replace
-        a parameter object again, and for a tied weight it replaces the single object the tie covered
-        with one fresh object per name -- the embedding and the tied head then both sit outside the
-        optimizer with the SAME shape, so shape alone cannot say which of them the stale entry meant.
-        The name recorded here can, which is why the save-time repair is handed this map.
+        A later mixed-precision cast can replace parameter objects (a tied weight becomes one
+        fresh object per name, all with the same shape), so shape alone cannot identify a stale
+        entry; the recorded name can, which is why the save-time repair is handed this map.
         """
         ids = {id(param) for group in optimizer.param_groups for param in group['params']}
         names = {id(param): fqn for fqn, param in model.named_parameters() if id(param) in ids}
@@ -406,26 +365,15 @@ class AccelerateStrategy(TransformerStrategyBase):
     def _rebind_unsharded_optimizer_params(model, optimizer, param_names=None) -> None:
         """Point the optimizer at the model's own objects for the parameters FSDP2 left unsharded.
 
-        Casting a parameter to the mixed-precision compute dtype replaces the ``Parameter`` object,
-        and ``accelerator.prepare`` rebuilds the optimizer over the sharded (DTensor) parameters --
-        but the parameters that sit OUTSIDE every ``fully_shard`` unit (a vision tower, and the
-        embedding/tail that accelerate carves into their own units) keep their pre-wrap objects in
-        the optimizer's ``param_groups``. Training then steps the model's objects while the optimizer
-        still names stale ones, which is invisible until a checkpoint asks torch to map optimizer
-        state onto parameter FQNs BY IDENTITY and the save dies -- after the whole run has trained.
+        Mixed-precision casts replace Parameter objects and ``prepare`` rebuilds the optimizer over
+        the sharded params, but params outside every ``fully_shard`` unit keep pre-wrap objects in
+        ``param_groups``; the identity-based optimizer save then dies. This runs before the first
+        step, so no state exists yet and re-pointing an object loses nothing.
 
-        This runs before the first optimizer step, so no state exists yet and re-pointing an object
-        loses nothing; doing it any later would have to migrate Adam moments across dtypes.
-
-        The pairing is taken only when it is provable, shape bucket by shape bucket. The offenders are
-        the optimizer parameters the wrapped model does not expose; the candidate replacements are the
-        model's plain (non-DTensor) trainable parameters that are NOT already in the optimizer -- the
-        set FSDP2 left alone, which is exactly the set that went stale, minus the members the wrap did
-        rebind. Within one shape bucket the pairing is by traversal order, so a shape occurring once is
-        matched exactly and a shape occurring twice (an untied embedding and lm_head) is matched by
-        order. A bucket whose two sides differ in count is left alone, and so is every other bucket:
-        the save-time guard then still refuses loudly rather than guessing which weight an optimizer
-        moment belongs to.
+        Pairing is taken only when provable, shape bucket by shape bucket: offenders are optimizer
+        params the wrapped model does not expose; candidates are the model's plain trainable params
+        not already in the optimizer. Within a bucket, pairing is by traversal order; buckets whose
+        sides differ in count are left alone for the save-time guard to refuse loudly.
         """
         from torch.distributed.tensor import DTensor
 
@@ -444,9 +392,8 @@ class AccelerateStrategy(TransformerStrategyBase):
         for param in stale:
             fqn = (param_names or {}).get(id(param))
             current = named.get(fqn)
-            # The name is exact where the shape is not: a tied weight's two names share one shape, so
-            # only the recorded name says which of them the stale entry stood for. The target must
-            # still be a weight the optimizer does not already hold, or the repair would duplicate.
+            # The recorded name identifies a tied weight exactly where shape cannot; the target
+            # must still be a weight the optimizer does not already hold, or the repair duplicates.
             if (current is not None and current.requires_grad and not isinstance(current, DTensor)
                     and id(current) not in optimizer_ids):
                 replacement[id(param)] = current
@@ -480,12 +427,8 @@ class AccelerateStrategy(TransformerStrategyBase):
             return
         for group in param_groups:
             group['params'] = [replacement.get(id(param), param) for param in group['params']]
-        # Adam's moments are keyed by parameter OBJECT, so repointing the groups alone orphans them,
-        # and torch's Optimizer.state_dict() then remaps every state key through the groups and dies
-        # with a bare KeyError on the orphan's id. Both rules feed the same migration. Every offender
-        # is a parameter FSDP2 left unsharded, hence full-shaped on both sides and differing only in
-        # dtype -- and the moments are fp32 whatever the parameter dtype is -- so the state carries
-        # over by identity. Empty at wrap time, which makes this a no-op there.
+        # Adam's moments are keyed by parameter OBJECT, so repointing the groups alone orphans them
+        # (state_dict() then KeyErrors); migrate the state too -- full-shaped fp32 on both sides.
         state = getattr(inner, 'state', None)
         if state:
             for old in [key for key in list(state) if id(key) in replacement]:
@@ -497,24 +440,16 @@ class AccelerateStrategy(TransformerStrategyBase):
     def load_peft_weights(self, model, adapter_weights: Mapping[str, Any], adapter_name: str) -> None:
         from peft.utils import set_peft_model_state_dict
 
-        # ``set_peft_model_state_dict`` copies into the parameters' EXISTING dtype, so a float32
-        # adapter checkpoint loaded while the LoRA modules are still bfloat16 is rounded on the way in.
-        # Only the FSDP2 wrap trains from a float32 master, so only there does that rounding lose bits
-        # the source run had trained past bf16: ``MixedPrecisionPolicy.param_dtype`` supplies the bf16
-        # compute copy and the wrap's own upcast becomes a no-op. Plain accelerate keeps parameters in
-        # the model dtype and computes under autocast, where upcasting trainable params to fp32 leaves
-        # non-autocast ops (a modules_to_save LayerNorm) mixing fp32 weights with bf16 activations.
-        # Gate it exactly as ``load_full_state_dict`` does.
+        # set_peft_model_state_dict copies into the parameters' EXISTING dtype, rounding an fp32
+        # checkpoint into bf16; upcast only under the FSDP2 wrap, gated exactly as load_full_state_dict.
         fsdp_plugin = self._get_fsdp_plugin()
         if fsdp_plugin is not None and fsdp_plugin.fsdp_version == 2:
             self._match_master_weight_precision(model)
         self._probe_load_precision(model, adapter_weights, after=False)
         load_result = set_peft_model_state_dict(model, adapter_weights, adapter_name=adapter_name)
         self._probe_load_precision(model, adapter_weights, after=True)
-        # A key the checkpoint holds but the model does not (or the reverse) is dropped silently by
-        # peft, leaving the resumed adapter short of the source run's -- so report rather than discard.
-        # ``missing_keys`` is peft's "every model key the state dict did not supply", which for an
-        # adapter load is the entire frozen base; only the adapter's own keys being absent is a defect.
+        # peft silently drops keys held by only one side; report rather than discard. For an adapter
+        # load, missing base keys are normal -- only absent adapter keys are a defect.
         unexpected = list(getattr(load_result, 'unexpected_keys', []) or [])
         absent = [
             key for key in (getattr(load_result, 'missing_keys', []) or [])
@@ -551,17 +486,10 @@ class AccelerateStrategy(TransformerStrategyBase):
     def _check_optimizer_params_reachable(model, optimizer) -> None:
         """Raise before torch does, naming the parameters its FSDP2 optimizer save cannot map.
 
-        ``get_optimizer_state_dict`` maps optimizer state onto parameter FQNs by object IDENTITY:
-        torch's ``_get_optim_state_dict`` zips the live ``param_groups`` into a pid table, looks every
-        ``model.named_parameters()`` entry up in it, and then indexes that table with each pid of the
-        optimizer's own state. A parameter the wrapped model does not expose is skipped by the lookup
-        but still present in the state, so the save dies as a bare ``KeyError: <pid>`` naming neither
-        the parameter nor the cause.
-
-        FSDP2 makes that reachable: accelerate carves the embedding/tail into their own units and
-        switches the optimizer onto the sharded parameters, so a parameter the model still holds
-        unsharded has an optimizer entry pointing at a different object. Only a final checkpoint asks
-        for optimizer state, which is why such a run trains to completion and fails at the very end.
+        ``get_optimizer_state_dict`` maps optimizer state onto parameter FQNs by object IDENTITY;
+        a parameter the wrapped model does not expose (e.g. left unsharded outside accelerate's
+        embedding/tail units) makes the save die as a bare ``KeyError: <pid>`` at the very end
+        of a run.
         """
         from torch.distributed.tensor import DTensor
 
@@ -574,28 +502,20 @@ class AccelerateStrategy(TransformerStrategyBase):
         model_params = list(model.named_parameters())
         model_ids = {id(param) for _, param in model_params}
         unreachable = [(index, param) for index, param in enumerate(params) if id(param) not in model_ids]
-        # The other direction: a moment whose parameter no longer sits in any group. torch's
-        # Optimizer.state_dict() remaps every state key through the groups, so an orphan dies there
-        # with a bare KeyError on its id -- the same unmappable state, reached from the other side.
+        # The other direction: a moment whose parameter no longer sits in any group; torch's
+        # state_dict() remaps state keys through the groups and dies with a bare KeyError.
         group_ids = {id(param) for param in params}
         orphans = [key for key in getattr(optimizer, 'state', {}) if id(key) not in group_ids]
         if not unreachable and not orphans:
             return
         unsharded = [fqn for fqn, param in model_params if not isinstance(param, DTensor)]
-        # The other half of the divergence: a parameter the model trains but the optimizer never
-        # received. Reported beside the offenders because the two counts are what tell the reader
-        # whether the optimizer merely holds stale objects (offenders only) or also lost track of
-        # weights (offenders plus missing), which is a different and worse failure.
+        # Also report params the model trains but the optimizer never received: offenders-only
+        # means stale objects; offenders plus missing means lost weights (a worse failure).
         optimizer_ids = {id(param) for param in params}
         missing = [fqn for fqn, param in model_params
                    if param.requires_grad and id(param) not in optimizer_ids]
-        # Name each offender two ways, because either alone can mislead:
-        #   - BY POSITION: an optimizer is built over the model's trainable parameters in order, so the
-        #     i-th optimizer parameter and the i-th trainable FQN are the same weight even when the
-        #     wrap replaced the object. This identifies the weight exactly.
-        #   - BY SHAPE: the fallback when the counts have diverged (a group was dropped or rebuilt),
-        #     plus the dtype and DTensor-ness pair that says whether the optimizer holds a pre-wrap
-        #     copy (plain fp32) of what the model now exposes as a shard (bf16 DTensor).
+        # Name each offender BY POSITION (i-th optimizer param == i-th trainable FQN) and BY SHAPE
+        # (fallback when counts diverged), with dtype/DTensor-ness showing pre-wrap copy vs shard.
         trainable = [fqn for fqn, param in model_params if param.requires_grad]
         by_shape: dict = {}
         for fqn, param in model_params:
@@ -604,10 +524,8 @@ class AccelerateStrategy(TransformerStrategyBase):
         for index, param in unreachable[:8]:
             positional = trainable[index] if index < len(trainable) else '<position past the trainable list>'
             model_param = dict(model_params).get(positional)
-            # What the rebind rule saw for this shape: how many model parameters share it, and how
-            # many of those the optimizer already names. A bucket is repaired only when the offenders
-            # and the not-yet-named parameters of that shape are equal in number, so these two counts
-            # are what decide whether a remaining offender was unprovable or merely unmatched.
+            # Per-shape counts: model params sharing the shape vs those the optimizer already names;
+            # a bucket is repaired only when offenders and not-yet-named params are equal in number.
             same_shape = [fqn for fqn, other in model_params if tuple(other.shape) == tuple(param.shape)]
             named = sum(1 for fqn, other in model_params
                         if tuple(other.shape) == tuple(param.shape) and id(other) in optimizer_ids)
@@ -629,10 +547,11 @@ class AccelerateStrategy(TransformerStrategyBase):
             'path; an adapter run (--tuner lora) keeps every optimizer parameter inside a wrapped unit '
             'and saves normally.')
 
-    def save_optimizer_checkpoint(self, model, optimizer, output_path: str, *, param_name_mapping=None):
+    def save_optimizer_checkpoint(self, model, optimizer, output_path: str, *, param_name_mapping=None,
+                                  param_state_transform=None):
         import torch
 
-        from twinkle.model.state_dict_utils import remap_optimizer_state_names
+        from twinkle.model.state_dict_utils import remap_optimizer_state_names, transform_optimizer_state_tensors
         fsdp_plugin = self._get_fsdp_plugin()
         if fsdp_plugin is not None and fsdp_plugin.fsdp_version == 2:
             from torch.distributed.checkpoint.state_dict import get_optimizer_state_dict
@@ -640,10 +559,8 @@ class AccelerateStrategy(TransformerStrategyBase):
             # PyTorch initializes Adam state through the native optimizer step.
             # AcceleratedOptimizer may skip that step when gradients are not synchronized.
             inner_optimizer = getattr(optimizer, 'optimizer', optimizer)
-            # The wrap-time repair can come too early: FSDP2's mixed precision replaces a parameter
-            # object when it casts it, and that cast does not necessarily happen inside prepare. So
-            # repair again here, where the divergence is observable, before torch maps state by
-            # identity. Nothing to do when the wrap already covered it.
+            # FSDP2's mixed-precision cast may replace a parameter object after prepare; repair again
+            # here, where the divergence is observable, before torch maps state by identity.
             self._rebind_unsharded_optimizer_params(
                 model, inner_optimizer, self.__dict__.get('_optimizer_param_names'))
             self._check_optimizer_params_reachable(model, inner_optimizer)
@@ -654,18 +571,23 @@ class AccelerateStrategy(TransformerStrategyBase):
             )
             if self.accelerator.process_index == 0:
                 remap_optimizer_state_names(optim_state, param_name_mapping or {})
+                if param_state_transform is not None:
+                    transform_optimizer_state_tensors(optim_state, param_state_transform)
                 torch.save(optim_state, output_path)
             return
 
         if self.accelerator.process_index == 0:
             optim_state = optimizer.state_dict()
             remap_optimizer_state_names(optim_state, param_name_mapping or {})
+            if param_state_transform is not None:
+                transform_optimizer_state_tensors(optim_state, param_state_transform)
             torch.save(optim_state, output_path)
 
-    def load_optimizer_checkpoint(self, model, optimizer, input_path: str, *, param_name_mapping=None):
+    def load_optimizer_checkpoint(self, model, optimizer, input_path: str, *, param_name_mapping=None,
+                                  param_state_transform=None):
         import torch
 
-        from twinkle.model.state_dict_utils import remap_optimizer_state_names
+        from twinkle.model.state_dict_utils import remap_optimizer_state_names, transform_optimizer_state_tensors
         fsdp_plugin = self._get_fsdp_plugin()
         if fsdp_plugin is not None and fsdp_plugin.fsdp_version == 2:
             from torch.distributed.checkpoint.state_dict import set_optimizer_state_dict
@@ -675,6 +597,8 @@ class AccelerateStrategy(TransformerStrategyBase):
             if self.accelerator.process_index == 0:
                 optim_state = torch.load(input_path, map_location='cpu', weights_only=True)
                 remap_optimizer_state_names(optim_state, param_name_mapping or {})
+                if param_state_transform is not None:
+                    transform_optimizer_state_tensors(optim_state, param_state_transform)
             set_optimizer_state_dict(
                 model,
                 inner_optimizer,
@@ -691,22 +615,23 @@ class AccelerateStrategy(TransformerStrategyBase):
         # hostile checkpoint's pickle payload never reaches an unrestricted unpickler.
         optim_state = torch.load(input_path, map_location='cpu', weights_only=True)
         remap_optimizer_state_names(optim_state, param_name_mapping or {})
+        if param_state_transform is not None:
+            transform_optimizer_state_tensors(optim_state, param_state_transform)
         optimizer.load_state_dict(optim_state)
 
     def _probe_loaded_optimizer_state(self, model, optimizer, checkpoint_path, path,
                                       param_name_mapping=None) -> None:
         """Compare the moments in the live optimizer against the ones the checkpoint holds.
 
-        Both sides must be reduced to the same granularity before any number means anything: the
-        checkpoint is a FULL state dict, while an FSDP2 parameter -- and therefore its Adam moments
-        -- is a DTensor whose ``_local_tensor`` is only this rank's shard. Comparing a shard's L1
-        norm against the full tensor's says nothing, so each saved tensor is redistributed into the
-        live DTensor's own placement and the two shards are compared element by element.
+        The checkpoint is a FULL state dict while FSDP2 moments are DTensor shards: redistribute
+        each saved tensor into the live DTensor's own placement and compare shard by shard.
         """
         import json
 
         import torch
         from torch.distributed.tensor import DTensor, distribute_tensor
+
+        from twinkle.model.state_dict_utils import remap_optimizer_state_names
 
         saved = torch.load(checkpoint_path, map_location='cpu', weights_only=True)
         # Reduce the checkpoint through the SAME name mapping the load path applies, or every
@@ -759,11 +684,8 @@ class AccelerateStrategy(TransformerStrategyBase):
             'saved_state_entries': len(saved_state),
             'tensors_compared': checked,
             'worst': worst,
-            # The moments are only half of what an Adam step consumes: the update is also a function
-            # of the group's hyperparameters, and those are rebuilt from the config on resume rather
-            # than read back from the checkpoint. ``lr`` is visible in the per-step log; weight_decay,
-            # betas and eps are not, so a group rebuilt with different values would leave the loss and
-            # grad_norm of the first resumed step matching while every later weight diverges.
+            # The update also depends on group hyperparameters rebuilt from config on resume;
+            # lr is logged but weight_decay/betas/eps are not, so compare them too.
             'groups': [{k: v for k, v in group.items() if k != 'params'}
                        for group in optimizer.param_groups],
             'group_sizes': [len(group['params']) for group in optimizer.param_groups],
@@ -786,19 +708,9 @@ class AccelerateStrategy(TransformerStrategyBase):
     def engine_master_digest(self, model, *, stepped: bool = False, step: Optional[int] = None) -> Dict[str, Any]:
         """Per-parameter ``bits`` fingerprint of this rank's FSDP2 shard, plus float statistics.
 
-        Under FSDP2 there is no separate flat float32 partition to read: ``prepare`` upcasts the
-        trainable parameters themselves to the float32 master and ``MixedPrecisionPolicy.param_dtype``
-        supplies a bfloat16 compute copy for the forward, so the master is the parameter's own local
-        shard. Digesting it here rather than leaving the base's empty default is what gives this tier an
-        identity-capable field at all -- without one, the only per-parameter evidence available is the
-        loop's plain digest, which reads whichever buffer the wrapper is exposing at that moment. That
-        buffer depends on how the model was constructed (``prepare`` on a fresh run, ``prepare`` followed
-        by ``load_full_state_dict`` on a resume), so two arms can disagree on it while computing the same
-        thing, and a difference measured that way locates nothing.
-
-        The dtype is recorded alongside because "the master was rounded to bfloat16" and "this read the
-        bfloat16 compute copy" are different claims with different remedies, and the values alone cannot
-        separate them.
+        Under FSDP2 the float32 master IS the parameter's own local shard (``param_dtype`` supplies
+        the bf16 compute copy), so digest that shard. The dtype is recorded alongside to distinguish
+        a rounded master from a read of the bf16 compute copy.
         """
         full_step = os.environ.get('TWINKLE_STEP_DELTA_PROBE_FULL_STEP')
         # No engine owns the update on this tier -- the loop applies it -- so there is no counter to
@@ -808,11 +720,8 @@ class AccelerateStrategy(TransformerStrategyBase):
         for name, param in self.unwrap_model(model).named_parameters():
             if not param.requires_grad:
                 continue
-            # This rank's shard, not the gathered parameter: ``twinkle.utils.torch_util``'s
-            # ``to_local_tensor`` prefers ``full_tensor()``, which all-gathers. That is right for
-            # collecting a state dict to save and wrong here -- it is a collective every rank would
-            # have to enter in the same order, and it materializes the whole unsharded parameter on
-            # each rank, which is exactly what the sharding exists to avoid.
+            # This rank's shard, not the gathered parameter: to_local_tensor prefers full_tensor(),
+            # an all-gather collective that would materialize the whole parameter on every rank.
             local = param.to_local() if hasattr(param, 'to_local') else param
             if local.numel() == 0 or not local.is_floating_point():
                 continue
@@ -831,12 +740,8 @@ class AccelerateStrategy(TransformerStrategyBase):
     def engine_optim_moment_digest(self, model, optimizer=None, *, step: Optional[int] = None) -> Dict[str, Any]:
         """Per-parameter ``bits`` fingerprint of the Adam moments this rank's FSDP2 shard holds.
 
-        FSDP2 keeps no engine of its own: the loop steps the optimizer, whose state is keyed by the
-        model parameters directly, and each moment is sharded exactly like the parameter it belongs to.
-        So the moments are read from that optimizer rather than from a partition tensor, and the read
-        takes each rank's own shard -- the same reason ``engine_master_digest`` avoids
-        ``to_local_tensor``, which would all-gather and report the gathered buffer rather than what
-        this rank's update actually consumes.
+        Moments are keyed by the model parameters directly and sharded exactly like them; read
+        this rank's own shard (not ``to_local_tensor``, which would all-gather).
         """
         import torch
 
@@ -855,9 +760,8 @@ class AccelerateStrategy(TransformerStrategyBase):
             counter = entry.get('step')
             out[f'adam_step[{name}]'] = int(counter.item()) if hasattr(counter, 'item') else (
                 int(counter) if counter is not None else None)
-            # The value is not the whole input: a restore that puts a tensor where a fresh run holds an
-            # int reaches the kernel as a different type while ``int(...)`` reports the same number for
-            # both. Recorded beside the value so that stays visible.
+            # Record the type beside the value: a tensor restored where a fresh run holds an int
+            # reaches the kernel differently even when int(...) reports the same number.
             out[f'adam_step_type[{name}]'] = type(counter).__name__
             for moment in ('exp_avg', 'exp_avg_sq'):
                 value = entry.get(moment)
@@ -885,22 +789,11 @@ class AccelerateStrategy(TransformerStrategyBase):
     def _match_master_weight_precision(self, model) -> None:
         """Put trainable parameters in the dtype the FSDP2 wrap will train them at, before a load.
 
-        ``accelerate.utils.fsdp_utils`` upcasts every trainable parameter to a float32 master when
-        mixed precision is on -- ``MixedPrecisionPolicy.param_dtype`` then supplies the
-        low-precision compute copy -- and it does that inside ``prepare``, which runs AFTER this
-        load. Loading a float32 checkpoint into parameters that are still bfloat16 therefore rounds
-        away every bit the source run had trained past bf16 precision, and the run continues from a
-        master that never held them.
+        accelerate upcasts trainable params to a float32 master inside ``prepare``, which runs
+        AFTER this load; loading an fp32 checkpoint into still-bf16 params rounds away trained
+        bits and the resume drifts after the first step. Upcasting first makes the copy lossless.
 
-        The forward cannot see this: it casts to bf16 either way, so the first resumed step matches
-        the source run's loss and grad_norm exactly, and so do its clipped gradients. The next
-        optimizer update lands on the rounded master, whose bf16 compute cast can now cross a
-        rounding boundary, so the trajectory diverges from the following step onward -- a resume
-        that looks correct for one step and then drifts. Upcasting first makes the copy lossless
-        and turns the wrap's own upcast into a no-op.
-
-        The quantized guard mirrors accelerate's: it skips its upcast entirely when the model
-        carries 4-bit parameters, so this must not upcast them either.
+        Mirrors accelerate's quantized guard: never upcast 4-bit parameters.
         """
         import torch
 

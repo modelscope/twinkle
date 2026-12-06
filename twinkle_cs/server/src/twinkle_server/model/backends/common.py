@@ -1,7 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""
-Shared helpers and base classes for backend model implementations.
-"""
 from copy import copy
 
 import numpy as np
@@ -68,11 +65,8 @@ def collect_forward_backward_results(results, device_mesh: DeviceMesh):
 
 
 def to_cpu_safe_output(obj: Any) -> Any:
-    """Convert nested model outputs into CPU-safe Python objects for HTTP transport.
-
-    Recursively walks tensors, numpy arrays, mappings and sequences,
-    converting each tensor/array to a plain Python scalar or list so
-    Ray can serialise the result without requiring CUDA on the driver.
+    """Recursively convert tensors/arrays in nested model outputs to plain Python objects
+    so Ray can serialise the result without requiring CUDA on the driver.
     """
     from twinkle.utils import torch_util
 
@@ -150,9 +144,8 @@ def clean_metrics(metrics: dict) -> dict:
 class TwinkleCompatModelBase(CheckpointIOMixin):
     """Base class containing common logic for Twinkle compatibility wrappers.
 
-    The task-head temperature read/write (``task_head_temperatures``) lives on
-    :class:`~twinkle.model.base.TrainableModel` -- this mixin's backends inherit it,
-    which is what lets local, ray and the server endpoint share ONE implementation.
+    Task-head temperature read/write lives on ``TrainableModel`` so local, ray and the
+    server endpoint share one implementation.
     """
 
     @staticmethod
@@ -236,17 +229,12 @@ class TwinkleCompatModelBase(CheckpointIOMixin):
     def preflight_loss_inputs(self, *, inputs, adapter_name: str = None, loss_fn: str = None, **kwargs) -> None:
         """Validate the full, unsliced batch on every rank before any forward.
 
-        Each backend's ``forward_backward`` is dispatched with ``slice_dp``, so a
-        rank that rejects its slice inside the loss has already forwarded while
-        its peers enter the backward collective, which deadlocks the replica
-        (BUG-05). Running the loss's own rule on the full batch first, on every
-        rank, makes them fail together before any collective is entered.
-
-        ``loss_fn`` is the tinker route's loss selector: tinker batches carry
-        their RL features inside the datums, so the loss has to be set up and
-        the datums converted before the same rule applies. Twinkle-native
-        batches already pass ``old_logps``/``ref_logps``/``advantages`` as
-        keyword arguments and leave ``loss_fn`` unset.
+        ``forward_backward`` is dispatched with ``slice_dp``: a rank rejecting only its
+        slice inside the loss would deadlock the replica's backward collective, so all
+        ranks must fail together before any collective is entered. ``loss_fn`` is the
+        tinker route's loss selector (tinker batches carry RL features inside the datums);
+        twinkle-native batches pass ``old_logps``/``ref_logps``/``advantages`` as keyword
+        arguments and leave ``loss_fn`` unset.
         """
         adapter_name = adapter_name or self._get_default_group()
         if loss_fn is not None:
@@ -272,10 +260,7 @@ class TwinkleCompatModelBase(CheckpointIOMixin):
             loss.validate_inputs(inputs, **loss_values)
 
     def _ensure_dpo_metric(self, adapter_name: str, beta: float):
-        """Add DPOMetric for the adapter if not already present.
-
-        This prevents duplicate metric accumulation across training steps.
-        """
+        """Add DPOMetric for the adapter if not already present (avoids duplicate accumulation)."""
         from twinkle.metric.dpo import DPOMetric
         optimizer_config = self.optimizer_group[adapter_name]
         # Check if DPOMetric already exists in training metrics
@@ -285,10 +270,8 @@ class TwinkleCompatModelBase(CheckpointIOMixin):
         self.add_metric('DPOMetric', adapter_name=adapter_name, beta=beta)
 
     def _apply_ref_outputs(self, loss_values: dict, loss_kwargs: dict, adapter_name: str) -> None:
-        """Pop ref_outputs from loss_values into loss_kwargs and propagate to train_status.
-
-        DPOMetric reads ref_outputs from train_status.forward_kwargs during accumulate_metrics,
-        so it must be set here before the subsequent loss calculation.
+        """Pop ref_outputs into loss_kwargs and train_status.forward_kwargs; DPOMetric reads it
+        from there during accumulate_metrics, so it must be set before the loss calculation.
         """
         if 'ref_outputs' not in loss_values:
             return
@@ -326,9 +309,8 @@ class TwinkleCompatModelBase(CheckpointIOMixin):
             # Non-last PP stages can legitimately produce no logits/logps.
             return None
         elif not (isinstance(value, list) and all(isinstance(item, torch.Tensor) for item in value)):
-            # Handle ragged list[list] (e.g. logps after to_cpu_safe_output
-            # converted variable-length Tensors to nested Python lists).
-            # Flatten microbatch grouping → per-sample 1D lists → pad_and_stack.
+            # Ragged list[list] (e.g. logps after to_cpu_safe_output): flatten microbatch
+            # grouping to per-sample 1D lists, then pad_and_stack.
             if isinstance(value, list) and value and isinstance(value[0], (list, tuple)):
                 flat = [s for item in value for s in (item if isinstance(item[0], (list, tuple)) else [item])]
                 from twinkle.utils import pad_and_stack_tensors
@@ -419,17 +401,13 @@ class TwinkleCompatModelBase(CheckpointIOMixin):
                             logits: list[torch.Tensor] | None,
                             logps: list[torch.Tensor] | None,
                             return_full_logprobs: bool = False) -> list[dict]:
-        """Convert raw logits to the expected output format with logprobs and elementwise_loss.
+        """Convert raw logits to per-datum outputs with logprobs and elementwise_loss.
 
-        By default (both the tinker forward and forward_backward passes) logprobs is
-        truncated to the original unpadded sequence length, so it stays aligned 1:1 with
-        the datum's input/target tokens as the Tinker protocol requires. The DPO reference
-        round-trip does not need pre-padded logprobs: the server re-pads ragged
-        client-supplied ref_logps in extract_rl_features_for_loss.
-        return_full_logprobs=True is an internal utility that retains the full TP/CP-padded
-        slice; it is not used by the public tinker endpoints.
-        elementwise_loss is always computed on the original (unpadded) length because the
-        per-datum weights tensor has that length.
+        By default logprobs is truncated to the original unpadded length, staying 1:1 with
+        the datum's tokens as the Tinker protocol requires; ``return_full_logprobs=True``
+        is an internal utility retaining the full TP/CP-padded slice, not used by public
+        tinker endpoints. elementwise_loss is always computed on the unpadded length
+        because the per-datum weights tensor has that length.
         """
         if logps is not None:
             if len(logps) != len(inputs):

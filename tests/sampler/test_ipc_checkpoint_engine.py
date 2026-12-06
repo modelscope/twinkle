@@ -1,14 +1,9 @@
-"""Handing weights to a peer that shares the GPU, with two real processes on one device.
+# Copyright (c) ModelScope Contributors. All rights reserved.
 
-This is the case the NCCL engine cannot cover at all: two ranks on one device fail to build a
-communicator (``Duplicate GPU detected``). So the transport under test here is not an alternative
-path, it is the only one, and it has to be exercised with genuinely separate processes -- a
-same-process test would map memory the sender already owns and prove nothing about IPC.
+"""CUDA IPC weight transfer between two real processes sharing one GPU.
 
-The receiver copies each tensor to host as it arrives, before the acknowledgement that lets the
-sender refill the buffer. That is the protocol's real constraint: what the receiver yields are views
-into the sender's memory, not copies, so anything held past the acknowledgement is a dangling read.
-The multi-bucket cases below are what make that constraint bite.
+Received tensors are views into the sender's buffer: copy to host before the acknowledgement
+lets the sender refill, or the read dangles.
 """
 import asyncio
 import io
@@ -109,11 +104,7 @@ def test_weights_arrive_bit_exact_across_processes():
 
 
 def test_a_model_larger_than_the_bucket_is_streamed():
-    """Several buckets, so the sender reuses the buffer while the receiver keeps one mapping.
-
-    Re-mapping per bucket is what makes device memory look like it is growing during a sync, so the
-    mapping count is asserted, not just the payload.
-    """
+    """Several buckets: the sender reuses the buffer while the receiver keeps one mapping."""
     bucket_size = 4 * MB
     # 12 x 1 MiB against a 4 MiB bucket: three full flushes plus the closing one.
     source = [(f'layer.{i}.weight', torch.randn(512, 512, dtype=torch.float32, device='cuda')) for i in range(12)]
@@ -148,11 +139,7 @@ def test_sending_nothing_still_ends_the_receiver():
 
 
 def test_the_endpoint_is_per_physical_gpu():
-    """Both peers derive the rendezvous from the GPU rather than exchanging it.
-
-    Device index would not do: under Ray each role sees its own GPU as index 0, so the paths would
-    collide between ranks that are not colocated at all.
-    """
+    """Both peers derive the rendezvous from the physical GPU; device index would collide under Ray."""
     if torch.cuda.device_count() < 2:
         pytest.skip('needs two GPUs to show the endpoints differ')
     from twinkle.checkpoint_engine import IPCCheckpointEngine
@@ -169,12 +156,7 @@ def test_the_endpoint_is_per_physical_gpu():
 
 
 def test_the_endpoint_is_per_channel_on_the_same_gpu():
-    """Two colocate managers over one GPU pair must not share (and unlink) each other's socket.
-
-    PLAN: same device, channels 'sampler' vs 'model_to_model' -> distinct socket paths; a channel
-    with filesystem-hostile characters is sanitized, not injected into the path. Kills the
-    pre-channel layout where the second bind unlinked the first manager's socket.
-    """
+    """Two colocate managers over one GPU pair must not share (and unlink) each other's socket."""
     from twinkle.checkpoint_engine import IPCCheckpointEngine
 
     torch.cuda.set_device(0)
@@ -183,9 +165,8 @@ def test_the_endpoint_is_per_channel_on_the_same_gpu():
     hostile = IPCCheckpointEngine(channel='../../etc x').endpoint()
     assert a != b
     assert a.startswith('ipc://') and b.startswith('ipc://')
-    # Sanitization keeps the channel a single path component (dots are legal filename chars;
-    # separators and spaces are what would escape the socket directory or break the path).
-    # The endpoint is a full socket path (/tmp/...), so the component check applies to its basename.
+    # Sanitization keeps the channel a single path component; the endpoint is a full socket path,
+    # so the component check applies to its basename.
     hostile_name = hostile[len('ipc://'):].rsplit('/', 1)[-1]
     assert '/' not in hostile_name and ' ' not in hostile_name
     assert hostile.rsplit('/', 1)[0] == a.rsplit('/', 1)[0], 'sanitized channel escaped the socket directory'
@@ -209,14 +190,9 @@ def test_mismatched_world_sizes_are_refused():
         (4, 1, [0, -1, -1, -1]),  # tp=4: a single sampler across all four
     ])
 def test_a_tensor_parallel_sampler_is_fed_by_one_rank_per_process(trainer_size, rollout_size, expected):
-    """A tp sampler is one process over several GPUs, so only the rank on the one it listens on sends.
+    """A tp sampler listens on its first visible GPU, so only the trainer rank there sends.
 
-    Measured: a process holding ``CUDA_VISIBLE_DEVICES=0,1`` reports ``current_device()`` on the first of
-    them. So the sampler's endpoint is that GPU's, and the trainer rank there -- index a multiple of tp --
-    is its peer. The others have no listener and must stay quiet rather than bind a socket nobody reads.
-
-    Dropping them loses nothing: every trainer rank materialises the same full HF tensors, and the
-    sampler fans out to its own tp workers after receiving once.
+    Every trainer rank materialises the same full tensors, so the quiet ranks lose nothing.
     """
     from twinkle.checkpoint_engine import IPCCheckpointEngine
 
@@ -229,11 +205,7 @@ def test_a_tensor_parallel_sampler_is_fed_by_one_rank_per_process(trainer_size, 
 
 
 def test_an_idle_rank_opens_no_channel_and_still_drains_its_weights():
-    """An idle rank must not bind a socket, but must not abandon the generator either.
-
-    The generator is what drives the bridge's export; walking away from it half-way would leave that
-    conversion suspended. So the weights are consumed and discarded.
-    """
+    """An idle rank must not bind a socket but must still drain the generator (it drives the export)."""
     import asyncio
 
     from twinkle.checkpoint_engine import IPCCheckpointEngine
@@ -278,15 +250,7 @@ def test_a_role_builds_the_engine_its_manager_asked_for():
 
 @pytest.mark.parametrize('backend', ['vllm', 'sglang'])
 def test_both_sampler_backends_reach_this_engine_through_the_same_seam(backend):
-    """Colocation is transport selection, not a per-backend feature, and both samplers must agree.
-
-    Neither ``vLLMSampler.receive_weights`` nor ``SGLangSampler.receive_weights`` names a transport:
-    each hands ``engine.receive_weights()`` to its own engine's ``update_weights``. That is the whole
-    reason colocation needed no change on either sampler, and it is worth pinning -- a future rewrite
-    that reached for NCCL directly in one of them would break colocation there and nowhere else.
-
-    The engines are never started here; only the mixin's choice is under test.
-    """
+    """Both samplers pass engine.receive_weights() to their engine, so transport choice lives in the mixin."""
     from twinkle.checkpoint_engine import IPCCheckpointEngine
     if backend == 'vllm':
         from twinkle.sampler.vllm_sampler.vllm_sampler import vLLMSampler as sampler_cls
@@ -297,6 +261,6 @@ def test_both_sampler_backends_reach_this_engine_through_the_same_seam(backend):
     sampler.set_checkpoint_engine_backend('ipc')
 
     assert isinstance(sampler._get_or_create_checkpoint_engine(), IPCCheckpointEngine)
-    # sleep/wake_up are what hand the device over; both backends had them before colocation existed.
+    # sleep/wake_up are what hand the device over.
     assert callable(getattr(sampler_cls, 'sleep', None))
     assert callable(getattr(sampler_cls, 'wake_up', None))

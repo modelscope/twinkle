@@ -1,19 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""The training loop must hand backward and clipping to a strategy that owns the update.
-
-Accelerate's ``DeepSpeedOptimizerWrapper.step`` and ``.zero_grad`` are ``pass``: the contract is that
-the caller drives the engine, which performs the gradient-accumulation accounting, the clipping from
-``gradient_clipping`` in the DeepSpeed config, the ZeRO optimizer step and the zeroing. A loop that
-calls ``loss.backward()`` and ``optimizer.step()`` instead trains without ever updating a weight --
-a 30-step ``sft --deepspeed zero3`` run reported a loss, wrote checkpoints and exited 0 while every
-one of the 723 saved tensors stayed bit-identical, and the engine's own counter never advanced, so
-every checkpoint was tagged ``global_step0``.
-
-These cases pin the routing itself, which the end-to-end chains can only show after the fact: which
-seam the loop takes, what it tells the engine about the accumulation window, whether it builds a
-second loss scaler beside the engine's own, and whether it clips a second time over parameters the
-engine already clipped and ZeRO already partitioned.
-"""
+"""When the strategy owns the update, the loop must drive the engine for backward,
+clipping and stepping; the plain loss.backward()/optimizer.step() path never updates a weight."""
 from types import SimpleNamespace
 
 import pytest
@@ -129,7 +116,6 @@ class _Loop:
 
 
 def test_backward_goes_through_the_engine_when_the_strategy_owns_the_update():
-    """The defect: on the plain path the update never happens at all."""
     loop = _Loop(_Strategy(owns=True))
 
     backward(loop)

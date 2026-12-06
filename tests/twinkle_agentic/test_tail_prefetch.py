@@ -1,4 +1,4 @@
-"""The remaining-batch limit leaves room to finish or replace admitted groups."""
+# Copyright (c) ModelScope Contributors. All rights reserved.
 
 from concurrent.futures import Future
 

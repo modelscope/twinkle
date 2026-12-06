@@ -1,26 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""SFT (Supervised Fine-Tuning) E2E integration tests.
-
-Tests SFT training across all 4 combinations:
-  - Twinkle client x (transformers | megatron)
-  - Tinker client x (transformers | megatron)
-
-Each test also verifies save-LoRA + resume-training succeeds: after the training
-loop it saves a checkpoint (Twinkle ``model.save``; Tinker ``save_state``), resumes
-(Twinkle ``resume_from_checkpoint``; Tinker
-``create_training_client_from_state_with_optimizer``), and runs a few more steps
-that must complete without timeout.
-
-Backend selection via env var TWINKLE_TEST_BACKEND (default: transformers).
-
-## How to run
-
-    # Start server (transformers or megatron)
-    python tests/server/start_e2e_server.py --config tests/server/config/server_config_4b_e2e.yaml
-
-    # Run SFT tests
-    TWINKLE_TEST_GPU_E2E=1 TWINKLE_TEST_BACKEND=transformers pytest tests/server/integration/test_sft_e2e.py -v
-"""
+"""Requires a running server; set TWINKLE_TEST_GPU_E2E=1, backend via TWINKLE_TEST_BACKEND."""
 from __future__ import annotations
 
 import os
@@ -62,16 +41,12 @@ SFT_TRAIN_STEPS = 20  # 20 steps ensures enough training for both backends
 SFT_RESUME_STEPS = 3  # post-resume steps that must run without timeout
 
 
-# ═══════════════════════════════════════════════════════════════════════════
 # Test: SFT via Twinkle client
-# ═══════════════════════════════════════════════════════════════════════════
 
 def test_sft_twinkle():
     """SFT training via Twinkle client (MultiLoraTransformersModel).
 
-    Pass criteria:
-    - Training completes 10 steps without timeout
-    - Loss shows downward trend (last_3_avg < first_3_avg)
+    Pass criteria: steps complete without timeout; loss trends down (last_3_avg < first_3_avg).
     """
     backend = get_backend()
     log(f'=== test_sft_twinkle [backend={backend}] ===')
@@ -143,16 +118,12 @@ def test_sft_twinkle():
     log(f'test_sft_twinkle PASSED (backend={backend}) [+save LoRA +resume]')
 
 
-# ═══════════════════════════════════════════════════════════════════════════
 # Test: SFT via Tinker client
-# ═══════════════════════════════════════════════════════════════════════════
 
 def test_sft_tinker():
     """SFT training via Tinker client (ServiceClient + forward_backward).
 
-    Pass criteria:
-    - Training completes 10 steps without timeout
-    - Loss shows downward trend (last_3_avg < first_3_avg)
+    Pass criteria: steps complete without timeout; loss trends down (last_3_avg < first_3_avg).
     """
     from tinker import types
     from twinkle.dataloader import DataLoader

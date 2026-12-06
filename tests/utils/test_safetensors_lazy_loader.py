@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Unit tests for SafetensorLazyLoader (index parsing, lazy reads, keyspace partitioning)."""
 import json
 
 import pytest

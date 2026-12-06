@@ -1,12 +1,4 @@
-"""Tests for the cleanup-leader election loop and metrics gauge in ``ServerState``.
-
-Covers:
-- exactly one ``ServerState`` instance over the same backend becomes leader;
-- the cleanup task is gated on leadership (non-leaders never call cleanup);
-- when the leader stops, another instance can take over;
-- the ObservableGauge resource counters publish correct values without
-  inflation across multiple instances.
-"""
+# Copyright (c) ModelScope Contributors. All rights reserved.
 from __future__ import annotations
 
 import asyncio
@@ -93,11 +85,8 @@ async def test_leader_handover_after_stop() -> None:
         leader, other = (a, b) if a._is_leader else (b, a)
         assert leader._is_leader is True
         await leader.stop_cleanup_task()
-        # stop_cleanup_task can't atomically release the lease (update_atomic
-        # has no "delete" form), so the key would normally linger for LEASE_TTL
-        # (30s). Skip that wait by clearing the key directly — the in-flight
-        # _leader_loop on the other instance picks it up on its next renew tick,
-        # but we drive the path manually so the test doesn't have to wait.
+        # stop_cleanup_task cannot atomically release the lease (update_atomic has no
+        # delete form); clear the key directly to skip the LEASE_TTL wait.
         await backend.delete(LEADER_KEY)
         await other._try_acquire_or_renew()
         assert other._is_leader is True
@@ -275,9 +264,7 @@ async def test_cleanup_start_does_not_rebuild_live_training_quota():
         await probe_worker.stop_cleanup_task()
 
 
-# ============================================================
-# Metrics ObservableGauge (merged from test_metrics_observable_gauge)
-# ============================================================
+# Metrics ObservableGauge
 
 
 @pytest.mark.asyncio

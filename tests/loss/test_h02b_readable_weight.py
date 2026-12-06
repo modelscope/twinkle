@@ -1,12 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""H02b T4: `_readable_weight` gathers ZeRO-3 shards (plain tensors carrying ``ds_id``).
-
-The identity lm_head forward skips the unsharding forward, so the reader gathers itself.
-FSDP2/EP shards are DTensors (``full_tensor``), but a ZeRO-3 shard is a PLAIN tensor with
-``ds_id`` and numel 0 -- a DTensor-only check waves it through empty and the kernel divides by
-a zero vocab. The dispatch under test is real; only deepspeed's multi-rank collective
-(``GatheredParameters``) is a recording stand-in, the seam the H02 map names (real ZeRO-3 arm
-= H05). The stub materialises the shard on entry exactly as the gather does.
+"""``_readable_weight``: a ZeRO-3 shard is a PLAIN tensor with ``ds_id`` and numel 0
+(not a DTensor), so it must be gathered via GatheredParameters before any read.
 """
 from __future__ import annotations
 

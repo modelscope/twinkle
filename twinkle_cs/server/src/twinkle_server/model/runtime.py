@@ -1,6 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Managed training operations on the existing model queue and backend gate."""
-
 from __future__ import annotations
 import asyncio
 import os

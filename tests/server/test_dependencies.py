@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Executable dependency architecture for every ``twinkle_server`` component."""
 import grimp
 import subprocess
 import sys

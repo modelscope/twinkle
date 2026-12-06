@@ -1,4 +1,5 @@
-"""Ref scans over a dataclass argument whose field accessor declines to answer (A-2)."""
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 from dataclasses import dataclass
 
 import pytest

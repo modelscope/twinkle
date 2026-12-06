@@ -109,9 +109,8 @@ def _load_image(img: Any) -> Optional[Any]:
         return img
     elif isinstance(img, str):
         if img.startswith(('http://', 'https://')):
-            # safe_http_get refuses non-public targets (private nets, loopback, cloud
-            # metadata) and re-validates every redirect hop: a URL from a dataset row or
-            # a serving request must not turn this process into an SSRF pivot.
+            # safe_http_get refuses non-public targets and re-validates every redirect hop:
+            # a dataset/serving URL must not turn this process into an SSRF pivot.
             resp = safe_http_get(img, timeout=30)
             return Image.open(io.BytesIO(resp.content))
         else:
@@ -150,9 +149,8 @@ def _transfer_single_message(
         media_idx = 0
         while (pos := content.find(placeholder, start)) != -1:
             if media_idx >= len(media_list):
-                # More placeholders than provided media entries: stop scanning so the extra
-                # placeholder text is preserved verbatim instead of being silently consumed
-                # (which would make user-supplied media references vanish without warning).
+                # More placeholders than media entries: stop scanning so the extra placeholder
+                # text is preserved verbatim instead of silently consumed.
                 logger.warning(f'placeholder {placeholder!r} appears more times than provided '
                                f'{media_type} entries ({len(media_list)}); extra occurrences are kept as literal text.')
                 break
@@ -405,24 +403,17 @@ def jinja_assistant_ranges(tokenizer, messages, selected, expected_text, **kwarg
             if chat_opener is not None and content.startswith(chat_opener):
                 cut = len(chat_opener)
             else:
-                # Generation-prompt openers are position-independent, but e.g. the Qwen3.5
-                # family inserts (empty) think blocks by turn position relative to the last
-                # user query, so a history turn's opener can match neither thinking mode.
-                # Measure the content offset against the template itself instead.
+                # Some families insert think blocks by turn position, so a history turn's opener
+                # can match neither thinking mode; measure the content offset against the template.
                 cut = _assistant_content_cut(original, render_kwargs, messages, message_indices[owner], start, end)
         result.append((start + cut, end))
     return result
 
 
 def _assistant_content_cut(original, render_kwargs, messages, index, start, end):
-    """Locate where an assistant message's own content begins inside its rendered span.
-
-    Replaces the owner's content (and reasoning_content, when present) with unique sentinels
-    and re-renders the FULL message list: roles and positions are unchanged, so any
-    position-dependent scaffolding (think blocks, headers) renders identically and the
-    sentinel offset is exactly the content start. Fails loud when the sentinel cannot be
-    located inside the ownership span.
-    """
+    """Locate where an assistant message's own content begins inside its rendered span: replace the
+    content with a unique sentinel and re-render the FULL message list (positions unchanged), so the
+    sentinel offset is the content start. Fails loud when it cannot be located."""
     import uuid
     message = messages[index]
     sentinel = f'ASSISTANTCONTENT{uuid.uuid4().hex}'
@@ -452,11 +443,8 @@ def _assistant_content_cut(original, render_kwargs, messages, index, start, end)
         reasoning_offset = rendered.find(reasoning_sentinel)
         if reasoning_offset >= 0:
             offsets.append(reasoning_offset)
-        # else: the template renders this turn WITHOUT its reasoning (e.g. Qwen3.5
-        # strips reasoning_content from every history assistant turn before the last
-        # user query). The ownership span then carries content only, so the cut is the
-        # content sentinel; requiring the reasoning sentinel here would reject every
-        # multi-turn thinking conversation whose history carries reasoning_content.
+        # else: the template may render this turn WITHOUT its reasoning (history turns stripped);
+        # the span then carries content only, so the cut is the content sentinel.
     cut = min(offsets) - start
     if cut < 0 or start + cut > end:
         raise ValueError('Jinja assistant content offset falls outside its ownership span')
@@ -464,18 +452,11 @@ def _assistant_content_cut(original, render_kwargs, messages, index, start, end)
 
 
 class TokenizeByRound:
-    """Tokenize by encoding messages round-by-round.
+    """Tokenize by encoding messages round-by-round, deriving boundaries from consecutive encode
+    results; assistant prefixes are excluded from labels via add_generation_prompt=True.
 
-    This approach handles <think></think> tags correctly by encoding each message
-    incrementally, determining token boundaries by comparing consecutive encode results.
-
-    For assistant messages, uses add_generation_prompt=True to exclude the assistant
-    prefix (e.g., '<|im_start|>assistant\n') from training labels.
-
-    Boundaries are prefix-encode LENGTHS, so the caller must hand in a normalized
-    message list (multiple system messages already collapsed into one leading
-    message, see Template._encode_messages): otherwise the full encode and the
-    prefix slices disagree on where the head ends and labels silently shift.
+    Boundaries are prefix-encode LENGTHS: the caller must hand in a normalized message list
+    (multiple system messages already collapsed), or full and prefix encodes disagree and labels shift.
     """
 
     @staticmethod
@@ -510,9 +491,8 @@ class TokenizeByRound:
 
         spans = None
         if getattr(tokenizer, 'is_fast', False) and getattr(tokenizer, 'chat_template', None):
-            # Empty tools must be None here exactly as in ``_apply_chat_template``: a []/None
-            # mismatch makes this marker render differ from the real one, abandoning the fast
-            # path onto the round-by-round encoder, which a prefix-unstable jinja cannot survive.
+            # Empty tools must be None exactly as in ``_apply_chat_template``: a []/None mismatch
+            # makes this marker render differ from the real one and abandons the fast path.
             options = {**kwargs, 'tools': list(trajectory.get('tools') or []) or None,
                        'tokenize': False, 'return_dict': False, 'return_tensors': None,
                        'return_assistant_tokens_mask': False, 'add_generation_prompt': False}

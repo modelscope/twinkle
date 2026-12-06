@@ -1,9 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Multi-process loopback of the HCCL delta-sync protocol (gloo stands in for PyHccl, zmq is real).
-
-Validates message ordering / rendezvous / decoding across real processes. It does NOT validate HCCL.
-Every scenario is bounded by ``run_loopback(timeout=...)`` (children are always killed afterwards).
-"""
+"""Multi-process loopback of the HCCL delta-sync protocol (gloo stands in for PyHccl, zmq is real); does NOT validate HCCL itself."""
 from __future__ import annotations
 
 from ._hccl_loopback import build_rounds, make_state, run_loopback, state_to_bytes, wire_bytes

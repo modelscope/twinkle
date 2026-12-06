@@ -39,13 +39,8 @@ class DatasetMeta:
     split: str = "train"
     # Pick a data slice
     data_slice: Iterable = None
-    # In-memory / in-process data source. Supports:
-    #   - List[Dict]      (row-oriented, eager)
-    #   - Dict[str, List] (column-oriented, eager)
-    #   - Callable        (generator function; routed to HF from_generator,
-    #                      streaming vs eager picked from `streaming` kwarg.
-    #                      Bind args via functools.partial.)
-    #   - HFDataset / HFIterableDataset (already-constructed, passed through)
+    # In-memory / in-process data source: List[Dict], Dict[str, List], Callable (generator;
+    # bind args via functools.partial), or an already-constructed HF Dataset/IterableDataset.
     data: Any = None
 
     def get_id(self):
@@ -78,9 +73,8 @@ class Dataset(TorchDataset):
 
     def __init__(self, dataset_meta: DatasetMeta = None, **kwargs):
         self.template = None
-        # `_mixed` records that mixing was REQUESTED; `_merged` holds the materialized merge (None
-        # until `mix_dataset` runs it). They differ in `LazyDataset`, which defers the merge and so
-        # is `_mixed` with `_merged is None`.
+        # `_mixed` records that mixing was requested; `_merged` holds the materialized merge
+        # (None until `mix_dataset` runs it; `LazyDataset` defers the merge).
         self._mixed = False
         self._merged = None
         self.datasets = {}
@@ -94,13 +88,8 @@ class Dataset(TorchDataset):
     def dataset(self):
         """The active view over :attr:`datasets`, derived rather than stored.
 
-        Returns the merged dataset once ``mix_dataset()`` has run, otherwise the first loaded one
-        (with multiple datasets and no mix, only the first is reachable -- a long-standing contract
-        that ``LazyDataset.__len__`` also follows).
-
-        This is a property so that it cannot drift out of sync with :attr:`datasets`: every
-        transform writes through the setter below, which puts the result back where this getter
-        reads it from.
+        Returns the merged dataset once ``mix_dataset()`` has run, otherwise the first loaded one.
+        Every transform writes through the setter so the two cannot drift apart.
         """
         if self._merged is not None:
             return self._merged
@@ -239,8 +228,7 @@ class Dataset(TorchDataset):
 
                 dataset = HubOperation.load_dataset(dataset_id, subset_name, split, **kwargs)
 
-        # fix: Some dataset sources return DatasetDict instead of Dataset, which breaks downstream select/map calls.
-        # fix: Normalize split resolution here (target split first, then train) and fail early with a clear error.
+        # Some sources return DatasetDict; resolve the target split (then train) or fail early.
         if isinstance(dataset, DatasetDict):
             if split in dataset:
                 dataset = dataset[split]
@@ -366,9 +354,7 @@ class Dataset(TorchDataset):
             interleave: Whether to interleave the dataset, or concatenate the dataset.
         """
         if len(self.datasets) > 1:
-            # fix: iterate values, not keys -- `for ds in self.datasets` yields the id strings, so
-            # the streaming check below never fired and a mixed streaming/non-streaming set fell
-            # through to interleave_datasets to fail with an opaque pyarrow error.
+            # Iterate values, not keys: the streaming check must see datasets, not id strings.
             dataset_types = [isinstance(ds, IterableDataset) for ds in self.datasets.values()]
             assert all(dataset_types) or not any(dataset_types), (
                 "All datasets must be all streaming=True or streaming=False"

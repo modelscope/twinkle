@@ -1,13 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""The stream iterator owns its engine task until actual completion.
-
-PLAN
-| case | input | expected | failure it kills |
-| early close stops the generator | 6-step generator, consumer takes 1 item then closes | generator finalises right away (fewer than 6 steps produced, close returns well before the 0.3 s the full run needs) and the awaited cleanup inside its ``finally`` has completed when close returns | the old unbounded drain: ``drained.result()`` waited for the natural end, so an engine's abort / lock release never ran mid-generation (review 18-D-1 / 18-S-1) |
-| awaited cleanup is not cut short | the generator's ``finally`` awaits 0.05 s | close returns only after that await finished | a cancel that keeps re-cancelling the finalising generator |
-| normal completion | consumer drains every item | every item in order; close after exhaustion is a no-op | a cancel issued on an already-finished task turning a complete stream into a cancelled one |
-| generator error | generator raises ValueError after one item | the consumer sees ValueError | the cancellation path swallowing the generator's real exception |
-"""
+"""The stream iterator owns its engine task until actual completion: close stops the generator,
+awaits its cleanup, and never swallows the generator's error or cancels a finished stream."""
 import ast
 import asyncio
 import queue

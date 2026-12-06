@@ -1,15 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""End-to-end tests for ``twinkle.model.optimizer_group`` (BaseOptimizerGroup / TrainStatus).
-
-``BaseOptimizerGroup`` is the shared per-adapter training-step state that both the
-transformers and megatron backends build on. Its own logic had no direct test -- the
-existing suites only pass stub objects shaped like it. These cases drive real ``Metric``
-and ``Loss`` objects through the real class on CPU (no model, no GPU, no distributed):
-
-* ``do_grad_sync`` gradient-accumulation gating and its state side effect,
-* loss assignment / selection and numerical transparency,
-* ``accumulate_metrics`` / ``calculate_metrics`` against a real ``LossMetric``.
-"""
 import pytest
 import torch
 
@@ -19,9 +8,7 @@ from twinkle.metric import LossMetric
 from twinkle.model.optimizer_group import BaseOptimizerGroup, TrainStatus
 
 
-# ---------------------------------------------------------------------------
 # TrainStatus
-# ---------------------------------------------------------------------------
 
 class TestTrainStatus:
 
@@ -44,9 +31,7 @@ class TestTrainStatus:
         assert b.forward_kwargs == {}
 
 
-# ---------------------------------------------------------------------------
 # do_grad_sync
-# ---------------------------------------------------------------------------
 
 class TestDoGradSync:
 
@@ -90,9 +75,7 @@ class TestDoGradSync:
         assert group.gradient_accumulation_steps == 3
 
 
-# ---------------------------------------------------------------------------
 # Loss assignment / selection
-# ---------------------------------------------------------------------------
 
 class TestLossSelection:
 
@@ -128,9 +111,7 @@ class TestLossSelection:
             group.get_loss()(inputs, {})
 
 
-# ---------------------------------------------------------------------------
 # accumulate_metrics / calculate_metrics
-# ---------------------------------------------------------------------------
 
 def _loss_status():
     """A TrainStatus holding a real LossMetric plus a minimal loss-bearing step."""
@@ -201,9 +182,8 @@ class TestMetricFlow:
         assert result['grad_norm'] == '0.750000'
 
     def test_later_recipe_metric_overwrites_default_token_channel(self):
-        # LossMetric now emits train/n_trainable_tokens too; a recipe metric registered later
-        # (add_metric appends) must win the in-order merge, or GRPO's own count would be
-        # silently replaced by the default loss denominator's.
+        # A recipe metric registered later must win the in-order merge over LossMetric's
+        # default train/n_trainable_tokens channel.
         from twinkle.metric import Metric
 
         class RecipeMetric(Metric):

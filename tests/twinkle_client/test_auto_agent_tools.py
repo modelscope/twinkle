@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Focused unit contracts for the auto-agent tool dispatcher."""
 from __future__ import annotations
 
 import json

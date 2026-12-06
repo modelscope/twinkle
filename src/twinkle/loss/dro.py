@@ -1,8 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""DRO (Direct Reward Optimization) loss with quadratic log-ratio penalty.
 
-Matches verl's ``@register_policy_loss("dro")``.
-"""
 from typing import TYPE_CHECKING, Dict, Optional
 
 from twinkle.data_format import LossOutput
@@ -15,11 +12,10 @@ if TYPE_CHECKING:
 class DROLoss(GRPOLoss):
     """Direct Reward Optimization with a quadratic log-ratio penalty.
 
-    Formula:
-        L = -(log_prob * advantage - 0.5 * beta * (log_prob - old_log_prob)^2)
+    L = -(log_prob * advantage - 0.5 * beta * (log_prob - old_log_prob)^2)
 
-    The quadratic penalty regularizes the policy update magnitude without explicit
-    KL computation against a reference model. ``dro_beta`` controls the penalty strength.
+    The penalty regularizes the update magnitude without a reference model; ``dro_beta``
+    controls its strength.
     """
 
     def __init__(self, dro_beta: float = 0.1, **kwargs):

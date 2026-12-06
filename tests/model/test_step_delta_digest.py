@@ -1,22 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""The step-delta probe's parameter digest.
-
-Every fresh/resume and fresh/fresh conclusion in this project is read off these entries, so the
-digest's own contract is what makes those readings evidence rather than assertion. The cases attack
-the two ways it can silently under-report: an entry with no identity field, and an identity field
-weakened by being computed over a lossy cast.
-
-PLAN
-| # | case | input | expected | failure it kills |
-|---|------|-------|----------|------------------|
-| 1 | entry carries an identity field | two trainable float32 params | dict with agg[3], bits[2], numel | a bare ``[sum, absmax, norm]``, which can show a difference but never establish agreement |
-| 2 | change below aggregate resolution | one non-max element moved by one ulp | agg equal, bits differ | reporting "identical" over a real change -- the signature measured on a diverging conv1d weight |
-| 3 | gradient absent | ``kind='grad'``, one param has no ``.grad`` | that key absent, the other present | a phantom zero entry read as "the gradient matched" |
-| 4 | frozen parameter | ``requires_grad=False`` | key absent | digesting the frozen base, which is trivially unchanged, and calling that a clean update |
-| 5 | empty local shard | a zero-element parameter | key present, agg zeros, bits ``[0, 0]`` | ``max()``/``norm()`` raising on an empty tensor, or dropping the key so two runs stop aligning |
-| 6 | narrow-dtype parameter | a bfloat16 parameter | bits equal the native-dtype fingerprint, agg the float64 reduction | a fingerprint taken over a dtype other than the parameter's own |
-| 7 | schedule independence | the same values in a different order | agg and bits both equal | a fingerprint that moves with the reduction order, which would make every comparison unusable |
-"""
 import torch
 from torch import nn
 
@@ -55,13 +37,8 @@ def test_entries_carry_an_identity_field():
 
 
 def test_a_change_below_aggregate_resolution_still_moves_the_fingerprint():
-    # One ulp on a single element of a wide tensor: the float64 sum and norm do not move at that
-    # magnitude and the element is not the absmax, so all three aggregates read identically. This is
-    # the exact shape of the divergence measured on ``layers.13.linear_attn.conv1d.weight``, where
-    # ``|delta absmax|`` was zero while the run had demonstrably changed.
-    # One element dominates the aggregates so that a one-ulp change to a small element lands below
-    # their resolution: ulp(1e6) in float64 is ~1.2e-10, while one ulp of a 1e-5 float32 is ~9.5e-13.
-    # Perturbing the large element instead would move every aggregate and prove nothing.
+    # A one-ulp change to a small element stays below the float64 aggregates' resolution when
+    # one element dominates them; perturbing the dominant element would move every aggregate.
     base = torch.full((4096,), 1e-5, dtype=torch.float32)
     base[0] = 1e6
     moved = base.clone()

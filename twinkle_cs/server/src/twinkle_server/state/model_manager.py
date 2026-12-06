@@ -1,13 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Backend-backed model manager.
-
-Every index this manager exposes — token → model count, replica → loaded model
-count, replica capacity — is computed from the persisted ``model::*`` and
-``replica::*`` records in the shared :class:`StateBackend`. There is no
-in-process cache, so two workers connected to the same backend see one
-consistent view of the cluster's model registry without an extra coordination
-actor in front.
-"""
 from __future__ import annotations
 import functools
 import time
@@ -18,19 +9,16 @@ from .base import BaseManager
 from .models import ModelRecord
 from .replica_registry import ReplicaRegistry
 
-# Per-token model-count keys live in their own keyspace so they are never
-# picked up by ``model::*`` scans. The count is maintained atomically via
-# ``StateBackend.update_atomic`` so two concurrent adds with the same token
-# cannot both pass the limit check (the prior count-then-add race).
+# Own keyspace so token counts are never picked up by ``model::*`` scans; maintained via
+# update_atomic so two concurrent adds with the same token cannot both pass the limit check.
 _TOKEN_COUNT_PREFIX = 'token_count::'
 
 
 def _counter_delta_transform(existing: object, *, delta: int) -> int:
-    """Atomic transform body for the per-token counter (module-level for pickling).
+    """Atomic per-token counter transform (module-level for pickling).
 
-    Treats a missing/!int value as 0 and never lets the stored count go
-    negative. Always returns an int, so ``update_atomic`` writes and returns
-    the new value (it never no-ops here).
+    Missing/non-int values count as 0 and the stored count never goes negative; an int
+    is always returned so ``update_atomic`` always writes the new value.
     """
     current = existing if isinstance(existing, int) else 0
     new = current + delta
@@ -139,10 +127,8 @@ class ModelManager(BaseManager[ModelRecord]):
     async def get_alive_replica_ids(self, liveness_threshold: float) -> set[str]:
         """Return replicas considered alive.
 
-        A replica is alive when it has a ``last_seen`` within ``liveness_threshold``,
-        OR when it has a ``max_loras`` entry but no ``last_seen`` yet (registered
-        before this spec / before its first request -- treated as alive so an
-        upgrade does not orphan in-flight tasks).
+        Alive when ``last_seen`` is within ``liveness_threshold``, or when a ``max_loras``
+        entry exists without a ``last_seen`` yet (avoids orphaning in-flight tasks).
         """
         registered = await self._replicas.get_all()
         last_seen = await self._replicas.get_all_last_seen()
@@ -159,17 +145,11 @@ class ModelManager(BaseManager[ModelRecord]):
     async def add(self, model_id: str, record: ModelRecord) -> None:
         """Store a record, enforcing the per-token model limit atomically.
 
-        The per-token count is incremented through ``update_atomic`` BEFORE the
-        record is written, so two concurrent adds with the same token cannot
-        both observe ``limit - 1`` and both succeed (the prior count-then-add
-        race). If the increment would exceed the limit, it is rolled back and a
-        ``ResourceQuotaExceededError`` is raised; if the record write fails, the
-        increment is rolled back too so the counter never drifts above the real
-        model count.
+        The counter is incremented via ``update_atomic`` before the record write; on
+        quota overflow or a failed write the increment is rolled back so the counter
+        never drifts above the real model count.
 
-        Raises:
-            ResourceQuotaExceededError: when adding ``record`` would exceed the
-                configured per-token model quota.
+        Raises ResourceQuotaExceededError when the per-token quota would be exceeded.
         """
         token = record.token
         if not token:

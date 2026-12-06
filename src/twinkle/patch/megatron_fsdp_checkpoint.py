@@ -1,12 +1,10 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 """mcore ShardedTensor factories for Megatron-FSDP's unevenly sharded DTensors.
 
-mcore's ``get_full_tensor_if_necessary`` gathers a DTensor only when ``mesh_size > global_dim``,
-which misses flat-buffer-aligned UNEVEN shards: a LoRA A of 8 rows over 2 ranks can land 8/0, so the
-EMPTY local shard is handed to ``ShardedTensor`` (local == global == 0) and the swiglu factory
-divides by zero. mcore has no Megatron-FSDP-aware ``sharded_state_dict``; the three factories every
-``sharded_state_dict`` walks through are corrected here, installed by the Megatron strategy right
-before the first Megatron-FSDP wrap and for that layout only.
+mcore gathers a DTensor only when ``mesh_size > global_dim``, missing flat-buffer-aligned UNEVEN
+shards (an empty local shard then divides by zero in the swiglu factory). The three factories
+every ``sharded_state_dict`` walks through are corrected here, installed by the Megatron strategy
+right before the first Megatron-FSDP wrap and for that layout only.
 """
 
 _PATCHED = False
@@ -46,10 +44,9 @@ def patch_megatron_fsdp_checkpoint() -> None:
     def _replicated_full(tensor, key, prepend_offsets, replica_id, **kwargs):
         """Save an unevenly-sharded DTensor as a replicated FULL tensor.
 
-        Both mcore factories assume even FSDP shards: the TP one takes ``_local_tensor`` outright and
-        the plain one only gathers when ``mesh_size > global_dim``. An uneven 8/0 split therefore
-        yields an empty ShardedTensor. Gathering with mcore's uneven-aware primitive and emitting
-        one replica per (tp, dp) rank keeps the true global shape on disk.
+        Both mcore factories assume even FSDP shards, so an uneven split yields an empty
+        ShardedTensor; gather with mcore's uneven-aware primitive and emit one replica per
+        (tp, dp) rank to keep the true global shape on disk.
         """
         from megatron.core.dist_checkpointing.mapping import ShardedTensor
         from megatron.core.distributed.fsdp.src.megatron_fsdp.uneven_dtensor import uneven_dtensor_to_full_tensor
@@ -86,9 +83,8 @@ def patch_megatron_fsdp_checkpoint() -> None:
     mc_utils.get_full_tensor_if_necessary = corrected
     mc_utils.make_tp_sharded_tensor_for_checkpoint = corrected_tp
     mc_utils.make_sharded_tensor_for_checkpoint = corrected_plain
-    # Importers that bound the ORIGINAL function object by name at their own import time
-    # (mcore's tensor_parallel/layers.py, transformer/utils.py, ... and mcore_bridge's own
-    # tuners/npu_lora.py) stay on the even-sharding path unless rebound here.
+    # Importers that bound the ORIGINAL function object by name at their own import time stay
+    # on the even-sharding path unless rebound here.
     replacements = {
         id(orig): corrected,
         id(orig_tp): corrected_tp,

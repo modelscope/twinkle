@@ -1,12 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Processor management routes for the Processor deployment.
-
-Registered by ``_register_processor_routes(app, self_fn)`` -- module-level route
-registration closing over ``self_fn`` via ``Depends``, not a mixin: there is no
-inheritance relationship with the deployment class. All endpoints are prefixed
-/twinkle/... and handle processor lifecycle (create, call). ``self_fn`` is injected via
-FastAPI Depends to obtain the ProcessorManagement instance at request time.
-"""
 from __future__ import annotations
 import asyncio
 import importlib
@@ -33,10 +25,8 @@ _PROCESSOR_TYPES = ['dataset', 'dataloader', 'preprocessor', 'processor', 'rewar
 
 
 def _register_processor_routes(app: FastAPI, self_fn: Callable[[], ProcessorManagement]) -> None:
-    """Register all /twinkle/* processor routes on the given FastAPI app.
-
-    self_fn is a zero-argument callable that returns the current ProcessorManagement
-    replica instance. It is wired in via Depends so it is resolved lazily at request time.
+    """Register all /twinkle/* processor routes; ``self_fn`` returns the current
+    ProcessorManagement replica, resolved lazily via Depends at request time.
     """
 
     @app.post('/twinkle/create', response_model=types.ProcessorCreateResponse)
@@ -86,9 +76,8 @@ def _register_processor_routes(app: FastAPI, self_fn: Callable[[], ProcessorMana
                     value = deserialize_object(value)
                     resolved_kwargs[key] = value
 
-            # Run processor instantiation in a thread to avoid blocking the event loop,
-            # which would starve the session-liveness coroutines submitted by the
-            # countdown thread via asyncio.run_coroutine_threadsafe.
+            # Instantiate in a thread: blocking the event loop would starve the session-liveness
+            # coroutines submitted by the countdown thread via run_coroutine_threadsafe.
             _remote_group = self.device_group.name
             _device_mesh = self.device_mesh
 
@@ -150,17 +139,13 @@ def _register_processor_routes(app: FastAPI, self_fn: Callable[[], ProcessorMana
                 value = deserialize_object(value)
                 resolved_kwargs[key] = value
 
-        # Run the processor function in a thread to avoid blocking the event loop.
-        # StopIteration cannot propagate through asyncio coroutine boundaries
-        # (Python 3.7+ converts it to RuntimeError), so capture it as a sentinel tuple.
+        # Run in a thread; StopIteration cannot cross coroutine boundaries (Python 3.7+ turns
+        # it into RuntimeError), so capture it as a sentinel tuple.
         def _do_call():
             try:
                 result = function(**resolved_kwargs)
-                # The HTTP wire carries plain values only: a component method may hand back
-                # remote handles (ObjectRef / LazyCollect) nested anywhere in its result (e.g. a
-                # DataLoader batch whose rows are lazy dataset fetches). Materialise them here,
-                # at the serialization boundary, with the same deep resolution the ray argument
-                # path uses -- a handle can never cross HTTP.
+                # The HTTP wire carries plain values only: materialise nested remote handles
+                # (ObjectRef / LazyCollect) here, at the serialization boundary.
                 from twinkle.infra._ray import RayHelper
                 (result,), _ = RayHelper.do_get_and_collect([result], {})
                 return False, result

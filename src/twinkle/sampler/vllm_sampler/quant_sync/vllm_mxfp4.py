@@ -1,23 +1,7 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Refit support for vLLM's ``Mxfp4MoEMethod`` (DeepSeek-V4 routed experts).
-
-refer: verl (``verl/utils/vllm/vllm_fp4_utils.py``).
-
-Reloading these experts means undoing the kernel's weight conversion: the refit
-stream carries checkpoint-layout tensors while the live parameters hold whatever
-layout the selected backend rewrote them into. Each expert param is handed a
-checkpoint-layout buffer to absorb the reload, then the backend's conversion is
-replayed and folded back into the live storage, so the addresses the CUDA graph
-captured stay put.
-
-Backends differ only in how much of that buffer has to be a real allocation. A
-param whose kernel layout spans the same bytes as the checkpoint one -- the
-expert weights under both DeepGEMM and Marlin -- stages as a reinterpret of its
-own storage and costs nothing. Only the block scales, which change element count,
-need an allocation, and those are a sixteenth of the weights.
-
-``manager.py`` is the entry point that drives these.
-"""
+"""Refit support for vLLM's ``Mxfp4MoEMethod`` (DeepSeek-V4 routed experts): stage checkpoint-layout
+buffers for the reload, then replay the backend's conversion and fold it back into the live storage
+so CUDA-graph-captured addresses stay put. refer: verl (``verl/utils/vllm/vllm_fp4_utils.py``)."""
 from typing import Iterable, List, Optional, Tuple
 from unittest.mock import patch
 
@@ -45,12 +29,8 @@ def is_deepseek_v4_model(model) -> bool:
 
 
 def iter_deepseek_v4_weights(weights: Iterable[Tuple[str, torch.Tensor]]) -> Iterable[Tuple[str, torch.Tensor]]:
-    """Pass the refit stream through untouched apart from a dtype reinterpret.
-
-    A DSv4 checkpoint already ships quantized experts, so unlike the BF16 path
-    there is nothing to quantize here. The expert tensors only need to be seen as
-    the raw ``uint8`` byte layout that ``Mxfp4MoEMethod`` allocated.
-    """
+    """Pass the refit stream through untouched apart from a dtype reinterpret: packed expert tensors
+    are viewed as the raw ``uint8`` bytes ``Mxfp4MoEMethod`` allocated."""
     for name, weight in weights:
         if '.experts.' in name and weight.dtype in (torch.int8, torch.float8_e8m0fnu):
             weight = weight.view(torch.uint8)
@@ -68,12 +48,8 @@ def _is_mxfp4_fused_moe_module(module) -> bool:
 
 
 def trainable_mxfp4_expert_modules(model) -> List[str]:
-    """LoRA-adapted routed-expert modules on the training side.
-
-    Matches on the module path rather than a class so it covers both the mcore
-    grouped-expert modules and an HF expert list. ``shared_experts`` are excluded:
-    DeepSeek-V4 serves those as block-FP8, which a sync can requantize exactly.
-    """
+    """LoRA-adapted routed-expert modules on the training side, matched by module path;
+    ``shared_experts`` are excluded (block-FP8, requantized exactly)."""
     adapted = []
     for name, module in model.named_modules():
         if 'experts' not in name or 'shared_experts' in name:
@@ -87,25 +63,10 @@ def check_mxfp4_experts_are_syncable(model,
                                      tuner_type: Optional[str],
                                      engine_model=None,
                                      sleep_level: Optional[int] = None) -> None:
-    """Raise on the two engine/training combinations the MXFP4 expert sync cannot serve.
-
-    The sync now always re-quantizes and carries the routed experts (see
-    ``_quant_deepseek_v4_weights``), so full-parameter training is supported and needs no
-    guard here. Two cases still fail:
-
-    * ``sleep_level=2`` discards the engine parameters outright (vLLM saves only
-      named_buffers across it). This is refused conservatively: it has not been validated
-      against the always-carry sync, and it historically brought the experts back as
-      uninitialized memory.
-    * a LoRA adapter attached to the experts, detected per module below. A merged delta
-      cannot be transmitted: it falls below the FP4 grid step, so the rollout would
-      silently stay on the unmodified experts.
-
-    ``engine_model`` is the rollout model, and it is what decides whether any of this
-    applies: ``model`` (the training side) holds dequantized BF16 experts whichever
-    dtype the engine chose, so it cannot tell MXFP4 experts from the block-FP8 ones a
-    Flash-Base checkpoint builds -- and those sync exactly.
-    """
+    """Raise on the two engine/training combinations the MXFP4 expert sync cannot serve:
+    ``sleep_level=2`` (discards engine parameters) and a LoRA adapter on the experts (a merged delta
+    falls below the FP4 grid step). ``engine_model`` (the rollout side) decides whether this applies;
+    the training-side ``model`` holds BF16 experts either way."""
     if not has_mxfp4_experts(engine_model):
         return
 
@@ -117,10 +78,8 @@ def check_mxfp4_experts_are_syncable(model,
             '--sleep_level 1, which offloads the engine weights to host memory and restores them on wake.')
 
     if tuner_type in ('lora', 'lora_llm'):
-        # A merged LoRA delta cannot ride the MXFP4 grid: E2M1's step is ~40% of the mean
-        # weight magnitude while a merged delta is ~1e-4 relative, so re-packing replaces
-        # the update with quantization noise and the rollout silently stays on the
-        # unmodified experts (rollout_correction/kl never comes down, with no error).
+        # A merged LoRA delta (~1e-4 relative) is far below E2M1's grid step (~40% of the mean
+        # weight magnitude): re-packing would replace the update with quantization noise.
         adapted = trainable_mxfp4_expert_modules(model)
         if adapted:
             shown = ', '.join(adapted[:3]) + (' ...' if len(adapted) > 3 else '')
@@ -131,13 +90,8 @@ def check_mxfp4_experts_are_syncable(model,
                 'linear_kv_proj linear_proj, rather than all-linear.')
         return
 
-    # Full-parameter training updates the routed experts, and the sync carries them:
-    # ``mxfp4_kernel.quantize_mxfp4_e2m1`` (a port of Megatron-Bridge's
-    # ``quantize_mxfp4_e2m1_like_scale``, verified bit-identical against it on real expert
-    # tensors) re-packs each expert onto the grid its checkpoint scale describes, and
-    # ``prepare_quanted_weights_for_loading`` stages the MXFP4 modules so ``process`` writes
-    # them back into the engine's kernel layout. The cost is a full re-quantization of every
-    # expert on every step (~1.5s/step/rank measured, <0.2% of a GRPO step).
+    # Full-parameter training updates the routed experts and the sync carries them: each expert is
+    # re-packed onto its checkpoint scale's grid and staged back into the engine's kernel layout.
     logger.info_once(f'Full-parameter training (tuner_type={tuner_type!r}) will sync the DeepSeek-V4 routed experts '
                      'by re-quantizing them to MXFP4 each step. Watch rollout_correction/kl to confirm the rollout '
                      'policy tracks training.')
@@ -146,13 +100,8 @@ def check_mxfp4_experts_are_syncable(model,
 def has_mxfp4_experts(model) -> bool:
     """Whether the built rollout engine serves its routed experts as MXFP4.
 
-    Asked of the engine rather than inferred from names, because DeepSeek-V4 ships two
-    expert dtypes and only one of them is a problem: ``expert_dtype=fp4`` (Flash) builds
-    ``Mxfp4MoEMethod`` experts whose grid cannot carry an update, while
-    ``expert_dtype=fp8`` (Flash-Base) builds block-FP8 experts that a UE8M0 requantize
-    reproduces exactly and can therefore be synced. A training-side module-path match
-    cannot distinguish the two and would refuse Flash-Base for no reason. The dtype is a
-    whole-model property, so one boolean answers it for every layer.
+    Asked of the engine, not inferred from names: ``expert_dtype=fp4`` builds Mxfp4MoEMethod experts
+    (cannot carry an update), while ``expert_dtype=fp8`` builds block-FP8 experts that sync exactly.
     """
     if model is None:
         return False
@@ -160,30 +109,10 @@ def has_mxfp4_experts(model) -> bool:
 
 
 def _refittable_mxfp4_backends() -> tuple:
-    """Backends whose weight conversion can be replayed onto live storage.
-
-    Two properties qualify a backend. Its conversion must be a pure function of
-    the checkpoint layout, so replaying it after a reload reproduces the same
-    inference layout. And it must publish the result through
-    ``replace_parameter``, which is the hook ``_replace_parameter_in_place``
-    intercepts to redirect the write into the captured storage.
-
-    ``Mxfp4MoEMethod._setup_kernel`` gates that publication on
-    ``mxfp4_backend not in TRITON_BACKENDS``, so every non-Triton backend routes
-    through the hook. Triton is the exclusion the upstream branch exists for: it
-    assigns the weights as non-Parameter wrappers and parks the scales on the
-    quant method, so the buffers its kernel reads are not reachable as parameters
-    at all.
-
-    The FlashInfer TRTLLM pair is listed on top of verl's set after reading its
-    branch in ``convert_weight_to_mxfp4_moe_kernel_format``: it swaps w1/w3,
-    interleaves, and applies permutations whose indices are derived from tensor
-    *shape* alone (upstream comment: "Permute indices depend only on shape"),
-    returning fresh tensors without touching ``layer``. That makes it replayable.
-    Its block scales come back as ``float8_e4m3fn`` over the checkpoint's ``uint8``
-    bytes -- same shape, same one byte per element -- which is why
-    ``_fold_into_live_param`` compares byte footprint rather than dtype.
-    """
+    """Backends whose weight conversion can be replayed onto live storage: the conversion must be a
+    pure function of the checkpoint layout and publish through ``replace_parameter`` (the hook
+    ``_replace_parameter_in_place`` intercepts). Triton backends are excluded -- their buffers are
+    not reachable as parameters."""
     from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import Mxfp4MoeBackend
 
     return (
@@ -197,14 +126,9 @@ def _refittable_mxfp4_backends() -> tuple:
 
 
 def _mxfp4_checkpoint_layout(module) -> dict:
-    """Layout of the expert params before kernel post-processing rewrites them.
-
-    Mirrors ``Mxfp4MoEMethod.create_weights``. These are not guesses: vLLM
-    re-asserts the same shapes at the top of ``_setup_kernel``, so a refit that
-    hands back anything else fails loudly there. The third element is the
-    ``quant_method`` tag ``RoutedExperts.weight_loader`` dispatches on, which
-    ``replace_parameter`` does not carry over and must be reattached.
-    """
+    """Layout of the expert params before kernel post-processing rewrites them (mirrors
+    ``Mxfp4MoEMethod.create_weights``). The third element is the ``quant_method`` tag the
+    weight_loader dispatches on, which ``replace_parameter`` does not carry over."""
     quant_method = module.quant_method
     num_experts = quant_method.num_experts
     intermediate = quant_method.intermediate_size
@@ -214,53 +138,31 @@ def _mxfp4_checkpoint_layout(module) -> dict:
         'w2_weight': ((num_experts, hidden, intermediate // 2), torch.uint8, None),
         'w13_weight_scale': ((num_experts, 2 * intermediate, hidden // _MXFP4_SF_BLOCK), torch.uint8, 'block'),
         'w2_weight_scale': ((num_experts, hidden, intermediate // _MXFP4_SF_BLOCK), torch.uint8, 'block'),
-        # Listed unconditionally: models without MoE bias never registered these
-        # and are skipped when the parameter turns up missing. Leaving them out
-        # would instead let Marlin's bias permute fall through to the real
-        # ``replace_parameter`` and quietly move the buffer.
+        # Bias entries listed unconditionally (skipped when missing): leaving them out would let
+        # Marlin's bias permute fall through to the real replace_parameter and move the buffer.
         'w13_bias': ((num_experts, 2 * intermediate), torch.bfloat16, None),
         'w2_bias': ((num_experts, hidden), torch.bfloat16, None),
     }
 
 
 def _mxfp4_staging_data(param: torch.nn.Parameter, shape, dtype: torch.dtype) -> torch.Tensor:
-    """Checkpoint-layout tensor for ``load_weights`` to write into.
-
-    This must be storage *distinct* from the live parameter. ``_process`` replays
-    the backend's ``convert_weight_to_mxfp4_moe_kernel_format`` with this buffer as
-    the checkpoint-layout input and folds the kernel-layout result back into the
-    live param. For a permutation backend (FlashInfer TRTLLM) that conversion is not
-    the identity, so if the staging buffer aliased the live storage the replay would
-    permute already-permuted bytes -- corrupting the experts even when no new weights
-    were loaded. A refit that skips some experts must also leave those untouched,
-    which aliasing cannot guarantee.
-
-    The buffer is initialised from the live storage (reinterpreted to the checkpoint
-    dtype/shape, which is always byte-compatible here) so that an expert the reload
-    stream happens to skip still replays from real data rather than zeros. The copy
-    costs one extra expert-sized allocation per layer for the duration of the refit;
-    that is the price of correctness for a non-identity conversion.
-    """
+    """Checkpoint-layout tensor for ``load_weights`` to write into; storage DISTINCT from the live
+    parameter (a permutation backend replaying over aliased storage would permute already-permuted
+    bytes). Initialised from the live storage so a skipped expert still replays from real data."""
     data = param.data
     shape = torch.Size(shape)
     if data.dtype == dtype and data.shape == shape:
         return data.clone()
     if data.is_contiguous() and data.numel() * data.element_size() == shape.numel() * dtype.itemsize:
         return data.flatten().view(dtype).reshape(shape).clone()
-    # Zero rather than empty: a param the refit stream happens to skip then
-    # collapses the layer's output instead of feeding the kernel whatever was left
-    # in the freed memory.
+    # Zero rather than empty: a param the stream skips collapses the layer's output instead of
+    # feeding the kernel whatever was left in freed memory.
     return torch.zeros(shape, dtype=dtype, device=param.device)
 
 
 def _stage_mxfp4_moe_params(module) -> None:
-    """Expose checkpoint-layout buffers without moving any live storage.
-
-    Each expert param is handed a buffer in the layout its ``weight_loader``
-    expects, preferring a reinterpret of the param's own storage so the reload
-    lands where the kernel reads. ``_process_mxfp4_moe_params`` then replays the
-    backend's conversion and folds the result back into the live storage.
-    """
+    """Expose checkpoint-layout buffers without moving any live storage;
+    ``_process_mxfp4_moe_params`` replays the backend's conversion and folds the result back."""
     live = {}
     for name, (shape, dtype, scale_kind) in _mxfp4_checkpoint_layout(module).items():
         param = getattr(module, name, None)
@@ -278,17 +180,8 @@ def _stage_mxfp4_moe_params(module) -> None:
 
 
 def _fold_into_live_param(layer, param_name: str, param: torch.nn.Parameter, new_data: torch.Tensor) -> None:
-    """Copy a re-derived tensor into ``param``'s storage, byte-wise if dtypes differ.
-
-    A backend may hand back the same bytes under a different dtype: the FlashInfer
-    TRTLLM path returns block scales as ``float8_e4m3fn`` while the checkpoint -- and
-    therefore the staged buffer -- holds them as ``uint8``, same shape and same one
-    byte per element. Rejecting that would refuse a perfectly valid refit, so the
-    comparison is on byte footprint and the copy goes through a ``uint8`` view.
-
-    Shape is still required to match. A backend that changes it is not writing the
-    same tensor back, and silently reshaping would corrupt the layer.
-    """
+    """Copy a re-derived tensor into ``param``'s storage, byte-wise if dtypes differ (a backend may
+    return the same bytes under a different dtype). Shape must still match."""
     new_bytes = new_data.numel() * new_data.element_size()
     live_bytes = param.numel() * param.element_size()
 
@@ -311,14 +204,9 @@ def _fold_into_live_param(layer, param_name: str, param: torch.nn.Parameter, new
 
 
 def _replace_parameter_in_place(layer, param_name: str, new_data, prefer_copy: bool = False) -> None:
-    """Fold post-processing output into the parameter the CUDA graph captured.
-
-    Reinstating the live parameter here rather than after
-    ``process_weights_after_loading`` returns is deliberate: the tail of
-    ``_setup_kernel`` rebuilds ``moe_quant_config`` and ``moe_kernel`` from
-    whatever is on the layer at that moment, and those cache tensor references.
-    Swapping back later would leave the kernel pointing at the temporaries.
-    """
+    """Fold post-processing output into the parameter the CUDA graph captured, reinstating it
+    immediately: the kernel setup caches tensor references, so a later swap would leave the kernel
+    pointing at the temporaries."""
     from vllm.model_executor.utils import replace_parameter
 
     live = getattr(layer, _MXFP4_LIVE_ATTR, None) or {}
@@ -338,9 +226,8 @@ def _process_mxfp4_moe_params(module) -> None:
     with patch.object(vllm_mxfp4, 'replace_parameter', _replace_parameter_in_place):
         module.quant_method.process_weights_after_loading(module)
 
-    # Every staged param is consumed through the patched replace_parameter, so a
-    # leftover means post-processing took a path that assigns weights some other
-    # way and the live storage was never refreshed.
+    # Every staged param is consumed through the patched replace_parameter; a leftover means the
+    # live storage was never refreshed.
     leftover = getattr(module, _MXFP4_LIVE_ATTR, None) or {}
     if hasattr(module, _MXFP4_LIVE_ATTR):
         delattr(module, _MXFP4_LIVE_ATTR)
@@ -351,12 +238,8 @@ def _process_mxfp4_moe_params(module) -> None:
 
 
 def stage_mxfp4_moe_params_for_loading(model) -> List[torch.nn.Module]:
-    """Hand ``load_weights`` checkpoint-layout expert buffers.
-
-    Returns the staged modules for ``process_mxfp4_moe_weights_after_loading``. A
-    model with no mxfp4 experts yields an empty list, which makes this safe to
-    call unconditionally.
-    """
+    """Hand ``load_weights`` checkpoint-layout expert buffers; returns the staged modules for
+    ``process_mxfp4_moe_weights_after_loading`` (empty when the model has no mxfp4 experts)."""
     staged_modules = []
     backends = set()
     supported = None
@@ -369,9 +252,8 @@ def stage_mxfp4_moe_params_for_loading(model) -> List[torch.nn.Module]:
 
         backend = getattr(module.quant_method, 'mxfp4_backend', None)
         if backend not in supported:
-            # Refusing beats skipping: an unsupported backend would quietly load
-            # checkpoint-layout data into rewritten parameters, and the rollout
-            # would drift with nothing pointing at the cause.
+            # Refusing beats skipping: an unsupported backend would quietly load checkpoint-layout
+            # data into rewritten parameters and the rollout would drift silently.
             raise NotImplementedError(f'mxfp4 MoE refit does not support the {backend} backend selected by '
                                       f'{type(module).__name__}. Supported backends: '
                                       f"{', '.join(str(b) for b in supported)}.")

@@ -1,28 +1,8 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Re-quantize a BF16 HF export of a packed checkpoint back to its source format.
-
-A full-parameter RL run trains BF16 copies of a packed source (block-FP8 dense
-weights, MXFP4 routed experts). ``MegatronModel.save`` writes a plain BF16
-checkpoint, which is the truthful training artifact but not loadable by the
-packed rollout engine: vLLM's DeepSeek-V4 FlashMLA ``_o_proj`` reads
-``wo_a.weight_scale_inv`` unconditionally, and ``expert_dtype=fp4`` would make
-the loader interpret a ``(rows, cols)`` BF16 expert as packed bytes.
-
-This module restores the source format after the save:
-
-* every exported tensor that has a sibling ``.scale`` in the source checkpoint is
-  re-quantized with the checkpoint's own geometry and dtype family
-  (128x128 block-FP8 for dense/shared weights, 32-column MXFP4 for routed experts);
-* the new scales replace the source scales, so they describe the trained weights;
-* tensors without a source scale (embed/head/norm/router/hc_head) stay BF16;
-* the source ``config.json`` is copied back so the packed markers, legacy
-  fields the config class consumes (``compress_ratios``/``num_hash_layers``)
-  and the flat YaRN ``rope_scaling`` are exactly what the source engine reads.
-
-The BF16 shards are replaced by one packed ``model.safetensors`` only after the
-packed file and its index are written, so an interrupted run leaves the BF16
-checkpoint intact.
-"""
+"""Re-quantize a BF16 HF export of a packed checkpoint back to its source format: tensors with a
+sibling ``.scale`` in the source are re-quantized on its geometry/dtype family (block-FP8 dense,
+MXFP4 routed experts), the rest stay BF16, and the source ``config.json`` is copied back. The packed
+file is written before the BF16 shards are removed, so an interrupted run leaves the export intact."""
 import contextlib
 import json
 import os
@@ -176,9 +156,8 @@ def requantize_checkpoint(ckpt_dir: str,
                                                                      for name in packed}}, f, indent=2)
     del packed
 
-    # The source config is the known-good packed config (quantization_config,
-    # expert_dtype=fp4, compress_ratios/num_hash_layers and the flat rope_scaling).
-    # Keep the fields training can legitimately change.
+    # The source config is the known-good packed config; keep only the fields training can
+    # legitimately change.
     for key in _TRAINING_CONFIG_KEYS:
         if key in saved_cfg:
             source_cfg[key] = saved_cfg[key]

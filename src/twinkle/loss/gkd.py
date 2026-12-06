@@ -44,15 +44,10 @@ def _get_chunked_jsd_func():
     class _ChunkedJSDFunc(torch.autograd.Function):
         """Chunked JSD that keeps only ONE chunk's intermediates alive at a time.
 
-        A plain chunk loop under autograd retains every chunk's saved tensors (log_softmax
-        outputs, the stacked mixture input, the mixture itself) until backward, so peak memory
-        still grows linearly with the number of valid tokens -- on long on-policy GKD rounds
-        (thousands of response tokens x full vocab) that defeats the chunking and OOMs. Like
-        ``ChunkedCrossEntropyLoss`` in this package, forward computes each chunk under no-grad
-        and backward recomputes one chunk at a time, writing gradients into a fresh buffer.
-        ``grad_outputs=scale`` reproduces the exact scalar the old single-graph backward
-        propagated, so gradients match the naive loop bit-for-bit; ``chunk_size`` only controls
-        the memory/throughput trade-off.
+        Forward computes each chunk under no-grad and backward recomputes one chunk at a time,
+        so peak memory does not grow with the number of valid tokens. ``grad_outputs=scale``
+        reproduces the single-graph scalar exactly (gradients match a naive loop bit-for-bit);
+        ``chunk_size`` only controls the memory/throughput trade-off.
         """
 
         @staticmethod
@@ -80,9 +75,8 @@ def _get_chunked_jsd_func():
                 total_loss = total_loss + _chunk_jsd_sum(
                     student_logits[start:end], teacher_logits[start:end], beta, beta_t, log_beta,
                     log_1_minus_beta)
-            # Divide by the ORIGINAL num_valid object (int tensor under a label mask, python int
-            # otherwise): tensor/tensor division casts the divisor to the logits dtype while
-            # tensor/scalar keeps it exact -- switching forms would shift bf16 results by 1 ulp.
+            # Divide by the ORIGINAL num_valid object: tensor/tensor division casts the divisor to
+            # the logits dtype while tensor/scalar keeps it exact; switching forms shifts bf16 by 1 ulp.
             return total_loss / num_valid
 
         @staticmethod
@@ -141,28 +135,17 @@ def _get_chunked_jsd_func():
 class GKDLoss(Loss):
     """Generalized Knowledge Distillation (GKD) loss based on Jensen-Shannon Divergence.
 
-    Implements the on-policy distillation objective from:
-        "On-Policy Distillation of Language Models: Learning from Self-Generated Mistakes"
-        (https://arxiv.org/abs/2306.13649)
-
-    The loss is a β-weighted mixture of two KL divergences:
-        JSD_β(S || T) = β · KL(T || M) + (1 - β) · KL(S || M)
-        where M = β · T + (1 - β) · S  (mixture distribution)
-
-    Special cases:
-        β = 0  →  forward KL(S || T)   (mean-seeking)
-        β = 1  →  reverse KL(T || S)   (mode-seeking)
-        β = 0.5 →  symmetric JSD
+    JSD_β(S || T) = β·KL(T||M) + (1-β)·KL(S||M) with M = β·T + (1-β)·S;
+    β=0 forward KL, β=1 reverse KL, β=0.5 symmetric JSD.
 
     Args:
         beta: Weight for teacher in the JSD mixture (default: 0.5).
         temperature: Softmax temperature applied to logits before divergence (default: 1.0).
         ignore_index: Token index to ignore in the loss mask (default: -100).
         chunk_size: Number of valid tokens processed per chunk to reduce peak memory (default: 512).
-        sft_alpha: Weight of an auxiliary supervised cross-entropy term added on dataset-sourced
-            rounds (default: 0.0, i.e. pure distillation). The caller enables it per round via the
-            ``apply_sft_loss`` argument to :meth:`__call__`, so a run can mix on-policy student
-            generations (distillation only) with labelled dataset rows (distillation + SFT).
+        sft_alpha: Weight of an auxiliary SFT cross-entropy term on dataset-sourced rounds
+            (default: 0.0, pure distillation); enabled per round via ``apply_sft_loss`` in
+            :meth:`__call__`.
     """
 
     require_logits = True
@@ -352,8 +335,7 @@ class GKDLoss(Loss):
             # Keep the empty partition connected to the graph so its backward is a no-op, not an error.
             return student_logits.sum()
 
-        # Chunked accumulation with per-chunk backward (see _ChunkedJSDFunc): a plain loop here
-        # would retain every chunk's [chunk, V] intermediates in the autograd graph until backward,
-        # which OOMs on long on-policy rounds (full vocab x thousands of response tokens).
+        # Per-chunk backward (see _ChunkedJSDFunc): a plain loop would retain every chunk's
+        # [chunk, V] intermediates until backward and OOM on long on-policy rounds.
         func = _get_chunked_jsd_func()
         return func.apply(student_logits, teacher_logits, chunk_size, beta, num_valid)

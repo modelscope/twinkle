@@ -1,12 +1,8 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Receiver-side HCCL delta transport (runs inside each vLLM worker process).
+"""Receiver-side HCCL delta transport; import-safe without ``torch_npu`` / ``vllm_ascend``.
 
-Import-safe without ``torch_npu`` / ``vllm_ascend``: the communicator class is imported lazily by
-``stateless_init_process_group`` and device modules are looked up by name at call time.
-
-The SUB socket MUST be connected before the communicator is built: the trainer builds its
-communicator lazily at its first publish, which only completes once every worker joined, and a
-zmq PUB drops messages sent before a subscriber connected.
+The SUB socket MUST be connected before the communicator is built: zmq PUB drops messages sent
+before a subscriber connected.
 """
 from __future__ import annotations
 
@@ -26,9 +22,8 @@ def build_delta_hccl_communicator(dist_ip: str, dist_port: int, group_rank: int,
                                   hccl_env: dict[str, str] | None = None):
     """Join the trainer's HCCL broadcast group at ``group_rank``.
 
-    ``hccl_env`` is trainer rank 0's HCCL socket env. It overrides this process's values: the trainer may
-    have derived them from its FSDP ``MASTER_PORT``, and ranks with different port layouts time out in
-    the communicator's first collective.
+    ``hccl_env`` (trainer rank 0's HCCL socket env) overrides this process's values; mismatched
+    port layouts time out in the communicator's first collective.
     """
     if hccl_env:
         os.environ.update(hccl_env)

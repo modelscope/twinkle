@@ -1,12 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Attached-head checkpoints: the bound tenant's head weights ride task_head.safetensors.
-
-The LoRA base writes through the peft path and never sees the head, so a checkpoint
-without the head file silently loses everything the head learned. These tests pin the
-full roundtrip: save writes the slot-independent ``task_head.`` keys, a re-bound tenant
-(or a cold worker) restores them in place, legacy checkpoints without the file stay
-loadable, and a head file that lands on a slot-less host fails loudly.
-"""
 import copy
 from types import SimpleNamespace
 
@@ -193,12 +185,8 @@ def _head_state(saved):
 
 
 def test_megatron_optimizer_context_keeps_the_bound_head(tmp_path):
-    """The tenant name reaches the head pattern; the physical slot name must not.
-
-    Regression: optimizer_context used to receive the PHYSICAL LoRA slot name (the value
-    multi_adapter.adapter() yields). The LoRA pattern wanted exactly that, but the head
-    pattern keys on the tenant -- so the head silently missed every optimizer build and
-    trained gradients that never updated."""
+    """The tenant name reaches the head pattern; the physical LoRA slot name must not,
+    or the head misses every optimizer build."""
     import torch.nn as nn
     from twinkle.model.megatron.multi_lora_megatron import MultiLoraMegatronModel
     from twinkle.model.multi_lora import MultiLoraTaskHeadSlots
@@ -241,12 +229,49 @@ def test_megatron_optimizer_context_keeps_the_bound_head(tmp_path):
                          'model.0.task_head_slot_0.seq_cls.classifier.bias'}, sorted(seen)
 
 
-def test_single_model_attached_head_trains(tmp_path, monkeypatch):
-    """The single-model (non-multi-LoRA) attached head must reach the optimizer too.
+def test_megatron_stashed_gradients_survive_another_tenants_request():
+    """Between requests a tenant's gradients sit in its own stash: the shared mcore grad
+    buffer is zeroed and all-reduced as a whole, so another tenant's request must not wipe
+    them, and a second backward must resume from the accumulated ones."""
+    import torch.nn as nn
+    from twinkle.model.megatron.multi_lora_megatron import MultiLoraMegatronModel
 
-    Regression: heads ride the task_heads dict on the unwrapped model; dict-held modules
-    never appear in named_parameters and the LoRA pattern misses them, so the head
-    computed gradients the optimizer never updated."""
+    def slot_param():
+        parameter = nn.Parameter(torch.zeros(2, 2))
+        parameter.main_grad = torch.zeros(2, 2)  # a view of the shared buffer, as mcore DDP sets it
+        return parameter
+
+    mine, mine_b, theirs = slot_param(), slot_param(), slot_param()
+    module = SimpleNamespace(named_parameters=lambda prefix='', recurse=True, **kw: iter([
+        ('model.0.lora_A.lora_0.weight', mine),
+        ('model.0.lora_B.lora_0.weight', mine_b),
+        ('model.0.lora_A.lora_1.weight', theirs),
+    ]))
+    wrapper = SimpleNamespace(
+        model=[module],
+        task_head_slots=None,
+        _tenant_grads={},
+        multi_adapter=SimpleNamespace(find_lora_by_tenant=lambda tenant: SimpleNamespace(adapter_name='lora_0')),
+    )
+    # The real optimizer view: the tenant is lora_0 only, so the stash must leave lora_1 alone.
+    wrapper.optimizer_context = lambda tenant: MultiLoraMegatronModel.optimizer_context(wrapper, tenant)
+
+    with MultiLoraMegatronModel._stashed_gradients(wrapper, 'tenant_a'):
+        mine.main_grad.add_(1)
+        theirs.main_grad.add_(5)
+    assert mine.main_grad.count_nonzero() == 0  # parked, so no other tenant's request touches it
+    assert theirs.main_grad[0, 0] == 5  # not this tenant's to park or zero
+    with MultiLoraMegatronModel._stashed_gradients(wrapper, 'tenant_a'):
+        assert mine.main_grad[0, 0] == 1  # restored
+        mine.main_grad.add_(1)
+    assert mine.main_grad.count_nonzero() == 0
+    with MultiLoraMegatronModel._stashed_gradients(wrapper, 'tenant_a'):
+        assert mine.main_grad[0, 0] == 2
+
+
+def test_single_model_attached_head_trains(tmp_path, monkeypatch):
+    """The single-model attached head must reach the optimizer: dict-held modules never
+    appear in named_parameters, so the LoRA pattern misses them."""
     from peft import LoraConfig
     from transformers import AutoTokenizer
     from tests.server.integration.cs_tasks.task_models import encoded_batch, prepare_models, \
@@ -282,9 +307,8 @@ def test_single_model_attached_head_trains(tmp_path, monkeypatch):
 
 
 def _megatron_head_wrapper(chunk):
-    """A minimal MegatronModel-shaped object carrying one chunk, with the head-checkpoint
-    lifecycle methods bound from the real class (SimpleNamespace cannot take a __class__
-    swap; unbound methods bind to any object)."""
+    """One-chunk MegatronModel-shaped object with the real head-checkpoint methods bound
+    (SimpleNamespace cannot take a __class__ swap; unbound methods bind to any object)."""
     from twinkle.model.megatron.megatron import MegatronModel
     wrapper = SimpleNamespace(
         model=[chunk],
@@ -298,21 +322,16 @@ def _megatron_head_wrapper(chunk):
 
 
 def test_head_checkpoint_writer_is_the_last_pp_stage(tmp_path, monkeypatch):
-    """PP>1: rank 0 sits on the FIRST stage and holds no head, so the old global rank-0
-    writer test never fired -- every save silently dropped task_head.safetensors.
-
-    The writer must instead be the head-owning stage's DP-replicate-0 / TP-replicate-0
-    member; and a rank with no head because of the PP layout (not a deployment
-    mismatch) must restore without raising."""
+    """The head writer is the head-owning (last PP) stage's DP-0/TP-0 member, not global
+    rank 0; a rank with no head due to the PP layout must restore without raising."""
     import torch.nn as nn
     import torch.distributed as dist
     from safetensors.torch import load_file
 
     monkeypatch.setattr(dist, 'is_initialized', lambda: True)
 
-    # The writer matrix: only the last stage's DP-0/TP-0 member writes. The DP test must
-    # use the dp-WITH-cp group -- each CP rank heads its own plain DP group, so a plain
-    # dp-rank test would pass on every CP rank and race cp_size writers on one file.
+    # Only the last stage's DP-0/TP-0 member writes; the DP test must use the dp-WITH-cp
+    # group, or every CP rank would pass a plain dp-rank test and race writers on one file.
     for last, tp, dp_cp, expected in [(True, 0, 0, True), (True, 1, 0, False),
                                       (True, 0, 1, False), (False, 0, 0, False)]:
         monkeypatch.setattr('megatron.core.parallel_state.is_pipeline_last_stage', lambda: last)
@@ -344,9 +363,8 @@ def test_head_checkpoint_writer_is_the_last_pp_stage(tmp_path, monkeypatch):
     for key, tensor in state.items():
         torch.testing.assert_close(tensor, saved_weights[key[len('task_head.'):]], rtol=0, atol=0)
 
-    # Restore: the first-stage rank has no head BY LAYOUT and must not raise; the
-    # last-stage rank restores in place. A no-head rank OUTSIDE the layout (single
-    # process, no PP split) still fails loudly -- that part is pinned below.
+    # A first-stage rank has no head BY LAYOUT and must not raise; a no-head rank outside
+    # the layout (single process, no PP split) still fails loudly.
     monkeypatch.setattr('megatron.core.parallel_state.is_pipeline_last_stage', lambda: False)
     first_stage = _megatron_head_wrapper(SimpleNamespace())
     first_stage._load_task_head_checkpoint(str(checkpoint_dir), 'a')  # no raise
@@ -365,10 +383,8 @@ def test_head_checkpoint_writer_is_the_last_pp_stage(tmp_path, monkeypatch):
 
 
 def test_deployment_default_labels_do_not_leak_to_other_head_tasks(tmp_path, monkeypatch):
-    """A seq_cls deployment (default num_labels=3) serving a reranker tenant: it reads
-    exactly ONE output row. With the default inherited, the reranker would train a 3-way
-    readout whose pointwise loss reads the wrong logits. (The host has two slots, so the
-    reranker and one seq_cls tenant are all it can hold.)"""
+    """A reranker tenant reads exactly ONE output row; the seq_cls deployment's default
+    num_labels must not leak into it, or the pointwise loss reads the wrong logits."""
     build, _, _, _, _ = _build(tmp_path, monkeypatch, 'seq_cls')
     model = build()  # task='seq_cls', num_labels=3
     from peft import LoraConfig
@@ -393,9 +409,8 @@ def test_deployment_default_labels_do_not_leak_to_other_head_tasks(tmp_path, mon
 
 
 def test_slotless_subclass_keeps_the_head_lifecycle_quiet():
-    """ms-swift's sentence-transformer host overrides __init__ without super(): no slot
-    pool, only the class-level defaults. Removing a tenant and the head state hooks must
-    not touch the pool (AttributeError before the class defaults existed)."""
+    """ms-swift's sentence-transformer host overrides __init__ without super(): tenant
+    removal and the head state hooks must not touch the absent slot pool."""
     from twinkle.model.transformers.multi_lora_transformers import MultiLoraTransformersModel
 
     assert MultiLoraTransformersModel.task_head_slots is None

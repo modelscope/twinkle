@@ -22,9 +22,8 @@ class CrossEntropyLoss(Loss):
         self.dft = dft
         self.probability_weight = probability_weight
         self.label_smoothing = label_smoothing
-        # Smoothing blends in the uniform-target term, which needs the full-vocab distribution:
-        # keep the logits and skip the pre-gathered logps path (pre-gathering's memory saving
-        # holds only for losses that consume gathered logps alone).
+        # Smoothing needs the full-vocab distribution: keep the logits and skip the
+        # pre-gathered logps path.
         if label_smoothing:
             self.require_logits = True
             self.require_logps = False
@@ -60,9 +59,8 @@ class CrossEntropyLoss(Loss):
             log_softmax = F.log_softmax(logits, dim=-1)
             logps = log_softmax.gather(-1, labels.clamp(min=0).unsqueeze(-1)).squeeze(-1)
             if self.label_smoothing:
-                # Uniform-target term -(1/V)*sum_c log p_c, blended with the NLL exactly as
-                # F.cross_entropy(label_smoothing=eps) does. It needs the full vocab distribution, so
-                # it is only derivable on this branch (a caller that pre-gathers logps cannot smooth).
+                # Uniform-target term -(1/V)*sum_c log p_c, blended as F.cross_entropy does;
+                # it needs the full vocab distribution, so only this branch can derive it.
                 smooth = -log_softmax.mean(dim=-1).reshape(original_shape)
             labels = labels.reshape(original_shape)
             logps = logps.reshape(original_shape)
@@ -75,9 +73,8 @@ class CrossEntropyLoss(Loss):
         if smooth is not None:
             per_token = (1 - self.label_smoothing) * per_token + self.label_smoothing * smooth
         if self.dft:
-            # DFT: weight each token's loss by its own probability p = exp(logp), i.e. -p*log(p).
-            # The weight is a constant for the gradient: detaching it keeps -log(p) as the only
-            # differentiated factor, the same convention as ChunkedCrossEntropyLoss.
+            # DFT: weight each token's loss by p = exp(logp), i.e. -p*log(p); the weight is
+            # detached so -log(p) stays the only differentiated factor.
             per_token = per_token * logps.exp().detach()
         if self.probability_weight == 'p_one_minus_p':
             probability = logps.detach().exp()

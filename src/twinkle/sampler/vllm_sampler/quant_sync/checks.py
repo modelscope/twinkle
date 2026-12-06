@@ -1,30 +1,11 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Pre-flight guards for quantization-aware weight synchronization.
-
-The refit itself refuses to guess, but by the time it runs the run has already
-paid for the model build. These checks run at cluster assembly, where the HF
-config, the tuner and the rollout config are all in hand, and reject the two
-combinations the sync provably cannot serve:
-
-* ``sleep_level=2`` on a DeepSeek-V4 whose routed experts are MXFP4. A level-2
-  sleep discards the engine parameters (vLLM saves only named_buffers across
-  it); the experts would come back as uninitialized memory and the rollout
-  would emit garbage from the first token.
-* A LoRA adapter attached to the routed experts. A merged delta is ~1e-4
-  relative while the E2M1 grid step is ~40% of the mean weight magnitude, so
-  re-packing replaces the update with quantization noise and the rollout
-  silently stays on the unmodified experts.
-
-Both are decided from the checkpoint config before any GPU work: the guard is
-about the architecture and the adapter targets, not about what a particular
-engine happened to build.
-"""
+"""Pre-flight guards, decided from the checkpoint config before any GPU work: refuse sleep_level=2
+with MXFP4 routed experts (a level-2 sleep discards engine parameters) and LoRA on the routed experts
+of a quantized engine (the merged delta is far below the E2M1 grid step and becomes quantization noise)."""
 from typing import Any, Optional
 
-#: DeepSeek-V4 target names that only exist on the MLP / routed-expert stack.
-#: The attention projections (`linear_q_down_proj`, `linear_q_up_proj`,
-#: `linear_kv_proj`, `linear_proj`) are deliberately absent: an attention-only
-#: adapter is the supported LoRA shape on this model.
+#: DeepSeek-V4 target names on the MLP / routed-expert stack only; attention projections are
+#: deliberately absent -- an attention-only adapter is the supported LoRA shape on this model.
 _EXPERT_TARGET_NAMES = frozenset({'all-linear', 'linear_fc1', 'linear_fc2'})
 
 
@@ -46,12 +27,8 @@ def _quant_method(hf_config: Any) -> Optional[str]:
 
 
 def _targets_routed_experts(target_modules: Any) -> bool:
-    """Whether the adapter's target set covers linears that live on routed experts.
-
-    ``all-linear`` is the default and adapts everything, including the experts.
-    ``linear_fc1`` / ``linear_fc2`` are Megatron's expert MLP names; the
-    attention projections have distinct names on this architecture.
-    """
+    """Whether the adapter's target set covers routed-expert linears; ``all-linear`` (and None,
+    the default) adapts everything including the experts."""
     if target_modules is None:
         return True
     if isinstance(target_modules, str):
@@ -65,11 +42,8 @@ def check_quantized_weight_sync(hf_config: Any,
                                 rollout_config: Any) -> None:
     """Refuse the engine/training combinations the quantized refit cannot serve.
 
-    No-op unless the rollout backend is vLLM and the policy is DeepSeek-V4, so
-    it is safe to call unconditionally from cluster assembly. ``hf_config`` is
-    the checkpoint's HF config (the staged template already carries it);
-    ``model_type`` falls back to the same object when the caller has no explicit
-    value.
+    No-op unless the rollout backend is vLLM and the policy is DeepSeek-V4, so it is safe to call
+    unconditionally. ``model_type`` falls back to ``hf_config`` when not given explicitly.
     """
     backend = getattr(rollout_config, 'rollout_sampler', 'vllm')
     if backend != 'vllm':

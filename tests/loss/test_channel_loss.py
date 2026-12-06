@@ -108,8 +108,7 @@ def test_loss_metric_aggregates_channels_and_resets():
 
     result = metric.calculate()
 
-    # The headline loss is formatted with 5 decimals while per-channel losses use 4; the
-    # two precisions are intentional (finer resolution on the most-watched number).
+    # Headline loss uses 5 decimals, per-channel losses 4; the difference is intentional.
     assert result['loss'] == '2.00000'
     assert result['loss_math'] == '1.6667'
     assert result['loss_code'] == '4.0000'
@@ -155,9 +154,8 @@ def test_transformers_forward_keeps_loss_metadata_out_of_model_call():
     model._gdn_padding_free_enabled = False
     model.sp_strategy = None
     model.hf_config = None
-    # forward() now enters _compute_precision_autocast(), which reads self.mixed_precision
-    # (set in __init__, bypassed here by object.__new__). 'no' -> nullcontext, so this
-    # metadata-isolation test exercises the plain forward path.
+    # __init__ is bypassed by object.__new__; set mixed_precision='no' so the autocast
+    # in forward() uses nullcontext on the plain forward path.
     model.mixed_precision = 'no'
     status = SimpleNamespace(inputs=None, outputs=None, forward_kwargs=None, loss_value=0)
     group = SimpleNamespace(

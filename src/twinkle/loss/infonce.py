@@ -1,14 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Embedding / contrastive losses for Twinkle.
-
-Inputs convention:
-    inputs['labels']: pair / multi-negative grouping labels (see each class docstring).
-    outputs['embeddings']: sentence embeddings produced by the model
-        (shape ``[B, D]``). Falls back to ``outputs['logits']`` for
-        backward-compatibility with the legacy hook-side pooling layout.
-
-All classes return :class:`LossOutput` with ``num_tokens=0`` (no per-token
-normalization, matching the convention used by ``DPOLoss``/``GRPOLoss``).
+"""Embedding / contrastive losses; all classes return :class:`LossOutput` with ``num_tokens=0`` (no per-token normalization).
 """
 import numpy as np
 import torch
@@ -106,13 +97,9 @@ def _parse_multi_negative_sentences(sentences: torch.Tensor,
 class EmbeddingLoss(Loss):
     """Base for sentence-embedding losses, adding optional Matryoshka (MRL) aggregation.
 
-    Matryoshka Representation Learning trains several nested prefixes of the embedding at
-    once, so a single checkpoint can be truncated to a smaller dimension at serving time.
-    The loss is evaluated per prefix and combined as a weighted sum.
-
-    Subclasses keep their own ``__call__`` and opt in by routing their computation through
-    :meth:`_mrl_reduce`; nothing happens implicitly. Set ``supports_mrl = False`` on a
-    subclass whose objective has no meaningful per-prefix interpretation.
+    Subclasses opt in by routing their computation through :meth:`_mrl_reduce`; nothing happens
+    implicitly. Set ``supports_mrl = False`` on a subclass whose objective has no meaningful
+    per-prefix interpretation.
 
     Args:
         mrl_dims: ``{dim: weight}``. Falsy disables MRL, leaving the plain single-pass path.
@@ -134,15 +121,12 @@ class EmbeddingLoss(Loss):
     def _mrl_reduce(self, sentences: torch.Tensor, compute: Callable[[torch.Tensor], torch.Tensor]) -> torch.Tensor:
         """Weighted sum of ``compute(sentences)`` over each Matryoshka prefix.
 
-        Each prefix is re-normalized after truncation: a slice of a unit vector is not itself
-        unit-norm, and re-normalizing recovers exactly the ``normalize(h[..., :dim])`` that
-        pooling would have produced at that width. Without MRL configured, ``compute`` is
-        called once on ``sentences`` untouched, so the plain path is bit-for-bit unchanged.
+        Each prefix is re-normalized after truncation. Without MRL configured, ``compute`` is
+        called once on ``sentences`` untouched.
 
         Call this **after** any collective (e.g. the cross-DP gather in :class:`InfonceLoss`):
         ``compute`` runs once per dim, so a collective folded inside would be issued
-        ``len(mrl_dims)`` times, and ranks skipping a too-large dim would issue a different
-        count and desync.
+        ``len(mrl_dims)`` times and desync ranks.
 
         Args:
             sentences: ``[B, D]`` embeddings, already gathered if the loss gathers.
@@ -166,12 +150,10 @@ class EmbeddingLoss(Loss):
 class InfonceLoss(EmbeddingLoss):
     """InfoNCE contrastive loss with optional cross-DP gathering.
 
-    Each sample is laid out as ``anchor(1) + positive(1) + negatives(n)``;
-    ``inputs['labels']`` is a 1-D mask where ``1`` marks the start of every
-    such group. Setting ``use_batch=True`` enables in-batch negatives and,
-    when distributed is initialized, gathers embeddings from all DP ranks
-    (only the local shard keeps gradients).
-    The negative pool covers the current micro-batch and its DP peers, not other
+    Each sample is laid out as ``anchor(1) + positive(1) + negatives(n)``; ``inputs['labels']``
+    is a 1-D mask where ``1`` marks the start of every group. ``use_batch=True`` enables
+    in-batch negatives and gathers embeddings from all DP ranks (only the local shard keeps
+    gradients); the negative pool covers the current micro-batch and its DP peers, not other
     micro-batches in the gradient-accumulation window.
 
     Args:
@@ -394,12 +376,9 @@ class InfonceLoss(EmbeddingLoss):
 class CosineSimilarityLoss(EmbeddingLoss):
     """Regress the cosine similarity of a sentence pair onto a continuous label.
 
-    Embeddings arrive interleaved as ``[s1_0, s2_0, s1_1, s2_1, ...]``, so
-    ``inputs['labels']`` holds ONE score per pair (i.e. ``B/2`` entries, not ``B``).
-
-    MRL is rejected: the target is an absolute similarity value, and truncated prefixes do
-    not preserve it, so summing the per-prefix regression errors optimizes toward a target
-    that no single prefix actually has.
+    Embeddings arrive interleaved as ``[s1_0, s2_0, s1_1, s2_1, ...]``, so ``inputs['labels']``
+    holds ONE score per pair (``B/2`` entries, not ``B``). MRL is rejected: truncated prefixes
+    do not preserve an absolute similarity target.
     """
 
     require_logits = True
@@ -454,12 +433,8 @@ class ContrastiveLoss(EmbeddingLoss):
 class OnlineContrastiveLoss(EmbeddingLoss):
     """Contrastive loss restricted to the HARD pairs within the batch.
 
-    Only positives that are farther apart than the closest negative -- and negatives that are
-    closer than the farthest positive -- contribute. Easy pairs are already ranked correctly, so
-    dropping them concentrates the gradient on the decision boundary. The single-element
-    fallbacks (``negs.mean()`` / ``poss.mean()``) mirror legacy: with fewer than two pairs on a
-    side there is no counterpart to compare against.
-    Hard-pair selection is performed independently within each micro-batch.
+    Only positives farther apart than the closest negative -- and negatives closer than the
+    farthest positive -- contribute; hard-pair selection is independent within each micro-batch.
 
     Args:
         margin: Hinge for the selected negative pairs.

@@ -1,13 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""F17 rows 04-S-1 (LazyCollect.split) and 04-S-2 (RayHelper.reown), on a local Ray instance.
-
-Kills: 04-S-1 -- per-slice __getitem__ collected the whole value once per slice. Reverse: make
-split return per-part full collects and the slice-value assertions still hold, but the single
-projection contract (one remote task) is what the refs structure asserts.
-Kills: 04-S-2 -- a borrowed ref kept the producing actor as owner; its exit erased the object.
-Reverse: return the input refs unchanged and the post-owner-death fetch goes red.
-Oracle: hand-placed values [10, 20, 30, 40]; slices looked up by hand.
-"""
 import pytest
 
 # Starts a real local Ray cluster: the daily tier, not the PR tier.

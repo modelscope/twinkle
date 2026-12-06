@@ -1,13 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""H02b T32: a seeded generate snapshots/restores EVERY device's RNG, not just the current one.
-
-``torch.manual_seed`` is process-global and reseeds every visible device; restoring only the
-current device leaves the OTHER devices reseeded -- silently broken reproducibility for every
-later consumer. Both changed call sites (``_generate_batch`` and ``generate_stream``) are driven
-through the real engine with a tiny recording model; the CUDA RNG API is a recording boundary
-(no card is touched: ``is_available`` is faked True and every rng entry is a recorder, so even a
-reverted implementation cannot reach real CUDA).
-"""
+"""A seeded generate snapshots/restores every device's RNG, not just the current one (CUDA is faked)."""
 from __future__ import annotations
 
 import asyncio

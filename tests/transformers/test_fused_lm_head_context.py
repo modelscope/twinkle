@@ -1,18 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""The lm_head GEMM skip is keyed on the active loss, not on a task name (device-free: CPU).
-
-``_fused_lm_head_context`` decides per forward whether ``TransformersFusedCEPatch`` runs. PLAN:
-
-| case                                                 | input                                   | expected                                   | failure it kills                                                       |
-|------------------------------------------------------|-----------------------------------------|--------------------------------------------|------------------------------------------------------------------------|
-| fused loss, labels, nobody else reads logits         | ``fused_lm_head=True``, labels, False   | patched inside, restored after             | forward never patches: Liger loss silently degrades to materialised CE  |
-| fused loss but the caller asked for logits           | ``fused_lm_head=True``, labels, True    | not patched, no ``lm_head`` in outputs     | caller receives hidden states under the name ``logits``                |
-| plain loss (the default ``Loss`` flag)               | no ``fused_lm_head``, labels, False     | not patched                                | a plain CE loss reads hidden states as logits: garbage loss / crash     |
-| fused loss without labels                            | ``fused_lm_head=True``, labels None     | not patched                                | fused kernel called without targets                                     |
-
-Reverse verification: drop the flag gate -> row 3 red; drop ``wants_logits`` -> row 2 red; drop the
-labels gate -> row 4 red; return ``nullcontext`` unconditionally -> row 1 red.
-"""
+"""The lm_head GEMM skip patches only when the active loss has ``fused_lm_head``,
+labels are present, and the caller does not read logits."""
 from types import SimpleNamespace
 
 import torch

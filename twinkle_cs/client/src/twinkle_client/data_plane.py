@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Client for the server-side TransferQueue DataRef service."""
 from __future__ import annotations
 
 import asyncio

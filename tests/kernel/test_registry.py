@@ -1,8 +1,5 @@
-"""tests/kernel/test_registry.py -- registry/KernelChoice/installer behavior matrix.
-
-Everything runs on CPU: fake ops / fake backends verify selection, fallback, log
-levels and installer priority; no real NPU needed (VeOmni B2).
-"""
+# Copyright (c) ModelScope Contributors. All rights reserved.
+"""Registry/KernelChoice/installer behavior matrix; CPU-only, no real NPU needed."""
 import logging
 import sys
 import types
@@ -196,7 +193,7 @@ def test_all_backends_fail_keeps_original_and_warns(fake_ops, twinkle_log):
     assert any('no available backend' in r.getMessage() and r.levelno >= logging.WARNING for r in twinkle_log)
 
 
-# ── 7. default config path log levels (P1: fallbacks/failures all DEBUG) ───
+# ── 7. default config path log levels (fallbacks/failures all DEBUG) ───────
 
 
 def test_default_config_path_logs_debug_only(fake_ops, monkeypatch, twinkle_log):
@@ -317,9 +314,8 @@ def test_dotted_target_dispatch(fake_ops, twinkle_log):
 
 
 def test_dotted_function_target_with_class_impl_replaces_owner_class(fake_ops):
-    """Module-class impl on a ``...Experts.forward``-style target -> owner class
-    replacement, NOT setattr (moe_experts liger regression: LigerExperts must
-    not end up assigned to ``Experts.forward``)."""
+    """Module-class impl on a ``...Experts.forward``-style target replaces the owner class;
+    it must NOT be assigned to ``forward`` via setattr."""
     mod_name = 'tests.kernel._tmp_class_impl'
     mod = types.ModuleType(mod_name)
 

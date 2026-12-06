@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 import base64
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread

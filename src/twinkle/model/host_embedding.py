@@ -1,5 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Frozen host-resident embeddings excluded from accelerator placement and sharding."""
+
 from torch import nn
 
 

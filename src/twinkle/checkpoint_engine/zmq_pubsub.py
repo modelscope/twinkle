@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""zmq PUB/SUB helpers for the manifest channel, shared by the NCCL and HCCL engines."""
 
 from __future__ import annotations
 

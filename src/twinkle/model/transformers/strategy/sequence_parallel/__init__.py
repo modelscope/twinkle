@@ -16,9 +16,10 @@ from transformers import PreTrainedTokenizer
 from twinkle.patch import apply_patch
 from twinkle.patch.transformers_qwen3_vl_deepstack import Qwen3VLDeepstackSPPatch
 from twinkle.utils import DeviceMesh, get_logger
-from twinkle.utils.transformers_utils import get_llm_model, is_flash_attention_implementation
+from twinkle.utils.transformers_utils import (get_llm_model, is_flash_attention_implementation, is_gated_delta_net,
+                                              iter_gated_delta_net_classes)
 from twinkle.utils.utils import call_with_supported_kwargs, has_signature_parameter
-from .linear_attention_sp import Qwen3_5GatedDeltaNetUlyssesPatch, _iter_qwen35_gated_delta_net_classes
+from .linear_attention_sp import Qwen3_5GatedDeltaNetUlyssesPatch
 from .utils import (
     DistributedAttention,
     GatherLoss,
@@ -80,10 +81,8 @@ def _attention_context(module):
 def _call_flash_attention(origin, *args, **kwargs):
     position_ids = kwargs.get("position_ids")
     if torch.is_tensor(position_ids):
-        # These are boundary metadata, not the positions used for RoPE. HF may
-        # infer sequence starts from position_ids.min(); SP's -1 padding would
-        # then hide every real sequence. Continue the preceding positions over
-        # padding while retaining all real positions and packed restarts.
+        # Boundary metadata, not RoPE positions: HF may infer sequence starts from position_ids.min(),
+        # so continue preceding positions over SP's -1 padding, retaining real positions and restarts.
         indices = torch.arange(position_ids.shape[-1], device=position_ids.device)
         last_valid = torch.where(position_ids != -1, indices, 0).cummax(dim=-1).values
         continued = position_ids.gather(-1, last_valid).clamp_min(0) + indices - last_valid
@@ -119,9 +118,8 @@ def _call_create_causal_mask(
     )
 
 
-# `attn_implementation` values that follow the FlashAttention contract (transposed q/k/v, optional
-# 2D padding mask, `cu_seq_lens_*` for packed batches). They share transformers' single
-# `flash_attention_forward` entry point and differ only in the leaf kernel, so SP treats them alike.
+# `attn_implementation` values following the FlashAttention contract (transposed q/k/v, optional 2D
+# padding mask, cu_seq_lens_*); they share transformers' flash_attention_forward, so SP treats them alike.
 FLASH_ATTENTION_IMPLS = ("flash_attention_2", "flash_attention_3")
 
 
@@ -204,9 +202,8 @@ class SequenceParallel:
                 cache_position = torch.arange(0, global_length, device=device)
                 kv_length = global_length
             else:
-                # Newer Transformers passes q_length/q_offset instead of cache_position. In SP training,
-                # create_causal_mask may still see the local shard length, so restore the global query length
-                # only for the no-cache prefill path; cache/sliding paths keep their upstream offsets.
+                # Newer Transformers passes q_length/q_offset instead of cache_position; restore the
+                # global query length only for the no-cache prefill path (cache/sliding keep offsets).
                 q_offset = kwargs.get("q_offset", 0)
                 kv_offset = kwargs.get("kv_offset", 0)
                 no_cache_offsets = (not torch.is_tensor(q_offset) and q_offset == 0) and (
@@ -360,9 +357,8 @@ class SequenceParallel:
     def _local_sdpa_attn_impl(self, module, query_states, key_states, value_states, attention_mask, *args, **kwargs):
         from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
-        # Policy: packed (PackingDataset/padding-free) batches require FlashAttention2 varlen/packed semantics.
-        # SDPA does not have a native packed/varlen interface; supporting packed batches would require building a
-        # large block-diagonal causal mask (slow / memory heavy).
+        # Policy: packed (PackingDataset/padding-free) batches require FlashAttention2 varlen semantics;
+        # SDPA has no packed interface (a block-diagonal causal mask would be slow / memory heavy).
         if self.extra_kwargs.get("padding_free", False):
             raise RuntimeError(
                 "SequenceParallel: detected padding_free/packed batch. "
@@ -395,10 +391,8 @@ class SequenceParallel:
     def _prepare_flash_attn(self):
         """Install the global SP-aware attention/mask wrappers (once per process).
 
-        The installed wrappers carry no per-model state; they resolve the owning
-        SequenceParallel context at call time via ``_MODULE_TO_CTX`` (attention
-        functions) or the thread-local ctx stack (mask helpers), so multiple
-        SP-enabled models (and non-SP models) can coexist in one process.
+        The wrappers carry no per-model state; they resolve the owning SequenceParallel context
+        at call time, so SP-enabled and non-SP models can coexist in one process.
         """
         try:
             from transformers import masking_utils
@@ -443,8 +437,7 @@ class SequenceParallel:
 
         if is_flash_attn_available():
             # TODO this works for multi-modal models like qwen2.5-vl
-            # SDPA is not supported here, because we need to copy the code to our project, which will bring
-            # more work for maintaining.
+            # SDPA is not supported: copying its code here would add maintenance burden.
             from transformers import modeling_flash_attention_utils
             from transformers.modeling_flash_attention_utils import _flash_attention_forward
 
@@ -502,12 +495,8 @@ class SequenceParallel:
                 module, query_states, key_states, value_states, attention_mask, *args, **kwargs
             )
 
-        # `flash_attention_2/3` all hold the same `flash_attention_forward` object in transformers; the
-        # concrete kernel is picked at call time from `module.config._attn_implementation`. So the SP
-        # wrapper has to be registered under every FlashAttention name: `AttentionInterface.get_interface`
-        # is an exact-key lookup, so an FA3 config left unwrapped would silently train *without* sequence
-        # parallelism. One `_origin` alias is enough because `local_flash_attn` dispatches through the
-        # module config, not through the key it was reached by.
+        # All FA names share one flash_attention_forward object (kernel picked from module config at
+        # call time), but get_interface is exact-key: register the wrapper under every FA name.
         ALL_ATTENTION_FUNCTIONS["flash_attention_2_origin"] = ALL_ATTENTION_FUNCTIONS["flash_attention_2"]
         ALL_ATTENTION_FUNCTIONS["sdpa_origin"] = ALL_ATTENTION_FUNCTIONS["sdpa"]
         for _impl in FLASH_ATTENTION_IMPLS:
@@ -633,11 +622,8 @@ class SequenceParallel:
             cache_position=inputs.get("cache_position"),
         )
         self.extra_kwargs["attention_mask"] = inputs.get("attention_mask")
-        # Only carry the key that is actually present. Writing ``inputs_embeds=None`` back as a
-        # present key made PEFT's causal-LM forward bind it and drop ``input_ids`` on the way to the
-        # base model (the text-only SP path then reached Qwen3_5Model with neither input, raising
-        # "You must specify exactly one of input_ids or inputs_embeds"). A missing key keeps the
-        # text input path exactly as the non-SP forward sees it.
+        # Only carry the key actually present: writing inputs_embeds=None back as a present key makes
+        # PEFT's causal-LM forward drop input_ids; a missing key keeps the non-SP text input path.
         inputs.pop("inputs_embeds", None)
         if embeds is not None:
             inputs["inputs_embeds"] = embeds
@@ -672,7 +658,7 @@ class SequenceParallel:
 
         has_qwen35_linear_attention = self._is_qwen35_model(model)
         if not has_qwen35_linear_attention:
-            gated_delta_net_classes = tuple(_iter_qwen35_gated_delta_net_classes())
+            gated_delta_net_classes = tuple(iter_gated_delta_net_classes())
             if not gated_delta_net_classes:
                 return
             has_qwen35_linear_attention = any(isinstance(module, gated_delta_net_classes) for module in model.modules())
@@ -683,12 +669,13 @@ class SequenceParallel:
                 "SequenceParallel: Qwen3.5 linear attention sequence parallel does not support rp_world_size > 1 "
                 "(derived ring attention)."
             )
+        from twinkle.kernel.ops.fla.npu import installed_fla_ops
         from .linear_attention_sp import _FLA_CAUSAL_CONV1D_FN, _FLA_CHUNK_GATED_DELTA_RULE
 
         if Platform.device_prefix() == "npu":
-            linear_layers = [layer for layer in model.modules() if "GatedDeltaNet" in type(layer).__name__]
+            linear_layers = [layer for layer in model.modules() if is_gated_delta_net(layer)]
             self._packed_linear_supported = bool(linear_layers) and all(
-                getattr(layer, "_twinkle_npu_fla_ops", None) is not None for layer in linear_layers)
+                installed_fla_ops(layer) is not None for layer in linear_layers)
         else:
             self._packed_linear_supported = bool(_FLA_CAUSAL_CONV1D_FN and _FLA_CHUNK_GATED_DELTA_RULE)
         apply_patch(None, Qwen3_5GatedDeltaNetUlyssesPatch, sequence_parallel=self)
@@ -805,9 +792,8 @@ class SequenceParallel:
 
             from twinkle import Platform
 
-            # The model may still sit on CPU (or meta, under rank0-broadcast loading) here: strategy
-            # placement (Accelerator.prepare / FSDP) runs AFTER this init. Judge the kernel by the
-            # TARGET accelerator, not the pre-placement one.
+            # The model may still sit on CPU/meta here (strategy placement runs AFTER this init);
+            # judge the kernel by the TARGET accelerator, not the pre-placement device.
             device = Platform.get_platform().device_prefix()
             available = device in ("cuda", "npu") and (
                 is_flash_attn_2_available() if device == "cuda" else is_flash_attn_available()
@@ -1100,10 +1086,8 @@ class SequenceParallel:
             loss_scale = self.pad(loss_scale, padding_value=0.0, position_ids=real_position_ids)
         if real_position_ids is not None:
             real_position_ids = self.pad(real_position_ids, padding_value=-1, position_ids=real_position_ids)
-        # Build a 2D attention_mask whenever we padded for SP alignment so FlashAttention2 can unpad correctly.
-        # For packed batches (batch_size==1 with multiple position_id resets), relying on position_ids alone is
-        # unsafe if we also appended SP-alignment padding (position_ids=-1), because HF's FA2 varlen path will
-        # include the padded tail in the last segment when attention_mask is None.
+        # Build a 2D attention_mask whenever we padded for SP alignment: with packed batches plus
+        # SP padding, HF's FA2 varlen path would include the padded tail in the last segment.
         if (input_ids is not None or input_embeds is not None) and batch_size > 1:
             # not padding_free, so not ring-attention
             inputs = input_ids if input_ids is not None else input_embeds
@@ -1382,20 +1366,26 @@ class SequenceParallelStrategy:
     def needs_wrapped_optimizer_state(self) -> bool:
         return False
 
-    def save_optimizer_checkpoint(self, model, optimizer, output_path: str, *, param_name_mapping=None):
-        from twinkle.model.state_dict_utils import remap_optimizer_state_names
+    def save_optimizer_checkpoint(self, model, optimizer, output_path: str, *, param_name_mapping=None,
+                                  param_state_transform=None):
+        from twinkle.model.state_dict_utils import remap_optimizer_state_names, transform_optimizer_state_tensors
         from twinkle.utils.platforms import Platform
 
         if Platform.is_master():
             optim_state = optimizer.state_dict()
             remap_optimizer_state_names(optim_state, param_name_mapping or {})
+            if param_state_transform is not None:
+                transform_optimizer_state_tensors(optim_state, param_state_transform)
             torch.save(optim_state, output_path)
 
-    def load_optimizer_checkpoint(self, model, optimizer, input_path: str, *, param_name_mapping=None):
-        from twinkle.model.state_dict_utils import remap_optimizer_state_names
+    def load_optimizer_checkpoint(self, model, optimizer, input_path: str, *, param_name_mapping=None,
+                                  param_state_transform=None):
+        from twinkle.model.state_dict_utils import remap_optimizer_state_names, transform_optimizer_state_tensors
 
         # weights_only=True: optimizer state is tensors + plain containers (verified), so a
         # hostile checkpoint's pickle payload never reaches an unrestricted unpickler.
         optim_state = torch.load(input_path, map_location="cpu", weights_only=True)
         remap_optimizer_state_names(optim_state, param_name_mapping or {})
+        if param_state_transform is not None:
+            transform_optimizer_state_tensors(optim_state, param_state_transform)
         optimizer.load_state_dict(optim_state)

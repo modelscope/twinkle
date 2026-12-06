@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""CPU-only coverage for group admission in Challenger's refill boundary."""
 
 from collections import Counter
 

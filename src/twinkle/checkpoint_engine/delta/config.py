@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Configuration for the delta checkpoint engine."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -24,9 +23,8 @@ class DeltaSyncConfig:
     gather_batch_size: int = 32
     delta_pin_snapshots: bool = True
     free_cache_engine: bool = True
-    #: How the trainer's gathered flushes leave rank 0. 'wire' broadcasts them through the
-    #: NCCL/HCCL engine to the vLLM receiver actors; 'collect' returns them to the manager,
-    #: which forwards them to an SGLang sampler (sglang's own update channel is the transport).
+    #: How gathered flushes leave rank 0: 'wire' broadcasts via NCCL/HCCL to the vLLM receivers;
+    #: 'collect' returns them to the manager, which forwards them to an SGLang sampler.
     transport: Literal['wire', 'collect'] = 'wire'
 
     def __post_init__(self):

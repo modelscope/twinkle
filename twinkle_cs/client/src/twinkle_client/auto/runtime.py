@@ -1,29 +1,10 @@
-# Copyright (c) Twinkle Contributors. All rights reserved.
-"""Training runtime utilities for auto-research integration.
+# Copyright (c) ModelScope Contributors. All rights reserved.
 
-This module provides helpers that training scripts import to:
-1. Write structured metrics to metrics.jsonl
-2. Print log messages to stdout (captured as output.log by launcher)
-3. Manage run lifecycle (start/end)
-4. Register SIGTERM handler for graceful shutdown with checkpoint
+"""Runtime helpers for training scripts: metrics.jsonl, meta.json, stdout logging,
+and SIGTERM graceful shutdown.
 
-In Server Mode, the client is stateless - killing the client process is
-equivalent to "pause" (server retains all optimizer/model state in GPU memory).
-Restarting the script with the same adapter_name seamlessly continues training.
-
-Usage in training scripts:
-    from twinkle_client.auto.runtime import TrainingRuntime
-
-    rt = TrainingRuntime(run_id='my-grpo-run')
-    rt.start(model_id='Qwen/Qwen3.5-4B', config={...})
-    rt.register_graceful_shutdown(model, dataloader)
-
-    for step, batch in enumerate(dataloader):
-        # ... training logic ...
-        rt.log_metrics(step=step, loss=loss, reward=reward, grad_norm=gn, lr=lr)
-        rt.log(f'Completed step {step}, loss={loss:.4f}')
-
-    rt.finish()
+The client is stateless in Server Mode: killing it pauses training (server keeps
+GPU state); relaunching the script with the same adapter_name resumes.
 """
 
 from __future__ import annotations
@@ -45,14 +26,7 @@ DEFAULT_BASE_DIR = Path.home() / '.cache' / 'twinkle'
 
 
 class TrainingRuntime:
-    """Runtime helper for training scripts to integrate with auto-research.
-
-    Manages:
-    - Writing metrics.jsonl (structured step data)
-    - Printing logs to stdout (captured by launcher as output.log)
-    - Run metadata (meta.json)
-    - SIGTERM graceful shutdown with checkpoint saving
-    """
+    """Training-script runtime: metrics.jsonl, meta.json, stdout logs, SIGTERM checkpoint shutdown."""
 
     def __init__(self, run_id: str | None = None, base_dir: Path | str | None = None):
         """Initialize the training runtime.
@@ -95,9 +69,8 @@ class TrainingRuntime:
         """
         self.run_dir.mkdir(parents=True, exist_ok=True)
 
-        # Copy training script into run directory for reproducibility & restart.
-        # If train.py already exists (e.g. from a previous failed run), archive it
-        # as train_v{N}.py before overwriting.
+        # Copy the script into the run dir for restart; archive an existing
+        # train.py as train_v{N}.py before overwriting.
         stored_script: str | None = None
         script_version = 1
         if script_path is not None:
@@ -139,14 +112,9 @@ class TrainingRuntime:
         self.log('Training started')
 
     def log_metrics(self, **kwargs) -> None:
-        """Write a metrics entry to metrics.jsonl.
+        """Write kwargs as one JSON line to metrics.jsonl with an auto timestamp.
 
-        All keyword arguments are written as a single JSON line.
-        A timestamp is automatically added.
-        Values are auto-converted to float where possible; unconvertible values are dropped.
-
-        Example:
-            rt.log_metrics(step=10, loss=0.5, reward=1.2, grad_norm=0.8, lr=1e-5)
+        Values are converted to float where possible; unconvertible values are dropped.
         """
         if not self._metrics_file:
             return
@@ -170,29 +138,15 @@ class TrainingRuntime:
                 self._last_progress_save = now
 
     def log(self, message: str) -> None:
-        """Print a log message to stdout (captured as output.log by launcher).
-
-        Args:
-            message: Human-readable log message.
-        """
+        """Print a log message to stdout (captured as output.log by launcher)."""
         print(f'[twinkle] {message}', flush=True)
 
     def get_resume_info(self) -> dict[str, int]:
-        """Get resume info from a previous run (if any).
-
-        Reads the 'progress' field from meta.json, which is auto-saved
-        during training by log_metrics().
+        """Read the 'progress' field auto-saved to meta.json by log_metrics().
 
         Returns:
-            dict with 'last_step' (int, default 0) and optionally 'total_steps'.
-            Always returns a dict — never None. Fresh start returns {'last_step': 0}.
-
-        Usage:
-            resume = rt.get_resume_info()
-            global_step = resume['last_step']
-            if global_step > 0:
-                dataloader.skip_consumed_samples(global_step * BATCH_SIZE)
-                print(f'[twinkle] Resuming from step {global_step}')
+            dict with 'last_step' (int, default 0) and optionally 'total_steps';
+            never None — fresh start returns {'last_step': 0}.
         """
         meta_path = self.run_dir / 'meta.json'
         if not meta_path.exists():
@@ -248,24 +202,13 @@ class TrainingRuntime:
         dataloader: DataLoader | None = None,
         checkpoint_name: str = 'interrupted',
     ) -> None:
-        """Register SIGTERM handler for graceful shutdown with checkpoint.
-
-        When SIGTERM is received (e.g., from stop command), the handler will:
-        1. Save model checkpoint (LoRA weights + optimizer state)
-        2. Save dataloader position (consumed_train_samples) for exact resume
-        3. Log the checkpoint path
-        4. Mark training as 'stopped' and exit
+        """Register a SIGTERM handler that saves a checkpoint (LoRA weights + optimizer)
+        and the dataloader position for exact resume, then marks the run 'stopped' and exits.
 
         Args:
             model: The MultiLoraTransformersModel instance.
             dataloader: Optional DataLoader with .get_state() support.
             checkpoint_name: Name for the saved checkpoint.
-
-        Usage:
-            rt = TrainingRuntime(run_id='my-run')
-            rt.start(...)
-            rt.register_graceful_shutdown(model, dataloader)
-            # ... training loop ...
         """
 
         def _shutdown_handler(signum, frame):

@@ -1,18 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""OpenEnv adapters: embedded and server mode.
-
-OpenEnv environments can be consumed in two ways:
-
-- **Embedded** (:class:`OpenEnv`): every session is an environment object
-  instantiated in-process, bypassing OpenEnv's FastAPI server. Zero network
-  overhead, no isolation. Give it a ``remote_group`` to spread sessions over
-  several replicas.
-- **Server** (:class:`OpenEnvClient`): every session is one WebSocket session on
-  a running OpenEnv server. The environment runs in a separate process or
-  container, one server hosts many concurrent sessions.
-
-Neither runs scripts (:meth:`Env.run_script` raises): act through the tools.
-"""
+"""OpenEnv adapters: embedded (:class:`OpenEnv`) and server mode (:class:`OpenEnvClient`); neither supports run_script — act through the tools."""
 import importlib
 import importlib.util
 import inspect
@@ -28,9 +15,7 @@ from .base import ENV_MAX_CONCURRENCY, Env, StepResult
 
 logger = get_logger()
 
-# ==========================================================================
 # Utilities
-# ==========================================================================
 
 
 def _import_env_class(path: str):
@@ -98,33 +83,19 @@ def _normalize_result(result) -> Dict[str, Any]:
     }
 
 
-# ==========================================================================
-# OpenEnv: embedded adapter (replaces HTTP server)
-# ==========================================================================
+# OpenEnv: embedded adapter
 
 
 def _is_env_class_name(name: str) -> bool:
-    """Whether a class name names a CONCRETE environment to instantiate.
-
-    The ecosystem mostly uses the full 'Environment' suffix, but the code-action family
-    stops at 'Env' (``PythonCodeActEnv``, ``JuliaCodeActEnv``). The bare suffixes name
-    the base classes themselves, which must never be picked.
-    """
+    """Whether a name names a concrete env class; bare base names (Environment/Env/MCPEnvironment) must never be picked."""
     return name not in ('Environment', 'Env', 'MCPEnvironment') and name.endswith(('Environment', 'Env'))
 
 
 def _tool_from_action(action_cls: type) -> ToolInfo:
-    """Derive the OpenAI tool schema for an OpenEnv Action class.
+    """Derive the OpenAI tool schema from an OpenEnv Action class.
 
-    OpenEnv's ``Environment`` interface has no ``tools()`` contract and no official
-    environment implements one, so the embedded adapter falls back to the Action class:
-    every OpenEnv action is a pydantic model whose fields ARE the tool arguments
-    (``step`` builds the action straight from ``action_cls(**arguments)``), so the schema
-    derived here is exactly the arguments the environment will accept. Fields declared on
-    a base class (OpenEnv's ``Action`` carries a framework-side ``metadata``) are dropped:
-    only what the environment's own class declares is a model-facing parameter. The name
-    comes from the class (``CodeAction`` -> ``code_action``) and the description from its
-    docstring, which OpenEnv authors use to document the fields.
+    Only fields declared on the class itself are tool arguments (inherited base
+    fields are dropped); they are exactly the arguments ``step()`` accepts.
     """
     inherited = set()
     for base in action_cls.mro()[1:]:
@@ -202,15 +173,7 @@ def _discover_openenv_classes(env_name: str):
 
 @remote_class(max_concurrency=ENV_MAX_CONCURRENCY)
 class OpenEnv(Env):
-    """Embedded OpenEnv adapter: every session is one environment object, built in this process.
-
-    Usage::
-
-        env = OpenEnv(env_name='openspiel_env', env_kwargs={'game_name': 'blackjack'}, remote_group='env')
-        result = env.reset(episode_id)
-        result = env.step(episode_id, 'play', {'action': 'hit'})
-        reward = env.close(episode_id)
-    """
+    """Embedded OpenEnv adapter: every session is one environment object, built in this process."""
 
     def __init__(self,
                  env_name=None,
@@ -240,11 +203,8 @@ class OpenEnv(Env):
 
     @remote_function(execute='first', collect='first', lazy_collect=False)
     def tools(self) -> List[ToolInfo]:
-        # Prefer the environment's own advertisement when it has one. OpenEnv's Environment
-        # interface defines no tools() and no official environment implements it, so fall
-        # back to deriving the schema from the Action class (_tool_from_action): its fields
-        # are exactly the arguments step() accepts, which keeps the advertised schema and
-        # the invocation contract from ever drifting apart.
+        # Prefer the environment's own tools(); OpenEnv defines none, so fall back to
+        # the Action-class schema, whose fields are exactly step()'s arguments.
         if self._advertised is None:
             advertised = []
             if callable(getattr(self._env_cls, 'tools', None)):
@@ -283,9 +243,7 @@ class OpenEnv(Env):
             state.close()
 
 
-# ==========================================================================
-# OpenEnvClient: server mode (WebSocket sessions against a running server)
-# ==========================================================================
+# OpenEnvClient: server mode
 
 _DEFAULT_CODE_TOOL: ToolInfo = {
     'type': 'function',
@@ -347,13 +305,7 @@ def _discover_openenv_client_classes(env_name: str):
 
 
 def _format_client_observation(obs) -> str:
-    """Render a server observation as text for the model.
-
-    Understands the two shapes OpenEnv code environments use — flat
-    ``stdout``/``stderr``/``exit_code`` (``coding_env``) and a nested
-    ``result`` block (``repl_env``) — and falls back to the generic
-    formatter for everything else.
-    """
+    """Render a server observation as text: flat stdout/stderr/exit_code or a nested ``result`` block; else the generic formatter."""
     if obs is None:
         return ''
     inner = getattr(obs, 'result', None)
@@ -376,10 +328,7 @@ def _format_client_observation(obs) -> str:
 
 
 class ClientSession:
-    """One episode's session on the OpenEnv server: a synchronous client with its own WebSocket.
-
-    What a registered tool handler receives (``handler(session, arguments)``).
-    """
+    """One episode's session on the OpenEnv server; passed to tool handlers as ``handler(session, arguments)``."""
 
     def __init__(self, client, action_builder: Callable[[Dict[str, Any]], Any]):
         self.client = client
@@ -398,17 +347,8 @@ class ClientSession:
 class OpenEnvClient(Env):
     """Env backed by a running OpenEnv server: every session is one WebSocket session on it.
 
-    Usage::
-
-        env = OpenEnvClient(env_name='coding_env', base_url='http://host:8000')
-        env.reset(episode_id)
-        result = env.step(episode_id, 'run_python', {'code': 'print(1 + 1)'})
-        reward = env.close(episode_id)
-
-    The server must have capacity for every concurrent session
-    (``MAX_CONCURRENT_ENVS``), and its environment class must declare
-    ``SUPPORTS_CONCURRENT_SESSIONS = True``; otherwise extra connections are
-    rejected.
+    The server must have capacity for every concurrent session and its env class
+    must declare ``SUPPORTS_CONCURRENT_SESSIONS = True``, or extra connections are rejected.
     """
 
     def __init__(self,
@@ -475,25 +415,18 @@ class OpenEnvClient(Env):
         self._custom_handlers: Dict[str, Callable[[ClientSession, Dict[str, Any]], str]] = {}
         self._reset_kwargs: Dict[str, Any] = dict(reset_kwargs or {})
 
-    # ------------------------------------------------------------------
     # Tool registration
-    # ------------------------------------------------------------------
 
     @remote_function(dispatch='all', collect='first', lazy_collect=False)
     def register_tool(self, tool_info: ToolInfo, handler: Callable[[ClientSession, Dict[str, Any]], str]) -> None:
         """Register a tool handled locally instead of being sent to the server, on every replica.
 
-        Useful for bookkeeping tools such as ``submit_solution``, which record
-        the model's answer on the session for a check to read later.
-
         Args:
             tool_info: OpenAI-format tool schema exposed to the model.
             handler: ``handler(session, arguments) -> str`` returning the
-                observation, where ``session`` is the episode's :class:`ClientSession`.
-                Shadows a server-backed tool of the same name.
+                observation; shadows a server-backed tool of the same name.
 
-        Replicas added later are built from the constructor arguments only, so a deployment that
-        grows its env replicas declares its tools in a subclass instead.
+        Replicas added later are built from constructor args only; declare tools in a subclass for growing deployments.
         """
         name = tool_info.get('function', {}).get('name')
         if not name:
@@ -502,9 +435,7 @@ class OpenEnvClient(Env):
         self._custom_tools.append(tool_info)
         self._custom_handlers[name] = handler
 
-    # ------------------------------------------------------------------
     # Env interface
-    # ------------------------------------------------------------------
 
     @remote_function(execute='first', collect='first', lazy_collect=False)
     def tools(self) -> List[ToolInfo]:
@@ -515,12 +446,7 @@ class OpenEnvClient(Env):
 
     @remote_function(enable_continous_work=True, sticky_key='episode_id')
     def execute(self, episode_id: str, action) -> Any:
-        """Send an action in the episode's session and return the server's raw ``StepResult``.
-
-        Public so a check can run scoring code in the same session (e.g. append
-        unit tests to a submitted solution) and inspect typed fields such as
-        ``exit_code`` instead of the rendered text.
-        """
+        """Send an action in the episode's session; returns the server's raw ``StepResult`` so checks can inspect typed fields."""
         return self._session(episode_id).state.execute(action)
 
     def _open(self, trajectory) -> Tuple[ClientSession, StepResult]:
@@ -563,9 +489,7 @@ class OpenEnvClient(Env):
     def _close(self, state: ClientSession) -> None:
         state.client.close()
 
-    # ------------------------------------------------------------------
     # Helpers
-    # ------------------------------------------------------------------
 
     def _build_action(self, tool_name: str, arguments: Dict[str, Any]):
         if self._action_mapper is not None:

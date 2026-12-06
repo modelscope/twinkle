@@ -11,13 +11,11 @@ from .galore_projector import GaLoreOptimizerStateMixin, GaLoreProjector
 
 class GaLoreAdafactor(GaLoreOptimizerStateMixin, Optimizer):
     """
-    AdaFactor pytorch implementation can be used as a drop in replacement for Adam original fairseq code:
-    https://github.com/pytorch/fairseq/blob/master/fairseq/optim/adafactor.py
+    AdaFactor pytorch implementation, a drop-in replacement for Adam (fairseq).
 
-    Paper: *Adafactor: Adaptive Learning Rates with Sublinear Memory Cost* https://arxiv.org/abs/1804.04235 Note that
-    this optimizer internally adjusts the learning rate depending on the `scale_parameter`, `relative_step` and
-    `warmup_init` options. To use a manual (external) learning rate schedule you should set `scale_parameter=False` and
-    `relative_step=False`.
+    Paper: *Adafactor: Adaptive Learning Rates with Sublinear Memory Cost* https://arxiv.org/abs/1804.04235
+    The optimizer internally adjusts the learning rate depending on `scale_parameter`, `relative_step`
+    and `warmup_init`; for a manual (external) schedule set `scale_parameter=False`, `relative_step=False`.
 
     A param group carrying the `rank`/`update_proj_gap`/`scale`/`proj_type` keys is projected onto a
     low-rank subspace before the moments are updated, other param groups behave like a plain Adafactor.
@@ -43,18 +41,6 @@ class GaLoreAdafactor(GaLoreOptimizerStateMixin, Optimizer):
             If True, time-dependent learning rate is computed instead of external learning rate
         warmup_init (`bool`, *optional*, defaults to `False`):
             Time-dependent learning rate computation depends on whether warm-up initialization is being used
-
-    This implementation handles low-precision (FP16, bfloat) values, but we have not thoroughly tested.
-
-    Recommended T5 finetuning settings (https://discuss.huggingface.co/t/t5-finetuning-tips/684/3):
-
-        - Training without LR warmup or clip_threshold is not recommended.
-
-           - use scheduled LR warm-up to fixed LR
-           - use clip_threshold=1.0 (https://arxiv.org/abs/1804.04235)
-        - Disable relative updates
-        - Use scale_parameter=False
-        - Additional optimizer operations like gradient clipping should not be used alongside Adafactor
     """
 
     def __init__(

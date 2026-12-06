@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Instance-owned HTTP transport."""
 from __future__ import annotations
 
 import uuid
@@ -75,15 +74,10 @@ def _handle_response(response: requests.Response) -> requests.Response:
 class ClientTransport:
     """The sole request-time owner of URL, identity, headers, and HTTP resources.
 
-    ``post`` recursively converts arbitrary JSON-like values through
-    :func:`to_wire_value`; ``post_model`` serializes a validated Pydantic model
-    directly and excludes ``None`` fields. The two entry points intentionally
-    remain distinct.
-
-    The adapter retries only idempotent GET/DELETE requests. POST is never
-    transparently replayed because control-plane calls such as ``create_session``
-    do not carry a deduplication key; read-only future retrieval handles retries
-    explicitly in the future layer.
+    ``post`` converts values via :func:`to_wire_value`; ``post_model`` serializes a
+    validated Pydantic model and excludes ``None`` fields. Adapter retries only
+    idempotent GET/DELETE; POST is never transparently replayed (control-plane calls
+    carry no deduplication key).
     """
 
     def __init__(

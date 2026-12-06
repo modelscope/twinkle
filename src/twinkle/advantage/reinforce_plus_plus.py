@@ -25,11 +25,8 @@ class ReinforcePlusPlusAdvantage(Advantage):
                       **kwargs) -> 'torch.Tensor':
         """REINFORCE++ advantages: subtract the group mean, then normalize by the ADVANTAGE std.
 
-        The only difference from :class:`GRPOAdvantage` is what the normalizer is computed over:
-        GRPO divides the group-centered advantage by the std of the raw *rewards*, REINFORCE++ by the
-        std of the *advantages* themselves. Mirrors swift rl_core's ``reinforce_plus_plus`` estimator,
-        including that ``scale='gdpo'`` is a no-op here (GDPO is only defined for the plain estimators),
-        so REINFORCE++ + gdpo leaves the centered advantage unscaled.
+        Unlike GRPO (std of raw rewards), the normalizer is the std of the advantages themselves;
+        ``scale='gdpo'`` is a no-op here.
 
         Args:
             rewards: ``[N]`` rewards or a ``[N, n_funcs]`` matrix (summed, weighted by
@@ -45,11 +42,8 @@ class ReinforcePlusPlusAdvantage(Advantage):
             rewards = torch.tensor(rewards, dtype=torch.float32)
 
         rewards = reduce_rewards(rewards, kwargs.get('reward_weights'))
-        # A never-scored row stays NaN through the KL fold (an elementwise subtraction) and is kept
-        # out of the group mean. Imputing 0 instead does two wrong things at once: it shifts every
-        # scored row's advantage in that group, and it leaves the unscored row at -mean, a signal
-        # built entirely from other rows' evidence. NaN - mean is NaN, so the row lands at exactly
-        # zero below -- where grpo/rloo/passk land it too.
+        # A never-scored row stays NaN through the KL fold and out of the group mean; NaN - mean is
+        # NaN, so the row lands at exactly zero below.
         rewards = apply_kl_in_reward(
             rewards,
             kl_in_reward=kwargs.get('kl_in_reward', False),

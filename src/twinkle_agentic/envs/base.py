@@ -18,11 +18,8 @@ logger = get_logger()
 def _record_tool_exec(episode_id: str, n: int) -> None:
     """Count model tool calls actually executed in an episode when ``TWINKLE_ROLLOUT_TRAJ_DUMP`` is set.
 
-    The independent side of the G28 D4 depth oracle: the trajectory records the tool_calls the policy
-    EMITTED (assistant messages); this records what the environment EXECUTED (step / step_batch land
-    here, one count per call). An offline judge joins the two by episode_id and flags a divergence --
-    a redo or a dropped tool call. run_script is the agent/verifier whole-script path, not a model
-    tool_call, so it is deliberately not counted. Write-only and env-gated: a no-op when unset.
+    Records what the environment EXECUTED (step/step_batch), joined by episode_id with the
+    tool_calls the policy emitted. run_script is not a model tool call and is not counted.
     """
     import os
     root = os.environ.get('TWINKLE_ROLLOUT_TRAJ_DUMP')
@@ -33,9 +30,7 @@ def _record_tool_exec(episode_id: str, n: int) -> None:
                  {'episode_id': episode_id, 'executed': int(n)})
 
 
-# What :meth:`Env.run_script` returns when it had to kill the script. 124 is
-# what GNU ``timeout`` uses, so a caller that logs the number is logging
-# something a reader already knows how to interpret.
+# What run_script returns when it had to kill the script; 124 matches GNU ``timeout``.
 TIMEOUT_EXIT_CODE = 124
 
 # Truncation guard for anything that becomes an observation: a command that
@@ -46,10 +41,8 @@ MAX_OBSERVATION_CHARS = 32 * 1024
 #: plus room for the calls that wait for one to free up, and for ``close`` to get through meanwhile.
 ENV_MAX_CONCURRENCY = 96
 
-# The tools every general-purpose environment advertises, sandboxed or local.
-# Shared rather than restated per implementation: a trajectory built against one
-# env has to replay on another, and it only does if the names and the argument
-# spellings are the same object.
+# The tools every general-purpose environment advertises; shared so a trajectory built
+# against one env replays on another with identical names and argument spellings.
 DEFAULT_TOOLS: List[ToolInfo] = [
     {
         'type': 'function',
@@ -148,11 +141,8 @@ class SessionNotFound(KeyError):
 class NoSlot:
     """``reset`` found every session permit taken and was asked not to wait (``wait=0``).
 
-    A value, not an exception: the driver's admission loop treats a full pool as a scheduling
-    delay (retry the member later), not a failure, so it must travel back along the normal
-    ``(rows, RolloutStatus)`` return channel rather than raise. Frozen and field-less so it
-    pickles by value across the Ray boundary and ``isinstance`` identifies it on either side --
-    a module-level singleton compared with ``is`` would not survive the pickle.
+    A value, not an exception: a full pool is a scheduling delay, so it travels back along the
+    normal return channel. Frozen and field-less so it pickles by value across the Ray boundary.
     """
 
 
@@ -162,53 +152,32 @@ class _Session:
     def __init__(self, state: Any):
         self.state = state
         self.reward = 0.0
-        #: Whether any step ever carried a reward. A sandbox used only for its tools never
-        #: scores, and its constant 0.0 sum is "no reward", not a genuine zero -- ``close`` tells
-        #: the two apart so a caller does not fold an absent signal as a real score.
+        #: Whether any step ever carried a reward: ``close`` tells a never-scored session's 0.0
+        #: apart from a genuine zero so an absent signal is not folded as a real score.
         self.rewarded = False
         self.touched = time.monotonic()
-        #: A whole script (agent program / verifier) is executing in this session right now. Such a
-        #: session is alive even when it makes no env calls for a long time, so idle reaping must
-        #: skip it -- ``touched`` only refreshes on env method calls and would otherwise age out a
-        #: running program and reclaim its permit mid-run.
+        #: A whole script is executing in this session; idle reaping must skip it since
+        #: ``touched`` only refreshes on env method calls.
         self.script_inflight = False
 
 
 class Env(ABC):
     """Base class for RL execution environments: one component serving many episodes.
 
-    Every episode is a session keyed by its ``episode_id``::
+    Every episode is a session keyed by ``episode_id`` (reset -> step/run_script -> close);
+    calls route to the replica holding the session, and an unknown episode raises
+    :class:`SessionNotFound`. Tool-call markup is parsed upstream; this class executes
+    already-split ``(tool_name, arguments)`` pairs.
 
-        env = SomeEnv(..., max_sessions=64, remote_group='env')
-        result = env.reset(episode_id)                       # open; waits while all sessions are taken
-        result = env.step(episode_id, tool_name, arguments)
-        code, out = env.run_script(episode_id, source)       # a verifier's script, in the same place
-        reward = env.close(episode_id)                       # the episode's reward; frees the session
-
-    The session methods route by ``episode_id`` (calls of one episode reach the replica holding its
-    session), so a deployment with several replicas looks like one env to its callers. A call for
-    an episode that has no session here raises :class:`SessionNotFound`.
-
-    Tool-call markup is parsed upstream by
-    :meth:`twinkle.template.base.Template.parse_tool_call`. This class only
-    executes already-split ``(tool_name, arguments)`` pairs.
-
-    A subclass implements the session hooks: ``_open(traj) -> (state, StepResult)``,
-    ``_step(state, tool_name, arguments)``, ``_run_script(state, source, interpreter, timeout, cap_memory)``,
-    ``_close(state)`` and ``_workspace(state)``; plus :meth:`tools`.
+    Subclasses implement ``_open``, ``_step``, ``_run_script``, ``_close``, ``_workspace``
+    and :meth:`tools`.
     """
-    # ``close(episode_id)`` is a per-episode BUSINESS call (it returns that episode's
-    # reward and frees one session), NOT instance teardown -- wrapping it with ownership
-    # release would destroy the whole pool on every episode end. Only ``shutdown`` (close
-    # every session) is the destruction entry that releases the owned workers.
+    # ``close(episode_id)`` is a per-episode business call, not teardown; only ``shutdown``
+    # releases the owned workers.
     _lifecycle = ('shutdown',)
 
-    #: What :meth:`snapshot` shows of the workspace: how many files to name, how
-    #: many bytes of each body, how many bytes of bodies in total, and which
-    #: directories not to walk into. Class attributes rather than constructor
-    #: arguments because they are a truncation budget, not a description of the
-    #: environment -- a caller that needs different numbers says so once, in a
-    #: subclass, rather than at every construction site.
+    #: Snapshot truncation budget (files, per-file bytes, total bytes, skipped dirs); class
+    #: attributes so a subclass overrides them once instead of at every construction site.
     snapshot_max_files = 40
     snapshot_per_file = 2000
     snapshot_budget = 20000
@@ -225,14 +194,11 @@ class Env(ABC):
         self._session_slots = threading.Semaphore(self._max_sessions)
         self._sessions: Dict[str, _Session] = {}
         self._sessions_lock = threading.Lock()
-        #: Instance default for how long ``reset`` waits for a free permit; a per-call ``wait``
-        #: override (see :meth:`reset`) takes precedence. Three states: positive = wait up to this
-        #: many seconds then raise; None = wait forever; 0 = return :class:`NoSlot` immediately.
+        #: Default ``reset`` wait; a per-call ``wait`` overrides. Positive = wait then raise;
+        #: None = wait forever; 0 = return :class:`NoSlot` immediately.
         self.session_wait_timeout = session_wait_timeout
 
-    # ------------------------------------------------------------------
-    # Hooks
-    # ------------------------------------------------------------------
+    # --- Hooks ---
 
     @abstractmethod
     def _open(self, trajectory: Optional[Trajectory]) -> Tuple[Any, StepResult]:
@@ -252,9 +218,7 @@ class Env(ABC):
     def _workspace(self, state: Any) -> Optional[str]:
         return None
 
-    # ------------------------------------------------------------------
-    # Sessions
-    # ------------------------------------------------------------------
+    # --- Sessions ---
 
     def _session(self, episode_id: str) -> _Session:
         with self._sessions_lock:
@@ -278,11 +242,9 @@ class Env(ABC):
     def reset(self, episode_id: str, traj: Optional[Trajectory] = None, wait: Optional[float] = None) -> Any:
         """Open the episode's session (closing an earlier one under the same id); returns the first observation.
 
-        ``wait`` overrides the instance :attr:`session_wait_timeout` for this call only: a positive
-        number waits up to that many seconds then raises ``TimeoutError``; ``None`` waits forever;
-        ``0`` returns :class:`NoSlot` immediately when every permit is taken (the driver's admission
-        loop uses this to retry a member later instead of blocking). ``wait=None`` inherits the
-        instance default, so the batch ``__call__`` and ``stream`` paths keep their current behavior.
+        ``wait`` overrides :attr:`session_wait_timeout` for this call: a positive number waits
+        then raises ``TimeoutError``; ``None`` inherits the instance default (which may wait
+        forever); ``0`` returns :class:`NoSlot` immediately when every permit is taken.
         """
         self._close_idle_sessions()
         if episode_id in self._sessions:
@@ -314,10 +276,8 @@ class Env(ABC):
             displaced = self._sessions.get(episode_id)
             self._sessions[episode_id] = _Session(state)
         if displaced is not None:
-            # A second reset for this id registered its session while this one was still opening. The
-            # entry it displaced holds a permit of its own, and close() releases one permit per call and
-            # can only ever see the entry that survived -- so overwriting without releasing here strands
-            # one permit per occurrence and the pool shrinks until every reset times out.
+            # The displaced entry holds its own permit; close() only sees the surviving entry,
+            # so release here or each concurrent-reset overwrite strands one permit.
             try:
                 self._close(displaced.state)
             except Exception:  # noqa
@@ -360,28 +320,21 @@ class Env(ABC):
                    cap_memory: bool = True) -> Tuple[int, str]:
         """Run a whole script in the episode's session; returns ``(exit_code, output)``.
 
-        The execution path a *verifier* (or an agent program) takes, as opposed to :meth:`step`,
-        which is the one the model takes. Both land in the same place, and that is the point: a
-        check has to observe the filesystem the episode actually wrote to.
+        The verifier/agent-program path (vs. :meth:`step` for the model); both land in the same
+        place so a check observes the filesystem the episode actually wrote to.
 
         Args:
             episode_id: the session.
             source: the script, not a path.
             interpreter: ``'python'`` or ``'shell'``.
             timeout: seconds; ``None`` means the environment's own default.
-            cap_memory: whether the environment's per-call TOOL-SCRIPT address-space cap applies.
-                The harness's agent program passes ``False``: a real third-party runtime (codex,
-                ms_agent) needs far more address space than a runaway-check budget, and its
-                containment is the harness timeout, not this cap. Under the cap such a runtime
-                stalls silently before its first request. Environments without a host-level cap
-                (sandboxed) contain the program at their sandbox boundary either way.
+            cap_memory: apply the per-call address-space cap; agent programs pass ``False``
+                because real third-party runtimes need more address space and are contained by
+                the harness timeout instead.
 
         Returns:
-            ``(exit_code, output)``. ``output`` is stdout followed by stderr, so
-            a traceback lands at the end rather than interleaved. A non-zero exit
-            code is the only failure signal callers should read -- the specific
-            value is the script's, except for a timeout, which is
-            :data:`TIMEOUT_EXIT_CODE`.
+            ``(exit_code, output)``; output is stdout followed by stderr. A non-zero exit code
+            is the only failure signal; a timeout yields :data:`TIMEOUT_EXIT_CODE`.
         """
         session = self._session(episode_id)
         session.script_inflight = True
@@ -399,11 +352,8 @@ class Env(ABC):
     def snapshot(self, episode_id: str) -> Tuple[str, str]:
         """The episode's end state as ``(listing, error)``; both empty when there is none.
 
-        What an episode left behind, for a caller that has to describe it to a
-        model -- writing a check against a workspace means knowing what is in it.
-        The two strings are kept apart because a snapshot that returns "empty"
-        when it means "I could not look" produces tasks whose only true assertion
-        is that nothing happened. Truncation is set by the ``snapshot_*`` class attributes.
+        Listing and error are kept apart so "empty" is never confused with "could not look";
+        truncation is set by the ``snapshot_*`` class attributes.
         """
         state = self._session(episode_id).state
         return list_workspace(
@@ -418,10 +368,8 @@ class Env(ABC):
     def close(self, episode_id: str) -> Optional[float]:
         """End the episode's session and return its reward (the sum of its step rewards).
 
-        ``None`` when the session never scored (no step ever carried a reward) or there was no
-        session at all: the caller keeps "no reward" apart from a genuine 0.0 score -- a sandbox
-        used only for its tools has no reward of its own, and folding its constant zero as one
-        would fabricate signal.
+        ``None`` when the session never scored or did not exist, keeping "no reward" apart from
+        a genuine 0.0 score.
         """
         with self._sessions_lock:
             session = self._sessions.pop(episode_id, None)

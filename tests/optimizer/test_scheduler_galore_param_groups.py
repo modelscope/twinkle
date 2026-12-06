@@ -1,4 +1,5 @@
-# Scheduler / GaLore / param_groups tests (plan T3-01..T3-16, T10e-01..T10e-04).
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 import math
 
 import pytest
@@ -16,7 +17,7 @@ def _opt():
 
 
 class TestCosineWarmupScheduler:
-    """T3-01..T3-05: warmup ramp, peak, midpoint phase, num_cycles, end value."""
+    """Warmup ramp, peak, midpoint phase, num_cycles, end value."""
 
     def test_warmup_linear_from_zero(self):
         s = CosineWarmupScheduler(_opt(), num_warmup_steps=10, num_training_steps=100)
@@ -48,7 +49,7 @@ class TestCosineWarmupScheduler:
 
 
 class TestLinearWarmupScheduler:
-    """T3-06..T3-09: decay slope, past-the-end clamp, zero warmup, optimizer integration."""
+    """Decay slope, past-the-end clamp, zero warmup, optimizer integration."""
 
     def test_tail_linear_decay_hand_computed(self):
         s = LinearWarmupScheduler(_opt(), num_warmup_steps=10, num_training_steps=110)
@@ -64,7 +65,7 @@ class TestLinearWarmupScheduler:
         assert s._lr_lambda(0) == pytest.approx(1.0)
 
     def test_get_lr_integration(self):
-        # T3-09: the lambda is wired into the optimizer's scheduler, not just callable.
+        # The lambda is wired into the optimizer's scheduler, not just callable.
         param = nn.Parameter(torch.zeros(1))
         opt = torch.optim.SGD([param], lr=1.0)
         s = LinearWarmupScheduler(opt, num_warmup_steps=2, num_training_steps=4)
@@ -77,7 +78,7 @@ class TestLinearWarmupScheduler:
 
 
 class TestGaLoreProjector:
-    """T3-10..T3-12: shapes, reconstruction error, subspace refresh."""
+    """Shapes, reconstruction error, subspace refresh."""
 
     def test_project_shapes_tall_matrix(self):
         p = GaLoreProjector(rank=2)
@@ -126,7 +127,7 @@ class TestGaLoreProjector:
 
 
 class TestGaLoreAdamW:
-    """T3-13..T3-16: group isolation, single-step movement, config validation."""
+    """Group isolation, single-step movement, config validation."""
 
     def _model(self):
         torch.manual_seed(0)
@@ -146,7 +147,7 @@ class TestGaLoreAdamW:
         opt.step()
         moved = (list(model[0].parameters())[0] - before).norm()
         assert torch.isfinite(moved) and moved > 0
-        # T3-14: a parameter outside the GaLore group is unaffected by its state.
+        # A parameter outside the GaLore group is unaffected by its state.
         assert torch.allclose(list(model[1].parameters())[0], before_other)
 
     def test_single_galore_step_finite(self):
@@ -160,7 +161,7 @@ class TestGaLoreAdamW:
 
 
 class TestValidateParamGroupsSpec:
-    """T10e-01: every malformed shape is rejected loudly."""
+    """Every malformed shape is rejected loudly."""
 
     def test_non_list_rejected(self):
         with pytest.raises(TypeError, match='list of rule dicts'):
@@ -196,7 +197,7 @@ def _groups(model):
 
 
 class TestApplyParamGroupsSpec:
-    """T10e-02..T10e-03: first-match-wins splitting, lr forms, decay inheritance."""
+    """First-match-wins splitting, lr forms, decay inheritance."""
 
     def _model(self):
         torch.manual_seed(0)
@@ -273,8 +274,8 @@ def _step_through(sched, steps):
 
 
 class TestResumeHorizon:
-    """defect69: a resume rebuilt with a new max_steps must keep its own horizon, not be clobbered
-    by the checkpoint's old one (ScheduleShapeGuardMixin). Same-horizon resume stays bit-identical."""
+    """A resume rebuilt with a new max_steps must keep its own horizon, not be clobbered by the
+    checkpoint's old one (ScheduleShapeGuardMixin); same-horizon resume stays bit-identical."""
 
     @pytest.mark.parametrize('cls', [CosineWarmupScheduler, LinearWarmupScheduler])
     def test_state_dict_excludes_shape(self, cls):
@@ -285,9 +286,8 @@ class TestResumeHorizon:
 
     @pytest.mark.parametrize('cls', [CosineWarmupScheduler, LinearWarmupScheduler])
     def test_load_ignores_legacy_shape_keys(self, cls):
-        # A checkpoint saved BEFORE the guard carried the shape attrs in state_dict; loading it
-        # into a resume rebuilt with a new horizon must ignore those incoming keys, not just omit
-        # them on output. Kills an incomplete fix that filters state_dict() but not load_state_dict().
+        # Legacy checkpoints carried the shape attrs in state_dict; loading into a resume with
+        # a new horizon must ignore those incoming keys, not just omit them on output.
         def opt():
             return torch.optim.SGD([nn.Parameter(torch.zeros(1))], lr=1e-5)
         old = cls(opt(), num_warmup_steps=3, num_training_steps=30)

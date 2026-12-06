@@ -1,9 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Integration tests for OpenAI-compatible gateway handlers.
-
-Uses a minimal FastAPI app with the OpenAI routes directly registered
-(bypassing the full app_scaffold middleware stack) to test handler logic.
-"""
+"""OpenAI-compatible gateway handlers on a minimal FastAPI app (no app_scaffold middleware)."""
 from __future__ import annotations
 import asyncio
 from contextlib import asynccontextmanager
@@ -40,8 +36,7 @@ def mock_gateway():
     mock_self.supported_models = [types.SupportedModel(model_name='Qwen/Qwen3.5-4B')]
     mock_self.supported_model_names = frozenset(['Qwen/Qwen3.5-4B'])
     mock_self.openai_model_aliases = {}
-    # Per-instance template cache; a fresh mock per test isolates it, so the
-    # former module-global clear fixture is no longer needed.
+    # Per-instance template cache; a fresh mock per test isolates it.
     mock_self._template_initialized = set()
     mock_self.owned_by = 'twinkle'
 
@@ -57,11 +52,8 @@ def mock_gateway():
 class TestChatCompletions:
 
     def _make_sample_response(self, text='Hello!', stop_reason='stop', status='completed'):
-        """Build a mock Response matching what proxy_request returns.
-
-        ``/twinkle/sample`` always answers with a TaskEnvelope whose completed
-        result carries the samples; the raw samples dict is not the wire shape.
-        """
+        """Mock proxy_request response: /twinkle/sample answers a TaskEnvelope whose completed
+        result carries the samples; the raw samples dict is not the wire shape."""
         from fastapi import Response
         result = {
             'samples': [{

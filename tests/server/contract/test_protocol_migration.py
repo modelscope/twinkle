@@ -36,7 +36,6 @@ def test_protocol_exports_match_committed_snapshot() -> None:
     import twinkle.protocol.types as types
 
     assert set(types.__all__) == _MIGRATED_NAMES
-    # 122 + SamplingMaskModel (794ef5a9) + TaskHeadTemperatures{Request,Response} (f660300f).
     assert len(types.__all__) == 125
     assert 'ErrorResponse' not in types.__all__
 

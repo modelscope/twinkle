@@ -1,25 +1,9 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""BF16 -> MXFP4 (E2M1) quantization for DeepSeek-V4 routed experts.
-
-Ported from NVIDIA Megatron-Bridge's ``quantize_mxfp4_e2m1_like_scale``
-(``megatron/bridge/models/conversion/quantization_utils.py``), which is the same
-routine verl relies on to carry expert updates into a quantized rollout engine.
-
-The target layout is read off the published checkpoint rather than assumed:
-
-    layers.0.ffn.experts.0.w1.weight   int8              (2048, 2048)   packed, 2/byte
-    layers.0.ffn.experts.0.w1.scale    float8_e8m0fnu    (2048, 128)    one per 32 cols
-
-so a logical ``(rows, cols)`` weight becomes ``(rows, cols // 2)`` packed bytes plus
-``(rows, cols // 32)`` power-of-two scales. Emitting the checkpoint dtypes matters: the
-engine's loader is fed checkpoint names and vLLM's DeepSeek-V4 mapper rewrites
-``experts.N.wX.scale`` to ``wX.weight_scale`` for the MXFP4 quant method.
-
-Round-trip is exact for weights already on the FP4 grid: dequantizing a real expert and
-re-quantizing it reproduces the values with 0.0 error and a bit-identical scale. The
-packed bytes differ in ~12.6% of positions, but only ever code 8 (-0.0) against code 0
-(+0.0), which decode equal -- so a frozen expert can be re-sent without drift.
-"""
+"""BF16 -> MXFP4 (E2M1) quantization for DeepSeek-V4 routed experts, ported from NVIDIA
+Megatron-Bridge's ``quantize_mxfp4_e2m1_like_scale``. The target layout comes from the published
+checkpoint: ``(rows, cols // 2)`` packed int8 bytes plus ``(rows, cols // 32)`` power-of-two
+e8m0 scales. Round-trip is exact for weights already on the FP4 grid, so a frozen expert can be
+re-sent without drift."""
 import torch
 
 # E2M1: 1 sign, 2 exponent, 1 mantissa bits. Code i indexes this table, sign in bit 3.

@@ -1,11 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""
-DPO (Direct Preference Optimization) Loss Implementation.
-
-Reference:
-    "Direct Preference Optimization: Your Language Model is Secretly a Reward Model"
-    (https://arxiv.org/abs/2305.18290)
-"""
 import math
 from typing import TYPE_CHECKING, Dict, List, Optional, Union
 
@@ -20,11 +13,7 @@ if TYPE_CHECKING:
 
 
 def _get_exp_cap(value: 'torch.Tensor', decimal: int = 4) -> 'torch.Tensor':
-    """dtype-aware exponent cap: ``floor(log(finfo(dtype).max) * 10**decimal) / 10**decimal``.
-
-    Mirrors the legacy DPOTrainer helper so the alpha-divergence branch saturates at the largest
-    exponent the tensor dtype can represent instead of a hard-coded constant.
-    """
+    """dtype-aware exponent cap: ``floor(log(finfo(dtype).max) * 10**decimal) / 10**decimal``."""
     import torch
     vdtype_max = torch.zeros([1]).to(value.dtype) + torch.finfo(value.dtype).max
     vdtype_log_max = torch.log(vdtype_max).to(value.device)
@@ -241,9 +230,8 @@ class DPOLoss(PreferenceLossBase):
         # in here, because ipo operates on h itself (its target 1/(2*beta) lives in h-space), not on beta*h.
         plain_margin = chosen_logratios - rejected_logratios
 
-        # Divergence-aware margin: the f-divergence family reshapes h before the per-variant transform.
-        # reverse_kl (default) and forward_kl both reduce to the plain margin (legacy does not fork them);
-        # js_divergence subtracts the softplus difference; alpha_divergence uses the capped-exponential form.
+        # f-divergence reshapes h before the per-variant transform: reverse/forward_kl keep the
+        # plain margin, js_divergence subtracts the softplus difference, alpha uses capped exps.
         if self.f_divergence_type == 'alpha_divergence':
             coef = self.f_alpha_divergence_coef
             divergence_margin = (_cap_exp(rejected_logratios * -coef) - _cap_exp(chosen_logratios * -coef)) / coef
@@ -286,11 +274,11 @@ class DPOLoss(PreferenceLossBase):
         rejected_logratios: 'torch.Tensor',
         ipo_margin: Optional['torch.Tensor'] = None,
     ) -> 'torch.Tensor':
-        """Per-sample losses for a single DPO variant (element-wise faithful to the legacy branch).
+        """Per-sample losses for a single DPO variant.
 
-        sigmoid/hinge consume the divergence-aware margin; kto_pair uses the raw log-ratios; discopop
-        recomputes from the plain margin because the legacy discopop branch ignores f_divergence; ipo uses
-        the length-normalized margin when the token counts are available.
+        sigmoid/hinge consume the divergence-aware margin; kto_pair uses the raw log-ratios;
+        discopop recomputes from the plain margin (f_divergence not applied); ipo uses the
+        length-normalized margin when the token counts are available.
         """
         import torch
         import torch.nn.functional as F
@@ -309,11 +297,8 @@ class DPOLoss(PreferenceLossBase):
             # Hinge loss variant
             return torch.relu(1 - self.beta * divergence_margin)
         if loss_type == 'ipo':
-            # IPO (Identity Preference Optimization) loss
-            # Reference: "A General Theoretical Paradigm to Understand Learning from Human Feedback"
-            # eq 17: (h - 1/(2*beta))**2 on the raw margin h (NOT beta-scaled). h is built from the
-            # length-normalized log probs: the same reason the legacy trainer divides the sequence logps by
-            # the completion token count for ipo only, so a short and a long pair weigh the same.
+            # IPO eq 17: (h - 1/(2*beta))**2 on the raw margin h (NOT beta-scaled), built from
+            # length-normalized log probs so a short and a long pair weigh the same.
             margin = divergence_margin if ipo_margin is None else ipo_margin
             return (margin - 1 / (2 * self.beta))**2
         if loss_type == 'kto_pair':
@@ -339,10 +324,8 @@ class DPOLoss(PreferenceLossBase):
     ) -> 'torch.Tensor':
         """Length-desensitization sequence logps over the INTERLEAVED layout [c1, r1, c2, r2, ...].
 
-        Pair k = (row 2k, row 2k+1). The shared prefix of length min(len_c, len_r) is kept at full weight
-        and the length-dependent suffix is down-weighted by ``ld_alpha``. This is the legacy DPOTrainer
-        standard branch adapted from the split [chosen..., rejected...] layout to the interleaved one:
-        ``public.repeat_interleave(2)`` maps public[k] onto rows 2k and 2k+1.
+        Pair k = (row 2k, row 2k+1): the shared prefix of length min(len_c, len_r) keeps full
+        weight; the length-dependent suffix is down-weighted by ``ld_alpha``.
         """
         import torch
         loss_mask = (labels != self.ignore_index)
@@ -370,10 +353,6 @@ class DPOLoss(PreferenceLossBase):
         **kwargs,
     ) -> LossOutput:
         """Compute DPO loss.
-
-        The inputs should contain concatenated chosen and rejected examples:
-        - First half of batch: chosen responses
-        - Second half of batch: rejected responses
 
         Args:
             inputs: Dict containing 'input_ids' and 'labels' [batch, seq_len].
@@ -415,9 +394,8 @@ class DPOLoss(PreferenceLossBase):
         chosen_labels, rejected_labels = self._split_chosen_rejected(labels)
         chosen_logps, rejected_logps = self._split_chosen_rejected(logps)
 
-        # Compute sequence-level log probs for policy. With ld_alpha the length-desensitization front/rear
-        # split must be paired across the interleaved layout, so it runs on the full [B, T] tensor before
-        # splitting. Legacy applies ld_alpha to the policy only; the reference logps below keep the plain sum.
+        # With ld_alpha the front/rear split must be paired across the interleaved layout, so it
+        # runs on the full [B, T] tensor before splitting; the reference logps keep the plain sum.
         if self.ld_alpha is not None:
             policy_logps = self._compute_sequence_logps_ld(logps, labels, self.ld_alpha)
             policy_chosen_logps, policy_rejected_logps = self._split_chosen_rejected(policy_logps)
@@ -471,32 +449,22 @@ class DPOLoss(PreferenceLossBase):
         else:
             loss = dpo_loss
 
-        # Return 0 to skip gradient normalization by num_tokens
-        # DPO loss is already per-sample mean, unlike SFT which sums per-token loss
-        # When num_tokens=0, normalize_and_clip_grad_norm defaults to 1 (no division)
+        # num_tokens=0 skips gradient normalization: DPO loss is already a per-sample mean
+        # (normalize_and_clip_grad_norm defaults to 1 when num_tokens=0).
         return LossOutput(loss=loss, num_tokens=0)
 
 
 class KTOLoss(PreferenceLossBase):
     """KTO (Kahneman-Tversky Optimization) Loss -- the UNPAIRED preference objective.
 
-    Where DPO needs a chosen/rejected pair per prompt, KTO needs only a single completion carrying a
-    binary label (desirable / undesirable), so it trains directly on the asymmetric feedback people
-    actually give. Each example is scored against a reference POINT ``z_KL`` rather than against a
-    paired counterpart:
+    Each example carries a binary label and is scored against a reference point ``z_KL``:
 
         desirable   (label=True):   L = desirable_weight   * (1 - sigmoid(beta * (logratio - z_KL)))
-        undesirable (label=False):  L = undesirable_weight  * (1 - sigmoid(beta * (z_KL - logratio)))
+        undesirable (label=False):  L = undesirable_weight * (1 - sigmoid(beta * (z_KL - logratio)))
 
-    with ``logratio = log pi(y|x) - log pi_ref(y|x)`` per example and ``z_KL`` a DETACHED, clamped
-    estimate of ``KL(pi || pi_ref)`` over a mismatched "KL batch" (a prompt paired with an unrelated
-    completion). Anchoring on z_KL -- not on a paired response -- is what lets KTO absorb an imbalanced
-    desirable/undesirable mix; the two weights counteract that imbalance.
-
-    ``z_KL`` is supplied by the caller: the training loop owns the extra KL-batch forwards and reduces
-    them to this detached scalar (mirroring TRL, whose ``kto_loss`` receives the KL logps and forms
-    ``kl = mean(policy_KL - reference_KL).clamp(min=0).detach()``). ``z_kl=None`` -- ``calculate_KL``
-    off -- anchors at 0, the degenerate no-KL form.
+    ``logratio = log pi(y|x) - log pi_ref(y|x)``; ``z_KL`` is a DETACHED, clamped estimate of
+    ``KL(pi || pi_ref)`` over a mismatched KL batch, supplied by the caller (the training loop
+    owns the extra KL-batch forwards). ``z_kl=None`` anchors at 0, the degenerate no-KL form.
 
     Reference:
         "KTO: Model Alignment as Prospect Theoretic Optimization" (https://arxiv.org/abs/2402.01306)
@@ -781,12 +749,8 @@ class ORPOLoss(PreferenceLossBase):
         chosen_avg_logps = self._compute_avg_logps(chosen_logps, chosen_labels)
         rejected_avg_logps = self._compute_avg_logps(rejected_logps, rejected_labels)
 
-        # Odds ratio: log(odds_chosen / odds_rejected)
-        # log_odds = log(p/(1-p)) = log(p) - log(1-p)
-        # Compute log(1-p) = log(1 - exp(avg_logp)) numerically stably:
-        #   - For x > -log(2):  log(-expm1(x))  (avoids log(0) when p → 1)
-        #   - For x ≤ -log(2): log1p(-exp(x))  (avoids cancellation when p → 0)
-        # ``avg_logp ∈ (-∞, 0]`` so the threshold partitions the safe regime.
+        # log(1-p) = log(1 - exp(avg_logp)) computed stably: log(-expm1(x)) for x > -log(2),
+        # log1p(-exp(x)) otherwise; avg_logp <= 0 so the threshold partitions the safe regime.
         log_two = math.log(2.0)
 
         def _log1mexp(x: 'torch.Tensor') -> 'torch.Tensor':

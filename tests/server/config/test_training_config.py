@@ -165,6 +165,16 @@ def test_cross_field_constraints(mutation):
         TrainingConfig(models=models)
 
 
+def test_kernels_are_a_transformers_only_model_field():
+    model = model_config()
+    model['config']['kernels'] = ['fla']
+    assert TrainingConfig(models=[model]).models[0].config.kernels == ['fla']
+    model['backend'] = 'megatron'
+    model['config']['device_mesh'] = {'dp_size': 2}
+    with pytest.raises(ValidationError, match='kernels requires the transformers backend'):
+        TrainingConfig(models=[model])
+
+
 def test_full_only_is_explicit_and_lora_is_unavailable():
     model = model_config('full')
     catalog = TrainingConfig(models=[model])

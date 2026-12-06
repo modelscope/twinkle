@@ -1,10 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Host-side world tools mixed into an ``Env``.
-
-Every test here runs against ``LocalEnv``, which needs no sandbox host: the
-point of the mixin being a mixin rather than a change to ``AgentEnv`` is that
-the host half can be verified without the sandbox half.
-"""
 import hashlib
 import json
 import pytest

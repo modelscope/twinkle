@@ -11,52 +11,20 @@ if TYPE_CHECKING:
 class MOPDLoss(OPSDLoss):
     """Multi-Teacher On-Policy Distillation (MOPD) loss.
 
-    Reference:
-        "Open-MOPD: Multi-Teacher On-Policy Distillation" (arXiv:2606.30406).
+    Generalizes OPSD to K teachers scoring the SAME student on-policy rollout. The K response-only
+    log-prob channels are fused into ONE mixture target before the k3 surrogate:
+    ``teacher_logp_mix = logsumexp_k(teacher_logp_k + log w_k)`` (a weighted probability mixture,
+    not a geometric mean / product-of-experts), then pulled with OPSD's k3 form
+    (``exp(r) - r - 1``), aggregated BNPO-style.
 
-    MOPD generalizes OPSD from a single privileged teacher to K domain teachers. Each teacher scores
-    the SAME student on-policy rollout (the tokens the student generated), giving K response-only
-    per-token log-prob channels ``teacher_logps[k]``. The K channels are fused into ONE target
-    distribution before the k3 distillation surrogate, so the update stays a single dense token-level
-    pull regardless of how many teachers there are.
-
-    Fusion: weighted probability mixture
-    -------------------------------------
-    The teachers are combined into a single mixture distribution over the sampled token::
-
-        p_mix = sum_k w_k * p_k          (w_k >= 0, sum_k w_k == 1)
-        teacher_logp_mix = log p_mix = logsumexp_k(teacher_logp_k + log w_k)
-
-    i.e. the log of the weighted AVERAGE of the teacher probabilities, computed stably in log space via
-    ``logsumexp``. The student is then pulled toward ``teacher_logp_mix`` by the exact k3 surrogate
-    OPSD uses (``_per_token_distill_loss``: ``r = teacher_logp_mix - student_logp``; ``exp(r) - r - 1``),
-    aggregated BNPO-style.
-
-    Why a probability mixture (not a weighted sum of per-teacher losses, nor a geometric mean):
-      * A mixture yields ONE well-defined target distribution, matching the plan's "聚合成一个 token 级
-        蒸馏目标" — the loss remains a single KL-style pull, so its scale does not grow with K.
-      * The geometric mean (``sum_k w_k * teacher_logp_k``) would target the PRODUCT-of-experts
-        distribution, which is sharper and can be dominated by whichever teacher is most confident on a
-        token; the mixture is the standard multi-teacher distillation target and is more forgiving when
-        teachers disagree.
-
-    NOTE (no-oracle side, flagged for the test phase): unlike OPSD, whose single-teacher k3 form is
-    pinned to the paper, MOPD's mixture fusion has no external reference implementation to diff
-    against. Its two self-consistency anchors are (1) K=1, w=[1.0] degenerates EXACTLY to ``OPSDLoss``
-    (``logsumexp`` of one unit-weighted channel is that channel, ``log 1 == 0``) and (2) a hand-worked
-    two-teacher example checked against the closed-form ``log(w1*p1 + w2*p2)``.
-
-    Contract
-    --------
-    * ``teacher_logps``: a non-empty ``List`` of K teacher channels, each a ``torch.Tensor`` or
-      ``List[List[float]]`` in the RESPONSE-ONLY form (one log-prob per trainable/response token,
-      matching the student loss mask). ``_pad_and_align_to_batch`` scatters each onto the response
-      positions; the K channels must all describe the SAME tokens so they align to one shared mask.
-    * ``teacher_weights``: optional length-K non-negative weights, normalized to sum 1. ``None`` means
-      uniform ``1/K``. Length must equal K and the (pre-normalization) sum must be positive.
-    * A single teacher passed as a bare ``torch.Tensor`` or ``List[List[float]]`` (OPSD's own input
-      forms) is delegated to ``OPSDLoss.__call__`` unchanged, so MOPD is a strict superset of OPSD and
-      the two are interchangeable at a call site.
+    Contract:
+        * ``teacher_logps``: non-empty list of K channels, each a ``torch.Tensor`` or
+          ``List[List[float]]`` in RESPONSE-ONLY form (one log-prob per trainable token); all
+          channels must describe the SAME tokens so they align to one shared mask.
+        * ``teacher_weights``: optional length-K non-negative weights normalized to sum 1;
+          ``None`` means uniform ``1/K``; the pre-normalization sum must be positive.
+        * A single bare Tensor / ``List[List[float]]`` teacher (OPSD's own forms) is delegated to
+          ``OPSDLoss.__call__`` unchanged, so MOPD is a strict superset of OPSD.
     """
 
     def micro_batch_kwargs(self, kwargs, indices, batch_size):
@@ -73,14 +41,10 @@ class MOPDLoss(OPSDLoss):
     def _is_multi_teacher(self, teacher_logps) -> bool:
         """True iff ``teacher_logps`` is the MOPD list-of-K-channels form (not an OPSD single teacher).
 
-        The discriminator is the depth/type of the FIRST element, because both forms are lists:
-          * ``torch.Tensor``                     -> single teacher (OPSD).
-          * ``List[Tensor]``                     -> multi-teacher (each element is a teacher channel).
-          * ``List[List[float]]``                -> single teacher, per-sample sequences (OPSD).
-          * ``List[List[List[float]]]`` /
-            ``List[List[Tensor]]``               -> multi-teacher, each in per-sample form.
-        An empty/None value is not multi-teacher; it falls through to ``OPSDLoss`` which turns a missing
-        teacher into the zero-loss-through-autograd no-op.
+        Discriminated by the depth/type of the FIRST element (both forms are lists):
+          * ``torch.Tensor`` / ``List[List[float]]`` -> single teacher (OPSD).
+          * ``List[Tensor]`` / ``List[List[List[float]]]`` / ``List[List[Tensor]]`` -> multi-teacher.
+        Empty/None falls through to ``OPSDLoss`` (missing teacher -> zero-loss autograd no-op).
         """
         import torch
 
@@ -146,9 +110,8 @@ class MOPDLoss(OPSDLoss):
         num_teachers = len(teacher_logps)
         weights = self._normalize_teacher_weights(teacher_weights, num_teachers, device, logps.dtype)
 
-        # Weighted probability mixture in log space: logsumexp_k(teacher_logp_k + log w_k). Zero-weight
-        # teachers are skipped so they never contribute log(0) = -inf; the positive-total check above
-        # guarantees at least one channel survives.
+        # Weighted probability mixture in log space: logsumexp_k(teacher_logp_k + log w_k).
+        # Zero-weight teachers are skipped so they never contribute log(0) = -inf.
         weighted_channels: List['torch.Tensor'] = []
         for k in range(num_teachers):
             weight = weights[k]

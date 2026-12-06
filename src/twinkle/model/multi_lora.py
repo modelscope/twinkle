@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 import re
 import torch
 import torch.nn as nn
@@ -109,7 +111,44 @@ class MultiLoraTaskHeadSlots:
         if slot is None or kind is None:
             return None
         return getattr(self._slot(host, slot), kind, None)
-    
+
+    def _slot_heads(self, host: torch.nn.Module):
+        """Yield ``(slot, kind, head)`` for every pre-allocated leaf the host carries."""
+        for slot in range(self.n_slots):
+            heads = self._slot(host, slot)
+            if heads is not None:
+                for kind, head in heads.items():
+                    yield slot, kind, head
+
+    def enable_slot_gradients(self, host: torch.nn.Module) -> None:
+        """Make every pre-allocated head leaf trainable so the DDP/FSDP reducer discovers it at
+        wrap time. The head-side twin of ``MultiLora.enable_slot_gradients``: a tenant added after
+        the wrap binds a leaf the reducer already registered, so its gradients sync."""
+        for _, _, head in self._slot_heads(host):
+            for parameter in head.parameters():
+                parameter.requires_grad_(True)
+
+    def restore_requires_grad(self, host: torch.nn.Module) -> None:
+        """Restore trainability by binding state: only a bound tenant's leaf trains, every other
+        leaf (unbound slots and the unused kind of a bound slot) is frozen. Keeps the 'base frozen
+        except the tenant's adapter' invariant and stops the reducer all-reducing unused heads."""
+        bound_kind = {slot: self.tenant_kinds.get(adapter) for adapter, slot in self.bindings.items()}
+        for slot, kind, head in self._slot_heads(host):
+            trainable = kind == bound_kind.get(slot)
+            for parameter in head.parameters():
+                parameter.requires_grad_(trainable)
+
+    @contextmanager
+    def trainable_slots(self, host: torch.nn.Module):
+        """Expose every head leaf while wrapping DDP/FSDP, then restore the binding mask. The
+        head-side twin of ``MultiLora.trainable_slots``; restore is by binding state (not a
+        pre-wrap snapshot) because no tenant is bound at construction."""
+        self.enable_slot_gradients(host)
+        try:
+            yield
+        finally:
+            self.restore_requires_grad(host)
+
     def bind(self, adapter_name: str, host: torch.nn.Module, task: str, *, num_labels: Optional[int] = None,
              task_head_loader: Optional[tuple] = None) -> None:
         """Bind the lowest free slot to a tenant of ``task`` and route its leaf in ``task_heads``.
@@ -157,6 +196,8 @@ class MultiLoraTaskHeadSlots:
             self.tenant_labels[adapter_name] = labels
         if head is not None:
             host.task_heads[adapter_name] = head
+            for parameter in head.parameters():
+                parameter.requires_grad_(True)
     
     def release(self, adapter_name: str, host: torch.nn.Module,
                 write_param: Callable[[torch.nn.Parameter, torch.Tensor], None]) -> None:
@@ -185,7 +226,9 @@ class MultiLoraTaskHeadSlots:
                     write_param(parameter, saved)
         for name, value in self._leaf_defaults.get(kind, {}).items():
             setattr(head, name, value)
-    
+        for parameter in head.parameters():
+            parameter.requires_grad_(False)
+
     def leaf_prefix(self, adapter_name: str) -> Optional[str]:
         """The parameter-name prefix of a tenant's bound head leaf (the module path under the
         host); None when the tenant binds none. A plain string: the optimizer build filters on
@@ -265,10 +308,8 @@ class MultiLoraTaskHeadSlots:
             rows = self._rows(adapter_name, name)
             cut = (rows, ) + tuple(tensor.shape[1:]) if rows is not None else None
             if cut is not None and tuple(value.shape) == cut:
-                # A file cut to the tenant's label count: lay it over the initial weights.
-                # Checkpoints are always written with full or cut shapes (never a local
-                # shard), so the cut shape is unambiguous even where a row-sharded parameter's
-                # local view happens to have the same row count.
+                # A file cut to the tenant's label count: lay it over the initial weights. Checkpoints
+                # are always full or cut shapes (never a local shard), so the cut shape is unambiguous.
                 full = self._initial_weights[self.bindings[adapter_name]][f'{self.tenant_kinds[adapter_name]}.{name}'].clone()
                 full[:rows] = value.to(full.dtype)
                 value = full
@@ -310,34 +351,67 @@ class MultiLora:
             torch_util.copy_tensor_(parameter, value)
 
     @staticmethod
-    def _slice_rank_tensor(name: str, tensor, rank: int):
+    def _rank_dim(name: str, ndim: int) -> Optional[int]:
+        """The axis a LoRA tensor keeps its rank on: A matrices along the first axis and B
+        matrices along the last (embeddings the other way round); None for any other tensor.
+        Expert-parallel target-parameter slots lead with the expert axis, so their rank axis
+        moves one to the right."""
+        if 'embedding_A' in name:
+            return 1
+        if 'embedding_B' in name:
+            return 0
+        if '_A' in name:
+            return 0 if ndim == 2 else 1
+        if '_B' in name:
+            return 1 if ndim == 2 else ndim - 1
+        return None
+
+    @classmethod
+    def _slice_rank_tensor(cls, name: str, tensor, rank: int):
         if tensor is None:
             return None
-        if 'embedding_A' in name:
-            return tensor[:, :rank]
-        if 'embedding_B' in name:
-            return tensor[:rank, :]
-        if '_A' in name:
-            return tensor[:rank, :]
-        if '_B' in name:
-            return tensor[:, :rank]
-        return tensor
+        dim = cls._rank_dim(name, tensor.ndim)
+        if dim is None:
+            return tensor
+        index = [slice(None)] * tensor.ndim
+        index[dim] = slice(0, rank)
+        return tensor[tuple(index)]
 
-    @staticmethod
-    def _copy_rank_tensor(name: str, target, value):
+    @classmethod
+    def _copy_rank_tensor(cls, name: str, target, value):
         if target is None or value is None:
             return None
-        if 'embedding_A' in name:
-            target[:, :value.shape[1]].copy_(value)
-        elif 'embedding_B' in name:
-            target[:value.shape[0], :].copy_(value)
-        elif '_A' in name:
-            target[:value.shape[0], :].copy_(value)
-        elif '_B' in name:
-            target[:, :value.shape[1]].copy_(value)
-        else:
+        dim = cls._rank_dim(name, target.ndim)
+        if dim is None:
             target.copy_(value)
+            return target
+        index = [slice(None)] * target.ndim
+        index[dim] = slice(0, value.shape[dim])
+        target[tuple(index)].copy_(value)
         return target
+
+    def optimizer_state_transform(self, tenant_adapter_name: str, for_load: bool):
+        """A ``(name, tensor) -> tensor`` reshape of the tenant's optimizer state for the
+        checkpoint side of a save (``for_load=False``) or the live side of a load.
+
+        The slots hold ``max_r`` rows whatever rank the tenant asked for: the forward reads
+        the first ``r``, and the adapter checkpoint is written at ``r``. The optimizer state
+        follows the adapter -- written at ``r`` so the checkpoint is the one a single-tenant
+        run of that adapter would have written, and read back zero-padded into the slot the
+        same way the weights are (``_copy_rank_tensor``)."""
+        rank = self.max_r if for_load else self.find_lora_by_tenant(tenant_adapter_name).tenant_config.r
+
+        def transform(name, tensor):
+            dim = self._rank_dim(name, tensor.ndim)
+            if dim is None:
+                return tensor
+            if for_load:
+                shape = list(tensor.shape)
+                shape[dim] = rank
+                return self._copy_rank_tensor(name, tensor.new_zeros(shape), tensor)
+            return self._slice_rank_tensor(name, tensor, rank).clone()
+
+        return transform
 
     def _count_available_loras(self):
         return len([_lora for _lora in self.loras if _lora.tenant_adapter_name is None])
@@ -346,12 +420,8 @@ class MultiLora:
         """Make lora_0 the active slot while keeping every preallocated slot trainable.
 
         ``set_adapter`` follows PEFT's single-adapter semantics and freezes every sibling, but
-        DDP/FSDP registered all slots at wrap time, so the all-trainable mask has to be restored
-        after it -- the same contract ``activate_adapter`` honours. This path calls PEFT directly
-        rather than going through ``activate_adapter``, so it must restore the mask itself;
-        otherwise the model is left with frozen siblings from construction onwards, and entering
-        the initial tenant's context does not repair it (no switch happens, so the ``switched``
-        gate there is False).
+        DDP/FSDP registered all slots at wrap time, so the all-trainable mask must be restored here
+        (this path calls PEFT directly, not ``activate_adapter``).
         """
         if isinstance(self.module, list):
             for _module in self.module:
@@ -422,10 +492,8 @@ class MultiLora:
             if _module.active_adapter != adapter_name:
                 _module.set_adapter(adapter_name)
                 switched = True
-        # enable_adapter_layers / set_adapter follow PEFT's single-adapter semantics: only the
-        # active adapter keeps requires_grad, every other slot is flipped to False. DDP/FSDP
-        # registered all slots at wrap time, so restore the all-trainable mask, but only after a
-        # real switch -- the steady state (same tenant) must not walk the module tree again.
+        # PEFT's single-adapter semantics freeze every sibling slot; restore the all-trainable mask the
+        # wrap registered, but only after a real switch (steady state must not walk the module tree).
         if switched:
             self.enable_slot_gradients()
 
@@ -507,7 +575,6 @@ class MultiLora:
                     _after(_module)
             else:
                 _after(self.module)
-        # self.deactivate_adapter()
 
     def check_length(
         self,
@@ -604,9 +671,8 @@ class MultiLora:
         if target_modules == 'all-linear':
             return True
 
-        # Strip LoRA-specific suffixes (e.g. ".lora_A.default.weight") so that
-        # a full parameter name like "model.layers.0.attn.proj.lora_A.default.weight"
-        # can be matched against target_modules like ["attn.proj"].
+        # Strip LoRA-specific suffixes (e.g. ".lora_A.default.weight") so a full parameter name can be
+        # matched against target_modules like ["attn.proj"].
         cleaned = module_name.removeprefix('base_model.model.')
         if '.lora_' in cleaned:
             cleaned = re.sub(r'\.lora_\w+(\.[\w-]+)*$', '', cleaned)
@@ -622,9 +688,8 @@ class MultiLora:
         return False
 
     def _patch_lora_forward(_self, name, base_layer: LoraLayer):
-        # Note: The Transformers backend also reaches this point to apply the LoRA forward patch.
-        # Megatron is an optional dependency; if megatron-core/megatron is missing,
-        # we must not crash the entire service just because we try to import megatron modules.
+        # The Transformers backend also reaches this point to apply the LoRA forward patch; megatron is
+        # optional, so a missing megatron-core must not crash the service on import.
         try:
             from mcore_bridge import LoraParallelLinear as _LoraParallelLinear
         except Exception:  # broad-except
@@ -718,11 +783,8 @@ class MultiLora:
                         result, bias = self.base_layer(x, *args, **kwargs)
                     else:
                         self.base_layer.return_layernorm_output = True
-                        # On NPU the Megatron adaptor stack (imported and patched under
-                        # ``_mindspeed_runtime._is_npu``) makes TELayerNormColumnParallelLinear
-                        # return ``(result, bias)`` instead of ``((result, x), bias)``. Test the
-                        # platform, not whether torch_npu is installed: a CUDA box with the
-                        # package present must take the standard branch.
+                        # On NPU the MindSpeed-patched TELayerNormColumnParallelLinear returns
+                        # (result, bias); test the platform, not torch_npu presence (CUDA boxes differ).
                         if Platform.device_prefix() == 'npu':
                             result, bias = self.base_layer(x, *args, **kwargs)
                         else:
@@ -759,9 +821,8 @@ class MultiLora:
                             import transformer_engine.pytorch as te
                             fp8_context = te.fp8_autocast(enabled=False)
                         with fp8_context:
-                            # Keep the backend layer's TP/SP communication and parameter
-                            # identities. Mask inactive ranks between A and B instead of
-                            # replacing parallel layers with local linear operations.
+                            # Keep the backend layer's TP/SP communication and parameter identities:
+                            # mask inactive ranks between A and B instead of replacing parallel layers.
                             lora_result = (
                                 lora_A(dropout(x), *args, **kwargs) if isinstance(lora_A, TEGroupedLinear) else lora_A(
                                     dropout(x)))
@@ -855,9 +916,8 @@ class MultiLora:
             else:
                 module = _patch_peft(module)
 
-        # PEFT's add_adapter calls set_adapter(active_adapters) which only keeps the
-        # first adapter's requires_grad=True.  We need ALL LoRA params to be trainable
-        # so that MegatronDDP registers them all in its gradient buffers (main_grad).
+        # PEFT's add_adapter keeps only the first adapter trainable; ALL LoRA params must be trainable
+        # so MegatronDDP registers them all in its gradient buffers (main_grad).
         self.module = module
         modules = module if isinstance(module, list) else [module]
         for chunk in modules:
@@ -923,15 +983,9 @@ class MultiLora:
     def hf_lora_key_context(self, adapter_name):
         """Temporarily mask LoraParallelLinear modules not in target_modules.
 
-        The bridge checks ``isinstance(module, LoraParallelLinear)`` in both
-        directions. Each physical slot pre-wraps all supported layers, while
-        each tenant checkpoint contains only its selected ``target_modules``.
-
-        Because the bridge yields HF-format keys while ``target_modules`` uses
-        Megatron-format names, post-hoc key matching in ``save_lora_converter``
-        fails.  This context manager side-steps the problem by temporarily
-        replacing ``__class__`` of non-target modules so that the bridge's
-        ``isinstance`` check returns *False* and skips them entirely.
+        The bridge checks ``isinstance(module, LoraParallelLinear)`` in both directions and yields
+        HF-format keys while target_modules uses Megatron names, so post-hoc key matching fails.
+        Replacing non-target modules' ``__class__`` makes the isinstance check False and skips them.
         """
         try:
             from mcore_bridge import LoraParallelLinear as _LoraParallelLinear
@@ -973,9 +1027,8 @@ class MultiLora:
         # Skip weights belonging to OTHER adapters
         if re.search(r'\.lora_\w+\.\w+\.', name) and not re.search(rf'\.lora_\w+\.{adapter_name}\.', name):
             return None
-        # target_modules filtering is handled by hf_lora_key_context (class
-        # patching makes the bridge skip non-target modules entirely), so we
-        # only check the adapter-name / weight pattern here.
+        # target_modules filtering is handled by hf_lora_key_context (class patching makes the bridge
+        # skip non-target modules); only check the adapter-name / weight pattern here.
         if re.search(rf'\.lora_\w+\.({adapter_name}|weight)', name):
             _param = self._slice_rank_tensor(name, self._read_param_tensor(parameter), _lora.tenant_config.r)
             if _param is not None:

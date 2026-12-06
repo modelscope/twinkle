@@ -1,5 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""How far the sampler's log-probs are from the trainer's on the same tokens."""
+
 from typing import Dict, Optional, Sequence
 
 import torch

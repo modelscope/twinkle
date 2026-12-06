@@ -1,17 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Aggregate-root server configuration.
-
-``ServerConfig`` is the single Pydantic model that nests every configuration
-subsystem the launcher consumes (telemetry, persistence, task-queue, and the
-list of ``ApplicationSpec``). Loading a YAML file and validating it goes
-through one entry point — ``ServerConfig.from_yaml(path)`` — so the launcher
-no longer reaches into a raw dict.
-
-Top-level fields use their current names with no aliases for legacy names
-(``telemetry_config``, ``persistence_config``); the model is configured with
-``extra='forbid'`` so a YAML that uses a legacy field is rejected with the
-offending name pointed at.
-"""
+"""Aggregate-root server configuration; ``extra='forbid'`` rejects unknown or legacy field names."""
 from __future__ import annotations
 from pathlib import Path
 from typing import Any

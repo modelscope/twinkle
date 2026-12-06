@@ -1,15 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Mock sampler backend.
-
-Implements the same surface as :class:`twinkle.sampler.base.Sampler` —
-``sample``, ``apply_patch``, ``add_adapter_to_sampler`` — using only numpy.
-The class is duck-typed rather than subclassed to keep the module
-self-contained.
-
-Outputs are deterministic — keyed by ``(model_id, adapter_name, seed,
-prompt_index, sample_index)`` — so repeated calls with the same parameters
-produce identical token sequences and logprobs.
-"""
+"""Deterministic numpy-only mock sampler; duck-typed against the Sampler surface rather than subclassed to keep the module self-contained."""
 
 from __future__ import annotations
 import time
@@ -30,25 +20,14 @@ logger = get_logger()
 class MockSampler:
     """Deterministic mock sampler for CPU-only testing.
 
-    Beyond the base sampler surface, this backend exposes a few opt-in knobs so
-    a local (CPU-only) multi-turn rollout e2e can be driven without a GPU:
+    Opt-in multi-turn knobs (construction time or per-call ``sample()`` kwargs):
 
-    - ``stop_reason`` (default ``'length'``): the ``SampledSequence.stop_reason``
-      emitted for every sampled sequence. ``'length'`` terminates a multi-turn
-      loop immediately; ``'stop'`` lets the loop proceed to tool-call parsing.
-    - ``tool_call_text`` (default ``None``): when set, this text is emitted as
-      ``SampledSequence.decoded`` on the configured turns so the rollout's
-      ``template.parse_tool_call`` can produce a tool call and exercise the
-      "sample -> tool -> bridge -> sample" control flow.
-    - ``tool_call_turns`` (default ``(1,)`` when ``tool_call_text`` is set):
-      the 1-based turn indices on which ``tool_call_text`` is injected. A turn
-      corresponds to one ``sample()`` invocation (one multi-turn round).
-
-    All three knobs may be supplied at construction time or overridden per call
-    via ``sample()`` keyword arguments. When none are configured the backend
-    keeps its previous behaviour exactly (``stop_reason='length'``,
-    ``decoded=None``), so existing callers are unaffected. Outputs stay
-    deterministic and CPU-only.
+    - ``stop_reason`` (default ``'length'``): stop reason for every sampled sequence;
+      ``'stop'`` lets a multi-turn loop proceed to tool-call parsing.
+    - ``tool_call_text`` (default ``None``): emitted as ``SampledSequence.decoded`` on
+      the configured turns to exercise tool-call parsing.
+    - ``tool_call_turns`` (default ``(1,)`` when ``tool_call_text`` is set): 1-based turn
+      indices for injection; one turn is one ``sample()`` invocation.
     """
 
     def __init__(
@@ -70,14 +49,11 @@ class MockSampler:
         self._stop_reason = str(stop_reason)
         self._tool_call_text = tool_call_text
         self._tool_call_turns = self._normalize_turns(tool_call_turns, tool_call_text)
-        # Per-round counter: incremented once per ``sample()`` call so that
-        # ``tool_call_turns`` can address individual multi-turn rounds. Only
-        # consulted when tool-call injection is active, so the default path
-        # stays fully stateless and deterministic.
+        # Per-round counter for ``tool_call_turns``; only consulted when tool-call injection is
+        # active, so the default path stays stateless and deterministic.
         self._round = 0
-        # Surface (rather than silently swallow) extra ctor kwargs: a real
-        # backend signature drift then shows up as a visible DEBUG warning in
-        # the mock e2e instead of being discarded without trace.
+        # Surface extra ctor kwargs as a DEBUG warning so real-backend signature drift is
+        # visible instead of silently discarded.
         if kwargs:
             logger.debug("MockSampler ignoring unknown ctor kwargs: %s", sorted(kwargs))
         # Match the Sampler base attributes so duck-typed callers don't surprise.
@@ -101,20 +77,16 @@ class MockSampler:
         num_samples: int = 1,
         **kwargs: Any,
     ) -> list[SampleResponse]:
-        # The real ``vLLMSampler.sample`` accepts extra keyword arguments
-        # (``adapter_path``, ``adapter_uri``, etc.) that the Tinker / Twinkle
-        # handlers always forward. Swallow them here so the mock backend
-        # stays callable through the same handler call sites without a
-        # TypeError.
+        # Real samplers accept extra kwargs (adapter_path, adapter_uri, ...) that handlers always
+        # forward; swallow them so the mock stays callable through the same call sites.
         max_tokens = self._resolve_max_tokens(sampling_params)
         if max_tokens is None or max_tokens < 1:
             raise ValueError(
                 f"max_tokens must be >= 1, got {max_tokens!r} (set sampling_params.max_tokens to a positive integer)"
             )
 
-        # Resolve per-call multi-turn knobs (explicit sample() kwargs override
-        # ctor defaults) and advance the round counter that ``tool_call_turns``
-        # addresses.
+        # Per-call knobs override ctor defaults; advance the round counter that
+        # ``tool_call_turns`` addresses.
         stop_reason = self._resolve_stop_reason(kwargs)
         tool_call_text = self._resolve_tool_call_text(kwargs)
         tool_call_turns = self._resolve_tool_call_turns(kwargs, tool_call_text)
@@ -131,10 +103,8 @@ class MockSampler:
                 rng = np.random.default_rng(seed)
                 tokens = [int(t) for t in rng.integers(low=0, high=max(1, self._vocab_size), size=max_tokens)]
                 logprobs_per_token = rng.uniform(-2.0, 0.0, size=max_tokens).astype(float).tolist()
-                # twinkle ``SampledSequence.logprobs`` is
-                # ``List[List[Tuple[int, float]]]`` (top-k per position) — the
-                # mock returns top-1 with the chosen token. The tinker handler
-                # flattens this to a single chosen-token logprob.
+                # ``SampledSequence.logprobs`` is top-k per position; the mock returns top-1 with
+                # the chosen token (the tinker handler flattens it to a single logprob).
                 logprobs = [[(tok, float(lp))] for tok, lp in zip(tokens, logprobs_per_token, strict=False)]
                 sequences.append(
                     SampledSequence(
@@ -222,11 +192,7 @@ class MockSampler:
 
     @staticmethod
     def _normalize_turns(turns: Iterable[int] | None, tool_call_text: str | None) -> frozenset[int]:
-        """Normalise the ``tool_call_turns`` config into a ``frozenset[int]``.
-
-        When ``tool_call_text`` is set but no turns are given, default to
-        ``{1}`` — inject the tool call exactly once, on the first round.
-        """
+        """Normalise ``tool_call_turns``; defaults to ``{1}`` when ``tool_call_text`` is set."""
         if turns is None:
             return frozenset({1}) if tool_call_text is not None else frozenset()
         return frozenset(int(t) for t in turns)
@@ -254,10 +220,8 @@ class MockSampler:
 
     @staticmethod
     def _build_new_input_feature(pif: Any, tokens: list[int]) -> dict[str, Any]:
-        """Deterministically append the freshly sampled ``tokens`` to ``pif``.
-
-        The labels and completion mask mark the positions that predict sampled
-        tokens, as in the real sampler. No tokenizer or template is needed.
+        """Deterministically append sampled ``tokens`` to ``pif``; labels and completion mask
+        mark the positions predicting sampled tokens, no tokenizer or template needed.
         """
         feat: dict[str, Any] = dict(pif) if isinstance(pif, dict) else {}
         prev_ids = list(feat.get("input_ids") or [])

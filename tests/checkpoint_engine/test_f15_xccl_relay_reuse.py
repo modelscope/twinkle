@@ -1,21 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""F15 / T08-1: XCCLCheckpointEngine relay reuse across TWO sync rounds (CPU, Gloo, TCPStore).
-
-U4 T08-1 spec: spawn two processes in the degenerate relay state (same host, same local device
-index -> rank 1 excluded, members=[0], pg=None), construct the real ``_RelayPG`` over a real
-``TCPStore``, and run round1 -> finalize(rebuild_group=False) -> round2. The tensor received in
-round 2 must equal the sender's values (independent arithmetic oracle), and the relay must NOT be
-closed by ``finalize`` -- under ``rebuild_group=False`` the channel IS the relay (``_pg``).
-
-The XCCL device group itself needs Kunlunxin hardware; the degenerate relay (``len(members)==1``
--> ``pg=None`` in ``_init_xccl_pg``) is exactly the socket path, so no device backend is required.
-A real Gloo process group over the same store provides the cross-rank round barriers.
-
-Reverse: restore the pre-fix ``finalize`` that unconditionally closes the relay while keeping
-``_pg`` -> round 2 broadcasts on a closed relay and errors on BOTH ranks. The patch is applied
-in-process inside each child, emits a runtime-only marker (pid + time.time_ns()) from INSIDE the
-patched function, and is restored in ``finally``.
-"""
+"""XCCL relay reuse across two sync rounds (CPU, Gloo, TCPStore); under rebuild_group=False the channel IS the relay, so finalize must not close it."""
 from __future__ import annotations
 
 import multiprocessing as mp
@@ -64,12 +48,12 @@ def _child(rank: int, store_port: int, reverse: bool, q: mp.Queue) -> None:
         engine = XCCLCheckpointEngine(bucket_size=4096, group_name='f15', rebuild_group=False)
         engine.rank = rank
         engine.world_size = _WORLD
-        # Degenerate relay shape per XCCLCommunicator._init_xccl_pg: same (host, dev0) collision ->
-        # members=[0], excluded=[1], pg=None (len(members) == 1).
+        # Degenerate relay shape: same (host, dev0) collision -> members=[0], excluded=[1],
+        # pg=None (len(members) == 1).
         relay = _RelayPG(rank, _WORLD, [0], [1], None, torch.device('cpu'))
         relay.setup_sockets(store, 'f15')
-        # ab9c67d0 moved the relay out of the engine into the XCCL communicator: the engine now holds
-        # one `_comm`, and `_pg`/`_relay`/`_store` live on it. Same degenerate wiring, new owner.
+        # The relay lives on the XCCL communicator: the engine holds one `_comm`, and
+        # `_pg`/`_relay`/`_store` live on it.
         comm = XCCLCommunicator(rank, _WORLD, torch.device('cpu'), store, 'f15', timedelta(seconds=60))
         comm._relay = relay
         comm._pg = relay
@@ -87,9 +71,8 @@ def _child(rank: int, store_port: int, reverse: bool, q: mp.Queue) -> None:
                 if self._comm is not None and self._comm._relay is not None:
                     self._comm._relay.close()
                     self._comm._relay = None
-                # base.CheckpointEngine.finalize is now abstract (raises NotImplementedError), so the
-                # reverse calls the REAL subclass finalize: with rebuild_group=False it returns early,
-                # which is exactly the pre-fix shape -- relay closed, channel object kept.
+                # base finalize is abstract; call the REAL subclass finalize, which returns early
+                # under rebuild_group=False -- relay closed, channel object kept.
                 orig_finalize(self)
 
             XCCLCheckpointEngine.finalize = _old_finalize

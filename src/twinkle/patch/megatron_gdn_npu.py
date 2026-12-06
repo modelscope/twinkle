@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Honor Q/K normalization in MegatronAdaptor's packed GDN fallback."""
 
 import inspect
 

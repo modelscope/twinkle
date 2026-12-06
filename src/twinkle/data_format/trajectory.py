@@ -40,9 +40,8 @@ class Trajectory(InputFeature, total=False):
     rollout_topk_ids: List[List[int]]
     rollout_topk_logps: List[List[float]]
     sampling_masks: InputType
-    # Rewards: the rollout's own row-level named entries (``env``). The scorer columns
-    # (``orm`` / ``baseline``) and the PRM segment facts ride the delivery facts' row-aligned
-    # score entries instead -- they meet the rows inside the advantage worker, never on the row.
+    # Rewards: the rollout's own row-level named entries (``env``); scorer columns and PRM facts
+    # ride the delivery facts' row-aligned score entries instead, never the row.
     rewards: Dict[str, Any]
     # Training targets: response-framed; GRPO scalar advantages are broadcast by their producer.
     advantages: List[float]
@@ -98,10 +97,7 @@ def pack_user_data(values: Any) -> List[Tuple[str, str]]:
     """Build a canonical ``user_data`` payload from a plain mapping.
 
     ``user_data`` must be a list of ``(key, json_string)`` pairs: a dict cannot be written to
-    PyArrow (its struct schema would differ from shard to shard), and readers go through
-    :func:`user_data_get`, which only understands the packed form — a dict is silently ignored
-    there, so e.g. ``intents`` would be dropped without any error. Always pack before
-    attaching to a trajectory.
+    PyArrow and :func:`user_data_get` silently ignores it. Always pack before attaching.
     """
     if values is None:
         return []
@@ -111,12 +107,7 @@ def pack_user_data(values: Any) -> List[Tuple[str, str]]:
 
 
 def attach_user_data(trajectory: Trajectory, **values: Any) -> Trajectory:
-    """Return ``trajectory`` with ``values`` merged into its packed ``user_data``.
-
-    ``user_data`` is a list of ``(key, json_string)`` pairs rather than a dict,
-    so it cannot be updated in place with ``update()``; going through
-    :func:`pack_user_data` keeps it in the one shape readers understand.
-    """
+    """Return ``trajectory`` with ``values`` merged into its packed ``user_data``."""
     merged: Dict[str, Any] = {}
     for entry in trajectory.get('user_data') or []:
         if isinstance(entry, (list, tuple)) and len(entry) == 2:
@@ -128,11 +119,7 @@ def attach_user_data(trajectory: Trajectory, **values: Any) -> Trajectory:
 
 
 def ground_truth(trajectory: Trajectory, key: str = 'ground_truth') -> Any:
-    """A trajectory's gold label: the packed ``user_data`` entry first, the flat column second.
-
-    Both spellings carry the same label -- a twinkle pipeline packs ``user_data``, a swift scoring
-    row keeps dataset columns flat -- so a Reward reads one helper and works in either world.
-    """
+    """A trajectory's gold label: the packed ``user_data`` entry first, the flat column second."""
     value = user_data_get(trajectory.get('user_data'), key)
     if value is None:
         value = trajectory.get(key)
@@ -154,10 +141,7 @@ def msg_content_text(msg: Dict[str, Any]) -> str:
 def last_assistant_text(trajectory: Trajectory) -> str:
     """The newest assistant turn's text -- the completion a reward scores.
 
-    Multimodal messages carry content as a list of parts, so text goes through
-    :func:`msg_content_text` instead of being read as a plain string. The *last* assistant
-    turn: a conversation that went through tools has several, and the model's answer is
-    the turn it finished on.
+    Multimodal content is a list of parts, so text goes through :func:`msg_content_text`.
     """
     for message in reversed(trajectory.get('messages') or []):
         if isinstance(message, dict) and message.get('role') == 'assistant':
@@ -166,11 +150,7 @@ def last_assistant_text(trajectory: Trajectory) -> str:
 
 
 def conversation(trajectory: Trajectory) -> Trajectory:
-    """Only the conversational fields of ``trajectory``, without any model's encoding of it.
-
-    A rollout's trajectory also carries the policy's token fields; a different model (a reward
-    model, a judge) has to re-encode the conversation with its own template instead.
-    """
+    """Only the conversational fields of ``trajectory``; another model re-encodes them with its own template."""
     return {key: trajectory[key] for key in CONVERSATION_FIELDS if key in trajectory}
 
 
@@ -240,9 +220,8 @@ def _trainable_positions(input_ids: List[int], labels: List[int], completion_mas
     """
     in_labels = _input_order_labels(list(labels or []))
     if completion_mask is not None and len(completion_mask) != len(in_labels):
-        # A mask that disagrees with the labels is an encoding bug upstream; silently dropping
-        # it would count non-policy turns (API/human/replayed, mask==0) as trainable and skew
-        # every projection built on these positions.
+        # A mask disagreeing with the labels is an upstream encoding bug; dropping it silently
+        # would count non-policy turns (mask==0) as trainable.
         raise ValueError(f'completion_mask ({len(completion_mask)}) does not match labels '
                          f'({len(in_labels)}).')
     mask = _input_order_labels(list(completion_mask)) if completion_mask is not None else None

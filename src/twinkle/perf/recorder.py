@@ -1,11 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Wall-clock span recorder: a synchronous/async-agnostic timing primitive.
-
-The recorder is deliberately framework-free (no torch import) so it can time ANY
-callable, not just model code. Spans nest through a :mod:`contextvars` chain, so
-the same ``@timed`` decorator / ``span()`` block produces a call tree whether it
-runs in a plain thread or inside an ``await``-driven coroutine.
-"""
+"""Wall-clock span recorder: framework-free (no torch import), sync/async-agnostic via contextvars."""
 
 from __future__ import annotations
 
@@ -22,31 +16,21 @@ __all__ = ['TimeRecorder', 'default_recorder', 'timed', 'span', 'enable_perf', '
 
 _NS_PER_SEC = 1e9
 
-#: Cap on the raw event stream retained across ``reset(keep_events=True)`` calls. Windowed
-#: consumers (``phase_totals`` with an explicit window) need the events since their window
-#: opened -- one rollout iteration -- while the logging-cadence dumps keep flowing forever,
-#: so the stream is trimmed to this many most-recent events instead of growing unboundedly.
+#: Cap on the raw event stream retained across ``reset(keep_events=True)`` calls, so windowed
+#: consumers keep recent events without the stream growing unboundedly.
 _EVENT_STREAM_RETENTION = 100_000
 
-#: Source of ``_Span.sid``. Allocation happens at span construction, so a parent's
-#: sid is always SMALLER than its children's -- the ordering offline timeline
-#: analysis relies on when folding subtree self-times (see :mod:`.timeline`).
+#: Source of ``_Span.sid``: construction order guarantees a parent's sid is SMALLER than its
+#: children's -- the ordering offline timeline analysis relies on.
 _SPAN_IDS = itertools.count()
 
 
 class _Span:
     """One open timing interval, linked to its parent to form the nesting tree.
 
-    ``child_ns`` accumulates the total duration of DIRECT children while this span
-    is still open; ``self_ns`` (computed at close) is ``total - child_ns``. Storing
-    a parent POINTER rather than a shared stack list is what makes concurrent
-    contexts safe: each ``span()`` enter creates a fresh object and rebinds the
-    ContextVar to it, so two coroutines never mutate one another's chain.
-
-    ``sid`` (construction order, process-unique) and ``tid`` (owning thread id)
-    make a closed span a self-contained event: the id pair is what the offline
-    timeline rebuild keys its nesting edges and per-thread lanes on, since span
-    NAMES repeat while identities do not.
+    ``self_ns`` (at close) = total - direct children's ``child_ns``. A parent pointer (not a shared
+    stack) keeps concurrent contexts safe; ``sid``/``tid`` make each closed span a self-contained
+    event for offline timeline rebuilding (names repeat, identities do not).
     """
 
     __slots__ = ('name', 'parent', 'sid', 'tid', 'start_ns', 'child_ns')
@@ -82,10 +66,8 @@ class TimeRecorder:
         self._current: ContextVar[Optional[_Span]] = ContextVar('twinkle_perf_span', default=None)
         self._first_start_ns: Optional[int] = None
         self._last_end_ns: Optional[int] = None
-        # Append-only event stream for offline timeline analysis (see timeline.py):
-        # one 8-tuple per CLOSED span, in close order. Cleared by reset() except in
-        # the keep_events mode the windowed consumers need (see reset); snapshotted
-        # (not consumed) by trace_events().
+        # Append-only event stream: one 8-tuple per CLOSED span, in close order. Cleared by
+        # reset() unless keep_events; snapshotted (not consumed) by trace_events().
         self._events: List[Tuple[Optional[int], Optional[int], str, int, int, int, int, int]] = []
 
     # ------------------------------------------------------------------ control
@@ -93,12 +75,8 @@ class TimeRecorder:
     def __reduce__(self):
         """Pickle by reference to the process-wide recorder.
 
-        The recorder holds a threading.Lock, so any ``@timed`` wrapper that closes
-        over it is unpicklable. Ray serialises actor classes by value (the modified
-        class is dynamic), and a single ``@timed`` method then makes the whole
-        actor un-exportable ("cannot pickle '_thread.lock' object"). The recorder
-        is process-global state, so a worker must time into ITS OWN default
-        recorder rather than a stale copy.
+        The recorder holds a threading.Lock (unpicklable, which would break Ray actor export);
+        a worker must time into ITS OWN default recorder rather than a stale copy.
         """
         return (_get_default_recorder, ())
 
@@ -113,26 +91,19 @@ class TimeRecorder:
         return self._enabled
 
     def now_ns(self) -> int:
-        """Read the recorder's own clock (the same clock spans are stamped with).
+        """Read the recorder's own clock (independent of the enable gate).
 
-        Windowed consumers (e.g. ``phase_totals``) must stamp their window bounds with
-        THIS clock, not a second ``time.perf_counter_ns`` call site: the two would drift
-        apart under the test fake-clock and (worse) under any future clock swap, quietly
-        producing windows that select the wrong spans. Works whether the recorder is
-        enabled or not -- the clock is independent of the recording gate.
+        Windowed consumers must stamp window bounds with THIS clock, not a separate
+        ``time.perf_counter_ns`` call site, or windows drift under a fake/swapped clock.
         """
         return self._clock_ns()
 
     def reset(self, *, keep_events: bool = False) -> None:
         """Drop the accumulated aggregates and window bounds (e.g. between logging windows).
 
-        ``keep_events`` retains the raw event stream (bounded to the most recent
-        :data:`_EVENT_STREAM_RETENTION` events) so windowed consumers can still reduce
-        windows that straddle this reset -- the logging-cadence dump resets the
-        per-window aggregates while an outer consumer (a rollout iteration reading
-        ``phase_totals`` over its own explicit window) still needs the events recorded
-        before the dump. The aggregates and window bounds are always dropped: a dump
-        must report exactly the window since the last one.
+        ``keep_events`` retains the raw event stream (bounded to :data:`_EVENT_STREAM_RETENTION`)
+        so windowed consumers can reduce windows that straddle this reset. Aggregates and bounds
+        always drop: a dump must report exactly the window since the last one.
         """
         with self._lock:
             self._stats.clear()
@@ -149,10 +120,7 @@ class TimeRecorder:
     def span(self, name: str):
         """Time the wrapped block as ``name``; a no-op ``nullcontext`` when disabled.
 
-        Dispatching here (rather than inside the generator) keeps the disabled path
-        free of even a context-manager allocation, so a hot ``@timed`` function costs
-        nothing when profiling is off -- the no-op fast path the module contract
-        promises (mirrors rl-insight's ``_STATE.enabled`` short-circuit).
+        Dispatching here keeps the disabled path free of even a context-manager allocation.
         """
         if not self._enabled:
             return nullcontext()
@@ -201,9 +169,8 @@ class TimeRecorder:
             self._events.append(
                 (current.sid, parent_sid, current.name, current.tid, current.start_ns, end_ns, self_ns, total_ns))
             if len(self._events) > 2 * _EVENT_STREAM_RETENTION:
-                # A process that is never dumped (an actor the control side replaced but left
-                # alive) would otherwise grow the stream without bound: trim at twice the
-                # retention so a normal window (within it) never loses its events here.
+                # Trim at twice the retention so a never-dumped process cannot grow the stream
+                # unboundedly, while a normal window never loses its events here.
                 del self._events[:len(self._events) - _EVENT_STREAM_RETENTION]
             if self._first_start_ns is None or current.start_ns < self._first_start_ns:
                 self._first_start_ns = current.start_ns
@@ -211,11 +178,9 @@ class TimeRecorder:
                 self._last_end_ns = end_ns
 
     def timed(self, name: Optional[str] = None) -> Callable:
-        """Decorator recording one span per call; usable bare or with a name.
+        """Decorator recording one span per call; bare or named, sync or async.
 
-        Supports ``@recorder.timed``, ``@recorder.timed('name')``, sync and async
-        functions. A coroutine function stays a coroutine function (the wrapper is
-        ``async def`` and awaits), so timing brackets the full await lifecycle.
+        A coroutine function stays a coroutine function, so timing brackets the full await lifecycle.
         """
         # Bare usage: @recorder.timed  ->  name is actually the wrapped function.
         if callable(name):
@@ -251,14 +216,10 @@ class TimeRecorder:
     # ------------------------------------------------------------------ output
 
     def trace_events(self) -> List[Tuple[Optional[int], Optional[int], str, int, int, int, int, int]]:
-        """Snapshot the raw event stream: one tuple per CLOSED span, in close order.
+        """Snapshot (copy, not consume) the raw event stream: one tuple per CLOSED span, in close order.
 
-        Each event is ``(sid, parent_sid, name, tid, start_ns, end_ns, self_ns,
-        total_ns)`` -- identities and thread ids included, which is exactly what
-        the offline timeline transforms (:mod:`.timeline`) need to rebuild the
-        nesting tree, the per-thread lanes and the gaps between stations. Copy on
-        read (NOT consumed): aggregates keep accumulating afterwards, so this
-        pairs with ``reset()``'s window semantics exactly like ``summary()`` does.
+        Each event is ``(sid, parent_sid, name, tid, start_ns, end_ns, self_ns, total_ns)`` -- what
+        the offline timeline transforms need to rebuild nesting and per-thread lanes.
         """
         with self._lock:
             return list(self._events)
@@ -271,11 +232,7 @@ class TimeRecorder:
     def bubble_s(self) -> float:
         """Idle seconds in the recorded window: wall time not covered by any root span.
 
-        A root span (parent ``None``) is a top-level timed operation, so the union of the
-        root spans is the window's busy time and ``wall - busy`` is the gap spent waiting --
-        for data, for dispatch, for a peer rank. Clamped at 0 because concurrent roots can
-        overlap and over-count busy. Complements each span's ``self_s`` (idle *inside* a
-        span, between its children) with the idle *between* top-level spans.
+        Clamped at 0 because concurrent roots can overlap and over-count busy time.
         """
         with self._lock:
             wall_ns = self._wall_ns()
@@ -318,12 +275,7 @@ class TimeRecorder:
         return {'enabled': self._enabled, 'wall_s': wall_s, 'spans': spans, 'tree': build(None)}
 
     def flat_summary(self, prefix: str = 'perf/') -> Dict[str, float]:
-        """Flatten the aggregate to ``dict[str, float]`` for merging into metrics.
-
-        Keys are namespaced (``{prefix}{span}/{field}``) so they never collide with
-        the consumer's own metric names; every value is a float so the dict can be
-        merged directly into a step-metrics dict or a ``MetricRecord.values``.
-        """
+        """Flatten to ``dict[str, float]`` with namespaced keys (``{prefix}{span}/{field}``) for metric merge."""
         out: Dict[str, float] = {}
         with self._lock:
             stats = dict(self._stats)
@@ -339,20 +291,10 @@ class TimeRecorder:
     def phase_totals(self, *, exclude: Tuple[str, ...] = (), window: Optional[Tuple[int, int]] = None) -> Dict[str, float]:
         """Per-name union-of-intervals totals in seconds, minus the excluded spans' union.
 
-        Unlike ``_stats`` (which SUMS durations, so nested spans double-count against
-        their parents), this reduces the closed event stream by name: each name's total
-        is the union of its intervals, so overlaps fold and nesting is not counted
-        twice. ``exclude`` names form a merged exclusion band (their union, merged
-        across overlapping/adjacent intervals) subtracted from every other name AND
-        from the window -- the caller's "this time was logging, not work" carve-out.
-
-        ``window`` (start_ns, end_ns) bounds the reduction; defaults to the recorded
-        window (first start .. last end). Returns ``{'<name>': seconds}`` plus
-        ``{'window': seconds}`` for the bounded wall time.
-
-        Training-agnostic on purpose: the recorder knows intervals and names, never
-        what a "batch" or "rollout" is -- recipes phase-name freely and consume the
-        dict (e.g. folded into a ThroughputMetric via its ``timings=`` input).
+        Unlike ``_stats`` (sums durations, double-counting nesting), each name's total is the union
+        of its intervals. ``exclude`` names form a merged band subtracted from every other name AND
+        from the window. ``window`` (start_ns, end_ns) defaults to the recorded window; stamp bounds
+        with ``now_ns``. Returns ``{'<name>': seconds}`` plus ``{'window': seconds}``.
         """
         with self._lock:
             events = list(self._events)
@@ -438,11 +380,7 @@ timed = default_recorder.timed
 
 @contextmanager
 def span(name: str) -> Generator[None, None, None]:
-    """Module-level ``with span('data'):`` bound to :data:`default_recorder`.
-
-    Delegates to the recorder, which short-circuits to a ``nullcontext`` when the
-    default recorder is off; the ``with`` below is transparent to that fast path.
-    """
+    """Module-level ``with span('data'):`` bound to :data:`default_recorder` (no-op when off)."""
     with default_recorder.span(name):
         yield
 

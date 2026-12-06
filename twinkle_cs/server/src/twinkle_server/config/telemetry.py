@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Telemetry pipeline configuration model."""
 from __future__ import annotations
 import os
 

@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Shared request identity and authentication headers."""
 
 # -- request id --
 H_REQUEST_ID = 'x-request-id'

@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Exercise real controller/storage decisions against a controllable runtime."""
 from __future__ import annotations
 from tests.server.training.helpers import Clock, Runtime, setup, request, create
 

@@ -1,11 +1,7 @@
-"""The CP contract of MegatronStrategy.reduce_loss, as pure CPU arithmetic.
+# Copyright (c) ModelScope Contributors. All rights reserved.
 
-Both bridge backends force calculate_per_token_loss=True, so mcore never divides the loss by
-the returned count: DDP sums grads over the DP-with-CP group unscaled and finalize_model_grads
-applies 1/sum(num_tokens). The effective backward scale per replica is therefore
-backward_scale / (cp_size * returned_count), and reduce_loss must return (loss * cp_size, count)
-to land on 1/count. The pre-fix (loss, count // cp_size) only matched when the division was
-exact; with the count=1 sentinel (GRPO/GPG) it silently scaled grads by 1/cp_size.
+"""reduce_loss must return (loss * cp_size, count): mcore sums grads unscaled over DP-with-CP
+and applies 1/sum(num_tokens), so the effective backward scale must land on 1/count.
 """
 from types import SimpleNamespace
 

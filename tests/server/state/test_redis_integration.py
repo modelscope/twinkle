@@ -1,17 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Redis integration tests for cross-worker visibility and concurrent writes.
-
-Pins two contracts of the shared ``RedisBackend``:
-- writes from one ``ServerState`` are visible to a second instance over the
-  same key prefix (cross-worker visibility);
-- concurrent writes of distinct keys never tear, and concurrent writes of the
-  same key always commit one of the writers' values intact.
-
-Runs against a real Redis instance at ``REDIS_URL`` (default
-``redis://localhost:6379/0``). When the URL is unreachable the whole module
-is skipped — these tests are explicitly Docker-dependent and must run
-against the local stack rather than the in-process mock.
-"""
+"""Requires a real Redis at TWINKLE_TEST_REDIS_URL (default redis://localhost:6379/0); skipped when unreachable."""
 from __future__ import annotations
 
 import asyncio
@@ -79,12 +67,8 @@ async def shared_backend(isolation_prefix: str):
 
 @pytest.fixture
 def make_state(isolation_prefix: str):
-    """Factory for fresh ``ServerState`` instances over the same shared key prefix.
-
-    Each call returns a NEW ``RedisBackend`` (separate connection pool) so the
-    tests genuinely exercise cross-instance behaviour rather than two views
-    of the same client.
-    """
+    """Each call returns a NEW RedisBackend (separate connection pool) over the same
+    key prefix, so tests exercise real cross-instance behaviour."""
     created: list[ServerState] = []
 
     def _make() -> ServerState:
@@ -221,26 +205,14 @@ async def test_concurrent_replica_registration(make_state) -> None:
 
 
 # ---------- Manager-level atomic-update guarantees ----------------------- #
-#
-# These tests pin the contract that the manager-level RMW paths
-# (``SessionManager.touch`` and ``FutureManager.store_status``) go through
-# ``StateBackend.update_atomic``, so a concurrent retry cannot lose a freshly
-# committed write.
+# Manager RMW paths (touch / store_status) must ride update_atomic so retries cannot lose committed writes.
 
 
 @pytest.mark.asyncio
 async def test_concurrent_session_touch_monotonic_heartbeat(make_state) -> None:
-    """Two workers racing ``touch`` on the same session leave the persisted
-    ``last_heartbeat`` monotonically advancing — the final value must be ≥ the
-    test start time, proving no write got permanently swallowed.
-
-    ``SessionManager.touch`` rides on :meth:`StateBackend.update_atomic`, which
-    serializes read+write under one critical section. Under heavy WATCH
-    contention a small fraction of touches may surface as ``False`` (backend
-    exhausted its retry budget); those are best-effort heartbeats — the next
-    heartbeat from the same client succeeds and the persisted timestamp keeps
-    advancing, which is the contract we actually care about.
-    """
+    """Racing touches must leave last_heartbeat monotonically advancing (>= test start).
+    Under heavy WATCH contention some touches may return False (retry budget exhausted);
+    those are best-effort and the persisted timestamp must still advance."""
     import time
     a = make_state()
     b = make_state()
@@ -268,11 +240,8 @@ async def test_concurrent_session_touch_monotonic_heartbeat(make_state) -> None:
 
 @pytest.mark.asyncio
 async def test_concurrent_future_update_no_state_regression(make_state) -> None:
-    """Once a future is recorded as ``completed`` a concurrent ``pending``
-    write must not regress it back. ``FutureManager.store_status`` goes
-    through :meth:`StateBackend.update_atomic`, whose transform drops the
-    write entirely when ``new_status`` would walk a terminal status back to
-    a non-terminal one."""
+    """A concurrent 'pending' write must not regress a 'completed' future;
+    store_status rides update_atomic, which drops terminal-to-non-terminal writes."""
     a = make_state()
     b = make_state()
     request_id = f'req-{uuid.uuid4().hex[:6]}'

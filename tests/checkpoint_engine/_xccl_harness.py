@@ -1,10 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Multi-card harness for :class:`XCCLCheckpointEngine`: one trainer (cuda:0) + ``n_recv`` receivers.
-
-Everything the children need lives here, because spawned processes have to import it. Nothing
-is stubbed: the real engine, a real XCCL group, real zmq. The expected weights are built by the
-parent, independently of the engine code.
-"""
+"""Multi-card harness for :class:`XCCLCheckpointEngine` (nothing stubbed); spawned children import everything from here."""
 from __future__ import annotations
 
 import asyncio
@@ -35,9 +30,8 @@ def _child_setup(device_index: int) -> None:
 
     # Production engines run inside Ray actors; the node IP is the only Ray dependency.
     twinkle.infra.node_ip = lambda: '127.0.0.1'
-    # Result-queue tensors must outlive the sender: torch's default CPU sharing hands over a
-    # file descriptor served by the sending process's resource_sharer socket, and a child that
-    # has put its last message and exited takes that socket with it.
+    # Result-queue tensors must outlive the sender: the default CPU sharing strategy's
+    # resource_sharer socket dies with the sending child.
     torch.multiprocessing.set_sharing_strategy('file_system')
     torch.cuda.set_device(device_index)
 

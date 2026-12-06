@@ -1,6 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-# The version is never written here: every distribution reads the single VERSION file at the
-# repository root (see twinkle_cs/README.md).
+# Never hardcode a version here: all distributions read the repository-root VERSION file.
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 

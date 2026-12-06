@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 from tests.server.task_queue.helpers import _DummyState, _AllowingRateLimiter, _DummyQueue
 import asyncio
 import pytest
@@ -218,7 +220,7 @@ async def test_submit_and_peek_returns_completed_envelope_and_persists():
 
     assert env.status == 'completed'
     assert env.result == result
-    # The future record is now the single delivery channel: the result IS persisted.
+    # The future record is the single delivery channel: the result IS persisted.
     assert any(args[1] == 'completed' for args, _ in queue.state.records)
 
 
@@ -349,9 +351,8 @@ async def test_submit_and_peek_preflight_rejection_raises_without_writing_or_que
 
 @pytest.mark.asyncio
 async def test_submit_and_peek_honors_explicit_request_id():
-    # run_submit generates the request_id up front (to claim the seq dedup key
-    # atomically) and threads it through submit_and_peek; the future record and the
-    # returned envelope must use that exact id, not a freshly generated one.
+    # run_submit generates request_id up front (atomic seq dedup claim); the future
+    # record and returned envelope must use that exact id, not a fresh one.
     queue = _DummyQueue()
     queue.enable_compute_worker()
 

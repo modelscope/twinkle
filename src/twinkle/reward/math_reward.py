@@ -75,9 +75,8 @@ class MathReward(Reward):
         rewards = []
         for trajectory in trajectories:
             prediction = last_assistant_text(trajectory)
-            # The gold lives in the trajectory's user_data (or flat column); an absent key falls
-            # back to scoring the completion against itself (compare degenerates, never raises).
-            # The test is `is None`: a gold of 0 is a real label, not a missing one.
+            # Absent gold falls back to scoring the completion against itself; the test is
+            # ``is None`` so a gold of 0 stays a real label.
             gold = ground_truth(trajectory, self.ground_truth_key)
             if gold is None:
                 gold = prediction

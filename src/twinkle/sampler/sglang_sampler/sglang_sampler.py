@@ -1,7 +1,9 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 import asyncio
 import atexit
+import json
 import os
+import tempfile
 import uuid
 from copy import copy
 from typing import Any, Dict, List, Optional, Type, Union
@@ -30,24 +32,11 @@ logger = get_logger()
 
 @remote_class(max_concurrency=SAMPLER_MAX_CONCURRENCY)
 class SGLangSampler(Sampler, CheckpointEngineMixin, SGLangDeltaSamplerMixin):
-    """An sglang-based sampler using :class:`SGLangEngine`.
+    """An sglang-based sampler using :class:`SGLangEngine`; mirrors :class:`vLLMSampler`.
 
-    Mirrors :class:`vLLMSampler`: tensor parallelism is taken from the visible devices unless given
-    explicitly, sampling is dispatched across data-parallel actors, and weights arrive over the
-    checkpoint engine's NCCL/HCCL broadcast.
-
-    Two things differ from the vLLM sampler, both following from sglang's design:
-
-    - Weight transport is simpler. sglang's ``update_weights_from_tensor`` serialises to its own TP
-      workers, so there is no ZMQ-plus-CUDA-IPC layer to maintain here; :class:`SGLangEngine` streams
-      the received tensors into it a bucket at a time.
-    - :meth:`sleep`/:meth:`wake_up` need ``enable_memory_saver=True`` in ``engine_args``, and release by
-      region rather than by level. Without it they log a warning and do nothing.
-
-    Not supported:
-        LoRA-only weight sync. sglang registers adapters from a path, not from tensors, so
-        ``sync_weights(merge_and_sync=False)`` cannot push adapter deltas incrementally -- use the
-        default ``sync_weights(merge_and_sync=True)``, which sends merged base weights.
+    :meth:`sleep`/:meth:`wake_up` need ``enable_memory_saver=True`` in ``engine_args``. LoRA-only weight
+    sync is not supported (sglang registers adapters from a path, not tensors): use the default
+    ``sync_weights(merge_and_sync=True)``, which sends merged base weights.
     """
 
 
@@ -80,10 +69,8 @@ class SGLangSampler(Sampler, CheckpointEngineMixin, SGLangDeltaSamplerMixin):
         # keeps per-input adapters from re-registering the same adapter on every request.
         self._registered_loras: Dict[str, str] = {}
 
-        # A dedicated background event loop, for the same reason vLLMSampler has one, plus one reason
-        # specific to sglang: the engine must be *constructed* on the loop that will drive it, so that
-        # sglang pins its tokenizer_manager handle loop to that loop. See SGLangEngine's class
-        # docstring for what breaks otherwise.
+        # The engine must be *constructed* on the loop that will drive it, so sglang pins its
+        # tokenizer_manager handle loop to that loop (see SGLangEngine's class docstring).
         self._start_async_loop()
 
         # Engine request ids currently mid-generation, so shutdown / replica removal can abort them.
@@ -92,9 +79,8 @@ class SGLangSampler(Sampler, CheckpointEngineMixin, SGLangDeltaSamplerMixin):
 
         from .sglang_engine import SGLangEngine, sglang_engine_arg_names
         engine_kwargs = dict(engine_args) if engine_args else {}
-        # User-set keys are validated fail-loud BEFORE twinkle's defaults merge in (same contract
-        # as vLLM's engine_kwargs guard): a typo'd or retired knob the user set on purpose must
-        # raise, not warn-and-vanish in the engine's injected-key filter downstream.
+        # User-set keys are validated fail-loud BEFORE twinkle's defaults merge in: a typo'd or retired
+        # knob the user set on purpose must raise, not warn-and-vanish in the engine's injected-key filter.
         accepted = sglang_engine_arg_names()
         if accepted is not None:
             own_params = {'tensor_parallel_size', 'data_parallel_size', 'enable_memory_saver'}
@@ -121,6 +107,12 @@ class SGLangSampler(Sampler, CheckpointEngineMixin, SGLangDeltaSamplerMixin):
         if 'random_seed' not in engine_kwargs:
             engine_kwargs['random_seed'] = 42 + Platform.get_rank()
 
+        # Normalize peft target suffixes into sglang's fused module vocabulary, and teach sglang the
+        # Qwen3.5 GDN in_proj_ba geometry when an adapter targets it (see sglang_lora / sglang_ext_models).
+        self._sglang_lora_cache_root = os.path.join(tempfile.gettempdir(), 'twinkle_sglang_lora')
+        self._base_model_config = None
+        self._prepare_sglang_lora_targets(engine_kwargs)
+
         self.engine: SGLangEngine = self._run_in_loop(self._create_engine_async(SGLangEngine, model_id, engine_kwargs))
 
         self._shutdown_called = False
@@ -129,6 +121,34 @@ class SGLangSampler(Sampler, CheckpointEngineMixin, SGLangDeltaSamplerMixin):
     async def _create_engine_async(self, engine_cls, model_id, engine_kwargs):
         """Create the engine on the background loop, which sglang then binds its handle loop to."""
         return engine_cls(model_id=model_id, **engine_kwargs)
+
+    def _load_base_model_config(self) -> Dict[str, Any]:
+        """The base model's config.json (text dims / architectures), read once from the hub cache."""
+        if self._base_model_config is None:
+            local = HubOperation.download_model(model_id_or_path=self.model_id)
+            with open(os.path.join(local, 'config.json'), encoding='utf-8') as f:
+                self._base_model_config = json.load(f)
+        return self._base_model_config
+
+    def _prepare_sglang_lora_targets(self, engine_kwargs: Dict[str, Any]) -> None:
+        """Map ``lora_target_modules`` peft suffixes to sglang fused names; enable in_proj_ba support.
+
+        sglang reserves LoRA buffers at startup from its fused vocabulary only. When ``in_proj_ba`` is
+        targeted, activate the external model package (imported in every TP worker) that teaches sglang
+        the geometry.
+        """
+        from . import sglang_lora
+
+        targets = engine_kwargs.get('lora_target_modules')
+        if isinstance(targets, (list, tuple, set)):
+            targets = sglang_lora.normalize_target_modules(targets)
+            engine_kwargs['lora_target_modules'] = targets
+        if not isinstance(targets, list) or 'in_proj_ba' not in targets:
+            return
+        # The external package registers Qwen3.5 subclasses under the stock architecture names that
+        # teach sglang's LoRA memory pool the in_proj_ba geometry. sglang imports it in every TP worker.
+        os.environ['SGLANG_EXTERNAL_MODEL_PACKAGE'] = 'twinkle.sampler.sglang_sampler.sglang_ext_models'
+        logger.info('sglang LoRA: activated in_proj_ba support via external model package')
 
     @remote_function(dispatch='all', collect='first', lazy_collect=False)
     def apply_patch(self, patch_cls: Union[Patch, Type[Patch], str], **kwargs) -> None:
@@ -180,9 +200,8 @@ class SGLangSampler(Sampler, CheckpointEngineMixin, SGLangDeltaSamplerMixin):
     ) -> SampleResponse:
         """Sample a single input asynchronously.
 
-        ``request_id`` is this generation's engine handle (sglang's ``rid``): auto-generated when not given,
-        and registered as in-flight for the duration of the call so :meth:`abort_all_inflight` (server
-        shutdown) and replica removal can interrupt it. Mirrors ``vLLMSampler._sample_single``.
+        ``request_id`` (sglang's ``rid``) is auto-generated when not given and registered as in-flight
+        so :meth:`abort_all_inflight` and replica removal can interrupt it.
         """
         if request_id is None:
             request_id = uuid.uuid4().hex
@@ -231,9 +250,8 @@ class SGLangSampler(Sampler, CheckpointEngineMixin, SGLangDeltaSamplerMixin):
             adapter_path: Optional LoRA adapter path, registered under ``adapter_name`` before sampling.
 
             adapter_paths: Per-input LoRA paths, one entry per input (``None`` entries sample from the
-                base model). sglang carries the adapter per request (``lora_path``) and admits up to
-                ``max_loras_per_batch`` of them in one running batch, so several adapters can be served
-                concurrently without serializing. Mutually exclusive with ``adapter_path``.
+                base model); several adapters can be served concurrently. Mutually exclusive with
+                ``adapter_path``.
 
             session_id: Routing key: calls sharing it go to the same replica.
 
@@ -244,9 +262,8 @@ class SGLangSampler(Sampler, CheckpointEngineMixin, SGLangDeltaSamplerMixin):
             In Ray mode with several replicas, a list of inputs is spread request by request over the
             least loaded replicas; ``adapter_paths`` is a list too, so it stays aligned with ``inputs``.
         """
-        # One sampling path: the blocking sample is the async core driven to completion on the loop. The
-        # non-blocking ``submit`` schedules the SAME coroutine on this loop and hands back a Future, so
-        # an overlapped RL rollout and a plain blocking call cannot drift.
+        # One sampling path: blocking sample drives the async core to completion; ``submit`` schedules
+        # the SAME coroutine and hands back a Future, so the two cannot drift.
         with self._gate().read():
             return self._run_in_loop(
                 self._generate_inputs(
@@ -271,10 +288,8 @@ class SGLangSampler(Sampler, CheckpointEngineMixin, SGLangDeltaSamplerMixin):
     ) -> List[SampleResponse]:
         """The async generation core shared by the blocking :meth:`sample` and the non-blocking ``submit``.
 
-        Mirrors :meth:`vLLMSampler._generate_inputs`. Adapters are registered with the async
-        ``_aregister_lora`` rather than the blocking ``_register_lora`` because this already runs inside
-        the event loop -- ``_register_lora`` would call ``_run_in_loop`` and deadlock on itself.
-        ``use_base_model`` drops the adapter so the base weights are sampled.
+        Adapters are registered with the async ``_aregister_lora``: the blocking ``_register_lora`` would
+        call ``_run_in_loop`` from inside the loop and deadlock. ``use_base_model`` drops the adapter.
         """
         if sampling_params is None:
             sampling_params = SamplingParams()
@@ -314,9 +329,8 @@ class SGLangSampler(Sampler, CheckpointEngineMixin, SGLangDeltaSamplerMixin):
             registered = await self._aregister_lora(adapter_path, adapter_name)
             lora_names = [registered or (adapter_name or None)] * len(encoded_inputs)
 
-        # ``request_id`` is the caller-side handle for async control (server submit/abort): taken from
-        # the raw inputs before encoding (the encoder does not carry it) and handed to the engine as
-        # the request id, so an abort can address this exact generation.
+        # ``request_id`` is the caller-side handle for submit/abort: taken from the raw inputs before
+        # encoding (the encoder does not carry it) and handed to the engine so an abort can address it.
         request_ids = [input.get('request_id') for input in inputs_list]
 
         return await self._gather_generation_tasks(
@@ -360,10 +374,8 @@ class SGLangSampler(Sampler, CheckpointEngineMixin, SGLangDeltaSamplerMixin):
     ) -> List[PoolingResponse]:
         """Run a pooling forward (embedding / classify) for each input.
 
-        The pooling counterpart of :meth:`sample`, sharing its dispatch, trajectory encoding, LoRA
-        registration and image extraction. The engine must have been started with ``is_embedding=True``
-        in ``engine_args`` for these models; that flag is what routes the model to sglang's pooling
-        forward. Without it sglang has no pooling head to run and :meth:`SGLangEngine.encode` raises.
+        The engine must have been started with ``is_embedding=True`` in ``engine_args`` for these models,
+        or :meth:`SGLangEngine.encode` raises.
 
         Args:
             inputs: Either InputFeature(s) or Trajectory(s). Trajectories are encoded with
@@ -449,42 +461,54 @@ class SGLangSampler(Sampler, CheckpointEngineMixin, SGLangDeltaSamplerMixin):
                               adapter_name: Optional[str] = None) -> Optional[str]:
         """Async :meth:`_register_lora`: register an adapter on the event loop, return its ``lora_path``.
 
-        Split out so the async generation core (``_generate_inputs``) can ``await`` it directly; calling
-        the blocking ``_register_lora`` from inside the loop would re-enter ``_run_in_loop`` and deadlock.
-
-        Cached by path: ``load_lora_adapter`` on an already-registered name is an error, and per-input
-        adapters would otherwise re-register the same adapter once per request. When no name is given
-        one is generated, because several distinct adapters cannot all be called 'default'.
+        Must be awaited directly inside the loop (the blocking wrapper would deadlock). Cached by path:
+        re-registering a name is an error; unnamed adapters get generated distinct names.
         """
         if adapter_path is None:
             return None
         if adapter_path in self._registered_loras:
             return self._registered_loras[adapter_path]
         lora_name = adapter_name or f'lora_{len(self._registered_loras)}'
-        # Reserve the entry BEFORE the awaits: two concurrent registrations of DISTINCT unnamed
-        # adapters would otherwise read the same ``len`` here, register under one shared name, and
-        # silently overwrite each other's weights. The reservation itself advances the count so the
-        # next registration gets a different name; a failed load rolls the reservation back.
+        # Reserve the entry BEFORE the awaits: concurrent registrations of distinct unnamed adapters
+        # would otherwise share one name and overwrite each other; a failed load rolls it back.
         self._registered_loras[adapter_path] = lora_name
         logger.info(f'Loading LoRA {lora_name!r} from {adapter_path}')
         try:
-            # Offload the (blocking) hub download off the event loop so it cannot stall other in-flight
-            # generations sharing this loop. Inside the rollback domain: a failed download must not leave
-            # the reservation behind, or later registrations of the same path would hit the cache and hand
-            # the engine a name that was never loaded.
+            # Offload the blocking hub download off the event loop; inside the rollback domain so a
+            # failed download cannot leave a cached name that was never loaded.
             local_path = await asyncio.to_thread(HubOperation.download_model, model_id_or_path=adapter_path)
+            local_path = await asyncio.to_thread(self._normalize_adapter_for_sglang, local_path)
             await self.engine.load_lora_adapter(lora_name=lora_name, lora_path=local_path)
         except BaseException:
             self._registered_loras.pop(adapter_path, None)
             raise
         return lora_name
 
-    def _register_lora(self, adapter_path: Optional[str], adapter_name: Optional[str] = None) -> Optional[str]:
-        """Register an adapter with sglang and return the name to send as ``lora_path``.
+    def _normalize_adapter_for_sglang(self, local_path: str) -> str:
+        """Return a path sglang can load: a normalized copy in a twinkle-owned cache dir when the adapter
+        has a regex target_modules or a GDN split; the user's checkpoint is never touched."""
+        from safetensors import safe_open
+        from . import sglang_lora
 
-        Blocking wrapper over :meth:`_aregister_lora` for callers outside the event loop (``encode``,
-        ``sample_stream``).
-        """
+        config_path = os.path.join(local_path, 'adapter_config.json')
+        weights_path = os.path.join(local_path, 'adapter_model.safetensors')
+        if not os.path.isfile(config_path) or not os.path.isfile(weights_path):
+            return local_path
+        with open(config_path, encoding='utf-8') as f:
+            adapter_config = json.load(f)
+        with safe_open(weights_path, framework='pt') as f:
+            keys = list(f.keys())
+        if not sglang_lora.needs_normalization(adapter_config, keys):
+            return local_path
+        os.makedirs(self._sglang_lora_cache_root, exist_ok=True)
+        normalized = sglang_lora.materialize_normalized_adapter(
+            local_path, self._load_base_model_config(), self._sglang_lora_cache_root)
+        logger.info(f'sglang LoRA: normalized adapter {local_path} -> {normalized}')
+        return normalized
+
+    def _register_lora(self, adapter_path: Optional[str], adapter_name: Optional[str] = None) -> Optional[str]:
+        """Register an adapter and return its ``lora_path`` name; blocking wrapper for callers outside
+        the event loop (``encode``, ``sample_stream``)."""
         return self._run_in_loop(self._aregister_lora(adapter_path, adapter_name))
 
     def sample_stream(
@@ -494,10 +518,10 @@ class SGLangSampler(Sampler, CheckpointEngineMixin, SGLangDeltaSamplerMixin):
         adapter_name: str = '',
         adapter_path: Optional[str] = None,
     ):
-        """Yield ``(delta_text, finish_reason)`` for a single input, mirroring ``vLLMSampler``.
+        """Yield ``(delta_text, finish_reason)`` for a single input.
 
-        Deliberately undecorated: streaming is inherently one request on one engine, so there is
-        nothing for ``slice_dp`` to slice, and a generator cannot cross Ray's result boundary.
+        Deliberately undecorated: one request on one engine, and a generator cannot cross Ray's result
+        boundary.
         """
         if sampling_params is None:
             sampling_params = SamplingParams()
@@ -520,6 +544,12 @@ class SGLangSampler(Sampler, CheckpointEngineMixin, SGLangDeltaSamplerMixin):
                     lora_name=lora_name,
                     image_data=self._extract_image_data(feat),
                 ))
+
+    def sample_stream_to_queue(self, queue, inputs, sampling_params=None, adapter_name='', adapter_path=None):
+        """Push streaming deltas to a cross-process Ray queue (the generator itself cannot cross Ray's
+        result boundary); used by the server's /twinkle/sample_stream route."""
+        from twinkle.utils.streaming import stream_to_queue
+        stream_to_queue(self, queue, inputs, sampling_params, adapter_name, adapter_path)
 
     @remote_function(dispatch='all', collect='first', lazy_collect=False)
     @timed
@@ -553,11 +583,8 @@ class SGLangSampler(Sampler, CheckpointEngineMixin, SGLangDeltaSamplerMixin):
     ):
         """Receive weights from the trainer and stream them into sglang.
 
-        With no ``weights`` argument, the checkpoint engine supplies an async generator from its
-        NCCL/HCCL/CUDA IPC transport. A local naive caller can instead provide the model's synchronous
-        generator directly. Either iterator is handed straight to :meth:`SGLangEngine.update_weights`,
-        which consumes it one tensor at a time into a bucket and forwards each full bucket to sglang.
-        Peak extra memory is one bucket rather than a second copy of the model.
+        With no ``weights`` argument the checkpoint engine supplies an async generator; either iterator
+        is consumed one tensor at a time into a bucket, so peak extra memory is one bucket.
 
         Args:
             base_sync_done: If True, this would be a LoRA-only sync.
@@ -583,11 +610,7 @@ class SGLangSampler(Sampler, CheckpointEngineMixin, SGLangDeltaSamplerMixin):
 
     @remote_function(dispatch='all', collect='first', lazy_collect=False)
     def shutdown(self):
-        """Shut down the sglang engine and the background event loop.
-
-        Registered via atexit so it runs on process exit before GC tears objects down in an
-        unpredictable order. Idempotent.
-        """
+        """Shut down the sglang engine and the background event loop; registered via atexit, idempotent."""
         if self._shutdown_called:
             return
         self._shutdown_called = True

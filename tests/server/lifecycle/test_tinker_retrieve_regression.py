@@ -1,9 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Tinker /retrieve_future wire regression.
-
-The tinker endpoint's response shape and status-code semantics must be unchanged by
-this spec, across all three shapes: ``try_again`` / ``{error, category}`` / bare
-result. It shares the poll_config window but keeps its own wire contract.
+"""The tinker /retrieve_future wire contract (try_again / {error, category} / bare result)
+must stay unchanged; it shares the poll_config window but keeps its own wire shape.
 """
 from __future__ import annotations
 

@@ -509,6 +509,7 @@ The training service can load the model when a request arrives and release the d
 | `min_replicas` | The number of training instances kept at startup. When set to `0`, the first training run has to wait for the model to load. |
 | `max_replicas` | The maximum number of training instances to start. |
 | `max_loras` | The maximum number of LoRA training runs each instance holds at the same time. LoRA mode only. |
+| `kernels` | Kernel ops to install, e.g. `[fla]` for FLA on Ascend. Transformers backend only; ops the current device lacks are skipped. |
 | `idle_timeout_s` | How long a training run stays idle before its handle is released automatically, in seconds. Heartbeats and result polling do not extend this time, and training runs that are queued or executing are not interrupted by it. |
 | `adapter_config.adapter_timeout` | How long the client can go without sending a session heartbeat before the training handle is released, in seconds, default `1800`. The SDK sends heartbeats automatically; set it to `null` to disable this check, but the handle still becomes invalid after the session is deleted. |
 | `adapter_config.adapter_max_lifetime` | The maximum time a training handle is kept from its creation, in seconds, default `36000` (10 hours). Set it to `null` to remove this limit. |

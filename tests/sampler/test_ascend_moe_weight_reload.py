@@ -116,7 +116,7 @@ def test_moe_sync_restores_checkpoint_layout_and_preserves_runtime_storage(reloa
     live = (experts.w13_weight, experts.w2_weight)
     for step in range(2):
         weights = {'gate_up_proj': torch.randn(1, 1024, 2048), 'down_proj': torch.randn(1, 2048, 512)}
-        # The unbracketed loader reproduces the reported [128, 256] vs [128, 2048] mismatch.
+        # The unbracketed loader hits a shape mismatch on the transposed runtime layout.
         with pytest.raises(RuntimeError, match='must match'):
             experts.load_weight('gate_up_proj', weights['gate_up_proj'])
         worker.load_synced_weights(weights)

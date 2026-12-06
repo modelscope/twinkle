@@ -1,26 +1,8 @@
 #!/usr/bin/env python
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Test STANDALONE weight synchronization between training model and vLLM sampler.
+"""Standalone training-model -> vLLM weight-sync test; also runnable as a script (Ray, 2+ GPUs).
 
-This script serves as both a test and a minimal demo of the weight sync flow
-used during RL training:
-
-    1. Create TransformersModel (with real weights) and vLLMSampler (with dummy weights)
-    2. Sample with dummy weights → garbage output
-    3. Sync weights from Model → Sampler via CheckpointEngineManager (NCCL broadcast)
-    4. Sample with synced weights → coherent output
-    5. Verify that outputs differ (proof that weights were synced)
-
-Usage:
-    # 2 model GPUs + 2 sampler GPUs (requires 4 GPUs)
-    CUDA_VISIBLE_DEVICES=0,1,2,3 python tests/sampler/test_weight_sync.py --model-gpus 2 --sampler-gpus 2
-
-    # 1 model GPU + 1 sampler GPU (requires 2 GPUs)
-    CUDA_VISIBLE_DEVICES=0,1 python tests/sampler/test_weight_sync.py
-
-Note:
-    - Requires Ray and multiple GPUs
-    - Set TEST_MODEL_ID environment variable to use a different model
+Env: TEST_MODEL_ID selects the model.
 """
 
 import argparse
@@ -47,11 +29,8 @@ pytestmark = [pytest.mark.slow, pytest.mark.accel(2)]
 
 @pytest.fixture(autouse=True)
 def _twinkle_ray_isolation():
-    # twinkle.initialize is once-per-process: RayHelper caches the ResourceManager from the FIRST
-    # call and the shared registry's group config is first-write-wins. When the tiered suite runs
-    # several ray-mode weight-sync tests in one pytest process, a later test's different topology
-    # is silently ignored (it inherits this test's groups/placements) and leaked actors keep GPU
-    # memory. Release everything after each test so the next initialize builds its own topology.
+    # twinkle.initialize is once-per-process (first topology wins); shut down after each test so
+    # the next initialize builds its own topology and leaked actors release GPU memory.
     yield
     import twinkle
     twinkle.shutdown()
@@ -87,9 +66,7 @@ def get_model_path():
     return MODEL_ID
 
 
-# =============================================================================
 # Test: Standalone Weight Sync
-# =============================================================================
 
 
 @pytest.mark.skipif(
@@ -101,19 +78,8 @@ def get_model_path():
     reason='vllm not installed',
 )
 def test_standalone_weight_sync(model_gpus: int = 1, sampler_gpus: int = 1):
-    """Test weight sync in STANDALONE mode (model and sampler on different GPUs).
-
-    Architecture:
-        Model workers  : GPU 0 .. model_gpus-1   (training, real weights)
-        Sampler workers: GPU model_gpus .. total-1 (inference, dummy weights)
-
-    Weight sync flow (managed by CheckpointEngineManager):
-        1. prepare             — allocate NCCL buffers, ZMQ metadata server
-        2. build_topology      — model[0]→rank0 (source), sampler→rank1..N
-        3. init_process_group  — temporary NCCL group
-        4. send / receive      — NCCL broadcast (parallel)
-        5. finalize            — release buffers, close ZMQ
-    """
+    """Weight sync in standalone mode: model and sampler on different GPUs, NCCL broadcast
+    managed by CheckpointEngineManager."""
     from transformers import AutoTokenizer
 
     import twinkle
@@ -215,11 +181,8 @@ def test_standalone_weight_sync(model_gpus: int = 1, sampler_gpus: int = 1):
     # test lora-only sync
 
     sync_start = time.time()
-    # Current contract: an enable_lora receiver takes merge_and_sync=False -- the first call syncs
-    # the base (renamed to vLLM's .base_layer params), later calls sync only the LoRA delta of the
-    # auto-detected default adapter. (The old positional adapter-name argument is gone; passing
-    # 'default' positionally landed in merge_and_sync and sent canonical names the LoRA-wrapped
-    # receiver does not expose.)
+    # An enable_lora receiver takes merge_and_sync=False: the first call syncs the base (renamed to
+    # vLLM's .base_layer params), later calls sync only the LoRA delta of the default adapter.
     manager.sync_weights(merge_and_sync=False)
     # lora-only incremental
     manager.sync_weights(merge_and_sync=False)
@@ -247,16 +210,11 @@ def test_standalone_weight_sync(model_gpus: int = 1, sampler_gpus: int = 1):
     sampler.shutdown()
 
     assert outputs_differ, 'weight sync did not change the output — sync likely failed'
-    # The only prompt this test asks is "What's your name?" (both samples above). The '4'/'four'
-    # assertion that used to sit here demanded an answer to a 2+2 question that is never asked, so it
-    # failed on a correct identity reply. Keep the oracle that matches the input: the sync changed the
-    # output, and the post-sync reply is real text rather than the dummy-weight garbage.
+    # The oracle matches the asked prompt: the sync changed the output and the reply is real text.
     assert text_after.strip(), 'post-sync reply is empty — the sampler produced nothing'
 
 
-# =============================================================================
 # Main
-# =============================================================================
 
 
 def main():

@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Unit tests for InputProcessor: normal, padding_free, micro_batch, multimodal, GRPO."""
 from types import SimpleNamespace
 
 import pytest
@@ -146,10 +145,9 @@ class TestContextParallelMode:
         assert split['loss_scale'].tolist() == [[1.0, 2.0, 0.0, 0.0]]
 
     def test_pad_cp_batch_pads_collated_rows_to_the_zigzag_divisor(self):
-        """RL rows get their token tensors only after collate, so ``pad_cp_batch`` is the padding that
-        makes ``seq_len % (2 * cp) == 0`` for them. Every token-aligned column is extended (labels with
-        the ignore index, the rest with 0, position_ids continuing the cycle); a column of another
-        width and a non-tensor value are left alone. Reverse: skip the padding -> the shape asserts fail."""
+        """``pad_cp_batch`` pads collated RL rows to ``seq_len % (2 * cp) == 0``: labels with the
+        ignore index, other token-aligned columns with 0, position_ids continuing the cycle;
+        columns of another width and non-tensor values are left alone."""
         mesh = SimpleNamespace(cp_world_size=2, cp_rank=0, tp_world_size=1, sequence_parallel=False)
         proc = InputProcessor(device_mesh=mesh, framework='megatron')
         proc.device_mesh = mesh
@@ -330,12 +328,8 @@ def test_prepooled_score_head_keeps_local_path_but_rejects_sequence_shards():
 
 
 class TestCpSplitsDense4DMask:
-    """CP>1 must zigzag-cut the dense [B, 1, S, S] mask with the inputs.
-
-    Before the fix the mask's split line was commented out: every CP rank received a
-    full-length mask over half-length sequences (CUDA builds no causal mask of its own,
-    so the dense mask survives the collator). pad_cp has the twin gap: it only padded
-    the key axis of the 4D mask."""
+    """CP>1 must zigzag-cut the dense [B, 1, S, S] mask with the inputs, and pad_cp must pad
+    both mask axes."""
 
     def test_4d_mask_rides_the_zigzag_cut(self):
         mesh = SimpleNamespace(cp_world_size=2, cp_rank=1, tp_world_size=1, sequence_parallel=False)
@@ -356,8 +350,7 @@ class TestCpSplitsDense4DMask:
         # rank 1 of cp=2 keeps zigzag segments [1] and [2] of the 4-way cut: length 4.
         assert split['input_ids'].shape == (1, 4)
         assert split['attention_mask'].shape == (1, 1, 4, 4)
-        # The kept mask must be exactly the source mask's block over the kept positions:
-        # the same zigzag cut the inputs took, on both axes.
+        # The kept mask must be the source mask's block over the kept positions, on both axes;
         # zigzag rank 1 of cp=2 keeps source positions [2,3,4,5] (segments 1 and 2).
         assert split['input_ids'][0].tolist() == [3, 4, 5, 6]
         positions = [2, 3, 4, 5]

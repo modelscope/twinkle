@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Asynchronous JSONL and SwanLab metric reporting."""
 
 from __future__ import annotations
 import logging

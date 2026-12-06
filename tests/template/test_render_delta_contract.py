@@ -1,6 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""``render_delta``/``append_completion`` contract: the bridge is what a decoder continuing the
-served prefix produces, and every refusal names its reason."""
 import os
 
 import pytest
@@ -38,11 +36,8 @@ class _CharTokenizer:
 # ---------------------------------------------------------------- seam: same text, different token boundary
 
 class _NewlineMergingTokenizer(_CharTokenizer):
-    """``\\n\\n`` is ONE token (id 1) while a single ``\\n`` is another (id 10).
-
-    The open prompt ends on ``<think>\\n``; the closed turn renders ``<think>\\n\\n</think>``:
-    identical text, a different tokenization -- the BPE boundary Qwen3.5's real vocabulary has.
-    """
+    """Double newline is ONE token (id 1) while a single newline is another (id 10):
+    identical text across the seam gets a different tokenization."""
 
     def apply_chat_template(self, messages, tools=None, tokenize=False, add_generation_prompt=False, **kwargs):
         text = ''.join(f"<{m['role']}>{m.get('content') or ''}" for m in messages)
@@ -149,9 +144,8 @@ def test_render_delta_anchors_on_the_last_assistant_turn_of_the_history():
                {'role': 'assistant', 'content': '', 'tool_calls': [calls]}]
     appended = [{'role': 'tool', 'tool_call_id': 'c1', 'content': 'r'}]
 
-    # A tool block renders ONLY when a preceding assistant turn carries tool_calls, and the
-    # history's own render is non-monotonic (its last assistant turn is rewritten when a turn
-    # follows it). Only the anchor built from the real last assistant turn can stand in.
+    # A tool block renders only after an assistant turn with tool_calls, and the history's
+    # render is non-monotonic; only the anchor from the real last assistant turn can stand in.
     def render(messages, gen_prompt):
         has_calls = any(m.get('tool_calls') for m in messages)
         text = ''
@@ -177,9 +171,8 @@ def test_render_delta_reports_a_refused_anchor_inside_the_final_error():
     calls = {'id': 'c1', 'type': 'function', 'function': {'name': 'f', 'arguments': {}}}
 
     def render(messages, gen_prompt):
-        # The template refuses a tool response that does not answer a tool_calls turn: the
-        # single-message stand-in (a bare user turn) is refused, and the refusal must be
-        # reported instead of aborting the remaining anchors.
+        # The template refuses a tool response not answering a tool_calls turn; the refusal
+        # must be reported instead of aborting the remaining anchors.
         for i, message in enumerate(messages):
             if message['role'] == 'tool' and not messages[i - 1].get('tool_calls'):
                 raise ValueError('a tool response must follow a tool_calls turn')
@@ -239,7 +232,7 @@ def test_append_completion_rejects_a_non_assistant_decoded_message():
         template.append_completion(prompt, [3], appended_as='demonstration', message={'role': 'user', 'content': 'x'})
 
 
-# ---------------------------------------------------------------- project_sliced_messages input (17-F-1)
+# ---------------------------------------------------------------- project_sliced_messages input
 
 _QWEN3 = '/mnt/nas3/.cache/modelscope/Qwen/Qwen3-0.6B'
 

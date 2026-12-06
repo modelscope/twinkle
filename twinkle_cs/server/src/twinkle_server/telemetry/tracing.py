@@ -1,4 +1,4 @@
-"""Twinkle Server tracing utilities — thin wrapper over OpenTelemetry tracing."""
+# Copyright (c) ModelScope Contributors. All rights reserved.
 
 from __future__ import annotations
 from collections.abc import Iterator, Mapping
@@ -116,23 +116,12 @@ def record_http_status(span, status: int, *, client: bool = False) -> None:
 
 
 def create_tracing_middleware(service_component: str):
-    """Create an HTTP tracing middleware compatible with Ray Serve pickling.
+    """Create HTTP tracing middleware compatible with Ray Serve pickling.
 
-    Unlike ``FastAPIInstrumentor.instrument_app`` which attaches unpicklable
-    references (e.g. ``_thread.lock``) to the FastAPI app and breaks Ray Serve
-    deployment pickling, the returned middleware is a plain async function
-    closing only over the ``service_component`` string.
-
-    When OpenTelemetry is not installed, returns a passthrough middleware so
-    the server still works without the optional dependency.
-
-    Args:
-        service_component: Logical service name used as the tracer name suffix
-            and recorded as a span attribute (e.g. ``Gateway``, ``Model``,
-            ``Processor``, ``Sampler``).
-
-    Returns:
-        An async FastAPI HTTP middleware function.
+    Unlike FastAPIInstrumentor.instrument_app (which attaches unpicklable references),
+    the middleware is a plain async function closing only over ``service_component``,
+    the logical service name used in the tracer name and span attributes. Without
+    OpenTelemetry it returns a passthrough middleware.
     """
     if not _OTEL_AVAILABLE:
 
@@ -144,11 +133,8 @@ def create_tracing_middleware(service_component: str):
     async def tracing_middleware(request: Request, call_next):
         method = request.method
 
-        # Continue an upstream trace when the inbound request carries trace
-        # headers (e.g. a Gateway -> Model / Gateway -> Sampler hop), so the
-        # SERVER span attaches to the propagated context instead of starting a
-        # fresh, disconnected trace. A request with no trace headers yields an
-        # empty context and a new trace is started normally.
+        # Continue an upstream trace when inbound trace headers exist so the SERVER span
+        # joins the propagated context; empty headers start a new trace normally.
         ctx = extract(request.headers)
 
         with traced_operation(

@@ -1,17 +1,7 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Real E2E test for loud-failure semantics via the Twinkle-native client path.
+"""Requires a GPU Ray cluster and a server with queue_config.execution_timeout=30.
 
-Exercises ``/twinkle/forward_backward`` through the Twinkle client. The invariant
-under test (post silent-degradation removal): a request whose loss computation fails
-does NOT come back as a silent zero-loss success -- it fails loudly -- and a
-subsequent valid request on the same deployment still succeeds.
-
-Prerequisites:
-    1. Ray cluster running with GPUs (2 for model DP/TP)
-    2. Twinkle server started with queue_config.execution_timeout=30
-
-Usage (pytest, requires TWINKLE_TEST_GPU_E2E=1):
-    TWINKLE_TEST_GPU_E2E=1 pytest tests/server/integration/test_nccl_safe_twinkle_e2e.py -v
+Set TWINKLE_TEST_GPU_E2E=1; backend via TWINKLE_TEST_BACKEND.
 """
 from __future__ import annotations
 
@@ -31,10 +21,8 @@ SERVER_URL = os.environ.get('TWINKLE_SERVER_URL', 'http://localhost:9000')
 EXECUTION_TIMEOUT = float(os.environ.get('TWINKLE_TEST_EXECUTION_TIMEOUT', '30'))
 TIMEOUT = EXECUTION_TIMEOUT + 15
 ADAPTER_NAME = 'loud-failure-test'
-# The `global_rank=` attribution is added by `nccl_safe_megatron`, which decorates
-# only the Megatron backend; the transformers backend's forward_backward carries no
-# such annotation. Gate the rank-attribution assertion on the backend so this file is
-# safe to run under the integration-e2e SKILL's TWINKLE_TEST_BACKEND=transformers path.
+# global_rank= attribution exists only on the Megatron backend (nccl_safe_megatron);
+# gate the rank assertion on BACKEND so transformers runs are safe.
 BACKEND = os.environ.get('TWINKLE_TEST_BACKEND', 'megatron')
 
 
@@ -48,10 +36,8 @@ def _init_client():
     model.add_adapter_to_model(
         adapter_name=ADAPTER_NAME,
         config=LoraConfig(r=16, target_modules=['q_proj', 'v_proj']),
-        # GA>=2 (repo convention, see e2e_helpers): with GA=1 every backward syncs
-        # DDP immediately, so a mid-iteration failure can leave the reducer
-        # half-finished and poison the next request. GA=2 runs accumulation steps
-        # under no_sync, keeping the recovery request clean.
+        # GA>=2 required: GA=1 syncs DDP every backward, so a mid-iteration failure can
+        # poison the reducer; GA=2 accumulates under no_sync, keeping recovery clean.
         gradient_accumulation_steps=2,
     )
     model.set_loss('GRPOLoss', init_args={'epsilon': 0.2})
@@ -78,13 +64,7 @@ def _make_inputs(batch_size=4, seq_len=64, completion_len=32, *, bad_old_logps_l
 
 
 def test_failure_is_terminal_then_valid_request_succeeds():
-    """A malformed request fails loudly, a subsequent valid one succeeds.
-
-    Replaces the former assertion "failure degraded to zero loss and training
-    continued". If the recovery request does not reach a terminal success, that is
-    recorded as evidence that actor recovery and admission gate are
-    necessary, not optional.
-    """
+    """A malformed request fails loudly, a subsequent valid one succeeds."""
     model = _init_client()
 
     bad_features, bad_old_logps, bad_adv = _make_inputs(bad_old_logps_len=5)

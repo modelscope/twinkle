@@ -1,4 +1,5 @@
-"""Backend factory for creating StateBackend instances based on configuration."""
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 from __future__ import annotations
 
 import os
@@ -11,17 +12,10 @@ logger = get_logger()
 
 
 def create_backend(config: PersistenceConfig | None = None) -> StateBackend:
-    """Create a StateBackend instance based on persistence configuration.
+    """Create a StateBackend from persistence configuration (None means memory mode).
 
-    Args:
-        config: Persistence configuration. Defaults to memory mode if None.
-
-    Returns:
-        A configured StateBackend instance.
-
-    Raises:
-        ValueError: If required config fields are missing for the selected mode.
-        ImportError: If required packages are not installed.
+    Raises ValueError if required config fields are missing for the selected mode,
+    and ImportError if required packages are not installed.
     """
     if config is None:
         config = PersistenceConfig()

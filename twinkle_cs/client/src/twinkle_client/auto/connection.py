@@ -1,20 +1,10 @@
-# Copyright (c) Twinkle Contributors. All rights reserved.
-"""Local file-based connection layer for auto-research.
+# Copyright (c) ModelScope Contributors. All rights reserved.
 
-Reads metrics from JSONL and raw logs from output.log.
+"""File-based run connection under ~/.cache/twinkle/{run_id}/ (metrics.jsonl, output.log,
+meta.json, train.py, archived train_v{N}.py).
 
-In Server Mode, training control is done by killing/restarting the client
-process. The server retains all model/optimizer state in GPU memory.
-- "Pause" = kill client process (SIGKILL)
-- "Resume" = start a new client with same adapter_name
-- "Stop" = graceful shutdown via SIGTERM (saves checkpoint)
-
-File layout under run_dir (~/.cache/twinkle/{run_id}/):
-    metrics.jsonl  — one JSON object per line, written after each step
-    output.log     — combined stdout+stderr (raw text, read by log viewer)
-    meta.json      — run metadata (model_id, config, status, pid)
-    train.py       — current active training script
-    train_v{N}.py  — archived previous versions
+Pause kills the client (SIGKILL); resume relaunches it (server keeps GPU state);
+stop sends SIGTERM so the script saves a checkpoint.
 """
 
 from __future__ import annotations
@@ -37,20 +27,13 @@ DEFAULT_BASE_DIR = Path.home() / '.cache' / 'twinkle'
 
 
 class LocalConnection:
-    """File-based connection between auto-research agent and training process.
-
-    All monitoring happens through the local filesystem:
-    - Metrics and logs are read from JSONL files (tail-style incremental)
-    - Training control is via process management (kill/restart)
-    """
+    """File-based connection: monitoring via local files, training control via process kill/restart."""
 
     def __init__(self, base_dir: Path | str | None = None):
         self.base_dir = Path(base_dir) if base_dir else DEFAULT_BASE_DIR
         self.current_run_id: str | None = None
 
-    # ──────────────────────────────────────────────────────────────────────
-    # Meta
-    # ──────────────────────────────────────────────────────────────────────
+    # ── Meta ──
 
     def get_meta(self, run_id: str) -> dict[str, Any] | None:
         """Read and parse meta.json for a run."""
@@ -68,9 +51,7 @@ class LocalConnection:
         meta_file.parent.mkdir(parents=True, exist_ok=True)
         meta_file.write_text(json.dumps(meta, indent=2))
 
-    # ──────────────────────────────────────────────────────────────────────
-    # Discovery
-    # ──────────────────────────────────────────────────────────────────────
+    # ── Discovery ──
 
     def list_training_runs(self) -> list[dict[str, Any]]:
         """List all training runs by scanning base directory.
@@ -96,9 +77,7 @@ class LocalConnection:
             runs.append(run_info)
         return runs
 
-    # ──────────────────────────────────────────────────────────────────────
-    # Metrics & logs (incremental reading)
-    # ──────────────────────────────────────────────────────────────────────
+    # ── Metrics & logs (incremental reading) ──
 
     def get_metrics(self, run_id: str, last_n: int = 200) -> list[dict[str, Any]]:
         """Read metrics from JSONL file (tail last_n entries)."""
@@ -112,17 +91,11 @@ class LocalConnection:
         except Exception:
             return []
 
-    # ──────────────────────────────────────────────────────────────────────
-    # Process health helpers
-    # ──────────────────────────────────────────────────────────────────────
+    # ── Process health helpers ──
 
     @staticmethod
     def _is_process_alive(pid: int) -> bool:
-        """Check if a process is still running (POSIX).
-
-        Returns False for zombie processes (state 'Z') since they have
-        already exited even though the PID still exists.
-        """
+        """Check if a process is running (POSIX); zombies (state 'Z') count as not alive."""
         try:
             os.kill(pid, 0)
         except (ProcessLookupError, PermissionError, OSError):
@@ -139,16 +112,10 @@ class LocalConnection:
             pass
         return True
 
-    # ──────────────────────────────────────────────────────────────────────
-    # Process management
-    # ──────────────────────────────────────────────────────────────────────
+    # ── Process management ──
 
     def _launch_script(self, run_id: str) -> dict[str, Any]:
-        """Launch the run's train.py as a background subprocess.
-
-        Captures stderr to stderr.log so script errors are diagnosable.
-        Returns a dict with launch result (pid or error).
-        """
+        """Launch the run's train.py as a background subprocess; returns pid or error."""
         meta = self.get_meta(run_id)
         if not meta:
             return {'status': 'error', 'run_id': run_id, 'error': f'No meta.json for run {run_id}'}
@@ -315,9 +282,7 @@ class LocalConnection:
             'script_path': str(train_py),
         }
 
-    # ──────────────────────────────────────────────────────────────────────
-    # Status queries
-    # ──────────────────────────────────────────────────────────────────────
+    # ── Status queries ──
 
     def get_status(self, run_id: str) -> str:
         """Get the current status string for a run."""

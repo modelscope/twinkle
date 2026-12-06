@@ -1,14 +1,4 @@
-"""OpenTelemetry provider initialization for Twinkle server.
-
-Bootstraps the three OTEL pillars (traces, metrics, logs) with either an OTLP
-or a console exporter. Designed to be a thin, side-effect-driven module that
-exposes:
-
-- ``TelemetryConfig``: pydantic configuration model
-- ``init_telemetry``: entry point that wires up global providers
-- ``shutdown_telemetry``: graceful teardown for the global providers
-- ``get_meter``: convenience accessor used by ``MetricsRegistry``
-"""
+# Copyright (c) ModelScope Contributors. All rights reserved.
 
 from __future__ import annotations
 import logging
@@ -22,11 +12,8 @@ from .correlation import telemetry_node
 
 logger = get_logger()
 
-# Loggers belonging to the OTLP transport stack. Their own records must never
-# be routed back through the OTLP LoggingHandler: an exporter error logged
-# under ``opentelemetry.*`` (or its gRPC / urllib3 transport) would be
-# re-handled and re-exported, amplifying into a feedback loop. The filter below
-# drops records originating from these logger trees.
+# OTLP transport-stack loggers must never be re-exported through the OTLP handler:
+# an exporter error would be re-handled and amplify into a feedback loop.
 _OTLP_TRANSPORT_LOGGER_PREFIXES = ('opentelemetry', 'grpc', 'urllib3')
 
 
@@ -110,14 +97,8 @@ _shutdown = False
 
 
 class _LoggingWriter:
-    """IO adapter that routes writes to Python logging.
-
-    Used to redirect ConsoleExporter output through the logging system
-    so that Ray Serve worker logs are properly captured. Without this,
-    ConsoleSpanExporter / ConsoleMetricExporter write directly to
-    ``sys.stdout`` which Ray reroutes into its internal log files,
-    making telemetry output invisible to the standard logging pipeline.
-    """
+    """IO adapter routing ConsoleExporter output through Python logging so Ray Serve
+    worker logs capture it instead of Ray's internal stdout files."""
 
     def __init__(self, logger_name: str = 'twinkle.server.telemetry.export'):
         self._logger = logging.getLogger(logger_name)
@@ -221,18 +202,11 @@ def init_telemetry(config: TelemetryConfig) -> bool:
     _logger_provider = logger_provider
 
     handler = _TelemetryLoggingHandler(level=logging.NOTSET, logger_provider=logger_provider)
-    # Drop OTLP transport-stack records BEFORE they reach the OTLP exporter, so
-    # an exporter error logged under ``opentelemetry.*`` / ``grpc`` / ``urllib3``
-    # is not re-handled and re-exported into a feedback loop. Attach the filter
-    # to the handler before the handler is added to any logger.
+    # Drop OTLP transport-stack records before they reach the exporter to avoid a
+    # feedback loop; attach the filter before the handler is added to any logger.
     handler.addFilter(_OTLPTransportFilter())
-    # Server loggers retain their twinkle.server.* names after the package move,
-    # preserving LOG_LEVEL inheritance, console handlers and telemetry scopes.
-    # Attach to BOTH the root logger and the ``twinkle`` namespace logger.
-    # ``twinkle.utils.logger`` configures the ``twinkle`` logger with
-    # ``propagate=False`` and its own StreamHandler, so log records emitted
-    # under ``twinkle.*`` never bubble
-    # up to root and would be invisible to an OTLP handler bound there only.
+    # Attach to root AND the ``twinkle`` logger: twinkle.utils.logger sets propagate=False
+    # there, so twinkle.* records never reach a handler bound only to root.
     logging.getLogger().addHandler(handler)
     twinkle_logger = logging.getLogger('twinkle')
     if not twinkle_logger.propagate:

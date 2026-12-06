@@ -1,28 +1,11 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 """Checkpoint storage media: local disk, OSS and S3, behind local paths.
 
-The medium layer never serializes. It hands out LOCAL paths that the
-model-side serialization code (safetensors / torch / ``save_pretrained`` /
-DeepSpeed / mcore dist_checkpointing, all path APIs) uses unchanged:
-
-- Local paths pass through unchanged; every primitive here is the os/shutil
-  call the code used directly.
-- ``oss://`` / ``s3://`` reads materialize into a persistent local cache
-  (``to_local``; mmap-backed tensors must outlive the read). A cached object
-  whose remote version changed re-downloads, so a bucket path overwritten
-  after an earlier run never serves the old bytes.
-- ``oss://`` / ``s3://`` writes serialize into a private staging directory
-  whose flush uploads every staged file, with the checkpoint's completion
-  markers LAST, so a partially uploaded directory never looks complete to
-  a resume. ``write_dir`` is the single-writer ``with`` form; the multi-rank
-  ``save`` path uses ``write_lease`` + ``commit`` (flush, barrier, markers,
-  rotation) and defers an async save's seal to a join on the training loop.
-
-Remote filesystems go through fsspec: ``ossfs`` for ``oss://`` (install
-``ossfs``), ``s3fs`` for ``s3://`` (install ``s3fs``). Both
-are imported lazily on first use, so this module never disturbs the base
-import chain. Credentials come from the environment variables the
-filesystems themselves read; they are never logged.
+The medium layer never serializes: it hands out local paths. Remote reads materialize into a
+persistent cache (re-downloading when the remote version changed); remote writes stage locally
+and upload completion markers LAST so a partial upload never looks complete. ``oss://`` needs
+``ossfs``, ``s3://`` needs ``s3fs`` (imported lazily); credentials come from the filesystems'
+own environment variables and are never logged.
 """
 import hashlib
 import os
@@ -54,12 +37,8 @@ class StorageEntry(NamedTuple):
 class WriteLease:
     """A local directory to serialize into, flushed by ``flush_files`` / ``upload_markers``.
 
-    ``path`` is what the serialization code writes to: the real target for a
-    local destination, a private staging copy for a remote one. ``markers``
-    are lease-relative files a resume treats as the checkpoint's completion
-    markers; they upload LAST (``upload_markers``), after every rank's
-    ``flush_files`` landed, so a partially uploaded directory never looks
-    complete.
+    ``path`` is the real target locally, a private staging copy remotely. ``markers`` are the
+    checkpoint's completion markers; they upload LAST, after every rank's ``flush_files`` landed.
     """
 
     def __init__(self, path: str, target: str, markers: Sequence[str] = (),
@@ -86,14 +65,8 @@ class WriteLease:
     def seal(self, error: Optional[BaseException] = None) -> None:
         """Seal a save: cross-rank outcome first, then markers, cleanup and rotation.
 
-        ``error`` is this rank's own write failure, if any; :meth:`gather_outcome` brings
-        every rank's outcome to every rank, so the seal is the one synchronization point
-        of a save: the markers go up only once every rank's files landed, and a failure on
-        ANY rank surfaces on all of them. The remote machinery is shared by the synchronous
-        ``commit`` and the deferred async seal -- the background tail cannot touch the
-        training collectives, so both callers hold the collective here, on a thread that
-        may. A failed save raises before ``rotate``: a marker-less directory must never
-        count as the current save and push an older complete one out of the retention window.
+        Markers go up only once every rank's files landed; a failure on ANY rank raises on all
+        of them, before ``rotate``, so a marker-less directory never counts as the current save.
         """
         if self.storage.remote:
             error = self.gather_outcome(error)
@@ -114,10 +87,7 @@ class WriteLease:
     def gather_outcome(error: Optional[BaseException]) -> Optional[BaseException]:
         """Exchange the ranks' write outcomes; the failure to raise on this rank, or None.
 
-        This replaces the plain barrier a seal used to hold: a rank whose write failed never
-        reached that barrier, so its peers sat in it until the process group timed out with
-        nothing on the console. Here the failing rank arrives too and reports, every rank
-        learns the save is broken, and all of them raise instead of sealing it.
+        Every rank (including a failing one) arrives, so all raise instead of hanging in a barrier.
         """
         import torch.distributed as dist
 
@@ -135,10 +105,7 @@ class WriteLease:
     def commit(self) -> None:
         """Flush this rank's files, then seal: cross-rank outcome, markers, cleanup, rotation.
 
-        The synchronous multi-rank save's single verb (every rank calls it; the seal's
-        collective orders all files before the markers, and raises on every rank when any
-        write failed). Local leases skip the remote machinery; rotation still runs through
-        ``seal``.
+        Every rank calls it; local leases skip the remote machinery but rotation still runs.
         """
         error = None
         try:
@@ -153,11 +120,9 @@ class WriteLease:
             shutil.rmtree(self.path, ignore_errors=True)
 
     def abort(self) -> None:
-        """Drop this rank's staging copy after a failed write; what landed stays as it is.
+        """Drop this rank's staging copy after a failed write; the shared target is never deleted.
 
-        The target is shared by every rank of the save, so nothing here deletes it: the
-        completion markers never went up, which is what marks the directory incomplete to a
-        resume, and the next rotation sweeps a marker-less directory away.
+        The missing completion markers mark the directory incomplete; the next rotation sweeps it.
         """
         self.discard()
 
@@ -219,8 +184,7 @@ class LocalDiskStorage(Storage):
     """Native pass-through: every primitive is the os/shutil call the code used directly."""
 
     def write_lease(self, path: str, markers: Sequence[str] = ()) -> WriteLease:
-        # The target path IS the lease; the caller's own makedirs calls create it,
-        # exactly as before this abstraction existed.
+        # The target path IS the lease; the caller's own makedirs calls create it.
         return WriteLease(path, path, storage=self)
 
     @contextmanager
@@ -268,9 +232,8 @@ class LocalDiskStorage(Storage):
 def to_local(path: str, require: Sequence[str] = ()) -> str:
     """Resolve an ``oss://`` / ``s3://`` path into its persistent local cache directory.
 
-    Local paths pass through unchanged. The cache persists (mmap-backed tensors must
-    outlive the read; re-reads skip the download), so the returned path stays valid
-    after this call returns.
+    Local paths pass through unchanged; the cache persists so the returned path stays valid
+    (mmap-backed tensors must outlive the read).
     """
     storage = Storage.from_url(path)
     with storage.read_dir(path, require=require) as local:
@@ -278,11 +241,10 @@ def to_local(path: str, require: Sequence[str] = ()) -> str:
 
 
 def local_run_dir(path: str) -> str:
-    """The local directory for run-level logs (metrics, summaries, eval/rollout dumps) under ``path``.
+    """The local directory for run-level logs under ``path``; local paths pass through unchanged.
 
-    Local paths pass through unchanged. An ``oss://`` / ``s3://`` output dir is a
-    checkpoint store; its run logs, which are appended in place, stay on local disk
-    under the remote cache home instead of a bogus ``./oss:`` tree.
+    Remote output dirs are checkpoint stores; append-in-place run logs stay on local disk
+    under the remote cache home.
     """
     if not is_remote_url(path):
         return path
@@ -293,12 +255,9 @@ def local_run_dir(path: str) -> str:
 def write_dir(path: str, markers: Sequence[str] = ()) -> Iterator[str]:
     """``with write_dir(target) as local:`` serialize into ``local``; it lands at ``target``.
 
-    The single-writer form: ``local`` is the real target locally (zero change;
-    the directory is created here, like the ``makedirs`` the local callers used
-    to run themselves), a staging copy remotely (uploaded on exit, markers last,
-    staging deleted). For master-only sidecars. The multi-rank training ``save``
-    cannot use this: its marker upload must wait on a barrier only the training
-    loop can hold, so it uses ``Storage.write_lease`` + ``commit`` instead.
+    Single-writer form for master-only sidecars: the real target locally, a staging copy
+    remotely (uploaded on exit, markers last). Multi-rank saves must use ``Storage.write_lease``
+    + ``commit`` instead (their marker upload waits on a training-loop barrier).
     """
     storage = Storage.from_url(path)
     lease = storage.write_lease(path, markers=markers)
@@ -308,9 +267,8 @@ def write_dir(path: str, markers: Sequence[str] = ()) -> Iterator[str]:
         lease.flush_files()
         lease.upload_markers()
     finally:
-        # Staging only, never ``abort``: the target is usually shared (a sidecar into a
-        # checkpoint other writers sealed, args.json into the whole output dir), so a
-        # failed sidecar must not delete what it was added to.
+        # Staging only, never ``abort``: the target is usually shared, so a failed sidecar must
+        # not delete what it was added to.
         lease.discard()
 
 
@@ -341,11 +299,7 @@ class _FsspecStorage(Storage):
         return path[len(self.scheme):]
 
     def _endpoint(self) -> str:
-        """The account/endpoint the filesystem resolves to, for the read-cache key.
-
-        fsspec filesystems carry the resolved endpoint and credentials as attributes
-        (``endpoint_url`` on s3fs, ``endpoint`` on ossfs); none of it is logged, only hashed.
-        """
+        """The account/endpoint the filesystem resolves to, for the read-cache key (hashed, never logged)."""
         fs = self._fs
         return str(getattr(fs, 'endpoint_url', None) or getattr(fs, 'endpoint', None) or '')
 
@@ -379,13 +333,11 @@ class _FsspecStorage(Storage):
 
     # -- read side ---------------------------------------------------------------
     def _cache_dir(self, path: str, *, leaf: str) -> str:
-        # One cache per URL, shared by every process on the node: downloads land through
-        # temp file + os.replace under a per-URL file lock, so ranks never see torn files
-        # and the first one downloads while the rest reuse it.
+        # One cache per URL shared by every process on the node: downloads land via temp file +
+        # os.replace under a per-URL file lock, so ranks never see torn files.
         root = os.environ.get('TWINKLE_REMOTE_CACHE_DIR') or os.path.expanduser('~/.cache/twinkle-remote-cache')
-        # The endpoint is part of the key: the same bucket path on two endpoints (a staging and
-        # a production account) holds different bytes, and the version stamps below only compare
-        # against what this cache last saw.
+        # The endpoint is part of the key: the same bucket path on two endpoints holds different
+        # bytes, and version stamps only compare against what this cache last saw.
         endpoint = self._endpoint()
         key = f'{self.scheme[:-3]}-{hashlib.sha1(f"{endpoint}/{path}".encode()).hexdigest()}'
         cache = os.path.join(root, key, leaf)
@@ -439,11 +391,9 @@ class _FsspecStorage(Storage):
     def _materialize(self, fs, obj: str, info: dict, cache: str, rel: str) -> str:
         """Download ``obj`` to ``cache/rel`` unless the cached copy matches the remote version.
 
-        The version stamp lives in a sibling ``{cache}.stamps`` tree (never beside the
-        data: the cache dir is handed to loaders and hub pushes as the checkpoint itself),
-        so a bucket path overwritten after an earlier run re-downloads instead of serving
-        the old bytes. The temp file sits there too and lands via ``os.replace``: no torn
-        file is ever visible, and mmap readers keep their old inode.
+        Version stamps live in a sibling ``{cache}.stamps`` tree (never beside the data);
+        downloads land via ``os.replace`` so no torn file is visible and mmap readers keep
+        their old inode.
         """
         target = os.path.join(cache, rel)
         stamp_file = os.path.join(f'{cache}.stamps', rel)

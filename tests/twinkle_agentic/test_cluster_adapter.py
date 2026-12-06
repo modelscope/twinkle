@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Adaptive scheduling must survive the Ray actor constructor boundary."""
 
 import pickle
 import subprocess

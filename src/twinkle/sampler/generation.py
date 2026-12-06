@@ -1,9 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Shared template encoding and candidate finalization for samplers and model.generate.
-
-Transformers batching stays here; all backends use the same complete-trajectory output contract.
-"""
-
 from __future__ import annotations
 from typing import Any, Optional
 
@@ -13,18 +8,47 @@ from twinkle import get_logger
 from twinkle.data_format import InputFeature, SampledSequence, SampleResponse, Trajectory, copy_trajectory, is_encoded
 from twinkle.template.contract import engine_input_ids
 from twinkle.template.contract.encoding import validate_sampling_prefix
-from twinkle.protocol.json_utils import json_safe
 
 logger = get_logger()
 
 
-def not_encoded(inputs: Any) -> bool:
-    """Whether ``inputs`` is still a raw ``Trajectory`` rather than an encoded ``InputFeature``.
+def full_weight_shards(model_dir: str) -> list[str]:
+    """The safetensors shard files of an HF checkpoint under ``model_dir``, each header checked eagerly."""
+    import glob
+    import json
+    import os
 
-    A trajectory carries ``messages`` and no token ids yet; an encoded feature carries ``input_ids``
-    (or a precomputed ``input_embedding``). Mirrors ``Sampler._not_encoded`` /
-    ``TransformersModel._not_encoded`` so all three agree on the boundary.
-    """
+    from safetensors import safe_open
+
+    index_path = os.path.join(model_dir, 'model.safetensors.index.json')
+    if os.path.exists(index_path):
+        with open(index_path, encoding='utf-8') as f:
+            weight_map = json.load(f)['weight_map']
+        shards = [os.path.join(model_dir, s) for s in sorted(set(weight_map.values()))]
+    else:
+        shards = sorted(glob.glob(os.path.join(model_dir, '*.safetensors')))
+    if not shards:
+        raise FileNotFoundError(f'No .safetensors weights found under {model_dir}')
+    for shard in shards:
+        with safe_open(shard, framework='pt', device='cpu') as f:
+            if not list(f.keys()):
+                raise ValueError(f'Empty checkpoint shard: {shard}')
+    return shards
+
+
+def iter_shard_tensors(shards: list[str]):
+    """Yield ``(name, tensor)`` from each shard; one tensor is held in host memory at a time."""
+    from safetensors import safe_open
+
+    for shard in shards:
+        with safe_open(shard, framework='pt', device='cpu') as f:
+            for name in f.keys():
+                yield name, f.get_tensor(name)
+
+
+def not_encoded(inputs: Any) -> bool:
+    """Whether ``inputs`` is still a raw ``Trajectory`` (``messages``) rather than an encoded
+    ``InputFeature`` (``input_ids`` or ``input_embedding``)."""
     assert isinstance(inputs, dict), f"Expected dict, got {type(inputs)}"
     return not is_encoded(inputs)
 
@@ -40,16 +64,12 @@ def encode_trajectory(template, trajectory, add_generation_prompt: bool = True):
 
 
 def error_response(feat: dict[str, Any]) -> SampleResponse:
-    """The placeholder an input dropped under ``strict=False`` gets.
-
-    Empty tokens and ``stop_reason='error'`` rather than an exception, so the caller's positional zip
-    against its inputs stays aligned and one bad row cannot end a long offline run.
-    """
+    """Placeholder for an input dropped under ``strict=False``: empty tokens and ``stop_reason='error'``,
+    keeping the caller's positional zip against its inputs aligned."""
     return SampleResponse(
         sequences=[SampledSequence(stop_reason="error", tokens=[], decoded="", new_input_feature=copy_trajectory(feat))],
-        # ``is_encoded`` classifies by key presence, so a raw row carrying ``input_ids=None`` lands
-        # on this failure placeholder via encode_all's non-strict path. The placeholder must never
-        # raise: tolerate None exactly like a missing key, or one bad row ends the whole run.
+        # ``is_encoded`` classifies by key presence; tolerate ``input_ids=None`` like a missing key --
+        # the placeholder must never raise, or one bad row ends the whole run.
         prompt_token_ids=list(feat.get("input_ids") or []),
     )
 
@@ -80,12 +100,9 @@ def prompt_ids(feat):
 def collate_extra_model_inputs(chunk: list[int], encoded: dict[int, dict[str, Any]], template=None) -> dict[str, Any]:
     """Collate the multimodal tensors the template encoded for ``chunk`` into one batched dict.
 
-    A vision-language row carries ``pixel_values`` / ``image_grid_thw``; HF's processor lays those out
-    flat over a row's images, so batching concatenates along dim 0 -- exactly how one multi-image prompt
-    is shaped for a single ``generate``. ``input_ids`` / ``attention_mask`` / ``labels`` are excluded:
-    the engine rebuilds the first two from the left-padded prompt ids (and a passed ``attention_mask``
-    would clobber the padding mask), and labels are not a model input. Text-only rows contribute no
-    tensor keys, so a plain batch returns ``{}``.
+    Tensors concatenate along dim 0 (how HF lays out a multi-image prompt). ``input_ids`` /
+    ``attention_mask`` / ``labels`` are excluded: the engine rebuilds the first two from the left-padded
+    prompt ids. Text-only rows contribute no tensor keys, so a plain batch returns ``{}``.
     """
     engine_fields = {'input_ids', 'attention_mask', 'labels', 'completion_mask', 'loss_scale',
                      'routed_experts', 'replay_mask', 'engine_input_ids'}
@@ -157,10 +174,10 @@ def attach_features(template, results, encoded, *, logprobs_only=False, token_on
         if not token_only and feat.get('input_ids') is not None:
             validate_sampling_prefix(feat, response.prompt_token_ids)
         for seq in response.sequences:
-            seq.routed_experts = json_safe(seq.routed_experts)
             if logprobs_only:
                 seq.tokens = []
                 seq.logprobs = None
+                seq.logprob_tokens = None
                 seq.decoded = None
                 seq.sampling_masks = None
             if token_only:
@@ -174,14 +191,12 @@ def attach_features(template, results, encoded, *, logprobs_only=False, token_on
                     raise ValueError('normal sampling requires a template; use token_only for engine primitives')
                 seq.new_input_feature = template.append_completion(feat, list(seq.tokens or ()))
                 if seq.decoded is None:
-                    # Decode the visible completion WITHOUT special tokens (e.g. the EOS
-                    # ``<|im_end|>``), matching the streaming surface (vLLM generate_stream decodes
-                    # deltas with skip_special_tokens=True) and the transformers engine. The default
-                    # tokenizer.decode keeps special tokens, which leaked the EOS into the
-                    # non-streaming OpenAI chat content while the stream correctly excluded it.
+                    # Decode without special tokens (e.g. EOS) to match the streaming surface and
+                    # the transformers engine; tokenizer.decode would keep them.
                     seq.decoded = template.decode(seq.tokens, skip_special_tokens=True)
             seq.new_input_feature.pop('routed_experts', None)
             if seq.routed_experts is not None:
+                # Native training consumes the array directly. The HTTP boundary renders its JSON representation.
                 seq.new_input_feature['routed_experts'] = seq.routed_experts
 
 
@@ -190,9 +205,8 @@ def group_by_adapter(
 ) -> dict[str | None, list[int]]:
     """Bucket the pending input indices by which adapter they need.
 
-    Insertion order is preserved per bucket, so results still land at their original positions. peft
-    activates one adapter at a time, so a batch cannot mix adapters; when every input shares one adapter
-    (the common case) this is a single bucket and costs nothing.
+    Insertion order is preserved per bucket; peft activates one adapter at a time, so a batch cannot
+    mix adapters.
     """
     if adapter_paths is None:
         return {adapter_path: pending}
@@ -203,9 +217,8 @@ def group_by_adapter(
 
 
 def check_adapter_arguments(adapter_paths: list[str | None] | None, adapter_path: str | None, num_inputs: int) -> None:
-    """The per-call adapter contract every engine sampler checks before encoding: one adapter for the
-    whole call (``adapter_path``) or one per input (``adapter_paths``), never both, and a per-input list
-    that lines up with the inputs so ``group_by_adapter`` keeps request routing aligned."""
+    """Check the per-call adapter contract: one adapter for the whole call (``adapter_path``) or one per
+    input (``adapter_paths``, aligned with the inputs), never both."""
     if adapter_paths is None:
         return
     if adapter_path is not None:
@@ -233,11 +246,8 @@ def run_chunk(
 ) -> list[SampleResponse]:
     """Generate one padded batch, falling back to one-at-a-time to isolate a bad input when not strict.
 
-    ``call_batch(prompts, extra_model_inputs)`` runs the engine and returns one response per prompt. The
-    caller supplies it because how the engine is driven differs: a sampler awaits an async engine on a
-    background loop, while a training model calls the engine's synchronous core inline. Everything around
-    that call -- prompt fixup, multimodal collation, the isolating retry and the error placeholder -- is
-    shared so the two entry points cannot drift.
+    ``call_batch(prompts, extra_model_inputs)`` runs the engine and returns one response per prompt;
+    the caller supplies it because samplers await an async engine while training models call it inline.
     """
     prompts = [prompt_ids(encoded[i]) for i in chunk]
     # A vision-language model needs the image tensors the template encoded (pixel_values and friends)
@@ -249,10 +259,8 @@ def run_chunk(
         if strict:
             raise
         if len(chunk) == 1:
-            # A single-row chunk (batch_size=1, or a tail chunk of size 1) has nothing to
-            # isolate, but the non-strict contract still holds: drop the bad row with an
-            # error placeholder instead of aborting the whole run. Raising here made
-            # strict=False depend on how the inputs happened to be chunked.
+            # Nothing to isolate, but the non-strict contract still holds: drop the bad row with an
+            # error placeholder regardless of how the inputs were chunked.
             logger.warning(f"Input {chunk[0]} dropped, generate failed: {exc}")
             return [error_response(encoded[chunk[0]])]
         logger.warning(f"Batch of {len(chunk)} failed ({exc}); retrying individually to isolate the input")

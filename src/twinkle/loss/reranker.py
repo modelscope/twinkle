@@ -1,17 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Reranker (cross-encoder) losses for Twinkle.
-
-Inputs convention:
-    inputs['labels']: binary relevance labels, ``1`` = relevant document.
-    outputs['logits']: a single relevance SCORE per (query, document) pair, shape
-        ``[B]`` or ``[B, 1]``.
-
-Distinct from the embedding losses in ``infonce.py``: a reranker is a cross-encoder that
-scores the query and document jointly through a classification head, so the signal lives in
-``logits`` rather than in a pooled ``embeddings`` vector, and there is no pair interleaving.
-
-All classes return :class:`LossOutput` with ``num_tokens=0`` (the loss is already averaged
-over documents/groups, not over tokens).
+"""Reranker (cross-encoder) losses: one relevance score per (query, document) pair in ``outputs['logits']`` (``[B]`` or ``[B, 1]``), binary ``labels``; all classes return ``num_tokens=0``.
 """
 import torch
 from torch import nn
@@ -57,20 +45,15 @@ class PointwiseRerankerLoss(Loss):
 class ListwiseRerankerLoss(Loss):
     """Cross-entropy over each query's candidate list: pick the positive among its negatives.
 
-    The batch is a concatenation of per-query groups, each laid out as one positive followed by
-    its negatives, so ``inputs['labels']`` looks like ``[1, 0, 0, 0, 1, 0, 0, ...]``; every ``1``
-    opens a new group that runs until the next ``1``. Within a group the positive is therefore
-    always at index 0, which becomes the classification target.
-
-    Unlike the pointwise variant this compares candidates against each other, so the absolute
-    scores are free to drift -- only their order within a query is trained.
+    The batch concatenates per-query groups, each one positive followed by its negatives;
+    ``inputs['labels']`` looks like ``[1, 0, 0, 0, 1, 0, ...]`` — every ``1`` opens a new group
+    and the positive sits at index 0 (the classification target). Only relative order within a
+    query is trained; absolute scores are free to drift.
 
     Args:
-        temperature: Divides the logits before the softmax. Values below 1 sharpen the
-            distribution and push harder on the top-ranked negative.
-        min_group_size: Groups with fewer candidates than this are skipped. The default of 2
-            drops positive-only groups, which carry no ranking signal (a softmax over a single
-            logit is always 1, so the loss and its gradient are exactly zero).
+        temperature: Divides the logits before the softmax; below 1 sharpens the distribution.
+        min_group_size: Groups with fewer candidates are skipped (default 2 drops positive-only
+            groups, whose single-logit softmax gives exactly zero loss and gradient).
     """
 
     require_logits = True

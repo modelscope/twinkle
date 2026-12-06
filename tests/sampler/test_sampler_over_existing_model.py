@@ -1,15 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Sampling from a model that already exists, instead of loading a second one.
-
-A ``TransformersSampler`` normally loads its own weights from ``model_id``. During training that is the
-wrong thing to do twice over: the weights are already on the device, and a second copy competes with the
-gradients and optimizer state for the same memory. Passing ``model=<TransformersModel>`` makes the
-sampler a facade that generates inside the model's workers instead.
-
-What the tests below pin is the seam, not generation itself: that the facade forwards rather than
-reimplements, and that the methods which would be lying in facade mode refuse instead. Whether tokens
-come out correctly is ``TransformersEngine``'s business and is covered where that is tested.
-"""
+"""TransformersSampler(model=...) is a facade over an existing model: it forwards generation
+instead of loading a second copy of the weights, and refuses methods that would lie in facade mode."""
 import pytest
 
 
@@ -47,12 +38,7 @@ def test_a_sampler_needs_either_a_model_id_or_a_model():
 
 
 def test_sampling_is_forwarded_to_the_model_whole():
-    """Every argument reaches the model.
-
-    The point of forwarding rather than half-encoding here: adapter grouping, chunking and error
-    tolerance all live on the model's side, and splitting them across the two would mean two places to
-    fix when either changes.
-    """
+    """Every argument reaches the model; adapter grouping and chunking live on the model's side."""
     sampler = _facade()
     result = sampler.sample(
         ['prompt'], sampling_params={'max_tokens': 8}, adapter_name='a', adapter_path='/tmp/a', strict=False)
@@ -78,22 +64,15 @@ def test_a_facade_builds_no_engine_of_its_own():
 
 @pytest.mark.parametrize('method, args', [('sleep', ()), ('wake_up', ()), ('get_state_keys', ())])
 def test_memory_controls_refuse_rather_than_pretend(method, args):
-    """A caller freeing the device has to be told this sampler cannot do that.
-
-    Silently succeeding would be worse than failing: the device would still be occupied by the model,
-    and the caller would believe otherwise.
-    """
+    """Memory controls must refuse in facade mode: silently succeeding would leave the device occupied."""
     sampler = _facade()
     with pytest.raises(RuntimeError, match='no engine here to control'):
         getattr(sampler, method)(*args)
 
 
 def test_the_template_is_set_on_the_model():
-    """Encoding happens where generation happens, so the template has to go there.
-
-    It also cannot be built here: the base implementation defaults ``model_id`` off this object, which
-    for a facade is None.
-    """
+    """The template is set on the model: encoding happens where generation happens, and the
+    facade has no model_id to build one from."""
     sampler = _facade()
     sampler.set_template('qwen')
     assert sampler.model.calls == [('set_template', 'qwen', {})]

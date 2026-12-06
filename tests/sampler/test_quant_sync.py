@@ -1,15 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Quantized weight refit — kernels + pre-flight guards + re-quantization (L1).
-
-The quantization-aware rollout refit's numeric half: the blockwise BF16->FP8 kernel (triton and its
-PyTorch fallback must agree bit-for-bit), the MXFP4 E2M1 packer (two nibbles per int8 byte, the
-dequantized grid landing exactly on the E2M1 value set), the pre-flight guards refusing the
-engine/training combinations the refit cannot serve, and ``requantize_checkpoint`` rewriting a real
-on-disk BF16 export back into the source's packed format (read back from the written artifact).
-
-The vLLM refit itself needs a live quantized engine and checkpoint -- environment-gated,
-not covered here.
-"""
+"""Quantized weight refit: FP8/MXFP4 kernels, pre-flight guards, and requantize_checkpoint."""
 import os
 
 import json
@@ -58,8 +48,7 @@ def test_quant_sync_forwards_ipc_authentication_and_closes_reload(monkeypatch, f
 class TestFP8Kernel:
 
     def test_constant_block_round_trips_exactly(self):
-        """S19-01: a constant 2.0 block quantizes to q*scale == 2.0 (the scale absorbs the
-        magnitude, the fp8 value rides at the top of its range)."""
+        """A constant 2.0 block quantizes to q*scale == 2.0 (the scale absorbs the magnitude)."""
         w = torch.full((16, 16), 2.0, dtype=torch.bfloat16)
         q, s = FK.scaled_fp8_blockwise(w, BLOCK)
         assert q.dtype == torch.float8_e4m3fn
@@ -67,16 +56,13 @@ class TestFP8Kernel:
         assert float(q[0, 0]) * float(s[0, 0]) == pytest.approx(2.0, rel=1e-3)
 
     def test_saturation_is_lossless_for_the_block_max(self):
-        """S19-03: a block of 1792 (= 4*448) saturates the fp8 value but the per-block scale
-        carries it -- dequantize gives back exactly 1792."""
+        """A block of 1792 saturates the fp8 value but the per-block scale carries it exactly."""
         w = torch.full((16, 16), 4 * FK.FP8_MAX, dtype=torch.bfloat16)
         q, s = FK.scaled_fp8_blockwise(w, BLOCK)
         assert float(q[0, 0]) * float(s[0, 0]) == pytest.approx(1792.0, rel=1e-3)
 
     def test_triton_and_pytorch_paths_agree(self):
-        """S19-01/06: forcing the PyTorch fallback (_DISABLE_TRITON_FP8) must produce the SAME
-        quantized bytes and scales as the triton path -- a silent divergence would make the refit
-        non-deterministic across machines."""
+        """The PyTorch fallback (_DISABLE_TRITON_FP8) must produce the same bytes and scales as triton."""
         x = torch.randn(64, 64, dtype=torch.bfloat16)
         q_t, s_t = FK.scaled_fp8_blockwise(x, BLOCK)
         FK._DISABLE_TRITON_FP8 = True
@@ -88,13 +74,7 @@ class TestFP8Kernel:
         assert torch.allclose(s_t, s_p)
 
     def test_per_tensor_scale_is_one_per_logical_width(self):
-        """P19: a per-tensor FP8 engine holds one scale per logical matrix. PLAN (case | input |
-        expected | failure it kills): fused | widths [3, 1] over bands of different magnitudes |
-        the max of EACH band rides at FP8_MAX, two scales | one scale for the fused weight, which
-        loses the small band's resolution; zero | an all-zero band | unit scale, zero bytes | NaN;
-        widths | widths not tiling the rows | RuntimeError | a silently mis-sharded scale vector.
-        Reverse: quantize the whole matrix at once -> the small band's max no longer rides at FP8_MAX.
-        """
+        """A per-tensor FP8 engine holds one scale per logical matrix; widths must tile the rows."""
         weight = torch.zeros(4, 8, dtype=torch.bfloat16)
         weight[:3] = torch.randn(3, 8) * 0.01
         weight[3:] = 1000.0
@@ -111,12 +91,12 @@ class TestFP8Kernel:
             FK.scaled_fp8_per_tensor(weight, [3, 2])
 
     def test_ceil_div(self):
-        """S19-02: block-count ceiling for non-multiple sizes."""
+        """Block-count ceiling for non-multiple sizes."""
         assert FK.ceil_div(7, 3) == 3
         assert FK.ceil_div(6, 3) == 2
 
     def test_fp8_constants(self):
-        """S19-03: the e4m3 value range."""
+        """The e4m3 value range."""
         assert FK.FP8_DTYPE == torch.float8_e4m3fn
         assert FK.FP8_MAX == 448.0 and FK.FP8_MIN == -448.0
 
@@ -124,8 +104,7 @@ class TestFP8Kernel:
 class TestMXFP4Kernel:
 
     def test_packing_two_nibbles_per_byte(self):
-        """S19-04/05: [R, 32] bf16 packs to [R, 16] int8 (two E2M1 nibbles per byte) with a
-        per-row [R, 1] scale (MXFP4_BLOCK_SIZE=32 elements per scale)."""
+        """[R, 32] bf16 packs to [R, 16] int8 (two E2M1 nibbles per byte) with a per-row scale."""
         x = torch.randn(4, 32, dtype=torch.bfloat16)
         scale = torch.ones(4, 1, dtype=torch.bfloat16)
         packed, out_scale = MX.quantize_mxfp4_e2m1(x, scale)
@@ -134,10 +113,8 @@ class TestMXFP4Kernel:
         assert MX.MXFP4_BLOCK_SIZE == 32
 
     def test_dequantized_values_land_on_the_e2m1_grid(self):
-        """S19-04: dequantized / scale is exactly an E2M1 codepoint (nearest-neighbor on the
-        {0, .5, 1, 1.5, 2, 3, 4, 6} x sign grid) -- a value off the grid is a packing bug. The
-        output scale is recomputed per block as a power of two from the amax (the source scale
-        fixes only geometry + dtype), so the oracle normalizes by it first."""
+        """Dequantized / scale lands exactly on the E2M1 grid; the output scale is recomputed
+        per block as a power of two, so the oracle normalizes by it first."""
         x = torch.randn(8, 32, dtype=torch.bfloat16)
         packed, out_scale = MX.quantize_mxfp4_e2m1(x, torch.ones(8, 1, dtype=torch.bfloat16))
         deq = MX.dequantize_mxfp4_e2m1(packed, out_scale).float()
@@ -147,8 +124,7 @@ class TestMXFP4Kernel:
             assert min(abs(value - g) for g in grid) < 1e-3, f'{value} is off the E2M1 grid'
 
     def test_output_scale_is_a_power_of_two(self):
-        """S19-04: the checkpoint declares ue8m0 scales -- only exact powers of two survive the
-        e8m0 cast, so the kernel rounds the block scale up to one (never a perturbing rounding)."""
+        """ue8m0 scales only hold exact powers of two, so the kernel rounds the block scale up to one."""
         x = torch.randn(4, 32, dtype=torch.bfloat16)
         _, out_scale = MX.quantize_mxfp4_e2m1(x, torch.ones(4, 1, dtype=torch.bfloat16))
         exponents = torch.log2(out_scale.float()).flatten().tolist()
@@ -156,11 +132,8 @@ class TestMXFP4Kernel:
             assert abs(e - round(e)) < 1e-3, f'scale exponent {e} is not integral'
 
     def test_constant_block_hand_computed_oracle(self):
-        """S19-04: an independent hand-computed oracle, not a quantize->dequantize round trip.
-        A constant 0.9 block: amax/6 = 0.15, ceil(log2(0.15)) = -2 so scale = 0.25; the
-        normalized 0.9/0.25 = 3.6 sits between the 3.5 and 5.0 bucket edges so every element
-        takes code 6 (value 4.0) -> each byte packs two 6-nibbles = 0x66, and dequantizing
-        gives 4.0 * 0.25 = 1.0 exactly."""
+        """Hand-computed oracle: a constant 0.9 block gives scale 0.25 and code 6 per element
+        (each byte 0x66), dequantizing to exactly 1.0."""
         x = torch.full((1, 32), 0.9, dtype=torch.bfloat16)
         packed, out_scale = MX.quantize_mxfp4_e2m1(x, torch.ones(1, 1, dtype=torch.bfloat16))
         assert packed.view(torch.uint8).tolist() == [[0x66] * 16]
@@ -168,8 +141,7 @@ class TestMXFP4Kernel:
         assert MX.dequantize_mxfp4_e2m1(packed, out_scale).unique().tolist() == [1.0]
 
     def test_geometry_guards(self):
-        """S19-05: an odd column count or a mis-shaped scale is rejected with the geometry named
-        (a silent reshape would pack the wrong nibbles together)."""
+        """An odd column count or a mis-shaped scale is rejected with the geometry named."""
         with pytest.raises(RuntimeError, match='geometry'):
             MX.quantize_mxfp4_e2m1(torch.randn(2, 31, dtype=torch.bfloat16),
                                    torch.ones(2, 1, dtype=torch.bfloat16))
@@ -189,8 +161,7 @@ def _vllm():
 
 
 class TestCheckQuantizedWeightSync:
-    """S19-07: the pre-flight guards -- safe to call unconditionally, refusing exactly the
-    combinations the quantized refit cannot serve."""
+    """Pre-flight guards: safe to call unconditionally, refusing combinations the refit cannot serve."""
 
     def test_non_vllm_backend_is_noop(self):
         check_quantized_weight_sync(_Cfg(model_type='deepseek_v4'), None,
@@ -232,7 +203,7 @@ class TestCheckQuantizedWeightSync:
 
 
 class TestRequantizeCheckpoint:
-    """S19-09: rewrite a real on-disk BF16 export back into the source's packed format."""
+    """Rewrite a real on-disk BF16 export back into the source's packed format."""
 
     def _write(self, root, tensors, expert_dtype='fp4'):
         os.makedirs(root, exist_ok=True)
@@ -274,7 +245,7 @@ def requantize_checkpoint(*args, **kwargs):
 
 
 class TestIsQuantizedSyncModel:
-    """S19-08: whether weight sync into this engine has to go through quantization."""
+    """Whether weight sync into this engine has to go through quantization."""
 
     def test_none_config_is_not_quantized(self):
         from twinkle.sampler.vllm_sampler.quant_sync.manager import is_quantized_sync_model
@@ -282,8 +253,7 @@ class TestIsQuantizedSyncModel:
         assert is_quantized_sync_model(None) is False
 
     def test_deepseek_v4_hf_config_forces_quantized(self):
-        """The MXFP4 refit is keyed off model_type, not just an Fp8Config -- a DeepSeek-V4
-        engine without a block-FP8 quant_config still needs quantized sync."""
+        """The MXFP4 refit is keyed off model_type, not just an Fp8Config."""
         from twinkle.sampler.vllm_sampler.quant_sync.manager import is_quantized_sync_model
 
         cfg = _Cfg(quant_config=None,
@@ -330,13 +300,11 @@ class _MoEModel(torch.nn.Module):
 
 
 class TestParamNameResolution:
-    """S19-10: HF name -> vLLM module resolution, via the model's own mapper and the reverse
-    packed-modules mapping."""
+    """HF name -> vLLM module resolution via the model's mapper and the reverse packed-modules mapping."""
 
     def test_walk_stops_at_the_fused_moe_block(self):
-        """S19-11: traversal stops at the fused-MoE block and resolves to the module that owns
-        the expert weights -- descending into the expert index would fail (it is not a real
-        submodule; vLLM's fused weight loader consumes it)."""
+        """Traversal stops at the fused-MoE block: the expert index is not a real submodule
+        (vLLM's fused weight loader consumes it)."""
         from twinkle.sampler.vllm_sampler.quant_sync.manager import _walk_to_module
 
         model = _MoEModel()
@@ -344,8 +312,8 @@ class TestParamNameResolution:
             assert _walk_to_module(model, name) is model.layers[0].mlp.routed_experts
 
     def test_expert_module_duck_typing(self):
-        """S19-11: expert-weight modules are recognized by the concrete classes when importable
-        and by w13_weight/w2_weight duck typing otherwise."""
+        """Expert-weight modules are recognized by concrete classes when importable, else by
+        w13_weight/w2_weight duck typing."""
         from twinkle.sampler.vllm_sampler.quant_sync.manager import _is_expert_weight_module, _is_fused_moe_block
 
         model = _MoEModel()
@@ -371,18 +339,15 @@ class TestParamNameResolution:
         assert _walk_to_module(model, 'q_proj.weight') is model.qkv_proj
 
     def test_unresolvable_name_raises_key_error(self):
-        """The NaN-logprobs regression anchor: a name that resolves to nothing must raise, not
-        answer silently -- treating it as un-quantized would stream BF16 into a staged FP8
-        parameter."""
+        """An unresolvable name must raise, not silently stream BF16 into a staged FP8 parameter."""
         from twinkle.sampler.vllm_sampler.quant_sync.manager import get_module_from_param_name
 
         with pytest.raises(KeyError, match='Refusing to guess'):
             get_module_from_param_name(_MoEModel(), 'layers.0.nothere.weight')
 
     def test_mapper_none_and_exception_fall_back(self):
-        """A model without a mapper passes the name through; a mapper raising falls back to
-        the raw name (private API); a mapper dropping the name means the engine never loads
-        that weight, so resolution answers None."""
+        """No mapper passes the name through; a raising mapper falls back to the raw name;
+        a mapper dropping the name resolves to None."""
         from twinkle.sampler.vllm_sampler.quant_sync.manager import _to_vllm_param_name, get_module_from_param_name
 
         class _Mapper:
@@ -416,8 +381,7 @@ class TestParamNameResolution:
 
 
 class TestIsFp8Weight:
-    """S19-11: FP8 candidacy decided from the owning module's actual parameter dtype, with a
-    leaf-name pre-screen and a per-name cache."""
+    """FP8 candidacy from the owning module's parameter dtype, with a leaf-name pre-screen and cache."""
 
     @pytest.fixture(autouse=True)
     def _clear_cache(self):
@@ -456,13 +420,8 @@ class TestIsFp8Weight:
         assert 'fc.weight' in M._quant_state.fp8_param_names
 
     def test_quant_stream_follows_the_engine_scale_layout(self):
-        """P19: a per-tensor engine (``Fp8Config`` without ``weight_block_size``) was handed BLOCKWISE
-        weights -- the first weight failed vLLM's shape assert. PLAN (case | input | expected |
-        failure it kills): per-tensor | ``weight_block_size=None`` | ``weight`` + ``weight_scale``
-        (one entry per logical width) | blockwise emission; block | (2, 2) | ``weight`` +
-        ``weight_scale_inv`` of block-grid shape | the block path regressing.
-        Reverse: defaulting the block size instead of reading None -> the first case fails on the suffix.
-        """
+        """A per-tensor engine (weight_block_size=None) gets weight + weight_scale (one entry per
+        logical width); a block engine gets weight + weight_scale_inv of block-grid shape."""
         from types import SimpleNamespace
 
         from twinkle.sampler.vllm_sampler.quant_sync import manager as M
@@ -476,6 +435,118 @@ class TestIsFp8Weight:
         block = dict(M.quant_weights([('fc.weight', weight)], model, SimpleNamespace(weight_block_size=(2, 2))))
         assert set(block) == {'fc.weight', 'fc.weight_scale_inv'}
         assert block['fc.weight_scale_inv'].shape == (2, 2)
+
+        # A packed component resolving onto a fused module must tile the component's OWN rows and
+        # emit ONE scalar scale; passing module.logical_widths verbatim trips the kernel's rows guard.
+        class _ShardMapper:
+
+            def _map_name_with_shard(self, key):
+                if '.in_proj_qkv' in key:
+                    return key.replace('.in_proj_qkv', '.in_proj_qkvz', 1), (0, 1, 2)
+                if '.in_proj_z' in key:
+                    return key.replace('.in_proj_z', '.in_proj_qkvz', 1), 3
+                return key, None
+
+            def _map_name(self, key):
+                result = self._map_name_with_shard(key)
+                return result[0] if result is not None else None
+
+        fused = self._model_with(torch.float8_e4m3fn)
+        holder = torch.nn.Module()
+        holder.in_proj_qkvz = fused.fc
+        fused.linear_attn = holder
+        fused.linear_attn.in_proj_qkvz.logical_widths = [2048, 2048, 4096, 4096]
+        fused.hf_to_vllm_mapper = _ShardMapper()
+        qkv = torch.randn(8192, 8)
+        shard = dict(M.quant_weights([('linear_attn.in_proj_qkv.weight', qkv)], fused,
+                                     SimpleNamespace(weight_block_size=None)))
+        assert shard['linear_attn.in_proj_qkv.weight'].shape == (8192, 8)
+        assert shard['linear_attn.in_proj_qkv.weight_scale'].shape == (1,)
+        z = torch.randn(4096, 8)
+        single = dict(M.quant_weights([('linear_attn.in_proj_z.weight', z)], fused,
+                                      SimpleNamespace(weight_block_size=None)))
+        assert single['linear_attn.in_proj_z.weight'].shape == (4096, 8)
+        assert single['linear_attn.in_proj_z.weight_scale'].shape == (1,)
+
+    def test_per_tensor_shard_widths_use_nested_stacked_mappers(self):
+        """Stacked shard metadata may live on a NESTED module's mapper (target or drafter side),
+        not the owner's own; resolution must scan nested mappers and the packed fallback."""
+        from types import SimpleNamespace
+
+        from vllm.model_executor.models.utils import WeightsMapper
+
+        from twinkle.sampler.vllm_sampler.quant_sync import manager as M
+
+        stacked = WeightsMapper(orig_to_new_stacked={
+            '.in_proj_qkv': ('.in_proj_qkvz', (0, 1, 2)),
+            '.in_proj_z': ('.in_proj_qkvz', 3),
+        })
+        prefix_only = WeightsMapper(orig_to_new_prefix={'model.language_model.': 'language_model.model.'})
+        packed = {'in_proj_qkvz': ['in_proj_qkv', 'in_proj_z'], 'qkv_proj': ['q_proj', 'k_proj', 'v_proj']}
+
+        def _target(with_nested_mapper):
+            fused = self._model_with(torch.float8_e4m3fn)
+            fused.fc.logical_widths = [2048, 2048, 4096, 4096]
+            holder = torch.nn.Module()
+            holder.in_proj_qkvz = fused.fc
+            layer = torch.nn.Module()
+            layer.linear_attn = holder
+            inner = torch.nn.Module()
+            inner.layers = torch.nn.ModuleList([layer])
+            if with_nested_mapper:
+                inner.hf_to_vllm_mapper = stacked
+            lang = torch.nn.Module()
+            lang.model = inner
+            fused.language_model = lang
+            fused.hf_to_vllm_mapper = prefix_only
+            fused.packed_modules_mapping = packed
+            return fused
+
+        def _drafter():
+            # Qwen3_5MTP shape: no own mapper, the nested predictor carries it.
+            pred = torch.nn.Module()
+            pred.hf_to_vllm_mapper = stacked
+            draft = torch.nn.Module()
+            draft.model = pred
+            draft.packed_modules_mapping = packed
+            return draft
+
+        cfg = SimpleNamespace(weight_block_size=None)
+        qkv_name = 'model.language_model.layers.0.linear_attn.in_proj_qkv.weight'
+        z_name = 'model.language_model.layers.0.linear_attn.in_proj_z.weight'
+        # Nested mapper on the TARGET side.
+        stream = dict(M.quant_weights([(qkv_name, torch.randn(8192, 8))], _target(True), cfg))
+        assert stream[qkv_name + '_scale'].shape == (1,)
+        # Nested mapper only on the DRAFTER side (target's nested module has none).
+        stream = dict(M.quant_weights([(qkv_name, torch.randn(8192, 8))], _target(False), cfg, drafter=_drafter()))
+        assert stream[qkv_name + '_scale'].shape == (1,)
+        stream = dict(M.quant_weights([(z_name, torch.randn(4096, 8))], _target(True), cfg))
+        assert stream[z_name + '_scale'].shape == (1,)
+        # A fused-on-disk name substring-matches the stacked entry but spans the WHOLE pack:
+        # the rows guard must keep the full widths (one scale per logical matrix).
+        fused_name = 'model.language_model.layers.0.linear_attn.in_proj_qkvz.weight'
+        stream = dict(M.quant_weights([(fused_name, torch.randn(12288, 8))], _target(True), cfg))
+        assert stream[fused_name + '_scale'].shape == (4,)
+
+    def test_per_tensor_packed_fallback_strips_the_weight_leaf(self):
+        """With no stacked mapper, the packed-position fallback matches the MODULE component
+        ('q_proj'), not the trailing parameter leaf ('weight')."""
+        from types import SimpleNamespace
+
+        from twinkle.sampler.vllm_sampler.quant_sync import manager as M
+
+        fused = self._model_with(torch.float8_e4m3fn)
+        fused.fc.logical_widths = [4, 2, 2]
+        holder = torch.nn.Module()
+        holder.qkv_proj = fused.fc
+        fused.attn = holder
+        fused.packed_modules_mapping = {'qkv_proj': ['q_proj', 'k_proj', 'v_proj']}
+        stream = dict(M.quant_weights([('attn.q_proj.weight', torch.randn(4, 3))], fused,
+                                      SimpleNamespace(weight_block_size=None)))
+        assert stream['attn.q_proj.weight_scale'].shape == (1,)
+        stream = dict(M.quant_weights([('attn.k_proj.weight', torch.randn(2, 3))], fused,
+                                      SimpleNamespace(weight_block_size=None)))
+        assert stream['attn.k_proj.weight_scale'].shape == (1,)
 
     def test_bf16_linear_is_not(self):
         from twinkle.sampler.vllm_sampler.quant_sync.manager import is_fp8_weight
@@ -503,3 +574,146 @@ class TestIsFp8Weight:
                 self.mlp = torch.nn.Linear(2, 2, dtype=torch.bfloat16)
 
         assert is_fp8_weight('mlp.gate_up_proj', _Model()) is False
+
+
+class TestOnlineFp8Refit:
+    """vLLM's ONLINE fp8 methods (quantization/online/fp8.py) must be patched too: staging,
+    the re-process round-trip, and checkpoint-dtype streaming for online layers."""
+
+    def test_patcher_list_covers_online_methods(self):
+        pytest.importorskip('vllm')
+        from twinkle.sampler.vllm_sampler.quant_sync import vllm_fp8 as VF
+
+        import vllm.model_executor.layers.quantization.online.fp8 as online_fp8
+        from vllm.model_executor.layers.quantization.fp8 import Fp8LinearMethod
+        patchers = VF.build_fp8_method_patchers(True)
+        classes = [Fp8LinearMethod]
+        for cls_name in (
+                'Fp8PerTensorOnlineLinearMethod',
+                'Fp8PerBlockOnlineLinearMethod',
+                'Fp8PtpcOnlineLinearMethod',
+                'Fp8PerTensorOnlineMoEMethod',
+                'Fp8PerBlockOnlineMoEMethod',
+                'Fp8PtpcOnlineMoEMethod',
+        ):
+            cls = getattr(online_fp8, cls_name, None)
+            if cls is not None:
+                classes.append(cls)
+        for patcher in patchers:
+            patcher.start()
+        try:
+            # Every online class's hook must actually be the refit wrapper, not just listed.
+            for cls in classes:
+                assert cls.process_weights_after_loading.__name__ == '_patched_process_weights_after_loading', cls
+        finally:
+            for patcher in reversed(patchers):
+                patcher.stop()
+
+    def test_online_layer_stages_and_refolds_checkpoint_layout(self):
+        """CPU round-trip with an online-style method: guard flag, quantize ignoring any loaded
+        scale, transpose, scale registered only at post-load; replace_parameter goes through the
+        real online module namespace. The CUDA quant kernel has no CPU backend, so twinkle's own
+        CPU-capable per-tensor kernel supplies the numeric step."""
+        pytest.importorskip('vllm')
+        from types import SimpleNamespace
+
+        import vllm.model_executor.layers.quantization.online.fp8 as online_fp8
+        from twinkle.sampler.vllm_sampler.quant_sync import vllm_fp8 as VF
+
+        def online_style_process(self, layer):
+            if getattr(layer, '_already_called_process_weights_after_loading', False):
+                return
+            q, s = FK.scaled_fp8_per_tensor(layer.weight, [layer.weight.shape[0]])
+            online_fp8.replace_parameter(layer, 'weight', q.t().data)
+            online_fp8.replace_parameter(layer, 'weight_scale', s.data)
+            layer._already_called_process_weights_after_loading = True
+
+        layer = torch.nn.Module()
+        weight = torch.nn.Parameter(torch.randn(6, 4, dtype=torch.bfloat16), requires_grad=False)
+        weight.output_dim = 0
+        layer.register_parameter('weight', weight)
+        wrapped = VF._make_process_weights_after_loading_wrapper(
+            online_style_process, ('vllm.model_executor.layers.quantization.online.fp8',))
+        # The refit re-process dispatches through layer.quant_method, like the real engine.
+        layer.quant_method = SimpleNamespace(process_weights_after_loading=lambda lyr: wrapped(None, lyr))
+        wrapped(None, layer)
+
+        # Initial load: inference layout is transposed fp8 + a scalar scale that only exists now.
+        assert layer.weight.dtype == torch.float8_e4m3fn and layer.weight.shape == (4, 6)
+        assert layer.weight_scale.shape == (1,)
+        assert layer._already_called_process_weights_after_loading is True
+        pristine = getattr(layer, VF._FP8_PRISTINE_ATTR)
+        assert pristine['weight'] == ((6, 4), torch.bfloat16)
+        assert pristine['weight_scale'] == ((1,), torch.float32)
+        # Loader metadata survived the rebuild (the refit dispatches on it).
+        assert layer.weight.output_dim == 0
+        live_weight_ptr = layer.weight.data_ptr()
+        live_scale_ptr = layer.weight_scale.data_ptr()
+
+        class _Model(torch.nn.Module):
+
+            def __init__(self):
+                super().__init__()
+                self.fc = layer
+
+        model = _Model()
+        staged = VF.stage_fp8_params_for_loading(model)
+        assert staged == [layer]
+        assert layer.weight.dtype == torch.bfloat16 and layer.weight.shape == (6, 4)
+
+        # The synced stream writes checkpoint-dtype values into the staged buffer.
+        synced = torch.randn(6, 4, dtype=torch.bfloat16)
+        layer.weight.data.copy_(synced)
+        VF.process_fp8_weights_after_loading(staged, model=model, loaded_params={'fc.weight'})
+
+        # Re-derived inference layout folded into the ORIGINAL storage (CUDA-graph safe).
+        assert layer.weight.dtype == torch.float8_e4m3fn and layer.weight.shape == (4, 6)
+        assert layer.weight.data_ptr() == live_weight_ptr
+        assert layer.weight_scale.data_ptr() == live_scale_ptr
+        dequant = layer.weight.to(torch.float32) * layer.weight_scale.to(torch.float32)
+        assert torch.allclose(dequant, synced.t().to(torch.float32), atol=0.25, rtol=0.1)
+        assert not hasattr(layer, VF._FP8_LIVE_ATTR)
+
+    def test_quant_weights_streams_checkpoint_dtype_for_online_layers(self):
+        """Online layers must not be pre-quantized on the sender: their post-load hook derives
+        weight and scale from the staged buffer and ignores any loaded scale, so streaming fp8
+        codes would be quantized twice."""
+        from types import SimpleNamespace
+
+        from twinkle.sampler.vllm_sampler.quant_sync import manager as M
+
+        pytest.importorskip('vllm')
+        from vllm.model_executor.layers.linear import LinearBase
+
+        class _Fake(LinearBase):
+            pass
+
+        linear = object.__new__(_Fake)
+        linear.weight = torch.zeros(6, 4, dtype=torch.float8_e4m3fn)
+        linear.logical_widths = [6]
+        linear.quant_method = SimpleNamespace(uses_meta_device=True)
+
+        class _Model(torch.nn.Module):
+
+            def __init__(self):
+                super().__init__()
+                self.fc = linear
+
+        model = _Model()
+        M._quant_state.seen_params.clear()
+        M._quant_state.fp8_param_names.clear()
+        weight = torch.randn(6, 4, dtype=torch.bfloat16)
+        stream = dict(M.quant_weights([('fc.weight', weight)], model, SimpleNamespace(weight_block_size=None)))
+        assert set(stream) == {'fc.weight'}
+        assert stream['fc.weight'].dtype == torch.bfloat16
+        assert torch.equal(stream['fc.weight'], weight)
+
+        # An offline (checkpoint-serialized) method keeps the existing quantized emission.
+        linear.quant_method = SimpleNamespace(uses_meta_device=False)
+        M._quant_state.seen_params.clear()
+        M._quant_state.fp8_param_names.clear()
+        stream = dict(M.quant_weights([('fc.weight', weight)], model, SimpleNamespace(weight_block_size=None)))
+        assert set(stream) == {'fc.weight', 'fc.weight_scale'}
+        assert stream['fc.weight'].dtype == torch.float8_e4m3fn
+        M._quant_state.seen_params.clear()
+        M._quant_state.fp8_param_names.clear()

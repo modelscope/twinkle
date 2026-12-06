@@ -1,8 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Tagged serialization for non-JSON domain objects used by the wire contract.
-
-Heavy domain types are resolved lazily so importing :mod:`twinkle.protocol` does
-not load PEFT or the dataset implementation.
+"""Tagged serialization for non-JSON domain objects; heavy types resolve lazily so importing
+:mod:`twinkle.protocol` does not load PEFT or the dataset implementation.
 """
 import json
 import sys

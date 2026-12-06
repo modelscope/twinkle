@@ -1,14 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Property + unit tests for the mock sampler.
-
-Covers:
-- Interface conformance (required methods are present and callable)
-- Output length + logprob count match ``max_tokens``
-- Determinism: identical inputs produce identical outputs across calls
-- ``max_tokens < 1`` and missing ``sampling_params`` rejected
-- Adapter record updates persist
-- Dispatch / config validation rejects unknown sampler types
-"""
 from __future__ import annotations
 
 import pytest
@@ -201,8 +191,7 @@ def test_sample_stream_rejects_bad_max_tokens() -> None:
 
 
 def test_default_new_input_feature_appends_sampled_tokens() -> None:
-    """Default behaviour now carries a non-empty new_input_feature that appends
-    the round's sampled tokens onto the input pif's input_ids."""
+    """new_input_feature appends the round's sampled tokens onto the input's input_ids."""
     s = MockSampler('mid')
     inp = InputFeature(input_ids=[1, 2, 3])
     seq = s.sample(inp, SamplingParams(max_tokens=4))[0].sequences[0]

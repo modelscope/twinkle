@@ -1,12 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""F17 rows 20-D-2 (TaskSpec.micro_batchable registry) and 17-D-2 (_record_collated probe columns).
-
-Kills: 20-D-2 -- recipes kept their own whole-batch task lists; the registry declaration is the
-single source. Reverse: flip embedding/decision back to micro_batchable=True and the registry
-assertions go red.
-Kills: 17-D-2 -- the collated probe recorded six hard-coded column names only. Reverse: restore
-the hard-coded list and the arbitrary-numeric-column assertion goes red.
-"""
+"""The TaskSpec.micro_batchable registry is the single source for whole-batch tasks; the
+collated probe records every convertible numeric column, not a fixed list."""
 import os
 
 import pytest

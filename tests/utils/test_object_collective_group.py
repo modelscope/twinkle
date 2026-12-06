@@ -1,11 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""T11-1: every object collective goes through the platform's object-collective group.
-
-``torch.distributed.all_gather_object`` on the default group needs a backend that can carry Python objects.
-On NPU the device group is HCCL, which cannot; ``Platform.resolve_object_collective_group(mesh)`` returns
-the group that can (a Gloo group), or ``None`` where the default group is fine. Three call sites used the
-default group unconditionally, so those paths hung / crashed on an ascend box only.
-"""
+"""Every object collective goes through Platform.resolve_object_collective_group: HCCL cannot carry
+Python objects, so the default device group hangs on NPU; None means the default group is fine."""
 from types import SimpleNamespace
 
 import pytest
@@ -52,11 +47,7 @@ def one_rank(monkeypatch):
 
 
 def test_gather_outcome_uses_platform_group(one_rank):
-    """T11-1 (``WriteLease.gather_outcome``): the cross-rank checkpoint-write outcome exchange.
-
-    Kills: the default group used again. Reverse: replace ``group`` with no argument -> the recorded
-    group is ``None``.
-    """
+    """``WriteLease.gather_outcome``: the cross-rank checkpoint-write outcome exchange."""
     collectives, platforms = one_rank
     assert WriteLease.gather_outcome(None) is None
     assert platforms == [None]  # no device mesh on this path: the platform answers for the whole job
@@ -64,7 +55,7 @@ def test_gather_outcome_uses_platform_group(one_rank):
 
 
 def test_task_head_temperatures_uses_platform_group(one_rank, monkeypatch):
-    """T11-1 (``task_head_temperatures``): the head-temperature exchange every rank takes part in."""
+    """``task_head_temperatures``: the head-temperature exchange every rank takes part in."""
     collectives, platforms = one_rank
     monkeypatch.setattr(TrainableModel, '_prepare_task_head_temperatures',
                         lambda self, adapter_name, update: ({'default': 1.0}, []))
@@ -76,7 +67,7 @@ def test_task_head_temperatures_uses_platform_group(one_rank, monkeypatch):
 
 
 def test_lend_headroom_uses_platform_group(one_rank, monkeypatch):
-    """T11-1 (``lend_headroom``): the minimum free-memory share across the model's ranks."""
+    """``lend_headroom``: the minimum free-memory share across the model's ranks."""
     collectives, platforms = one_rank
     monkeypatch.setattr('twinkle.model.offload.release_caching_allocator', lambda *args, **kwargs: None)
     monkeypatch.setattr(Platform, 'mem_get_info', staticmethod(lambda *args, **kwargs: (50, 100)))

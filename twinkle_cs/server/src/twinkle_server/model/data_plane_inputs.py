@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Utilities shared by DataPlane-backed model routes."""
 from __future__ import annotations
 
 import asyncio

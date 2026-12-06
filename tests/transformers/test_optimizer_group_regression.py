@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Optimizer groups must not depend on DDP wrapping or repeated GA kwargs."""
 from types import SimpleNamespace
 from unittest.mock import Mock
 

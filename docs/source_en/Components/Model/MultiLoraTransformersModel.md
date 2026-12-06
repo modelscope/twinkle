@@ -29,6 +29,7 @@ class MultiLoraTransformersModel:
                  gradient_checkpointing_kwargs: Optional[Dict[str, Any]] = None,
                  acc_strategy: str = 'token',
                  model_arch: Optional[Dict[str, Any]] = None,
+                 kernels: Optional[List[str]] = None,
                  **kwargs):
         ...
 

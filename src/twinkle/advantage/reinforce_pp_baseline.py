@@ -14,15 +14,9 @@ if TYPE_CHECKING:
 class ReinforcePPBaselineAdvantage(Advantage):
     """Reinforce++-baseline advantage estimator (https://arxiv.org/abs/2501.03262).
 
-    Differs from :class:`ReinforcePlusPlusAdvantage` in the normalization step:
-    after group-mean subtraction, applies a global whitening (subtract batch mean,
-    divide by batch std) rather than dividing by the group advantage std.
-
-    This matches verl's ``reinforce_plus_plus_baseline`` which calls
-    ``masked_whiten(scores, response_mask)`` after mean subtraction. ``masked_whiten`` is
-    ``(x - mean) * rsqrt(var_unbiased + 1e-8)``, so the epsilon lives INSIDE the square root with the
-    Bessel-corrected (unbiased) variance -- replicating that form exactly (rather than ``x / (std + eps)``)
-    is what keeps the two within fp32 atol=1e-6.
+    After group-mean subtraction, applies global whitening. The epsilon must live INSIDE the
+    square root of the Bessel-corrected variance -- ``(x - mean) * rsqrt(var_unbiased + 1e-8)``,
+    not ``x / (std + eps)``.
 
     Formula:
         centered_i = score_i - group_mean_i
@@ -57,9 +51,8 @@ class ReinforcePPBaselineAdvantage(Advantage):
             rewards = torch.tensor(rewards, dtype=torch.float32)
 
         rewards = reduce_rewards(rewards, kwargs.get('reward_weights'))
-        # A never-scored row stays NaN through the KL fold and is kept out of the group mean and the
-        # whitening statistics. Imputing 0 shifts every scored row in the group and leaves the
-        # unscored row at -mean, a signal with none of its own evidence behind it.
+        # A never-scored row stays NaN through the KL fold and out of the group mean and whitening
+        # statistics; imputing 0 would shift every scored row and fabricate a signal for it.
         rewards = apply_kl_in_reward(
             rewards,
             kl_in_reward=kwargs.get('kl_in_reward', False),

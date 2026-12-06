@@ -1,15 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Mock model backend.
-
-Provides ``TwinkleCompatMockModel``, a stand-in for the real
-``TwinkleCompatTransformersModel`` whose only purpose is to exercise the
-server's HTTP and dispatch paths without a real GPU model. Determinism is
-keyed by ``(model_id, adapter_name, seed, input_shape)`` so repeated
-requests with the same payload produce identical numpy-derived results.
-
-The class is duck-typed against ``TwinkleCompatModelBase`` rather than
-subclassing it — the base class lives in a torch-importing module.
-"""
+"""Deterministic GPU-free mock backend; duck-typed against ``TwinkleCompatModelBase`` rather than subclassing it, since the base lives in a torch-importing module."""
 from __future__ import annotations
 
 import numpy as np
@@ -55,11 +45,7 @@ class TwinkleCompatMockModel(CheckpointIOMixin):
         *,
         loss_value: float = 0.0,
     ) -> list[dict[str, Any]]:
-        """Return one deterministic synthetic per-input record.
-
-        Shapes are derived from the input so ``_tinker_build_output``-style
-        callers see correctly-sized arrays.
-        """
+        """Return one deterministic synthetic per-input record, shaped from the input."""
         seq_lens = _input_seq_lengths(inputs)
         out: list[dict[str, Any]] = []
         for idx, seq_len in enumerate(seq_lens):
@@ -98,8 +84,8 @@ class TwinkleCompatMockModel(CheckpointIOMixin):
 
     @remote_function()
     def calculate_loss(self, *, inputs: Any = None, **kwargs: Any) -> float:
-        # Handler at twinkle_handlers.py:150 invokes with only ``adapter_name``;
-        # the real backend keeps loss state on ``self`` so ``inputs`` is optional.
+        # The handler invokes with only ``adapter_name``; the real backend keeps loss
+        # state on ``self`` so ``inputs`` is optional.
         return float(np.random.default_rng(self._rng_seed).uniform(0.0, 1.0))
 
     # ----- Backward / optimizer ------------------------------------------ #
@@ -174,12 +160,8 @@ class TwinkleCompatMockModel(CheckpointIOMixin):
 
     @remote_function()
     def save(self, name: str = 'latest', output_dir: str | None = None, **kwargs: Any) -> str:
-        """Materialize an empty checkpoint dir so downstream existence checks pass.
-
-        The real backend creates ``<output_dir>/<name>/`` on disk and returns its
-        path. Tinker /asample later does ``os.path.exists(...)`` on a symlink
-        pointing here (see ``sampler/tinker_handlers.py``), so the directory
-        has to really exist for the mock path to clear.
+        """Materialize an empty checkpoint dir: downstream ``os.path.exists`` checks on a
+        symlink pointing here require the directory to really exist.
         """
         target = os.path.join(output_dir or '/tmp/twinkle_mock_ckpt', name)
         os.makedirs(target, exist_ok=True)
@@ -204,8 +186,8 @@ class TwinkleCompatMockModel(CheckpointIOMixin):
 
     @remote_function()
     def get_train_configs(self, *args: Any, **kwargs: Any) -> str:
-        # Real backend returns a JSON-serialized config string; handler wraps it
-        # into ``GetTrainConfigsResponse.result: str`` (types/model.py:213).
+        # Real backend returns a JSON-serialized config string wrapped into
+        # ``GetTrainConfigsResponse.result: str``.
         return '{}'
 
     # ----- Adapter management -------------------------------------------- #
@@ -240,14 +222,9 @@ class TwinkleCompatMockModel(CheckpointIOMixin):
 
 
 def _to_tinker_loss_outputs(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Wrap mock's plain numpy-derived dicts into ``tinker.TensorData`` instances.
-
-    The Tinker handlers feed mock's output directly into
-    ``tinker.types.ForwardBackwardOutput.loss_fn_outputs`` which is typed as
-    ``List[Dict[str, TensorData]]``. The real backend constructs TensorData
-    via ``TensorData.from_torch``; we synthesize the same shape from numpy
-    lists here. Imported lazily so the module stays importable when the
-    optional ``tinker`` package is absent.
+    """Wrap mock's plain numpy-derived dicts into ``tinker.TensorData`` for
+    ``ForwardBackwardOutput.loss_fn_outputs``; imported lazily so the module stays
+    importable when the optional ``tinker`` package is absent.
     """
     from tinker.types import TensorData  # lazy on purpose
 
@@ -268,10 +245,7 @@ def _to_tinker_loss_outputs(records: list[dict[str, Any]]) -> list[dict[str, Any
 
 
 def _input_seq_lengths(inputs: Any) -> list[int]:
-    """Best-effort recovery of per-datum sequence lengths from heterogeneous inputs.
-
-    Falls back to ``[1]`` so callers always get at least one record back.
-    """
+    """Best-effort per-datum sequence lengths from heterogeneous inputs; falls back to ``[1]``."""
     if inputs is None:
         return [1]
     if isinstance(inputs, list):

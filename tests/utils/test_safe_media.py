@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Unit tests for the media-safety guards in twinkle.utils.safe_media."""
 import pytest
 
 from twinkle.utils.safe_media import MEDIA_ALLOWED_DIRS_ENV, _assert_public_host, checked_media_path

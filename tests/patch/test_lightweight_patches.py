@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Unit tests for the lightweight patches (Qwen3AllowToolTailTemplate, NoSplitModulesPatch)."""
 from types import SimpleNamespace
 
 import pytest

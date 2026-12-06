@@ -1,14 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""
-Megatron backend models for the unified model deployment.
-
-Contains the shared Tinker/Twinkle compatibility mixin and two concrete
-wrappers:
-- TwinkleCompatMegatronModel: multi-LoRA training (default), wraps
-  MultiLoraMegatronModel.
-- TwinkleCompatFullMegatronModel: exclusive full-parameter training, wraps the
-  plain MegatronModel (no PEFT/MultiLora).
-"""
 import torch
 from tinker import types
 
@@ -25,10 +15,9 @@ from twinkle.utils.nccl_safe import nccl_safe_megatron
 class _MegatronTinkerCompatMixin(TwinkleCompatModelBase):
     """Tinker/Twinkle-compat methods shared by LoRA and full-parameter wrappers.
 
-    Method bodies only call ``super()`` so they work against either
-    ``MultiLoraMegatronModel`` (LoRA) or ``MegatronModel`` (full) as the next
-    class in the MRO. For full-parameter training the ``adapter_name`` is the
-    empty-string default optimizer group.
+    Bodies only call ``super()`` so either ``MultiLoraMegatronModel`` or ``MegatronModel``
+    can be next in the MRO; full-parameter training uses the empty-string default
+    optimizer group as ``adapter_name``.
     """
 
     @remote_function(dispatch='slice_dp', collect=collect_forward_backward_results, sync=True)
@@ -59,9 +48,8 @@ class _MegatronTinkerCompatMixin(TwinkleCompatModelBase):
         template = self.get_template(adapter_name)
         input_features = datum_to_input_feature(inputs, template)
         outputs = super().forward_only(inputs=input_features, adapter_name=adapter_name, **kwargs)
-        # Tinker contract: one logprob per input token. Return the unpadded slice;
-        # the DPO reference round-trip stays intact because the server re-pads
-        # ragged client-supplied ref_logps in extract_rl_features_for_loss.
+        # Tinker contract: one logprob per input token; return the unpadded slice (the server
+        # re-pads ragged client-supplied ref_logps in extract_rl_features_for_loss).
         results = self._tinker_build_output(inputs, outputs)
         return [results, 0.0]
 
@@ -76,9 +64,8 @@ class _MegatronTinkerCompatMixin(TwinkleCompatModelBase):
             if hasattr(opt, 'chained_optimizers'):
                 for chained_opt in opt.chained_optimizers:
                     if hasattr(chained_opt, 'config'):
-                        # ``config.*`` only seeds param_groups at optimizer-construction
-                        # time; keep it in sync for clip_grad (read from config at step
-                        # time) and for _get_lr fallbacks.
+                        # ``config.*`` only seeds param_groups at construction; keep it in sync
+                        # for clip_grad (read at step time) and _get_lr fallbacks.
                         chained_opt.config.lr = adam_params.learning_rate
                         chained_opt.config.adam_eps = adam_params.eps
                         chained_opt.config.adam_beta1 = adam_params.beta1
@@ -87,9 +74,8 @@ class _MegatronTinkerCompatMixin(TwinkleCompatModelBase):
                         if adam_params.grad_clip_norm > 0:
                             chained_opt.config.clip_grad = adam_params.grad_clip_norm
 
-        # The inner Adam reads lr/eps/betas from ``param_groups`` at step time, so
-        # AdamParams must be applied there via optim_params (mirrors the
-        # transformers backend); updating ``config.lr`` alone has no effect.
+        # Inner Adam reads lr/eps/betas from ``param_groups`` at step time: apply AdamParams
+        # via optim_params; updating ``config.lr`` alone has no effect.
         optim_params = {
             'lr': adam_params.learning_rate,
             'eps': adam_params.eps,
@@ -104,9 +90,7 @@ class _MegatronTinkerCompatMixin(TwinkleCompatModelBase):
         metric = super().calculate_metric(is_training, **kwargs)
         return clean_metrics(metric)
 
-    # ------------------------------------------------------------------
-    # Twinkle-native methods (InputFeature/Trajectory-based I/O)
-    # ------------------------------------------------------------------
+    # Twinkle-native methods (InputFeature/Trajectory-based I/O).
 
     @remote_function(dispatch='slice_dp', collect='tensor_dict')
     @nccl_safe_megatron
@@ -139,9 +123,6 @@ class TwinkleCompatMegatronModel(_MegatronTinkerCompatMixin, MultiLoraMegatronMo
 
 @remote_class(execute='all')
 class TwinkleCompatFullMegatronModel(_MegatronTinkerCompatMixin, MegatronModel):
-    """Full-parameter (non-LoRA) wrapper around the plain MegatronModel.
-
-    Used by exclusive full-parameter server deployments. All training operations
-    target the empty-string default optimizer group created by
-    ``MegatronModel.__init__``.
+    """Full-parameter (non-LoRA) wrapper around the plain MegatronModel; all training
+    operations target the empty-string default optimizer group.
     """

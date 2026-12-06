@@ -1,10 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Level 0: the client builds the request from the schema, in-process.
-
-The property worth testing is that a bad call fails *without a network round trip*. Every
-test here monkeypatches ``requests.post`` to fail loudly, so any test that passes has
-proved no request was sent.
-"""
 from __future__ import annotations
 
 import pytest
@@ -26,9 +20,7 @@ def no_network(monkeypatch):
                         lambda *a, **k: pytest.fail('a Level 0 failure must not produce a request'))
 
 
-# --------------------------------------------------------------------------- #
 # Routing
-# --------------------------------------------------------------------------- #
 
 
 def test_a_declared_name_goes_to_its_field():
@@ -51,13 +43,8 @@ def test_an_undeclared_name_goes_to_the_single_passthrough_region():
 
 
 def test_an_ambiguous_target_is_an_error_rather_than_a_guess():
-    """With two regions the builder refuses to choose instead of guessing.
-
-    A model that grows a second region -- constructor arguments *and* invoked-method
-    arguments, say -- has no name-based rule that can tell them apart, and guessing wrong
-    sends a valid argument to the wrong callable: a wrong result rather than an error. No
-    shipped model has two today; the rule exists so that adding one fails loudly.
-    """
+    """With two passthrough regions the builder refuses to choose instead of guessing: a wrong
+    guess sends a valid argument to the wrong callable, a wrong result rather than an error."""
 
     class _TwoRegions(StrictRequest):
         target: str
@@ -93,18 +80,13 @@ def test_a_key_passed_twice_is_an_error():
 
 
 def test_an_omitted_optional_argument_is_not_routed_into_the_region():
-    """Client methods pass optionals unconditionally.
-
-    Routing an explicit ``None`` would hand the backend a null argument it never received
-    before, changing behaviour for callers who simply did not pass anything.
-    """
+    """An explicit ``None`` for an omitted optional must not be routed into the region: it would
+    hand the backend a null argument the caller never passed."""
     body = build_request(model_types.SetLossRequest, loss_cls='DPOLoss', adapter_name='a', unused=None, training_id='training-a')
     assert body.init_kwargs == {}
 
 
-# --------------------------------------------------------------------------- #
 # Validation before the wire
-# --------------------------------------------------------------------------- #
 
 
 def test_a_wrongly_typed_field_fails_in_process():
@@ -133,9 +115,7 @@ def test_forward_only_requires_an_adapter_context():
         build_request(model_types.ForwardOnlyRequest, inputs=[{'input_ids': [1]}], training_id='training-a')
 
 
-# --------------------------------------------------------------------------- #
 # Serialization
-# --------------------------------------------------------------------------- #
 
 
 def test_unset_optionals_stay_off_the_wire():

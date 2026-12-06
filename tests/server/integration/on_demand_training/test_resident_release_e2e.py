@@ -1,5 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Real resident reset ACK racing worker death; needs two dedicated accelerators."""
+"""Requires two dedicated accelerators and a real cached model."""
 import asyncio
 import json
 import os

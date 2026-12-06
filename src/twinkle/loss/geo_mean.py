@@ -1,9 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""GeoMean (GMPO) loss — sequence-level geometric mean policy optimization.
 
-Matches verl's ``@register_policy_loss("geo_mean")``.
-Reference: https://arxiv.org/abs/2507.20673
-"""
 from typing import TYPE_CHECKING, Dict, Optional
 
 from twinkle.data_format import LossOutput
@@ -16,14 +12,9 @@ if TYPE_CHECKING:
 class GeoMeanLoss(GRPOLoss):
     """Geometric-Mean Policy Optimization (GMPO).
 
-    Instead of token-level importance ratios, GMPO computes a sequence-level
-    geometric mean of the clipped per-token ratios:
-        ratio_seq = exp( mean_t( clamp(log_ratio_t, -eps_low, eps_high) * sign(adv) ) )
-        advantage_seq = mean_t(advantage_t)
-        L = -advantage_seq * ratio_seq
-
-    The pessimistic clipping (take min of signed log-ratio and its clamped version)
-    ensures the surrogate never overestimates the true objective.
+    Uses a sequence-level geometric mean of pessimistically clipped per-token ratios (min of
+    the signed log-ratio and its clamped version) instead of token-level importance ratios,
+    so the surrogate never overestimates the true objective.
     """
 
     def _reduce_loss(

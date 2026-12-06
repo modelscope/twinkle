@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Exercise the actual sampler driver and mock compute service on an owned CPU cluster."""
 import asyncio
 import json
 import os

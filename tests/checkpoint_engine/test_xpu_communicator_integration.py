@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Device-free behaviour of the XPU checkpoint engine, including its decoupling from the GPU one."""
 import pytest
 import torch
 
@@ -12,9 +11,8 @@ def _metadata():
 
 
 def test_engine_is_independent_of_the_nccl_engine():
-    # The XPU group is built differently (a directly built ProcessGroupNCCL deadlocks when two
-    # ranks share a local device index), so this engine owns its implementation instead of
-    # pushing XPU seams into the GPU one.
+    # A directly built ProcessGroupNCCL deadlocks when two ranks share a local device index, so this
+    # engine owns its group construction instead of pushing XPU seams into the GPU one.
     from twinkle.checkpoint_engine.nccl_checkpoint_engine import NCCLCheckpointEngine
 
     assert XCCLCheckpointEngine.__bases__ == (CheckpointEngine, )

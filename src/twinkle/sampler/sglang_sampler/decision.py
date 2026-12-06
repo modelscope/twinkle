@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""The decision (System-1 scoring) request layout SGLang reads, built from a template's ``decision_meta``."""
 from __future__ import annotations
 
 from typing import Any, Dict, List

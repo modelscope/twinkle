@@ -1,12 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""F17 rows 16-D-3 (mixed layouts refuse), 16-S-1 / W-1 (rpc timeout literal + separation + warm).
-
-Kills: 16-D-3 -- a partly colocated replica set used to reach NCCL and die on "Duplicate GPU".
-Reverse: drop the shared-device raise and the ValueError assertion goes red.
-Kills: 16-S-1 / W-1 -- creation and RPC timeouts used to share one attribute, and the full
-backend had no bound. Reverse: write the creation attribute in _rpc_timeouts / drop the 3600
-default and the corresponding assertion goes red.
-"""
 import ast
 import pathlib
 import threading
