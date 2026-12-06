@@ -93,3 +93,41 @@ def test_contrast_contextvar_override_is_lost_across_thread():
     finally:
         dynamo.config.recompile_limit = prior_override
         _restore(prior)
+
+
+# --- REVIEW-FIX-1206 U4 (item 5): torch < 2.9 has no ``config._config`` ---------------------------
+# Pre-fix the function opened with ``entries = torch._dynamo.config._config`` and crashed with
+# AttributeError on torch < 2.9 (pyproject declares torch>=2.6). The fix guards with hasattr and
+# writes the plain module attributes there. A fake config object WITHOUT ``_config`` is the input
+# construction for that branch (the function under test itself is the real product code).
+
+
+def test_pin_writes_plain_attributes_when_config_has_no_private_config(monkeypatch):
+    import types
+
+    import torch._dynamo
+
+    fake = types.SimpleNamespace(
+        automatic_dynamic_shapes=True, cache_size_limit=8, accumulated_cache_size_limit=256
+    )
+    assert not hasattr(fake, "_config")  # the torch<2.9 shape
+    monkeypatch.setattr(torch._dynamo, "config", fake)
+    _pin_dynamo_static_defaults()  # pre-fix: AttributeError '_config'
+    assert fake.automatic_dynamic_shapes is False
+    assert fake.cache_size_limit == 256
+    assert fake.accumulated_cache_size_limit == 1024
+
+
+def test_pin_plain_attribute_branch_never_lowers_existing(monkeypatch):
+    import types
+
+    import torch._dynamo
+
+    fake = types.SimpleNamespace(
+        automatic_dynamic_shapes=True, cache_size_limit=512, accumulated_cache_size_limit=4096
+    )
+    monkeypatch.setattr(torch._dynamo, "config", fake)
+    _pin_dynamo_static_defaults()
+    assert fake.cache_size_limit == 512  # max(), never lowered
+    assert fake.accumulated_cache_size_limit == 4096
+    assert fake.automatic_dynamic_shapes is False

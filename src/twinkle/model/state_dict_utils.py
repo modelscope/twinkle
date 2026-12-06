@@ -25,6 +25,7 @@ how identifiers remap when a checkpoint crosses name conventions):
 """
 from __future__ import annotations
 
+import copy
 from typing import Any, Callable, Dict, Mapping
 
 import torch
@@ -202,4 +203,74 @@ def with_tied_weight_aliases(model, state_dict: dict) -> dict:
         if source is not None:
             for name in names:
                 expanded.setdefault(name, state_dict[source])
+    return expanded
+
+
+def convert_checkpoint_keys_to_runtime(model, state_dict: dict) -> dict:
+    """Map raw HF checkpoint keys onto the live model's runtime parameter names.
+
+    transformers>=5 ``save_pretrained`` (``save_original_format=True``, the default the
+    full-model save path uses) writes checkpoints in the *original* key format via
+    ``revert_weight_conversion`` (e.g. Qwen2.5-VL ``visual.*`` / ``model.layers.*``),
+    while the runtime module tree uses the converted names (``model.visual.*`` /
+    ``model.language_model.layers.*``). ``from_pretrained`` replays that conversion on
+    load; a raw ``safetensors`` read + ``set_model_state_dict`` resume path must do the
+    same, or every key of a converted family lands as missing/unexpected. This replays
+    the forward transforms the model itself loaded with (``_weight_conversions``),
+    falling back to the registered mapping; renaming-only families are handled
+    key-by-key and ``WeightConverter`` ops (e.g. MoE expert fusion) go through the
+    converter, mirroring transformers' own load loop. Models without conversions (or
+    transformers too old to expose the API) return the dict unchanged.
+    """
+    if hasattr(model, 'get_base_model'):
+        model = model.get_base_model()
+    try:
+        from transformers.core_model_loading import (
+            WeightConverter,
+            WeightRenaming,
+            dot_natural_key,
+            rename_source_key,
+        )
+    except ImportError:
+        return state_dict
+    conversions = getattr(model, '_weight_conversions', None)
+    if conversions is None:
+        try:
+            from transformers.conversion_mapping import get_model_conversion_mapping
+            conversions = get_model_conversion_mapping(model)
+        except Exception:
+            return state_dict
+    if not conversions:
+        return state_dict
+    renamings = [c for c in conversions if isinstance(c, WeightRenaming)]
+    converters = [c for c in conversions if isinstance(c, WeightConverter)]
+    if not renamings and not converters:
+        return state_dict
+    runtime_keys = {k for k, _ in model.named_parameters()} | {k for k, _ in model.named_buffers()}
+    meta = dict.fromkeys(runtime_keys, True)  # membership only, for base_model_prefix decisions
+    base_prefix = getattr(model, 'base_model_prefix', None)
+    pattern_to_converter = {k: c for c in converters for k in c.source_patterns}
+    collected: dict[str, Any] = {}
+    expanded: dict[str, Any] = {}
+    for key in sorted(state_dict, key=dot_natural_key):
+        tensor = state_dict[key]
+        renamed, source_pattern = rename_source_key(key, renamings, converters, base_prefix, meta)
+        if renamed not in runtime_keys and key in runtime_keys:
+            # Already-runtime key: do not rename, only fix a possible base_model_prefix.
+            renamed, source_pattern = rename_source_key(
+                key, [], [], base_model_prefix=base_prefix, meta_state_dict=meta)
+        if renamed not in runtime_keys:
+            # Keep unmatched keys as-is so the downstream strict load reports them.
+            expanded[renamed] = tensor
+            continue
+        if source_pattern is not None:
+            transform = collected.setdefault(renamed, copy.deepcopy(pattern_to_converter[source_pattern]))
+        else:
+            transform = collected.setdefault(renamed, WeightRenaming(key, renamed))
+            source_pattern = key
+        transform.add_tensor(renamed, key, source_pattern, tensor)
+    for name, transform in collected.items():
+        realized = transform.convert(name, model=model, config=model.config)
+        for target, param in realized.items():
+            expanded[target] = param[0] if isinstance(param, list) else param
     return expanded

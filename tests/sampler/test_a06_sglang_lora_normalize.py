@@ -124,3 +124,57 @@ def test_external_model_package_teaches_in_proj_ba():
         assert 'in_proj_ba' in mem_pool.ATTN_TP_LORA_MODULE_NAMES
     finally:
         os.environ.pop('SGLANG_EXTERNAL_MODEL_PACKAGE', None)
+
+
+# --- REVIEW-FIX-1206 U3 (item 4): non-GDN adapters must not read GDN dims -------------------------
+# Pre-fix, transform_state_dict read cfg['linear_key_head_dim'] at ENTRY, so any non-Qwen3.5
+# adapter (regex target_modules included) raised KeyError on a config with no linear_* keys.
+
+
+def _non_gdn_state_dict():
+    """A regular (non-GDN) LoRA adapter: attention + MLP factors only, no in_proj_* keys."""
+    torch.manual_seed(0)
+    sd = {}
+    a = 'base_model.model.model.layers.0.self_attn.'
+    for m, out in (('q_proj', 32), ('k_proj', 8), ('v_proj', 8), ('o_proj', 64)):
+        sd[a + m + '.lora_A.weight'] = torch.randn(R, 64)
+        sd[a + m + '.lora_B.weight'] = torch.randn(out, R)
+    mlp = 'base_model.model.model.layers.0.mlp.'
+    for m, out in (('gate_proj', 128), ('up_proj', 128), ('down_proj', 64)):
+        sd[mlp + m + '.lora_A.weight'] = torch.randn(R, 64)
+        sd[mlp + m + '.lora_B.weight'] = torch.randn(out, R)
+    return sd
+
+
+@pytest.mark.parametrize('model_config', [{}, {'hidden_size': 64}, {'text_config': {'hidden_size': 64}}])
+def test_transform_non_gdn_without_linear_keys_passes_through(model_config):
+    sd = _non_gdn_state_dict()
+    new = sglang_lora.transform_state_dict(sd, model_config)  # pre-fix: KeyError linear_key_head_dim
+    assert set(new) == set(sd)
+    for key in sd:
+        assert new[key] is sd[key]  # untouched pass-through, not even a copy
+
+
+def test_transform_non_gdn_keeps_non_lora_keys():
+    sd = _non_gdn_state_dict()
+    sd['base_model.model.model.layers.0.self_attn.q_proj.base_layer.weight'] = torch.randn(32, 64)
+    new = sglang_lora.transform_state_dict(sd, {'hidden_size': 64})
+    assert set(new) == set(sd)
+    assert new['base_model.model.model.layers.0.self_attn.q_proj.base_layer.weight'] is sd[
+        'base_model.model.model.layers.0.self_attn.q_proj.base_layer.weight']
+
+
+def test_materialize_non_gdn_regex_adapter_without_linear_keys(tmp_path):
+    # The real registration path (item 4's KeyError site): a regex-target adapter on a non-GDN
+    # base model whose config.json carries no linear_* dims must materialize without raising.
+    sd = _non_gdn_state_dict()
+    src = os.path.join(tmp_path, 'checkpoint-4')
+    os.makedirs(src, exist_ok=True)
+    save_file(sd, os.path.join(src, 'adapter_model.safetensors'))
+    cfg = {'r': R, 'lora_alpha': 16, 'target_modules': r'.*\.(q_proj|k_proj|v_proj|o_proj)$'}
+    with open(os.path.join(src, 'adapter_config.json'), 'w') as f:
+        json.dump(cfg, f)
+    dst = sglang_lora.materialize_normalized_adapter(src, {'hidden_size': 64}, os.path.join(tmp_path, 'cache'))
+    assert dst != src
+    new_cfg = json.load(open(os.path.join(dst, 'adapter_config.json')))
+    assert isinstance(new_cfg['target_modules'], list) and 'qkv_proj' in new_cfg['target_modules']

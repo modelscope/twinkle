@@ -37,7 +37,8 @@ from twinkle.loss import CrossEntropyLoss, Loss
 from twinkle.metric import Accuracy, LossMetric, Metric, TrainMetric
 from twinkle.model.base import (ModelLoaderProtocol, TrainableModel, rotate_checkpoints, stage_checkpoint_args,
                                 write_task_head_checkpoint)
-from twinkle.model.state_dict_utils import is_trainable_tokens_key, normalize_adapter_keys
+from twinkle.model.state_dict_utils import (convert_checkpoint_keys_to_runtime, is_trainable_tokens_key,
+                                            normalize_adapter_keys)
 from twinkle.model.micro_batch import (
     MicroBatchConfig,
     agree_micro_batch_count,
@@ -3133,8 +3134,11 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             adapter_weights = load_peft_weights(checkpoint_dir, device='cpu')
             self.strategy.load_peft_weights(model, adapter_weights, adapter_name)
         else:
-            # Full-parameter model: load a plain HF checkpoint in-place.
+            # Full-parameter model: load a plain HF checkpoint in-place. save_pretrained
+            # writes the original (legacy) key format, so replay the model's load-time
+            # weight conversion before the strict in-place load.
             state_dict = _read_hf_state_dict(checkpoint_dir)
+            state_dict = convert_checkpoint_keys_to_runtime(model, state_dict)
             self.strategy.load_full_state_dict(self.model, state_dict)
         self._load_task_head_checkpoint(checkpoint_dir, adapter_name)
 
@@ -3162,6 +3166,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             logger.warning('reload_initial_weights skipped: model_id is not set (blank model).')
             return
         state_dict = _read_hf_state_dict(self.model_id)
+        state_dict = convert_checkpoint_keys_to_runtime(self.strategy.unwrap_model(self.model), state_dict)
         self.strategy.load_full_state_dict(self.model, state_dict)
         # Drop any leftover gradients from the previous tenant so they cannot
         # leak into the next tenant's first optimizer step.
