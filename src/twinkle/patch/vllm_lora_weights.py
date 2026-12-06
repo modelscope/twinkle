@@ -7,6 +7,7 @@ import os
 import torch
 import types
 from dataclasses import dataclass, fields, is_dataclass, replace
+from pathlib import Path
 from typing import Any
 
 from twinkle import requires
@@ -128,14 +129,103 @@ def _filter_accepted_kwargs(fn: Any, candidates: dict[str, Any]) -> dict[str, An
     return {key: value for key, value in candidates.items() if key in params or (accepts_var_kw and value is not None)}
 
 
-_DEEPSEEK_V41_HF_ATTN_SUBSTR_RENAMES = (
-    ('.self_attn.q_a_proj.', '.self_attn.wq_a.'),
-    ('.self_attn.q_b_proj.', '.self_attn.wq_b.'),
-    ('.self_attn.kv_proj.', '.self_attn.wkv.'),
-    ('.self_attn.o_a_proj.', '.self_attn.wo_a.'),
-    ('.self_attn.o_b_proj.', '.self_attn.wo_b.'),
+_DEEPSEEK_V41_HF_ATTN_LEAF_RENAMES = (
+    ('q_a_proj', 'wq_a'),
+    ('q_b_proj', 'wq_b'),
+    ('kv_proj', 'wkv'),
+    ('o_a_proj', 'wo_a'),
+    ('o_b_proj', 'wo_b'),
 )
+_DEEPSEEK_V41_HF_ATTN_SUBSTR_RENAMES = tuple(
+    (f'.self_attn.{src}.', f'.self_attn.{dst}.') for src, dst in _DEEPSEEK_V41_HF_ATTN_LEAF_RENAMES)
 _DEEPSEEK_V41_EXTRA_SKIP_PREFIXES = ('vision_tower.', 'multi_modal_projector.')
+
+
+def _rewrite_deepseek_v41_lora_weight_key(key: str) -> str:
+    """Rewrite a HuggingFace DeepSeek-V4.1 PEFT weight key to vLLM-Ascend LLM naming."""
+    if key.startswith('base_model.model.model.language_model.'):
+        key = 'base_model.model.model.' + key[len('base_model.model.model.language_model.'):]
+    elif key.startswith('model.language_model.'):
+        key = 'model.' + key[len('model.language_model.'):]
+    for src, dst in _DEEPSEEK_V41_HF_ATTN_SUBSTR_RENAMES:
+        if src in key:
+            key = key.replace(src, dst, 1)
+            break
+    return key
+
+
+def _rewrite_deepseek_v41_target_module(entry: str) -> str:
+    """Rewrite a single PEFT ``target_modules`` entry to vLLM-Ascend LLM naming."""
+    if entry.startswith('base_model.model.model.language_model.'):
+        entry = 'base_model.model.model.' + entry[len('base_model.model.model.language_model.'):]
+    elif entry.startswith('model.language_model.'):
+        entry = 'model.' + entry[len('model.language_model.'):]
+    for src, dst in _DEEPSEEK_V41_HF_ATTN_LEAF_RENAMES:
+        if entry == src:
+            return dst
+        if entry.endswith(f'.{src}'):
+            return f'{entry[:-len(src)]}{dst}'
+    return entry
+
+
+def export_vllm_ascend_lora_checkpoint(
+    src_dir: str | os.PathLike[str],
+    dst_dir: str | os.PathLike[str],
+) -> Path:
+    """Opt-in export of a HF DeepSeek-V4.1 PEFT checkpoint to vLLM-Ascend key naming.
+
+    Leaves ``src_dir`` untouched and writes a non-destructive copy to ``dst_dir`` with:
+    - ``model.language_model.`` rewritten to ``model.`` (including under ``base_model.model.``)
+    - attention leaf projections rewritten (``q_a_proj->wq_a``, ``q_b_proj->wq_b``,
+      ``kv_proj->wkv``, ``o_a_proj->wo_a``, ``o_b_proj->wo_b``)
+    - ``mlp.shared_experts.*``, ``mlp.experts.*``, and ``mlp.experts.base_layer.*`` preserved
+    - bit-identical tensor values and original safetensors metadata
+    - ``adapter_config.json["target_modules"]`` updated consistently
+    """
+    from safetensors import safe_open
+    from safetensors.torch import save_file
+
+    src_path = Path(src_dir).expanduser().resolve()
+    dst_path = Path(dst_dir).expanduser().resolve()
+    if src_path == dst_path:
+        raise ValueError(
+            'dst_dir must be a different directory from src_dir to preserve the standard HF PEFT checkpoint.')
+
+    src_weights = src_path / 'adapter_model.safetensors'
+    src_config = src_path / 'adapter_config.json'
+    if not src_weights.is_file():
+        raise FileNotFoundError(f'Missing adapter_model.safetensors in {src_path}')
+    if not src_config.is_file():
+        raise FileNotFoundError(f'Missing adapter_config.json in {src_path}')
+
+    renamed_tensors: dict[str, torch.Tensor] = {}
+    with safe_open(str(src_weights), framework='pt', device='cpu') as reader:
+        metadata = reader.metadata()
+        for src_key in reader.keys():
+            dst_key = _rewrite_deepseek_v41_lora_weight_key(src_key)
+            if dst_key in renamed_tensors:
+                raise ValueError(f'Key collision while exporting vLLM-Ascend LoRA checkpoint: '
+                                 f'{src_key!r} maps to duplicate target key {dst_key!r}.')
+            renamed_tensors[dst_key] = reader.get_tensor(src_key)
+
+    config_data = json.loads(src_config.read_text(encoding='utf-8'))
+    if isinstance(config_data, dict) and 'target_modules' in config_data:
+        target_modules = config_data['target_modules']
+        if isinstance(target_modules, str):
+            config_data['target_modules'] = _rewrite_deepseek_v41_target_module(target_modules)
+        elif isinstance(target_modules, list):
+            rewritten = [
+                _rewrite_deepseek_v41_target_module(item) if isinstance(item, str) else item for item in target_modules
+            ]
+            config_data['target_modules'] = list(dict.fromkeys(rewritten))
+
+    dst_path.mkdir(parents=True, exist_ok=True)
+    save_file(renamed_tensors, str(dst_path / 'adapter_model.safetensors'), metadata=metadata or None)
+    (dst_path / 'adapter_config.json').write_text(
+        json.dumps(config_data, indent=2, ensure_ascii=False) + '\n',
+        encoding='utf-8',
+    )
+    return Path(dst_dir)
 
 
 def _is_deepseek_v41_model(model: Any) -> bool:

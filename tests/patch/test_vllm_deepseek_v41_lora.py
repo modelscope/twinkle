@@ -1729,3 +1729,175 @@ def test_adapt_deepseek_v41_lora_loading_bridges_hf_and_raw_keys():
     )
     assert untouched_mapper is base_mapper
     assert untouched_skips is original_skips
+
+
+def test_export_vllm_ascend_lora_checkpoint_rewrites_72_tensors_and_config_non_destructively(tmp_path):
+    from safetensors import safe_open
+    from safetensors.torch import save_file
+
+    from twinkle.patch.vllm_lora_weights import export_vllm_ascend_lora_checkpoint
+
+    src_dir = tmp_path / 'hf_peft_ckpt'
+    dst_dir = tmp_path / 'vllm_ascend_ckpt'
+    src_dir.mkdir()
+
+    attn_map = {
+        'q_a_proj': 'wq_a',
+        'q_b_proj': 'wq_b',
+        'kv_proj': 'wkv',
+        'o_b_proj': 'wo_b',
+    }
+    shared_projs = ('gate_proj', 'up_proj', 'down_proj')
+
+    src_tensors: dict[str, torch.Tensor] = {}
+    expected_key_map: dict[str, str] = {}
+    idx = 0
+    for layer in range(4):
+        hf_prefix = f'base_model.model.model.language_model.layers.{layer}'
+        ascend_prefix = f'base_model.model.model.layers.{layer}'
+        for hf_leaf, ascend_leaf in attn_map.items():
+            for ab, shape in (('lora_A', (8, 16)), ('lora_B', (16, 8))):
+                src_key = f'{hf_prefix}.self_attn.{hf_leaf}.{ab}.weight'
+                dst_key = f'{ascend_prefix}.self_attn.{ascend_leaf}.{ab}.weight'
+                src_tensors[src_key] = torch.arange(
+                    idx * 128, (idx + 1) * 128, dtype=torch.bfloat16
+                ).reshape(shape)
+                expected_key_map[src_key] = dst_key
+                idx += 1
+        for proj in shared_projs:
+            for ab, shape in (('lora_A', (8, 16)), ('lora_B', (16, 8))):
+                src_key = f'{hf_prefix}.mlp.shared_experts.{proj}.{ab}.weight'
+                dst_key = f'{ascend_prefix}.mlp.shared_experts.{proj}.{ab}.weight'
+                src_tensors[src_key] = torch.arange(
+                    idx * 128, (idx + 1) * 128, dtype=torch.bfloat16
+                ).reshape(shape)
+                expected_key_map[src_key] = dst_key
+                idx += 1
+        for expert_suffix in ('mlp.experts', 'mlp.experts.base_layer'):
+            for ab, shape in (('lora_A', (4, 8, 16)), ('lora_B', (4, 16, 8))):
+                src_key = f'{hf_prefix}.{expert_suffix}.{ab}.weight'
+                dst_key = f'{ascend_prefix}.{expert_suffix}.{ab}.weight'
+                src_tensors[src_key] = torch.arange(
+                    idx * 512, (idx + 1) * 512, dtype=torch.float32
+                ).reshape(shape)
+                expected_key_map[src_key] = dst_key
+                idx += 1
+
+    assert len(src_tensors) == 72
+
+    src_weights_path = src_dir / 'adapter_model.safetensors'
+    save_file(src_tensors, str(src_weights_path), metadata={'format': 'pt', 'producer': 'twinkle-test'})
+
+    src_config = {
+        'peft_type': 'LORA',
+        'r': 8,
+        'lora_alpha': 32,
+        'target_modules': ['q_a_proj', 'q_b_proj', 'kv_proj', 'o_b_proj', 'gate_proj', 'up_proj', 'down_proj'],
+        'target_parameters': ['mlp.experts.gate_up_proj', 'mlp.experts.down_proj'],
+    }
+    src_config_path = src_dir / 'adapter_config.json'
+    src_config_bytes = (json.dumps(src_config, indent=2) + '\n').encode('utf-8')
+    src_config_path.write_bytes(src_config_bytes)
+    src_weights_bytes = src_weights_path.read_bytes()
+
+    exported = export_vllm_ascend_lora_checkpoint(src_dir, dst_dir)
+    assert exported == dst_dir
+
+    # Standard HF PEFT checkpoint must be untouched (0 mutation).
+    assert src_weights_path.read_bytes() == src_weights_bytes
+    assert src_config_path.read_bytes() == src_config_bytes
+
+    dst_weights_path = dst_dir / 'adapter_model.safetensors'
+    dst_config_path = dst_dir / 'adapter_config.json'
+    assert dst_weights_path.is_file()
+    assert dst_config_path.is_file()
+
+    with safe_open(str(dst_weights_path), framework='pt', device='cpu') as reader:
+        assert reader.metadata() == {'format': 'pt', 'producer': 'twinkle-test'}
+        exported_keys = set(reader.keys())
+        assert len(exported_keys) == 72
+        assert exported_keys == set(expected_key_map.values())
+        assert not any('model.language_model.' in k for k in exported_keys)
+        assert not any(
+            leaf in k for k in exported_keys for leaf in ('q_a_proj', 'q_b_proj', 'kv_proj', 'o_b_proj')
+        )
+        for src_key, dst_key in expected_key_map.items():
+            exported_tensor = reader.get_tensor(dst_key)
+            original_tensor = src_tensors[src_key]
+            assert exported_tensor.dtype == original_tensor.dtype
+            assert exported_tensor.shape == original_tensor.shape
+            assert torch.equal(exported_tensor, original_tensor)
+
+    exported_config = json.loads(dst_config_path.read_text(encoding='utf-8'))
+    assert exported_config['target_modules'] == [
+        'wq_a',
+        'wq_b',
+        'wkv',
+        'wo_b',
+        'gate_proj',
+        'up_proj',
+        'down_proj',
+    ]
+    assert exported_config['target_parameters'] == ['mlp.experts.gate_up_proj', 'mlp.experts.down_proj']
+    assert exported_config['r'] == 8
+    assert exported_config['lora_alpha'] == 32
+
+    # Refuses in-place overwrite of standard HF PEFT checkpoint.
+    with pytest.raises(ValueError, match='different directory'):
+        export_vllm_ascend_lora_checkpoint(src_dir, src_dir)
+
+
+def test_export_vllm_ascend_lora_checkpoint_edge_cases_and_cookbook_opt_in(tmp_path):
+    from safetensors import safe_open
+    from safetensors.torch import save_file
+
+    cookbook_path = REPO_ROOT / 'cookbook' / 'transformers' / 'ep_fsdp2_lora_deepseek_v41.py'
+    spec = importlib.util.spec_from_file_location('ep_fsdp2_lora_deepseek_v41_export', cookbook_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    # Opt-in env resolution: disabled by default, enabled by explicit dir or flag.
+    assert mod._resolve_vllm_ascend_export_dir('/out/checkpoint-final', export_dir=None, export_keys=False) is None
+    assert (
+        mod._resolve_vllm_ascend_export_dir('/out/checkpoint-final', export_dir='/out/custom-ascend', export_keys=False)
+        == '/out/custom-ascend'
+    )
+    assert (
+        mod._resolve_vllm_ascend_export_dir('/out/checkpoint-final', export_dir=None, export_keys=True)
+        == '/out/checkpoint-final-vllm-ascend'
+    )
+
+    # Cookbook re-exports helper, preserves 'all-linear', and handles o_a_proj + dotted target_modules.
+    src_dir = tmp_path / 'src_all_linear'
+    dst_dir = tmp_path / 'dst_all_linear'
+    src_dir.mkdir()
+    save_file(
+        {
+            'base_model.model.model.language_model.layers.0.self_attn.o_a_proj.lora_A.weight': torch.ones(4, 8),
+        },
+        str(src_dir / 'adapter_model.safetensors'),
+    )
+    (src_dir / 'adapter_config.json').write_text(
+        json.dumps({'r': 4, 'target_modules': 'all-linear'}),
+        encoding='utf-8',
+    )
+    mod.export_vllm_ascend_lora_checkpoint(src_dir, dst_dir)
+    with safe_open(str(dst_dir / 'adapter_model.safetensors'), framework='pt', device='cpu') as reader:
+        assert list(reader.keys()) == ['base_model.model.model.layers.0.self_attn.wo_a.lora_A.weight']
+    assert json.loads((dst_dir / 'adapter_config.json').read_text(encoding='utf-8'))['target_modules'] == 'all-linear'
+
+    # Collision check: refusing to silently overwrite when two source keys map to the same target key.
+    collision_src = tmp_path / 'src_collision'
+    collision_dst = tmp_path / 'dst_collision'
+    collision_src.mkdir()
+    save_file(
+        {
+            'base_model.model.model.language_model.layers.0.self_attn.q_a_proj.lora_A.weight': torch.ones(4, 8),
+            'base_model.model.model.layers.0.self_attn.wq_a.lora_A.weight': torch.zeros(4, 8),
+        },
+        str(collision_src / 'adapter_model.safetensors'),
+    )
+    (collision_src / 'adapter_config.json').write_text(json.dumps({'r': 4}), encoding='utf-8')
+    with pytest.raises(ValueError, match='collision'):
+        mod.export_vllm_ascend_lora_checkpoint(collision_src, collision_dst)

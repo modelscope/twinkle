@@ -37,6 +37,11 @@ Notes:
       ``multi_modal_projector``) and non-rollout auxiliary blocks (``compressor``,
       ``indexer``, ``ple`` / ``engram``) stay frozen to match vLLM-Ascend LoRA targets.
     - Use ``--max-lora-rank`` in ``{8, 16, 32, 64}`` (with ``r <= max_lora_rank``).
+    - Standard HuggingFace PEFT checkpoints are always saved unchanged. Set
+      ``EXPORT_VLLM_ASCEND_KEYS=1`` (writes ``<checkpoint>-vllm-ascend``) or
+      ``EXPORT_VLLM_ASCEND_DIR=/path/to/export`` to additionally export a
+      non-destructive copy with vLLM-Ascend LLM LoRA key names
+      (``model.layers.*.self_attn.{wq_a,wq_b,wkv,wo_b}``).
 """
 from __future__ import annotations
 import os
@@ -48,6 +53,7 @@ from peft import LoraConfig
 
 import twinkle
 from twinkle import DeviceMesh, Platform, get_device_placement, get_logger
+from twinkle.patch.vllm_lora_weights import export_vllm_ascend_lora_checkpoint
 
 if TYPE_CHECKING:
     from twinkle.dataloader import DataLoader
@@ -76,6 +82,8 @@ ADAPTER_NAME = 'default'
 ENABLE_EP = True
 EXCLUDE_WO_A = True
 OUTPUT_DIR = './output_dsv41_lora'
+EXPORT_VLLM_ASCEND_DIR: str | None = os.environ.get('EXPORT_VLLM_ASCEND_DIR') or None
+EXPORT_VLLM_ASCEND_KEYS: bool = os.environ.get('EXPORT_VLLM_ASCEND_KEYS', '').lower() in ('1', 'true', 'yes')
 SAVE_OPTIMIZER = True
 MODEL_ID = '/path/to/DeepSeek-V4.1'
 DATASET_ID = 'ms://swift/self-cognition'
@@ -170,6 +178,28 @@ def _build_lora_config(
         exclude_modules=exclude_modules,
         target_parameters=target_parameters,
     )
+
+
+def _resolve_vllm_ascend_export_dir(
+    checkpoint_dir: str | os.PathLike[str],
+    *,
+    export_dir: str | None = EXPORT_VLLM_ASCEND_DIR,
+    export_keys: bool = EXPORT_VLLM_ASCEND_KEYS,
+) -> str | None:
+    """Return the opt-in vLLM-Ascend LoRA export directory, or ``None`` when disabled."""
+    if export_dir:
+        return export_dir
+    if export_keys:
+        return f'{os.fspath(checkpoint_dir)}-vllm-ascend'
+    return None
+
+
+def _is_rank_zero() -> bool:
+    import torch.distributed as dist
+
+    if dist.is_available() and dist.is_initialized():
+        return dist.get_rank() == 0
+    return int(os.environ.get('RANK', '0')) == 0
 
 
 def save_checkpoint(model: TransformersModel, checkpoint_name: str, dataloader: DataLoader):
@@ -286,6 +316,11 @@ def train():
 
     final_checkpoint = save_checkpoint(model, 'checkpoint-final', dataloader)
     logger.info(f'Saved final adapter to {final_checkpoint}')
+
+    export_dir = _resolve_vllm_ascend_export_dir(final_checkpoint)
+    if export_dir is not None and _is_rank_zero():
+        exported_checkpoint = export_vllm_ascend_lora_checkpoint(final_checkpoint, export_dir)
+        logger.info(f'Exported vLLM-Ascend LoRA adapter to {exported_checkpoint}')
 
 
 if __name__ == '__main__':
