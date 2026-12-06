@@ -65,10 +65,14 @@ def _make_sglang_async_sampler(kw: dict[str, Any]) -> Any:
 
 
 def _make_torch_sampler(kw: dict[str, Any]) -> Any:
-    """Construct the HF transformers engine sampler (the ``torch`` sampler_type)."""
-    from twinkle.sampler import TransformersSampler
+    """Construct the HF transformers engine sampler (the ``torch`` sampler_type).
 
-    return TransformersSampler(**kw)
+    Uses the server-side wrapper: the streaming handler drives the actor through
+    ``sample_stream_to_queue``, which the bare TransformersSampler does not declare.
+    """
+    from .backends.transformers_server import ServerTransformersSampler
+
+    return ServerTransformersSampler(**kw)
 
 
 # Single validate-then-dispatch selector for the sampler backend.

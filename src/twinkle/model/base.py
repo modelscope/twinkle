@@ -197,6 +197,30 @@ def _freeze_then_activate(named_params,
                 param.requires_grad = True
 
 
+def _tower_freeze_names(tower_prefixes, freeze_towers):
+    """Split multimodal tower roles into (freeze_names, trainable_names) for a full-parameter run.
+
+    The full-parameter counterpart of the LoRA ``all-linear`` narrowing: legacy swift's
+    ``_init_multimodal_full`` folds ``freeze_llm`` / ``freeze_vit`` / ``freeze_aligner`` into
+    ``freeze_parameters`` / ``trainable_parameters``. ``tower_prefixes`` maps each role to its
+    module-name prefixes in the CALLING backend's own parameter-name space (HF on transformers,
+    mcore on megatron); ``freeze_towers`` maps role -> bool. A True flag freezes that tower; the
+    aligner, when NOT frozen, is added to trainable_names so it survives a later broad freeze /
+    ratio (legacy's explicit ``trainable_parameters += aligner``). The generator is always frozen
+    (trained by its own recipe, not text SFT). An empty partition (a plain LLM) yields empty lists,
+    so the knobs are inert exactly as they are on a non-multimodal model.
+    """
+    freeze_names, trainable_names = [], []
+    for role in ("language_model", "vision_tower", "aligner"):
+        prefixes = list(tower_prefixes.get(role) or [])
+        if freeze_towers.get(role):
+            freeze_names.extend(prefixes)
+        elif role == "aligner":
+            trainable_names.extend(prefixes)
+    freeze_names.extend(tower_prefixes.get("generator") or [])
+    return freeze_names, trainable_names
+
+
 class ModelLoaderProtocol(Protocol):
     """The construction hooks twinkle's model backends call on a caller-supplied ``model_loader``.
 
@@ -1013,13 +1037,16 @@ class TrainableModel(ABC):
         return group.optimizer if group is not None else None
 
     @remote_function(dispatch='all', collect='none', lazy_collect=False)
-    def freeze_parameters(self,
-                          *,
-                          freeze_ratio: float = 0.0,
-                          freeze_names=(),
-                          freeze_regex: Optional[str] = None,
-                          trainable_names=(),
-                          trainable_regex: Optional[str] = None) -> None:
+    def freeze_parameters(
+        self,
+        *,
+        freeze_ratio: float = 0.0,
+        freeze_names=(),
+        freeze_regex: Optional[str] = None,
+        trainable_names=(),
+        trainable_regex: Optional[str] = None,
+        freeze_towers: dict[str, bool] | None = None,
+    ) -> None:
         """Set ``requires_grad`` on this rank's parameters for full-parameter freeze / activate.
 
         This is the driver-facing handle for a full-parameter run's ``freeze_parameters`` /
@@ -1031,6 +1058,13 @@ class TrainableModel(ABC):
 
         The order is legacy's and is load-bearing: freeze first (by ratio, then name-prefix, then
         regex), then activate (name-prefix, then regex), so ``trainable_*`` WINS over ``freeze_*``.
+
+        ``freeze_towers`` (role -> bool for language_model / vision_tower / aligner) is the
+        full-parameter consumption of ``freeze_llm`` / ``freeze_vit`` / ``freeze_aligner``: the
+        tower prefixes are resolved in THIS backend's own parameter-name space via
+        :meth:`_tower_prefixes` (HF on transformers, mcore on megatron) and folded into the same
+        freeze / trainable name lists, so a user's explicit ``trainable_parameters`` still wins over
+        a tower freeze. None leaves the five-knob behavior unchanged.
 
         One deliberate divergence from legacy's full branch: it calls ``requires_grad_(True)`` on the
         whole model first, which would undo a loader's intentional freeze (e.g. the Qwen3-TTS
@@ -1047,6 +1081,10 @@ class TrainableModel(ABC):
         named = []
         for module in modules:
             named.extend(module.named_parameters())
+        if freeze_towers:
+            tower_freeze, tower_trainable = _tower_freeze_names(self._tower_prefixes(), freeze_towers)
+            freeze_names = list(freeze_names or ()) + tower_freeze
+            trainable_names = list(trainable_names or ()) + tower_trainable
         _freeze_then_activate(
             named,
             freeze_ratio=freeze_ratio,
@@ -1059,6 +1097,17 @@ class TrainableModel(ABC):
         if patch_frozen_towers is not None:
             for module in modules:
                 patch_frozen_towers(module)
+
+    def _tower_prefixes(self) -> dict[str, Any]:
+        """Multimodal tower role -> module-name prefixes in THIS backend's parameter-name space.
+
+        The base has no partition (an empty mapping), so ``freeze_towers`` is inert on a backend that
+        does not override this. transformers resolves its threaded ``model_arch`` (HF names);
+        megatron resolves the live model chunks' ``visual_cls`` (mcore names). Keeping the resolution
+        backend-side is what lets the caller pass the same ``freeze_towers`` knobs to either backend
+        without duplicating its name-space knowledge.
+        """
+        return {}
 
     def _should_bind_device_id_for_process_group(self, backend: str) -> bool:
         # Platform hook: CUDA/NPU bind lazily-built communicators to the device;

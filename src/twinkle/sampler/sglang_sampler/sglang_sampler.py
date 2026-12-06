@@ -1,7 +1,9 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 import asyncio
 import atexit
+import json
 import os
+import tempfile
 import uuid
 from copy import copy
 from typing import Any, Dict, List, Optional, Type, Union
@@ -121,6 +123,12 @@ class SGLangSampler(Sampler, CheckpointEngineMixin, SGLangDeltaSamplerMixin):
         if 'random_seed' not in engine_kwargs:
             engine_kwargs['random_seed'] = 42 + Platform.get_rank()
 
+        # Normalize peft target suffixes into sglang's fused module vocabulary, and teach sglang the
+        # Qwen3.5 GDN in_proj_ba geometry when an adapter targets it (see sglang_lora / sglang_ext_models).
+        self._sglang_lora_cache_root = os.path.join(tempfile.gettempdir(), 'twinkle_sglang_lora')
+        self._base_model_config = None
+        self._prepare_sglang_lora_targets(engine_kwargs)
+
         self.engine: SGLangEngine = self._run_in_loop(self._create_engine_async(SGLangEngine, model_id, engine_kwargs))
 
         self._shutdown_called = False
@@ -129,6 +137,36 @@ class SGLangSampler(Sampler, CheckpointEngineMixin, SGLangDeltaSamplerMixin):
     async def _create_engine_async(self, engine_cls, model_id, engine_kwargs):
         """Create the engine on the background loop, which sglang then binds its handle loop to."""
         return engine_cls(model_id=model_id, **engine_kwargs)
+
+    def _load_base_model_config(self) -> Dict[str, Any]:
+        """The base model's config.json (text dims / architectures), read once from the hub cache."""
+        if self._base_model_config is None:
+            local = HubOperation.download_model(model_id_or_path=self.model_id)
+            with open(os.path.join(local, 'config.json'), encoding='utf-8') as f:
+                self._base_model_config = json.load(f)
+        return self._base_model_config
+
+    def _prepare_sglang_lora_targets(self, engine_kwargs: Dict[str, Any]) -> None:
+        """Map ``lora_target_modules`` peft suffixes to sglang fused names; enable in_proj_ba support.
+
+        sglang reserves LoRA buffers at startup from ``lora_target_modules`` and only understands its
+        fused module vocabulary. dev hands us the trained peft suffixes (q_proj, in_proj_qkv, ...), so
+        fold them here. When ``in_proj_ba`` is targeted, sglang's stock Qwen3.5 model cannot size its
+        buffer; activate the external model package (imported in every TP worker) and point the model's
+        architectures at the Twinkle subclass that teaches it the geometry.
+        """
+        from . import sglang_lora
+
+        targets = engine_kwargs.get('lora_target_modules')
+        if isinstance(targets, (list, tuple, set)):
+            targets = sglang_lora.normalize_target_modules(targets)
+            engine_kwargs['lora_target_modules'] = targets
+        if not isinstance(targets, list) or 'in_proj_ba' not in targets:
+            return
+        # The external package registers Qwen3.5 subclasses under the stock architecture names that
+        # teach sglang's LoRA memory pool the in_proj_ba geometry. sglang imports it in every TP worker.
+        os.environ['SGLANG_EXTERNAL_MODEL_PACKAGE'] = 'twinkle.sampler.sglang_sampler.sglang_ext_models'
+        logger.info('sglang LoRA: activated in_proj_ba support via external model package')
 
     @remote_function(dispatch='all', collect='first', lazy_collect=False)
     def apply_patch(self, patch_cls: Union[Patch, Type[Patch], str], **kwargs) -> None:
@@ -473,11 +511,38 @@ class SGLangSampler(Sampler, CheckpointEngineMixin, SGLangDeltaSamplerMixin):
             # the reservation behind, or later registrations of the same path would hit the cache and hand
             # the engine a name that was never loaded.
             local_path = await asyncio.to_thread(HubOperation.download_model, model_id_or_path=adapter_path)
+            local_path = await asyncio.to_thread(self._normalize_adapter_for_sglang, local_path)
             await self.engine.load_lora_adapter(lora_name=lora_name, lora_path=local_path)
         except BaseException:
             self._registered_loras.pop(adapter_path, None)
             raise
         return lora_name
+
+    def _normalize_adapter_for_sglang(self, local_path: str) -> str:
+        """Return a path sglang can load faithfully: a normalized copy when the adapter needs it.
+
+        A peft regex ``target_modules`` or a Qwen3.5 GDN split (in_proj_qkv/in_proj_b/in_proj_a) is
+        rewritten into sglang's fused vocabulary and stacked weight layout in a twinkle-owned cache
+        dir; the user's checkpoint is never touched. Adapters sglang already understands pass through.
+        """
+        from safetensors import safe_open
+        from . import sglang_lora
+
+        config_path = os.path.join(local_path, 'adapter_config.json')
+        weights_path = os.path.join(local_path, 'adapter_model.safetensors')
+        if not os.path.isfile(config_path) or not os.path.isfile(weights_path):
+            return local_path
+        with open(config_path, encoding='utf-8') as f:
+            adapter_config = json.load(f)
+        with safe_open(weights_path, framework='pt') as f:
+            keys = list(f.keys())
+        if not sglang_lora.needs_normalization(adapter_config, keys):
+            return local_path
+        os.makedirs(self._sglang_lora_cache_root, exist_ok=True)
+        normalized = sglang_lora.materialize_normalized_adapter(
+            local_path, self._load_base_model_config(), self._sglang_lora_cache_root)
+        logger.info(f'sglang LoRA: normalized adapter {local_path} -> {normalized}')
+        return normalized
 
     def _register_lora(self, adapter_path: Optional[str], adapter_name: Optional[str] = None) -> Optional[str]:
         """Register an adapter with sglang and return the name to send as ``lora_path``.
@@ -520,6 +585,17 @@ class SGLangSampler(Sampler, CheckpointEngineMixin, SGLangDeltaSamplerMixin):
                     lora_name=lora_name,
                     image_data=self._extract_image_data(feat),
                 ))
+
+    def sample_stream_to_queue(self, queue, inputs, sampling_params=None, adapter_name='', adapter_path=None):
+        """Push streaming deltas to a cross-process Ray queue.
+
+        The server's /twinkle/sample_stream route drives the actor through this method (the
+        generator itself cannot cross Ray's result boundary); without it the route's stream job
+        died with AttributeError and the client saw one error chunk and zero deltas. Mirrors
+        ``vLLMSampler.sample_stream_to_queue``.
+        """
+        from twinkle.utils.streaming import stream_to_queue
+        stream_to_queue(self, queue, inputs, sampling_params, adapter_name, adapter_path)
 
     @remote_function(dispatch='all', collect='first', lazy_collect=False)
     @timed

@@ -152,6 +152,8 @@ def _to_sample_response_models(
                 stop_reason=sequence.stop_reason,
                 tokens=list(sequence.tokens),
                 logprobs=list(sequence.logprobs) if sequence.logprobs is not None else None,
+                logprob_tokens=(list(sequence.logprob_tokens)
+                                if getattr(sequence, 'logprob_tokens', None) is not None else None),
                 decoded=sequence.decoded,
                 text=last_assistant_text(sequence.new_input_feature)
                 if sequence.new_input_feature is not None

@@ -10,6 +10,7 @@ from twinkle.model.state_dict_utils import (
     key_belongs_to_adapter,
     normalize_adapter_keys,
     remap_optimizer_state_names,
+    transform_optimizer_state_tensors,
     with_tied_weight_aliases,
 )
 
@@ -221,3 +222,121 @@ class TestWithTiedWeightAliases:
         assert set(expanded) == {'first.weight', 'second.weight', 'third.weight'}
         assert expanded['first.weight'] is shared
         assert expanded['third.weight'] is shared
+
+
+class TestTransformOptimizerStateTensors:
+    """Regression guard for the multi-LoRA save/load rank transform (A-09).
+
+    ``Optimizer.state_dict()`` reuses the LIVE per-parameter inner state dicts by reference, so a
+    save-side rank slice written in place corrupts the running optimizer's moments and the next
+    fused/foreach Adam(W) step aborts. These tests pin the copy-on-write contract on CPU (zero card):
+    the passed state_dict is transformed, the live optimizer state is never touched, and training
+    continues. The rank transforms use the real ``MultiLora`` helpers production calls.
+    """
+
+    max_r, r, k, out = 32, 8, 16, 16
+    names = {
+        0: 'base_model.model.layers.0.self_attn.q_proj.lora_A.default.weight',
+        1: 'base_model.model.layers.0.self_attn.q_proj.lora_B.default.weight',
+    }
+
+    def _optimizer(self):
+        from torch.optim import AdamW
+        pA = nn.Parameter(torch.randn(self.max_r, self.k))
+        pB = nn.Parameter(torch.randn(self.out, self.max_r))
+        opt = AdamW([pA, pB], lr=1e-4, foreach=True)
+        pA.grad = torch.randn_like(pA)
+        pB.grad = torch.randn_like(pB)
+        opt.step()
+        return opt, pA, pB
+
+    def _state_dict(self, opt):
+        sd = opt.state_dict()
+        for group in sd['param_groups']:
+            group['param_names'] = [self.names[i] for i in group['params']]
+        return sd
+
+    def _save_transform(self, name, tensor):
+        from twinkle.model.multi_lora import MultiLora
+        dim = MultiLora._rank_dim(name, tensor.ndim)
+        if dim is None:
+            return tensor
+        return MultiLora._slice_rank_tensor(name, tensor, self.r).clone()
+
+    def _load_transform(self, name, tensor):
+        from twinkle.model.multi_lora import MultiLora
+        dim = MultiLora._rank_dim(name, tensor.ndim)
+        if dim is None:
+            return tensor
+        shape = list(tensor.shape)
+        shape[dim] = self.max_r
+        return MultiLora._copy_rank_tensor(name, tensor.new_zeros(shape), tensor)
+
+    def test_save_transform_does_not_mutate_live_optimizer_state(self):
+        opt, pA, pB = self._optimizer()
+        live_A = opt.state[pA]['exp_avg']
+        live_B = opt.state[pB]['exp_avg']
+        live_A_clone = live_A.clone()
+        live_B_clone = live_B.clone()
+        sd = self._state_dict(opt)
+        # The inner entry really is the live dict (the aliasing the bug exploited).
+        assert sd['state'][0] is opt.state[pA]
+        transform_optimizer_state_tensors(sd, self._save_transform)
+        # Live moments keep their object identity, slot shape and values.
+        assert opt.state[pA]['exp_avg'] is live_A
+        assert opt.state[pB]['exp_avg'] is live_B
+        assert tuple(live_A.shape) == (self.max_r, self.k)
+        assert tuple(live_B.shape) == (self.out, self.max_r)
+        assert torch.equal(live_A, live_A_clone)
+        assert torch.equal(live_B, live_B_clone)
+
+    def test_save_transform_slices_the_checkpoint_entry(self):
+        opt, pA, _ = self._optimizer()
+        sd = self._state_dict(opt)
+        transform_optimizer_state_tensors(sd, self._save_transform)
+        assert tuple(sd['state'][0]['exp_avg'].shape) == (self.r, self.k)
+        assert tuple(sd['state'][1]['exp_avg'].shape) == (self.out, self.r)
+        assert tuple(sd['state'][0]['exp_avg_sq'].shape) == (self.r, self.k)
+        # The checkpoint slice carries the first r rows of the live moment, not zeros.
+        assert torch.equal(sd['state'][0]['exp_avg'], opt.state[pA]['exp_avg'][:self.r])
+
+    def test_training_continues_after_save_transform(self):
+        opt, pA, pB = self._optimizer()
+        sd = self._state_dict(opt)
+        transform_optimizer_state_tensors(sd, self._save_transform)
+        opt.zero_grad(set_to_none=True)
+        pA.grad = torch.randn_like(pA)
+        pB.grad = torch.randn_like(pB)
+        opt.step()  # pre-fix: RuntimeError (shape / dtype-device-layout guard)
+        assert tuple(opt.state[pA]['exp_avg'].shape) == (self.max_r, self.k)
+
+    def test_identity_transform_keeps_entry_object(self):
+        opt, pA, _ = self._optimizer()
+        sd = self._state_dict(opt)
+        entry = sd['state'][0]
+        transform_optimizer_state_tensors(sd, lambda name, tensor: tensor)
+        # No copy when nothing changed: DCP/DTensor paths keep object identity.
+        assert sd['state'][0] is entry
+        assert sd['state'][0] is opt.state[pA]
+
+    def test_load_zero_pad_does_not_mutate_source_checkpoint(self):
+        opt, pA, _ = self._optimizer()
+        sd = self._state_dict(opt)
+        transform_optimizer_state_tensors(sd, self._save_transform)
+        saved_A = sd['state'][0]['exp_avg']
+        saved_A_clone = saved_A.clone()
+        # Load side: zero-pad the rank-r checkpoint moment back into the max_r slot.
+        transform_optimizer_state_tensors(sd, self._load_transform)
+        assert tuple(sd['state'][0]['exp_avg'].shape) == (self.max_r, self.k)
+        assert torch.equal(sd['state'][0]['exp_avg'][:self.r], saved_A_clone)
+        assert torch.count_nonzero(sd['state'][0]['exp_avg'][self.r:]) == 0
+        # The rank-r source tensor handed to the load transform is left intact.
+        assert torch.equal(saved_A, saved_A_clone)
+        assert tuple(saved_A.shape) == (self.r, self.k)
+
+    def test_scalar_step_is_left_alone(self):
+        opt, pA, _ = self._optimizer()
+        sd = self._state_dict(opt)
+        step_before = sd['state'][0]['step']
+        transform_optimizer_state_tensors(sd, self._save_transform)
+        assert sd['state'][0]['step'] is step_before

@@ -3478,6 +3478,18 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         else:
             heads[adapter_name] = spec.align_head(unwrapped_model, head)
 
+    def _tower_prefixes(self):
+        """Tower roles in HF parameter-name space: the threaded ``model_arch`` plus the generator.
+
+        Consumed by ``TrainableModel.freeze_parameters(freeze_towers=...)`` so the full-parameter
+        path honors freeze_llm / freeze_vit / freeze_aligner with the same partition the LoRA
+        ``all-linear`` narrowing uses. The generator (a non-LM-head output decoder, e.g. a speech
+        talker) is always frozen on a full run, matching legacy ``_init_multimodal_full``.
+        """
+        prefixes = resolve_tower_prefixes(self.model_arch)
+        prefixes["generator"] = list(self.model_arch.get("generator") or [])
+        return prefixes
+
     def _patch_frozen_towers(self, model) -> None:
         """Run a fully frozen vision tower without autograd (legacy swift #10214)."""
         prefixes = list(self.model_arch.get('vision_tower') or [])

@@ -161,6 +161,7 @@ def attach_features(template, results, encoded, *, logprobs_only=False, token_on
             if logprobs_only:
                 seq.tokens = []
                 seq.logprobs = None
+                seq.logprob_tokens = None
                 seq.decoded = None
                 seq.sampling_masks = None
             if token_only:
