@@ -106,6 +106,8 @@ class TurnLedger(_TrajectoryLedger):
         self._logprobs: list[Any] = []
         self._sampling_masks: Any = None
         self._turns = 0
+        self._turn_rewards: list[float] = []
+        self._turn_dones: list[bool] = []
 
     # ---------------------------------------------------------------- reading
 
@@ -191,11 +193,15 @@ class TurnLedger(_TrajectoryLedger):
         self._logprobs = []
         self._sampling_masks = None
         self._turns = 0
+        self._turn_rewards = []
+        self._turn_dones = []
 
     def record(self, seq: SampledSequence) -> None:
         """Adopt the sampler's complete trajectory without re-encoding its reply."""
         self._trajectory = self._sampled_trajectory(seq)
         self._turns += 1
+        self._turn_rewards.append(0.0)
+        self._turn_dones.append(False)
         self._extend_logprobs(seq)
         self._extend_sampling_masks(seq)
 
@@ -229,6 +235,21 @@ class TurnLedger(_TrajectoryLedger):
         self._trajectory = sampled
         self._extend_logprobs(seq)
         self._extend_sampling_masks(seq)
+
+    def record_turn_outcome(self, *, reward: float = 0.0, done: bool = False) -> None:
+        """Accumulate the environment outcome observed after the newest assistant turn."""
+        if self._turns == 0:
+            raise RuntimeError(f'cannot record a turn outcome before any generation at {self.label}')
+        reward = float(reward)
+        if not (reward == reward and abs(reward) != float('inf')):
+            raise ValueError(f'turn reward must be finite, got {reward}')
+        self._turn_rewards[-1] += reward
+        self._turn_dones[-1] = bool(self._turn_dones[-1] or done)
+
+    def mark_terminal(self, *, done: bool) -> None:
+        """Mark the final turn terminal when the episode ended normally."""
+        if done and self._turn_dones:
+            self._turn_dones[-1] = True
 
     def _extend_sampling_masks(self, seq: SampledSequence) -> None:
         """Keep CSR support sets aligned across sampled turns and continuations."""
@@ -332,6 +353,9 @@ class TurnLedger(_TrajectoryLedger):
         if self._sampling_masks is not None:
             out["sampling_masks"] = SamplingMask(token_ids=list(self._sampling_masks.token_ids),
                                                   offsets=list(self._sampling_masks.offsets))
+        if self._turn_rewards:
+            out['arq_turn_rewards'] = list(self._turn_rewards)
+            out['arq_turn_dones'] = list(self._turn_dones)
         out.update(fields)
         # Assert the response contract at the producer so a bad encoding fails this
         # episode's step instead of a training batch far downstream.

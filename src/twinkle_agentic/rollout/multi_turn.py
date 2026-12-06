@@ -670,9 +670,11 @@ class MultiTurnRollout:
 
         Under ``segment_policy='collect'`` the frozen segment rows join the final row in order.
         """
+        if ep.ledger is not None and hasattr(ep.ledger, 'mark_terminal'):
+            ep.ledger.mark_terminal(done=not ep.truncated)
         traj = ep.ledger.merge(
             ep.trajectory, turns=ep.ledger.turns, stop_reason=ep.stop_reason, truncated=ep.truncated,
-            segment_index=len(ep.closed_rows), **fields)
+            segment_index=len(ep.closed_rows), is_final_segment=True, **fields)
         if ep.error is not None:
             traj['error'] = ep.error
         episode_end = None
@@ -895,8 +897,12 @@ class MultiTurnRollout:
         return seq
 
     @staticmethod
-    def _run_tools(tool_manager: ToolManager, tool_calls: list[dict[str, Any]]) -> list[str]:
-        """Run one turn's calls together (one Env round trip per session); missing results stay empty rather than shifting onto the wrong call."""
+    def _run_tools(tool_manager: ToolManager, tool_calls: list[dict[str, Any]]) -> tuple[list[str], list[Any]]:
+        """Run one turn's calls together (one Env round trip per session).
+
+        A manager that answers with fewer results than calls leaves the rest
+        empty rather than shifting them onto the wrong call.
+        """
         if hasattr(tool_manager, 'call_many'):
             contents = tool_manager.call_many(tool_calls)
         else:
@@ -904,7 +910,10 @@ class MultiTurnRollout:
         obs = [''] * len(tool_calls)
         for i, content in enumerate(contents[:len(tool_calls)]):
             obs[i] = '' if content is None else str(content)
-        return obs
+        results = list(getattr(tool_manager, 'last_results', []) or [])
+        if len(results) < len(tool_calls):
+            results.extend([None] * (len(tool_calls) - len(results)))
+        return obs, results[:len(tool_calls)]
 
     # ---------------------------------------------------------------- tool loop
 
@@ -987,7 +996,10 @@ class MultiTurnRollout:
         ep.malformed = 0
         if ep.tool_manager is None:
             raise ValueError('the model emitted tool_calls but this rollout has no tools (tool_manager= or env=).')
-        observations = self._run_tools(ep.tool_manager, tool_calls)
+        observations, step_results = self._run_tools(ep.tool_manager, tool_calls)
+        turn_reward = sum(float(getattr(result, 'reward', 0.0) or 0.0) for result in step_results)
+        turn_done = any(bool(getattr(result, 'done', False)) for result in step_results)
+        ledger.record_turn_outcome(reward=turn_reward, done=turn_done)
         if self.stop_after_stuck_turns:
             keys = [_call_key(tc) for tc in tool_calls]
             all_repeats = bool(keys) and all(k in ep.seen_calls for k in keys)
@@ -998,6 +1010,9 @@ class MultiTurnRollout:
         overflowed = not ledger.observe(_default_tool_messages(tool_calls, observations))
         if overflowed:
             ep.truncated = True
+        if turn_done:
+            ep.tool_stop = 'env_done'
+            return self._finish_tool_episode(ep)
         # Checked after the messages are appended, so the turns that ended the episode
         # are in the trajectory.
         if self.stop_after_stuck_turns and ep.stuck >= self.stop_after_stuck_turns:
@@ -1125,7 +1140,7 @@ class MultiTurnRollout:
             # episode's other rows join it when the episode ends.
             ep.closed_rows.append(ep.ledger.merge(
                 ep.trajectory, turns=ep.ledger.turns, truncated=False,
-                segment_index=len(ep.closed_rows)))
+                segment_index=len(ep.closed_rows), is_final_segment=False))
         ledger = self._new_ledger(f'{ep.episode_id}#{ep.segments}')
         ledger.open({'messages': list(request.messages)}, tools=list(request.tools))
         return ledger
@@ -1359,7 +1374,7 @@ class MultiTurnRollout:
                 break
             if tool_manager is None:
                 raise ValueError('the model emitted tool_calls but stream() has no tools (tool_manager= or env=).')
-            observations = self._run_tools(tool_manager, tool_calls)
+            observations, _ = self._run_tools(tool_manager, tool_calls)
             yield StreamToolCall(names=_tool_call_names(tool_calls), observations=observations)
             ledger.observe(_default_tool_messages(tool_calls, observations))
         out = ledger.merge(trajectory, turns=ledger.turns, stop_reason=stop_reason, truncated=truncated)
