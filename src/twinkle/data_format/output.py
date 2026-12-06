@@ -11,9 +11,11 @@ else:
 
 OutputType = Union[np.ndarray, 'torch.Tensor', List[Any], float]
 
-# Per-field frame declarations: 'response' fields are per-sample lists aligned with
-# response_token_ids; 'sequence' fields keep full-input tensors; 'row' fields keep task outputs.
-FIELD_FRAMES = ('response', 'sequence', 'row')
+# Per-field frame declarations for a response-framed ModelOutput: 'response' fields are
+# per-sample Python numeric lists aligned with response_token_ids; 'turn' fields carry one
+# value per trainable assistant turn; 'sequence' fields keep full-input tensors; 'row'
+# fields keep per-sample task outputs (pooling/decision/seq_cls).
+FIELD_FRAMES = ('response', 'turn', 'sequence', 'row')
 MODEL_OUTPUT_META_FIELDS = frozenset({
     'field_frames', 'episode_ids', 'response_token_ids', 'tokenizer_fingerprint',
     'model_id', 'parameter_version', 'loss', 'num_tokens', 'aux_loss', 'channel_loss',
@@ -58,6 +60,8 @@ class ModelOutput(TypedDict, total=False):
     loss: Optional[OutputType]
     logps: Optional[OutputType]
     values: Optional[OutputType]
+    arq_v_values: Optional[OutputType]
+    arq_q_values: Optional[OutputType]
     num_tokens: Optional[OutputType]
     embeddings: Optional[OutputType]
     routed_experts: Optional[OutputType]

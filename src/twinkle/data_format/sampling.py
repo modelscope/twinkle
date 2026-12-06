@@ -1,5 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-from collections.abc import Sequence
+import math
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal, Optional, Union
 
@@ -10,6 +11,29 @@ StopReason = Literal["length", "stop", "abort", "error"]
 #: Generation budget when ``max_tokens`` is unset; the engines' own defaults disagree (vLLM caps
 #: an unspecified request at 16 tokens), so the unset case is normalised here once.
 DEFAULT_MAX_TOKENS = 2048
+
+
+class _StaticLogitBiasProcessor:
+    """Transformers-compatible processor that applies a constant token-id bias."""
+
+    def __init__(self, logit_bias: Mapping[int, float]):
+        self.logit_bias = {int(token_id): float(value) for token_id, value in logit_bias.items()}
+
+    def __call__(self, input_ids, scores):
+        import torch
+
+        ids = torch.as_tensor(
+            list(self.logit_bias),
+            dtype=torch.long,
+            device=scores.device,
+        )
+        bias = torch.as_tensor(
+            list(self.logit_bias.values()),
+            dtype=scores.dtype,
+            device=scores.device,
+        )
+        biased = scores.clone()
+        return biased.index_copy_(-1, ids, biased.index_select(-1, ids) + bias)
 
 
 @dataclass
@@ -26,6 +50,7 @@ class SamplingParams:
     repetition_penalty: float = 1.0
     logprobs: int = None
     prompt_logprobs: int = None
+    logit_bias: dict[int, float] | None = None
     num_samples: int = 1
 
     def __post_init__(self):
@@ -55,6 +80,27 @@ class SamplingParams:
                 raise ValueError(f"prompt_logprobs must be an int or None, got {type(self.prompt_logprobs)}")
             if self.prompt_logprobs < 0:
                 raise ValueError(f"prompt_logprobs must be >= 0, got {self.prompt_logprobs}")
+
+        if self.logit_bias is not None:
+            if not isinstance(self.logit_bias, Mapping):
+                raise ValueError(f"logit_bias must be a mapping or None, got {type(self.logit_bias)}")
+            normalized = {}
+            for token_id, value in self.logit_bias.items():
+                if isinstance(token_id, bool):
+                    raise ValueError(f"logit_bias token ids must be integers, got {token_id!r}")
+                try:
+                    token_id = int(token_id)
+                except (TypeError, ValueError) as error:
+                    raise ValueError(f"logit_bias token ids must be integers, got {token_id!r}") from error
+                if token_id < 0:
+                    raise ValueError(f"logit_bias token ids must be non-negative, got {token_id}")
+                if not isinstance(value, (int, float)) or isinstance(value, bool):
+                    raise ValueError(f"logit_bias values must be numeric, got {value!r}")
+                value = float(value)
+                if math.isnan(value) or value == float('inf'):
+                    raise ValueError(f"logit_bias values must be finite or -inf, got {value}")
+                normalized[token_id] = value
+            self.logit_bias = normalized or None
 
         if not isinstance(self.num_samples, int):
             raise ValueError(f"num_samples must be an int, got {type(self.num_samples)}")
@@ -111,6 +157,9 @@ class SamplingParams:
         if self.prompt_logprobs is not None:
             kwargs["prompt_logprobs"] = self.prompt_logprobs
 
+        if self.logit_bias:
+            kwargs["logit_bias"] = dict(self.logit_bias)
+
         vllm_params = VLLMSamplingParams(**kwargs)
         if self.num_samples > 1:
             from vllm.sampling_params import RequestOutputKind
@@ -155,6 +204,9 @@ class SamplingParams:
             if self.include_stop_str_in_output:
                 params["no_stop_trim"] = True
 
+        if self.logit_bias:
+            params["logit_bias"] = dict(self.logit_bias)
+
         return params
 
     def to_transformers(self, tokenizer=None) -> dict[str, Any]:
@@ -181,6 +233,12 @@ class SamplingParams:
 
         if self.repetition_penalty != 1.0:
             gen_kwargs["repetition_penalty"] = self.repetition_penalty
+
+        if self.logit_bias:
+            from transformers import LogitsProcessorList
+
+            gen_kwargs["logits_processor"] = LogitsProcessorList(
+                [_StaticLogitBiasProcessor(self.logit_bias)])
 
         if tokenizer is not None:
             gen_kwargs["pad_token_id"] = tokenizer.pad_token_id
