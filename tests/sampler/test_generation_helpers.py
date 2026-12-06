@@ -7,10 +7,12 @@ append_completion returns the Trajectory dict directly, and per-token companions
 must align with the row's prompt input_ids.
 """
 
+import numpy as np
 import pytest
 import torch
 
 from twinkle.data_format import SampledSequence, SampleResponse
+from twinkle.protocol.json_utils import wire_trajectory
 from twinkle.sampler.generation import (
     attach_features,
     collate_extra_model_inputs,
@@ -144,6 +146,19 @@ class TestAttachFeatures:
         attach_features(template, [response], {0: feat})
         assert template.calls == [(feat, [3, 4])]
         assert response.sequences[0].new_input_feature == {'feature_of': (3, 4)}
+
+    @pytest.mark.parametrize('token_only', [False, True])
+    def test_native_routing_survives_until_wire_conversion(self, token_only):
+        route = np.arange(8, dtype=np.uint8).reshape(2, 2, 2)
+        response = self._response([3, 4])
+        sequence = response.sequences[0]
+        sequence.routed_experts = route
+        attach_features(self._Template(), [response], {0: {'input_ids': [1]}}, token_only=token_only)
+
+        assert sequence.routed_experts is route
+        if not token_only:
+            assert sequence.new_input_feature['routed_experts'] is route
+            assert wire_trajectory(sequence.new_input_feature)['routed_experts'] == route.tolist()
 
     def test_unusable_rows_skip_the_template(self):
         # 012aff34/c94096a4 contract: None responses and None features are skipped; an
