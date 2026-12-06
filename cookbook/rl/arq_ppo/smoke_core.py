@@ -18,7 +18,6 @@ from twinkle.model import TransformersModel
 from twinkle.processor import InputProcessor
 from twinkle.template import Template
 
-
 MODEL_PATH = os.environ.get(
     "ARQ_SMOKE_MODEL",
     "/workspace/shared_assets/models/Qwen/Qwen3-0.6B",
@@ -159,7 +158,7 @@ def main():
     )
     old_v = value_out["arq_v_values"][0]
     old_q = value_out["arq_q_values"][0]
-    print("old_v", old_v, "old_q", old_q)
+    print("old_v", old_v, "old_q", old_q)  # noqa: T201
 
     advantage = ARQPPOAdvantage(normalize=False, reward_max=arq.reward_max)
     rows, summary = advantage._estimate(
@@ -171,7 +170,7 @@ def main():
         old_out=None,
         value_out=value_out,
     )
-    print("advantage", summary)
+    print("advantage", summary)  # noqa: T201
 
     outputs = policy.forward_backward(
         inputs=rows,
@@ -190,12 +189,12 @@ def main():
     if not flat_losses or not all(math.isfinite(value) for value in flat_losses):
         raise RuntimeError(f"ARQ smoke produced non-finite loss: {loss_values}")
     policy.clip_grad_and_step()
-    print("step_ok", loss_values)
+    print("step_ok", loss_values)  # noqa: T201
     if SAVE_CHECKPOINT:
         checkpoint = os.environ.get("ARQ_SMOKE_CHECKPOINT", "arq-smoke-fsdp2")
         policy.save(checkpoint)
         policy.load(checkpoint, load_optimizer=False)
-        print("checkpoint_roundtrip_ok", checkpoint)
+        print("checkpoint_roundtrip_ok", checkpoint)  # noqa: T201
 
 
 if __name__ == "__main__":
