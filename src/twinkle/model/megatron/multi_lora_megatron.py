@@ -66,6 +66,43 @@ def _seq_cls_head_lora_load_gate(bridge):
         bridge._convert_post_process = original
 
 
+def _pin_dynamo_static_defaults():
+    """Pin the multi-tenant static-specialization knobs as PROCESS-GLOBAL dynamo defaults.
+
+    torch>=2.9 keeps ``torch._dynamo.config`` overrides in a per-context ContextVar
+    (``torch/utils/_config_module.py``: ``_ConfigEntry.user_override``). The Ray actor's
+    compile-time ``exceeds_recompile_limit`` check runs in a worker context that inherits
+    NEITHER the host constructor's override NOR one re-applied inside ``forward_backward``
+    (the nested ``remote_function`` dispatch / megatron schedule run the model forward in a
+    separate context): server warnings showed ``config.recompile_limit (8)`` regardless of
+    where the override was written. With the default 8-entry cache, adapter-switch
+    specializations (requires_grad / grad_mode guards) exhaust it and fall back to eager at a
+    step that depends on the co-tenant's fb interleaving -- the A-13 pp2 multi-tenant numeric
+    divergence (solo vs concurrent step5+ grad_norm/loss).
+
+    The ``default`` field of each config entry is the SHARED fallback every thread/context
+    reads when it has no explicit override, so setting it here makes static specialization
+    (no automatic dynamic entry to shadow a static one) and a large recompile cache hold
+    wherever the compile runs. This host serves only multi-LoRA tenants, so the process-wide
+    default is the intended scope; a single-tenant ``MegatronModel`` never calls this.
+    torch < 2.9 keeps plain module attributes (one process-wide value, no per-context override),
+    so the same knobs are written directly there.
+    """
+    import torch._dynamo
+    config = torch._dynamo.config
+    if not hasattr(config, '_config'):
+        config.automatic_dynamic_shapes = False
+        config.cache_size_limit = max(config.cache_size_limit, 256)
+        config.accumulated_cache_size_limit = max(config.accumulated_cache_size_limit, 1024)
+        return
+    entries = config._config
+    rl = "recompile_limit" if "recompile_limit" in entries else "cache_size_limit"
+    arl = "accumulated_recompile_limit" if "recompile_limit" in entries else "accumulated_cache_size_limit"
+    entries["automatic_dynamic_shapes"].default = False
+    entries[rl].default = max(entries[rl].default, 256)
+    entries[arl].default = max(entries[arl].default, 1024)
+
+
 @remote_class(execute='all')
 class MultiLoraMegatronModel(MegatronModel):
     # Class-level defaults (_head_task / task_head_slots) are inherited from TrainableModel
@@ -128,41 +165,13 @@ class MultiLoraMegatronModel(MegatronModel):
         # Same twinkle-side MTP intent the parent reads: non-destructive (get, not pop) so mtp_freeze
         # forwards to the bridge ModelConfig, which freezes the heads at build time (single owner).
         self._mtp_freeze_intent = bool(kwargs.get('mtp_freeze', False))
-        # Multi-tenant compile determinism (A-02 residual root cause).
-        # The shared backbone's torch.compile regions (megatron jit_fuser, TE lazy_compile,
-        # mcore-bridge helpers) default to static-first + automatic_dynamic_shapes: the FIRST
-        # tenant's first micro-batch shape compiles a STATIC kernel, the next distinct shape
-        # recompiles a DYNAMIC one, and dynamo's cache is matched newest-first -- so once a dynamic
-        # entry exists, even a later call whose shape EQUALS the original static entry runs the
-        # DYNAMIC kernel. Which kernel a tenant's step-1 micro-batch gets therefore depends on the
-        # OTHER tenants' fb arrival order (task-queue round-robin): a same-slot B reproduced step-1
-        # grad_norm 12.587186 (static, B-first/solo) vs 12.582106 (dynamic, A-first) across otherwise
-        # identical rounds. Pin every shape to its own STATIC specialization (no automatic dynamic
-        # entry to shadow it) so kernel choice -- and training numerics -- cannot depend on tenant
-        # arrival order. Static inductor reductions are deterministic; the dynamic-from-start path
-        # was measured to introduce run-to-run drift, so it is deliberately NOT used here. The
-        # recompile cache is raised so variable-length micro-batches keep hitting static kernels
-        # instead of falling back to eager. Single-tenant MegatronModel keeps the default.
-        import torch._dynamo
-        _dc = torch._dynamo.config
-        _dc.automatic_dynamic_shapes = False
-        # Write the CANONICAL recompile-limit knobs directly, exactly like the
-        # automatic_dynamic_shapes write above. The deprecated ``cache_size_limit`` /
-        # ``accumulated_cache_size_limit`` aliases resolve their target through
-        # ``importlib.import_module('torch._dynamo.config')`` + ``setattr``; in the Ray compute
-        # actor that alias path did NOT persist to the forward_backward compile context (server
-        # warnings still showed ``config.recompile_limit (8)`` while the direct
-        # automatic_dynamic_shapes=False write WAS effective), so variable-length micro-batches
-        # fell back to eager in an fb-arrival-order-dependent way and step2+ numerics diverged
-        # across rounds. Setting the canonical names uses the same direct ContextVar write path
-        # as automatic_dynamic_shapes, which is proven effective here. Older torch (<2.9) keeps
-        # the canonical ``cache_size_limit`` name, so fall back to it when recompile_limit is absent.
-        if hasattr(_dc, 'recompile_limit'):
-            _dc.recompile_limit = max(_dc.recompile_limit, 256)
-            _dc.accumulated_recompile_limit = max(_dc.accumulated_recompile_limit, 1024)
-        else:
-            _dc.cache_size_limit = max(_dc.cache_size_limit, 256)
-            _dc.accumulated_cache_size_limit = max(_dc.accumulated_cache_size_limit, 1024)
+        # Multi-tenant compile determinism (A-02 / A-13 residual root cause): every shape gets its
+        # own STATIC specialization (no automatic dynamic entry to shadow it) and a large recompile
+        # cache, so kernel choice cannot depend on the co-tenant's fb arrival order. The knobs are
+        # pinned as process-global dynamo defaults (see _pin_dynamo_static_defaults); a per-context
+        # override does not reach the Ray actor's compile-time check. Single-tenant MegatronModel
+        # keeps the default.
+        _pin_dynamo_static_defaults()
         torch_util.set_device()
         # mcore requires an initialised process group even at world_size==1.
         self._try_init_process_group(force=True)

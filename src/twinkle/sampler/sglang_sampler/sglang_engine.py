@@ -240,11 +240,14 @@ class SGLangEngine(BaseSamplerEngine):
         for output in outputs:
             meta = output.get('meta_info') or {}
             tokens = self._output_token_ids(meta, output)
+            seq_logprobs, seq_logprob_tokens = self._sequence_logprobs_and_tokens(
+                meta, tokens, sampling_params.logprobs)
             sequences.append(
                 SampledSequence(
                     stop_reason=self._map_finish_reason(meta.get('finish_reason')),
                     tokens=tokens,
-                    logprobs=self._sequence_logprobs(meta, tokens, sampling_params.logprobs),
+                    logprobs=seq_logprobs,
+                    logprob_tokens=seq_logprob_tokens,
                 )
             )
 
@@ -441,22 +444,43 @@ class SGLangEngine(BaseSamplerEngine):
         cls, meta: Dict[str, Any], tokens: List[int], logprobs_k: int | None
     ) -> List[List[Tuple[int, float]]] | None:
         """Return each sampled token first, followed by its requested alternatives."""
+        return cls._sequence_logprobs_and_tokens(meta, tokens, logprobs_k)[0]
+
+    @classmethod
+    def _sequence_logprobs_and_tokens(
+        cls, meta: dict[str, Any], tokens: list[int], logprobs_k: int | None
+    ) -> tuple[list[list[tuple[int, float]]] | None, list[list[str]] | None]:
+        """``(logprobs, token_texts)`` built in one pass so the texts stay aligned entry-for-entry.
+
+        sglang's ``(logprob, token_id, text)`` triples carry the decoded piece the OpenAI gateway
+        needs for ``logprobs.content`` (it has no tokenizer); a triple without text falls back to
+        the token id string rather than dropping the position.
+        """
         if logprobs_k is None:
-            return None
+            return None, None
         token_logprobs = meta.get('output_token_logprobs')
         if not token_logprobs:
-            return None
+            return None, None
         sampled = cls._to_token_logprobs(token_logprobs)
         if len(sampled) != len(tokens) or any(entry[0] != token for entry, token in zip(sampled, tokens, strict=False)):
             raise RuntimeError('SGLang sampled logprobs must align with the generated tokens')
         result = [[entry] for entry in sampled]
+        texts = [[cls._entry_text(entry)] for entry in token_logprobs]
         top_logprobs = meta.get('output_top_logprobs')
         if logprobs_k > 1 and top_logprobs:
-            for entries, position in zip(result, top_logprobs, strict=True):
-                entries.extend(
-                    entry for entry in cls._to_token_logprobs(position)[:logprobs_k] if entry[0] != entries[0][0]
-                )
-        return result
+            for entries, entry_texts, position in zip(result, texts, top_logprobs, strict=True):
+                candidates = cls._to_token_logprobs(position)[:logprobs_k]
+                for (tid, logprob), raw in zip(candidates, position[:logprobs_k], strict=True):
+                    if tid != entries[0][0]:
+                        entries.append((tid, logprob))
+                        entry_texts.append(cls._entry_text(raw))
+        return result, texts
+
+    @staticmethod
+    def _entry_text(entry: Any) -> str:
+        """The decoded piece of one sglang ``(logprob, token_id, text)`` triple, or the id string."""
+        text = entry[2] if len(entry) > 2 else None
+        return text if isinstance(text, str) else str(int(entry[1]))
 
     @classmethod
     def _prompt_logprobs(cls, meta: Dict[str, Any], prompt_logprobs_k: int):

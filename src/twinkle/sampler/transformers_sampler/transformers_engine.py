@@ -444,6 +444,44 @@ class TransformersEngine(BaseSamplerEngine):
         async with self._generate_lock:
             self.model.load_state_dict(weights, strict=False, assign=False)
 
+    async def load_full_weights(self, weights) -> int:
+        """Install a full checkpoint streamed as ``(name, tensor)`` pairs, atomically.
+
+        Unlike :meth:`update_weights` -- a non-strict refresh for colocated training that
+        silently ignores mismatched names -- this is a base-weight swap read from disk, so
+        it must not half-apply or no-op:
+
+        - the generate lock is held for the WHOLE load, so no request runs on partially
+          installed weights (a single ``nn.Module`` cannot serve a torn state);
+        - every checkpoint key must land on a live parameter. ``load_state_dict(strict=False)``
+          would drop an unknown name without a word, turning a wrong-architecture checkpoint
+          into a silent no-op; here an unmatched key raises before more weights are touched;
+        - tensors are copied one at a time (``assign=False`` casts dtype/device onto the live
+          parameter), so host memory never holds more than a single tensor.
+
+        A peft-wrapped model namespaces its base weights under ``base_model.model.`` while
+        safetensors checkpoints store canonical HF names; the prefix is added transparently.
+        Returns the number of tensors installed.
+        """
+        try:
+            from peft import PeftModel
+        except ImportError:  # peft is optional for a pure base-model engine
+            PeftModel = None
+        async with self._generate_lock:
+            model = self.model
+            prefix = 'base_model.model.' if PeftModel is not None and isinstance(model, PeftModel) else ''
+            state_keys = set(model.state_dict().keys())
+            loaded = 0
+            for name, tensor in weights:
+                key = prefix + name
+                if key not in state_keys:
+                    raise KeyError(f'Checkpoint weight {name!r} has no matching parameter in the live model')
+                model.load_state_dict({key: tensor}, strict=False, assign=False)
+                loaded += 1
+            if not loaded:
+                raise ValueError('Checkpoint contained no tensors')
+            return loaded
+
     async def get_state_keys(self) -> List[str]:
         return list(self.model.state_dict().keys())
 

@@ -107,6 +107,39 @@ def translate_chat_request(body: dict[str, Any]) -> tuple[dict[str, Any], str]:
     return sample_request, model
 
 
+def _chat_logprobs(seq: dict[str, Any]) -> dict[str, Any] | None:
+    """OpenAI ``choices[i].logprobs`` from one sampled sequence's per-position logprob rows.
+
+    The request side already forwards ``logprobs``/``top_logprobs`` (see
+    :func:`_extract_sampling_params`), and the sampler returns rows only when they were asked
+    for -- so rows present means the caller wants them. Each row carries the sampled token
+    first, then its top-k alternatives, exactly OpenAI's ``content[i].top_logprobs`` order.
+    Token pieces come from the backend's ``logprob_tokens`` (the gateway has no tokenizer);
+    a backend that cannot detokenize falls back to the token id string with ``bytes`` null.
+    """
+    rows = seq.get('logprobs')
+    if rows is None:
+        return None
+    text_rows = seq.get('logprob_tokens') or []
+    content = []
+    for i, row in enumerate(rows):
+        if not row:
+            continue
+        texts = text_rows[i] if i < len(text_rows) else None
+        entries = []
+        for j, entry in enumerate(row):
+            token_id, logprob = int(entry[0]), float(entry[1])
+            piece = texts[j] if texts is not None and j < len(texts) else None
+            token = piece if isinstance(piece, str) else str(token_id)
+            entries.append({
+                'token': token,
+                'logprob': logprob,
+                'bytes': list(token.encode('utf-8', 'surrogatepass')) if isinstance(piece, str) else None,
+            })
+        content.append({**entries[0], 'top_logprobs': entries})
+    return {'content': content}
+
+
 def translate_response(
     sampler_response: dict[str, Any],
     model: str,
@@ -139,6 +172,10 @@ def translate_response(
                     'content': decoded,
                 },
                 'finish_reason': finish_reason,
+                # Null when the request did not ask for logprobs (OpenAI's own shape); the
+                # per-token evidence must not be dropped when it did -- a served LoRA adapter
+                # is only demonstrably active through its logprob shift.
+                'logprobs': _chat_logprobs(seq),
             }
             choices.append(choice)
 

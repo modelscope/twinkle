@@ -25,6 +25,7 @@ how identifiers remap when a checkpoint crosses name conventions):
 """
 from __future__ import annotations
 
+import copy
 from typing import Any, Callable, Dict, Mapping
 
 import torch
@@ -150,18 +151,21 @@ def remap_optimizer_state_names(state_dict: dict[str, Any], name_mapping: Mappin
 
 def transform_optimizer_state_tensors(state_dict: dict[str, Any],
                                       transform: Callable[[str, Any], Any]) -> None:
-    """Reshape every per-parameter state entry through ``transform(name, tensor)``.
+    """Reshape every per-parameter state entry of ``state_dict`` through ``transform(name, tensor)``.
 
     An entry is addressed by its checkpoint name whichever way the optimizer keyed it: torch's
     ``state_dict()`` keys ``state`` by position and carries the names in ``param_names``, the
     DCP helpers key it by name directly. Scalars (Adam's ``step``) are left alone.
 
-    Each entry is copied before its tensors are replaced: ``Optimizer.state_dict()`` hands back
-    the LIVE per-parameter state dicts (only the outer mapping is fresh), so reshaping an entry
-    in place would mutate the optimizer's own moments -- a save-time rank slice would leave the
-    live Adam state at the adapter rank while the slot parameter keeps ``max_r``, and the next
-    step dies on a shape mismatch. Reassigning the copy into ``state`` keeps the transform
-    visible to the caller without touching the live optimizer.
+    Copy-on-write: ``Optimizer.state_dict()`` builds a fresh outer ``state`` mapping but reuses the
+    LIVE per-parameter inner dicts by reference, so writing ``entry[field]`` in place would mutate
+    the running optimizer's moments. A multi-LoRA save slices those moments from the slot's ``max_r``
+    down to the tenant's ``r``; doing that to the live state leaves ``exp_avg``/``exp_avg_sq`` shaped
+    ``(r, ...)`` against ``(max_r, ...)`` parameters, and the next fused/foreach Adam(W) step aborts
+    ("params, grads, exp_avgs, and exp_avg_sqs must have same dtype, device, and layout"). We therefore
+    replace the entry in the (fresh) outer dict with a shallow copy carrying the transformed tensors,
+    never touching the inner dict the optimizer still owns. Entries the transform leaves identical are
+    not copied, so non-adapter state keeps its object identity for the DCP/DTensor paths.
     """
     state = state_dict.get('state')
     if not isinstance(state, dict):
@@ -174,11 +178,16 @@ def transform_optimizer_state_tensors(state_dict: dict[str, Any],
             entry = state.get(key)
             if name is None or not isinstance(entry, dict):
                 continue
-            reshaped = dict(entry)
+            replacement = None
             for field, value in entry.items():
                 if hasattr(value, 'ndim') and value.ndim >= 2:
-                    reshaped[field] = transform(name, value)
-            state[key] = reshaped
+                    transformed = transform(name, value)
+                    if transformed is not value:
+                        if replacement is None:
+                            replacement = dict(entry)
+                        replacement[field] = transformed
+            if replacement is not None:
+                state[key] = replacement
 
 
 def with_tied_weight_aliases(model, state_dict: dict) -> dict:
@@ -194,4 +203,74 @@ def with_tied_weight_aliases(model, state_dict: dict) -> dict:
         if source is not None:
             for name in names:
                 expanded.setdefault(name, state_dict[source])
+    return expanded
+
+
+def convert_checkpoint_keys_to_runtime(model, state_dict: dict) -> dict:
+    """Map raw HF checkpoint keys onto the live model's runtime parameter names.
+
+    transformers>=5 ``save_pretrained`` (``save_original_format=True``, the default the
+    full-model save path uses) writes checkpoints in the *original* key format via
+    ``revert_weight_conversion`` (e.g. Qwen2.5-VL ``visual.*`` / ``model.layers.*``),
+    while the runtime module tree uses the converted names (``model.visual.*`` /
+    ``model.language_model.layers.*``). ``from_pretrained`` replays that conversion on
+    load; a raw ``safetensors`` read + ``set_model_state_dict`` resume path must do the
+    same, or every key of a converted family lands as missing/unexpected. This replays
+    the forward transforms the model itself loaded with (``_weight_conversions``),
+    falling back to the registered mapping; renaming-only families are handled
+    key-by-key and ``WeightConverter`` ops (e.g. MoE expert fusion) go through the
+    converter, mirroring transformers' own load loop. Models without conversions (or
+    transformers too old to expose the API) return the dict unchanged.
+    """
+    if hasattr(model, 'get_base_model'):
+        model = model.get_base_model()
+    try:
+        from transformers.core_model_loading import (
+            WeightConverter,
+            WeightRenaming,
+            dot_natural_key,
+            rename_source_key,
+        )
+    except ImportError:
+        return state_dict
+    conversions = getattr(model, '_weight_conversions', None)
+    if conversions is None:
+        try:
+            from transformers.conversion_mapping import get_model_conversion_mapping
+            conversions = get_model_conversion_mapping(model)
+        except Exception:
+            return state_dict
+    if not conversions:
+        return state_dict
+    renamings = [c for c in conversions if isinstance(c, WeightRenaming)]
+    converters = [c for c in conversions if isinstance(c, WeightConverter)]
+    if not renamings and not converters:
+        return state_dict
+    runtime_keys = {k for k, _ in model.named_parameters()} | {k for k, _ in model.named_buffers()}
+    meta = dict.fromkeys(runtime_keys, True)  # membership only, for base_model_prefix decisions
+    base_prefix = getattr(model, 'base_model_prefix', None)
+    pattern_to_converter = {k: c for c in converters for k in c.source_patterns}
+    collected: dict[str, Any] = {}
+    expanded: dict[str, Any] = {}
+    for key in sorted(state_dict, key=dot_natural_key):
+        tensor = state_dict[key]
+        renamed, source_pattern = rename_source_key(key, renamings, converters, base_prefix, meta)
+        if renamed not in runtime_keys and key in runtime_keys:
+            # Already-runtime key: do not rename, only fix a possible base_model_prefix.
+            renamed, source_pattern = rename_source_key(
+                key, [], [], base_model_prefix=base_prefix, meta_state_dict=meta)
+        if renamed not in runtime_keys:
+            # Keep unmatched keys as-is so the downstream strict load reports them.
+            expanded[renamed] = tensor
+            continue
+        if source_pattern is not None:
+            transform = collected.setdefault(renamed, copy.deepcopy(pattern_to_converter[source_pattern]))
+        else:
+            transform = collected.setdefault(renamed, WeightRenaming(key, renamed))
+            source_pattern = key
+        transform.add_tensor(renamed, key, source_pattern, tensor)
+    for name, transform in collected.items():
+        realized = transform.convert(name, model=model, config=model.config)
+        for target, param in realized.items():
+            expanded[target] = param[0] if isinstance(param, list) else param
     return expanded
