@@ -13,7 +13,6 @@ from twinkle import get_logger
 from twinkle.data_format import InputFeature, SampledSequence, SampleResponse, Trajectory, copy_trajectory, is_encoded
 from twinkle.template.contract import engine_input_ids
 from twinkle.template.contract.encoding import validate_sampling_prefix
-from twinkle.protocol.json_utils import json_safe
 
 logger = get_logger()
 
@@ -157,7 +156,6 @@ def attach_features(template, results, encoded, *, logprobs_only=False, token_on
         if not token_only and feat.get('input_ids') is not None:
             validate_sampling_prefix(feat, response.prompt_token_ids)
         for seq in response.sequences:
-            seq.routed_experts = json_safe(seq.routed_experts)
             if logprobs_only:
                 seq.tokens = []
                 seq.logprobs = None
@@ -182,6 +180,7 @@ def attach_features(template, results, encoded, *, logprobs_only=False, token_on
                     seq.decoded = template.decode(seq.tokens, skip_special_tokens=True)
             seq.new_input_feature.pop('routed_experts', None)
             if seq.routed_experts is not None:
+                # Native training consumes the array directly. The HTTP boundary renders its JSON representation.
                 seq.new_input_feature['routed_experts'] = seq.routed_experts
 
 
