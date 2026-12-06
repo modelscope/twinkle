@@ -18,7 +18,7 @@ class Advantage:
 
 - trajs: 同一批的轨迹，每条带 `response_token_ids` 等响应帧字段
 - scores: driver 交付时附带的逐行分数列（`rewards.orm`、`rewards.baseline` 等命名映射，可含 `prm_segments`），与 trajs 行对齐
-- ref_out / teacher_out / old_out / value_out: `forward_only` 的响应帧输出，可以是 lazy 句柄，在 worker 内解析；GRPO 族读前三者，GAE 读 `ref_out` 与 `value_out`
+- ref_out / teacher_out / old_out / value_out: `forward_only` 的响应帧输出，可以是 lazy 句柄，在 worker 内解析；GRPO 族读前三者，GAE 与 [ARQ-PPO](ARQPPO.md) 读 `ref_out` 与 `value_out`
 - 返回值：写好 advantage 的轨迹副本与汇总指标
 
 ## 构造参数
@@ -54,7 +54,8 @@ class Advantage:
 | `gpg` | 组内均值 | `alpha = batch_size / count_nonzero(scores)`，advantage 乘 alpha 后除以 `f_norm`，零奖励样本多时放大有效样本 |
 | `grpo_passk` | 组内次大值 | 只有组内最优样本有非零 advantage，等于 `r_max - r_second_max`（可选再除以组内 std） |
 
-GAE 不在 `ESTIMATORS` 注册表内，由 `GAEAdvantage` 单独提供（token 级估计，需要 value 通道）。
+GAE 不在 `ESTIMATORS` 注册表内，由 `GAEAdvantage` 单独提供（token 级估计，需要 value 通道）。ARQ-PPO 也不在组基线表中：它使用单轨迹的 turn 级奖励、V/Q 读数和 turn-level GAE，由
+`ARQPPOAdvantage` 单独提供，详见 [ARQ-PPO](ARQPPO.md)。
 
 ### 标量奖励的独立入口
 
@@ -77,5 +78,6 @@ advantages = compute_advantages(rewards, num_generations=4, advantage_estimator=
 - `grpo`：每个 prompt 4 个左右样本的常规选择
 - `rloo`：样本数在 8 个以上时基线更准
 - `gae`：有 value model 的 PPO
+- `arq_ppo`：单轨迹、多轮工具任务，希望共享 LM head 同时输出策略、V 和 Q
 
 > 优势估计器在 worker 内运行，通过 `@remote_class` 暴露；recipe 用 `advantage(rows, ref_out=..., scores=...)` 调用拿到写好 advantage 的轨迹副本。
