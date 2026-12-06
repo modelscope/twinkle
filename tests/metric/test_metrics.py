@@ -716,8 +716,8 @@ class TestGRPOMetric:
         assert 'train/entropy' in result
 
     def test_grpo_metric_old_logps_wider_than_logps(self):
-        """old_logps 来自 forward_only，pad 到整个 micro batch 的最大长度，比 logps 宽是常态，
-        不能因此丢掉 ratio/kl；取值必须落在 mask 位上，mean_old_logp 是错位的判据。
+        """old_logps from forward_only is padded to the micro batch's max length; wider than logps is normal
+        and must not drop ratio/kl. Values must land on mask positions; mean_old_logp is the misalignment check.
         """
         m = _no_dist_metric(GRPOMetric)
         labels = torch.tensor([[-100, -100, 10, 11, 12, 13],
@@ -725,7 +725,7 @@ class TestGRPOMetric:
         logps = torch.zeros(2, 6)
         logps[0, 2:6] = torch.tensor([-1.1, -2.1, -3.1, -4.1])
         logps[1, 4:6] = torch.tensor([-5.1, -6.1])
-        old_logps = torch.zeros(2, 9)   # 右 pad 到 9 > 6
+        old_logps = torch.zeros(2, 9)   # right-padded to 9 > 6
         old_logps[0, 2:6] = torch.tensor([-1.0, -2.0, -3.0, -4.0])
         old_logps[1, 4:6] = torch.tensor([-5.0, -6.0])
         m.accumulate({'labels': labels}, {'logps': logps}, old_logps=old_logps)
@@ -735,7 +735,7 @@ class TestGRPOMetric:
         assert abs(result['train/logp_diff_mean'] - (-0.1)) < 1e-6
 
     def test_grpo_metric_old_logps_row_mismatch_skipped(self):
-        """行数不匹配是另一类真 bug（凭空 pad 出的假样本行），必须继续被丢弃而不是硬对齐。"""
+        """Row-count mismatch is a real bug (fabricated padded rows); it must stay dropped, not force-aligned."""
         m = _no_dist_metric(GRPOMetric)
         labels = torch.tensor([[-100, 10, 11, 12]])
         logps = torch.randn(1, 4)

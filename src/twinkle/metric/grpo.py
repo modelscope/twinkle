@@ -57,7 +57,7 @@ class GRPOMetric(Metric):
         self.sum_oob_high: float = 0.0
         self.high_kl_records: list = []
         self._gsi_cursor: int = 0
-        # 异常 token 探针：logp 尾部统计 + 与采样端的对账。
+        # Outlier-token probes: logp tail statistics + reconciliation against the sampler.
         self.min_new_logp: float = 0.0
         self.n_logp_lt5: int = 0
         self.n_logp_lt10: int = 0
@@ -464,8 +464,8 @@ class GRPOMetric(Metric):
             results['train/clip_ratio_high'] = sum_high / clip_n
             results['train/clip_ratio'] = (sum_low + sum_high) / clip_n
 
-        # 采样端对账（只在调用方传了 sampler_logps 时出现）。两条都是断言型指标：
-        # sampler_logp_mae 应在引擎精度量级（bf16 约 1e-2），sampler_token_delta 应恒为 0。
+        # Sampler reconciliation (only when the caller passes sampler_logps). Both are assertion-style metrics:
+        # sampler_logp_mae should sit at engine precision (~1e-2 for bf16), sampler_token_delta should stay 0.
         n_smp = sum(r.get('n_sampler_matched', 0) for r in all_results)
         if n_smp > 0:
             results['train/sampler_logp_mae'] = sum(r.get('sum_sampler_abs', 0.0) for r in all_results) / n_smp

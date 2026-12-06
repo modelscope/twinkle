@@ -995,8 +995,8 @@ class BNPOLoss(GRPOLoss):
         assert token_mean_scope in ('global', 'micro'), \
             f'token_mean_scope must be global|micro, got {token_mean_scope!r}'
         self.token_mean_scope = token_mean_scope
-        # 'global' 返回 token 和（下游按 num_tokens=Σmask 归一）。必须标记为 sum-reduction，
-        # 否则 LossMetric 会把 token 和当均值平均，展示被 token 数放大的 loss（仅展示失真）。
+        # 'global' returns a token sum (downstream divides by num_tokens=Σmask). Mark it sum-reduction,
+        # else LossMetric averages the sums as means and shows a token-count-inflated loss (display only).
         self.reduction = 'sum' if token_mean_scope == 'global' else 'mean'
 
     def batch_normalizer(self, inputs):

@@ -167,7 +167,7 @@ class GenerationSubmissionMixin:
                 try:
                     self._reap_generation_owners()
                 except Exception:
-                    # 控制 RPC 失败时保留 owner，后续排干操作继续确认真实取消状态。
+                    # Keep the owner if the control RPC fails; later drain operations confirm the real cancel state.
                     pass
 
     def get_generation_status(self, submission_id: str):
@@ -342,7 +342,7 @@ class GenerationSubmissionMixin:
 
     @remote_function(dispatch='all', collect='none', lazy_collect=False)
     def _cancel_generation(self, submission_id: str) -> dict[str, Any]:
-        """请求取消；真正结束前保留 submission，供排干操作确认。"""
+        """Request cancellation; keep the submission until it truly finishes so drain operations can confirm."""
         future = self._generation_submissions.get(submission_id)
         if future is None:
             return {'submission_id': submission_id, 'status': 'missing'}
@@ -367,7 +367,7 @@ class GenerationSubmissionMixin:
     @remote_function(dispatch='all', collect='none', lazy_collect=False)
     @timed
     def _cancel_all_generations(self) -> dict[str, int]:
-        """取消所有 retained submissions，但不提前清除仍在执行的记录。"""
+        """Cancel all retained submissions without clearing records that are still running early."""
         submissions = tuple(self._generation_submissions)
         results = [self._cancel_generation(submission_id) for submission_id in submissions]
         return {'submissions': len(submissions), 'cancelled': sum(r['status'] == 'cancelled' for r in results)}

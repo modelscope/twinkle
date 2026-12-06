@@ -36,8 +36,8 @@ class TestVcpParser:
         assert calls[0]['function']['name'] == 'padded'
 
     def test_escape_variant_keeps_bare_close_markers_verbatim(self):
-        # The ESCAPE pairing is strict: a bare 「末」 inside the value must not close
-        # it, and inner bracket pairs survive as literal text.
+        # The ESCAPE pairing is strict: a bare plain close delimiter inside the value must not
+        # close it, and inner bracket pairs survive as literal text.
         text = _block('tool_name: 「始」echo「末」payload: 「始ESCAPE」a「末」b「始」c「末」d「末ESCAPE」')
         calls = self.parser.parse(text)
         assert calls[0]['function']['arguments'] == {'payload': 'a「末」b「始」c「末」d'}

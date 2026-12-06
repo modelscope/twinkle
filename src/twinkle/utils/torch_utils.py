@@ -667,8 +667,8 @@ def pad_and_stack_tensors(tensors: List['torch.Tensor'], pad_value: float = -200
             t = t.unsqueeze(0)
         expanded_tensors.append(t)
 
-    # concat 时 dim 0 是拼接维，pad 它会凭空造出全 pad_value 的假样本行（下游指标侧严格判等会
-    # 整步跳过）；所以 concat 只对齐 dim>=1，stack 才全维对齐。
+    # For concat, dim 0 is the join dim; padding it fabricates all-pad_value sample rows (the downstream
+    # metric side then skips the whole step on strict equality), so concat aligns dim>=1 only; stack aligns all.
     pad_from = 1 if concat else 0
     max_shape = [max(t.shape[dim] for t in expanded_tensors) for dim in range(max_ndim)]
 

@@ -400,13 +400,13 @@ class TestPadAndStackTensors:
     def test_different_length(self):
         tensors = [torch.randn(3), torch.randn(5)]
         result = pad_and_stack_tensors(tensors, pad_value=0)
-        # concat 沿 dim 0，而 dim 0 就是拼接维：不能 pad，否则会插入不存在的元素（旧行为给 (10,)）
+        # concat joins along dim 0 itself: no padding, or nonexistent elements get inserted (old behavior gave (10,))
         assert result.shape == (8, )
 
     def test_concat_does_not_pad_batch_dim(self):
         tensors = [torch.randn(3, 4), torch.randn(2, 6)]
         result = pad_and_stack_tensors(tensors, pad_value=0)
-        # 只对齐 seq 维；行数必须是 3+2，不能被拉成 3+3
+        # Align the seq dim only; row count must be 3+2, not stretched to 3+3
         assert result.shape == (5, 6)
 
     def test_different_length_stack(self):
@@ -607,9 +607,9 @@ class TestAlignLogpsToMask:
         assert result is None
 
     def test_full_sequence_form_indexes_by_mask(self):
-        """全序列形式（len >= seq_len，右 pad）必须先按 mask 取位置再 scatter。
+        """The full-sequence form (len >= seq_len, right-padded) must index by mask before scattering.
 
-        pad 宽度是 dp split 前整个 micro batch 的最大长度，取行首 n_pos 个会错位到 prompt 位置。
+        Pad width is the pre-dp-split micro batch max length; taking the first n_pos entries hits prompt positions.
         """
         mask = torch.tensor([[False, False, True, True],
                             [False, False, False, True]])
@@ -625,7 +625,7 @@ class TestAlignLogpsToMask:
         assert result[1, :3].abs().sum().item() == 0.0
 
     def test_full_sequence_matches_grpo_loss_alignment(self):
-        """指标侧与损失侧必须对齐到**同一批 token**，否则面板上的 ratio 不是优化器看到的。"""
+        """Metric and loss sides must align to the **same tokens**, or the dashboard ratio is not the optimizer's."""
         from twinkle.loss.grpo import GRPOLoss
         mask = torch.tensor([[False, True, True, True],
                             [False, False, True, True]])
@@ -635,7 +635,7 @@ class TestAlignLogpsToMask:
         assert torch.equal(got, want)
 
     def test_unpadded_full_sequence_matches_grpo_loss_alignment(self):
-        """未右 pad 的全序列行（last_pos < n < seq_len）两侧同样必须一致。"""
+        """Unpadded full-sequence rows (last_pos < n < seq_len) must match on both sides as well."""
         from twinkle.loss.grpo import GRPOLoss
         mask = torch.tensor([[False, True, True, False],
                             [False, True, True, True]])
@@ -647,8 +647,8 @@ class TestAlignLogpsToMask:
         assert got[0, 3].item() == 0.0  # row 0's 4th position is unmasked anyway
 
     def test_row_shorter_than_farthest_masked_position_stays_zero(self):
-        """比最远 mask 位置还短的行：strict=True 直接拒绝；strict=False 且
-        broadcast_scalar=False 时保持零，由 sampler 对账 lane 报告缺口。
+        """Rows shorter than the farthest mask position: strict=True rejects outright; with strict=False and
+        broadcast_scalar=False they stay zero and the sampler reconciliation lane reports the gap.
         """
         mask = torch.tensor([[True, True, True, True]])
         short = [torch.tensor([1.0, 2.0])]  # needs positions up to 3
@@ -658,7 +658,7 @@ class TestAlignLogpsToMask:
         assert result.abs().sum().item() == 0.0
 
     def test_2d_row_count_mismatch_raises(self):
-        """2D 张量行数必须等于 batch：多行静默截取=错位损失，少行裸 IndexError。"""
+        """2D row count must equal batch: row mismatch raises ValueError, not silent truncation or IndexError."""
         mask = torch.ones(2, 4, dtype=torch.bool)
         with pytest.raises(ValueError, match='rows but the mask batch'):
             align_logps_to_mask(torch.randn(3, 4), mask, torch.float32)
