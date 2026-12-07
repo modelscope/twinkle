@@ -1,17 +1,7 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Forward-hook module profiler.
+"""Forward-hook module profiler; depends only on ``torch.nn``.
 
-The class fixes the *when* (step gating), the *who* (module selection) and the
-*how* (hook registration / removal); *what to measure* is a list of plain
-collector functions ``(name, module, args, kwargs, output) -> dict[str, float]``
--- compose the built-ins (:func:`activation_stats`, :func:`param_stats`) with
-your own, each timed and failure-isolated separately. This keeps the intrusive
-part (touching ``nn.Module`` forward) in one reviewed place while the statistics
-stay open for extension.
-
-Only ``torch.nn`` is depended on, so the profiler attaches to ANY ``nn.Module``
-subclass, not just twinkle/transformers models. Collection failures are downgraded
-to warnings and NEVER alter or interrupt the wrapped forward.
+Collection failures are downgraded to warnings and never alter or interrupt the wrapped forward.
 """
 
 from __future__ import annotations
@@ -42,12 +32,9 @@ Collector = Callable[[str, nn.Module, Any, Any, Any], Dict[str, float]]
 
 
 def _resolve_dotted(spec: Any) -> Any:
-    """Resolve ``'attr'`` (this module) or ``'pkg.mod:attr'`` (import) to an object.
+    """Resolve ``'attr'`` (this module) or ``'pkg.mod:attr'`` (import) to an object; fails loudly.
 
-    Strings are what can cross a Ray boundary; a bare name is looked up in this
-    module (so built-in collectors are addressable by name), a ``module:attr`` form
-    is imported (so user-defined collectors/predicates are addressable). Fails
-    loudly rather than silently falling back.
+    String specs are what can cross a Ray boundary.
     """
     if not isinstance(spec, str):
         return spec
@@ -99,11 +86,7 @@ def _build_matcher(select: Any) -> Matcher:
 
 
 def activation_stats(name: str, module: nn.Module, args: Any, kwargs: Any, output: Any) -> Dict[str, float]:
-    """Moments of the primary output tensor plus in/out element counts.
-
-    The default collector: cheap enough to run on every gated forward, unlike
-    :func:`param_stats`.
-    """
+    """Moments of the primary output tensor plus in/out element counts (the default, cheap collector)."""
     stats: Dict[str, float] = {}
     out_tensor = primary_tensor(output)
     if out_tensor is not None:
@@ -115,14 +98,10 @@ def activation_stats(name: str, module: nn.Module, args: Any, kwargs: Any, outpu
 
 
 def param_stats(name: str, module: nn.Module, args: Any, kwargs: Any, output: Any) -> Dict[str, float]:
-    """Each module's OWN parameter / gradient norms.
+    """Each module's OWN parameter / gradient norms (``recurse=False`` avoids double counting).
 
-    Reading parameters -- and ``.grad`` in particular -- forces device syncs, so
-    this costs more than activation stats and stays opt-in (``'param'`` in the
-    spec's ``collectors``) rather than default. Uses ``recurse=False`` so each
-    hooked module reports only its own direct parameters (a parent block's params
-    live in its children, which are hooked separately when selected), avoiding
-    tree-wide double counting.
+    Opt-in (``'param'`` in the spec's ``collectors``): reading parameters and ``.grad`` forces
+    device syncs, so this costs more than activation stats.
     """
     param_sq = param_absmax = param_count = 0.0
     grad_sq = grad_absmax = grad_count = 0.0
@@ -154,12 +133,7 @@ _BUILTIN_COLLECTORS: Dict[str, Collector] = {'activation': activation_stats, 'pa
 
 
 def _collector_name(collector: Callable) -> str:
-    """A stable per-collector label for overhead accounting and warnings.
-
-    Functions and bound methods carry ``__name__``; anything else (partials,
-    callable instances) falls back to the class name, which unlike ``repr`` stays
-    stable across calls and stays a valid metric-key fragment.
-    """
+    """A stable per-collector label: ``__name__`` or the class name (a valid metric-key fragment)."""
     return getattr(collector, '__name__', None) or type(collector).__name__
 
 
@@ -202,9 +176,8 @@ class ModuleProfiler:
         self._agg: Dict[str, Dict[str, list]] = {}
         self._counts: Dict[str, int] = {}
         self._shapes: Dict[str, str] = {}
-        # Wall ns this profiler spent inside each collector (plus the shared shape pass),
-        # keyed by collector name; reported so the consumer can subtract profiling cost
-        # from the stage timing it inflates (see overhead_s / flat_summary).
+        # Wall ns spent inside each collector (plus the shape pass), keyed by collector name;
+        # reported so consumers can subtract profiling cost from the stage timing.
         self._overhead_ns: Dict[str, int] = {}
 
     # ------------------------------------------------------------------ control
@@ -225,23 +198,19 @@ class ModuleProfiler:
         self._remove_handles()
 
     def advance_step(self) -> None:
-        """Advance the step counter; the training loop calls this once per step.
+        """Advance the step counter (once per step) and clear the re-entrancy stack.
 
-        Also clears the re-entrancy stack: a step boundary means no forward is in
-        flight, so any entry left there (a pre/post gate flip from an out-of-order or
-        repeated ``advance_step``) is stale. Bounding ``_open`` to a single step keeps
-        a misordered call from stranding start timestamps and skewing later times.
+        Clearing bounds ``_open`` to a single step so stale entries from a misordered call
+        cannot skew later timings.
         """
         self._step += 1
         if self._open:
             self._open.clear()
 
     def attach(self, model: Any) -> 'ModuleProfiler':
-        """Register forward hooks on the selected modules of ``model``.
+        """Register forward hooks on the selected modules of ``model`` (a module or a list of VPP chunks).
 
-        ``model`` is a single ``nn.Module`` or a list/tuple of them (Megatron keeps
-        the model as a list of VPP chunks). Re-attaching detaches first, so the
-        profiler never double-registers.
+        Re-attaching detaches first, so hooks are never double-registered.
         """
         self.detach()
         self._models = list(model) if isinstance(model, (list, tuple)) else [model]
@@ -295,10 +264,8 @@ class ModuleProfiler:
         if not self._collecting():
             return None
         forward_ms = self._pop_elapsed_ms(module)
-        # Collectors reduce tensors with .item() (device syncs), so they can cost more
-        # than the forward they measure. Each runs, times and degrades independently:
-        # one collector raising loses only its own stats -- never the module's forward
-        # timing, never the other collectors' output.
+        # Collectors sync devices and can cost more than the forward; each runs, times and
+        # degrades independently, so one failure loses only its own stats.
         stats: Dict[str, float] = {}
         for collector in self._collectors:
             collector_name = _collector_name(collector)
@@ -316,11 +283,7 @@ class ModuleProfiler:
         return None
 
     def _describe_output(self, name: str, output: Any) -> str:
-        """The output's shape descriptor, timed and accounted like a collector.
-
-        Display-only metadata: on failure it degrades to ``'-'`` rather than
-        dropping the forward timing and collector stats already gathered.
-        """
+        """The output's shape descriptor, timed like a collector; degrades to ``'-'`` on failure."""
         start_ns = time.perf_counter_ns()
         try:
             return describe_shape(output)
@@ -395,11 +358,8 @@ class ModuleProfiler:
         }
 
     def flat_summary(self, prefix: str = 'perf/module/') -> Dict[str, float]:
-        """Flatten to ``dict[str, float]`` for metric merge.
-
-        Per-module count + per-key mean, plus one ``_overhead_<name>_s`` second per
-        collector account (and the shape pass) so an expensive collector can be
-        spotted and turned off individually.
+        """Flatten to ``dict[str, float]``: per-module count + per-key mean, plus ``_overhead_<name>_s``
+        per collector account so an expensive collector can be spotted and turned off individually.
         """
         out: Dict[str, float] = {}
         with self._lock:
@@ -417,10 +377,8 @@ class ModuleProfiler:
     def overhead_s(self) -> float:
         """Wall seconds spent inside the collectors / shape pass, summed over accounts.
 
-        The forward hooks run *during* the module forward, so their cost lands inside
-        whatever ``@timed`` stage span encloses that forward (e.g. ``forward_backward``).
-        Reporting it lets the dump emit a net stage time (``raw - overhead``), so turning on
-        deep stats does not silently inflate the very timing it exists to explain.
+        Hook cost lands inside the enclosing ``@timed`` stage span; reporting it lets the dump
+        emit a net stage time (raw - overhead).
         """
         with self._lock:
             return sum(self._overhead_ns.values()) / _NS_PER_SEC
@@ -446,11 +404,8 @@ class ModuleProfiler:
 
 
 def _resolve_collector(spec: Any) -> Collector:
-    """Resolve one collector spec: a built-in short name, a dotted string, or the callable itself.
-
-    ``'activation'`` / ``'param'`` map to the built-in collectors; any other string
-    goes through :func:`_resolve_dotted` (a bare name of this module's functions or
-    a ``'pkg.mod:func'`` import). Non-string specs must already be callables.
+    """Resolve a collector spec: a built-in short name (``'activation'``/``'param'``), a dotted
+    string via :func:`_resolve_dotted`, or the callable itself.
     """
     if isinstance(spec, str):
         if spec in _BUILTIN_COLLECTORS:
@@ -466,12 +421,9 @@ def _resolve_collector(spec: Any) -> Collector:
 def build_module_profiler(spec: Optional[Dict[str, Any]]) -> ModuleProfiler:
     """Construct a profiler from a serializable spec dict (the Ray-boundary contract).
 
-    ``spec['collectors']`` is a list of collector names -- built-in short names
-    (``'activation'``, ``'param'``), bare names of this module's functions, or
-    ``'pkg.mod:func'`` import strings (default ``['activation']``; ``'param'`` is
-    opt-in because reading ``.grad`` forces device syncs). Every other key is
-    forwarded to the constructor (``every_n_steps`` / ``select`` / ``enabled``).
-    Kept free of live objects so it can be passed from a driver to a worker.
+    ``spec['collectors']``: built-in short names, bare names of this module's functions, or
+    ``'pkg.mod:func'`` imports (default ``['activation']``; ``'param'`` is opt-in, forces device
+    syncs). Other keys forward to the constructor; no live objects, so it can cross to a worker.
     """
     spec = dict(spec or {})
     if 'profiler' in spec:

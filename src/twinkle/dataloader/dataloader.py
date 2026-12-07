@@ -81,9 +81,8 @@ class DataLoader:
         self.max_retries = kwargs.pop('max_retries', 20)
         self.min_batch_size = min_batch_size
         if self.min_batch_size is None and device_mesh is not None:
-            # The default the infra used to inject by sniffing the class name at construction
-            # time: a batch the sampler may shard must never come back narrower than the data
-            # world it feeds (the same rule ``ShardedBatchSampler`` itself falls back to).
+            # A batch the sampler may shard must never come back narrower than the data world
+            # it feeds (the same rule ShardedBatchSampler itself falls back to).
             self.min_batch_size = device_mesh.data_world_size
         if device_mesh is not None:
             assert batch_size >= device_mesh.data_world_size and batch_size % device_mesh.data_world_size == 0
@@ -97,9 +96,8 @@ class DataLoader:
         self.data_sharding = data_sharding
         self._epoch = 0
         self._epoch_sampler: Optional[EpochSampler] = None
-        # Checked here rather than where the sampler is built, which does not happen until the first
-        # iteration: a misconfigured dataloader should say so when it is configured, not once a run has
-        # already loaded a model and started.
+        # Checked at construction, not at first iteration: a misconfigured dataloader should
+        # say so when it is configured, not once a run has started.
         if group_by_length and self.lengths is None:
             raise ValueError('group_by_length needs `lengths`, one per sample.')
         self.processor: Optional[InputProcessor] = None
@@ -134,9 +132,7 @@ class DataLoader:
     def _resolve_retry_seed() -> int:
         """The seed :class:`MapRetryDataset` draws replacements with, so they match across ranks.
 
-        Reads the process-wide torch knob set -- the ``EXTRA_TORCH_KWARGS`` blob that ``initialize``
-        writes and a Ray worker inherits through its runtime_env -- so the draw agrees everywhere
-        without a caller having to thread a seed through. An explicit ``retry_seed`` wins over this.
+        Reads the process-wide torch seed (which Ray workers inherit); an explicit ``retry_seed`` wins.
         """
         from twinkle.utils import seed_from_env
         return seed_from_env()
@@ -184,16 +180,10 @@ class DataLoader:
     def _resolved_params(self) -> dict:
         """The torch DataLoader parameters, with the read order taken over by :class:`EpochSampler`.
 
-        ``shuffle`` is translated rather than passed on: torch answers it with a ``RandomSampler`` seeded
-        from the global RNG, which is neither reproducible nor replayable on resume.
-
-        A caller who brings their own sampler keeps it -- they have said what order they want. For a
-        ``batch_sampler`` that also means dropping ``batch_size`` and ``drop_last``, which torch refuses
-        alongside one (the sampler decides the batches, so a second opinion on their size is a
-        contradiction). ``self.batch_size`` stays as the declared width, since the mesh slicing and the
-        consumed-sample count are stated in terms of it.
-
-        An iterable dataset has no order to decide, arriving in one already.
+        ``shuffle`` is translated rather than passed on: torch's RandomSampler is neither
+        reproducible nor replayable on resume. A caller-supplied sampler is kept; a
+        ``batch_sampler`` also drops ``batch_size`` and ``drop_last``, which torch refuses
+        alongside one. An iterable dataset has no order to decide.
         """
         params = dict(self.dataloader_params)
         shuffle = params.pop('shuffle', False)
@@ -204,9 +194,8 @@ class DataLoader:
             params['generator'] = self._data_generator
         from torch.utils.data import IterableDataset
         if isinstance(self.dataset, IterableDataset):
-            # `StreamShardDataset` has already taken this rank's slice out of each global batch, so what
-            # reaches the DataLoader is this rank's share alone and is batched at that width. Batching
-            # it at the global width again would make every batch `data_world_size` times too wide.
+            # StreamShardDataset already sliced this rank's share out of each global batch;
+            # batching at the global width again would make every batch data_world_size times too wide.
             if self.device_mesh is not None:
                 params['batch_size'] = self.batch_size // self.device_mesh.data_world_size
             params['collate_fn'] = _IterableCollator(params['collate_fn'])
@@ -231,12 +220,8 @@ class DataLoader:
     def set_epoch(self, epoch: int) -> None:
         """Read the next pass in epoch ``epoch``'s order. Call once per epoch, before iterating.
 
-        Without this every epoch repeats the same order, since the order is derived from the seed. The
-        dataloader has to be told which epoch it is because it does not count them itself: an epoch can
-        end early, or be resumed part-way, and neither is visible from in here.
-
-        Announcing an epoch other than the interrupted one also cancels a pending resume skip: the
-        caller has moved on to an epoch that was never partly read, so there is nothing to skip into.
+        Without this every epoch repeats the same seed-derived order; the loader does not count
+        epochs itself. Announcing an epoch other than the interrupted one cancels a pending resume skip.
         """
         self._lazy_init_dataloader()
         if self._epoch_sampler is not None:
@@ -256,9 +241,7 @@ class DataLoader:
     def _read_through(self, dataset):
         """The dataset as the torch DataLoader should see it, with the per-rank work already applied.
 
-        Both wrappers exist for the same reason: they do their job inside the worker, at the point the
-        data is actually read, rather than in a main-process hook that either reads everything twice or
-        (for the stream) is not consulted at all once workers are involved.
+        Both wrappers do their job inside the worker, at the point the data is actually read.
         """
         from torch.utils.data import IterableDataset
         if isinstance(dataset, IterableDataset):
@@ -355,10 +338,8 @@ class DataLoader:
         consumed = int(state.get('consumed_train_samples', offset))
         if epoch < 0 or offset < 0 or consumed < offset:
             raise ValueError('DataLoader state requires non-negative epoch/offset and consumed >= offset.')
-        # A map-style pass interrupted exactly at its end records (epoch, len(dataset)) -- the same
-        # position a finished pass reports as (epoch + 1, 0). Normalize it here (the producer cannot:
-        # get_state runs mid-pass) so the resume starts the next pass instead of skipping a whole
-        # epoch and yielding nothing; already-written checkpoints restore correctly too.
+        # A map-style pass interrupted exactly at its end records (epoch, len(dataset)); normalize
+        # to the next pass here so the resume does not skip a whole epoch and yield nothing.
         from torch.utils.data import IterableDataset
         if offset and not isinstance(self.dataset, IterableDataset):
             length = max(len(self.dataset), 1)
@@ -402,12 +383,8 @@ class DataLoader:
     def next_batch(self, batch_size: int) -> list:
         """The next ``batch_size`` samples, drawn whenever the caller asks for them.
 
-        The on-demand counterpart of iterating: a consumer that trains dataset blocks beside its own
-        loop takes one block per call instead of running ``for batch in loader``. A block that reaches
-        the end of a pass continues into the next one, so it is shorter only when the dataset holds
-        fewer samples than one block. ``get_state`` / ``load_state`` carry the position as for any
-        other read, exact to the sample because this loader yields one sample per step
-        (``batch_size=1``): a wider loader would round the position to its own step.
+        A block reaching the end of a pass continues into the next one. Requires a loader built
+        with ``batch_size=1`` so the resume position carried by ``get_state`` is exact to the sample.
         """
         if batch_size <= 0:
             raise ValueError(f'next_batch needs batch_size > 0, got {batch_size}.')
@@ -474,9 +451,8 @@ class DataLoader:
     def _rebuild_sampler_stack(self):
         """Put the resume offset and the device-mesh slice back on top of the untouched base samplers.
 
-        Both only decide which indices this rank takes; reading them is :class:`MapRetryDataset`'s job, so
-        nothing here touches the dataset. Called again after :meth:`skip_consumed_samples`, which is why
-        the bases are kept aside rather than rewrapped in place.
+        Called again after :meth:`skip_consumed_samples`, so the bases are kept aside rather than
+        rewrapped in place; reading samples is :class:`MapRetryDataset`'s job.
         """
         if self._base_batch_sampler is not None:
             batch_sampler = ShardedBatchSampler(

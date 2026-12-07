@@ -1,6 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Delta payload schema and checksum based on verl."""
-
+# Delta payload schema and checksum based on verl.
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -35,10 +34,8 @@ class DeltaParam:
 def _xor_tree(t: torch.Tensor) -> int:
     """Device-side XOR fold of a tensor's raw bytes (log2(n) rounds, one sync).
 
-    Works on any device (including NPU), unlike ``torch.hash_tensor`` which only
-    has CPU/CUDA kernels. The fold is out-of-place, so the argument's storage is
-    never mutated, and the result is a pure function of the bytes, independent
-    of dtype, so sender and receiver agree anywhere.
+    Works on any device (including NPU); out-of-place, and a pure function of the bytes so
+    sender and receiver agree across dtypes and devices.
     """
     if t.numel() == 0:
         return 0
@@ -58,9 +55,7 @@ def _xor_tree(t: torch.Tensor) -> int:
 def checksum(positions: torch.Tensor, values: torch.Tensor) -> int:
     """Wire-corruption check; sender computes pre-flush, receiver post-recv.
 
-    XOR tree over the bytes of each argument (device-side, one ``.item()`` sync
-    per argument). The same function runs on both ends, so the value is stable
-    across dtypes and devices.
+    The same function runs on both ends; the value is stable across dtypes and devices.
     """
     p = _xor_tree(positions)
     v = _xor_tree(values)

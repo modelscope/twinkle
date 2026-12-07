@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 from .base import Dataset
 from .iterable_dataset import IterableDataset
 from .iterable_packing_dataset import IterablePackingDataset

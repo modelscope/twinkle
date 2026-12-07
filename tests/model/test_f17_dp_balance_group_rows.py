@@ -1,11 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""F17 rows 04-D-4 / R-1 / P05 (twinkle side): dp_balance plans variable-row blocks (group_rows).
-
-Kills: 04-D-4 / R-1 -- multi-row episodes under segment_policy='collect' used to skip DP balance
-for the whole batch. Reverse: drop the ``group_rows`` branch (plan with fixed group_size only)
-and the whole-block / non-identity assertions go red.
-Oracle: hand-derived block membership and boundary arithmetic, not another planner call.
-"""
+"""dp_balance with ``group_rows``: variable-row blocks must stay whole on one rank."""
 import pytest
 
 from twinkle.model.dp_balance import plan_dp_balance_for_lengths

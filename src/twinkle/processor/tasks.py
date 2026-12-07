@@ -1,20 +1,8 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""The forward-task registry: each task's processor-side semantics in one row.
+"""The forward-task registry: each task's processor-side DATA contract in one row.
 
-A task differs from its siblings by data, not by type: whether the forward output carries
-vocab log-softmax logps (``requires_logps``), whether labels and outputs are token/sequence
-aligned (``token_level_labels``; False means the forward already reduced each sample, so
-packing/unpacking and sequence-shaped merging do not apply), the optional
-``InputProcessor`` reduction method that must run after the forward (``postprocess``), and
-whether a dataloader unit may be split into micro-batches at all (``micro_batchable``).
-
-The former per-task string sets scattered across ``_NON_LOGPS_TASKS``,
-``InputProcessor.token_level_labels``, ``unpack_packed_sequences`` and
-``merge_micro_batch_outputs`` were hand-synced copies of these two booleans; they all read
-this table now. This table is the task's DATA contract only (it must stay importable from
-the processor layer); the model-layer BEHAVIOUR -- each backend's per-forward patch context
-and the readout tasks' head lifecycle -- lives in ``twinkle.model.tasks`` (one TaskSpec
-behaviour class per row; the two registries cover the same task set and check so at lookup).
+Must stay importable from the processor layer; model-layer behaviour lives in
+``twinkle.model.tasks`` (the two registries cover the same task set and check so at lookup).
 """
 
 from dataclasses import dataclass
@@ -33,29 +21,18 @@ class TaskSpec:
     token_level_labels: bool = True
     #: ``InputProcessor`` method name for the task's post-forward reduction; None = none.
     postprocess: Optional[str] = None
-    #: Readout hooks this task's models carry, so the forward never goes through the legacy
-    #: per-forward patch dispatch: 'task_head' = an attachable head the backend feeds the
-    #: hidden states / lm logits of one normal forward (via a one-shot hook, inside the
-    #: strategy wrap so DDP's reducer sees the head parameters); 'task_forward' = a load-time
-    #: custom execution that replaced the module forward. Which one a MODEL carries is a
-    #: model (family) property -- the row lists the kinds the task allows. Empty = legacy path.
+    #: Readout kinds the task allows: 'task_head' (attachable head fed via a one-shot hook inside
+    #: the strategy wrap) or 'task_forward' (load-time custom forward). Empty = legacy patch path.
     readout: Tuple[str, ...] = ()
-    #: False when one dataloader unit must reach the forward WHOLE, so the forward-only micro-batch
-    #: planner must not split it: the inputs are encoded inside forward (embedding's
-    #: InputProcessor produces input_ids there, not in collate, so the planner would read input_ids
-    #: before encoding exists), or the labels are organized per RECORD (decision readout) and a
-    #: sample-level split desynchronizes them. A recipe reads this instead of keeping its own list
-    #: of task names; the training-side counterpart of whole-batch eval.
+    #: False when a dataloader unit must reach the forward WHOLE (inputs encoded inside forward,
+    #: or labels organized per record), so the micro-batch planner must not split it.
     micro_batchable: bool = True
 
 
 TASKS = {
     'causal_lm': TaskSpec(),
-    # value / seq_cls / reranker are dual-path: a model variant that builds the head itself
-    # (HF *ForSequenceClassification / mcore-bridge task_type) runs the legacy path; a model
-    # carrying an ATTACHED head (built by the task spec, bound per adapter on multi-LoRA)
-    # runs the forward-layer readout. Which one a model takes is decided at forward time
-    # by whether it carries the head (TaskSpec.carries_task_head).
+    # value/seq_cls/reranker are dual-path: legacy self-built head vs attached-head readout,
+    # decided at forward time by whether the model carries the head (TaskSpec.carries_task_head).
     'value': TaskSpec(requires_logps=False, readout=('task_head',)),
     'embedding': TaskSpec(
         requires_logps=False, token_level_labels=False, postprocess='_postprocess_embedding', micro_batchable=False),
@@ -66,10 +43,8 @@ TASKS = {
     'generative_reranker': TaskSpec(
         requires_logps=False, token_level_labels=False, postprocess='_postprocess_generative_reranker'
     ),
-    # The decision scoring loaders attach either a plain head ('task_head': Jev / Clef /
-    # StartLux / generic / Laya) or a load-time custom forward ('task_forward': the
-    # branch-isolation families OmniJev / Kev, plus Thx02 which reads the backbone directly).
-    # Both are dispatched by the backends via this row's readout kinds, never by task name.
+    # Decision loaders attach a plain head ('task_head') or a load-time custom forward
+    # ('task_forward'); backends dispatch by these readout kinds, never by task name.
     'decision': TaskSpec(
         requires_logps=False, token_level_labels=False, readout=('task_head', 'task_forward'), micro_batchable=False),
 }

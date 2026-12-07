@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""zmq PUB/SUB manifest-channel helpers."""
 import time
 
 import pytest

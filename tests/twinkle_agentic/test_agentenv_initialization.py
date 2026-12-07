@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Initialization errors must not return an apparently usable sandbox."""
 from types import SimpleNamespace
 
 import pytest

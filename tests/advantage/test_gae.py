@@ -1,9 +1,5 @@
-"""GAEAdvantage.token_advantages: the recursion, its guards, and the reward shaping that feeds it.
+# Copyright (c) ModelScope Contributors. All rights reserved.
 
-Every expected value below is hand-computed from the recursion rather than read back from the
-implementation, so a wrong ``gamma`` / ``gae_lambda`` fold, an off-by-one in the backward sweep, or
-padding leaking from a longer row into a shorter one each fails a specific case.
-"""
 import pytest
 import torch
 
@@ -50,9 +46,8 @@ def test_production_discount_and_decay():
     """gamma=0.9 / lam=0.95 over a non-zero critic baseline: the parameterisation PPO actually runs."""
     gae = GAEAdvantage(gamma=0.9, gae_lambda=0.95, normalize=False)
     advantages, returns = gae.token_advantages([[0.0, 0.0, 1.0]], [[0.2, 0.3, 0.4]])
-    # delta2 = 1 + 0.9*0   - 0.4 = 0.60 ; A2 = 0.60
-    # delta1 = 0 + 0.9*0.4 - 0.3 = 0.06 ; A1 = 0.06 + 0.855*0.60  = 0.573
-    # delta0 = 0 + 0.9*0.3 - 0.2 = 0.07 ; A0 = 0.07 + 0.855*0.573 = 0.559915
+    # deltas = [0.07, 0.06, 0.60]; A2=0.60, A1=0.06+0.855*0.60=0.573,
+    # A0=0.07+0.855*0.573=0.559915.
     _rows_close(advantages, [[0.559915, 0.573, 0.6]])
     _rows_close(returns, [[0.759915, 0.873, 1.0]])
 
@@ -67,12 +62,7 @@ def test_scalar_reward_lands_on_the_last_token():
 
 
 def test_ragged_rows_do_not_leak_padding():
-    """Rows are ragged lists padded to a rectangle internally; a short row must not see the padding.
-
-    Row 0 is two tokens and row 1 is four, so the internal rectangle pads row 0 with two zeros. Were
-    the sweep to read past row 0's own length it would bootstrap off a padded value instead of off
-    zero, and the returned row would be four long instead of two.
-    """
+    """Rows are ragged, padded to a rectangle internally; a short row must not bootstrap off padding."""
     gae = GAEAdvantage(gamma=1.0, gae_lambda=1.0, normalize=False)
     advantages, returns = gae.token_advantages([[0.0, 1.0], [0.0, 0.0, 0.0, 2.0]],
                                                [[0.5, 0.5], [0.1, 0.2, 0.3, 0.4]])
@@ -92,11 +82,7 @@ def test_normalize_whitens_over_every_valid_token():
 
 
 def test_normalize_skips_a_single_valid_token():
-    """One token has no spread to whiten by, so the guard leaves it untouched rather than blowing it up.
-
-    ``std`` of a single element is 0, so whitening would divide by the 1e-8 epsilon and hand the loss
-    an advantage of ~5e8. The ``numel() > 1`` guard is what prevents that; this pins it.
-    """
+    """One token has no spread: the ``numel() > 1`` guard leaves it untouched instead of dividing by the epsilon."""
     gae = GAEAdvantage(gamma=0.0, gae_lambda=0.0, normalize=True)
     advantages, _ = gae.token_advantages([[5.0]], [[0.0]])
     _rows_close(advantages, [[5.0]])
@@ -119,11 +105,7 @@ def test_scalar_reward_needs_a_token_to_carry_it():
 
 @pytest.mark.parametrize('knob', ['gamma', 'gae_lambda'])
 def test_out_of_range_knobs_raise_on_both_paths(knob):
-    """The constructor and a per-call override are the two ways to set a knob; both must be checked.
-
-    Validating only the override would let ``gamma=1.1`` in at construction and silently produce
-    advantages that grow along the sweep instead of decaying.
-    """
+    """Both the constructor and a per-call override must validate the knobs."""
     with pytest.raises(ValueError, match=r'must be in \[0, 1\]'):
         GAEAdvantage(**{knob: 1.1})
     with pytest.raises(ValueError, match=r'must be in \[0, 1\]'):

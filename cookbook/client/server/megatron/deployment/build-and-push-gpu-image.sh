@@ -67,7 +67,9 @@ expected = {
     'sentence-transformers': '6.3.0',
 }
 for name in (*expected, 'mcore-bridge', 'ray', 'transformer-engine', 'twinkle-kit', 'ms-swift',
-             'twinkle-server', 'twinkle-client', 'peft', 'tilelang', 'apache-tvm-ffi'):
+             'twinkle-server', 'twinkle-client', 'peft', 'tilelang', 'apache-tvm-ffi',
+             'opentelemetry-api', 'opentelemetry-sdk', 'opentelemetry-exporter-otlp',
+             'opentelemetry-instrumentation-logging'):
     version = metadata.version(name)
     print(f'{name}=={version}', flush=True)
     if name in expected and version.split('+', 1)[0] != expected[name]:
@@ -83,15 +85,27 @@ for name, commit in (
     print(f'{name} revision {commit}', flush=True)
 from ray import serve  # noqa: F401
 from twinkle_server.launcher import launch_server  # noqa: F401
+from twinkle_server.telemetry import provider
 from twinkle_client import init_tinker_client  # noqa: F401
 from sentence_transformers import SentenceTransformer  # noqa: F401
 from swift.dev import template_contract  # noqa: F401
 from swift.dev.model.multi_lora_sentence_transformer_model import MultiLoraSentenceTransformerModel  # noqa: F401
 from transformers import Gemma4ForConditionalGeneration, Gemma4UnifiedForConditionalGeneration  # noqa: F401
+from opentelemetry.instrumentation.logging.handler import LoggingHandler
+if not provider._OTEL_AVAILABLE or provider.LoggingHandler is not LoggingHandler:
+    raise RuntimeError('Twinkle OTLP logging instrumentation failed to initialize.') from provider._OTEL_IMPORT_ERROR
 check = subprocess.run([sys.executable, '-m', 'pip', 'check'], check=False)
 if check.returncode:
     print(f'pip check exited with status {check.returncode}. Continuing to Qwen4 preflight.', flush=True)
 PYTHON
+
+sudo docker run --rm --platform linux/amd64 \
+    -e TWINKLE_MODEL_SNAPSHOT_ROOT=/model-snapshots \
+    -e TWINKLE_REDIS_URL=redis://127.0.0.1:6380/0 \
+    -e TWINKLE_OTLP_ENDPOINT=http://127.0.0.1:4317 \
+    -e TWINKLE_GATEWAY_API_KEY=build-smoke \
+    --entrypoint python "$candidate" -m twinkle_server check-config \
+    --config /twinkle/cookbook/client/server/megatron/server_config_h20_3x8.yaml
 
 sudo docker run --rm --init --platform linux/amd64 --mount "$mount_cache" -e MODELSCOPE_CACHE=/model-cache \
     --entrypoint timeout "$candidate" --kill-after=30s 5m python -u "$test_script" --sampler-config

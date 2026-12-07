@@ -1,4 +1,4 @@
-"""A single-worker micro-batcher for structurally compatible samplers."""
+# Copyright (c) ModelScope Contributors. All rights reserved.
 
 from collections import deque
 from concurrent.futures import Future

@@ -1,24 +1,11 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""The streaming driver: keeps episodes running and hands the trainer whole groups, batch by batch.
+"""Streaming driver: keeps episodes running and hands the trainer whole groups, batch by batch.
 
-One driver per run. It reads the dataloader, turns each row into ``num_generations`` episodes and
-steps them through the rollout; a finished episode is scored by every ORM, a closed PRM segment by
-every PRM, and a group whose members are all scored becomes ready. ``__next__`` hands out
-``batch_size`` rows of ready groups as ``(rows, facts)``: the rows are the rollout's own artefacts,
-handed out exactly as they travel (a reference under ray -- the driver never opens one; the
-identity fields were stamped on them at admission), and the light facts (row lengths, the named
-score columns aligned row for row, version spans) ride the SAME yield, so the consumer never
-calls back for them. The scores land on ``facts['scores']`` -- one row-shaped entry per trajectory
-(``rewards.orm`` / ``rewards.baseline``, optionally ``prm_segments``) -- and meet the rows again
-inside the advantage worker, which receives both.
-
-Admission runs a bounded window ahead of the batches already trained or skipped. Weight syncs and
-requests for the next batch can both advance the admission window. Only policy versions determine
-whether a group is older than ``max_staleness`` at delivery.
-
-All the waiting happens through completion callbacks: every step / score Future puts itself on one
-queue when it finishes, and the driver's thread only reads that queue, so its cost does not grow
-with the number of episodes in flight.
+One driver per run: rows become ``num_generations`` episodes, scored by ORMs/PRMs; ``__next__``
+yields ``(rows, facts)`` -- rows exactly as they travel (references under ray, never opened)
+plus light row-aligned facts and scores. Admission runs a bounded window ahead of trained
+batches; only policy versions determine staleness. All waiting goes through completion
+callbacks on one event queue.
 """
 from __future__ import annotations
 import copy
@@ -67,18 +54,8 @@ def _nonnegative_component_state_int(
 def _record_driver_probe(event: str, episode_id: str = '', **fields: Any) -> None:
     """Append one driver event per call when ``TWINKLE_DRIVER_PROBE`` names a directory.
 
-    The rollout-side dispatch probe shows an episode's opening step returning and then no
-    continuation ever being submitted. This records the other half of that hand-off: whether the
-    step future resolved, whether its completion reached the event queue, and whether the loop
-    that drains the queue is still turning. Without it the two possible causes -- a future that
-    never resolves and a queue that is never drained -- are indistinguishable from outside.
-
-    Beyond that hand-off the same stream is the driver's seam event log: admission rounds
-    (``admit``), queue completions (``event_dequeued`` / ``handle``), score submissions and
-    arrivals (``score_submitted``; ``handle`` kind=orm/prm), a group becoming ready
-    (``group_ready``) and a batch handed to the trainer (``batch_handed``) -- the within-step
-    ordering the slow-injection efficiency oracles assert on, with ``t`` stamps from the same
-    monotonic clock.
+    The driver's seam event log: admission rounds, queue completions, score submissions and
+    arrivals, group readiness and batch hand-off, with monotonic ``t`` stamps.
     """
     import os
     append_probe('TWINKLE_DRIVER_PROBE', f'driver.{os.getpid()}.jsonl',
@@ -90,11 +67,7 @@ def _is_episode_error(exc: BaseException) -> bool:
 
 
 def _role_of(traj: Any) -> str:
-    """A trajectory's role: the top-level field first, the legacy ``user_data`` spelling second.
-
-    The group verdict returns baseline rows to the driver before they are submitted; those rows
-    may carry either spelling, so both are read -- writing is top-level only.
-    """
+    """A trajectory's role: the top-level field first, the legacy ``user_data`` spelling second."""
     role = traj.get('role')
     if role is None:
         role = user_data_get(traj.get('user_data'), 'role')
@@ -103,12 +76,9 @@ def _role_of(traj: Any) -> str:
 
 def _sample_facts(samples: Sequence[RolloutStatus], scores: Sequence[Dict[str, Any]],
                    version_spans: Sequence[int]) -> Dict[str, Any]:
-    """The delivery facts of one batch, off the samples -- never the trajectories.
+    """The delivery facts of one batch, off the light sample records -- never the trajectories.
 
-    The rows are never opened for this (under ray they are references): the lengths /
-    truncation / turns / identity facts come off the light sample records, and the named score
-    columns arrive row-aligned in ``scores`` -- the one payload-adjacent lane, which the advantage
-    estimator and the reward metrics consume without materialising a trajectory.
+    Rows are never opened (references under ray); score columns arrive row-aligned in ``scores``.
     """
     prompt_lengths: List[int] = []
     response_lengths: List[int] = []
@@ -180,10 +150,8 @@ class _Episode:
     no_slot_retry_at: Optional[float] = None
     no_slot_deadline: Optional[float] = None
     no_slot_attempts: int = 0
-    #: Whether this episode currently contributes 1 to ``_inflight``. True from submission until it
-    #: finishes, is lost, or returns no-slot (the call returned, the member waits to retry). Lets
-    #: ``_drop_group`` decrement exactly the episodes still counted, so a no-slot member waiting retry
-    #: is not decremented a second time.
+    #: Whether this episode currently contributes 1 to ``_inflight``; lets ``_drop_group``
+    #: decrement exactly the episodes still counted (a no-slot waiter is not decremented twice).
     counted_inflight: bool = False
 
 
@@ -213,21 +181,17 @@ class StreamingDriver:
             them by position (``prm_0`` ...).
         prm_segment: ``prm_segment(sample, traj) -> bool``, whether the step just finished closes a
             PRM segment (default: every step; the last step always does). ``traj`` is the
-            trajectory as the driver holds it -- the in-process dict on local direct calls, the
-            stashed object reference under ray (the driver never materializes it itself; a
-            content-based segmentation resolves it at its own cost, e.g. one ``ray.get`` per
-            step).
+            trajectory as the driver holds it (a stashed reference under ray; content-based
+            segmentation resolves it at its own cost).
         on_step: ``on_step(sample, prm_scores) -> bool``, called with a closed segment's scores;
             ``False`` stops the episode (it is dropped like a failed one).
         on_sample: ``on_sample(sample) -> Optional[bool]``, called on every scored episode;
             ``False`` drops it.
         on_group: ``on_group(row, samples, attempt) -> list[traj]``, called on every complete group:
-            an empty list accepts it; trajectories to run are returned built from ``row``
-            (``user_data.sampling_params`` overrides the sampling, ``user_data.role='baseline'``
-            marks a baseline). Returning non-baseline trajectories replaces the group with them (the
-            new group is offered to ``on_group`` again); once replacing is no longer allowed, or when
-            only baselines are returned, the baselines run and their ORM rows are attached to the
-            group's samples (``RolloutStatus.baseline``) once they are scored.
+            an empty list accepts it; returned non-baseline trajectories replace the group (offered
+            to ``on_group`` again while replacing is allowed); baselines
+            (``user_data.role='baseline'``) run and their ORM rows attach to the group's samples
+            (``RolloutStatus.baseline``). ``user_data.sampling_params`` overrides the sampling.
         max_group_regenerations: how many times a group may be replaced (by ``on_group`` or to make
             up for missing members) before it is accepted as is, or dropped if incomplete.
         cluster_adapter: rebalances replicas after each version change (``adjust``), lends the
@@ -245,12 +209,14 @@ class StreamingDriver:
     ADJUST_STUCK_TIMEOUT = 300.0
     #: Bound concurrent stop calls while allowing other episodes to close during a slow stop.
     CLOSE_STOP_WORKERS = 8
-    #: No-slot retry backoff: exponential from NO_SLOT_BASE_DELAY, capped at NO_SLOT_MAX_DELAY, plus
-    #: uniform jitter in [0, NO_SLOT_JITTER] so many groups hitting a full pool at once do not retry in
-    #: lockstep (a sentinel storm). The wall-clock ceiling is the per-instance max_no_slot_wait.
+    #: No-slot retry backoff: exponential from BASE to MAX delay plus uniform jitter, so groups
+    #: hitting a full pool at once do not retry in lockstep.
     NO_SLOT_BASE_DELAY = 0.5
     NO_SLOT_MAX_DELAY = 15.0
     NO_SLOT_JITTER = 0.5
+    #: Seconds a delivery waits without filling up before the driver reports where the rows are
+    #: (a resume replays exactly batch_size rows; a short stream can leave a delivery short forever).
+    STALL_REPORT_INTERVAL = 300.0
 
     def __init__(self,
                  dataloader: Any,
@@ -307,9 +273,8 @@ class StreamingDriver:
         self.on_group = on_group
         self.max_group_regenerations = max_group_regenerations
         self.cluster_adapter = cluster_adapter
-        #: Wall-clock ceiling on how long one member may keep retrying a full session pool before its
-        #: group is loudly dropped. Scheduling delay is not quality regeneration: it never spends
-        #: max_group_regenerations or increments group_attempt, but it must still be bounded.
+        #: Wall-clock ceiling of environment silence before a no-slot member's group is dropped;
+        #: scheduling delay never spends max_group_regenerations or increments group_attempt.
         self.max_no_slot_wait = max_no_slot_wait
 
         self._lock = threading.Condition()
@@ -320,9 +285,8 @@ class StreamingDriver:
         self._pending: dict[Any, tuple[str, _Episode]] = {}
         self._events: 'queue.Queue[tuple[Any, ...]]' = queue.Queue()
         self._ready: deque = deque()
-        #: Groups of the delivery the trainer has not acknowledged yet (consumed_batches < handed).
-        #: A checkpoint taken mid-batch must still be able to replay them: the trainer restored only
-        #: part of that batch's optimizer steps, so dropping them here would silently skip the rest.
+        #: Groups of the delivery the trainer has not acknowledged; a mid-batch checkpoint must
+        #: still replay them or the rest of the batch's optimizer steps would be silently skipped.
         self._unacked: List[_Group] = []
         #: Rows of the replayed, unacknowledged delivery the trainer had already trained when the
         #: checkpoint was taken; the next delivery hands out the rest only.
@@ -343,6 +307,9 @@ class StreamingDriver:
         #: Member rows admitted and not dropped (baselines excluded): what the version bound caps.
         self._live = 0
         self._inflight = 0
+        #: When the environment last took a step of this driver; a no-slot member is dropped only
+        #: once nothing has been served for max_no_slot_wait.
+        self._env_served_at: Optional[float] = None
         self._handed = 0
         self._consumed_batches = 0
         self._version = 0
@@ -392,9 +359,8 @@ class StreamingDriver:
     def _next_batch(self) -> Optional[tuple]:
         """Wait for ``batch_size`` rows of complete, fresh groups; ``None`` once nothing more will come.
 
-        A delivery is ``(rows, facts)``: the rows exactly as they travel (a reference under ray,
-        a dict in-process -- never opened here), and the light per-batch facts (row lengths, the
-        row-aligned score column, version spans) built in the same locked section.
+        A delivery is ``(rows, facts)``: rows exactly as they travel (never opened here) plus
+        light per-batch facts built in the same locked section.
         """
         self._start()
         started = time.monotonic()
@@ -418,12 +384,8 @@ class StreamingDriver:
         lending = None
         if self.cluster_adapter is not None and short:
             lending = threading.Thread(target=self._lend, args=(waited,), name='twinkle-cluster-lend', daemon=True)
-        #: mirrors ``lending`` from its start until the reclaim below completes -- an ``adjust``
-        #: queued behind that cycle is not stuck, so the watchdog stays quiet while it runs.
-        #: Published under the lock BEFORE the thread starts (and cleared under it after the
-        #: reclaim) so ``close`` can never read a settled driver while a delivery is mid-cycle:
-        #: it drains this mirror before returning, and the component lifecycle release kills the
-        #: actor right after close -- a kill mid-reclaim would strand the trainer merged/offloaded.
+        #: Mirrors ``lending`` until the reclaim completes; published under the lock before the
+        #: thread starts so ``close`` drains the cycle before the lifecycle release kills the actor.
         with self._lock:
             self._lending = lending
         if lending is not None:
@@ -452,23 +414,16 @@ class StreamingDriver:
                     with self._lock:
                         self._lending = None
                         self._lock.notify_all()
-        # ONE locked section: collect the batch and build its light facts. The rows are handed
-        # out exactly as they travel (a reference under ray, a dict in-process) -- the driver
-        # never opens one; the score columns ride the facts instead, aligned row for row, and
-        # the identity fields were stamped on the rows at admission. An episode delivered as
-        # several rows (collected segments) contributes each of them: its episode-level sample
-        # and score entry repeat per row, aligned. Nothing here scales with
-        # the tokens, so the event thread is never held up; collecting and counting move
-        # together, so the batch is never half-published.
+        # ONE locked section: collect the batch and build its facts; rows are never opened and
+        # nothing scales with tokens, so collecting and counting move together.
         with self._lock:
             # A policy sync during reclaim can invalidate the batch we waited for.
             # Wait for its replacement before consuming a training step.
             if not self._wait_for_batch():
                 return None
             if self.checkpoint_manager is not None:
-                # Same-window backstop the old whole-group min(version) drop provided: after _drop_stale
-                # every ready member is within max_staleness of the current version, so a group's own
-                # span cannot exceed it. A violation means a member slipped through staleness handling.
+                # Backstop: after _drop_stale every ready member is within max_staleness, so a
+                # group's own span cannot exceed it; a violation means a member slipped through.
                 for members in self._ready:
                     versions = [episode.version for episode in members]
                     if versions and max(versions) - min(versions) > self.max_staleness:
@@ -511,25 +466,34 @@ class StreamingDriver:
             self._ready_rows -= len(trajs)
             self._handed += 1
             self._unacked = list(unacked.values())
+            replay_trained_offset = 0
             if self._replay_skip_rows:
-                # A checkpoint inside this delivery: the rows it had trained are not handed out
-                # again. Every column of the delivery is cut by the same offset so the facts stay
-                # row-aligned.
+                # A checkpoint inside this delivery: trained rows are not handed out again; every
+                # column is cut by the same offset so the facts stay row-aligned.
                 skip, self._replay_skip_rows = self._replay_skip_rows, 0
                 if skip >= len(trajs):
                     raise RuntimeError(
                         f'StreamingDriver replay_skip_rows={skip} exceeds the {len(trajs)} rows of the '
                         'replayed delivery; the checkpoint does not match this driver.')
-                trajs, samples, scores = trajs[skip:], samples[skip:], scores[skip:]
-                version_spans = version_spans[skip:]
+                # Cut at the whole-group boundary at or below the trained row count: advantage and
+                # DP lanes need complete groups; the trainer skips trained rows via replay_trained_offset.
+                group_skip = (skip // self.num_generations) * self.num_generations
+                replay_trained_offset = skip - group_skip
+                trajs, samples, scores = trajs[group_skip:], samples[group_skip:], scores[group_skip:]
+                version_spans = version_spans[group_skip:]
             self._lock.notify_all()
         self._returned_at = time.monotonic()
         self._wait_time = self._returned_at - started
         _record_driver_probe('batch_handed', rows=len(trajs), handed=self._handed, waited=self._wait_time)
-        return trajs, _sample_facts(samples, scores, version_spans)
+        facts = _sample_facts(samples, scores, version_spans)
+        if replay_trained_offset:
+            facts['replay_trained_offset'] = replay_trained_offset
+        return trajs, facts
 
     def _wait_for_batch(self) -> bool:
         """Wait under the condition lock, rechecking staleness before delivery."""
+        wait_started = time.monotonic()
+        last_report = wait_started
         while not self._closed:
             if self._error is not None:
                 raise self._error
@@ -539,20 +503,23 @@ class StreamingDriver:
             if self._ready_rows >= self.batch_size:
                 return True
             if self._exhausted and self._inflight == 0 and not self._groups:
+                logger.warning(f'stream ended with {self._ready_rows} ready rows, below the batch size '
+                               f'{self.batch_size}; they are not delivered. {self._progress_snapshot(slots=True)}')
                 return False
             self._lock.wait(0.5)
+            now = time.monotonic()
+            if now - last_report >= self.STALL_REPORT_INTERVAL:
+                last_report = now
+                logger.warning(f'delivery has waited {now - wait_started:.0f}s for its batch: '
+                               f'{self._progress_snapshot(slots=True)}')
         return False
 
     def _score_update(self, episode: _Episode) -> Dict[str, Any]:
         """One row's light score entry, off the private bookkeeping -- never written onto the row.
 
-        The entry mirrors the row's column contract (``rewards.orm`` / ``rewards.baseline`` map
-        scorer name -> float-or-None; ``prm_segments`` carries each segment's end turn and every
-        scorer's raw segment scores) but rides the delivery facts instead of the trajectory: the
-        driver holds the row as a reference under ray and never opens it, so the scores meet the
-        row again inside the advantage worker, which receives both. A missing judge verdict stays
-        ``None`` (never a silent 0), an unparseable one keeps its nan. The rollout's own
-        ``rewards.env`` stays on the row, where its producer wrote it.
+        Mirrors the row's column contract (``rewards.orm`` / ``rewards.baseline``, ``prm_segments``)
+        but rides the delivery facts; scores meet the row again inside the advantage worker.
+        A missing verdict stays ``None`` (never a silent 0), an unparseable one keeps its nan.
         """
         sample = episode.sample
         rewards: Dict[str, Any] = {
@@ -579,12 +546,8 @@ class StreamingDriver:
     def _drop_stale(self) -> None:
         """Retire over-age members of ready groups, per member (under the lock).
 
-        Without a checkpoint manager the policy never changes, so nothing is stale: the version then
-        only paces admission. A member more than ``max_staleness`` versions behind is lost back into its
-        group's ``missing`` and the group returns to ``_groups`` for ``_settle`` to regenerate exactly
-        those slots -- the fresh members are kept, not buried with the stale ones. ``_accept`` asserts the
-        group's version span stays within ``max_staleness``, the same-window backstop the old whole-group
-        ``min(version)`` drop used to provide.
+        Without a checkpoint manager nothing is stale. An over-age member is lost back into its
+        group's ``missing`` for ``_settle`` to regenerate exactly those slots; fresh members are kept.
         """
         if self.checkpoint_manager is None:
             return
@@ -608,38 +571,45 @@ class StreamingDriver:
             self._stale_groups.append(group)
         self._ready = kept
 
+    def _progress_snapshot(self, slots: bool = False) -> Dict[str, Any]:
+        """Where the rows of the pending delivery are (under the lock).
+
+        ``slots`` is O(open groups), so only stall reports ask for it; ``stats()`` stays O(1).
+        """
+        snapshot = dict(
+            self._counters, version=self._version, handed=self._handed, inflight=self._inflight, live=self._live,
+            open_groups=len(self._groups), ready_rows=self._ready_rows,
+            served_ago=(None if self._env_served_at is None else round(time.monotonic() - self._env_served_at, 1)),
+            train_idle_ratio=self._idle_ratio)
+        if slots:
+            snapshot['waiting_slot'] = sum(1 for group in self._groups.values()
+                                           for episode in group.members + group.baselines
+                                           if episode.no_slot_retry_at is not None)
+        return snapshot
+
     @remote_function(execute='first', collect='first', lazy_collect=False)
     def stats(self) -> Dict[str, Any]:
         """Counters of the run so far (small; for logging)."""
         with self._lock:
-            return dict(self._counters, version=self._version, handed=self._handed, inflight=self._inflight,
-                        live=self._live, ready_rows=self._ready_rows, train_idle_ratio=self._idle_ratio)
+            return self._progress_snapshot()
 
     @remote_function(execute='first', collect='first', lazy_collect=False)
     def state_dict(self, trained_rows: int = 0) -> Dict[str, Any]:
         """Return the driver state persisted in the model's ``component_states``.
 
-        Only original query rows are persisted. Rollout trajectories, environment state and tool
-        results deliberately stay outside this state: after a crash every saved query is replayed
-        from its opening turn. This keeps the checkpoint independent of environment implementations
-        and avoids a second event journal beside the model checkpoint. A plain dict, tensors
-        included: the checkpoint write moves them into ``component_states.safetensors``.
-
-        ``trained_rows`` is how many rows of the delivery the trainer is currently working through
-        it had already trained; the resume replays that delivery's queries and hands out the rest.
-        Only a count of ``batch_size`` or more (the delivery trained in full) drops its queries.
+        Only original query rows are persisted; after a crash every saved query replays from its
+        opening turn. ``trained_rows`` counts already-trained rows of the current delivery; only
+        a count of ``batch_size`` or more (the delivery trained in full) drops its queries.
         """
         with self._lock:
             groups = self._snapshot_groups()
             loader_state = self._loader_state()
-            # Nothing to replay without an unacknowledged delivery, whatever row count the caller
-            # reports: outside a delivery it is the trainer's step offset, not rows of a delivery
-            # held here, and must neither reduce the count nor skip rows of the next delivery.
+            # Without an unacknowledged delivery the caller's count is a step offset, not rows
+            # held here; it must neither reduce the count nor skip rows of the next delivery.
             unacked = bool(self._unacked)
             trained = int(trained_rows) if unacked else 0
-            # `handed` is what the restored driver will count: the replayed delivery is handed out
-            # again, so it is not part of the count; a batch-tail checkpoint keeps it. A caller that
-            # reports no count (`trained_rows=0`) gets the whole delivery replayed.
+            # `handed` is what the restored driver counts: a replayed delivery is handed out
+            # again, so it is excluded; a batch-tail checkpoint keeps it.
             replayed = unacked and trained < self.batch_size
             state = {
                 'format': 'twinkle.streaming-driver.v1',
@@ -650,10 +620,8 @@ class StreamingDriver:
                 'consumed_batches': self._consumed_batches,
                 'live': self._live,
                 'active_live': self._live_for_groups(groups),
-                # The delivery the trainer has not acknowledged yet is in `queries`, so a resume can
-                # replay it. A mid-delivery checkpoint replays it from the first untrained row; a
-                # batch-tail checkpoint drops its queries, which `unacked_keys` / `unacked_live`
-                # identify together with the share of `active_live` they account for.
+                # The unacknowledged delivery is in `queries` for replay; a mid-delivery checkpoint
+                # replays from the first untrained row, a batch-tail checkpoint drops its queries.
                 'replay_skip_rows': trained,
                 'unacked_keys': [group.key for group in self._unacked],
                 'unacked_live': self._live_for_groups(self._unacked),
@@ -699,12 +667,9 @@ class StreamingDriver:
     def load_state_dict(self, state: Optional[Dict[str, Any]]) -> None:
         """Restore queries previously returned by :meth:`state_dict`.
 
-        The caller must load the model checkpoint first. Restored groups are submitted as fresh
-        attempts from their original rows, so this method does not depend on resumable Env or
-        MultiTurnRollout internals. The snapshot also carries the last delivery the trainer had not
-        acknowledged, with the rows of it the trainer had already trained: the replayed delivery is
-        handed out from the first row the checkpoint did not cover. A checkpoint at a batch tail
-        skips the whole delivery and the trainer never sees it twice.
+        Load the model checkpoint first. Restored groups are submitted as fresh attempts from
+        their original rows; the replayed unacknowledged delivery is handed out from the first
+        row the checkpoint did not cover (a batch-tail checkpoint skips it entirely).
         """
         if state is None:
             return
@@ -787,9 +752,8 @@ class StreamingDriver:
                 self._loader_resumed = True
             else:
                 if isinstance(self.dataloader, Sequence):
-                    # A list has no cursor, but its read order is stable: skip every row the old
-                    # iterator already consumed. An arbitrary iterable can reorder on replay, so
-                    # refusing is safer than resuming at the wrong rows.
+                    # A list has no cursor but a stable read order: skip the consumed rows. An
+                    # arbitrary iterable can reorder on replay, so refusing is safer.
                     self._skip_prompts = self._prompt_seq + len(self._pending_rows)
                 else:
                     raise ValueError(
@@ -841,12 +805,8 @@ class StreamingDriver:
             self._lock.notify_all()
         if self._thread is not None:
             self._thread.join()
-        # A delivery in flight may be mid-lend: its finally joins the lend thread and reclaims the
-        # trainer (reload + unmerge). The caller's lifecycle release kills this actor as soon as
-        # close returns, so returning before that cycle settles would truncate the reclaim and
-        # leave the trainer merged and CPU-offloaded (the next forward dies on the device mix).
-        # Drain the in-flight cycle before declaring cleanup settled; the outer close(timeout)
-        # still bounds the wait and reports what it was waiting on.
+        # Drain any in-flight lend/reclaim before declaring cleanup settled: the lifecycle release
+        # kills this actor right after close, and a truncated reclaim leaves the trainer offloaded.
         self._close_waiting_on = 'in-flight lend/reclaim'
         with self._lock:
             while self._lending is not None:
@@ -1016,11 +976,8 @@ class StreamingDriver:
     def _maybe_adjust(self) -> None:
         """Hand ``adjust`` to a thread of its own; skipped while the previous one still runs.
 
-        One still running past ``ADJUST_STUCK_TIMEOUT`` is only reported, not replaced: it holds
-        the adapter's lock (hung, or warming a large set of weights), so a new call would just
-        queue behind it; if it ever returns, the ``finally`` below re-arms the next version
-        change. A lend->reclaim cycle in flight holds the same lock legitimately -- an ``adjust``
-        queued behind one is not reported.
+        A call running past ``ADJUST_STUCK_TIMEOUT`` is only reported (it holds the adapter's
+        lock); one queued behind an in-flight lend->reclaim cycle is not reported.
         """
         if self.cluster_adapter is None:
             return
@@ -1123,9 +1080,8 @@ class StreamingDriver:
             self._counters['admitted'] += len(members)
         group.baselines = []
         for index, traj in enumerate(members):
-            # Positional sample identity within the group: the rollout derives a per-request seed
-            # from (group_key, sample_index) so a group's num_generations samples differ. A constant
-            # seed would collapse them to one identical trajectory and zero the group's advantage.
+            # Positional sample identity: the rollout derives a per-request seed from (group_key,
+            # sample_index); a constant seed would collapse the group's samples and zero its advantage.
             traj['sample_index'] = index
             group.members.append(self._submit(group, traj, ''))
         for traj in baselines:
@@ -1196,10 +1152,12 @@ class StreamingDriver:
                     rows, sample = future.result()
                     if sample.no_slot:
                         # Short-circuit BEFORE _on_step: a no-slot return must not write traj/sample/done,
-                        # must not score a PRM segment (a bogus end_turn would break _process_row), and
-                        # must not advance the turn. It is a scheduling delay, handled by retry.
+                        # score a PRM segment or advance the turn; it is a scheduling delay, handled by retry.
                         self._no_slot(episode)
                     else:
+                        # The environment took this step, so a member still waiting for a slot is
+                        # queued behind the load above, not starved (see _retry_no_slot_due).
+                        self._env_served_at = time.monotonic()
                         self._on_step(episode, rows, sample)
             elif kind == 'orm':
                 episode.orm[index] = future.result()[0]
@@ -1294,11 +1252,8 @@ class StreamingDriver:
     def _no_slot(self, episode: _Episode) -> None:
         """A step found no free session permit (under the lock): retry this member later, not a failure.
 
-        Only ``_inflight`` moves -- the call returned, so the episode is no longer counted; ``missing``
-        and ``_live`` stay put because the member still owns its slot and will produce a sample, and
-        ``group_attempt`` is untouched because a scheduling delay is not a quality regeneration. The
-        episode stays neither finished nor lost, so ``_settle``'s all-done gate keeps the group waiting
-        (siblings keep running, finished samples are kept) until the retry succeeds or the deadline drops it.
+        Only ``_inflight`` moves; ``missing``/``_live``/``group_attempt`` stay put, so the group
+        keeps waiting until the retry succeeds or the deadline drops it.
         """
         self._inflight -= 1
         episode.counted_inflight = False
@@ -1313,10 +1268,8 @@ class StreamingDriver:
     def _retry_no_slot_due(self) -> None:
         """Resubmit members whose no-slot backoff has elapsed (under the lock, called from ``_run``).
 
-        Each retry replaces only its own member/baseline slot with a fresh episode submitted from the
-        same trajectory at the same group attempt -- never the ``_settle`` loop that redoes ALL lost
-        members. The carried attempt count and deadline keep the exponential backoff and the wall-clock
-        ceiling monotonic across retries.
+        Each retry replaces only its own slot at the same group attempt; the carried attempt
+        count and deadline keep the backoff and ceiling monotonic.
         """
         now = time.monotonic()
         for group in list(self._groups.values()):
@@ -1326,11 +1279,16 @@ class StreamingDriver:
                 for index, episode in enumerate(slots):
                     if episode.no_slot_retry_at is None or episode.no_slot_retry_at > now:
                         continue
-                    if episode.no_slot_deadline is not None and now > episode.no_slot_deadline:
+                    # Drop only when the member waited its ceiling AND the environment served nothing
+                    # of this driver's for as long; a busy pool keeps the member queued.
+                    if (episode.no_slot_deadline is not None and now > episode.no_slot_deadline
+                            and (self._env_served_at is None
+                                 or now - self._env_served_at > self.max_no_slot_wait)):
                         self._counters['no_slot_dropped'] += 1
-                        logger.warning(f'group {group.key} dropped: member {episode.episode_id} could not get '
-                                       f'a session slot within {self.max_no_slot_wait:.0f}s '
-                                       f'({episode.no_slot_attempts} no-slot retries)')
+                        logger.warning(f'group {group.key} dropped: member {episode.episode_id} got no session '
+                                       f'slot in {self.max_no_slot_wait:.0f}s while the environment served '
+                                       f'nothing of this driver for as long ({episode.no_slot_attempts} '
+                                       f'no-slot retries)')
                         self._drop_group(group)
                         break
                     episode.no_slot_retry_at = None
@@ -1344,10 +1302,8 @@ class StreamingDriver:
     def _maybe_finish(self, episode: _Episode) -> None:
         if not episode.done or episode.finished or episode.lost or episode.orm_pending or episode.prm_pending:
             return
-        # The trajectory itself stays exactly as it travels (a reference under ray, the rollout's
-        # stash channel): it is only ever passed on to remote calls (the forwards, the advantage,
-        # the filter) and handed out at delivery -- the driver never opens it. The scores and the
-        # identity the recipe reads live on the sample and the delivery facts instead.
+        # The trajectory stays exactly as it travels (a reference under ray); the driver never
+        # opens it -- scores and identity live on the sample and the delivery facts.
         sample = episode.sample
         sample.prompt_id = episode.group.key
         sample.group_key = episode.group.key
@@ -1428,6 +1384,8 @@ class StreamingDriver:
         if self._groups.pop(group.key, None) is None:
             return
         self._counters['dropped_group'] += 1
+        # Not logged per group: a run that drops many groups would flood the log with identical
+        # lines. ``dropped_group`` rides every snapshot instead (stats() and the stall reports).
         for episode in group.members + group.baselines:
             if episode.lost:
                 continue

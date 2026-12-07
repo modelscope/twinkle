@@ -1,18 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""F16(c) / T12-1: the CP (zigzag ring) path's max-logit collection, on real NCCL ranks.
-
-U4_report.md T12-1 (其余) asks for ``test_cp_paths_record_max_logits`` (accel 2). The transformers
-SP/CP strategy routes CP attention (``rp_world_size > 1``) through
-``zigzag_ring_flash_attn_varlen_func`` (strategy/sequence_parallel/__init__.py:287), whose FA2
-backend resolves ``_flash_attn_varlen_forward`` (zigzag_ring_attn.py:154-156) -- an entry NOT in
-``MaxLogitsTracker._FLASH_ENTRIES``. Measured consequence on the installed FA2 build:
-
-  * the CP forward records a bound (``_flash_attn_varlen_forward`` is a tracked entry);
-  * with a measurement in hand, ``MuonClip.step`` does not raise the no-measurement warning.
-
-The FA3 CP backend would hit the wrapped ``_flash_attn_forward`` (keyword scale), but FA3 is not
-installed here (find_spec None) -> that variant is BLOCKED, not measured.
-"""
+"""The CP zigzag path's FA2 entry ``_flash_attn_varlen_forward`` must be a tracked
+MaxLogitsTracker entry, so MuonClip sees a measurement on real NCCL ranks."""
 import logging
 
 import pytest
@@ -53,10 +41,8 @@ def _cp_forward(rank, world_size, init_file, record):
         bound = MaxLogitsTracker.consume()
         record['bound'] = None if bound is None else float(bound)
         if record.get('check_warning'):
-            # ``consume()`` above DRAINS the tracker, and ``MuonClip.step`` consumes it again.
-            # Stepping here would see no measurement and warn for a reason the contract does not
-            # cover. Run the CP forward once more so the step is judged on a freshly recorded
-            # bound -- which is exactly the path this test claims to exercise.
+            # consume() above drained the tracker; re-run the CP forward so MuonClip.step is
+            # judged on a freshly recorded bound.
             zigzag_ring_flash_attn_varlen_func(
                 q, k, v, cu_seqlens=cu, max_seqlen=32, softmax_scale=0.5, causal=True,
                 group=dist.group.WORLD, backend='flash_attention_2')
@@ -109,9 +95,8 @@ def _cp_worker_record(rank, world_size, init_file, record):
 @requires_nccl
 @pytest.mark.accel(2)
 def test_muon_clip_does_not_warn_once_the_cp_path_records(tmp_path):
-    """The other half of the contract: the no-measurement warning belongs to an unrecorded path
-    only. Reverse: drop ``_flash_attn_varlen_forward`` from ``_FLASH_ENTRIES`` -> the warning
-    returns and this fails."""
+    """The no-measurement warning belongs to an unrecorded path only; the CP path records,
+    so MuonClip must not warn."""
     if torch.cuda.device_count() < 2:
         pytest.skip('requires 2 CUDA devices')
     world_size = 2

@@ -1,16 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""
-Processor management application.
-
-Provides a Ray Serve deployment for managing distributed processors
-(datasets, dataloaders, preprocessors, rewards, templates, weight loaders, etc.).
-
-Follows the same structural pattern as model/app.py:
-- ProcessorManagement is a top-level class inheriting ProcessorManagerMixin
-- Routes are registered in build_processor_app() via _register_processor_routes()
-- serve.ingress(app)(ProcessorManagement) applied before deployment
-- One Serve replica owns the processor registry
-"""
 from __future__ import annotations
 
 import asyncio
@@ -30,15 +18,11 @@ logger = get_logger()
 
 
 class ProcessorManagement(LazyCleanupMixin, ProcessorManagerMixin):
-    """Processor management service.
+    """Processor management service: lifecycle and invocation of distributed processor
+    objects (datasets, dataloaders, rewards, templates, etc.).
 
-    Manages lifecycle and invocation of distributed processor objects
-    (datasets, dataloaders, rewards, templates, etc.).
-
-    Lifecycle is handled by ProcessorManagerMixin:
-    - Processors are registered with a session ID on creation.
-    - A background task expires processors whose session has timed out.
-    - Per-user processor limit is enforced at registration.
+    Via ProcessorManagerMixin: processors are session-scoped, expired by a background
+    task when the session times out, with a per-user limit enforced at registration.
     """
 
     def __init__(self,
@@ -96,11 +80,8 @@ def build_processor_app(ncpu_proc_per_node: int,
                         nproc_per_node: int = 1,
                         processor_config: dict[str, Any] | None = None,
                         **kwargs):
-    """Build the processor management application.
-
-    Follows the same pattern as build_model_app(): FastAPI app and routes are
-    built here BEFORE serve.ingress so that the frozen app contains the full
-    route table visible to ProxyActor.
+    """Build the processor management application; routes are built before serve.ingress
+    so the frozen app contains the full route table visible to ProxyActor.
 
     Args:
         ncpu_proc_per_node: Number of CPU processes per node.
@@ -123,9 +104,7 @@ def build_processor_app(ncpu_proc_per_node: int,
     if deploy_options.get('autoscaling_config') is None:
         deploy_options = {**deploy_options, 'num_replicas': 1}
 
-    # Build the FastAPI app + middleware stack + routes via the shared scaffold,
-    # then bind the Ray Serve deployment. No per-builder copy of the lifespan /
-    # middleware construction remains here.
+    # Build the app via the shared scaffold, then bind the Ray Serve deployment.
     def register_routes(app: FastAPI, get_self: Any) -> None:
         _register_processor_routes(app, get_self)
 

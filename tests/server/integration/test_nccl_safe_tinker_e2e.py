@@ -1,18 +1,7 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Real E2E test for loud-failure semantics via the Tinker client path.
+"""Requires a GPU Ray cluster and a server with queue_config.execution_timeout=30.
 
-Exercises ``/tinker/forward_backward`` through the upstream Tinker SDK. The
-invariant under test (post silent-degradation removal): a request whose loss
-computation fails does NOT come back as a silent zero-loss success -- it enters a
-failed terminal state -- and a subsequent valid request on the same deployment
-still succeeds.
-
-Prerequisites:
-    1. Ray cluster running with GPUs (2 for model DP/TP)
-    2. Twinkle server started with queue_config.execution_timeout=30
-
-Usage (pytest, requires TWINKLE_TEST_GPU_E2E=1):
-    TWINKLE_TEST_GPU_E2E=1 pytest tests/server/integration/test_nccl_safe_tinker_e2e.py -v
+Set TWINKLE_TEST_GPU_E2E=1; backend via TWINKLE_TEST_BACKEND.
 """
 from __future__ import annotations
 
@@ -31,10 +20,8 @@ BASE_MODEL = 'Qwen/Qwen3.5-4B'
 SERVER_URL = os.environ.get('TWINKLE_SERVER_URL', 'http://localhost:9000')
 EXECUTION_TIMEOUT = float(os.environ.get('TWINKLE_TEST_EXECUTION_TIMEOUT', '30'))
 TIMEOUT = EXECUTION_TIMEOUT + 15
-# The `global_rank=` attribution is added by `nccl_safe_megatron`, which decorates
-# only the Megatron backend; the transformers backend carries no such annotation.
-# Gate the rank-attribution assertion on the backend so this file is safe under
-# TWINKLE_TEST_BACKEND=transformers.
+# global_rank= attribution exists only on the Megatron backend (nccl_safe_megatron);
+# gate the rank assertion on BACKEND so transformers runs are safe.
 BACKEND = os.environ.get('TWINKLE_TEST_BACKEND', 'megatron')
 
 
@@ -86,13 +73,7 @@ def _assert_recovery_terminal(tc) -> None:
 
 
 def test_failure_is_terminal_then_valid_request_succeeds():
-    """A malformed request fails loudly (terminal), a subsequent valid one succeeds.
-
-    Replaces the former assertion "failure degraded to zero loss and training
-    continued". If the recovery request does not reach a terminal success, that is
-    recorded as evidence that actor recovery and admission gate are
-    necessary, not optional.
-    """
+    """A malformed request fails loudly (terminal), a subsequent valid one succeeds."""
     from tinker import types
     from tinker._exceptions import RequestFailedError
     tc = _init_client()
@@ -105,9 +86,8 @@ def test_failure_is_terminal_then_valid_request_succeeds():
     assert caught.value.category is types.RequestErrorCategory.Server
     assert time.time() - start < TIMEOUT, 'malformed request must fail fast, not hang (NCCL)'
 
-    # Megatron must recover successfully. Tinker's Transformers path executes
-    # forward/loss/backward separately; after a mid-iteration failure, the test only
-    # guarantees that the next request reaches a terminal state.
+    # Megatron must recover successfully; the Transformers path runs forward/loss/backward
+    # separately, so only a terminal state is guaranteed after a mid-iteration failure.
     _assert_recovery_terminal(tc)
 
 
@@ -122,8 +102,8 @@ def test_partial_rank_failure_is_terminal_then_recovers():
     with pytest.raises(RequestFailedError) as caught:
         tc.forward_backward(batch, 'importance_sampling').result(timeout=TIMEOUT)
     assert caught.value.category is types.RequestErrorCategory.Server
-    # Megatron attributes the failure to a global rank via nccl_safe_megatron; the
-    # transformers backend has no such annotation ( removed its old decorator).
+    # Megatron attributes the failure to a global rank via nccl_safe_megatron;
+    # the transformers backend has no such annotation.
     if BACKEND == 'megatron':
         assert 'global_rank=' in str(caught.value)
     assert time.time() - start < TIMEOUT

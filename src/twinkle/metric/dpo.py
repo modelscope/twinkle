@@ -1,5 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""DPO-specific metrics for preference optimization training."""
+
 from typing import List, Union
 
 from twinkle.data_format import InputFeature, ModelOutput
@@ -60,8 +60,10 @@ class DPOMetric(Metric):
         if logps is None or len(logps) == 0:
             return
 
+        # Micro-batches are padded to their own width; pad labels with ignore_index so the padded
+        # tail stays out of the loss mask (any other pad value breaks the ref_logps alignment check).
         if isinstance(logps, list) and logps:
-            logps = pad_and_stack_tensors(logps)
+            logps = pad_and_stack_tensors(logps, pad_value=0.0)
 
         # Get labels from inputs
         if isinstance(inputs, list):
@@ -69,7 +71,7 @@ class DPOMetric(Metric):
             if len(labels) == 1:
                 labels = labels[0]
             else:
-                labels = pad_and_stack_tensors(labels)
+                labels = pad_and_stack_tensors(labels, pad_value=self.ignore_index)
             inputs = {'labels': labels}
 
         labels = torch.as_tensor(inputs['labels'])
@@ -100,10 +102,8 @@ class DPOMetric(Metric):
         self.total_chosen_logps += chosen_logps.sum().item()
         self.total_rejected_logps += rejected_logps.sum().item()
 
-        # Compute rewards when reference logps are available. Two shapes are accepted: twinkle's own
-        # callers pass a ``ref_outputs`` dict; a caller that already holds the reference per-token logps
-        # (e.g. dev's preference loop, which forwards ``ref_logps`` straight through the model forward)
-        # passes them directly. ``ref_logps`` wins when both are present.
+        # Rewards accept either a ``ref_outputs`` dict or direct per-token ``ref_logps``;
+        # ``ref_logps`` wins when both are present.
         ref_logps = kwargs.get('ref_logps')
         if ref_logps is None:
             ref_outputs = kwargs.get('ref_outputs')

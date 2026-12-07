@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Initialization failures and backoff during automatic controller restarts."""
 import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock

@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Codex CLI, invoked as ``codex exec``."""
 import json
 import shlex
 from typing import List, Optional
@@ -18,16 +17,13 @@ def _config(key: str, value) -> str:
 class CodexAgent(CliAgent):
     """Run ``codex exec`` against the training policy over the Responses protocol.
 
-    The policy is declared as a custom model provider (``model_providers.twinkle``)
-    whose ``base_url`` is the endpoint and whose key is read from
-    ``TWINKLE_API_KEY``, so neither a user config nor ``OPENAI_*`` in the image can
-    point the episode at another model. Sandboxing and approvals are off: the env
-    session is the sandbox, and nobody is there to approve.
+    The policy is declared as a custom provider keyed by ``TWINKLE_API_KEY`` so
+    user config or ``OPENAI_*`` cannot redirect the episode; sandboxing and
+    approvals are off (the env session is the sandbox).
 
     Args:
         model: the model name sent in each request; the endpoint ignores it.
-        install: a shell command run before the agent, joined with ``&&`` (e.g.
-            ``npm i -g @openai/codex``) -- for an image that does not carry it.
+        install: a shell command run before the agent, joined with ``&&``.
         extra_args: appended to ``codex exec`` verbatim, before the task.
         timeout: seconds before the agent is killed.
     """

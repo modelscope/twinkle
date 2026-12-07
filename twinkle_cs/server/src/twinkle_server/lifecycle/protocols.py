@@ -1,19 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Static declarations of what a deployment class must provide.
-
-Not a new layer and not a base class: these are ``typing.Protocol`` declarations that
-turn the implicit host contract of ``run_submit`` / ``input_metrics`` / the queue mixins
-into something a type checker can check. Today those requirements are satisfied by duck
-typing and ``getattr`` fallbacks, so a missing attribute surfaces at run time -- sometimes
-inside a coroutine sitting in the compute queue.
-
-Deliberately two layers, matching the two real shapes: every queued deployment
-(Gateway/Model/Sampler/Processor) satisfies ``QueuedDeployment``; only ``ModelManagement``
-satisfies ``DataParallelDeployment`` (it is the one with ``data_world_size``).
-``DataPlaneManagement`` satisfies neither -- it has no ``state`` and opts out of the
-cleanup middleware via ``attach_cleanup_middleware=False``; the gate below is what makes
-that fact visible statically instead of only via that boolean.
-"""
+"""Host-contract protocols: queued deployments satisfy ``QueuedDeployment``, only ``ModelManagement`` is data-parallel, and ``DataPlaneManagement`` satisfies neither."""
 from __future__ import annotations
 
 from fastapi import Request

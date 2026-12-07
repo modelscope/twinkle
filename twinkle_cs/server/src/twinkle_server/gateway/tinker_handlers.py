@@ -1,10 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""
-Tinker-compatible gateway handlers.
-
-All endpoints are prefixed /* and registered via _register_gateway_tinker_routes(app, self_fn).
-self_fn is injected via FastAPI Depends to obtain the GatewayServer instance at request time.
-"""
 from __future__ import annotations
 import asyncio
 import logging
@@ -45,12 +39,8 @@ def _tinker_training_run(run) -> types.TrainingRun:
 
 
 def _register_gateway_tinker_routes(app: FastAPI, self_fn: Callable[[], GatewayServer]) -> None:
-    """Register all /* Tinker routes on the given FastAPI app.
-
-    self_fn is a zero-argument callable that returns the current GatewayServer
-    replica instance (e.g. ``lambda: serve.get_replica_context().servable_object``).
-    It is wired in via ``Depends`` so it is resolved lazily at request time.
-    """
+    """Register the Tinker routes; ``self_fn`` lazily yields the current
+    GatewayServer replica instance via ``Depends`` at request time."""
 
     @app.get('/healthz')
     async def healthz(request: Request) -> types.HealthResponse:
@@ -205,6 +195,7 @@ def _register_gateway_tinker_routes(app: FastAPI, self_fn: Callable[[], GatewayS
                 HubOperation.push_to_hub(repo_id=hub_model_id, folder_path=folder, token=token, private=True)
 
         await asyncio.to_thread(publish)
+        checkpoint_manager.record_hub_upload(run_id, hub_model_id, None)
 
         return Response(status_code=204)
 

@@ -27,30 +27,17 @@ logger = get_logger()
 
 
 def _unwrap_mm_ref(entry: Any) -> Any:
-    """Unwrap an HF-datasets media cell ``{'bytes': ..., 'path': ...}`` to its loadable payload.
-
-    HF datasets serialises a media column cell (``images``/``videos``) as ``{'bytes': ..., 'path': ...}``; the
-    vLLM engine forwards ``multi_modal_data`` verbatim to the HF processor, whose ``fetch_images`` rejects a
-    dict (``TypeError: only a single or a list of entries is supported but got type=<class 'dict'>``) and
-    accepts only a PIL image / path / URL / bytes. Extracting ``bytes or path`` -- the same unwrap the
-    template's ``preprocess_image`` does -- yields a form the engine can load; any other entry (already a PIL
-    image / path / bytes) passes through untouched, so text-only and pre-loaded media are unaffected.
-    """
+    """Unwrap an HF-datasets media cell ``{'bytes': ..., 'path': ...}`` to its loadable payload
+    (the HF processor rejects a dict); any other entry passes through untouched."""
     if isinstance(entry, dict) and ('bytes' in entry or 'path' in entry):
         return entry.get('bytes') or entry.get('path')
     return entry
 
 
 def _load_vllm_image(entry: Any) -> Any:
-    """Decode one image entry to a PIL image, the canonical ``multi_modal_data['image']`` form.
-
-    A raw ``bytes`` payload is not something the HF image processor's ``fetch_images`` accepts either, so an
-    image is loaded all the way to PIL rather than merely unwrapped. This reuses twinkle's ``load_image`` --
-    the SAME loader the template's ``preprocess_image`` runs -- so the engine conditions generation on exactly
-    the RGB pixels the template encoded the prompt's ``<image>`` pad count from, keeping vLLM's re-expanded
-    vision grid identical to the one frozen into ``input_ids``. A non-str/bytes entry (an already-loaded PIL
-    image) passes through. Video is not a single image, so it only needs :func:`_unwrap_mm_ref`.
-    """
+    """Decode one image entry to a PIL image, using the SAME loader as the template so vLLM's
+    re-expanded vision grid matches the pad count frozen into ``input_ids``. Video only needs
+    :func:`_unwrap_mm_ref`."""
     from twinkle.utils.vision_tools import load_image
     unwrapped = _unwrap_mm_ref(entry)
     if isinstance(unwrapped, (str, bytes, bytearray)):
@@ -58,25 +45,16 @@ def _load_vllm_image(entry: Any) -> Any:
     return unwrapped
 
 
-#: The actor's method-concurrency ceiling (Ray runs a decorated actor's methods one at a time
-#: unless this is raised). Shared with the server-side async backend, which decorates its own
-#: actor with the same ceiling, hence the public name.
-#: The default sizes to the in-flight generations a rollout driver keeps open (a hundred-plus
-#: episodes is normal), not to a small admission width: an in-flight ``sample`` holds one
-#: concurrency slot for the whole generation while doing nothing but waiting on a future, so a
-#: ceiling of 24 capped the engine at 24 concurrent requests -- measured as a 3.5x per-request
-#: slowdown on a 100-request rollout. An explicit TWINKLE_SAMPLER_MAX_CONCURRENCY wins outright.
+#: The actor's method-concurrency ceiling, sized to the in-flight generations a rollout driver keeps
+#: open (each holds a slot while waiting); TWINKLE_SAMPLER_MAX_CONCURRENCY overrides it.
 _ENV_SAMPLER_CONCURRENCY = os.environ.get('TWINKLE_SAMPLER_MAX_CONCURRENCY')
 SAMPLER_MAX_CONCURRENCY = max(1, int(_ENV_SAMPLER_CONCURRENCY)) if _ENV_SAMPLER_CONCURRENCY else 256
 
 
 @remote_class(max_concurrency=SAMPLER_MAX_CONCURRENCY)
 class vLLMSampler(Sampler, CheckpointEngineMixin, VLLMDeltaSamplerMixin):
-    """A vLLM-based sampler using VLLMEngine (AsyncLLM).
-
-    This sampler automatically configures vLLM based on available GPUs.
-    When gpus_per_worker > 1 is set in DeviceGroup, tensor parallelism is used.
-    """
+    """A vLLM-based sampler using VLLMEngine (AsyncLLM); tensor parallelism follows the visible GPUs
+    unless set explicitly."""
 
 
     def __init__(self,
@@ -108,9 +86,8 @@ class vLLMSampler(Sampler, CheckpointEngineMixin, VLLMDeltaSamplerMixin):
         self.device_mesh = device_mesh
         self._init_template(template, template_kwargs)
 
-        # Create the engine in a dedicated background event loop: vLLM's AsyncLLM requires its async
-        # methods to run in the loop where the engine was created (its output_handler task), and
-        # Ray workers already run uvloop, so run_until_complete()/asyncio.run() are unavailable.
+        # Create the engine in a dedicated background event loop: AsyncLLM's async methods must run
+        # in the loop where the engine was created, and Ray workers run uvloop (no asyncio.run).
         self._start_async_loop()
 
         # Engine request ids currently mid-generation, so shutdown / replica removal can abort them.
@@ -279,17 +256,11 @@ class vLLMSampler(Sampler, CheckpointEngineMixin, VLLMDeltaSamplerMixin):
             adapter_path: Optional LoRA adapter path, applied to every input in this call.
 
             adapter_paths: Per-input LoRA paths, one entry per input (``None`` entries sample from the
-                base model). Use this instead of ``adapter_path`` to serve several adapters
-                concurrently: vLLM keeps up to ``max_loras`` adapters resident and can mix them within
-                one running batch, so a multi-tenant server does not have to serialize by adapter.
-                Requires the engine to have been built with ``enable_lora=True``. Mutually exclusive
-                with ``adapter_path``.
+                base model); vLLM can mix several adapters in one batch. Requires ``enable_lora=True``.
+                Mutually exclusive with ``adapter_path``.
 
             token_only: Return token IDs and logprobs without template processing
                 or training features. Inputs must already contain input_ids.
-
-            num_samples: Number of completions to generate per input prompt.
-                When > 1, returns num_samples sequences for each input.
 
             session_id: Routing key: calls sharing it go to the same replica (a multi-turn episode
                 keeps its prefix cache there).
@@ -302,9 +273,8 @@ class vLLMSampler(Sampler, CheckpointEngineMixin, VLLMDeltaSamplerMixin):
             In Ray mode with several replicas, a list of inputs is spread request by request over the
             least loaded replicas; ``adapter_paths`` is a list too, so it stays aligned with ``inputs``.
         """
-        # One sampling path: the blocking sample is the async core driven to completion on the loop. The
-        # non-blocking ``submit`` schedules the SAME coroutine on this loop and hands back a Future, so
-        # an overlapped RL rollout and a plain blocking call cannot drift.
+        # One sampling path: blocking sample drives the async core to completion; ``submit`` schedules
+        # the SAME coroutine and hands back a Future, so the two cannot drift.
         with self._gate().read():
             return self._run_in_loop(
                 self._generate_inputs(
@@ -331,11 +301,8 @@ class vLLMSampler(Sampler, CheckpointEngineMixin, VLLMDeltaSamplerMixin):
     ) -> List[SampleResponse]:
         """The async generation core shared by the blocking :meth:`sample` and the non-blocking ``submit``.
 
-        ``sample`` drives this coroutine to completion on the background loop; ``submit`` schedules the
-        very same coroutine and hands back a Future, so an overlapped RL rollout and a plain blocking
-        call cannot drift apart. LoRA is resolved with the
-        async ``_aload_lora`` rather than the blocking ``_load_lora`` because this already runs inside
-        the event loop -- ``_load_lora`` would call ``_run_in_loop`` and deadlock on itself.
+        LoRA is resolved with the async ``_aload_lora``: the blocking ``_load_lora`` would call
+        ``_run_in_loop`` from inside the loop and deadlock.
         """
         if sampling_params is None:
             sampling_params = SamplingParams()
@@ -419,10 +386,8 @@ class vLLMSampler(Sampler, CheckpointEngineMixin, VLLMDeltaSamplerMixin):
     ) -> List[PoolingResponse]:
         """Run a pooling forward (embedding / classify) for each input.
 
-        The pooling counterpart of :meth:`sample`, sharing its routing, trajectory encoding, LoRA
-        resolution and multimodal extraction. It requires the engine to have been built as a pooling
-        runner (``runner='pooling'`` in ``engine_args``); against a generation engine vLLM has no
-        pooling head to run and raises.
+        Requires the engine to have been built as a pooling runner (``runner='pooling'`` in
+        ``engine_args``); against a generation engine vLLM raises.
 
         Args:
             inputs: Either InputFeature(s) or Trajectory(s). Trajectories are encoded with
@@ -483,11 +448,8 @@ class vLLMSampler(Sampler, CheckpointEngineMixin, VLLMDeltaSamplerMixin):
             return self._run_in_loop(_encode_all())
 
     async def _aload_lora(self, adapter_path: Optional[str]):
-        """Async :meth:`_load_lora`: resolve an adapter path to a vLLM ``LoRARequest`` on the event loop.
-
-        Split out so the async generation core (``_generate_inputs``) can ``await`` it directly; calling
-        the blocking ``_load_lora`` from inside the loop would re-enter ``_run_in_loop`` and deadlock.
-        """
+        """Async :meth:`_load_lora`: resolve an adapter path to a ``LoRARequest`` on the event loop;
+        the blocking wrapper would re-enter ``_run_in_loop`` and deadlock."""
         if adapter_path is None:
             return None
         logger.info(f'Loading LoRA from {adapter_path}')
@@ -495,11 +457,7 @@ class vLLMSampler(Sampler, CheckpointEngineMixin, VLLMDeltaSamplerMixin):
         return await self.engine._get_or_load_lora(local_path)
 
     def _load_lora(self, adapter_path: Optional[str]):
-        """Resolve an adapter path to a vLLM ``LoRARequest``, or None for the base model.
-
-        ``_get_or_load_lora`` caches by path, so repeating the same path across a batch of per-input
-        adapters costs one ``add_lora`` RPC, not one per input.
-        """
+        """Resolve an adapter path to a vLLM ``LoRARequest``, or None for the base model; cached by path."""
         return self._run_in_loop(self._aload_lora(adapter_path))
 
     def sample_stream(
@@ -550,21 +508,14 @@ class vLLMSampler(Sampler, CheckpointEngineMixin, VLLMDeltaSamplerMixin):
     @remote_function(dispatch='all', collect='first', lazy_collect=False)
     @timed
     def sleep(self, level: int = 1) -> None:
-        """
-        Release GPU memory for colocate mode.
-        """
+        """Release GPU memory for colocate mode."""
         self._run_in_loop(self.engine.sleep(level))
 
     @remote_function(dispatch='all', collect='first', lazy_collect=False)
     @timed
     def wake_up(self, tags: List[str] = None) -> None:
-        """Resume engine state (weights / kv cache) BEFORE the caller proceeds.
-
-        Eagerly collected by design: a lazy wake_up returns before the engine is
-        actually awake and the next ``sample`` reaches a sleeping engine. Waiting
-        here means the device is guaranteed awake (or the failure is visible at
-        this line) before generation starts.
-        """
+        """Resume engine state (weights / kv cache) BEFORE the caller proceeds; eagerly collected so
+        the next ``sample`` never reaches a sleeping engine."""
         self._run_in_loop(self.engine.wake_up(tags=tags))
 
     def _pause_engine(self) -> bool:
@@ -611,12 +562,8 @@ class vLLMSampler(Sampler, CheckpointEngineMixin, VLLMDeltaSamplerMixin):
 
     @remote_function(dispatch='all', collect='flatten', lazy_collect=False)
     def get_spec_decode_metrics(self, reset: bool = True) -> List[Dict[str, float]]:
-        """Speculative-decoding draft/accept counters since the previous call, per replica.
-
-        One dict per replica (empty list when spec decoding is off), so the caller can sum the
-        counts across replicas before deriving ratios -- averaging per-replica rates would weigh
-        a lightly loaded replica as much as a busy one. See ``spec_metrics`` for the fields.
-        """
+        """Speculative-decoding draft/accept counters since the previous call, one dict per replica;
+        sum the counts across replicas before deriving ratios. See ``spec_metrics`` for the fields."""
         metrics = self.engine.spec_decode_metrics(reset=reset)
         return [metrics] if metrics else []
 
@@ -654,37 +601,22 @@ class vLLMSampler(Sampler, CheckpointEngineMixin, VLLMDeltaSamplerMixin):
     ):
         """Receive weights from the trainer and stream them into vLLM.
 
-        Uses a **streaming pipeline** to avoid accumulating a
-        full model-weight copy on GPU:
-
-        1. With no ``weights`` argument, ``CheckpointEngine.receive_weights()``
-           yields tensors from NCCL/HCCL/CUDA IPC buckets. A local naive
-           caller can instead provide the model's synchronous generator.
-        2. The weight iterator is passed **directly** to
-           ``VLLMEngine.update_weights()`` which consumes it one tensor at
-           a time, copying each into a GPU IPC bucket and flushing to the
-           vLLM worker subprocess when the bucket is full.
-
-        Peak GPU overhead is only ~1 IPC bucket (~2 GB) instead of a full
-        model copy.
+        The weight iterator is consumed one tensor at a time into a GPU IPC bucket, so peak GPU
+        overhead is ~1 bucket rather than a full model copy.
 
         Args:
             base_sync_done: If True, this is a LoRA-only sync.
             peft_config: PEFT config dict for LoRA adapter loading.
             weights: Optional synchronous/asynchronous weight iterator. If
                 omitted, weights are received from the checkpoint engine.
-
-        Returns:
-            Number of weights loaded (approximate, from engine log).
         """
         if weights is None:
             engine = self._get_or_create_checkpoint_engine()
             weights = engine.receive_weights()
 
         async def _receive_and_load():
-            # Stream model/checkpoint-engine tensors directly into vLLM via IPC.
-            # VLLMEngine.update_weights accepts an async generator and
-            # handles bucket packing + ZMQ transfer internally.
+            # Stream tensors directly into vLLM via IPC; update_weights handles bucket packing
+            # and ZMQ transfer internally.
             await self.engine.update_weights(
                 weights,  # async/sync generator — not materialised
                 peft_config=peft_config,
@@ -709,26 +641,11 @@ class vLLMSampler(Sampler, CheckpointEngineMixin, VLLMDeltaSamplerMixin):
     @remote_function(dispatch='all', collect='first', lazy_collect=False, timeout=3600)
     @timed
     def load_full_weights_from_path(self, path: Optional[str] = None) -> int:
-        """Load a full (non-LoRA) HF checkpoint into the engine's base model.
+        """Load a full (non-LoRA) HF checkpoint into the engine's base model, without a trainer
+        round-trip (training weights and optimizer state are never touched).
 
-        Unlike :meth:`receive_weights`, this does **not** involve the training model:
-        weights are read from disk and streamed straight into vLLM. That is what lets
-        a sampler be restored to a known checkpoint without a trainer round-trip --
-        no ``save``/``load`` on the training model, so training weights and optimizer
-        state are never touched. Full-parameter training uses the same entry point:
-        its checkpoint is a plain HF directory (no ``adapter_config.json``), so it
-        replaces the base weights instead of loading as a LoRA adapter.
-
-        Weights are yielded **lazily** one tensor at a time (never materialising a full
-        state dict) because ``VLLMEngine.update_weights`` accepts a generator and packs
-        tensors into fixed-size transfer buckets itself. Tensors stay on CPU, so the
-        engine takes its shared-memory path rather than CUDA IPC.
-
-        Names are passed through untouched: safetensors files already store canonical
-        HF names, which is exactly what the worker's ``model.load_weights()`` expects
-        (it does the q/k/v -> qkv and gate/up -> gate_up stacking internally).
-
-        Idempotent: repeated calls with the same resolved path are skipped.
+        Weights stream lazily one tensor at a time and stay on CPU (shared-memory path); names pass
+        through untouched (the worker's ``load_weights`` does the stacking). Idempotent per resolved path.
 
         Args:
             path: Local checkpoint dir or a hub model id. Defaults to the ``model_id``
@@ -737,39 +654,14 @@ class vLLMSampler(Sampler, CheckpointEngineMixin, VLLMDeltaSamplerMixin):
         Returns:
             1 if weights were (re)loaded, 0 if that path was already loaded.
         """
-        import glob
-        import json
-        from safetensors import safe_open
-
         path = path or self.model_id
         resolved = path if os.path.exists(path) else HubOperation.download_model(path)
         if getattr(self, '_loaded_full_weights_path', None) == resolved:
             return 0
-
-        # Resolve the shard list eagerly so a bad path fails here rather than
-        # part-way through streaming tensors into a live engine.
-        index_path = os.path.join(resolved, 'model.safetensors.index.json')
-        if os.path.exists(index_path):
-            with open(index_path, encoding='utf-8') as f:
-                weight_map = json.load(f)['weight_map']
-            shards = [os.path.join(resolved, s) for s in sorted(set(weight_map.values()))]
-        else:
-            shards = sorted(glob.glob(os.path.join(resolved, '*.safetensors')))
-        if not shards:
-            raise FileNotFoundError(f'No .safetensors weights found under {resolved}')
-        # Check every shard header before changing any live weights.
-        for shard in shards:
-            with safe_open(shard, framework='pt', device='cpu') as f:
-                if not list(f.keys()):
-                    raise ValueError(f'Empty checkpoint shard: {shard}')
+        shards = generation.full_weight_shards(resolved)
 
         def _iter_weights():
-            # safe_open + get_tensor reads one tensor at a time (mmap-backed), so peak
-            # host memory is a single tensor rather than the whole shard.
-            for shard in shards:
-                with safe_open(shard, framework='pt', device='cpu') as f:
-                    for name in f.keys():
-                        yield name, f.get_tensor(name)
+            return generation.iter_shard_tensors(shards)
 
         async def _load():
             await self.engine.update_weights(_iter_weights(), peft_config=None, base_sync_done=False)
@@ -789,17 +681,12 @@ class vLLMSampler(Sampler, CheckpointEngineMixin, VLLMDeltaSamplerMixin):
 
     @remote_function(dispatch='all', collect='first', lazy_collect=False)
     def shutdown(self):
-        """Gracefully shutdown the vLLM engine and background event loop.
-
-        Registered via atexit so it runs automatically on process exit,
-        before GC destroys objects in unpredictable order. Safe to call
-        multiple times (idempotent).
-        """
+        """Gracefully shutdown the vLLM engine and background event loop; registered via atexit,
+        idempotent."""
         if self._shutdown_called:
             return
-        # Mark BEFORE the cleanup steps: a failure below must leave the instance in its
-        # terminal state, so a retried shutdown is a no-op instead of resubmitting work
-        # to an engine loop that a failed first attempt already stopped.
+        # Mark BEFORE the cleanup steps: a failure below must leave the terminal state, so a retried
+        # shutdown is a no-op instead of resubmitting work to an already-stopped loop.
         self._shutdown_called = True
         failures = []
         # Transfer participants must release their contexts while the engine loop is still available.

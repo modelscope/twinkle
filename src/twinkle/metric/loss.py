@@ -18,11 +18,8 @@ class LossMetric(Metric):
         self.is_training = is_training
         self.total_loss = 0
         self.total_count = 0
-        # ``None`` means no gradient norm reached this metric, and must stay distinguishable from a
-        # measured ``0.0``. A zero norm is the signal that an update contributed nothing -- in GRPO
-        # it happens whenever every generation in a group scores the same, so the group-normalized
-        # advantage is identically zero -- whereas absence means the norm was never plumbed through.
-        # The two have opposite remedies, so they must not render the same way.
+        # ``None`` (no norm reached the metric) must stay distinguishable from a measured ``0.0``
+        # (an update that contributed nothing): the two have opposite remedies.
         self.grad_norm = None
         self.num_tokens = 0
         self.channel_loss = {}
@@ -99,10 +96,8 @@ class LossMetric(Metric):
         if grad_norm is not None:
             results['grad_norm'] = format_grad_norm(grad_norm)
         if num_tokens > 0 and self.is_training:
-            # Same channel name as the GRPO metric's; a recipe metric added later (add_metric
-            # appends) overwrites this in calculate_metrics' in-order merge, so the algorithm's
-            # own count always wins where one exists. Training-only: the eval instance counts
-            # eval tokens, which must not surface under a train/-prefixed key.
+            # Same channel name as the GRPO metric's; a later recipe metric overwrites this in the
+            # in-order merge. Training-only: eval tokens must not surface under a train/-prefixed key.
             results['train/n_trainable_tokens'] = num_tokens
         for channel in sorted(channel_loss, key=lambda value: '' if value is None else str(value)):
             loss_sum, token_count = channel_loss[channel]

@@ -1,11 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""F17 rows P04 / 13-D-1 (twinkle side): ResourceManager.infer_nproc_per_node, hand-computed.
-
-Kills: P04 / 13-D-1 -- the stride used to be the driver-local device count or the raw rank span.
-Reverse: return ``rank_span`` instead of ``min(span, per_node)`` and the (16, [8, 4]) -> 8
-assertion goes red; drop the raise and the no-device assertion goes red.
-Oracle: min(rank_span, max alive-node device count), computed by hand per case.
-"""
 import pytest
 
 from twinkle.infra._ray.resource_manager import ResourceManager

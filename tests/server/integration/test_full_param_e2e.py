@@ -1,27 +1,6 @@
-"""Full-parameter (train_mode: full) e2e: create → SFT → guards → save → sample.
+# Copyright (c) ModelScope Contributors. All rights reserved.
 
-Drives the tinker-compatible client against a server whose model deployment
-runs in exclusive full-parameter mode (no PEFT/MultiLora). Start the server
-with a full-parameter variant, e.g.:
-
-    python tests/server/start_e2e_server.py --variant full             # transformers DP=2
-    python tests/server/start_e2e_server.py --variant full-fsdp2       # transformers FSDP2
-    python tests/server/start_e2e_server.py --variant megatron-full    # megatron DP=2 PP=2
-    python tests/server/start_e2e_server.py --variant megatron-full-tp2pp2
-    python tests/server/start_e2e_server.py --variant megatron-full-tp2dp2
-
-Phase A — create_full_training_client + SFT training, assert loss decreases
-Phase B — create_lora_training_client must be rejected (mode mismatch)
-Phase C — second create_full_training_client must be rejected (exclusive busy)
-Phase D — save_weights_and_get_sampling_client → sample, non-empty output
-Phase E — on-disk checkpoint is a FULL HF checkpoint (no adapter_config.json)
-
-## How to run
-
-    TWINKLE_TEST_GPU_E2E=1 python -u tests/server/integration/test_full_param_e2e.py
-
-Expected last line: ``ALL PHASES PASSED``.
-"""
+"""Requires TWINKLE_TEST_GPU_E2E=1 and a server started with a full-parameter variant (--variant full*)."""
 from __future__ import annotations
 
 import dotenv

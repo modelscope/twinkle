@@ -1,10 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""State-hygiene tests for FutureManager cleanup and the do-not-regress guard.
-
-Both shipped backends need infrastructure (``memory`` starts a detached Ray actor,
-``redis`` needs a server),
-so these pure ``FutureManager`` semantics run against the dict-backed fake below.
-"""
 from __future__ import annotations
 
 import asyncio
@@ -141,11 +135,8 @@ async def test_replica_id_and_deadline_set_at_creation_not_overwritten(manager):
 
 @pytest.mark.asyncio
 async def test_stored_timestamps_align_with_wall_clock_regardless_of_host_tz(manager):
-    """Writer (_now_iso), reader (_parse_timestamp) and time.time() must agree.
-
-    A record written now must parse to within a second of time.time() on any host,
-    not skewed by the host's UTC offset (the former naive-local / read-as-UTC bug).
-    """
+    """Writer (_now_iso), reader (_parse_timestamp) and time.time() must agree within
+    a second on any host, regardless of the host's UTC offset."""
     before = time.time()
     await _store(manager, 'r8', 'running', replica_id='replica-A')
     after = time.time()
@@ -281,3 +272,22 @@ async def test_future_owner_is_immutable_and_not_part_of_wire_envelope():
     assert record['owner_token'] == 'secret-owner'
     assert 'owner_token' not in envelope_from_record('owned', record).model_dump()
     assert 'secret-owner' not in envelope_from_record('owned', record).model_dump_json()
+
+
+@pytest.mark.asyncio
+async def test_pre_dispatch_failure_only_settles_an_unclaimed_receipt(manager):
+    from twinkle_server.exceptions import RequestRejectedError, ResourceNotFoundError
+
+    failure = FutureFailureRecord(reason_code='capacity_unavailable', attribution='user', message='no capacity')
+    for identity in ('unclaimed', 'claimed'):
+        await manager.create_pending(identity, submission_fingerprint='fp', owner_token='alice', awaiting_claim=True)
+    assert await manager.try_start_submission('claimed', 'fp', 'replica')
+    with pytest.raises(ResourceNotFoundError):
+        await manager.reject_submission('unclaimed', 'fp', 'bob', failure)
+    with pytest.raises(RequestRejectedError):
+        await manager.reject_submission('unclaimed', 'changed', 'alice', failure)
+    for identity in ('unclaimed', 'claimed'):
+        await manager.reject_submission(identity, 'fp', 'alice', failure)
+    assert (await manager.get('claimed')).status == 'running'
+    record = await manager.get('unclaimed')
+    assert record.status == 'failed' and record.execution_finished and not record.awaiting_claim

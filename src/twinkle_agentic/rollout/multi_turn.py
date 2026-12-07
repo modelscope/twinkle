@@ -1,12 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""The rollout: one episode advanced one step at a time.
-
-``step(traj)`` takes an episode one generation further -- with its tool round, or with one
-request of an agent program -- and returns ``(traj, RolloutStatus)``. The first step of an
-episode opens it (its env session, its tools, its agent); the step that ends it returns the
-merged, trainable trajectory and releases everything. A caller that drives many episodes (the
-streaming driver) interleaves their steps; a caller that wants whole episodes uses ``__call__``.
-"""
+"""The rollout: ``step(traj)`` advances one episode one generation and returns ``(rows, RolloutStatus)``; ``__call__`` runs whole episodes."""
 import json
 import queue
 import re
@@ -37,10 +30,7 @@ logger = get_logger()
 
 
 def _final_answer(traj: Trajectory) -> str:
-    """The last assistant turn's text -- what the ``answer_*`` checks read; '' when there is none.
-
-    Multimodal content is a part list; the text parts concatenate in order.
-    """
+    """The last assistant turn's text (multimodal text parts concatenated in order); '' when there is none."""
     content = None
     for message in reversed(traj.get('messages') or []):
         if message.get('role') == 'assistant':
@@ -54,14 +44,7 @@ def _final_answer(traj: Trajectory) -> str:
 
 
 def _dump_rollout_rows(episode_id: str, rows: list) -> None:
-    """Write each delivered training row's contract arrays when ``TWINKLE_ROLLOUT_TRAJ_DUMP`` names a dir.
-
-    An independent depth oracle for the rollout trajectory contract (G28). The producer already
-    asserts ``validate_trajectory`` at ``ledger.merge``, but a self-consistent encoding can still
-    pass its own check; dumping the arrays lets an offline judge re-derive the shifted-labels,
-    logps-alignment and mask-count contracts from the numbers themselves, and compare an episode's
-    segments for prefix-extension. Write-only and env-gated: a no-op (zero cost) when unset.
-    """
+    """Write each delivered training row's contract arrays when ``TWINKLE_ROLLOUT_TRAJ_DUMP`` names a dir; env-gated no-op otherwise."""
     import os
     root = os.environ.get('TWINKLE_ROLLOUT_TRAJ_DUMP')
     if not root:
@@ -69,9 +52,8 @@ def _dump_rollout_rows(episode_id: str, rows: list) -> None:
     rank = int(os.environ.get('RANK') or os.environ.get('LOCAL_RANK') or 0)
 
     def _grid(value: Any) -> Any:
-        # image_grid_thw / video_grid_thw arrive as a tensor (one row per media item);
-        # the judge re-derives the placeholder-token count from the grid, so dump it as
-        # plain nested ints. Absent on text rows -- leave it None, not an empty grid.
+        # Grid tensors dump as plain nested ints so a judge can re-derive the
+        # placeholder-token count; absent on text rows -- leave None, not an empty grid.
         if value is None:
             return None
         tolist = getattr(value, 'tolist', None)
@@ -95,8 +77,8 @@ def _dump_rollout_rows(episode_id: str, rows: list) -> None:
             'rollout_logps': row.get('rollout_logps'),
             'messages': messages,
             'stop_reason': row.get('stop_reason'),
-            # D6 media frame: raw media counts + the processor grid. The judge checks
-            # image-count consistency and the placeholder-token expansion against the grid.
+            # Raw media counts + the processor grid: a judge checks image-count consistency
+            # and the placeholder-token expansion against the grid.
             'images_count': _media_count(row.get('images')),
             'videos_count': _media_count(row.get('videos')),
             'audios_count': _media_count(row.get('audios')),
@@ -106,9 +88,8 @@ def _dump_rollout_rows(episode_id: str, rows: list) -> None:
         append_probe('TWINKLE_ROLLOUT_TRAJ_DUMP', filename, rec)
 
 
-# Termination reasons surfaced via ``trajectory['stop_reason']``. The sampler
-# path takes the first three from the sampler itself; the API path has to name
-# them, and one vocabulary for both is what lets a consumer read either.
+# Termination reasons surfaced via ``trajectory['stop_reason']``; one vocabulary
+# shared by the sampler path and the API path.
 STOP_NO_TOOL = 'stop'
 STOP_LENGTH = 'length'
 STOP_MAX_TURNS = 'max_turns'
@@ -123,13 +104,7 @@ MAX_FOLLOWUPS = 20
 ROLLOUT_MAX_CONCURRENCY = 1024
 
 def _record_dispatch_probe(event: str, episode_id: str, **fields: Any) -> None:
-    """Append one dispatch event per call when ``TWINKLE_DISPATCH_PROBE`` names a directory.
-
-    A deadlock can show eight env sessions held by live agents while no thread is inside
-    ``_harness_step`` answering them. Stacks say where everything is blocked, not the dispatch
-    order that got it there, so this records each step entry, each session open, and each harness
-    wait/item/serve per episode. Env-gated: unset, it does nothing.
-    """
+    """Append one dispatch event per call when ``TWINKLE_DISPATCH_PROBE`` names a directory; env-gated no-op otherwise."""
     import os
     append_probe('TWINKLE_DISPATCH_PROBE', f'dispatch.{os.getpid()}.jsonl',
                  {'t': time.monotonic(), 'event': event, 'episode_id': episode_id, **fields})
@@ -146,13 +121,7 @@ ResponseCallback = Callable[[Trajectory, Any, SamplingParams], SampledSequence]
 
 
 class EpisodeError(RuntimeError):
-    """An episode that cannot produce a sample. The driver skips it and counts it.
-
-    Raised for a prompt that leaves no room for one generated token, an agent that timed out,
-    exited non-zero or never called the endpoint, tool markup still malformed after the retries,
-    a failed API generation before any turn, an env session that could not be opened, and a step
-    for an episode this rollout no longer holds. Any other exception is a bug and stops the run.
-    """
+    """An episode that cannot produce a sample; the driver skips it and counts it. Any other exception is a bug and stops the run."""
 
 
 @dataclass(frozen=True)
@@ -179,11 +148,7 @@ class StreamDone:
 
 @dataclass
 class RolloutStatus:
-    """The light half of one step: what the driver and the recipe read, never the tokens.
-
-    The trajectory itself travels apart (by reference under ray). The rollout fills the episode
-    fields; the driver stamps the group, the version and the scores.
-    """
+    """The light half of one step: episode fields filled by the rollout; group, version and scores stamped by the driver."""
 
     # Group identity and role, stamped by the driver.
     prompt_id: str = ''
@@ -240,15 +205,8 @@ def _single_sequence(responses: Any) -> SampledSequence:
 def is_error_observation(observation: str) -> bool:
     """Did a tool come back with a failure rather than a result?
 
-    Only the two shapes tools actually produce are matched, taken from a dump of
-    239 real calls: ms-agent wraps a failure as ``{"success": false, ...}``, and
-    a dispatch that never reached a tool (unknown name, a file the tool refuses
-    to touch) comes back as a bare line starting with ``Error:``. Plus the two
-    messages an unreachable sandbox produces.
-
-    Deliberately narrow. Matching on words like ``failed`` or ``not found``
-    anywhere in the text also matches a *successful* read of a file that happens
-    to contain them, and this decides whether an episode is cut short.
+    Deliberately narrow: only ``Error:`` lines, ``{"success": false}`` payloads and the
+    unreachable-sandbox messages match, so a successful read containing "failed" is not cut short.
     """
     text = (observation or '').strip()
     if not text:
@@ -261,12 +219,7 @@ def is_error_observation(observation: str) -> bool:
 
 
 def _call_key(tool_call: dict[str, Any]) -> str:
-    """A stable identity for a tool call: its name plus its arguments verbatim.
-
-    Byte-identical is the point. A model that changes one path and tries again is
-    making progress; one that reissues the same call with the same arguments is
-    not, whatever the tool answered.
-    """
+    """A stable identity for a tool call: name plus arguments, byte-identical (a retry with changed arguments is progress)."""
     fn = tool_call.get('function') if isinstance(tool_call.get('function'), dict) else {}
     name = fn.get('name') or tool_call.get('name') or tool_call.get('tool_name') or ''
     args = fn.get('arguments', tool_call.get('arguments'))
@@ -279,11 +232,7 @@ def _call_key(tool_call: dict[str, Any]) -> str:
 
 
 def _tool_call_names(tool_calls: list[dict[str, Any]]) -> list[str]:
-    """The function names of this turn's calls, in order, for display.
-
-    Reads the same three shapes :func:`_call_key` does (``function.name`` / ``name`` / ``tool_name``);
-    a call whose name cannot be read is dropped rather than shown as an empty string.
-    """
+    """The function names of this turn's calls, in order, for display; unreadable names are dropped."""
     names: list[str] = []
     for tool_call in tool_calls:
         fn = tool_call.get('function') if isinstance(tool_call.get('function'), dict) else {}
@@ -314,12 +263,7 @@ def _default_tool_messages(
 
 
 def _malformed_tool_message(errors: list[str]) -> dict[str, Any]:
-    """What goes back to the model when its tool-call markup did not parse.
-
-    ``role='tool'`` because it is the outcome of the call the model just tried to
-    make. There is no ``tool_call_id`` to pair it with -- the call never became a
-    call -- which ``_default_tool_messages`` above already treats as optional.
-    """
+    """What goes back to the model when its tool-call markup did not parse; role='tool' with no tool_call_id (the call never became a call)."""
     reason = '; '.join(e for e in errors if e) or 'the markup could not be parsed'
     return {
         'role': 'tool',
@@ -339,11 +283,7 @@ def _episode_id_of(trajectory: Any) -> Optional[str]:
 
 
 def _episode_key(args: tuple, kwargs: dict) -> Optional[str]:
-    """The routing key of ``step``/``stop``: the episode id, so every step of an episode meets its state.
-
-    Read off ``episode_id`` when the caller passes it (the trajectory may be a reference the caller
-    cannot open), else off the trajectory's ``user_data``.
-    """
+    """The routing key of ``step``/``stop``: the episode id from the argument, else the trajectory's ``user_data``."""
     episode_id = kwargs.get('episode_id') or (args[1] if len(args) > 1 else None)
     if episode_id:
         return str(episode_id)
@@ -351,12 +291,7 @@ def _episode_key(args: tuple, kwargs: dict) -> Optional[str]:
 
 
 def _canonical(message: dict[str, Any]) -> tuple:
-    """A message reduced to what an agent cannot reformat without changing it.
-
-    The agent echoes our replies back in its own serialisation: tool-call arguments re-dumped,
-    content ``None`` for ``''``, whitespace trimmed. Comparing these forms is what tells a
-    conversation that grew from one that was rewritten.
-    """
+    """A message reduced to what an agent cannot reformat without changing it, so a grown conversation is distinguishable from a rewritten one."""
     content = message.get('content')
     if isinstance(content, list):
         content = ''.join(part.get('text') or '' for part in content if isinstance(part, dict))
@@ -383,9 +318,8 @@ class _Episode:
         self.ledger = None
         self.tool_manager: Optional[ToolManager] = None
         self.env_open = False
-        #: Set by ``_discard``. ``_open`` blocks in ``env.reset`` while every session slot is taken, and
-        #: the episode can be discarded meanwhile, so the call that returns afterwards has to be able to
-        #: tell that nobody owns its session any more. See ``MultiTurnRollout._open``.
+        #: Set by ``_discard``; ``_open`` may block in ``env.reset`` while the episode is
+        #: discarded, so the returning call must know nobody owns its session any more.
         self.discarded = False
         self.touched = time.monotonic()
         self.busy = False
@@ -411,10 +345,8 @@ class _Episode:
         #: The last served reply, for resubmitted requests (an agent HTTP client that timed out
         #: and retried sends the same payload verbatim: it is answered verbatim, not re-served).
         self.last_reply: Optional[dict] = None
-        #: Continue-on-length (defect110): while an assistant turn is being continued, its reply
-        #: reaches the agent as several wire messages the agent merges into ONE. ``merged_content``
-        #: accumulates their content (None = no open split); ``split_start`` is where the split
-        #: pieces begin in ``sent``, so the agent's merged view can be reconstructed for detection.
+        #: Continue-on-length: ``merged_content`` accumulates the content of split wire replies
+        #: (None = no open split); ``split_start`` is where the split pieces begin in ``sent``.
         self.merged_content: str | None = None
         self.split_start = 0
         #: Under segment_policy='collect': the rows of segments a compaction boundary already
@@ -426,32 +358,11 @@ class _Episode:
 class MultiTurnRollout:
     """Agentic multi-turn rollout, one step per call.
 
-    An episode is driven one of two ways:
-
-    * **tool loop** (no ``harness``): each step is one generation and, when it called tools,
-      one round of them::
-
-          sampler.sample (or response_callback)  -> SampledSequence
-          ToolManager.call_many                  # this turn's calls, one Env round trip
-          ledger.observe                         # labels=-100; never decode-reencode history
-
-      Tools are the shared ``tool_manager`` (calculator, search API, ... -- anything not tied
-      to a session) plus, with an ``env``, the env's tools bound to the episode's session.
-      Every part of the loop except the generation is optional: no tools and no
-      ``followup_fn`` is a single-turn sampling pass, a supported way to use this.
-
-    * **agent program** (``harness``, which needs an ``env``): the first step starts the
-      program in the episode's env session, pointed at this replica's
-      :class:`~.endpoint.PolicyEndpoint`; each step answers one of its requests. The prompt
-      it sends is token-in: when it extends what was recorded only the new part is encoded;
-      when the agent rewrote its history a fresh segment starts (the last one is returned,
-      ``segments`` says how many there were). The step after the program exits returns the
-      trajectory.
-
-    Steps of one episode route to the replica holding it (by ``episode_id``, read from the
-    ``episode_id`` argument or ``user_data``). Intermediate steps return a message view;
-    the last returns the trajectory merged with its token account (``input_ids`` / ``labels``
-    / ``completion_mask`` / ``logprobs`` / multimodal features).
+    Two modes: a tool loop (no ``harness``) where each step is one generation plus its
+    tool round, or an agent program (``harness`` + ``env``) whose requests are answered
+    one per step via a :class:`~.endpoint.PolicyEndpoint`. Steps of one episode route to
+    the replica holding it (by ``episode_id``); intermediate steps return a message view,
+    the last returns the trajectory merged with its token account.
 
     Args:
         sampler: answers each generation. With a ``template`` it must return the sampled ids
@@ -531,23 +442,16 @@ class MultiTurnRollout:
                                  'apply to the tool loop only.')
             if harness.protocol not in ENDPOINTS:
                 raise ValueError(f'harness protocol {harness.protocol!r} is not one of {sorted(ENDPOINTS)}')
-        # How many stuck turns in a row end the episode; 0 runs to ``max_turns``
-        # regardless. A turn is stuck when it made no progress at all: every call in
-        # it came back an error, or every call in it was byte-identical to one already
-        # made in this episode. Both halves are needed, measured by replaying 12
-        # recorded episodes: errors alone stop 1 of 12 and save 9 of 239 calls; adding
-        # the repeat rule stops 3 of 12 and saves 63 calls.
+        # Stuck turns in a row that end the episode; 0 runs to max_turns. A turn is stuck when
+        # every call errored or every call was byte-identical to one already made.
         if stop_after_stuck_turns < 0:
             raise ValueError(f'stop_after_stuck_turns must be >= 0, got {stop_after_stuck_turns}')
-        # How a compaction boundary treats the segment it writes out: 'drop' (the default) keeps
-        # only the final segment trainable -- the episode trains as one row; 'collect' freezes
-        # each written-out segment into its own row, and the episode is delivered as several
-        # independently-coded rows that share one identity and one outcome reward.
+        # 'drop' keeps only the final segment trainable (one row); 'collect' freezes each
+        # written-out segment into its own row sharing one identity and one outcome reward.
         if segment_policy not in ('drop', 'collect'):
             raise ValueError(f"segment_policy must be 'drop' or 'collect', got {segment_policy!r}.")
-        # How many replies in a row may carry tool-call markup that does not parse
-        # before the episode is given up. Such a reply asked for a tool and had the
-        # markup rejected, so it gets the parser's reason back and another turn.
+        # Replies in a row with unparsable tool markup before the episode is given up;
+        # each gets the parser's reason back and another turn.
         if max_malformed_retries < 0:
             raise ValueError(f'max_malformed_retries must be >= 0, got {max_malformed_retries}')
         if template is not None:
@@ -562,11 +466,8 @@ class MultiTurnRollout:
         self.tool_manager = tool_manager
         self.harness = harness
         self.response_callback = response_callback
-        # Called with (trajectory, follow-ups so far) at the moment an episode would end:
-        # because the model stopped calling tools, used up ``max_turns``, or was stuck.
-        # Text appends a user message and the episode goes on (tools withdrawn); None
-        # ends it. Appending keeps a multi-stage episode in ONE trajectory, so the
-        # labels and logprobs of the earlier turns survive.
+        # Called with (trajectory, follow-ups so far) when the episode would end: text appends
+        # a user message and the episode goes on (tools withdrawn); None ends it.
         self.followup_fn = followup_fn
         self.on_episode_end = on_episode_end
         self.stop_after_stuck_turns = stop_after_stuck_turns
@@ -594,17 +495,13 @@ class MultiTurnRollout:
              session_wait: Optional[float] = None) -> tuple[list, RolloutStatus]:
         """Advance the episode one generation; ``(rows, sample)`` with ``sample.done`` on the last.
 
-        The first call of an episode opens it from ``traj``; later calls pass the first ``row``
-        of what the previous one returned (only its episode id is read). An unfinished episode
-        returns one row, its message view; the last step returns the episode's training rows:
-        one under the default ``segment_policy='drop'`` (or an episode that never compacted),
-        one per collected segment otherwise -- independently coded, sharing one identity and
-        one outcome. Raises :class:`EpisodeError` for an episode that cannot produce a sample;
-        it is released either way.
+        The first call opens the episode from ``traj``; later calls pass the first ``row`` of
+        the previous return. The last step returns the training rows: one under the default
+        ``segment_policy='drop'``, one per collected segment otherwise. Raises
+        :class:`EpisodeError` for an episode that cannot produce a sample; it is released either way.
 
-        ``session_wait`` is forwarded to the opening ``env.reset`` only: the driver's admission
-        loop passes ``0`` so a full session pool returns a ``no_slot`` status (retry later) instead
-        of blocking; the batch ``__call__`` and ``stream`` leave it ``None`` (inherit the env default).
+        ``session_wait`` is forwarded to the opening ``env.reset`` only; ``0`` returns a
+        ``no_slot`` status (retry later) instead of blocking when the session pool is full.
         """
         return self._step(traj, episode_id, session_wait)
 
@@ -663,20 +560,12 @@ class MultiTurnRollout:
             endpoint.stop()
 
     def stream(self, trajectory: Trajectory, *, sampling_params: SamplingParams | None = None):
-        """Display-only streaming variant of ONE episode: yield token deltas live, then the transcript.
+        """Display-only streaming of ONE episode: yield token deltas live, then the transcript (NOT trainable).
 
-        Runs the tool loop at the MESSAGE level (a template-aware :class:`MessageLedger`, so
-        tool-call markup in the reply still parses) and streams each generation's text as it
-        arrives, for an interactive REPL. The result is a transcript, NOT a trainable trajectory.
-
-        Local only: a generator does not cross the Ray boundary, so this needs an in-process
-        sampler with ``sample_stream``. Termination is simpler than the tool loop's: the episode
-        ends when the model stops calling tools, when a generation hits its length cap, or at
-        ``max_turns``.
+        Local only: needs an in-process sampler with ``sample_stream`` and no harness.
 
         Yields:
-            :class:`StreamDelta` for each token delta of each turn's generation;
-            :class:`StreamToolCall` after each turn that dispatched tools;
+            :class:`StreamDelta` per token delta; :class:`StreamToolCall` after each tool turn;
             :class:`StreamDone` once at the end, carrying the transcript trajectory.
         """
         if self.harness is not None or self.sampler is None or not hasattr(self.sampler, 'sample_stream'):
@@ -719,9 +608,8 @@ class MultiTurnRollout:
         try:
             if opening:
                 if self._open(ep, session_wait):
-                    # No free session permit and we were asked not to wait: the episode is already
-                    # discarded by _open. Report it along the normal return channel (not an exception,
-                    # which the driver would raise) so the admission loop can retry this member later.
+                    # No free session permit and asked not to wait: report no_slot along the normal
+                    # return channel so the admission loop can retry this member later.
                     return [traj], RolloutStatus(episode_id=episode_id, no_slot=True)
             if self.harness is not None:
                 return self._harness_step(ep)
@@ -740,12 +628,8 @@ class MultiTurnRollout:
             try:
                 result = self.env.reset(ep.episode_id, ep.trajectory, wait=session_wait)
             except Exception as exc:
-                # A reset that cannot open a session is this episode's failure, not the batch's: a waiting
-                # reset that exhausts its slot deadline raises a bare TimeoutError, an env whose sandbox
-                # cannot start raises whatever its backend reports. The batch __call__ catches only
-                # EpisodeError, so without this wrap one bad episode crashes the whole batch instead of
-                # recording one generation_error row. _step discards the registration (no session opened)
-                # on the way out; the real cause is preserved on the wrap.
+                # Wrap reset failures as EpisodeError so one bad episode records a generation_error
+                # row instead of crashing the whole batch; the real cause is preserved.
                 logger.warning(f'episode {ep.episode_id!r} could not open an env session.', exc_info=True)
                 raise EpisodeError(f'episode {ep.episode_id!r} could not open an env session: {exc}') from exc
             _record_dispatch_probe('reset_returned', ep.episode_id, discarded=ep.discarded)
@@ -755,13 +639,8 @@ class MultiTurnRollout:
                 self._discard(ep.episode_id)
                 return True
             if ep.discarded:
-                # ``env.reset`` waits for a free session slot, and the episode can be discarded while it
-                # waits -- an idle release, or another step's failure calling ``_discard`` for this id.
-                # The session this call has just created then belongs to nobody: ``_discard`` already ran
-                # and closed an env session that did not exist yet, and the episode is out of
-                # ``_episodes``, so no later ``_finish`` will ever close it. Close it here instead. A
-                # permit that is not returned is not reused, so leaking one per discarded opening
-                # exhausts the pool even when the pool is larger than the admission bound.
+                # Discarded while reset waited: _discard already ran, so close the just-created
+                # session here or its permit leaks and exhausts the pool.
                 try:
                     self.env.close(ep.episode_id)
                 except Exception:  # noqa
@@ -789,9 +668,7 @@ class MultiTurnRollout:
     def _finish(self, ep: _Episode, **fields: Any) -> tuple[list, RolloutStatus]:
         """Merge the trajectory, run ``on_episode_end``, close the session, release the episode.
 
-        Under ``segment_policy='collect'`` the rows the compaction boundaries froze join the
-        final segment's row, in the order they happened: one episode, several independently-
-        coded training rows sharing one identity and one outcome.
+        Under ``segment_policy='collect'`` the frozen segment rows join the final row in order.
         """
         traj = ep.ledger.merge(
             ep.trajectory, turns=ep.ledger.turns, stop_reason=ep.stop_reason, truncated=ep.truncated,
@@ -801,13 +678,8 @@ class MultiTurnRollout:
         episode_end = None
         if self.on_episode_end is not None:
             episode_end = self.on_episode_end(traj, self.env, ep.episode_id)
-        # Terminal checks run inside the episode's env session, BEFORE ``close`` ends it: they
-        # must see exactly the state the agent left behind (the session -- and for LocalEnv its
-        # workspace -- dies with close). The score lands as the rollout's own ``rewards.check``
-        # key beside ``rewards.env``; a row that declares no checks carries no key. Checks that
-        # need to run something (shell / python) ride ``ctx.env``, so episodes run and score in
-        # the same sandbox; ``env=None`` (a tools-only local episode) falls back to a LocalEnv
-        # over the row's own ``workspace`` column.
+        # Terminal checks run inside the env session BEFORE close (the workspace dies with it);
+        # checks that execute code ride ctx.env, falling back to a LocalEnv over row['workspace'].
         check_score: Optional[float] = None
         if traj.get('checks') is not None:
             if self.env is not None and not ep.env_open:
@@ -831,11 +703,8 @@ class MultiTurnRollout:
             env_reward = self.env.close(ep.episode_id)
             ep.env_open = False
         self._discard(ep.episode_id)
-        # ``rewards.env`` / ``rewards.check`` are the reward keys the rollout itself owns; the
-        # scorer columns (orm / baseline) are the driver's to name when it hands the batch out.
-        # ``rewards.env`` lands only when the env session actually scored (``close`` returns None
-        # for a sandbox used only for its tools: its constant zero is "no reward", not a score),
-        # so an absent env key never fabricates one.
+        # rewards.env / rewards.check are the rollout's own keys; rewards.env lands only when
+        # close actually scored (None means "no reward", not a zero score).
         rewards = dict(traj.get('rewards') or {})
         if env_reward is not None:
             rewards['env'] = float(env_reward)
@@ -874,9 +743,8 @@ class MultiTurnRollout:
             response_tokens += len(response)
             row_lengths.append((len(input_ids) - len(response), len(response)))
         if coded:
-            # The per-row lengths ride the status so the driver can hand each delivered row its
-            # own facts: the episode totals would repeat on every row and weigh the batch's
-            # metrics by its row count.
+            # Per-row lengths ride the status so each delivered row gets its own facts;
+            # episode totals would repeat on every row and skew batch metrics.
             extra['row_token_lengths'] = row_lengths
         sample = RolloutStatus(
             episode_id=ep.episode_id,
@@ -923,11 +791,8 @@ class MultiTurnRollout:
         if self.env is not None:
             ep.env_open = False
             try:
-                # Kills whatever the session still runs, the agent program included. Not gated on
-                # ``env_open``: that flag is only set once ``env.reset`` returns, so gating it skipped the
-                # close for exactly the episodes discarded while their reset was still waiting for a slot.
-                # ``Env.close`` is idempotent -- no session under this id, no effect -- so an unconditional
-                # close costs nothing and covers the window the flag cannot.
+                # Unconditional close: env_open is only set after reset returns, and Env.close is
+                # idempotent, so this also covers episodes discarded while reset was waiting.
                 self.env.close(episode_id)
             except Exception:  # noqa
                 logger.warning(f'closing the env session of episode {episode_id!r} failed.', exc_info=True)
@@ -959,11 +824,8 @@ class MultiTurnRollout:
         override = user_data_get(traj.get('user_data'), 'sampling_params')
         params = (self.sampling_params if not override
                   else self._params(replace(self.sampling_params, **dict(override))))
-        # defect52b: --seed reaches the rollout half too. Derive a per-request seed from the episode's
-        # stable (group_key, sample_index) identity so a group's num_generations samples differ -- a
-        # constant seed would collapse them to one identical trajectory and zero the group's advantage.
-        # An explicit user_data seed override wins; an episode without a stable identity (the display
-        # stream, a bare __call__) stays unseeded.
+        # Derive a per-request seed from the episode's (group_key, sample_index) identity so a
+        # group's samples differ; an explicit user_data seed wins, no identity stays unseeded.
         if self._base_seed is not None and not (override and 'seed' in dict(override)):
             derived = self._derive_seed(traj)
             if derived is not None:
@@ -971,13 +833,7 @@ class MultiTurnRollout:
         return params
 
     def _derive_seed(self, traj: Trajectory) -> int | None:
-        """A per-(group, sample, attempt) seed: crc32 of the identity disperses without linear collisions.
-
-        ``group_attempt`` is part of the identity: a regenerated group is asked for samples
-        DIFFERENT from the ones it already produced, so under the default seed it must not
-        draw the same per-sample seeds again (that made ``dynamic_sample`` regenerate the very
-        trajectories it had just rejected). The attempt is 0 when the driver did not stamp one.
-        """
+        """A per-(group, sample, attempt) seed: crc32 of the identity; ``group_attempt`` ensures a regenerated group draws different seeds."""
         import zlib
         group_key = traj.get('group_key')
         sample_index = traj.get('sample_index')
@@ -1040,11 +896,7 @@ class MultiTurnRollout:
 
     @staticmethod
     def _run_tools(tool_manager: ToolManager, tool_calls: list[dict[str, Any]]) -> list[str]:
-        """Run one turn's calls together (one Env round trip per session).
-
-        A manager that answers with fewer results than calls leaves the rest
-        empty rather than shifting them onto the wrong call.
-        """
+        """Run one turn's calls together (one Env round trip per session); missing results stay empty rather than shifting onto the wrong call."""
         if hasattr(tool_manager, 'call_many'):
             contents = tool_manager.call_many(tool_calls)
         else:
@@ -1061,11 +913,8 @@ class MultiTurnRollout:
         ledger = ep.ledger
         ep.spent += 1
 
-        # The turn's completion budget must still fit under the template's max_length.
-        # With turns already banked, ending here is a truncated episode keeping them. On
-        # the FIRST turn nothing is banked, so cap the budget to the room left instead
-        # (a truncated partial response); not even one token fitting means there is no
-        # sample to make.
+        # The turn's budget must fit under max_length: with turns banked, end truncated;
+        # on the first turn cap the budget, and no room at all means no sample to make.
         params = ep.params
         if ledger.unfit(params):
             if ledger.turns:
@@ -1110,9 +959,8 @@ class MultiTurnRollout:
             return self._finish_tool_episode(ep)
 
         if not tool_calls:
-            # Markup that did not parse is the model asking for a tool, not declining
-            # one: hand back the parser's reason and let it write the call again. Not
-            # after a follow-up, where a reply that looks like a call is text.
+            # Unparsable markup is the model asking for a tool: hand back the parser's reason
+            # and retry; not after a follow-up, where a call-looking reply is text.
             parse_errors = [] if ep.followups else ledger.tool_call_errors(seq.decoded or '')
             if parse_errors:
                 if ep.malformed >= self.max_malformed_retries:
@@ -1175,11 +1023,7 @@ class MultiTurnRollout:
         return self._finish(ep, stuck_stop=ep.stuck_stop, tool_stop=ep.tool_stop, followups=ep.followups)
 
     def _grant_followup(self, ep: _Episode) -> bool:
-        """Ask for one more stage; True when the episode carries on.
-
-        Each granted follow-up buys the one extra generation it asked for, so an episode
-        that spent its whole tool budget still reaches the stages that read what it built.
-        """
+        """Ask for one more stage; True when the episode carries on. Each granted follow-up buys one extra generation."""
         if self.followup_fn is None or ep.followups >= MAX_FOLLOWUPS:
             return False
         ledger = ep.ledger
@@ -1227,9 +1071,8 @@ class MultiTurnRollout:
 
         def run() -> None:
             try:
-                # The agent program is a full third-party runtime, not a model-written tool
-                # script: the tool-script address-space cap would strangle it before its first
-                # request (defect108). Its containment is the harness timeout passed here.
+                # A full third-party runtime, not a model-written tool script: skip the tool-script
+                # memory cap; containment is the harness timeout passed here.
                 ep.exit = self.env.run_script(ep.episode_id, command, interpreter='shell',
                                               timeout=self.harness.timeout, cap_memory=False)
             except BaseException as error:  # noqa # reported by the step that reads the exit
@@ -1276,14 +1119,9 @@ class MultiTurnRollout:
         return self._finish(ep, segments=ep.segments, agent_exit_code=code)
 
     def _open_segment(self, ep: _Episode, request: EndpointRequest):
-        """Start a fresh segment from what the agent sent: freeze the old one under collect.
-
-        A history the agent rewrote (compacted, dropped a turn) or a tool change admits no
-        append, so the recorded segment is over whatever the rewrite left it at.
-        """
+        """Start a fresh segment from what the agent sent; freeze the old one under collect (a rewritten history admits no append)."""
         if self.segment_policy == 'collect' and ep.ledger is not None:
-            # The written-out segment freezes here: its account never changes again, so it
-            # merges into its own row now (identity on it already, from admission); the
+            # The written-out segment freezes here: merge it into its own row now; the
             # episode's other rows join it when the episode ends.
             ep.closed_rows.append(ep.ledger.merge(
                 ep.trajectory, turns=ep.ledger.turns, truncated=False,
@@ -1299,30 +1137,20 @@ class MultiTurnRollout:
         ledger = ep.ledger
         if (ep.last_reply is not None and tools_key == ep.tools_key and canonical
                 and canonical == ep.sent[:-1]):
-            # The same request a retry re-sends: answer with the reply it never saw, without
-            # sampling, recording or starting a segment (the no-new-content history would
-            # otherwise read as a rewrite and needlessly swap the ledger).
+            # A retry re-sending the same request: answer with the reply it never saw,
+            # without sampling, recording or swapping the ledger.
             request.reply.set_result(dict(ep.last_reply))
             return self._continue(ep)
         if (ledger is not None and ep.last_reply is not None
                 and ep.last_reply.get('finish_reason') == 'length'
                 and tools_key == ep.tools_key and canonical and canonical == ep.sent):
-            # Continue-on-length (chat protocol): the agent echoed the conversation ending with
-            # our truncated reply and asks for more of THAT turn. Detection is against the WIRE
-            # view (ep.sent), not ledger.messages: the ledger banks the decoded text with the
-            # template's end-of-turn marker, the agent echoes the marker-stripped wire content.
-            # Generating from the ledger's current state extends the open assistant message;
-            # opening a segment instead would re-encode an assistant-ending prompt and crash
-            # (defect110).
+            # Continue-on-length: detect against the WIRE view (ep.sent), not ledger.messages
+            # (the agent echoes marker-stripped content); extend the open turn, never re-encode.
             return self._continue_generation(ep, request, canonical, tools_key)
         merged_extends = False
         if ep.merged_content is not None and ledger is not None and tools_key == ep.tools_key and canonical:
-            # A continued turn reaches the agent as several wire messages it merges into ONE
-            # assistant message; reconstruct that merged view to recognise what comes back.
-            # The incoming ``canonical`` is built by _canonical, which ALWAYS strips content
-            # boundary whitespace, so the merged view must be canonicalised the same way or a
-            # whitespace-bearing merge reads as a rewrite (58b2b979 dropped this strip; the
-            # harness-gated echo_fold only models how pieces accumulate, not the wire form).
+            # Reconstruct the agent's merged view of a split turn; canonicalise it with the same
+            # whitespace strip _canonical applies, or a merge reads as a rewrite.
             merged_view = ep.sent[:ep.split_start] + [
                 ('assistant', ep.merged_content.strip(), ep.sent[-1][2], '')]
             if (ep.last_reply is not None and ep.last_reply.get('finish_reason') == 'length'
@@ -1330,9 +1158,8 @@ class MultiTurnRollout:
                 # Still truncated after the merge: continue the same turn again.
                 return self._continue_generation(ep, request, canonical, tools_key)
             if len(canonical) > len(merged_view) and canonical[:len(merged_view)] == merged_view:
-                # The merged turn plus what the environment added (tool results, a new
-                # question): an append onto the SAME ledger, so the banked assistant turn
-                # keeps its sampled tokens instead of being dropped with a fresh segment.
+                # Merged turn plus environment additions: append onto the SAME ledger so the
+                # banked assistant turn keeps its sampled tokens.
                 if not ledger.observe(request.messages[len(merged_view):]):
                     return self._end_agent_truncated(ep, request)
                 ep.merged_content = None
@@ -1344,17 +1171,15 @@ class MultiTurnRollout:
             ledger is not None and tools_key == ep.tools_key and len(canonical) > len(ep.sent)
             and canonical[:len(ep.sent)] == ep.sent)
         if noise is not None:
-            # Housekeeping traffic the agent program does not expect a generation for: the
-            # harness's reply answers it verbatim, costs no sampling, and rides the account
-            # masked (the pair keeps the conversation prefix aligned, the reply is not trained).
+            # Housekeeping traffic: the harness's reply answers verbatim, costs no sampling,
+            # and rides the account masked.
             message = noise.get('message') or {'role': 'assistant', 'content': ''}
             if extends:
                 if not ledger.observe(request.messages[len(ep.sent):] + [message]):
                     return self._end_agent_truncated(ep, request)
             else:
-                # A compaction or tool change the harness's own filter caught: swap the segment
-                # exactly as a generation request would and record the reply onto the fresh
-                # segment, so the account never drifts from the agent's real history.
+                # A rewrite the harness's filter caught: swap the segment as a generation request
+                # would and record the reply onto the fresh segment.
                 ledger = self._open_segment(ep, request)
                 ep.ledger = ledger
                 ep.segments += 1
@@ -1366,9 +1191,8 @@ class MultiTurnRollout:
             request.reply.set_result(dict(noise))
             return self._continue(ep)
         if extends:
-            # Token-in: what the agent added since our last reply (tool results, its own
-            # notes) is the environment's, appended masked. A merged continuation already
-            # observed its suffix above.
+            # Token-in: what the agent added since our last reply is the environment's,
+            # appended masked; a merged continuation already observed its suffix above.
             if not merged_extends and not ledger.observe(request.messages[len(ep.sent):]):
                 return self._end_agent_truncated(ep, request)
         else:
@@ -1425,24 +1249,16 @@ class MultiTurnRollout:
         return self._continue(ep)
 
     def _fold_merged(self, text: str) -> str:
-        """Fold one piece of a split turn the way the episode's agent folds its merged view.
-
-        The rule is the harness's (:meth:`CliAgent.echo_fold`; raw concatenation without a
-        harness). The accumulation and the recognition in ``_serve`` share this ONE rule.
-        """
+        """Fold one piece of a split turn the way the agent folds its merged view (``CliAgent.echo_fold``; raw concatenation without a harness)."""
         return self.harness.echo_fold(text) if self.harness is not None else text
 
     def _continue_generation(self, ep: _Episode, request: EndpointRequest, canonical: list,
                              tools_key: str) -> tuple[list, RolloutStatus]:
         """Extend the open assistant turn: the agent asked for more of a length-truncated reply.
 
-        The ledger already holds the conversation including the truncated reply, so the sampler
-        generates straight from its current state -- no re-encode (an assistant-ending prompt
-        refuses ``add_generation_prompt=True``), no new segment, no new turn. The reply carries
-        ONLY the continuation: chat-protocol agents concatenate it onto their partial message.
-        Tool calls are parsed on the MERGED wire text, since a call may complete across the
-        boundary; the merged content is tracked on the episode so the agent's folded view of
-        the split replies stays recognisable (defect110).
+        Generates from the ledger's current state (no re-encode, no new segment); the reply
+        carries only the continuation. Tool calls parse on the merged text since a call may
+        complete across the boundary.
         """
         ledger = ep.ledger
         params = self._request_params(ep, request.params)
@@ -1470,9 +1286,8 @@ class MultiTurnRollout:
         if ep.merged_content is None:
             ep.split_start = len(ep.sent) - 1
             ep.merged_content = self._fold_merged(prev_wire.get('content') or '')
-        # The fold applies the agent's own rule the recognition in ``_serve`` reads -- one
-        # rule on both sides, no protocol-layer bet on a specific agent's private
-        # behaviour (the attempt4 crash, defect110 follow-up).
+        # The fold applies the agent's own rule that _serve's recognition reads -- one rule
+        # on both sides.
         ep.merged_content = self._fold_merged(ep.merged_content + (message.get('content') or ''))
         ep.sent = canonical + [_canonical(message)]
         ep.tools_key = tools_key
@@ -1506,9 +1321,8 @@ class MultiTurnRollout:
 
     def _stream_episode(self, trajectory: Trajectory, params: SamplingParams, tool_manager: ToolManager | None):
         """The streaming loop proper; the env session above is held for all of it."""
-        # Message-level accounting, but template-aware so a reply's tool-call markup still
-        # parses. The feature stays a {'messages','tools'} dict with no input_ids, so
-        # sample_stream re-encodes the whole trajectory each turn.
+        # Message-level accounting, template-aware so tool-call markup parses; the feature
+        # has no input_ids, so sample_stream re-encodes the whole trajectory each turn.
         ledger = MessageLedger(label='stream', max_tokens=self.max_trajectory_tokens, template=self.template)
         opening_tools = None
         if 'tools' not in trajectory and tool_manager is not None:

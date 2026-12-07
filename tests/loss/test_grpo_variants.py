@@ -1,9 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Tests for the GRPO-family variants that reshape the surrogate beyond PPO clipping.
-
-Covers GPG, DRO, DPPO-TV, DPPO-KL, GeoMean and REAL, plus numeric assertions for the
-variants that previously had only a finite-loss smoke test (GSPO, SAPO, CISPO, DR-GRPO).
-"""
 import math
 
 import pytest
@@ -387,7 +382,7 @@ class TestREALLoss:
 
 
 class TestThinVariantCoverage:
-    """Numeric assertions for variants that previously only asserted ``isfinite``."""
+    """Numeric assertions for GSPO, SAPO, CISPO and DR-GRPO."""
 
     def test_gspo_uses_the_sequence_level_ratio(self):
         labels = torch.tensor([[1, 1]])
@@ -437,10 +432,8 @@ class TestThinVariantCoverage:
 
 
 class TestAdvancedControlsWithoutAdvantages:
-    """The advanced GRPO controls must mirror _base_grpo's zero-loss contract.
-
-    A loss-side probe without advantages (eval/validation, ref-only forward) used to
-    crash the advanced pipeline with TypeError on None."""
+    """The advanced GRPO controls must mirror _base_grpo's zero-loss contract when
+    advantages are absent (eval/validation, ref-only forward)."""
 
     def test_advanced_controls_zero_loss_without_advantages(self):
         torch.manual_seed(0)
@@ -467,16 +460,8 @@ class TestAdvancedControlsWithoutAdvantages:
 
 
 class TestOverlongFilterGate:
-    """The per-row ``truncated`` (overlong) flags exclude a sample only when ``overlong_filter`` is on.
-
-    The configured surrogate used to apply ``mask & ~truncated_mask`` unconditionally, so an overlapping
-    run -- ``rollout_importance_sampling_mode`` active forces the configured pipeline while
-    ``overlong_filter`` stays at its default False -- zeroed a whole sample's gradient whenever a
-    completion hit ``max_new_tokens`` (nonzero advantage, zero loss/grad). The fused-linear path
-    (``liger_fused_linear_grpo._fused_call``) already gates on ``overlong_filter``; these cases pin the
-    plain configured path to the same contract. Reverse-verification: restoring the unconditional mask
-    makes ``test_truncated_flag_is_ignored_when_overlong_filter_off`` go red (flagged loss drops to 0).
-    """
+    """Per-row ``truncated`` (overlong) flags exclude a sample only when ``overlong_filter``
+    is on; the plain configured path must match the fused-linear path's contract."""
 
     def _batch(self):
         inputs = {'labels': torch.tensor([[1, 1]])}

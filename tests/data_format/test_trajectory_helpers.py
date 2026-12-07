@@ -1,4 +1,5 @@
-# data_format helper tests (plan T10b-01..T10b-12).
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 import math
 
 import pytest
@@ -11,7 +12,7 @@ from twinkle.data_format.sampling import PoolingParams, PoolingResponse, pooling
 
 
 class TestPackUserData:
-    """T10b-01/T10b-09: pack -> get round-trip and value typing."""
+    """pack -> get round-trip and value typing."""
 
     @pytest.mark.parametrize('value', [42, 3.5, True, 'plain', None, {'a': [1, 2]}, [1, 'x']])
     def test_round_trip_preserves_type(self, value):
@@ -40,7 +41,7 @@ class TestPackUserData:
 
 
 class TestUserDataGet:
-    """T10b-02/T10b-03/T10b-04: the mapping guard, non-list inputs, duplicate keys."""
+    """The mapping guard, non-list inputs, duplicate keys."""
 
     def test_mapping_raises_with_fix_hint(self):
         with pytest.raises(TypeError, match='pack_user_data'):
@@ -65,7 +66,7 @@ class TestUserDataGet:
 
 
 class TestLastAssistantText:
-    """T10b-05/T10b-06/T10b-07: last assistant turn, part lists, missing assistant."""
+    """Last assistant turn, part lists, missing assistant."""
 
     def test_multi_turn_takes_last_assistant(self):
         traj = {'messages': [
@@ -95,7 +96,7 @@ class TestLastAssistantText:
 
 
 class TestAttachUserData:
-    """T10b-08: merging into a packed trajectory keeps the readable shape."""
+    """Merging into a packed trajectory keeps the readable shape."""
 
     def test_merge_keeps_existing_and_adds_new(self):
         traj = {'messages': [], 'user_data': pack_user_data({'a': 1})}
@@ -112,7 +113,7 @@ class TestAttachUserData:
 
 
 class TestPoolingHelpers:
-    """T10b-10/T10b-11: PoolingParams/PoolingResponse fields and pooling_to_list coercion."""
+    """PoolingParams/PoolingResponse fields and pooling_to_list coercion."""
 
     def test_pooling_to_list_tensor(self):
         out = pooling_to_list(torch.tensor([1.0, 2.0]))
@@ -142,7 +143,7 @@ class TestPoolingHelpers:
 
 
 class TestTypedDictContracts:
-    """T10b-12: the wire TypedDicts accept their documented shapes."""
+    """The wire TypedDicts accept their documented shapes."""
 
     def test_function_call_and_spec(self):
         call = FunctionCall(name='get_weather', arguments={'city': 'beijing'})

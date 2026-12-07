@@ -1,31 +1,6 @@
 #!/usr/bin/env python
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Test STANDALONE weight synchronization between MegatronModel and vLLM sampler.
-
-This script tests the checkpoint engine weight sync flow when the training
-model uses Megatron-Core (with TP/PP parallelism) and the inference sampler
-uses vLLM:
-
-    1. Create MegatronModel (with real weights, TP=2) and vLLMSampler (with dummy weights)
-    2. Sample with dummy weights → garbage output
-    3. Sync weights from MegatronModel → vLLMSampler via CheckpointEngineManager
-    4. Sample with synced weights → coherent output
-    5. Verify that outputs differ (proof that weights were synced)
-
-The Megatron bridge internally handles TP allgather during export, converting
-Megatron-format weights to HuggingFace format on-the-fly.
-
-Usage:
-    # 2 Megatron GPUs (TP=2) + 2 sampler GPUs (4 GPUs total, using GPUs 4-7)
-    CUDA_VISIBLE_DEVICES=4,5,6,7 python tests/sampler/test_megatron_weight_sync.py
-
-    # 2 Megatron GPUs (TP=2) + 1 sampler GPU (3 GPUs total)
-    CUDA_VISIBLE_DEVICES=4,5,6 python tests/sampler/test_megatron_weight_sync.py --sampler-gpus 1
-
-    # Custom model
-    CUDA_VISIBLE_DEVICES=4,5,6,7 TEST_MODEL_ID=Qwen/Qwen2.5-7B-Instruct \
-        python tests/sampler/test_megatron_weight_sync.py --tp-size 2
-"""
+"""Standalone Megatron -> vLLM weight-sync test; also runnable as a script with CUDA_VISIBLE_DEVICES set."""
 
 import argparse
 import logging
@@ -50,11 +25,8 @@ pytestmark = [pytest.mark.slow, pytest.mark.accel(4)]
 
 @pytest.fixture(autouse=True)
 def _twinkle_ray_isolation():
-    # twinkle.initialize is once-per-process: RayHelper caches the ResourceManager from the FIRST
-    # call and the shared registry's group config is first-write-wins. When the tiered suite runs
-    # several ray-mode weight-sync tests in one pytest process, a later test's different topology
-    # is silently ignored (it inherits this test's groups/placements) and leaked actors keep GPU
-    # memory. Release everything after each test so the next initialize builds its own topology.
+    # twinkle.initialize is once-per-process (first topology wins); shut down after each test so
+    # the next initialize builds its own topology and leaked actors release GPU memory.
     yield
     import twinkle
     twinkle.shutdown()
@@ -90,9 +62,7 @@ def get_model_path():
     return MODEL_ID
 
 
-# =============================================================================
 # Test: Megatron Standalone Weight Sync
-# =============================================================================
 
 
 @pytest.mark.skipif(
@@ -111,15 +81,7 @@ def test_megatron_weight_sync(
 ):
     """Test weight sync from MegatronModel to vLLMSampler via NCCL broadcast.
 
-    Architecture:
-        Model workers  : GPU 0 .. model_gpus-1   (Megatron, TP=tp_size, real weights)
-        Sampler workers: GPU model_gpus .. total-1 (vLLM, dummy weights)
-
-    The Megatron bridge converts weights from Megatron format to HuggingFace
-    format during export.  TP allgather is handled internally by the bridge.
-    Only model_actor[0] broadcasts via the checkpoint engine's NCCL group;
-    other model actors consume the generator (triggering TP allgather) but
-    do not participate in the broadcast.
+    Only model_actor[0] broadcasts; other model actors consume the generator to drive TP allgather.
     """
     import twinkle
     from twinkle import DeviceGroup, DeviceMesh
@@ -205,14 +167,8 @@ def test_megatron_weight_sync(
             'enforce_eager': False,
             'enable_sleep_mode': True,
             'enable_lora': True,
-            # Qwen3.5-27B is a hybrid (gated-delta-net / Mamba-style) model: each decode sequence
-            # needs one Mamba cache block. At gpu_memory_utilization=0.7 with CUDA graphs enabled
-            # on a 96GB H20, the full-27B-per-engine budget yields ~229 Mamba blocks, below vLLM's
-            # default max_num_seqs=256 -> EngineCore refuses to start ("max_num_seqs (256) exceeds
-            # available Mamba cache blocks (229)"). This test exercises weight sync + single-prompt
-            # sampling, not 256-way serving concurrency, so pin max_num_seqs to fit the declared
-            # memory budget (vLLM's own diagnostic recommends lowering it). Unrelated to the
-            # weight-sync property under test; assertions unchanged.
+            # Hybrid (Mamba-style) model: the Mamba cache budget at this memory utilization fits
+            # fewer blocks than vLLM's default max_num_seqs=256, so pin it lower or EngineCore won't start.
             'max_num_seqs': 128,
         },
         device_mesh=DeviceMesh.from_sizes(world_size=sampler_gpus, dp_size=sampler_gpus),
@@ -285,9 +241,7 @@ def test_megatron_weight_sync(
     return outputs_differ
 
 
-# =============================================================================
 # Main
-# =============================================================================
 
 
 def main():

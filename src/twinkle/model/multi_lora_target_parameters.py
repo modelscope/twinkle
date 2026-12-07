@@ -76,7 +76,7 @@ class TargetParameterLoraWrapper(nn.Module):
     def num_experts(self) -> int:
         # Check if the module has EP sharding info (for tensor experts)
         if hasattr(self.record.module, '_ep_local_end') and hasattr(self.record.module, '_ep_local_start'):
-            return self.record.module._ep_local_end - self.record.module._ep_local_start  # 在wrap_model的ep切分后会设置
+            return self.record.module._ep_local_end - self.record.module._ep_local_start  # Set by the EP sharding in wrap_model.
         # Check if the module has EP sharding info (for ModuleList experts)
         if hasattr(self.record.module, '_ep_experts_per_rank'):
             return self.record.module._ep_experts_per_rank

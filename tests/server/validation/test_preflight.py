@@ -1,12 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Preflight: everything decidable about a request before it is enqueued.
-
-The property under test is not "an error is returned" but *where* it is returned. A
-rejection that happens inside the queued task has already written a future record and
-fanned the call out to every data-parallel rank; a rejection in preflight has done
-neither. Each test therefore asserts on the side effects (future records, backend calls)
-as well as the status code.
-"""
 from __future__ import annotations
 
 import pytest
@@ -63,9 +55,7 @@ async def _call(self, body, adapter_name, token):
     return {'ok': True}
 
 
-# --------------------------------------------------------------------------- #
 # Backend resolution
-# --------------------------------------------------------------------------- #
 
 
 def test_backend_is_read_from_the_deployment_not_guessed():
@@ -74,9 +64,7 @@ def test_backend_is_read_from_the_deployment_not_guessed():
     assert resolve_backend(SimpleNamespace()) is None
 
 
-# --------------------------------------------------------------------------- #
 # Endpoint capability
-# --------------------------------------------------------------------------- #
 
 
 def test_megatron_rejects_the_split_gradient_endpoints_with_501():
@@ -86,8 +74,7 @@ def test_megatron_rejects_the_split_gradient_endpoints_with_501():
                 _Deployment('megatron'), model_types.AdapterRequest(adapter_name='a', training_id='training-a'), capability=capability)
         assert raised.value.error_code == 501
         assert 'forward_backward' in str(raised.value), 'the alternative endpoints must be named'
-    # f660300f: calculate_loss is deliberately NOT unsupported on megatron — it reports the
-    # loss the fused forward already recorded, so the wire accepts what the method face accepts.
+    # calculate_loss is supported on megatron: it reports the loss the fused forward already recorded.
     assert_request_supported(
         _Deployment('megatron'), model_types.AdapterRequest(adapter_name='a', training_id='training-a'),
         capability=BackendCapability.CalculateLoss)
@@ -122,9 +109,7 @@ async def test_capability_rejection_writes_no_future_and_calls_no_backend():
     assert deployment.claimed == [], 'no seq claim may be taken before preflight passes'
 
 
-# --------------------------------------------------------------------------- #
 # Backend-only parameters
-# --------------------------------------------------------------------------- #
 
 
 def test_a_megatron_only_parameter_is_rejected_on_transformers():
@@ -142,12 +127,7 @@ def test_a_transformers_only_parameter_is_rejected_on_megatron():
 
 
 def test_an_unset_backend_only_parameter_is_not_rejected():
-    """Only a *sent* value is checked.
-
-    This is why every restricted field is ``Optional[...] = None``: had one carried its
-    backend's own default, it would look sent on every request and the other half of the
-    fleet would reject everything.
-    """
+    """Only a *sent* value is checked; restricted fields must default to None so they don't look sent."""
     assert_request_supported(_Deployment('transformers'), model_types.SaveRequest(adapter_name='a', training_id='training-a'))
     assert_request_supported(_Deployment('megatron'), model_types.LoadRequest(adapter_name='a', name='ckpt', training_id='training-a'))
 
@@ -165,22 +145,12 @@ def test_every_restricted_field_is_optional_with_a_none_default():
                           f'targeted" would reject every request on the other backend: {offenders}')
 
 
-# --------------------------------------------------------------------------- #
 # Passthrough keys are forwarded, not judged
-# --------------------------------------------------------------------------- #
 
 
 def test_a_real_parameter_read_from_kwargs_is_not_rejected():
-    """The case that removed the passthrough spelling check.
-
-    ``InputProcessor`` declares ``padding_free`` and reads ``padding_side`` via
-    ``kwargs.get`` -- both are real parameters, and ``inspect.signature`` only sees the
-    first. A similarity check scored them 0.75 and rejected
-    ``set_processor('InputProcessor', padding_side='right')``, a call used throughout the
-    cookbook and the E2E suite. No threshold fixes that: it also has to catch
-    ``bate`` -> ``beta`` at 0.5. Rejecting valid requests is worse than missing a typo, so
-    passthrough contents are forwarded unjudged.
-    """
+    """Passthrough contents are forwarded unjudged: kwargs.get parameters are invisible to
+    inspect.signature, so a spelling/similarity check would reject valid requests."""
     assert_request_supported(
         _Deployment(),
         model_types.SetProcessorRequest(
@@ -204,17 +174,11 @@ def test_no_plugin_download_happens_during_validation(monkeypatch):
         model_types.SetLossRequest(loss_cls='ms://someone/MyLoss', adapter_name='a', init_kwargs={'beta': 0.1}, training_id='training-a'))
 
 
-# --------------------------------------------------------------------------- #
 # Forwarding
-# --------------------------------------------------------------------------- #
 
 
 def test_control_fields_are_never_forwarded_to_the_backend():
-    """``inputs`` / ``adapter_name`` / ``seq_id`` are already passed explicitly.
-
-    Forwarding them again would duplicate a keyword argument, or leak a protocol field
-    into a backend signature.
-    """
+    """Control fields are passed explicitly; forwarding them again would duplicate a kwarg."""
     body = model_types.ForwardBackwardTaskRequest(
         inputs=[{'input_ids': [1, 2]}], adapter_name='a', seq_id=3, task='embedding', training_id='training-a')
     assert backend_kwargs(body) == {'task': 'embedding'}
@@ -248,9 +212,7 @@ def test_plugin_identifiers_are_not_forwarded_as_kwargs():
 if __name__ == '__main__':
     raise SystemExit(pytest.main([__file__, '-v']))
 
-# --------------------------------------------------------------------------- #
 # Sampler weights from a Hybrid deployment
-# --------------------------------------------------------------------------- #
 
 
 def test_hybrid_deployment_refuses_sampler_weights():

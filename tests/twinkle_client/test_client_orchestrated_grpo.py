@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 from threading import Lock
 from types import SimpleNamespace
 

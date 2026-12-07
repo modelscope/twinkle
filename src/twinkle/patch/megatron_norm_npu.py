@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Direct NPU RMSNorm dispatch for frozen normalization weights."""
 
 import inspect
 import torch

@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Test dataset packing: normal packing, iterable packing (cyclic=True/False)"""
 import os
 import pytest
 from pathlib import Path
@@ -106,9 +105,7 @@ class TestIterablePackingDataset:
         return dataset
 
     def _assert_reaped(self, workers):
-        """P4: every packing child must be signalled, joined and reaped -- no live orphan,
-        no unreaped zombie. The workers block on queue.get(); before the lifecycle fix they
-        stayed alive (py-spy caught them 16 minutes after their test ended)."""
+        """Every packing child must be signalled, joined and reaped: no live orphan, no unreaped zombie."""
         assert workers, 'pack_dataset must have started workers'
         for worker in workers:
             worker.join(timeout=30)

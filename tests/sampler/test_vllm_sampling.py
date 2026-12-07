@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 """Token-only sampling, batch cleanup and checkpoint write boundaries."""
 from __future__ import annotations
 

@@ -1,10 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Client_Future_Layer: the one polling implementation in Twinkle_Client.
-
-Public client methods keep their synchronous signatures by calling :func:`resolve`;
-no future object is ever exposed. Private module (underscore name) because it is
-never imported by Twinkle_Server.
-"""
+"""Client-side polling via :func:`resolve`; private module, never imported by Twinkle_Server."""
 from __future__ import annotations
 
 import logging
@@ -22,15 +17,12 @@ from twinkle_client.http.context import capture_transport
 
 logger = logging.getLogger('twinkle_client')
 
-# An independent constant, NOT derived from any server-side timeout: the server
-# guarantees a task reaches a terminal state, so this is only "how long the client is
-# willing to wait". Deliberately different from the server's execution_timeout fallback
-# so a reader does not think the two are related.
+# Client-side wait budget only, NOT derived from any server timeout; deliberately
+# different from the server's execution_timeout fallback.
 _DEFAULT_TOTAL_TIMEOUT = 7200.0
 
-# A 404 is Retrieve_Endpoint's verdict after a whole Long_Poll_Window, but state
-# jitter (Redis blip, actor restart) can hide an in-flight record for one window,
-# so bound-retry before declaring the record lost.
+# State jitter (Redis blip, actor restart) can hide an in-flight record for one
+# long-poll window, so bound-retry 404s before declaring the record lost.
 _NOT_FOUND_RETRY_MAX = 3
 
 # 5xx / 408 / connection errors are retried with exponential backoff.
@@ -46,10 +38,9 @@ def _cancel_url(transport: ClientTransport) -> str:
 
 
 def _best_effort_cancel(request_id: str, transport: ClientTransport) -> None:
-    """Ask the server to drop a task when the caller abandons the wait (e.g. Ctrl-C).
+    """Best-effort cancel when the caller abandons the wait (e.g. Ctrl-C).
 
-    Never raises: a failed cancel must not mask the original interrupt. The server
-    only drops not-yet-started tasks, so a running task is unaffected.
+    Never raises; the server only drops not-yet-started tasks.
     """
     try:
         transport.post(_cancel_url(transport), json_data={'request_id': request_id}, timeout=2)
@@ -60,11 +51,7 @@ def _best_effort_cancel(request_id: str, transport: ClientTransport) -> None:
 def _post_retrieve(
     request_id: str, transport: ClientTransport, *, http_request_id: str, after_progress: int | None = None
 ) -> TaskEnvelope:
-    """POST one retrieve and parse the reply into a TaskEnvelope.
-
-    Raises ``requests.HTTPError`` (a :class:`TwinkleHTTPError` after the client
-    error-parsing change lands) on a non-2xx response.
-    """
+    """POST one retrieve and parse the reply; raises ``requests.HTTPError`` on non-2xx."""
     body: dict[str, Any] = {'request_id': request_id}
     if after_progress is not None:
         body['after_progress'] = after_progress
@@ -92,12 +79,8 @@ def _log_queue_state(reply: TaskEnvelope) -> None:
 def _unwrap(env: TaskEnvelope, model_cls) -> Any:
     """Turn a terminal TaskEnvelope into a return value or an exception.
 
-    Takes the envelope *whole* rather than destructured fields: the submit and
-    retrieve paths must not be able to pass different subsets. A signature like
-    ``(status, result, request_id, model_cls, error=None)`` would let the submit
-    path simply never pass ``error`` -- and then every failure completing inside
-    the Inline_Fast_Path window would raise 'no recorded payload' while its real
-    payload sat unread.
+    Takes the envelope whole so the submit and retrieve paths cannot pass
+    different field subsets (e.g. silently dropping ``error``).
     """
     if env.status == 'failed':
         p = env.error
@@ -130,13 +113,8 @@ def resolve(
 ) -> Any:
     """Block until ``submit``'s task reaches a terminal state, then return its result.
 
-    A terminal submit envelope is unwrapped directly, issuing no Retrieve_Endpoint
-    request at all (single round trip for control-plane ops). Otherwise the same
-    ``_unwrap`` is applied to each retrieve reply, so a failure inside the
-    Inline_Fast_Path window and one observed via retrieve take an identical path.
-
-    The main loop never sleeps: waiting is delegated to Retrieve_Endpoint's
-    long-poll. Only transport retries back off.
+    A terminal submit envelope is unwrapped directly with no retrieve request.
+    Waiting is delegated to the retrieve long-poll; only transport retries back off.
     """
     cursor = 0
 

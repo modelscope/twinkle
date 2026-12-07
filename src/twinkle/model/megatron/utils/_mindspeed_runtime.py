@@ -1,9 +1,9 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 """MindSpeed runtime bootstrap for Twinkle's Megatron NPU path.
 
-This module deliberately keeps two phases separate:
-1. Early import-time patching via ``mindspeed.megatron_adaptor`` before
-   ``mcore_bridge`` is imported.
-2. Runtime args synthesis and ``repatch()`` once ``ModelConfig`` exists.
+Two phases stay separate: import-time patching via ``mindspeed.megatron_adaptor`` BEFORE
+``mcore_bridge`` is imported, then runtime args synthesis / ``repatch()`` once ModelConfig exists.
 """
 
 import argparse
@@ -29,10 +29,8 @@ def _is_npu() -> bool:
 def ensure_mindspeed_adaptor_patched() -> None:
     """Import the installed MegatronAdaptor or legacy MindSpeed stack before mcore/TE.
 
-    ``mcore_bridge.__init__`` immediately imports its patcher, and that patcher
-    pulls in ``megatron.core`` and TE symbols at module import time. MindSpeed's
-    patch stack must land before that import chain, otherwise TE symbols and
-    ``torch.compile``-related hooks are bound too early.
+    ``mcore_bridge.__init__`` pulls in megatron.core and TE symbols at import time; MindSpeed's
+    patch stack must land before that chain or TE symbols bind too early.
     """
     global _MINDSPEED_IMPORTED, _MEGATRON_ADAPTOR_IMPORTED
     if not _is_npu() or _MINDSPEED_IMPORTED or _MEGATRON_ADAPTOR_IMPORTED:
@@ -79,9 +77,8 @@ def _is_runtime_value(value: Any) -> bool:
 def _compute_optimization_level(config: Any) -> int:
     num_moe_experts = getattr(config, 'num_moe_experts', None)
     has_moe = num_moe_experts not in (None, 0, 1)
-    # MindSpeed's context-parallel feature stack is gated behind optimization
-    # level 2. If Twinkle launches a CP run with the default level 0, the CP
-    # patch set never gets registered and ring state stays uninitialized.
+    # MindSpeed's context-parallel feature stack is gated behind optimization level 2; at the
+    # default level 0 the CP patch set never registers and ring state stays uninitialized.
     if int(getattr(config, 'context_parallel_size', 1) or 1) > 1:
         return 2
     if getattr(config, 'multi_latent_attention', False):
@@ -96,11 +93,9 @@ def _compute_optimization_level(config: Any) -> int:
 def _force_megatron_cp_te_patch(runtime_args: argparse.Namespace) -> None:
     """Twinkle-side override for MindSpeed TE CP class selection on NPU.
 
-    MindSpeed 0.15.3 routes TE context parallel through a factory that only
-    accepts `kvallgather_cp_algo`. Twinkle still wants the default
-    `megatron_cp_algo` ring path for the Megatron smoke, so we override the TE
-    class back to the older `MindSpeedCPDotProductAttention` from the Twinkle
-    runtime layer instead of changing MindSpeed sources.
+    MindSpeed 0.15.3's TE CP factory only accepts `kvallgather_cp_algo`; Twinkle wants the default
+    `megatron_cp_algo` ring path, so override the TE class back to `MindSpeedCPDotProductAttention`
+    from the Twinkle runtime layer instead of changing MindSpeed sources.
     """
     if not _is_npu():
         return
@@ -124,12 +119,9 @@ def _force_megatron_cp_te_patch(runtime_args: argparse.Namespace) -> None:
 def _ensure_megatron_cp_ring_state(runtime_args: argparse.Namespace) -> None:
     """Initialize MindSpeed's ring CP globals when the default path is selected.
 
-    MindSpeed 0.15.x already owns the real ring-attention logic, but Twinkle can
-    still end up with the TE class patched back to the legacy CP path while the
-    ring globals remain unset. If that happens, the first forward dies in
-    ``get_ring_ranks_for_intra_window()`` even though the model parallel groups
-    are already up. We repair the MindSpeed module state here, from Twinkle, so
-    the shared runtime behavior stays intact without editing MindSpeed sources.
+    The TE class can be patched back to the legacy CP path while the ring globals remain unset,
+    which kills the first forward in ``get_ring_ranks_for_intra_window()``; repair the module
+    state here without editing MindSpeed sources.
     """
     if not _is_npu():
         return
@@ -160,12 +152,10 @@ def _ensure_megatron_cp_ring_state(runtime_args: argparse.Namespace) -> None:
 
 
 def build_mindspeed_runtime_args(config: Any) -> argparse.Namespace:
-    """Build the runtime namespace MindSpeed 0.15.3 consumes on NPU.
+    """Build the runtime namespace MindSpeed consumes on NPU.
 
-    We start from MindSpeed feature defaults and overlay the current
-    ``ModelConfig`` values. The config object is already the single source of
-    truth in the new Twinkle + mcore-bridge architecture, so we do not keep a
-    second Twinkle-side args protocol here.
+    Starts from MindSpeed feature defaults and overlays the current ``ModelConfig`` values
+    (the single source of truth; no second Twinkle-side args protocol).
     """
     from mindspeed.args_utils import get_mindspeed_args
 

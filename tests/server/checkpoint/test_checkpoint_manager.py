@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 """Real filesystem save transactions shared by Tinker and Twinkle handlers."""
 import asyncio
 import threading
@@ -187,13 +189,14 @@ async def test_same_model_saves_are_serialized(manager):
 @pytest.mark.asyncio
 async def test_cancelling_lock_waiter_does_not_block_following_saves(manager, monkeypatch):
     import twinkle_server.checkpoint.checkpoint_manager as module
+    loop = asyncio.get_running_loop()
     started, finish, waiting_for_lock = asyncio.Event(), asyncio.Event(), asyncio.Event()
     acquire = module.acquire_lock
 
     def observe_acquire(lock, blocking=False):
         acquired = acquire(lock, blocking=blocking)
         if not acquired:
-            waiting_for_lock.set()
+            loop.call_soon_threadsafe(waiting_for_lock.set)
         return acquired
 
     monkeypatch.setattr(module, 'acquire_lock', observe_acquire)
@@ -363,6 +366,24 @@ async def test_missing_backend_weights_does_not_publish_checkpoint(manager):
 
 
 @pytest.mark.asyncio
+async def test_checkpoint_staging_does_not_block_replica_health(manager, monkeypatch):
+    from twinkle_server.checkpoint import checkpoint_manager as storage
+
+    loop = asyncio.get_running_loop()
+    probe_answered = threading.Event()
+    make_files = storage._CheckpointFiles
+
+    def slow_staging(*args):
+        loop.call_soon_threadsafe(probe_answered.set)
+        assert probe_answered.wait(1), 'Checkpoint staging blocked the replica event loop'
+        return make_files(*args)
+
+    monkeypatch.setattr(storage, '_CheckpointFiles', slow_staging)
+    _, directory = await manager.save_training('run', 'step', _writer('weights'))
+    assert Path(directory, 'weights').read_text() == 'weights'
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('save_method', ['save_training', 'save_sampler'])
 async def test_checkpoint_metadata_does_not_block_replica_health(manager, monkeypatch, save_method):
     loop = asyncio.get_running_loop()
@@ -479,13 +500,14 @@ async def test_restore_source_survives_until_reader_finishes(manager, monkeypatc
     from twinkle_server.checkpoint import checkpoint_manager as storage
 
     _, public_path = await manager.save_training('run', 'step', _writer('old'))
+    loop = asyncio.get_running_loop()
     blocked = asyncio.Event()
     acquire = storage.acquire_lock
 
     def observe_lock(lock, blocking):
         acquired = acquire(lock, blocking)
         if not acquired:
-            blocked.set()
+            loop.call_soon_threadsafe(blocked.set)
         return acquired
 
     monkeypatch.setattr(storage, 'acquire_lock', observe_lock)
@@ -517,12 +539,25 @@ async def test_load_and_resume_use_public_directory_while_sampler_cache_uses_ver
         other.resolve_checkpoint_dir(uri)
 
 
-@pytest.mark.parametrize('path', ['org/model', '/external/checkpoint', './relative/checkpoint'])
+@pytest.mark.parametrize('path', ['/external/checkpoint', './relative/checkpoint'])
 def test_external_load_paths_are_preserved(manager, path):
     load = manager.resolve_load_path(path)
     assert load.checkpoint_name == path and load.checkpoint_dir is None
-    assert not load.is_twinkle_path
+    assert load.managed_directory is None
     assert manager.resolve_checkpoint_dir(path) == path
+
+
+def test_weights_metadata_routes_only_external_models_to_hub(manager, monkeypatch):
+    from unittest.mock import Mock
+
+    hub = Mock(return_value={'base_model': 'test-model'})
+    monkeypatch.setattr(manager, '_get_weights_info_from_hub', hub)
+    for path in ('twinkle://malformed', 'twinkle://missing/weights/step', 's3://bucket/step', 'oss://bucket/step'):
+        assert manager.get_weights_info(path) is None
+        with pytest.raises(ValueError):
+            manager.resolve_load_path(path)
+    assert manager.get_weights_info('org/model') == hub.return_value
+    hub.assert_called_once_with('org/model')
 
 
 @pytest.mark.asyncio

@@ -1,6 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Shared instance startup, allocation, shutdown and monitoring budgets."""
-
 from pydantic import BaseModel, ConfigDict, Field
 
 

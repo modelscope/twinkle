@@ -1,4 +1,4 @@
-"""Numerical contracts for rollout accounting, padding and durable records."""
+# Copyright (c) ModelScope Contributors. All rights reserved.
 
 import math
 

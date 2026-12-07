@@ -17,7 +17,7 @@ from twinkle_server.model.pool.router import TrainingRouter
 
 
 async def _setup_full_instance():
-    """Full-mode slots belong to the controller, not the retired model create route."""
+    """Full-mode slots belong to the controller."""
     controller, state, runtime, _ = await setup(backend=FakeBackend())
     raw = controller.config.model_dump()
     raw['models'][1]['config']['max_replicas'] = 1

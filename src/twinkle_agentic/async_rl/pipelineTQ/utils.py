@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Shared configuration helpers for synchronous and asynchronous RL runners."""
 
 from __future__ import annotations
 

@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 from twinkle.data_format import SamplingParams
 from twinkle_client.http import ClientContext, ClientTransport
 from twinkle_client.sampler.vllm_sampler import vLLMSampler

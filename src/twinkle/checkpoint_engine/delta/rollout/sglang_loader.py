@@ -1,23 +1,13 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 """In-process sparse delta apply for SGLang, loaded via ``custom_weight_loader``.
 
-SGLang's ``update_weights_from_tensor`` supports pluggable loaders: when the request's
-``load_format`` names an import path registered in the server args' ``custom_weight_loader``
-list, SGLang ``dynamic_import``s it inside every TP worker process and calls
-``loader(model, named_tensors)``. That is exactly the hook a sparse delta needs: the delta
-payload is decoded and applied in place onto SGLang's live weights (masked overwrite of only
-the changed positions), so the receiver never stages a full-model mirror anywhere -- peak
-memory is one decode chunk, independent of model size.
+Wire contract per flush:
 
-Wire contract (what the delta collect engine sends per flush, see
-:mod:`..transport.collect_engine`):
-
-* ``__delta_spec__``  -- uint8 tensor holding a JSON manifest
+* ``__delta_spec__`` -- uint8 tensor holding a JSON manifest
   ``{"encoding", "params": [DeltaParam-dict...], "checksum"}``.
-* ``__positions__`` -- uint8 blob of packed positions; per-param slices are byte offsets
-  ``pos_start:pos_end`` (``indices`` packs little-endian int32 absolute positions). Absent
-  for values-only (dense) flushes.
-* ``__values__``   -- the changed values in the flush's (uniform) dtype; per-param slices are
+* ``__positions__`` -- uint8 blob; per-param slices are byte offsets ``pos_start:pos_end``
+  (``indices`` packs little-endian int32 absolute positions). Absent for dense flushes.
+* ``__values__`` -- the changed values in the flush's uniform dtype; per-param slices are
   element offsets ``val_start:val_end``.
 """
 from __future__ import annotations
@@ -60,13 +50,10 @@ def apply_delta(model: torch.nn.Module, named_tensors: Iterable[tuple[str, torch
 
 
 def _assert_no_nan(model: torch.nn.Module, names: Iterable[str]) -> None:
-    """Fail loud when a NaN reached a parameter this flush wrote: either the masked write let its
-    sentinel through (a loader writing through a path ``_masked_copy`` does not cover) or the
-    trainer sent NaN weights. A silent NaN weight surfaces much later as ``loss=nan`` on the
-    trainer (defect71), far from the write that caused it.
+    """Fail loud when a NaN reached a parameter this flush wrote (masked-write leak or trainer NaN).
 
-    Only the written parameters (``names``) are read, so the cost follows the flush and not the
-    model size, and the per-parameter results are OR'ed on the device: one sync decides."""
+    Only the written parameters (``names``) are read; results are OR'ed on the device, one sync.
+    """
     params = dict(model.named_parameters())
     written = [(name, params[name]) for name in dict.fromkeys(names)
                if name in params and params[name].is_floating_point()]
@@ -83,9 +70,7 @@ def _assert_no_nan(model: torch.nn.Module, names: Iterable[str]) -> None:
 def _densify(encoding: str, patch: DeltaPatch) -> torch.Tensor:
     """One patch as a full-shape tensor: dense values are reshaped, sparse ones NaN-masked.
 
-    The int32 position view is reinterpreted (8 B/element transient) rather than unpacked
-    per byte, and the NaN sentinel keeps the masked ``copy_`` below on-stream -- no
-    device-to-host sync per parameter.
+    The NaN sentinel keeps the masked ``copy_`` on-stream -- no device-to-host sync per parameter.
     """
     if encoding == 'dense':
         return patch.values.to(patch.dtype).view(patch.shape)
@@ -103,19 +88,9 @@ def _densify(encoding: str, patch: DeltaPatch) -> torch.Tensor:
 def _masked_copy() -> Iterator[None]:
     """Temporarily make ``Tensor.copy_`` and ``Tensor.__setitem__`` skip NaN positions in the source.
 
-    SGLang's per-model ``load_weights`` ultimately lands on ``param.copy_(loaded)`` (possibly
-    on a narrowed TP slice). Under this context a NaN-masked source overwrites only the changed
-    positions; fully dense sources (the first full-seed flush) degenerate to a plain copy.
-
-    Some loaders -- notably sglang's ``mamba_v2_sharded_weight_loader`` -- write through index
-    assignment (``param.data[boundary:boundary+take] = loaded[...]``) rather than ``copy_``. That
-    path bypassed the ``copy_`` patch and let the sparse-delta NaN sentinel leak into the model
-    (defect71: delta_sharded loss=nan while full-sync stayed finite), so ``__setitem__`` is masked
-    the same way. Only floating-point tensor values are touched; dense values pass through unchanged.
-
-    The NaN sentinel assumes the model's own weights never legitimately contain NaN -- the same
-    assumption the bf16 bitwise diff on the trainer side makes (a NaN weight would not round-trip
-    the shard snapshot comparison anyway).
+    Both are masked because some loaders write through index assignment rather than ``copy_``.
+    Only floating-point tensor values are touched; dense sources degenerate to a plain copy.
+    The NaN sentinel assumes the model's own weights never legitimately contain NaN.
     """
     orig_copy = torch.Tensor.copy_
     orig_setitem = torch.Tensor.__setitem__

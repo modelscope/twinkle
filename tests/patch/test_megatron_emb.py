@@ -1,11 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Headless-embedding gate for the megatron embedding patches (defect124).
-
-mcore-bridge builds task_type='embedding' GPTModels with ``output_layer = None``
-(register-then-None leaves None in ``_modules``); the passthrough patch must skip
-such owners instead of dereferencing ``None.forward``, while the pooling hook
-still attaches to the headless last-PP chunk.
-"""
+"""The passthrough patch must skip headless owners (``output_layer = None``) instead of
+dereferencing ``None.forward``; the pooling hook still attaches to the headless last-PP chunk."""
 import torch
 import torch.nn.functional as F
 

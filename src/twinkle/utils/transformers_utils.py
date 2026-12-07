@@ -1,4 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
+import importlib
 import re
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
 
@@ -17,14 +18,36 @@ def is_flash_attention_implementation(attn_implementation: Any) -> bool:
     return 'flash_attention' in normalized or 'flash_attn' in normalized
 
 
+# GatedDeltaNet classes twinkle patches; matched on exact (module, class name) so user
+# subclasses do not inherit support through the MRO.
+GATED_DELTA_NET_CLASSES = (
+    ('transformers.models.qwen3_5.modeling_qwen3_5', 'Qwen3_5GatedDeltaNet'),
+    ('transformers.models.qwen3_5_moe.modeling_qwen3_5_moe', 'Qwen3_5MoeGatedDeltaNet'),
+    ('transformers.models.qwen4_exp.modeling_qwen4_exp', 'Qwen4ExpTextGatedDeltaNet'),
+    ('transformers.models.qwen4_moe.modeling_qwen4_moe', 'Qwen4MoeTextGatedDeltaNet'),
+)
+
+
+def is_gated_delta_net(module: Any) -> bool:
+    """Whether ``module`` is exactly one of :data:`GATED_DELTA_NET_CLASSES`."""
+    cls = type(module)
+    return (cls.__module__, cls.__name__) in GATED_DELTA_NET_CLASSES
+
+
+def iter_gated_delta_net_classes():
+    """Yield the :data:`GATED_DELTA_NET_CLASSES` importable with the installed transformers."""
+    for module_name, class_name in GATED_DELTA_NET_CLASSES:
+        try:
+            yield getattr(importlib.import_module(module_name), class_name)
+        except Exception:
+            continue
+
+
 def unwrap_tokenizer(processor: Any) -> Any:
     """The tokenizer behind ``processor``; ``processor`` itself when it already is a tokenizer.
 
-    ``.tokenizer`` is unwrapped only when the processor is not a ``PreTrainedTokenizerBase``.
-    ``MistralCommonBackend`` (tekken) IS a ``PreTrainedTokenizerBase`` -- it carries the pad / eos
-    ids -- yet also exposes a ``.tokenizer`` holding the raw ``mistral_common`` object, which has
-    neither; an unconditional unwrap grabs that inner object. Every "tokenizer of whatever processor
-    was loaded" lookup goes through here, so the rule has one owner.
+    ``.tokenizer`` is unwrapped only when the processor is not a ``PreTrainedTokenizerBase``:
+    ``MistralCommonBackend`` is one, yet its inner ``.tokenizer`` lacks the pad/eos ids.
     """
     from transformers import PreTrainedTokenizerBase
 
@@ -43,28 +66,12 @@ def align_logps_to_mask(
 ) -> Optional['torch.Tensor']:
     """Scatter ragged per-sample values onto the trainable positions of ``mask``.
 
-    Two per-sample forms are supported, disambiguated by length exactly like
-    ``GRPOLoss._pad_and_align_to_batch`` (the two MUST agree, otherwise the metric
-    reports ratios computed on different tokens than the loss optimises):
-      * Response-only form (``len == mask[i].sum()``): scattered directly.
-      * Full-sequence form (``len >= mask.shape[1]``, right-padded): sliced to
-        ``seq_len`` and indexed by ``mask[i]`` first.  This is what a ref/old model
-        forward returns; its padding width is the max over the WHOLE micro batch
-        before the dp split, so it is routinely LONGER than the local ``logps``
-        (which is padded only to the local rank's max).  Taking ``vals[:n_pos]``
-        instead would read prompt positions and silently misalign every ratio.
-      * Unpadded full-sequence form (``last masked position < len < seq_len``): the
-        masked positions are gathered directly -- the same contract the loss side
-        (``GRPOLoss._pad_and_align_to_batch``) enforces for per-sample RL fields
-        that arrive un-padded while the batch is right-padded.
-    Anything shorter than its farthest masked position is unusable: with ``strict``
-    (the default, every ratio/advantage consumer) it is rejected exactly like
-    ``GRPOLoss._pad_and_align_to_batch`` -- a silent zero would report ratios on tokens
-    the loss never optimises. Only the sampler-reconciliation lane passes
-    ``strict=False``: its whole job is to REPORT such gaps (sampler_token_delta), so a
-    short row contributes zero coverage there instead of killing the panel. That lane
-    also passes ``broadcast_scalar=False``: its rows are per-token logps, so a 1-element
-    row is a one-token response (possibly short), never a scalar to broadcast.
+    Supported forms, disambiguated by length exactly like ``GRPOLoss._pad_and_align_to_batch``
+    (the two must agree): response-only (``len == mask[i].sum()``), right-padded full-sequence
+    (``len >= seq_len``; index by the mask, never ``vals[:n_pos]``), and unpadded full-sequence
+    (``last masked position < len < seq_len``). Rows shorter than their farthest masked position
+    raise with ``strict`` (default); only the sampler-reconciliation lane passes ``strict=False``
+    and ``broadcast_scalar=False`` to report gaps instead of failing.
     """
     import torch
 
@@ -111,9 +118,8 @@ def align_logps_to_mask(
             # Padded full-sequence form: select the masked positions.
             result[i, pos] = vals[:seq_len][mask[i]]
         elif n > 0 and last_pos < n:
-            # Unpadded full-sequence form -- the same contract the loss side enforces
-            # (GRPOLoss._pad_and_align_to_batch): per-sample RL fields may arrive
-            # un-padded while the batch is right-padded; select the masked positions.
+            # Unpadded full-sequence form (same contract as GRPOLoss._pad_and_align_to_batch):
+            # select the masked positions.
             result[i, pos] = vals[pos]
         else:
             # Shorter than the farthest masked position: unusable for every consumer.
@@ -244,11 +250,9 @@ def get_modules_to_not_convert(model):
 def get_llm_model(model, *, model_meta=None, inner_backbone: bool = True):
     """Best-effort extraction of the LLM module from a (possibly wrapped) model.
 
-    This mirrors the common pattern used by Swift/PEFT/Accelerate stacks:
-    - unwrap parallel wrappers (DDP/FSDP/Accelerate)
-    - unwrap PEFT/Swift wrappers (if present)
-    - use `model_meta.model_arch.language_model` to locate the LLM in multimodal models
-    - optionally return the inner backbone (e.g. `QwenModel`/`LlamaModel`) via `.model`
+    Unwraps parallel (DDP/FSDP/Accelerate) and PEFT/Swift wrappers, locates the LLM via
+    ``model_meta.model_arch.language_model``, and optionally returns the inner backbone
+    (e.g. ``QwenModel``/``LlamaModel``) via ``.model``.
     """
     # 1) Unwrap parallel wrappers (Accelerate).
     try:

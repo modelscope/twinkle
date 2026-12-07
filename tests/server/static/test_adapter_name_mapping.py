@@ -1,19 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Static check: model backend calls map the tenant adapter name (F002 / P002).
-
-``run_submit`` hands each ``backend_call`` a *tenant-scoped* adapter name
-(``training_id``). Before that reaches a backend model method it must be
-translated by ``ModelManagement.resolve_model_adapter_name`` — which returns
-``''`` in full-parameter mode (the empty-string default optimizer group) and the
-name unchanged in LoRA mode. The inline forward/backward/step endpoints did this;
-the ``*_from_data_plane`` endpoints originally passed the raw tenant name, so a
-full-mode data-plane request drove the wrong optimizer group.
-
-This guard fails if any ``self.call_backend(...)`` in ``model/twinkle_handlers.py``
-passes ``adapter_name`` as the bare local (i.e. unmapped). Passing the raw name
-*positionally* (as ``add_adapter_to_model`` does when creating a tenant adapter)
-is intentionally not a keyword and is therefore not flagged.
-"""
+"""call_backend keyword adapter_name in model/twinkle_handlers.py must be wrapped by
+resolve_model_adapter_name; positional adapter names (adapter creation) are intentionally not flagged."""
 from __future__ import annotations
 
 import ast

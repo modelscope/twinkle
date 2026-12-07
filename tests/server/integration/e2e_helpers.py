@@ -1,10 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Shared utilities for E2E integration tests.
-
-Provides reusable helpers for server health check, client initialization,
-dataset preparation, and test assertions across all 12 test combinations
-(2 backends x 2 clients x 3 tasks).
-"""
+"""Shared utilities for E2E integration tests: health check, clients, datasets, assertions."""
 from __future__ import annotations
 
 import math
@@ -14,9 +9,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
-# ═══════════════════════════════════════════════════════════════════════════
 # Constants
-# ═══════════════════════════════════════════════════════════════════════════
 
 BASE_MODEL = 'Qwen/Qwen3.5-4B'
 MODEL_ID = f'ms://{BASE_MODEL}'
@@ -36,9 +29,7 @@ def get_backend() -> str:
     return backend
 
 
-# ═══════════════════════════════════════════════════════════════════════════
 # Server Health Check
-# ═══════════════════════════════════════════════════════════════════════════
 
 def wait_for_server(url: str = BASE_URL, timeout: int = 300) -> None:
     """Wait for Twinkle server to become ready using Python requests."""
@@ -64,9 +55,7 @@ def log(msg: str) -> None:
     print(f'[{ts}][E2E] {msg}', flush=True)
 
 
-# ═══════════════════════════════════════════════════════════════════════════
 # Dataset Factories
-# ═══════════════════════════════════════════════════════════════════════════
 
 
 def _local_arrow_dataset(path: str, data_slice):
@@ -125,9 +114,7 @@ def create_grpo_dataset(data_slice=range(50)):
     return dataset
 
 
-# ═══════════════════════════════════════════════════════════════════════════
 # Twinkle Client Factories
-# ═══════════════════════════════════════════════════════════════════════════
 
 def init_twinkle_client_session():
     """Initialize the Twinkle client session."""
@@ -199,9 +186,7 @@ def create_twinkle_sampler():
     return sampler
 
 
-# ═══════════════════════════════════════════════════════════════════════════
 # Tinker Client Factories
-# ═══════════════════════════════════════════════════════════════════════════
 
 def init_tinker_client_session():
     """Initialize the Tinker client session and return ServiceClient."""
@@ -221,9 +206,7 @@ def create_tinker_training_client(rank: int = 8):
     return training_client
 
 
-# ═══════════════════════════════════════════════════════════════════════════
 # Data Processing Utilities
-# ═══════════════════════════════════════════════════════════════════════════
 
 def convert_tensors(batch: List[Dict[str, Any]]) -> None:
     """Convert numpy/torch tensors to Python lists in-place for serialization."""
@@ -256,9 +239,7 @@ def prepare_dpo_batch(batch: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return result
 
 
-# ═══════════════════════════════════════════════════════════════════════════
 # Assertions / Pass Criteria
-# ═══════════════════════════════════════════════════════════════════════════
 
 def assert_no_timeout(elapsed: float, label: str, timeout: float = TIMEOUT) -> None:
     """Assert operation completed within timeout (no NCCL hang)."""
@@ -267,11 +248,7 @@ def assert_no_timeout(elapsed: float, label: str, timeout: float = TIMEOUT) -> N
 
 
 def assert_loss_decreases(losses: List[float], label: str) -> None:
-    """Assert training loss shows a downward trend.
-
-    Verifies that the average of the last 3 loss values is lower than
-    the average of the first 3 loss values.
-    """
+    """Assert the average of the last 3 loss values is lower than the average of the first 3."""
     assert len(losses) >= 4, f'[{label}] Need at least 4 loss values, got {len(losses)}'
     first_avg = sum(losses[:3]) / 3
     last_avg = sum(losses[-3:]) / 3

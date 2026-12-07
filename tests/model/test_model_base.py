@@ -1,15 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""End-to-end tests for the checkpoint helpers in ``twinkle.model.base``.
-
-``rotate_checkpoints`` / ``stage_checkpoint_args`` run on the master rank inside the
-transformers and megatron ``save`` path, but had no test at all. They are pure
-filesystem logic, so these cases drive them against real temporary directories on CPU
-(with ``Platform.is_master()`` true in a single-process run) and pin the retention
-ordering, the current-checkpoint protection, the name filter and the copy guard.
-
-``_should_bind_device_id_for_process_group`` is the tiny backend predicate that decides
-whether ``init_process_group`` gets an explicit ``device_id``; it is covered here too.
-"""
 import os
 
 import pytest
@@ -37,9 +26,7 @@ def _set_mtime_ns(path, ns):
     os.utime(path, ns=(ns, ns))
 
 
-# ---------------------------------------------------------------------------
-# rotate_checkpoints
-# ---------------------------------------------------------------------------
+# ── rotate_checkpoints ──────────────────────────────────────────────────────
 
 class TestRotateCheckpoints:
 
@@ -98,9 +85,7 @@ class TestRotateCheckpoints:
         assert os.path.isfile(stray_file)
 
 
-# ---------------------------------------------------------------------------
-# stage_checkpoint_args
-# ---------------------------------------------------------------------------
+# ── stage_checkpoint_args ───────────────────────────────────────────────────
 
 class TestStageCheckpointArgs:
 
@@ -131,19 +116,15 @@ class TestStageCheckpointArgs:
         assert (output_dir / 'args.json').read_text() == '{"a": 1}'
 
 
-# ---------------------------------------------------------------------------
-# _should_bind_device_id_for_process_group
-# ---------------------------------------------------------------------------
+# ── _should_bind_device_id_for_process_group ────────────────────────────────
 
 class TestShouldBindDeviceId:
 
     @pytest.mark.parametrize('backend', ['nccl', 'hccl', 'gloo', 'cpu', ''])
     @pytest.mark.parametrize('binds', [True, False])
     def test_delegates_to_platform_hook(self, backend, binds, monkeypatch):
-        # 53f46a1e moved the decision to the platform hook (CUDA/NPU bind lazily-built
-        # communicators to the device; XPU's BKCL breaks on a bound id in subgroup
-        # splits). The backend argument is no longer consulted: every backend must
-        # follow the platform's answer, in both directions.
+        # Every backend must follow the platform hook's answer; the backend argument is
+        # not consulted (XPU's BKCL breaks on a bound id in subgroup splits).
         import types
 
         import twinkle
@@ -152,15 +133,11 @@ class TestShouldBindDeviceId:
         assert TrainableModel._should_bind_device_id_for_process_group(None, backend) is binds
 
 
-# ---------------------------------------------------------------------------
-# _collect_lend_headroom
-# ---------------------------------------------------------------------------
+# ── _collect_lend_headroom ──────────────────────────────────────────────────
 
 class TestCollectLendHeadroom:
-    """A9: dispatch.py's callable-collector branch calls ``method(result, device_mesh=device_mesh)``
-    unconditionally, but ``_collect_lend_headroom(results)`` had no ``device_mesh`` parameter ->
-    TypeError on every ray-mode lend-headroom collection. Pin the keyword contract and the
-    min/None semantics through the real ``_collect_func`` entry point dispatch uses."""
+    """``_collect_lend_headroom`` must accept the ``device_mesh`` keyword dispatch passes and
+    keep the min/None semantics through the real ``_collect_func`` entry point."""
 
     def test_accepts_the_device_mesh_keyword_dispatch_passes(self):
         from twinkle.model.base import _collect_lend_headroom

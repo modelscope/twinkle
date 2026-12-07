@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 from tests.server.task_queue.helpers import _DummyState, _AllowingRateLimiter, _DummyQueue
 import asyncio
 import pytest
@@ -47,6 +49,36 @@ def test_exception_summary_falls_back_to_the_ray_error_itself():
     summary = _exception_summary(err)
     assert summary.startswith('RayTaskError')
     assert 'Model.step' in summary
+
+
+@pytest.mark.asyncio
+async def test_new_work_does_not_inherit_an_empty_queues_turn():
+    queue = _DummyQueue()
+    queue.enable_compute_worker()
+    saving = asyncio.Event()
+    finish_save = asyncio.Event()
+    finished = asyncio.Event()
+    order = []
+
+    async def save():
+        saving.set()
+        await finish_save.wait()
+
+    async def record(operation):
+        order.append(operation)
+        if len(order) == 2:
+            finished.set()
+
+    try:
+        await queue.schedule_task(save, model_id='first', token='first')
+        await asyncio.wait_for(saving.wait(), timeout=1)
+        await queue.schedule_task(lambda: record('configure peer'), model_id='peer', token='peer')
+        await queue.schedule_task(lambda: record('restore first'), model_id='first', token='first')
+        finish_save.set()
+        await asyncio.wait_for(finished.wait(), timeout=1)
+        assert order == ['configure peer', 'restore first']
+    finally:
+        await queue._compute_worker.stop()
 
 
 @pytest.mark.asyncio
@@ -218,7 +250,7 @@ async def test_submit_and_peek_returns_completed_envelope_and_persists():
 
     assert env.status == 'completed'
     assert env.result == result
-    # The future record is now the single delivery channel: the result IS persisted.
+    # The future record is the single delivery channel: the result IS persisted.
     assert any(args[1] == 'completed' for args, _ in queue.state.records)
 
 
@@ -349,9 +381,8 @@ async def test_submit_and_peek_preflight_rejection_raises_without_writing_or_que
 
 @pytest.mark.asyncio
 async def test_submit_and_peek_honors_explicit_request_id():
-    # run_submit generates the request_id up front (to claim the seq dedup key
-    # atomically) and threads it through submit_and_peek; the future record and the
-    # returned envelope must use that exact id, not a freshly generated one.
+    # run_submit generates request_id up front (atomic seq dedup claim); the future
+    # record and returned envelope must use that exact id, not a fresh one.
     queue = _DummyQueue()
     queue.enable_compute_worker()
 

@@ -1,21 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""OpenEnvClient session-lifecycle contracts (episode-per-session design).
-
-PLAN (case | input | expected | failure it kills):
-  step_transport_error_keeps_session | client.step raises TimeoutError | StepResult.info['error']
-    set, session stays usable, client not closed | a transient transport error killing the episode
-    or silently closing its WebSocket
-  close_failure_releases_permit | client.close raises, max_sessions=1 | warning logged, the permit
-    is released so the next reset succeeds | a failed close stranding its permit until the pool
-    shrinks to zero and every reset times out
-  double_close_idempotent | reset/step/close/close | second close returns None, client closed once,
-    no double permit release (max_sessions=1 still admits a new reset) | double-release inflating
-    the permit pool above max_sessions
-  close_returns_accumulated_reward | steps rewarded 0.5 + 0.25 | close -> 0.75; a never-rewarded
-    session -> None | folding a tool-only session's constant zero into fabricated reward signal
-  unknown_episode_fails_loud | step/close on an id never reset | SessionNotFound on step; close
-    returns None | step silently opening a session the driver never admitted
-"""
 import logging
 from types import SimpleNamespace
 

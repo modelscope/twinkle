@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Driver for the independent async-RL Ray workers."""
 
 from __future__ import annotations
 
@@ -31,9 +30,8 @@ class AsyncMultiLoraGRPOConfig:
 class AsyncMultiLoraGRPOPipeline:
     """Owns the production async-RL runtime and drives its worker services.
 
-    ``from_config`` is the real training construction path.  The explicit
-    constructor remains available to fake-TQ tests, where injecting a fake
-    sampler/model is the point of the test.
+    ``from_config`` is the training construction path; the explicit constructor is for tests
+    injecting fake samplers/models.
     """
 
     def __init__(self,

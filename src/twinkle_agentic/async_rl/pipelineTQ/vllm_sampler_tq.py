@@ -89,13 +89,9 @@ class _PromptGroupRolloutStats:
 class VLLMSamplerTQ(vLLMSampler, GenerationSubmissionMixin):
     """vLLM sampler that writes async RL rollout results directly to TransferQueue.
 
-    ``sample()`` is intentionally fire-and-forget: it schedules generation work
-    on the sampler actor's vLLM event loop and returns submission metadata
-    without waiting for any prompt group to finish.
-
-    ``vLLMSampler`` already mixes in the (re-exported, single-identity) submission mixin, so it MUST stay
-    ahead of the explicit mixin base here: listing the mixin first would repeat a base the other parent
-    already inherits and fail C3 linearisation at import.
+    ``sample()`` is fire-and-forget: it schedules generation on the actor's event loop and
+    returns submission metadata. ``vLLMSampler`` must stay ahead of the explicit mixin base:
+    it already inherits the mixin, and listing the mixin first fails C3 linearisation at import.
     """
 
     def __init__(
@@ -114,9 +110,8 @@ class VLLMSamplerTQ(vLLMSampler, GenerationSubmissionMixin):
     ):
         self.context_manager = context_manager
         super().__init__(model_id=model_id, engine_args=engine_args, device_mesh=device_mesh, **kwargs)
-        # Native YAML async-RL writes rollout groups to TransferQueue. The C/S
-        # component mode only uses submit_generation/collect_generation and
-        # stores results through the server DataPlane deployment.
+        # Native YAML async-RL writes rollout groups to TQ; the C/S component mode uses
+        # submit_generation/collect_generation and the server DataPlane instead.
         self.data_plane = TQDataPlane() if context_manager is not None else None
         self.reward_registry = dict(reward_registry or {})
         self.rollout_max_retries = int(rollout_max_retries)
@@ -130,10 +125,8 @@ class VLLMSamplerTQ(vLLMSampler, GenerationSubmissionMixin):
         if self.rollout_retry_delay_s < 0:
             raise ValueError(f"rollout_retry_delay_s must be non-negative, got {self.rollout_retry_delay_s}")
         self._background_submissions: dict[str, Future] = {}
-        # Generation submissions are used by the client-orchestrated server
-        # path. Unlike ``_background_submissions`` above, their results must
-        # remain available until SamplerManagement collects them and writes
-        # them to the opaque client DataPlane.
+        # Client-orchestrated server path: results must remain available until SamplerManagement
+        # collects them and writes them to the client DataPlane.
         self._generation_submissions: dict[str, Future[list[SampleResponse]]] = {}
         self.metric_buffer = MetricBuffer()
         self._failure: str | None = None
@@ -531,12 +524,9 @@ class VLLMSamplerTQ(vLLMSampler, GenerationSubmissionMixin):
     ) -> _GeneratedSample:
         """Generate one sample, resuming across aborts via the shared backend-agnostic kernel.
 
-        The retry/resume/merge loop lives in :class:`~twinkle.sampler.partial_rollout.PartialRolloutMixin`
-        so vLLM and SGLang share one implementation; what is specific to this TransferQueue path is the
-        per-attempt policy pinning, supplied here as ``run_attempt`` -- acquire the rollout policy for this
-        context, sample under its (possibly per-version) adapter, then release the pin. Each segment's
-        policy is threaded back out as the kernel's opaque attempt state so the merged sample can report the
-        versions it spanned.
+        The retry/resume/merge loop lives in PartialRolloutMixin; this path supplies
+        ``run_attempt`` with per-attempt policy pinning (acquire, sample under the pinned
+        adapter, release) so the merged sample can report the versions it spanned.
         """
 
         async def run_attempt(

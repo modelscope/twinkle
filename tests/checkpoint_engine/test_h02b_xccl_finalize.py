@@ -1,12 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""H02b T3: XCCLCheckpointEngine.finalize tears the relay down ONLY with the group.
-
-Under ``rebuild_group=False`` the channel stays alive for the next sync, and in relay mode the
-channel IS the relay (``_pg``): the old unconditional ``_relay.close()`` left every later sync
-broadcasting through a closed relay. The engine is exercised at its real ``finalize`` boundary
-with a recording relay stand-in (the socket relay itself needs a multi-rank XPU group); the
-reuse contract, the relay lifetime and the base teardown all run for real.
-"""
 from __future__ import annotations
 
 from twinkle.checkpoint_engine.xpu_checkpoint_engine import XCCLCheckpointEngine

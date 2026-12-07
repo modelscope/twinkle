@@ -1,30 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Quantization-aware weight synchronization for RL rollout engines.
-
-The rollout engine may serve a quantized checkpoint (block-FP8 dense layers,
-MXFP4 routed experts on DeepSeek-V4) while the trainer holds BF16 weights. A
-plain ``load_weights`` then either fails on the kernel layouts the engine
-rewrote at startup or silently drops the update. This package quantizes the
-outgoing stream on the fly and brackets the bucketed transfer with the
-stage/process pair each quantization scheme needs.
-
-Package layout (all vLLM imports are lazy, so importing this package costs
-nothing when vLLM is absent or the model is not quantized):
-
-* :mod:`twinkle.sampler.vllm_sampler.quant_sync.fp8_kernel` -- blockwise BF16 -> FP8 cast.
-* :mod:`twinkle.sampler.vllm_sampler.quant_sync.mxfp4_kernel` -- BF16 -> MXFP4 (E2M1) packing.
-* :mod:`twinkle.sampler.vllm_sampler.quant_sync.vllm_fp8` -- ``Fp8LinearMethod`` / ``Fp8MoEMethod`` refit.
-* :mod:`twinkle.sampler.vllm_sampler.quant_sync.vllm_mxfp4` -- ``Mxfp4MoEMethod`` (DeepSeek-V4) refit.
-* :mod:`twinkle.sampler.vllm_sampler.quant_sync.manager` -- the entry points the weight-sync paths call.
-* :mod:`twinkle.sampler.vllm_sampler.quant_sync.worker_extension` -- twinkle's vLLM worker extension
-  subclass that routes the receive path through the quantizer.
-* :mod:`twinkle.sampler.vllm_sampler.quant_sync.checks` -- the engine/training combinations that
-  cannot be synced, refused before any GPU work is spent.
-
-Originally ms-swift's ``swift.dev.weight_sync`` (itself a port of that repo's legacy
-``swift.rlhf_trainers.quant_sync``); it moved here because every file is engine-side
-ingest logic for a vLLM worker, with no dependency on any training framework.
-"""
+"""Quantization-aware weight sync: quantize the BF16 trainer stream on the fly for a quantized rollout
+engine. All vLLM imports are lazy, so importing this package costs nothing when vLLM is absent."""
 from .checks import check_quantized_weight_sync
 from .fp8_kernel import FP8_MAX, FP8_MIN, is_triton_available, scaled_fp8_blockwise, scaled_fp8_per_tensor
 from .manager import (

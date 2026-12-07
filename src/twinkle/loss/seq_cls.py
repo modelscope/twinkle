@@ -1,20 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Sequence-classification loss for Twinkle.
-
-Inputs convention:
-    inputs['labels']: per-SAMPLE targets, shape ``[B]`` (regression / single-label) or
-        ``[B, num_labels]`` (multi-label one-hot).
-    outputs['logits']: per-SAMPLE class scores, shape ``[B, num_labels]`` -- already reduced to one
-        row per sequence by the caller (transformers: the SequenceClassification head; Megatron: the
-        last-valid-token pool in the processor).
-
-Distinct from the embedding/reranker losses: seq_cls scores each sequence independently against a
-fixed label set, dispatching to one of three objectives by ``problem_type`` exactly as HF's
-``*ForSequenceClassification`` and legacy swift do (regression -> MSE, single-label -> CE,
-multi-label -> BCE-with-logits). ``problem_type`` is REQUIRED (no inference here); the recipe layer
-decides it.
-
-Returns :class:`LossOutput` with ``num_tokens=0`` (already averaged over samples, not tokens).
+"""Sequence-classification loss; ``problem_type`` is REQUIRED and inputs/outputs are per-sample (one row per sequence), returning ``num_tokens=0``.
 """
 from torch import nn
 
@@ -27,9 +12,8 @@ PROBLEM_TYPES = ('regression', 'single_label_classification', 'multi_label_class
 class SeqClsLoss(Loss):
     """Sequence classification loss dispatching MSE/CE/BCE by ``problem_type``.
 
-    Mirrors HF ``*ForSequenceClassification`` and legacy swift's ``seq_cls_loss_func`` /
-    ``transformers_seq_cls_forward`` numerics so a checkpoint trained here scores identically under
-    legacy inference.
+    ``inputs['labels']``: ``[B]`` (regression / single-label) or ``[B, num_labels]`` (multi-label
+    one-hot); ``outputs['logits']``: ``[B, num_labels]``, already reduced to one row per sequence.
     """
 
     require_logits = True
@@ -64,9 +48,8 @@ class SeqClsLoss(Loss):
                 loss = loss_fct(logits, labels)
         elif self.problem_type == 'single_label_classification':
             loss_fct = nn.CrossEntropyLoss()
-            # The head's logits are bf16 outside autocast. The objective runs in fp32, as it does under
-            # autocast in HF/legacy: a bf16 softmax rounds a trailing class's loss and gradient to 0.
-            # The cast is free here: the logits are [N, num_labels].
+            # The objective runs in fp32: a bf16 softmax rounds a trailing class's loss and gradient
+            # to 0. The cast is cheap here since the logits are [N, num_labels].
             loss = loss_fct(logits.view(-1, self.num_labels).float(), labels.view(-1))
         else:  # multi_label_classification
             loss_fct = nn.BCEWithLogitsLoss()

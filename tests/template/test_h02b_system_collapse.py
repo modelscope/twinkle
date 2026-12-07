@@ -1,10 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""H02b T43: _collapse_system_messages blank-line-joins block content too.
-
-The string path already joined with "\\n\\n"; the block (multimodal) path concatenated as-is,
-so folded system instructions rendered as one run-on sentence and diverged from the swift
-encoder's join (17-F-1). Empty content contributes no block and no separator.
-"""
 from __future__ import annotations
 
 from twinkle.template.base import Template

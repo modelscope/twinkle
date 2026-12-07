@@ -70,13 +70,13 @@ def tiny_model(snapshot):
     from transformers import Qwen4MoeConfig, Qwen4MoeForConditionalGeneration
 
     # Retain the original vocabulary, one full attention cycle, PLE and MoE.
-    # Shrink the n-gram table as well as the decoder, before allocating weights.
+    # Shrink the n-gram table and decoder while retaining the production sparse top-k.
     raw = json.loads((snapshot / 'config.json').read_text())
     text = raw['text_config']
     text.update(hidden_size=64, num_hidden_layers=4, layer_types=text['layer_types'][:4],
                 num_attention_heads=4, num_key_value_heads=2, num_experts=4, num_experts_per_tok=2,
                 moe_intermediate_size=64, shared_expert_intermediate_size=64, hc_lowrank=16,
-                linear_num_key_heads=4, linear_num_value_heads=4, indexer_budget=16,
+                linear_num_key_heads=4, linear_num_value_heads=4,
                 ple_embed_dim=32, ngram_vocab_size_base=256, split_ngram_parts=2,
                 mtp=None, mtp_num_hidden_layers=0)
     raw['vision_config'].update(depth=1, hidden_size=32, intermediate_size=64, num_heads=2,
@@ -167,20 +167,21 @@ def check_sampler_config():
 
 def start_client(config):
     from twinkle_client import init_tinker_client
-    from twinkle_server.launcher import launch_server
+    from twinkle_server.launcher import ServerLauncher
 
-    launch_server(config=config, ray_address='local', blocking=False)
+    launcher = ServerLauncher(config=config, ray_address='local')
+    launcher.launch(blocking=False)
     init_tinker_client()
     from tinker import ServiceClient
 
-    return ServiceClient(base_url='http://127.0.0.1:8000', api_key='build-smoke')
+    return launcher, ServiceClient(base_url='http://127.0.0.1:8000', api_key='build-smoke')
 
 
 def train(client):
     from tinker import types
 
     trainer = client.create_lora_training_client(base_model=MODEL, rank=8)
-    # Repeat the same supervised batch to measure the effect of two updates.
+    # Repeat the same supervised batch to measure the loss curve.
     batch = []
     for start in (1000, 2000):
         tokens = list(range(start, start + 8)) * 16 + [start]
@@ -190,7 +191,7 @@ def train(client):
         ))
     before = token_loss(trainer.forward(batch, 'cross_entropy').result(), batch)
     print(f'Initial loss: {before:.6f}')
-    for step in (1, 2):
+    for step in range(1, 13):
         loss = token_loss(trainer.forward_backward(batch, 'cross_entropy').result(), batch)
         trainer.optim_step(types.AdamParams(learning_rate=3e-4)).result()
         print(f'Optimizer step {step} completed, batch loss {loss:.6f}')
@@ -266,8 +267,9 @@ if __name__ == '__main__':
         write_tiny_snapshot(Path(sys.argv[2]), Path(sys.argv[3]))
     elif sys.argv[1:2] in (['--train'], ['--sample'], ['--score']):
         phase, snapshot, mode, state_file = sys.argv[1:]
-        client = start_client(service_config(snapshot, 'sampler' if phase == '--sample' else 'model',
-                                             tiny=mode == '--verify'))
+        # Keep the Ray controller handles owned by the launcher alive for this phase.
+        role = 'sampler' if phase == '--sample' else 'model'
+        _launcher, client = start_client(service_config(snapshot, role, tiny=mode == '--verify'))
         state_path = Path(state_file)
         if phase == '--train':
             state_path.write_text(json.dumps(train(client)))

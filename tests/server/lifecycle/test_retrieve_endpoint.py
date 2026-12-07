@@ -1,9 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Wire tests for the twinkle Retrieve_Endpoint.
-
-These use a fake state and FastAPI's TestClient; no Ray runtime is needed, so they
-live outside the state-actor fixtures.
-"""
 from __future__ import annotations
 
 import time

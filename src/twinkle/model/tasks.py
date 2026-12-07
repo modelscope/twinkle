@@ -1,27 +1,8 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""The model-side behaviour of each forward task: one class per task.
+"""Model-side behaviour of each forward task: one class per task.
 
-Layering: the cross-layer DATA contract (``requires_logps`` / ``token_level_labels`` /
-``postprocess`` / ``readout``) stays in ``twinkle.processor.tasks`` -- the one table both
-the processor and the model layers read; this module adds the model-layer BEHAVIOUR:
-the per-forward patch context for each backend, and (for readout tasks) the component
-(head) lifecycle. The split is a dependency-direction requirement, not duplication:
-processor cannot import model, so the data row lives below and this class reaches down.
-
-Each task states BOTH backends' context explicitly -- a task newly supported by one
-backend adds that method override here; the base-class raise is the gate forcing that
-explicit decision (admitting a task nowhere would run it down the causal path silently).
-Tasks whose registry row carries readout kinds state no patch at all: their loader
-installed a load-time custom forward or an attachable head, and the forward-layer
-readout (a one-shot hook / the forward_step readout branch) takes over.
-
-Readout tasks come in two head flavours, split by WHO can build the head:
-the decision families' heads are model-family artifacts (weights and calibration state
-shipped in the model directory, rebuilt worker-side from a shipped loader NAME), while
-the seq_cls family's head is a standard Linear any causal base can carry
-(``twinkle.module.head.SeqClsHead``, built by ``build_head``). The head LIFECYCLE rules
-(where a head lives, how it routes per adapter, how peft's freeze sweep is undone) are
-task-independent and live once on the base class below.
+The cross-layer data contract stays in ``twinkle.processor.tasks`` (processor cannot import
+model); this module adds the per-backend forward context and the readout-head lifecycle.
 """
 
 import contextlib
@@ -31,22 +12,15 @@ from twinkle.processor.tasks import TASKS, TaskSpec as TaskRow
 
 __all__ = ['TaskSpec', 'get_task_spec_obj', 'TASK_SPECS', 'HEAD_MODULE_NAMES', 'head_state_prefixes']
 
-#: The two attribute names a readout head is mounted under. ``task_head`` is the name
-#: the forward-pass readout dispatch reads; ``scoring_head`` is the legacy name still
-#: read by checkpoint / callback / metrics code. It is one shared module mounted under
-#: both names, and ``state_dict()`` emits a key under each mount (unlike
-#: ``named_parameters``, which deduplicates shared modules, ``state_dict`` does not) --
-#: so stripping head keys from a full-model state dict must filter on this whole
-#: tuple, never a single prefix.
+#: Dual mount names for the shared head module (``task_head`` readout, ``scoring_head`` legacy);
+#: ``state_dict`` emits both, so stripping head keys must filter on this whole tuple.
 HEAD_MODULE_NAMES = ('task_head', 'scoring_head')
 
 
 def head_state_prefixes(model) -> tuple:
-    """Which of ``HEAD_MODULE_NAMES`` this model actually mounts a head under: a
-    legacy single-mount checkpoint reports ``('scoring_head',)``, a headless model
-    reports ``()``. Use this (not a hardcoded prefix) when stripping head keys from
-    a merged / exported state dict. If ``model`` is a list of Megatron chunks, the
-    per-chunk results are unioned."""
+    """Which of ``HEAD_MODULE_NAMES`` this model actually mounts a head under (``()`` if
+    headless). Use this, not a hardcoded prefix, when stripping head keys from a merged /
+    exported state dict; a list of Megatron chunks is unioned."""
     if isinstance(model, (list, tuple)):
         seen = []
         for chunk in model:
@@ -58,8 +32,8 @@ def head_state_prefixes(model) -> tuple:
 
 
 class TaskSpec:
-    """Model-side behaviour of one forward task (see the module docstring for the split
-    against ``twinkle.processor.tasks``)."""
+    """Model-side behaviour of one forward task; the data contract lives in
+    ``twinkle.processor.tasks``."""
 
     #: registry name; ``TASK_SPECS`` keys must equal ``TASKS`` keys exactly.
     task_name: ClassVar[str]
@@ -70,9 +44,7 @@ class TaskSpec:
         return TASKS[cls.task_name]
 
     # --- per-forward context, one method per backend -------------------------------------
-    # Delayed imports inside the overrides: these patch modules carry conditional /
-    # heavyweight dependencies (Liger, hardware-specific kernels) and must not be pulled
-    # in by importing this module.
+    # Patch modules carry conditional / heavyweight deps; import them inside the overrides only.
 
     def transformers_context(self, model, template=None):
         """The per-forward Patch context this task needs on the transformers backend."""
@@ -87,13 +59,11 @@ class TaskSpec:
             'this backend must state its context here explicitly (a patch, or nullcontext).')
 
     # --- component (head) lifecycle; readout tasks carry one ------------------------------
-    # Task-independent rules, inherited as-is by every readout task: only WHICH head a
-    # task builds differs (``build_head`` / the decision families' loader replay).
+    # Task-independent rules inherited by every readout task; only WHICH head is built differs.
 
     def head_of(self, model):
-        """The model's single attached head for this task. Readout-task models resolve
-        (their loader or adapter attached one); the raise below is the loud failure when
-        a readout task runs on a model that carries neither readout kind."""
+        """The model's single attached head for this task; raises when a readout task runs
+        on a model that carries no head."""
         head = getattr(model, 'task_head', None)
         if head is None:
             raise ValueError(
@@ -104,11 +74,9 @@ class TaskSpec:
         return head
 
     def head_for(self, model, adapter_name=None):
-        """The head for ONE call: the per-adapter dictionary first (multi-head models), the
-        single attached head as fallback. A model carrying per-adapter heads resolves them
-        STRICTLY -- the dictionary counts even when empty, and an adapter without its own
-        head raises instead of silently borrowing one (two adapters of the same head task
-        would otherwise pollute each other's gradients through a shared head)."""
+        """The head for ONE call: the per-adapter dictionary first, the single attached head
+        as fallback. Per-adapter heads resolve STRICTLY (the dictionary counts even when empty):
+        an adapter without its own head raises instead of borrowing one and polluting gradients."""
         heads = getattr(model, 'task_heads', None)
         if heads is not None:
             if adapter_name not in heads:
@@ -120,10 +88,9 @@ class TaskSpec:
         return self.head_of(model)
 
     def carries_task_head(self, model) -> bool:
-        """Whether THIS model carries the task's attachable head (per-adapter dictionary
-        or single head). The dictionary counts even when empty: a multi-LoRA host built
-        for a head task has no in-model fallback, so its readout must resolve through it
-        and fail loudly instead of silently running a legacy path."""
+        """Whether THIS model carries the task's attachable head (per-adapter dictionary or
+        single head). The dictionary counts even when empty: a multi-LoRA host has no in-model
+        fallback, so its readout must resolve through it and fail loudly."""
         if isinstance(model, (list, tuple)):  # megatron chunks
             return any(self.carries_task_head(chunk) for chunk in model)
         return (getattr(model, 'task_heads', None) is not None
@@ -131,9 +98,8 @@ class TaskSpec:
 
     @staticmethod
     def align_head(model, head):
-        """Move the head onto the model's device and dtype policy: heads declaring
-        ``keep_fp32`` stay fp32 (their readout upcasts anyway), the rest follow the output
-        embeddings' dtype."""
+        """Move the head onto the model's device and dtype policy: ``keep_fp32`` heads stay
+        fp32, the rest follow the output embeddings' dtype."""
         output_embeddings = model.get_output_embeddings() if hasattr(model, 'get_output_embeddings') else None
         ref_weight = getattr(output_embeddings, 'weight', None)
         if ref_weight is None:
@@ -146,10 +112,8 @@ class TaskSpec:
         return head
 
     def attach_transformers(self, model, head) -> None:
-        """Attach the head for the forward-layer readout dispatch -- no forward patching.
-        Dual names (``HEAD_MODULE_NAMES``): ``task_head`` drives the readout;
-        ``scoring_head`` is the legacy attribute the checkpoint / callback / metrics
-        ecosystem reads."""
+        """Attach the head for the forward-layer readout dispatch (no forward patching),
+        under both ``HEAD_MODULE_NAMES``."""
         head = self.align_head(model, head)
         for name in HEAD_MODULE_NAMES:
             setattr(model, name, head)
@@ -157,10 +121,8 @@ class TaskSpec:
             head.set_output_embeddings(model.get_output_embeddings())
 
     def place_megatron_head(self, head, chunk):
-        """Move a freshly built head onto the device of the mcore chunk it rides, matching
-        the backbone's dtype unless the head declares ``keep_fp32`` (a plain fp32 Linear over
-        bf16 hidden states raises on the readout matmul; the keep_fp32 heads upcast inputs
-        themselves)."""
+        """Move a freshly built head onto the mcore chunk's device, matching the backbone's
+        dtype unless the head declares ``keep_fp32`` (such heads upcast inputs themselves)."""
         from twinkle import Platform
         core = chunk
         while hasattr(core, 'module'):  # down past DDP / Float16Module, same as attach
@@ -174,8 +136,7 @@ class TaskSpec:
 
     def attach_megatron(self, chunk, head) -> None:
         """Attach to the mcore model itself, not the MegatronModel wrapper: only parameters
-        living on the model chunks enter the mcore optimizer and ride the DDP /
-        mixed-precision wrap."""
+        on the model chunks enter the mcore optimizer and ride the DDP / mixed-precision wrap."""
         head = self.place_megatron_head(head, chunk)
         core = chunk
         while hasattr(core, 'module'):  # down to the mcore model, past DDP / Float16Module
@@ -184,11 +145,9 @@ class TaskSpec:
             setattr(core, name, head)
 
     def reactivate(self, model) -> None:
-        """Re-enable the head after a peft wrap froze it: peft's mark-only-adapters sweep
-        covers the module the head rides on, so an adapter run would otherwise train around
-        a frozen head. fp16 storage upcasts to fp32 (bf16 rides -- the readout upcasts).
-        Matches every mount name: ``named_parameters`` deduplicates the dual-mounted head
-        by identity, so its params surface under the FIRST mounted name only."""
+        """Re-enable the head after a peft wrap froze it (peft's mark-only-adapters sweep
+        covers the head's module). fp16 storage upcasts to fp32; bf16 rides. Matches every
+        mount name: ``named_parameters`` dedups the dual-mounted head to its first name."""
         import torch
         for name, param in model.named_parameters():
             if not any(head_name in name for head_name in HEAD_MODULE_NAMES):
@@ -199,9 +158,8 @@ class TaskSpec:
                 param.data = param.data.to(torch.float32)
 
     def build_head(self, config, num_labels=None):
-        """Build this task's STANDARD head. Overridden by the seq_cls family; the decision
-        families' heads are family artifacts rebuilt from a shipped loader NAME, so this
-        base raises for them."""
+        """Build this task's STANDARD head (overridden by the seq_cls family); the decision
+        families rebuild theirs from a shipped loader NAME, so this base raises for them."""
         raise NotImplementedError(
             f'{type(self).__name__} has no standard head; the decision families build theirs from '
             'the family loader (task_head_loader).')
@@ -226,12 +184,9 @@ class CausalLM(TaskSpec):
 
 class SeqCls(TaskSpec):
     """The classification-head tasks (seq_cls / reranker / value), dual-path per backend:
-    a model carrying an ATTACHED head (single, per-adapter, or a multi-LoRA slot) reads it
-    out through the forward-layer readout (no patch on transformers; an identity output
-    layer on megatron so the readout branch sees the last hidden states); a model variant
+    a model carrying an ATTACHED head reads it out through the forward-layer readout; a model
     that BUILDS the head itself (HF ``*ForSequenceClassification`` / mcore-bridge task_type)
-    keeps its legacy path -- per-token surfacing on transformers, bridge-head pooling in
-    forward_step."""
+    keeps its legacy path."""
 
     task_name = 'seq_cls'
     #: labels the head defaults to when the caller passes none (seq_cls demands an explicit
@@ -262,9 +217,8 @@ class SeqCls(TaskSpec):
         if self.carries_task_head(model):
             # The readout hook drives the attached head; no patch.
             return contextlib.nullcontext()
-        # Legacy path: the model's own *ForSequenceClassification score head -- skip HF's
-        # internal pooling; surface per-token [B, T, num_labels] so the processor's
-        # _pool_last_valid_token handles packed/non-packed uniformly.
+        # Legacy path: skip HF's internal pooling; surface per-token [B, T, num_labels] so the
+        # processor's _pool_last_valid_token handles packed/non-packed uniformly.
         from twinkle.patch import apply_context
         from twinkle.patch.transformers_value import TransformersValuePatch
         return apply_context(model, TransformersValuePatch(squeeze_single=self._squeeze_single))
@@ -324,13 +278,10 @@ class Value(SeqCls):
 
 
 class Decision(TaskSpec):
-    """The decision (System-1 scoring) readout task: no patch on either backend -- the
-    loader installed a load-time custom forward (``task_forward``: the transformers-only
-    branch families) or an attachable head (``task_head``), and the forward-layer readout
-    (the one-shot hook / the forward_step readout branch) drives it. Its heads are family
-    artifacts rebuilt from the dev family loader's NAME (see ``twinkle/module/head.py``'s docstring
-    for the split against the standard heads), so this class adds nothing over the base
-    head lifecycle."""
+    """The decision (System-1 scoring) readout task: no patch on either backend -- the loader
+    installed a load-time custom forward (``task_forward``, transformers only) or an attachable head (``task_head``)
+    driven by the forward-layer readout. Its heads are family artifacts rebuilt from the dev
+    family loader's NAME (see ``twinkle/module/head.py``)."""
 
     task_name = 'decision'
     transformers_context = _no_patch
@@ -346,9 +297,8 @@ def _generative_reranker_score(logits, template):
 def _resolve_generative_reranker_token_ids(template):
     """Resolve the positive/negative token ids for a generative reranker from the template tokenizer.
 
-    Token strings default to ``yes`` / ``no`` and are overridable via the same env vars legacy swift
-    uses (``GENERATIVE_RERANKER_POSITIVE_TOKEN`` / ``_NEGATIVE_TOKEN``), so a checkpoint trained here
-    scores identically under legacy inference.
+    Defaults to ``yes`` / ``no``, overridable via ``GENERATIVE_RERANKER_POSITIVE_TOKEN`` /
+    ``_NEGATIVE_TOKEN`` (the same env vars legacy swift uses) for identical scoring.
     """
     import os
     assert template is not None and getattr(template, 'processor', None) is not None, (
@@ -371,9 +321,8 @@ def get_task_spec_obj(task: Optional[str]) -> TaskSpec:
     if spec is None:
         raise ValueError(f'Unknown task={task!r}; expected one of: {", ".join(sorted(TASK_SPECS))}.')
     if set(TASK_SPECS) != set(TASKS):
-        # The behaviour registry and the data registry must cover the SAME task set: a task
-        # with a data row but no behaviour class would fall off this lookup's raise and run
-        # silently down whatever default the caller picked.
+        # The behaviour and data registries must cover the SAME task set, else a task with a
+        # data row but no behaviour class would silently run down the caller's default.
         raise RuntimeError(
             f'model.tasks.TASK_SPECS ({sorted(TASK_SPECS)}) and processor.tasks.TASKS ({sorted(TASKS)}) '
             'cover different task sets; add the missing TaskSpec subclass.')

@@ -1,13 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Property + unit tests for the mock model backend.
-
-Covers:
-- Interface conformance: every required method is present and callable
-- Forward determinism + shape match input lengths
-- Adapter add/remove round-trip
-- Remove-absent raises ``KeyError`` and leaves the record intact
-- Model backend dispatch / config validation
-"""
 from __future__ import annotations
 
 import pytest

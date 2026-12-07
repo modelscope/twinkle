@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Task queue configuration."""
 from __future__ import annotations
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -14,22 +13,19 @@ class TaskQueueConfig(BaseModel):
     """Configuration for task queue and rate limiting.
 
     Attributes:
-        rps_limit: Maximum requests per second per user token, per replica. ``0`` disables.
-        tps_limit: Maximum input tokens per second per user token, per replica. ``0`` disables.
-        window_seconds: Sliding window for rate-limit calculations. Must be > 0.
-        queue_timeout: Maximum time a task can wait in queue (seconds).
-        execution_timeout: Maximum time a task can execute (seconds). ``0`` means "no
-            configured limit"; a finite bound of 3600s is substituted instead of
-            unbounded waiting (see ``effective_execution_timeout``).
+        rps_limit: Max requests/sec per user token per replica; ``0`` disables.
+        tps_limit: Max input tokens/sec per user token per replica; ``0`` disables.
+        window_seconds: Sliding rate-limit window; must be > 0.
+        queue_timeout: Max queue wait (seconds).
+        execution_timeout: Max execution time (seconds); ``0`` substitutes a
+            finite 3600s bound (see ``effective_execution_timeout``).
         enabled: Whether rate limiting is enabled.
         token_cleanup_multiplier: Multiplier for token cleanup threshold.
-        token_cleanup_interval: How often to run cleanup task (seconds).
-        max_input_tokens: Maximum allowed input tokens per request.
-        concurrent_task_limit: Maximum admitted concurrent compute tasks per replica.
-        inline_fast_path_timeout: Upper bound (seconds) on how long submit briefly
-            polls the record so a millisecond-scale control-plane op (step / zero_grad)
-            completes in a single HTTP round trip instead of forcing a retrieve.
-            Must remain < Long_Poll_Window.
+        token_cleanup_interval: Cleanup task interval (seconds).
+        max_input_tokens: Max input tokens per request.
+        concurrent_task_limit: Max admitted concurrent compute tasks per replica.
+        inline_fast_path_timeout: Submit-side poll bound (seconds) for one-round-trip
+            control-plane ops; must remain < Long_Poll_Window.
     """
 
     model_config = ConfigDict(extra='forbid')

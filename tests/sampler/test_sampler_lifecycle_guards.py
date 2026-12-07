@@ -1,13 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""T05-1 / T05-2 / T05-3: the samplers' lifecycle and generation guards.
-
-- sleep / wake_up collect eagerly (``lazy_collect=False``): under ray a lazy collect leaves a worker's
-  exception inside an ObjectRef nobody reads, so a failed sleep looks like a success.
-- Every generation entry (``sample``, ``encode``, ``sample_stream``) holds the generation gate, so a paused
-  sampler (weights being swapped underneath) admits no new engine call.
-- The transformers streaming path re-raises a ``model.generate`` failure to its consumer instead of ending
-  the stream as if generation had completed.
-"""
+"""Sampler lifecycle and generation guards: eager sleep/wake_up collect, the generation gate on
+every generation entry, and streaming that re-raises generate failures."""
 import ast
 import asyncio
 import threading
@@ -44,12 +37,7 @@ def _methods(source, names):
 @pytest.mark.parametrize('backend', sorted(SAMPLER_FILES))
 @pytest.mark.parametrize('method', ['sleep', 'wake_up'])
 def test_sleep_and_wake_up_collect_eagerly(backend, method):
-    """T05-1: ``sleep`` / ``wake_up`` on the SGLang and transformers samplers lacked ``lazy_collect=False``,
-    so under ray a worker's exception stayed in an ObjectRef the caller never reads -- offload / wake-up
-    failures were silently lost.
-
-    Kills: the keyword dropped from either decorator. Reverse: remove ``lazy_collect=False`` -> red.
-    """
+    """sleep/wake_up must collect eagerly (lazy_collect=False) so ray worker exceptions are not lost."""
     found = dict(_methods(SAMPLER_FILES[backend].read_text(), (method, )))
     assert method in found, f'{backend}: no {method} method'
     decorators = [d for d in found[method].decorator_list if isinstance(d, ast.Call)]
@@ -62,15 +50,8 @@ def test_sleep_and_wake_up_collect_eagerly(backend, method):
 
 @pytest.mark.parametrize('backend', sorted(SAMPLER_FILES))
 def test_every_generation_entry_holds_the_generation_gate(backend):
-    """T05-2: only ``sample`` held the gate; ``encode`` and ``sample_stream`` entered the engine while it was
-    paused (a weight sync or an offload in progress). Every engine call (``self.model.*`` / ``self.engine.*``)
-    of a generation entry must sit INSIDE the ``with self._gate().read():`` block -- not merely have such a
-    block somewhere in the method.
-
-    Kills: a generation entry that no longer enters through the gate, or one that keeps the gate but reaches
-    the engine outside it. Reverse: drop the ``with`` from ``SGLangSampler.encode`` -> red; move one engine
-    call above the ``with`` -> red.
-    """
+    """Every engine call of a generation entry must sit INSIDE the with self._gate().read() block,
+    not merely have such a block somewhere in the method."""
     checked = []
     for name, method in _methods(SAMPLER_FILES[backend].read_text(), GENERATION_ENTRIES):
         outside = _engine_calls_outside_the_gate(method)
@@ -102,11 +83,8 @@ def _engine_calls_outside_the_gate(method):
 
 
 def test_generation_gate_blocks_new_readers_until_resumed():
-    """The gate's contract the samplers rely on: ``pause`` closes it (new readers wait), ``resume`` reopens
-    it, and the in-flight reader is never interrupted.
-
-    Kills: ``pause`` not blocking (the thread enters the engine), or ``resume`` not releasing it.
-    """
+    """pause closes the gate (new readers wait), resume reopens it, and the in-flight reader
+    is never interrupted."""
     gate = _GenerationGate()
     entered, release = threading.Event(), threading.Event()
     errors = []
@@ -156,13 +134,8 @@ class _FailingGenerate(torch.nn.Module):
 
 
 def test_stream_re_raises_a_generate_failure_to_its_consumer():
-    """T05-3: ``generate_stream`` runs ``model.generate`` in a thread; an exception raised there was never
-    re-raised on the consumer's side, which saw the stream end normally with no text -- a failed generation
-    read as an empty completion.
-
-    Kills: the parked failure not re-raised after the stream drained. Reverse: delete the
-    ``if failure: raise failure[0]`` -> the consumer gets ``[]`` instead of the error.
-    """
+    """generate_stream must re-raise a model.generate failure to its consumer, not end the
+    stream normally as an empty completion."""
     from transformers import PreTrainedTokenizerFast
 
     tokenizer = PreTrainedTokenizerFast(

@@ -2,7 +2,7 @@
 import os
 import torch.distributed as dist
 import transformers
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from peft import LoraConfig, PeftConfig, PeftModel, load_peft_weights
 from torch.optim import Optimizer
@@ -10,7 +10,7 @@ from torch.optim.lr_scheduler import LRScheduler
 from transformers import AutoModelForCausalLM, PretrainedConfig, PreTrainedModel
 from typing import Any, Callable, Dict, List, Literal, Optional, Type, Union
 
-from twinkle import DeviceMesh, Platform, remote_class, remote_function, template, torch_util
+from twinkle import DeviceMesh, remote_class, remote_function, template, torch_util
 from twinkle.data_format import InputFeature, Trajectory
 from twinkle.hub import HubOperation
 from twinkle.loss import Loss
@@ -28,10 +28,8 @@ logger = get_logger()
 
 @remote_class()
 class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
-    # Class-level defaults: a subclass that overrides __init__ wholesale (ms-swift's sentence-
-    # transformer host builds its own state without super()) still reads as a slot-less host
-    # instead of hitting AttributeError on the head-slot machinery. Inherited from
-    # TrainableModel -- see the attached-head lifecycle there.
+    # Class-level defaults so a subclass overriding __init__ wholesale (no super()) still reads
+    # as a slot-less host instead of hitting AttributeError on the head-slot machinery.
 
     def __init__(
             self,  # noqa
@@ -59,6 +57,7 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
             gradient_checkpointing_kwargs: Optional[Dict[str, Any]] = None,
             acc_strategy: str = 'token',
             model_arch: Optional[Dict[str, Any]] = None,
+            kernels: Optional[List[str]] = None,
             **kwargs):
         new_special_tokens = kwargs.pop('new_special_tokens', None)
         if new_special_tokens:
@@ -80,12 +79,8 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
         self._memory_efficient_init = memory_efficient_init
         self._router_replay_enabled = bool(kwargs.pop('enable_router_replay', False))
         self._router_replay_applied = False
-        # ``_acc_strategy`` and ``model_arch`` are read by inherited ``TransformersModel`` code -- the
-        # former by ``_construct_default_optimizer_group`` (reached from ``_register_adapter``, i.e. every
-        # ``add_adapter_to_model``) and the latter by the Muon/GaLore param-group builder and the
-        # multimodal ``'all-linear'`` expansion. This fork overrides ``__init__`` wholesale instead of
-        # forwarding kwargs to ``super().__init__()``, so it has to set both itself; ``model_arch`` gets the
-        # same role normalization the base applies.
+        # This fork overrides __init__ wholesale, so it must set _acc_strategy and model_arch itself
+        # (both read by inherited TransformersModel code); model_arch gets the base normalization.
         self._acc_strategy = acc_strategy
         self.model_arch = dict(model_arch or {})
         for _role in ('language_model', 'vision_tower', 'aligner'):
@@ -103,8 +98,7 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
             self.hf_config = config
         elif model_loader is not None and model_id is not None:
             # Caller-supplied loader (see ModelLoaderProtocol) owns construction -- the same seam
-            # TransformersModel uses, so a family that rewrites config/processor/model keeps doing so
-            # under multi-LoRA too instead of falling back to the transformers-namespace default.
+            # TransformersModel uses.
             self.hf_config = model_loader.process_config(model_loader.build_config(model_id))
         else:
             from transformers import AutoConfig
@@ -131,13 +125,8 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
             # Trigger transformers' FSDP-aware loading: meta-device init + rank-0-only weight load.
             with self.strategy.pretrained_load_context():
                 self.model = model_cls.from_pretrained(model_id, config=self.hf_config, **kwargs)
-        # ``from_pretrained``/``from_config`` may deepcopy the supplied config before applying runtime
-        # overrides such as ``attn_implementation``. Keep Twinkle's config reference aligned with the
-        # config the model actually uses -- the SAME sync the single-tenant TransformersModel does. This
-        # fork overrides ``__init__`` wholesale and previously omitted it, so ``self.hf_config`` stayed
-        # the fresh pre-load config (``_attn_implementation=None``) while the loaded model ran FA2. The
-        # packed/padding-free processor guard reads ``hf_config._attn_implementation`` and therefore
-        # refused every remote packed value forward even on a FA2 host (G43 B4).
+        # from_pretrained/from_config may deepcopy the config; keep self.hf_config aligned with the
+        # model's actual config (the packed/padding-free guard reads ``_attn_implementation``).
         self.hf_config = self.model.config
         # pop: tokenizer_id is not a from_pretrained argument, so it must not leak into the model
         # construction kwargs above.
@@ -147,22 +136,18 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
         # Initialize expert parallel attributes (required by set_optimizer in TransformersModel)
         self.optimizer_group: Dict[str, OptimizerGroup] = {}
         self.multi_adapter = MultiLora(max_loras=max_loras, max_r=max_r, max_length=max_length)
+        if kernels:
+            from twinkle.kernel import kernelize, select_kernel_ops
+            kernelize(self.model, select_kernel_ops(kernels))
         if gradient_checkpointing:
             self.model.gradient_checkpointing_enable(
                 gradient_checkpointing_kwargs={'use_reentrant': False, **(gradient_checkpointing_kwargs or {})})
         self.model = self.multi_adapter.patch(self.model, target_modules=target_modules, lora_config=self.lora_config)
-        # PEFT creates LoRA parameters in FP32 even when the base model uses a
-        # lower-precision dtype. Align the preallocated slots before FSDP2
+        # PEFT creates LoRA parameters in FP32; align the preallocated slots before FSDP2
         # records their parameter and gradient dtypes.
         self._ensure_lora_dtype(self.model)
-        # Head slots -- the same pre-allocation the megatron multi-LoRA host does: one slot
-        # module per LoRA slot on the (still unwrapped) model, so every slot's parameters
-        # enter the DDP/FSDP wrap (the lazy wrap below fires on the first forward / optimizer
-        # setup, and a tenant added AFTER that could never join the reducer). Every slot carries
-        # the standard classifier at the deployment's label capacity; a deployment whose model
-        # loader names a family head adds that family head too. ``task`` / ``num_labels`` only
-        # DEFAULT a tenant that names none; the host itself serves every tenant whose head it
-        # pre-allocated (see ``MultiLoraTaskHeadSlots``).
+        # Pre-allocate one head slot per LoRA slot on the unwrapped model so every slot's parameters
+        # enter the DDP/FSDP wrap; ``task`` / ``num_labels`` only DEFAULT a tenant that names none.
         self._default_head_task = task or ('decision' if task_head_loader is not None else None)
         self._default_num_labels = num_labels
         self.max_num_labels = max_num_labels
@@ -201,34 +186,22 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
     def _lazy_wrap_model(self):
         if self._model_wrapped:
             return
-        self._install_ascend_fla()
         # PEFT freezes inactive slots. DDP must nevertheless register all slots,
         # since a later tenant may activate any of them on this resident model.
-        with self.multi_adapter.trainable_slots():
+        head_slots = self.task_head_slots
+        head_ctx = (head_slots.trainable_slots(self._task_head_host())
+                    if head_slots is not None else nullcontext())
+        with self.multi_adapter.trainable_slots(), head_ctx:
             super()._lazy_wrap_model()
             # Reset must restore the synchronized (and possibly sharded) basis,
             # not the rank-local initialization captured before model wrapping.
             self.multi_adapter.save_initial_weights()
-            if self.task_head_slots is not None:
-                self.task_head_slots.refresh_initial_weights(self._task_head_host(), self.multi_adapter._read_param_tensor)
-
-    def _install_ascend_fla(self):
-        if Platform.device_prefix() != 'npu':
-            return
-        from twinkle.kernel import DEFAULT_KERNEL_CONFIG, kernelize
-        from twinkle.kernel.ops.fla.npu import is_qwen35_gdn
-
-        if any(is_qwen35_gdn(layer) for layer in self.model.modules()):
-            # Install before SP checks packed-kernel support. Do not install the other
-            # default kernel replacements on the PEFT model.
-            kernelize(self.model, {'fla': DEFAULT_KERNEL_CONFIG['fla']})
+            if head_slots is not None:
+                head_slots.refresh_initial_weights(self._task_head_host(), self.multi_adapter._read_param_tensor)
 
     def _build_task_head_slots(self) -> None:
-        """Pre-allocate the head slots on the unwrapped model (see ``MultiLoraTaskHeadSlots``).
-
-        Building and its validation live on the shared TrainableModel lifecycle
-        (``_build_task_head``); only the transformers placement (align to the host's
-        device/dtype policy) is backend-specific and stays here."""
+        """Pre-allocate the head slots on the unwrapped model (see ``MultiLoraTaskHeadSlots``);
+        only the transformers device/dtype placement is backend-specific and stays here."""
         standard = get_task_spec_obj(MultiLoraTaskHeadSlots.STANDARD_HEAD)
         loader = self.task_head_slots.decision_loader
         builders = {MultiLoraTaskHeadSlots.STANDARD_HEAD: lambda: standard.align_head(
@@ -247,9 +220,8 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
                                   task_head_loader=task_head_loader)
 
     def _release_task_head_slot(self, adapter_name: str) -> None:
-        """Unbind a tenant's head slot and restore its build-time weights in place.
-        A subclass that overrides ``__init__`` wholesale (the sentence-transformer host) carries
-        no slot pool and releases nothing."""
+        """Unbind a tenant's head slot and restore its build-time weights in place; a host
+        without a slot pool releases nothing."""
         if self.task_head_slots is not None:
             self.task_head_slots.release(adapter_name, self._task_head_host(),
                                          self.multi_adapter._write_param_tensor)
@@ -273,11 +245,8 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
 
     @contextmanager
     def _adapter_context(self, adapter_name: str, disable_lora: bool = False):
-        """Activate a tenant while keeping FSDP2's trainable parameter set stable.
-
-        The mask is restored inside ``MultiLora`` right after the PEFT calls that rewrite
-        requires_grad (``set_adapter`` / ``enable_adapter_layers`` / ``disable_adapter_layers``),
-        so the steady state of one tenant costs no module-tree walk per micro-batch."""
+        """Activate a tenant while keeping FSDP2's trainable parameter set stable; the mask is
+        restored inside ``MultiLora`` right after the PEFT calls that rewrite requires_grad."""
         with self.multi_adapter.adapter(adapter_name, disable_lora=disable_lora) as slot_name:
             yield slot_name
 
@@ -391,10 +360,8 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
 
     def _register_adapter(self, adapter_name: str, config: LoraConfig, **kwargs) -> None:
         """Register an already validated LoRA configuration in a free slot."""
-        # ``task`` names the head this tenant trains. A tenant that names none takes the
-        # deployment's default; a head-less task (causal_lm / embedding / generative_reranker)
-        # binds no slot. Checked BEFORE any state mutation so a mismatched add leaves no
-        # half-initialized tenant behind.
+        # ``task`` names the head this tenant trains (default: the deployment's); head-less tasks
+        # bind no slot. Checked BEFORE any state mutation so a failed add leaves no half-tenant.
         task = kwargs.pop('task', None) or self._default_head_task
         task_head_loader = kwargs.pop('task_head_loader', None)
         # A tenant that names a task inherits the deployment's num_labels only when it IS the
@@ -467,6 +434,9 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
                     mapping[name] = checkpoint_name
         return mapping
 
+    def _optimizer_state_transform(self, adapter_name: str, for_load: bool):
+        return self.multi_adapter.optimizer_state_transform(adapter_name, for_load)
+
     def _task_head_state(self, adapter_name: Optional[str]) -> Dict[str, Any]:
         """The bound tenant's head weights out of its slot, under slot-independent
         'task_head.' keys; the LoRA base writes through the peft path and never sees
@@ -476,10 +446,8 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
                 self.task_head_slots is not None) else super()._task_head_state(adapter_name)
 
     def _restore_task_head_state(self, adapter_name: Optional[str], state: Dict[str, Any]) -> None:
-        """Restore a ``_task_head_state`` snapshot into the tenant's currently bound
-        slot, in place. An empty snapshot passes (a rank without slots, a head-less
-        checkpoint); a non-empty snapshot for a tenant that bound no head is a mismatched
-        checkpoint that would silently lose the trained head -- fail loudly instead."""
+        """Restore a ``_task_head_state`` snapshot into the tenant's bound slot, in place.
+        An empty snapshot passes; a non-empty one for a tenant that bound no head fails loudly."""
         if not state:
             return
         if self.task_head_slots is None:
@@ -570,12 +538,8 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
     def _get_trainable_parameters(self, adapter_name):
         with self.multi_adapter.adapter(adapter_name) as real_adapter_name:
             params = super()._get_trainable_parameters(real_adapter_name)
-        # The base pattern only matches ``.lora_<x>.<adapter>.`` names, so a bound
-        # ``task_head_slot_<i>.<kind>`` leaf would silently miss the optimizer -- the head
-        # computes gradients that never update, and every "training moved the output" signal
-        # comes from the LoRA alone. Slot names stay slot-physical on purpose (the optimizer
-        # references the wrapped parameter objects); checkpoints translate them back with
-        # the slot-independent ``task_head.`` keys.
+        # The base pattern only matches ``.lora_<x>.<adapter>.`` names; add the bound head slot's
+        # trainable params explicitly or its gradients would never update.
         if self.task_head_slots is None:
             return params
         head = self.task_head_slots.head_of(adapter_name, self._task_head_host())

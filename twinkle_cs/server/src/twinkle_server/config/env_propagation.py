@@ -1,11 +1,12 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Environment variables propagated from the launcher to Ray workers."""
-
 import os
 
 from .telemetry import TELEMETRY_WORKER_ENV_KEYS
 
 CHECKPOINT_STORAGE_LIMIT_ENV = 'TWINKLE_CHECKPOINT_STORAGE_LIMIT_BYTES'
+CHECKPOINT_SCRATCH_DIR_ENV = 'TWINKLE_CHECKPOINT_SCRATCH_DIR'
+CHECKPOINT_SCRATCH_SAVE_RESERVE_ENV = 'TWINKLE_CHECKPOINT_SCRATCH_SAVE_RESERVE_GB'
+CHECKPOINT_SCRATCH_SAVE_RESERVE_DEFAULT_GB = 4
 
 SHARED_WORKER_ENV_KEYS: tuple[str, ...] = (
     "TWINKLE_STATE_RAY_NAMESPACE",
@@ -17,11 +18,8 @@ SHARED_WORKER_ENV_KEYS: tuple[str, ...] = (
     # Must reach every backend worker (RayRuntime.deployment_options), not just the
     # deployment replica: run_worker_setup_hook reads it to register startup plugins.
     "TWINKLE_WORKER_SETUP_HOOK",
-    # Read by the server-side perf instruments (checkpoint_manager's save timings) inside the Serve
-    # replica, and by twinkle's timing gate (perf/control.py) inside the training workers: it has to
-    # reach both runtime envs -- the Serve applications' (ServerLauncher._deployment_options) and the
-    # workers' -- so a Serve application seeded from build_propagated_env_vars() alone would silence
-    # the save timings even when the client sets TWINKLE_PERF=1.
+    # Must reach both the Serve replica runtime env and the training workers' env:
+    # server-side perf instruments and twinkle's timing gate each read it in their own runtime.
     "TWINKLE_PERF",
 )
 
@@ -39,7 +37,10 @@ SERVER_STATE_ENV_KEYS: tuple[str, ...] = (
     "TWINKLE_SERVER_STATE_METRICS_UPDATE_INTERVAL",
 )
 
-EXPLICIT_PROCESS_ENV_KEYS = ("PYTHONPATH", "TWINKLE_DEFAULT_SAVE_DIR", "TMPDIR", "OMP_NUM_THREADS")
+EXPLICIT_PROCESS_ENV_KEYS = (
+    "PYTHONPATH", "TWINKLE_DEFAULT_SAVE_DIR", "TMPDIR", "OMP_NUM_THREADS",
+    CHECKPOINT_SCRATCH_DIR_ENV, CHECKPOINT_SCRATCH_SAVE_RESERVE_ENV,
+)
 
 
 def build_shared_env_vars() -> dict[str, str]:

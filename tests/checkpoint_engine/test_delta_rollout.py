@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Rollout side: sampler coordination, GPU-local receivers, topology placement, request admission and device mapping."""
 import asyncio
 import sys
 import threading
@@ -32,7 +31,7 @@ class GateSampler(Sampler):
 
 
 def receiver_stub(flags):
-    # 58b2b979: receivers are local CudaDeltaReceiver objects whose next_flush/send_flush are sync
+    # Receivers are local CudaDeltaReceiver objects whose next_flush/send_flush are sync
     # callables offloaded to threads (asyncio.to_thread), not Ray actor .remote() handles.
     return SimpleNamespace(
         next_flush=Mock(side_effect=flags),
@@ -131,7 +130,7 @@ def test_checkpoint_receiver_keeps_flush_on_local_gpu_until_ipc(monkeypatch):
     receiver = CudaDeltaReceiver(config, {'world_size': 3, 'master_metadata': 'master'},
                                  {'rank': 2, 'device_uuid': 'GPU-test', 'cuda_visible_device': '3',
                                   'zmq_handle': 'ipc:///tmp/rank2.sock'})
-    # 58b2b979: the process group is joined lazily in ready() (the rendezvous barrier), not in __init__.
+    # The process group is joined lazily in ready() (the rendezvous barrier), not in __init__.
     receiver.ready()
     engine.init_process_group.assert_called_once_with(2, 3, 'master')
     assert receiver.next_flush() == {'is_last': True}
@@ -171,9 +170,8 @@ def test_receiver_rejects_gpu_mismatch_before_joining_group(monkeypatch):
 
 @pytest.mark.parametrize('use_worker_selector', [False, True])
 def test_topology_places_one_receiver_on_each_vllm_gpu(monkeypatch, use_worker_selector):
-    # 58b2b979: receivers are local CudaDeltaReceiver participants bound to a DeviceGroup (node_addresses
-    # + visible_devices), not Ray actor handles scheduled by node_id. Assert the placement each receiver
-    # is constructed with: one per vLLM GPU, global rank, and the worker selector overriding the UUID.
+    # Receivers are local participants bound to a DeviceGroup; assert placement: one per
+    # vLLM GPU, global rank, and the worker selector overriding the UUID.
     from twinkle.checkpoint_engine.delta.rollout import mixin as rollout_mixin
     metadata = [dict(node_ip='10.0.0.1', device_uuid=f'GPU-{rank}', zmq_handle=f'ipc:///tmp/rank{rank}.sock')
                 for rank in range(2)]
@@ -216,7 +214,7 @@ def test_replica_receivers_use_global_ranks_across_nodes(monkeypatch):
     placements = [sampler._delta_receiver_placements(workers[:2], endpoint),
                   sampler._delta_receiver_placements(workers[2:], endpoint)]
     assert [[item['rank'] for item in replica] for replica in placements] == [[1, 2], [3, 4]]
-    # 58b2b979: placements carry node_ip (DeviceGroup node_addresses), not a resolved Ray node_id.
+    # Placements carry node_ip (DeviceGroup node_addresses), not a resolved Ray node_id.
     assert [[item['node_ip'] for item in replica] for replica in placements] == [
         ['10.0.0.1', '10.0.0.1'], ['10.0.0.2', '10.0.0.2']]
 
@@ -231,8 +229,8 @@ def test_sampler_dp_allows_independent_rollout_replicas():
 
 
 def test_pause_waits_for_inflight_request_then_blocks_new_until_resume():
-    # The submission barrier now lives in the base _GenerationGate: pause must wait for a request
-    # already past the gate (in-flight reader) and block new reads until resume.
+    # The submission barrier lives in the base _GenerationGate: pause waits for in-flight
+    # readers and blocks new reads until resume.
     sampler = GateSampler()
     gate = sampler._gate()
     entered, release, read_done = threading.Event(), threading.Event(), threading.Event()

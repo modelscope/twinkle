@@ -52,6 +52,13 @@ def main(output, data, limits, key_prefix):
     collector = collector.replace('tempo:4317', '127.0.0.1:14317')
     collector = collector.replace('mimir:9009', '127.0.0.1:9009').replace('loki:3100', '127.0.0.1:3100')
     (output / 'collector.yaml').write_text(collector)
+    if ray_discovery_url := os.environ.get('OBS_RAY_METRICS_DISCOVERY_URL'):
+        ray = load('collector-ray.yaml')
+        receiver = ray['receivers']['prometheus/ray']
+        scrape, = receiver['config']['scrape_configs']
+        del scrape['static_configs']
+        scrape['http_sd_configs'] = [{'url': ray_discovery_url, 'refresh_interval': '30s'}]
+        (output / 'collector-ray.yaml').write_text(yaml.safe_dump(ray))
 
     provisioning = output / 'provisioning'
     (provisioning / 'datasources').mkdir(parents=True)

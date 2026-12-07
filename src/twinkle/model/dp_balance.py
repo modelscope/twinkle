@@ -1,22 +1,10 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 """Data-parallel workload balancing for ``slice_dp`` dispatch.
 
-``slice_dp`` hands every DP rank one contiguous ``DeviceMesh.get_slice`` chunk, and the step waits for the
-slowest rank. ``plan_dp_balance`` permutes the batch so the chunks cost about the same, without changing how
-many samples each rank receives.
-
-Only batches that split evenly across the ranks are permuted. Losses such as ``GRPOLoss`` average over the
-samples of one rank and DP then averages the ranks, so a sample weighs ``1 / (dp_size * rank_size)``; when
-``get_slice`` gives some ranks one sample more, moving samples between ranks would change their weights.
-
-A rank's cost is estimated by running the same micro-batch planner the model runs on its chunk, so the
-estimate follows both the micro-batch layout and the input layout:
-
-- packed (``padding_free=True``): every sequence costs ``workload_fn(length)``;
-- padded: each micro-batch pads its rows to its longest sequence, so it costs ``rows * workload_fn(longest)``.
-
-With dynamic batching the ranks are re-planned with a common micro-batch count, as the model does before
-it starts the micro-batch loop.
+Only batches that split evenly across ranks are permuted: with uneven rank sizes a sample weighs
+``1 / (dp_size * rank_size)``, so moving samples between ranks would change their loss weights.
+Cost is estimated with the same micro-batch planner the model runs (packed: per-sequence
+``workload_fn(length)``; padded: ``rows * workload_fn(longest)`` per micro-batch).
 """
 
 from __future__ import annotations

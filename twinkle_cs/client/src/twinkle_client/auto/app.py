@@ -1,10 +1,4 @@
-# Copyright (c) Twinkle Contributors. All rights reserved.
-"""Twinkle Auto — minimal chat-only interface for terminal use.
-
-No complex UI framework (Textual/curses). Just an async input loop with
-streaming LLM output. The TrainingMonitor still runs in background for
-automatic error detection and script repair.
-"""
+# Copyright (c) ModelScope Contributors. All rights reserved.
 
 from __future__ import annotations
 
@@ -28,18 +22,8 @@ _RESET = '\033[0m'
 
 
 class TwinkleAuto:
-    """Minimal chat-only interface for terminal (SSH-friendly).
-
-    Features retained:
-    - Agent with tool-calling (start/stop/resume training, search, etc.)
-    - TrainingMonitor: auto-detects crashes and fixes scripts
-    - Skills loading (bundled + local + community)
-
-    Removed (will be in WebUI):
-    - Metrics chart rendering
-    - Log panel
-    - Status bar
-    """
+    """Minimal chat-only terminal interface (SSH-friendly): tool-calling agent,
+    background TrainingMonitor with auto-fix, and skills loading."""
 
     def __init__(
         self,

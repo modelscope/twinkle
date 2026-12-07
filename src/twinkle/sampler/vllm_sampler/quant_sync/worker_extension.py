@@ -1,26 +1,8 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""twinkle's vLLM worker extension, extended for quantized weight refits.
-
-Every weight sync lands through ``TwinkleWorkerExtension`` (ZMQ + CUDA IPC into
-the vLLM worker subprocess). Its base path calls
-``model.load_weights`` directly, which cannot land a BF16 stream on an engine
-that serves a quantized checkpoint: the kernel post-processing rewrote the
-parameters into an inference layout the checkpoint tensors no longer fit, and
-the scales must be re-derived on the fly.
-
-This subclass keeps the receive protocol byte-for-byte and only swaps the load
-itself, bracketing one transfer with the scheme's stage/process pair:
-
-* ``__new__`` installs the vLLM post-load patches before the model is built, so
-  each layer's checkpoint layout is recorded during the engine's own initial load.
-* ``update_weights_from_ipc`` / ``load_synced_weights`` stage the modules once
-  per base sync, and replay the kernel layout once the last bucket has landed.
-* ``_load_weights`` quantizes each bucket and loads it into the staged buffers.
-
-LoRA syncs are untouched: a merged adapter rides the same base path (and is
-therefore quantized), while the incremental adapter channel never touches the
-quantized base.
-"""
+"""twinkle's vLLM worker extension, extended for quantized weight refits: the receive protocol is
+unchanged, only the load is bracketed with the scheme's stage/process pair (``__new__`` installs the
+post-load patches before the model builds). A merged LoRA adapter rides the quantized base path;
+the incremental adapter channel never touches the quantized base."""
 from __future__ import annotations
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -43,12 +25,8 @@ _LORA_NAME_MARKERS = ('lora_A', 'lora_B', 'lora_embedding')
 
 
 def _base_sync(peft_config: Optional[Dict], base_sync_done: bool) -> bool:
-    """Whether this call transfers base weights rather than an adapter.
-
-    Same predicate twinkle uses for its LoRA branch: ``peft_config`` plus
-    ``base_sync_done`` means the base is already in place and only the adapter
-    moved, so nothing quantized is involved.
-    """
+    """Whether this call transfers base weights rather than an adapter (``peft_config`` plus
+    ``base_sync_done`` means only the adapter moved)."""
     return not (peft_config and base_sync_done)
 
 
@@ -70,17 +48,14 @@ class QuantSyncWorkerExtension(TwinkleWorkerExtension):
     _quant_reload_state: Optional[Dict[str, Any]] = None
 
     def __new__(cls, *args, **kwargs):
-        # The patched hooks run during the engine's initial weight load, which
-        # happens after this worker is constructed and before any sync. This is
-        # the earliest in-process point that reaches every worker subprocess.
+        # The patched hooks run during the engine's initial weight load; this is the earliest
+        # in-process point that reaches every worker subprocess.
         apply_vllm_quant_patches()
         # Forward the construction kwargs: the base __new__ reads ``vllm_config`` off them to
         # register the delta transfer engines -- swallowing them here disabled that registration.
         return super().__new__(cls, *args, **kwargs)
 
-    # -----------------------------------------------------------------
     # Quantized-refit plumbing
-    # -----------------------------------------------------------------
 
     def _quantized_base_sync(self, peft_config: Optional[Dict], base_sync_done: bool) -> bool:
         """Whether this transfer has to be quantized on the way in."""
@@ -113,9 +88,7 @@ class QuantSyncWorkerExtension(TwinkleWorkerExtension):
         finally:
             self._quant_reload_state = None
 
-    # -----------------------------------------------------------------
     # Public API overrides
-    # -----------------------------------------------------------------
 
     def update_weights_from_ipc(self,
                                 peft_config: Optional[Dict] = None,
@@ -168,9 +141,8 @@ class QuantSyncWorkerExtension(TwinkleWorkerExtension):
             model_dir=vllm_config.model_config.model,
             reload_state=self._quant_reload_state,
             drafter=drafter)
-        # The same post-load hooks as the unquantized loader: parameters a backend derives
-        # from a source weight at load time must follow the synced source (the drafter's own
-        # repack rides the handoff inside load_quanted_weights).
+        # Same post-load hooks as the unquantized loader: derived parameters must follow the synced
+        # source (the drafter's own repack rides the handoff inside load_quanted_weights).
         self._repack_derived_weights(self.model_runner.model)
 
 

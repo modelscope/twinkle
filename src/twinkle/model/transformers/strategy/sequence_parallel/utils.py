@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 import math
 import torch
 import torch.distributed as dist
@@ -239,10 +241,8 @@ def head_to_seq_shard(tensor: torch.Tensor, sequence_parallel) -> torch.Tensor:
 class GatherLoss(torch.autograd.Function):
     """Gather loss from sequence group.
 
-    The owning ``SequenceParallel`` context is passed explicitly as the first
-    argument: backward() runs after other models may have forwarded, so reading
-    the process-global singleton here could pick up the wrong context in
-    multi-model training (DPO/PPO/GKD).
+    The owning ``SequenceParallel`` context is passed explicitly: backward() may run after other
+    models forwarded, so a process-global singleton could pick the wrong context (DPO/PPO/GKD).
     """
 
     @staticmethod
@@ -381,11 +381,8 @@ class DistributedAttention(torch.nn.Module):
 
         if (self.sequence_parallel.sp_world_size > 1 and self.sequence_parallel.rp_world_size == 1
                 and torch.is_tensor(attention_mask) and attention_mask.dim() in (2, 4)):
-            # Attention masks arrive sharded along the sequence dim, like the pre-all-to-all q/k/v.
-            # Gather them to the global sequence length so they line up with the gathered q/k/v
-            # (a stale local-length 2D padding mask under sdpa indexes out of bounds on NPU).
-            # Under ring attention (rp_world_size > 1) masks must pass through untouched: gather()
-            # requires position_ids there, and the rp path rebuilds masks from position_ids.
+            # Gather sharded masks to the global sequence length to line up with gathered q/k/v;
+            # under ring attention (rp_world_size > 1) pass masks through untouched (rp rebuilds them).
             if attention_mask.shape[-1] != key_layer.shape[1]:
                 attention_mask = self.sequence_parallel.gather(attention_mask, dim=-1, position_ids=None)
             if attention_mask.dim() == 4 and attention_mask.shape[-2] != query_layer.shape[1]:

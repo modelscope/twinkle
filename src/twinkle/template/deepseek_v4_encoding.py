@@ -2,13 +2,6 @@
 # ruff: noqa
 # fmt: off
 
-"""
-DeepSeek-V4 Encoding
-
-A self-contained implementation for encoding/decoding DeepSeek-V4 chat messages
-with tool calling, thinking mode, and quick instruction task support.
-"""
-
 import copy
 import json
 import regex as re
@@ -358,10 +351,8 @@ def merge_tool_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
                     'content_blocks': [tool_block],
                 })
         elif role == 'user':
-            # A user already carrying content_blocks (a multimodal row, or this merge's
-            # own output being re-merged) keeps its blocks; a plain-text user contributes
-            # a single text block. A user carrying a task is a standalone quick-instruction
-            # unit and never merges into a predecessor, mirroring the reverse guard below.
+            # A user with content_blocks keeps its blocks; a plain-text user contributes one text
+            # block. A user carrying a task is standalone and never merges into a predecessor.
             incoming_blocks = list(msg.get('content_blocks') or [])
             if not incoming_blocks:
                 incoming_blocks = [{'type': 'text', 'text': msg.get('content', '')}]

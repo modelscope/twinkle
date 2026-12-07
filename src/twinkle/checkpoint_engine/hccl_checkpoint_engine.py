@@ -1,11 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 # Adapted from https://github.com/volcengine/verl/blob/main/verl/checkpoint_engine/hccl_checkpoint_engine.py
-"""HCCL-based checkpoint engine for Ascend NPU.
-
-Weight payloads travel over a standalone ``twinkle.comm`` HCCL communicator (a
-``ProcessGroupHCCL`` on its own rendezvous store, outside any default process group), and
-bucket metadata handshakes over a reliable ZMQ REQ/REP control channel.
-"""
 
 from __future__ import annotations
 
@@ -65,10 +59,8 @@ class HCCLCheckpointEngine(CheckpointEngine):
         try:
             self.device = torch.npu.current_device()
         except Exception:
-            # torch_npu missing or no NPU visible (e.g. device-neutral construction): keep a
-            # placeholder so __init__ succeeds. The placeholder is never silently USED for real
-            # communication -- prepare() allocates on 'npu' and the communicator binds to
-            # torch.device('npu', self.device), both of which fail loudly without a device.
+            # No NPU visible: placeholder so __init__ succeeds; prepare() and the communicator
+            # bind to a real 'npu' device and fail loudly without one.
             self.device = 0
 
         self.is_master = False
@@ -100,11 +92,7 @@ class HCCLCheckpointEngine(CheckpointEngine):
         return socket
 
     def _recv_pyobj(self, where: str) -> Any:
-        """Receive a pickled object after verifying its HMAC signature.
-
-        The raw bytes are received first; the HMAC is checked *before*
-        ``pickle.loads`` runs, so a crafted pickle from an untrusted
-        peer can never reach the deserializer."""
+        """Receive a pickled object; the HMAC is verified before ``pickle.loads`` runs."""
         assert self.socket is not None
         return recv_auth_pyobj(
             self.socket,
@@ -131,11 +119,8 @@ class HCCLCheckpointEngine(CheckpointEngine):
         self.zmq_port = find_free_port()
         self.dist_port = find_free_port()
         self.auth_key = generate_auth_key()  # 256-bit shared secret
-        # The default process group of this trainer may already have pinned the HCCL socket env
-        # (derived from its MASTER_PORT); the rollout ranks must join with the same layout.
-        # Pin it here and publish what this process will actually use: a snapshot of a layout it
-        # might never apply (because another group built first pinned a different one) would send
-        # the receivers to ports the trainer never opens.
+        # Pin the HCCL socket env here and publish what this process actually uses; a stale
+        # snapshot would send receivers to ports the trainer never opens.
         ensure_hccl_socket_env(self.dist_port)
         self.hccl_env = hccl_socket_env(self.dist_port)
 
@@ -350,11 +335,7 @@ class HCCLCheckpointEngine(CheckpointEngine):
         return metadata
 
     def _broadcast_bucket(self, buf: torch.Tensor) -> None:
-        """Broadcast one bucket from group rank 0, then wait for the device to drain it.
-
-        The caller refills (sender) or reads (receiver) the buffer right after, so the host
-        must wait, not just the stream.
-        """
+        """Broadcast one bucket from group rank 0; the host waits so the caller can reuse the buffer."""
         self._comm.broadcast(buf, src=0)
         self._comm.synchronize()
 

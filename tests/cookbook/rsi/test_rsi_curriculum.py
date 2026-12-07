@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Exercise the migrated curriculum through real environment and scoring boundaries."""
 import hashlib
 import json
 import threading
@@ -155,9 +154,7 @@ def test_matched_knowledge_control_routes_keep_the_same_profile_without_disclosi
 class _ActingRollout:
     """Replace model generation only; keep the production followup/verifier path.
 
-    Session contract: the rollout callable takes ``[trajectory]`` and returns
-    ``[trajectory]``; it opens the episode's env session, acts, drives the
-    challenger's own followup hook (which runs the real verifier), then closes.
+    The rollout callable takes ``[trajectory]`` and returns ``[trajectory]``.
     """
 
     def __init__(self):

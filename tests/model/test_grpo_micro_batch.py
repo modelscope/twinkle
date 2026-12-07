@@ -1,4 +1,4 @@
-"""Numerical checks for submitting a fixed GRPO update in one call."""
+# Copyright (c) ModelScope Contributors. All rights reserved.
 from contextlib import contextmanager
 from types import MethodType, SimpleNamespace
 
@@ -18,16 +18,14 @@ class TrainingHarness:
     _forward_backward_micro_batches = TransformersModel._forward_backward_micro_batches
     _build_micro_batch_plan = TransformersModel._build_micro_batch_plan
     _global_loss_normalizer = TransformersModel._global_loss_normalizer
-    # ``forward_backward`` splits a rollout's trajectory into model features and the loss's columns
-    # before it reaches the micro-batch plan, so a harness that borrows the method has to borrow that
-    # collaborator too. It is a ``staticmethod`` on ``TrainableModel``, and a bare assignment would
-    # rebind it as an instance method and hand ``self`` to the ``inputs`` parameter.
+    # ``_rollout_features`` is a ``staticmethod`` on ``TrainableModel``; re-wrap it or a bare
+    # assignment binds ``self`` into the ``inputs`` parameter.
     _rollout_features = staticmethod(TransformersModel._rollout_features)
-    # ``forward_backward`` validates the output_frame/output_fields request riding kwargs before it
-    # splits the rollout (transformers.py:1934, added by 45cefb4e). A harness that borrows
-    # ``forward_backward`` must borrow this collaborator too; like ``_rollout_features`` it is a
-    # ``staticmethod`` on ``TrainableModel``, so re-wrap it to avoid binding ``self`` into ``kwargs``.
+    # Also a ``staticmethod`` collaborator of ``forward_backward``; re-wrap to keep ``self``
+    # out of ``kwargs``.
     resolve_output_frame_request = staticmethod(TransformersModel.resolve_output_frame_request)
+    # Also a ``staticmethod`` collaborator; re-wrap so ``self`` is not bound into ``outputs``.
+    _detach_outputs = staticmethod(TransformersModel._detach_outputs)
     _not_encoded = staticmethod(lambda _: False)
 
     def __init__(self, loss):
@@ -42,10 +40,8 @@ class TrainingHarness:
         self.sync_enabled = True
         self.calls = []
         self.model = SimpleNamespace(no_sync=self.no_sync, training=True)
-        # The loop drives the update here rather than an engine, which is the path these tests
-        # measure: the harness supplies ``model.no_sync`` and records ``sync_enabled`` to assert
-        # where synchronization happened. A strategy that owned the step would route backward
-        # through ``engine_backward`` and bypass both.
+        # The harness drives the update itself (owns_update_step=False); a strategy owning the
+        # step would route backward through engine_backward and bypass no_sync bookkeeping.
         self.strategy = SimpleNamespace(owns_update_step=lambda: False)
         self.calculate_loss = MethodType(TransformersModel.calculate_loss.__wrapped__, self)
         self.backward = MethodType(TransformersModel.backward.__wrapped__, self)

@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 from dataclasses import dataclass
 from typing import Any
 

@@ -1,16 +1,10 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 """XCCL backend: ``ProcessGroupXCCL`` for Kunlunxin XPU (BKCL mounted as torch 'nccl').
 
-A directly built ``ProcessGroupNCCL`` deadlocks when two ranks share a local device
-index -- every single-card Ray worker reports local index 0. This backend builds a
-stateless ``ProcessGroupXCCL`` outside the default world instead; when BKCL's
-non-uniform-visible-devices mode is unavailable and ranks collide on
-(host, local index), the colliding ranks are kept out of the XCCL group and served
-by the lowest-rank member over direct TCP sockets (relay mode).
-
-Only ``broadcast`` is a device collective here: it is the one the checkpoint engine needs.
-The readiness barrier runs through the rendezvous store, so ``barrier`` is valid right after
-``create`` even before any device collective has run.
+A directly built ``ProcessGroupNCCL`` deadlocks when two ranks share a local device index;
+ranks colliding on (host, local index) are kept out of the XCCL group and served by the
+lowest-rank member over direct TCP sockets (relay mode). Only ``broadcast`` is a device
+collective; ``barrier`` runs through the rendezvous store, valid right after ``create``.
 """
 from __future__ import annotations
 import os
@@ -87,9 +81,8 @@ class _DoneWork:
 def _import_xccl():
     """``(ProcessGroup, PrefixStore, ProcessGroupXCCL)``, or a clear error on a non-XPU torch.
 
-    ``ProcessGroupXCCL`` only exists in the Kunlunxin torch plugin, which also mounts BKCL
-    under torch's ``cuda`` namespace. Importing it is therefore the honest test for "can this
-    process build an XCCL group", stricter than looking at the device type alone.
+    ``ProcessGroupXCCL`` only exists in the Kunlunxin torch plugin; importing it is the test for
+    whether this process can build an XCCL group, stricter than the device type alone.
     """
     try:
         from torch._C._distributed_c10d import ProcessGroup
@@ -118,9 +111,8 @@ def _build_xccl_pg(store: dist.Store, name: str, ranks: Sequence[int], my_rank: 
     if hasattr(options, '_timeout'):
         options._timeout = timeout
     if hasattr(options, 'group_id'):
-        # BKCL names its communicator after the group id; two live groups sharing the (default
-        # empty) id in one process collide during init. The rendezvous address is identical on
-        # every rank and unique per live group.
+        # BKCL names its communicator after the group id; two live groups sharing the default
+        # empty id in one process collide during init, so use a per-group id.
         options.group_id = group_id
     backend = ProcessGroupXCCL(pstore, local_rank, n, options)
     backend._set_sequence_number_for_group()
@@ -263,10 +255,9 @@ class _RelayPG:
 class XCCLCommunicator(Communicator):
     """Standalone XCCL group for Kunlunxin XPU, with a socket relay fallback.
 
-    Mirrors the ``GlooCommunicator`` shape: a dedicated ``TCPStore`` hosted by rank 0
-    plus a stateless ``ProcessGroupXCCL`` (or relay) built on top of it. ``broadcast``
-    is the device collective; ``barrier`` is a store round-trip so it is safe before
-    the group has run any collective.
+    A dedicated ``TCPStore`` hosted by rank 0 plus a stateless ``ProcessGroupXCCL`` (or relay).
+    ``broadcast`` is the device collective; ``barrier`` is a store round-trip, safe before the
+    group has run any collective.
     """
 
     backend_name = 'xccl'
@@ -322,10 +313,8 @@ class XCCLCommunicator(Communicator):
         devs = [tuple(store.get(k).decode().split('|')) for k in keys]
         devs = [(h, int(d)) for h, d in devs]
 
-        # BKCL_NONUNIFORM_VISIBLE_DEVICES=1: BKCL keys each rank by PCI address, so
-        # colliding local indices are fine and a flat group works (~30 GB/s vs the
-        # relay's ~0.4 GB/s). Only fall back to the collision relay when nonuniform
-        # mode is unavailable (older libbkcl).
+        # BKCL_NONUNIFORM_VISIBLE_DEVICES=1 keys ranks by PCI address, so colliding local indices
+        # are fine and a flat group works; fall back to the relay only when unavailable.
         if os.environ.get('BKCL_NONUNIFORM_VISIBLE_DEVICES') == '1':
             self._pg = _FlatPG(self._xccl_pg(f'{prefix}_ws', list(range(self.world_size))))
             return

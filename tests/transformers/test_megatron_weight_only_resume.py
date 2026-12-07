@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 import sys
 from contextlib import nullcontext
 from copy import deepcopy
@@ -10,6 +12,7 @@ from twinkle.model.megatron.megatron import MegatronModel
 from twinkle.model.megatron.multi_lora_megatron import MultiLoraMegatronModel
 from twinkle.model.megatron.strategy.megatron import MegatronStrategy
 from twinkle.model.multi_lora import MultiLora
+from twinkle.model.optimizer_group import BaseOptimizerGroup
 
 
 class MasterParameterOptimizer:
@@ -38,7 +41,7 @@ def test_weights_only_load_refreshes_target_master_params_and_preserves_adam_sta
     expected.adam.load_state_dict(deepcopy(before))
     expected.step()
     other = MasterParameterOptimizer(torch.nn.Parameter(torch.tensor([11.], dtype=torch.bfloat16)))
-    group = SimpleNamespace(optimizer=optimizer)
+    group = BaseOptimizerGroup(optimizer=optimizer)
 
     def load_weights(*args, **kwargs):
         parameter.data.fill_(2.)
@@ -57,7 +60,11 @@ def test_weights_only_load_refreshes_target_master_params_and_preserves_adam_sta
                                             hf_lora_key_context=lambda slot: nullcontext(), load_lora_converter=None)
     wrapper._get_default_group = lambda: 'target'
     wrapper._load_task_head_checkpoint = lambda *args, **kwargs: None
+    if model_class is MultiLoraMegatronModel:
+        wrapper._tenant_grads = {'target': {}, 'other': {}}
     wrapper.load(str(tmp_path), adapter_name='target', load_optimizer=False)
+    if model_class is MultiLoraMegatronModel:
+        assert wrapper._tenant_grads == {'other': {}}
     assert parameter.item() == 2.
     assert optimizer.adam.state_dict()['state'][0]['step'] == before['state'][0]['step']
     optimizer.step()
@@ -86,7 +93,7 @@ def test_multi_lora_load_uses_the_same_target_modules_as_save(tmp_path, monkeypa
                              _peft_format=False, hf_score_key='score.weight',
                              config=SimpleNamespace(task_type='causal_lm'))
     wrapper = SimpleNamespace(model=[model], strategy=SimpleNamespace(unwrap_model=lambda layers: layers, bridge=bridge),
-                              optimizer_group={}, multi_adapter=adapters,
+                              optimizer_group={}, multi_adapter=adapters, _tenant_grads={},
                               _load_task_head_checkpoint=lambda *args: None)
 
     original_proj = model['linear_proj'].weight.detach().clone()

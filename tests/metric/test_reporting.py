@@ -1,4 +1,4 @@
-"""Existing metric output supports resumed runs and raw observation attributes."""
+# Copyright (c) ModelScope Contributors. All rights reserved.
 
 import json
 import sys

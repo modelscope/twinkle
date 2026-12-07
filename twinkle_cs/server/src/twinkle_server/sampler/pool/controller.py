@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Sampling pool decisions; generation ownership outlives HTTP and future timeouts."""
 
 from __future__ import annotations
 import asyncio
@@ -26,10 +25,14 @@ from twinkle_server.config.application_spec import SamplerArgs
 from twinkle_server.config.resource_options import ResourceOptions
 from twinkle_server.exceptions import RequestRejectedError, ResourceExhaustedError
 from twinkle_server.identity import sampler_controller_name, sampling_pool_id
+from twinkle_server.resources.allocation import CapacityUnavailableError
 from twinkle_server.resources.instances import InstanceLifecycle
 from twinkle_server.sampler.concurrency import SamplerConcurrency
-from twinkle_server.sampler.submission import SampleSubmission
+from twinkle_server.sampler.submission import SampleSubmission, existing_sample
 from twinkle_server.sampler.weights import hold_sampling_checkpoint, is_full_checkpoint
+from twinkle_server.state import get_server_state
+from twinkle_server.state.models import FutureFailureRecord
+from twinkle_server.task_errors import task_error_payload
 from twinkle_server.telemetry.tracing import extract_context, traced_operation
 
 logger = logging.getLogger(__name__.replace('twinkle_server', 'twinkle.server', 1))
@@ -254,12 +257,8 @@ class SamplerController:
                     response, applied = await asyncio.wait_for(
                         broadcast(), self.args.queue_config.effective_execution_timeout)
                     if response is not None and response["status"] >= 400:
-                        # A 4xx is a Decision_Boundary-left rejection (see RequestRejectedError):
-                        # the replica validated the request and changed nothing. While no replica
-                        # has applied the op, the pool is still homogeneous -- return the rejection
-                        # to the caller WITHOUT fencing healthy replicas. Fence only when a
-                        # server-side failure left replica state unknown (>=500) or an earlier
-                        # replica in the sequential broadcast already applied (state diverged).
+                        # A 4xx rejection changed nothing: return it without fencing while the
+                        # pool is homogeneous; fence only on >=500 or after a replica applied.
                         if response["status"] >= 500 or applied:
                             await self._fence(replicas)
                         return response
@@ -289,7 +288,7 @@ class SamplerController:
             await self._release(seed, seed_ticket)
 
     async def request(self, payload: ForwardedRequest, stream_queue=None, *,
-                      submission: SampleSubmission | None = None,
+                      submission: SampleSubmission | None = None, owner_token: str | None = None,
                       checkpoint: tuple[str, str] | None = None) -> ForwardedReply:
         await self.initialize()
         endpoint = payload["endpoint"]
@@ -324,6 +323,15 @@ class SamplerController:
 
             reply_ready.add_done_callback(clear_submission)
 
+        tracked_tinker = endpoint == "tinker/asample" and submission is not None
+
+        def json_reply(status, body):
+            return {"status": status, "headers": [(b"content-type", b"application/json")],
+                    "body": json.dumps(body).encode()}
+
+        def receipt():
+            return json_reply(200, {"request_id": submission.request_id, "model_id": None})
+
         async def operation():
             instance = None
             ticket = None
@@ -346,6 +354,21 @@ class SamplerController:
                     self.driver.wait_operation(instance, ticket), self.args.queue_config.absolute_future_ttl(1)
                 )
             except BaseException as error:
+                if instance is None and endpoint == "tinker/asample" and isinstance(error, CapacityUnavailableError):
+                    # No replica accepted this request, so a capacity failure can settle its receipt.
+                    message = f"Sampler {self.driver.base_model or self.args.model_id}: {error}"
+                    if tracked_tinker:
+                        await get_server_state().futures.reject_submission(
+                            submission.request_id, submission.fingerprint, owner_token,
+                            FutureFailureRecord(reason_code="capacity_unavailable", attribution="user",
+                                                message=message),
+                        )
+                        reply_ready.set_result(receipt())
+                    else:
+                        request_id = Headers(raw=payload["headers"]).get(H_REQUEST_ID) or uuid.uuid4().hex
+                        reply_ready.set_result(json_reply(409, task_error_payload(
+                            message, request_id=request_id, error_code=409, category="user")))
+                    return
                 if not reply_ready.done():
                     reply_ready.set_exception(error)
                 if instance is not None:
@@ -374,6 +397,11 @@ class SamplerController:
         async def guarded():
             nonlocal full_path, managed_checkpoint
             try:
+                # A concurrent retry may have missed a receipt at ingress while this pool was cold.
+                if (tracked_tinker and not self._ready_instances()
+                        and await existing_sample(get_server_state(), submission, owner_token)):
+                    reply_ready.set_result(receipt())
+                    return
                 timeout = self.args.queue_config.queue_timeout
                 if checkpoint is None:
                     await dispatch(timeout)
@@ -397,9 +425,8 @@ class SamplerController:
                     reply_ready.set_exception(error)
                 raise
 
-        # Ray Serve cancels downstream calls carrying the HTTP request context,
-        # even if the asyncio waiter is shielded. This job owns GPU resources
-        # beyond that request. Its trace parent comes from the forwarded headers.
+        # Ray Serve cancels downstream calls with the HTTP request context even when
+        # shielded; a fresh Context keeps this GPU-owning job alive past the request.
         Context().run(self.lifecycle.spawn, guarded())
         return await asyncio.shield(reply_ready)
 

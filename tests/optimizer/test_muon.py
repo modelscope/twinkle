@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Tests for the Muon/QK-Clip optimizer: param grouping, orthogonalisation, and the clip itself."""
 import math
 import pytest
 import torch
@@ -130,12 +129,8 @@ class TestNewtonSchulz:
         assert torch.isfinite(out).all()
 
     def test_scale_invariant(self):
-        """Input scale must not reach the output: the iteration normalises before it orthogonalises.
-
-        Asserted on the spectrum rather than element-wise, because the normalisation runs in bfloat16 --
-        eight mantissa bits, amplified by five rounds of matmuls, leave the elements agreeing only to a
-        few percent even though the spectrum they describe is the same.
-        """
+        """Input scale must not reach the output; assert on the spectrum because the bfloat16
+        normalisation leaves elements agreeing only to a few percent."""
         torch.manual_seed(0)
         matrix = torch.randn(16, 16)
         spectra = []
@@ -172,12 +167,7 @@ class TestQKClip:
         assert torch.allclose(model.q_proj.weight, before)
 
     def test_no_clip_without_a_measurement_warns_once(self, monkeypatch):
-        """T12-1: QK-Clip on but nothing recorded means the attention implementation is one the tracker does
-        not wrap. Clipping silently never is a dead knob; it now warns once per process.
-
-        Kills: the warning dropped (a configured clip that cannot trigger, with nothing on the console).
-        Reverse: delete the warning in ``MuonClip.step`` -> ``warnings == []``.
-        """
+        """QK-Clip enabled with nothing recorded must warn once per process and not clip."""
         import twinkle.module.optimizer.muon.muon_clip as muon_clip
 
         warnings = []
@@ -240,11 +230,8 @@ class TestMaxLogitsTracker:
         assert float(MaxLogitsTracker.consume()) == 9.0
 
     def test_eager_records_exact_max_logit(self):
-        """T12-1: eager attention records the score itself, so the value is exact, not a bound.
-
-        q = k = 3 * ones(4), scale 1: every logit is 3 * 3 * 4 = 36.
-        Kills: a wrapped softmax that no longer captures 4-D scores reduced on the last axis.
-        """
+        """Eager attention records the score itself, so the value is exact: q = k = 3 * ones(4)
+        at scale 1 gives every logit 3 * 3 * 4 = 36."""
         MaxLogitsTracker.install()
         MaxLogitsTracker.consume()
         q = k = 3.0 * torch.ones(1, 1, 1, 4)
@@ -252,11 +239,8 @@ class TestMaxLogitsTracker:
         assert float(MaxLogitsTracker.consume()) == 36.0
 
     def test_sdpa_records_hand_computed_bound(self):
-        """T12-1: SDPA keeps its scores internal, so the record is ``max||q|| * max||k|| * scale``:
-        6 * 6 * 1 = 36 for q = k = 3 * ones(4) at scale 1.
-
-        Kills: the bound formula drifting (a per-head norm, a missing scale). Reverse: drop ``scale`` -> 9.0.
-        """
+        """SDPA keeps its scores internal, so the record is ``max||q|| * max||k|| * scale``:
+        6 * 6 * 1 = 36 for q = k = 3 * ones(4) at scale 1."""
         MaxLogitsTracker.install()
         MaxLogitsTracker.consume()
         q = k = v = 3.0 * torch.ones(1, 1, 1, 4)
@@ -299,9 +283,8 @@ class TestTraining:
         lr = next(g['lr'] for g in optimizer.param_groups if 'q_proj.bias' in g['param_names'])
         optimizer.step()
 
-        # AdamW's first step is lr * grad / (|grad| + eps) once both moments are bias-corrected, which is
-        # lr * sign(grad) up to eps -- the size of the step carries no information about the gradient's
-        # magnitude, which is the whole point of the adaptive denominator.
+        # AdamW's bias-corrected first step is lr * sign(grad) up to eps: the step size
+        # carries no information about the gradient's magnitude.
         bias_step = (bias_before - model.q_proj.bias.detach()) / lr
         assert torch.allclose(bias_step, bias_grad.sign(), atol=1e-4)
         # The Muon group instead moves by the orthogonalised buffer, which is not a multiple of the

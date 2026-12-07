@@ -1,14 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""End-to-end tests for the two PPO metrics that test_metrics.py leaves uncovered:
-
-* ``PPOValueMetric`` -- critic statistics aggregated over valid response tokens.
-* ``PPOMetric`` -- the policy panel; a pure rename subclass of ``GRPOMetric``.
-
-Each case drives real tensors through ``accumulate`` -> ``calculate`` and asserts the
-reported numbers against hand-computed values, so the mask alignment (``ignore_index``
-prompt positions dropped), the clipping flag, explained variance and the multi
-micro-batch cursor are all pinned by behaviour rather than by inspection.
-"""
 import math
 
 import pytest
@@ -17,18 +7,14 @@ import torch
 from twinkle.metric import GRPOMetric, PPOMetric, PPOValueMetric
 
 
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
+# ── Helpers ─────────────────────────────────────────────────────────────────
 
 def _no_dist_metric(cls, **kwargs):
     """Instantiate a metric without distributed groups (gather_results returns local)."""
     return cls(device_mesh=None, process_group=None, **kwargs)
 
 
-# ---------------------------------------------------------------------------
-# PPOValueMetric
-# ---------------------------------------------------------------------------
+# ── PPOValueMetric ──────────────────────────────────────────────────────────
 
 class TestPPOValueMetric:
 
@@ -179,9 +165,7 @@ class TestPPOValueMetric:
         assert result['train/explained_variance'] == pytest.approx(1.0)
 
 
-# ---------------------------------------------------------------------------
-# PPOMetric (policy panel; pure rename subclass of GRPOMetric)
-# ---------------------------------------------------------------------------
+# ── PPOMetric (policy panel; pure rename subclass of GRPOMetric) ────────────
 
 class TestPPOMetric:
 

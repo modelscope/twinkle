@@ -1,23 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Parallelize torch DCP ``FileSystemReader.read_data`` for faster mcore checkpoint resume.
-
-torch's stock ``FileSystemReader.read_data`` (``torch.distributed.checkpoint``) reads the load plan
-strictly single-threaded -- two nested loops that ``torch.load`` each shard item one by one. Restoring
-a large mcore optimizer/RNG checkpoint (the ``iter_*`` directory written by ``dist_checkpointing`` with
-the default ``torch_dist`` backend) is therefore I/O-bound and shows no progress.
-
-This patch replaces ``read_data`` with a thread-pool version: it splits ``plan.items`` round-robin
-across ``MCORE_READER_MAX_WORKERS`` (default 16) workers and shows a ``Loading:`` progress bar. The
-result is identical -- each worker calls the original ``read_data`` on a disjoint shard (disjoint
-target tensors, independent read streams), and the same completed ``Future`` is returned. Mirrors
-legacy swift's ``_patch_torch_FileSystemReader`` (swift/megatron/init.py).
-
-Usage (persistent, like other global patches)::
-
-    from twinkle.patch import apply_patch
-    from twinkle.patch.torch_dcp_reader import TorchDCPParallelReaderPatch
-    apply_patch(None, TorchDCPParallelReaderPatch())
-"""
+"""Parallel torch DCP ``FileSystemReader.read_data``; worker count set by ``MCORE_READER_MAX_WORKERS`` (default 16)."""
 import os
 from twinkle.patch import Patch
 from twinkle.utils import get_logger

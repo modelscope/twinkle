@@ -16,27 +16,20 @@ class MuonClip(Optimizer):
 
     Two mechanisms, controlled per param group:
 
-    - **Muon** (``apply_muon=True``, 2-D weights): the momentum buffer is orthogonalised by a polynomial
-      Newton-Schulz iteration before it is applied, so every direction of a weight matrix is updated at a
-      comparable magnitude instead of the update being dominated by the leading singular direction.
+    - **Muon** (``apply_muon=True``, 2-D weights): the momentum buffer is orthogonalised by a
+      polynomial Newton-Schulz iteration before it is applied, so every direction of a weight
+      matrix is updated at a comparable magnitude.
     - **QK-Clip** (``is_qk=True``): when the peak attention logit of the step exceeds ``qk_clip_tau``,
-      the Q/K weights and their pending update are both scaled by ``sqrt(tau / max_logits)``, which pulls
-      the logits back under the threshold without discarding the step. See
+      the Q/K weights and their pending update are both scaled by ``sqrt(tau / max_logits)``. See
       :class:`MaxLogitsTracker` for where the peak comes from and how exact it is.
 
-    Groups with ``apply_muon=False`` -- the biases, the norms, the embedding and the LM head -- take a
-    plain AdamW step. Muon has nothing to offer them: orthogonalising a vector is just normalising it,
-    and the embedding is a lookup table whose rows are per-token, so the ``sqrt(max(rows, cols))`` scaling
-    that matches Muon's step to AdamW's is calibrated on the wrong dimension once the vocabulary is one of
-    them. Keeping them on AdamW is what the Muon recipes do, and it means every parameter handed to this
-    optimizer is trained by something -- unlike ``torch.optim.Muon``, which rejects non-2-D parameters
-    outright and leaves the caller to pair it with a second optimizer.
+    Groups with ``apply_muon=False`` (biases, norms, embedding, LM head) take a plain AdamW step,
+    as the Muon recipes do; unlike ``torch.optim.Muon``, non-2-D parameters are not rejected.
 
     Note:
-        Verified on a single device. The Newton-Schulz iteration multiplies the momentum buffer by its own
-        transpose, so under FSDP2 or tensor parallelism -- where a parameter is a shard of the real matrix
-        -- it orthogonalises the shard rather than the matrix. Sharded training needs its own verification
-        before this is trusted there.
+        Verified on a single device only: under FSDP2 or tensor parallelism the iteration
+        orthogonalises the shard rather than the real matrix; sharded training needs its own
+        verification before this is trusted there.
 
     Args:
         params: Parameters or param groups. Use :func:`create_muon_param_groups` to get the
@@ -83,9 +76,8 @@ class MuonClip(Optimizer):
             adamw_eps=adamw_eps,
         )
         super().__init__(params, defaults)
-        # Only pay for the attention wrappers if some group will actually clip. Reading the groups rather
-        # than the argument, since `create_muon_param_groups` can turn it off per group.
-        # One warning per optimizer for a QK-Clip that has nothing to clip against.
+        # Only pay for the attention wrappers if some group will actually clip (read the groups, not
+        # the argument); one warning per optimizer for a QK-Clip with nothing to clip against.
         self._warned_no_measurement = False
         self._qk_groups_present = any(
             group.get('qk_clip_enabled', qk_clip_enabled) and group.get('is_qk', False)
@@ -178,10 +170,9 @@ class MuonClip(Optimizer):
     def _muon_update(self, p: torch.Tensor, state: dict, group: dict) -> torch.Tensor:
         """The Muon update: the momentum buffer, orthogonalised and rescaled to an Adam-sized step.
 
-        Nesterov is applied to the buffer *before* orthogonalisation, per the algorithm as stated in
-        `torch.optim.Muon` and the papers. Adding the raw gradient afterwards -- which the swift
-        implementation this was ported from did -- puts a non-orthogonal term into an update whose whole
-        purpose was to be orthogonal.
+        Nesterov is applied to the buffer *before* orthogonalisation, per the algorithm as stated
+        in `torch.optim.Muon` and the papers. The raw gradient is deliberately not added afterwards
+        (the swift implementation this was ported from does): it is not orthogonal to the update.
         """
         momentum = float(group['momentum'])
         if 'momentum_buffer' not in state:
@@ -196,11 +187,8 @@ class MuonClip(Optimizer):
 
     @staticmethod
     def _adamw_update(p: torch.Tensor, state: dict, group: dict) -> torch.Tensor:
-        """The AdamW update, for the parameters Muon does not apply to.
-
-        AdamW rather than the momentum SGD the swift implementation used here, because this is where the
-        embeddings, the LM head, the biases and the norms land -- the parameters that most depend on a
-        per-element adaptive step, and the ones the Muon recipes keep on AdamW for exactly that reason.
+        """The AdamW update, for the parameters Muon does not apply to (embeddings, LM head, biases,
+        norms -- the parameters that most depend on a per-element adaptive step).
 
         Weight decay is not applied here: `step` already does it, decoupled, for every group.
         """
@@ -223,11 +211,9 @@ class MuonClip(Optimizer):
     def _resolve_max_logits(self, max_logits: Optional[float]) -> Optional[float]:
         """The peak attention logit every rank should clip against, as one number.
 
-        Agreed across ranks by taking the maximum. QK-Clip scales the weight itself, not the gradient, so
-        a rank-local peak would have each rank scale its own copy by a different factor -- data-parallel
-        replicas only stay equal because they apply equal updates, and nothing would ever bring them back
-        together. This is the one collective the optimizer performs, and it is also the point where the
-        tracker's device tensor is read, once per step.
+        Agreed across ranks by maximum: QK-Clip scales the weight itself, so a rank-local peak
+        would diverge the data-parallel replicas. The optimizer's one collective; also the point
+        where the tracker's device tensor is read, once per step.
         """
         if max_logits is None:
             value = MaxLogitsTracker.consume()
@@ -235,9 +221,8 @@ class MuonClip(Optimizer):
             value = torch.as_tensor(float(max_logits))
         if not (dist.is_available() and dist.is_initialized()):
             return None if value is None else float(value)
-        # The device has to be agreed on without communicating, so it comes from a parameter rather than
-        # from the recorded value -- a rank that recorded nothing has no value to take a device from, and
-        # a CPU tensor entering an NCCL reduction is an error rather than a slow path.
+        # The device must be agreed without communication: take it from a parameter's recorded value
+        # (a CPU tensor entering an NCCL reduction is an error, not a slow path).
         device = self._param_device()
         if value is None:
             # Still join the reduction; -inf leaves the other ranks' peaks alone.

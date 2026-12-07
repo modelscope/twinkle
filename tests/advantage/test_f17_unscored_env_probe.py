@@ -1,13 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""F17 rows P01 (unscored rows land at exactly zero), 10-F-3 (env weight warn), 05-D-2 (probe columns).
-
-Kills: P01 -- a NaN reward row used to poison the group statistics / train as a wrong answer.
-Reverse: fold NaN as 0 into the group mean and the exactly-zero / hand-computed assertions go red.
-Kills: 10-F-3 -- setting env_reward_weight with no env/check row used to raise at runtime.
-Reverse: restore the raise and the warning assertion goes red.
-Kills: 05-D-2 -- the probe used to write response_length / baseline_raw for EVERY estimator.
-Reverse: restore the unconditional columns and the per-estimator column-set assertions go red.
-"""
 import json
 import logging
 import math

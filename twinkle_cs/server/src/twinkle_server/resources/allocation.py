@@ -80,9 +80,14 @@ class DevicePool:
         creating = asyncio.create_task(asyncio.to_thread(self._create_group, resource, count, name, node_selector))
         self._creating[name] = creating
         try:
-            async with asyncio.timeout(self.allocation_timeout):
-                pg = await asyncio.shield(creating)
-                await pg.ready()
+            try:
+                async with asyncio.timeout(self.allocation_timeout):
+                    pg = await asyncio.shield(creating)
+                    await pg.ready()
+            except TimeoutError as exc:
+                raise CapacityUnavailableError(
+                    f"Single-node allocation could not be confirmed for {count} {resource} devices."
+                ) from exc
             options = {"num_cpus": 0.01, "scheduling_strategy": PlacementGroupSchedulingStrategy(placement_group=pg)}
             if resource == "GPU":
                 options["num_gpus"] = count
@@ -96,15 +101,10 @@ class DevicePool:
             if len(devices) != count or len(set(devices)) != count:
                 raise RuntimeError("Ray allocation did not return the requested unique device IDs")
             return DeviceAllocation(name, pg.id.hex(), node, tuple(devices), node_name)
-        except BaseException as exc:
-            # Cancellation cannot stop a synchronous GCS create. Keep its task
-            # owned until removal has observed the late result; a close timeout
-            # leaves the enclosing instance quarantined for a later retry.
+        except BaseException:
+            # Cancellation cannot stop a synchronous GCS create: keep the task owned until removal
+            # observes the late result; a close timeout quarantines the instance for a later retry.
             await self.remove(name)
-            if isinstance(exc, TimeoutError):
-                raise CapacityUnavailableError(
-                    "Single-node allocation could not be confirmed; retry a new create later."
-                ) from exc
             raise
         finally:
             if creating.done() and self._creating.get(name) is creating:

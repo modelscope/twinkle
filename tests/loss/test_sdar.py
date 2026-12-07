@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Tests for SDAR -- the confidence-gated teacher-distillation auxiliary objective."""
 import pytest
 import torch
 

@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Long-lived, context-scheduling async-RL workers."""
 
 from __future__ import annotations
 
@@ -549,9 +548,8 @@ class TrainerWorker(_Worker):
         release_started = time.perf_counter()
         await self.context_manager.on_partition_cleared.remote(admission)
         partition_release_latency_s = time.perf_counter() - release_started
-        # An in-place weight sync returns no handle: with a single overwritten live copy there is no
-        # per-version snapshot to retain or delete, so the disk-adapter history and prune apply only
-        # to path handles (AdapterSnapshotSync).
+        # In-place weight sync returns no handle: with a single overwritten live copy there is
+        # no per-version snapshot, so adapter history/prune apply only to path handles.
         if adapter_path is not None:
             self._adapter_history[admission.context.key].append(adapter_path)
             prune_started = time.perf_counter()

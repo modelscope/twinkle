@@ -1,18 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""The blocking-backend-call boundary and the per-replica admission gate.
-
-Conceptually unrelated to "task queue": this is where an event-loop coroutine hands
-work to a thread and waits. It was welded onto ``TaskQueueMixin`` because
-``tests/server/static/test_no_direct_backend_call.py`` forces every backend call
-through ``call_backend``, which made that mixin the sole path to the backend -- one
-static check binding two concepts.
-
-This class is a pure callable wrapper: it receives an already-bound ``fn`` from the
-caller and only does ``executor.submit(functools.partial(fn, ...))``. It never writes a
-``self.model.<method>`` attribute chain and never holds a backend reference, so it is
-invisible to the AST scan in ``test_no_direct_backend_call.py`` and needs no exemption
-entry.
-"""
+"""Blocking-backend-call boundary and per-replica admission gate; a pure callable wrapper
+over an already-bound ``fn`` that never holds a backend reference."""
 from __future__ import annotations
 
 import asyncio
@@ -20,8 +8,10 @@ import contextlib
 import functools
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from ray.exceptions import GetTimeoutError
 from typing import Any
+
+from ray.exceptions import GetTimeoutError, RayTaskError
+from torch.distributed import DistBackendError
 
 from twinkle_server.exceptions import BackendBusyError
 from .types import checkpoint_execution
@@ -33,17 +23,17 @@ BACKEND_TIMEOUT_EXCEPTIONS = (TimeoutError, GetTimeoutError)
 class BackendGate:
     """Owns the two executors, the admission lock, and the poison event.
 
-    ``_init_task_queue`` runs in the deployment's SYNCHRONOUS constructor (Ray
-    Serve's ingress wrapper never awaits an async ``__init__``). On Python 3.10+
-    ``asyncio.Lock()`` / ``asyncio.Event()`` bind to the running loop lazily at
-    first use, so constructing them outside a loop is safe.
+    Constructed in the deployment's synchronous constructor; on Python 3.10+
+    asyncio.Lock/Event bind to the running loop lazily, so this is safe outside a loop.
     """
 
-    def __init__(self, *, enable_admission_gate: bool = False) -> None:
+    def __init__(self, *, enable_admission_gate: bool = False,
+                 on_distributed_failure: Callable[[], None] | None = None) -> None:
         self._executor = ThreadPoolExecutor(thread_name_prefix='twinkle-backend')
         self._probe_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='twinkle-backend-probe')
         self._admission: asyncio.Lock | None = asyncio.Lock() if enable_admission_gate else None
         self._poisoned = asyncio.Event()
+        self._on_distributed_failure = on_distributed_failure
 
     async def _acquire(self, gate: asyncio.Lock) -> None:
         if self._poisoned.is_set():
@@ -82,11 +72,9 @@ class BackendGate:
                    wait_on_cancel: bool = False, fence_on_error: bool = False, **kwargs: Any) -> Any:
         """Run one backend call outside the event loop.
 
-        Normal model calls serialize through the admission gate. If the awaiting task
-        times out while its thread is still running, the gate is poisoned: waiters fail
-        immediately. An uncertain checkpoint keeps the gate closed for replica teardown.
-        Health probes bypass the gate and use a
-        reserved executor thread. Sampler deployments disable the gate because their
+        Model calls serialize through the admission gate; a timeout while the thread is
+        still running poisons the gate so waiters fail immediately. Health probes bypass
+        the gate on a reserved thread; sampler deployments disable the gate because their
         backend owns request concurrency.
         """
         loop = asyncio.get_running_loop()
@@ -103,21 +91,28 @@ class BackendGate:
                 gate.release()
             raise
 
-        def unsafe_failure(completed):
-            error = None if completed.cancelled() else completed.exception()
-            return error is not None and (fence_on_error or isinstance(error, GetTimeoutError))
-
         if gate is not None:
 
             def release_gate(completed) -> None:
+                error = None if completed.cancelled() else completed.exception()
+                cause = error.cause if isinstance(error, RayTaskError) else error
+                distributed_failure = isinstance(cause, DistBackendError)
 
                 def release() -> None:
-                    if checkpoint is not None and (checkpoint.backend_unsafe or unsafe_failure(completed)):
-                        # A failed apply can leave ranks on different weights. Fence before waking peers.
+                    if checkpoint is not None and (
+                        distributed_failure or checkpoint.backend_unsafe
+                        or (error is not None and (fence_on_error or isinstance(error, GetTimeoutError)))
+                    ):
+                        # A failed apply can leave ranks on different weights.
                         checkpoint.backend_unsafe = True
+                    if distributed_failure or (checkpoint is not None and checkpoint.backend_unsafe):
                         self._poisoned.set()
                     else:
                         self._poisoned.clear()
+                    # Fence before waking another caller. The owner can then retire the
+                    # replica even if all Ray actors still answer liveness probes.
+                    if distributed_failure and self._on_distributed_failure is not None:
+                        self._on_distributed_failure()
                     if gate.locked():
                         gate.release()
 

@@ -1,9 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Model deployment package.
-
-``build_model_app`` is exposed lazily via ``__getattr__`` so importing the
-package doesn't eagerly pull in ``app.py`` and its transitive dependencies.
-"""
+"""``build_model_app`` is exposed lazily via ``__getattr__`` to avoid eagerly importing ``app.py``."""
 from __future__ import annotations
 
 __all__ = ['build_model_app']

@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Tests for MOPDLoss -- multi-teacher on-policy distillation fused into one mixture target."""
 import pytest
 import torch
 

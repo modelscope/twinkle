@@ -1,16 +1,13 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Unit tests for the pure helpers in twinkle.sampler.generation.
+"""attach_features/run_chunk take complete Trajectory dicts; per-token companions must align
+with the row's prompt input_ids."""
 
-Harness migrated to the 012aff34/8314e88d/c94096a4 complete-Trajectory contract:
-the per-index RolloutState dict argument is gone from attach_features/run_chunk,
-append_completion returns the Trajectory dict directly, and per-token companions
-must align with the row's prompt input_ids.
-"""
-
+import numpy as np
 import pytest
 import torch
 
 from twinkle.data_format import SampledSequence, SampleResponse
+from twinkle.protocol.json_utils import wire_trajectory
 from twinkle.sampler.generation import (
     attach_features,
     collate_extra_model_inputs,
@@ -69,8 +66,7 @@ class TestCollateExtraModelInputs:
         assert collated['pixel_values'].shape == (3, 3)
 
     def test_per_token_companions_are_left_padded_and_stacked(self):
-        # 012aff34: per-token companions must align with the row's prompt input_ids
-        # (ValueError otherwise); fixture lengths updated, padding assertions unchanged.
+        # Per-token companions must align with the row's prompt input_ids (ValueError otherwise).
         encoded = {
             0: {'input_ids': [1, 2, 3, 4], 'mm_token_type_ids': torch.tensor([1., 2., 3., 4.])},
             1: {'input_ids': [2, 3], 'mm_token_type_ids': torch.tensor([5., 6.])},
@@ -82,9 +78,8 @@ class TestCollateExtraModelInputs:
         assert torch.equal(stacked[1], torch.tensor([0., 0., 5., 6.]))
 
     def test_per_token_companion_with_leading_batch_dim_is_squeezed(self):
-        # Qwen3_5Template emits mm_token_type_ids as [1, L]; stacking must yield [B, L],
-        # not [B, 1, L] (HF generate's per-step update cats a 2-D extension).
-        # 012aff34: companion length must equal the row's prompt input_ids length.
+        # Qwen3_5Template emits mm_token_type_ids as [1, L]; stacking must yield [B, L], and the
+        # companion length must equal the row's prompt input_ids length.
         encoded = {
             0: {'input_ids': [1, 2, 3], 'mm_token_type_ids': torch.tensor([[0, 0, 0]])},
             1: {'input_ids': [2, 3], 'mm_token_type_ids': torch.tensor([[0, 0]])},
@@ -116,8 +111,7 @@ class TestAttachFeatures:
 
         def append_completion(self, feat, tokens):
             self.calls.append((feat, tokens))
-            # 012aff34: append_completion returns the complete Trajectory (dict) directly;
-            # the old RolloutState/.state.feature wrapper is gone.
+            # append_completion returns the complete Trajectory (dict) directly.
             return {'feature_of': tuple(tokens)}
 
     def _response(self, tokens):
@@ -127,8 +121,7 @@ class TestAttachFeatures:
         )
 
     def test_none_template_is_a_no_op(self):
-        # 012aff34/8314e88d: normal sampling REQUIRES a template (ValueError); the
-        # template-free lane is token_only engine primitives, which stay a no-op.
+        # Normal sampling REQUIRES a template (ValueError); the token_only lane stays a no-op.
         template = self._Template()
         response = self._response([3])
         with pytest.raises(ValueError, match='normal sampling requires a template'):
@@ -145,11 +138,22 @@ class TestAttachFeatures:
         assert template.calls == [(feat, [3, 4])]
         assert response.sequences[0].new_input_feature == {'feature_of': (3, 4)}
 
+    @pytest.mark.parametrize('token_only', [False, True])
+    def test_native_routing_survives_until_wire_conversion(self, token_only):
+        route = np.arange(8, dtype=np.uint8).reshape(2, 2, 2)
+        response = self._response([3, 4])
+        sequence = response.sequences[0]
+        sequence.routed_experts = route
+        attach_features(self._Template(), [response], {0: {'input_ids': [1]}}, token_only=token_only)
+
+        assert sequence.routed_experts is route
+        if not token_only:
+            assert sequence.new_input_feature['routed_experts'] is route
+            assert wire_trajectory(sequence.new_input_feature)['routed_experts'] == route.tolist()
+
     def test_unusable_rows_skip_the_template(self):
-        # 012aff34/c94096a4 contract: None responses and None features are skipped; an
-        # error placeholder with empty tokens keeps the prompt feature WITHOUT a template
-        # call. An empty-token 'stop' sequence is a valid (immediate-EOS) completion and
-        # DOES go through append_completion under the new contract.
+        # None responses/features are skipped; an error placeholder with empty tokens keeps the
+        # prompt feature without a template call, while an empty-token 'stop' still appends.
         template = self._Template()
         feat = {'input_ids': [1]}
 
@@ -204,9 +208,8 @@ class TestRunChunk:
             run_chunk([0, 1], {0: {'input_ids': [1]}, 1: {'input_ids': [2]}}, call_batch)
 
     def test_single_item_failure_drops_when_not_strict(self):
-        # The non-strict contract ("one bad row cannot discard a long run") must not depend
-        # on how inputs are chunked: a row alone in a chunk (batch_size=1 or a tail of 1)
-        # gets the same error placeholder as a row isolated from a bigger batch.
+        # The non-strict error placeholder must not depend on chunking: a row alone in a chunk
+        # gets the same placeholder as a row isolated from a bigger batch.
         def call_batch(prompts, extra):
             raise RuntimeError('boom')
 

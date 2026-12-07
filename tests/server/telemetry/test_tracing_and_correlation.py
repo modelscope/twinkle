@@ -1,14 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Property + unit tests for the business-layer tracing helper, correlation
-keys, and ``ResourceMetricsCollector``.
-
-Properties covered:
-- Business-layer span lifecycle
-- Span exception handling
-- Tracing graceful-degradation equivalence
-- Correlation attribute attachment
-- Correlation prefix invariant
-"""
 from __future__ import annotations
 from unittest import mock
 
@@ -202,10 +192,15 @@ def test_pipeline_exports_once_and_keeps_early_gauge_callbacks(monkeypatch) -> N
     import logging
 
     from opentelemetry import metrics, trace
-    from opentelemetry._logs import _internal as logs
-    from opentelemetry.sdk._logs.export import InMemoryLogRecordExporter
     from opentelemetry.sdk.metrics.export import InMemoryMetricReader
     from opentelemetry.util._once import Once
+
+    try:
+        from opentelemetry.logs import _internal as logs
+        from opentelemetry.sdk.logs.export import InMemoryLogRecordExporter
+    except ImportError:
+        from opentelemetry._logs import _internal as logs
+        from opentelemetry.sdk._logs.export import InMemoryLogRecordExporter
 
     from twinkle_server.task_queue.worker import logger as task_logger
     from twinkle_server.telemetry import provider
@@ -288,15 +283,8 @@ def test_telemetry_export_interval_must_be_positive() -> None:
 
 
 def test_inbound_traceparent_continues_trace() -> None:
-    """The tracing middleware extracts the inbound ``traceparent`` and starts
-    its SERVER span within that context, so a Gateway -> Model / Gateway ->
-    Sampler hop continues one trace instead of starting a fresh one.
-
-    The active span's ``trace_id`` is captured inside the request handler (it
-    runs nested inside the middleware's SERVER span), which makes the assertion
-    independent of whichever global tracer provider another test may have
-    installed.
-    """
+    """The middleware continues the inbound traceparent trace; trace_id is captured
+    inside the handler so the assertion is independent of the global tracer provider."""
     if not _otel_available():
         pytest.skip('OTEL SDK not installed in test env')
 

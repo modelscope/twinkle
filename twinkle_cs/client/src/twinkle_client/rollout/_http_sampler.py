@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""A served sampler and its weight sync, behind the interfaces the local rollout and driver use."""
 from __future__ import annotations
 import threading
 from contextlib import contextmanager, nullcontext
@@ -13,14 +12,12 @@ from twinkle.template.contract import MediaBundle, engine_input_ids, feature_has
 
 
 class HTTPSampler:
-    """A served sampler behind the ``sample`` call :class:`MultiTurnRollout` makes.
+    """A served sampler behind the ``sample`` call :class:`MultiTurnRollout` makes;
+    the server keeps no episode state.
 
-    The server keeps no episode state. Text and multimodal prompts send the engine's token IDs,
-    with media uploaded alongside. The client appends the returned tokens using the episode's
-    template and preserves sampling metadata without retokenizing the reply.
-
-    ``adapter_path`` is the policy samples come from (None: the server's base weights);
-    :class:`ClientCheckpointManager` moves it to each newly saved adapter.
+    Prompts send engine token IDs with media uploaded alongside; returned tokens are
+    appended via the episode's template without retokenizing. ``adapter_path`` selects
+    the policy weights (None: the server's base weights).
     """
 
     def __init__(self, sampler, template, *, adapter_name: str = ''):

@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""The -1 padding sentinel must not reach a causal LM's arithmetic on position_ids."""
 from types import SimpleNamespace
 
 import pytest
@@ -58,9 +57,8 @@ def test_left_padding_and_fully_padded_rows_are_clamped_too():
 
 
 def test_forward_hands_the_model_no_negative_positions():
-    # Guards the CALL site: the direct tests above stay green if ``_forward_with_task_readout``
-    # stopped routing through ``_clamp_padded_position_ids``. Reverse control: drop that call ->
-    # the model sees the -1 again.
+    # Guards the CALL site: the direct tests stay green if _forward_with_task_readout stopped
+    # routing through _clamp_padded_position_ids.
     class _Recorder:
 
         def __call__(self, **kwargs):
@@ -71,8 +69,8 @@ def test_forward_hands_the_model_no_negative_positions():
     wrapper = SimpleNamespace(model=model)
     wrapper._strip_encoder_position_ids = TransformersModel._strip_encoder_position_ids.__get__(wrapper)
     wrapper._clamp_padded_position_ids = TransformersModel._clamp_padded_position_ids.__get__(wrapper)
-    # 8913eb64 routed every forward through strategy.readout_forward; bind the REAL base method so
-    # the use_cache=False assertion below still checks product behaviour, not a stub.
+    # Bind the REAL base readout_forward so the use_cache=False assertion checks product
+    # behaviour, not a stub.
     wrapper.strategy = SimpleNamespace(readout_forward=TransformerStrategyBase.readout_forward.__get__(wrapper))
     TransformersModel._forward_with_task_readout(
         wrapper, model, 'causal_lm',

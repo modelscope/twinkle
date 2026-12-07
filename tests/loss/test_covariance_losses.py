@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Tests for the covariance-guided PPO variants: ClipCov (token zeroing) and KLCov (token KL)."""
 import math
 
 import pytest

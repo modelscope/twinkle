@@ -1,6 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Server configuration package — aggregate root and per-deployment specs."""
-
 from .application_spec import (ApplicationSpec, DataPlaneArgs, HttpOptions, ModelArgs, ProcessorArgs, SamplerArgs,
                                ServerArgs)
 from .persistence import PersistenceConfig

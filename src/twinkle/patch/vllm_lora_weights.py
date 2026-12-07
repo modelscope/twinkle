@@ -1,4 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
+# code borrowed from verl.utils.vllm.utils.py
 import torch
 from dataclasses import field
 from typing import Dict, Optional
@@ -45,24 +46,20 @@ class VLLMLoraWeights(Patch):
         try:
             from vllm.lora.models import LoRAModel
         except ImportError:
-            # vllm >= 0.13 https://github.com/vllm-project/vllm/pull/30253
+            # LoRAModel moved to vllm.lora.lora_model in vllm >= 0.13.
             from vllm.lora.lora_model import LoRAModel
         from vllm.lora.utils import get_adapter_absolute_path
 
         try:
             from vllm.transformers_utils.tokenizer_group import TokenizerGroup
         except ImportError:
-            # removed in https://github.com/vllm-project/vllm/pull/24078
+            # TokenizerGroup removed in newer vllm versions.
             TokenizerGroup = None
 
         def patched_load_adapter(self: LRUCacheWorkerLoRAManager, lora_request: TensorLoRARequest) -> LoRAModel:
-            """
-            code borrowed from verl.utils.vllm.utils.py
-            based on vllm.lora.worker_manager.WorkerLoRAManager._load_adapter, support load adapter with lora tensors
-            Reason:
-            VLLM does not support adding LoRA from tensors directly. It only supports adding LoRA via file paths.
-            To synchronize the LoRA tensors of the actor model, we need to find a workaround to enable VLLM to
-            load memory-based LoRA tensors.
+            """Load a LoRA adapter from in-memory tensors (TensorLoRARequest) or a local path.
+
+            Adapted from verl.utils.vllm.utils.py: vLLM natively only loads adapters from file paths.
             """
             try:
                 supported_lora_modules = self._adapter_manager.supported_lora_modules
@@ -74,7 +71,6 @@ class VLLMLoraWeights(Patch):
                     else:
                         expected_lora_modules.append(module)
                 expected_lora_modules = list(set(expected_lora_modules))
-                # this is the patch
                 lora_tensors = None
                 from vllm.lora.peft_helper import PEFTHelper
                 if isinstance(lora_request, TensorLoRARequest):
@@ -87,11 +83,8 @@ class VLLMLoraWeights(Patch):
                 # Validates the LoRA configuration against requirements before
                 # loading weights, throwing an exception if validation fails.
                 peft_helper.validate_legal(self.lora_config)
-                # For some models like Qwen2VL, we need to use hf_to_vllm_mapper
-                # to ensure correct loading of lora weights. Keep only renames so
-                # constituent names (e.g. `q_proj`) survive for the LoRA manager
-                # to pack; base-weight stacking maps would overwrite adapters.
-                # (align with vllm.lora.worker_manager.WorkerLoRAManager._load_adapter)
+                # Keep only renames from hf_to_vllm_mapper so constituent names survive for LoRA
+                # packing; base-weight stacking maps would overwrite adapters.
                 model = self._adapter_manager.model
                 hf_to_vllm_mapper = getattr(model, 'hf_to_vllm_mapper', None)
                 if hf_to_vllm_mapper is not None:
@@ -114,8 +107,7 @@ class VLLMLoraWeights(Patch):
                 else:
                     lora_request_kwargs['model_vocab_size'] = self.vocab_size
                 if hasattr(self.lora_config, 'lora_extra_vocab_size'):
-                    # lora_extra_vocab_size is removed in vllm >= 0.12
-                    # https://github.com/vllm-project/vllm/issues/23474
+                    # lora_extra_vocab_size removed in vllm >= 0.12.
                     lora_request_kwargs['target_embedding_padding'] = (
                         self.vocab_size + self.lora_config.lora_extra_vocab_size)
 
@@ -143,11 +135,10 @@ class VLLMLoraWeights(Patch):
         _wrapped_tok_cache: Dict[int, object] = {}
 
         def _ensure_max_token_id(tokenizer):
-            """
-            vllm's Processor._validate_model_input reads ``tokenizer.max_token_id``, an attribute
-            that only exists on vllm's ``CachedTokenizer`` wrapper. The sampler template tokenizer is
-            a RAW HF tokenizer (never passed through vllm's ``get_cached_tokenizer``), so validation
-            raises ``AttributeError: ... has no attribute max_token_id``. Wrap it once to add the attr.
+            """Wrap raw HF tokenizers so ``max_token_id`` exists.
+
+            vllm's Processor._validate_model_input requires that attr, which only vllm's
+            CachedTokenizer wrapper provides; wrap once via get_cached_tokenizer.
             """
             if tokenizer is None or hasattr(tokenizer, 'max_token_id'):
                 return tokenizer
@@ -163,8 +154,7 @@ class VLLMLoraWeights(Patch):
             return wrapped
 
         def patched_get_lora_tokenizer(self: TokenizerGroup, lora_request: LoRARequest):
-            # since we pass dummy path, skip get tokenizer from path
-            # Use lazy tokenizer access
+            # Dummy path: use the sampler's tokenizer lazily instead of loading from path.
             tokenizer = _get_tokenizer()
             if tokenizer is None:
                 # Fallback to the original method if tokenizer not available

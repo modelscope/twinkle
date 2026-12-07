@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""ms-agent, invoked as ``ms-agent run``."""
 import shlex
 from typing import List, Optional
 
@@ -48,37 +47,26 @@ run_cmd()
 class MsAgent(CliAgent):
     """Run ``ms-agent run`` against the training policy.
 
-    ms-agent strips each stored message's content at send time, so its merged view of a
-    continued turn is the strip-recurrence (:meth:`echo_fold`).
-
-    Endpoint and key go in as ``OPENAI_BASE_URL`` / ``OPENAI_API_KEY``. ms-agent's
-    ``Config._update_config`` replaces config LEAVES from same-named env vars
-    (case-insensitive), so the config must declare ``llm.openai_base_url`` /
-    ``llm.openai_api_key`` leaves (unset is fine) for the injection to land -- they
-    then win over whatever the yaml hardcodes, and the episode cannot quietly go
-    to another model. A config WITHOUT those leaves falls back to the service
-    default endpoint (api.openai.com): the env vars alone do not create keys.
+    Endpoint and key go in as ``OPENAI_BASE_URL`` / ``OPENAI_API_KEY``; ms-agent
+    only injects env vars onto declared config leaves, so the config must declare
+    ``llm.openai_base_url`` / ``llm.openai_api_key`` leaves (unset is fine) or it
+    falls back to the service default endpoint (api.openai.com).
 
     Args:
-        config: ``--config``: a config directory or a repo id. The place to set
-            ``service: openai`` and the model name.
-        output_dir: parent for the per-episode ``--output_dir``. Each episode gets
-            its own subdirectory named after its key, because concurrent episodes
-            would otherwise write their histories over each other. Relative to the
-            workspace when relative.
-        install: a shell command run before the agent, joined with ``&&`` -- for
-            an environment whose image does not already carry it. None to skip.
+        config: ``--config``: a config directory or a repo id; set
+            ``service: openai`` and the model name there.
+        output_dir: parent for per-episode output dirs; each episode gets its own
+            subdirectory named after its key. Relative to the workspace when relative.
+        install: a shell command run before the agent, joined with ``&&``; None to skip.
         trust_remote_code: passed through; needed by configs that load their own
             callbacks or tools.
-        extra_args: appended to the command verbatim, for options this class does
-            not model.
+        extra_args: appended to the command verbatim.
         timeout: seconds before the agent is killed.
     """
 
     protocol = 'chat'
-    # ms-agent strips each stored message's content at send time, so its merged view of a
-    # continued turn is the strip-recurrence; declaring it lets the multi-turn fold and the
-    # harness-side recognition apply the SAME rule (harness/base.py default is False).
+    # ms-agent strips stored message content at send time; declaring the same rule here
+    # lets the multi-turn fold and harness-side recognition match.
     def echo_fold(self, text):
         # ``_format_input_message`` mutates ``content.strip()`` on every stored message.
         return text.strip()

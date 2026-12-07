@@ -1,11 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Blockwise BF16 -> FP8 quantization for RL weight synchronization.
-
-Ported from verl (``verl/utils/kernel/fp8_kernel.py``), which in turn credits
-slime (``slime/backends/megatron_utils/kernels/fp8_kernel.py``). The arithmetic
-is kept bit-identical to those implementations so a policy synced through this
-path matches what a vLLM engine loaded from an FP8 checkpoint would compute.
-"""
+"""Blockwise BF16 -> FP8 quantization, ported from verl (which credits slime); the arithmetic is kept
+bit-identical so a synced policy matches an engine loaded from an FP8 checkpoint."""
 import os
 from typing import List, Optional, Sequence, Tuple, Union
 
@@ -68,12 +63,8 @@ if _TRITON_AVAILABLE:
         BLOCK_N: tl.constexpr = 128,
         USE_UE8M0: tl.constexpr = False,
     ):
-        """Quantize one (BLOCK_M, BLOCK_N) tile per program instance.
-
-        Computing the absmax, the scale and the clamped cast in a single pass keeps
-        every intermediate in registers, so quantizing a 671B-parameter model does
-        not allocate a second copy of each weight.
-        """
+        """Quantize one (BLOCK_M, BLOCK_N) tile per program instance; single pass, no second copy of
+        each weight."""
         pid_m = tl.cast(tl.program_id(axis=0), tl.int64)
         pid_n = tl.cast(tl.program_id(axis=1), tl.int64)
 
@@ -89,9 +80,8 @@ if _TRITON_AVAILABLE:
         _absmax = tl.maximum(tl.max(tl.abs(x)), eps)
         x_s = _absmax / fp8_max
         if USE_UE8M0:
-            # Round up to a power of two so the scale is exactly representable as a
-            # UE8M0 exponent, which is the only form DeepSeek-V4 kernels accept.
-            # Rounding up (never down) keeps the block inside the FP8 range.
+            # Round up (never down) to a power of two: UE8M0 exponents are the only scale form
+            # DeepSeek-V4 kernels accept, and rounding up keeps the block inside the FP8 range.
             x_s = tl.exp2(tl.ceil(tl.log2(x_s)))
         s_inv = 1.0 / x_s
         y_q = tl.clamp(x * s_inv, fp8_min, fp8_max).to(Y.dtype.element_ty)
@@ -165,12 +155,8 @@ def _scaled_fp8_blockwise_triton(data_hp: torch.Tensor,
 def _scaled_fp8_blockwise_pytorch(data_hp: torch.Tensor,
                                   weight_block_size: BlockSize,
                                   use_ue8m0: bool = False) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Memory-conscious PyTorch fallback.
-
-    Peak memory matters here: a single expert weight can be several GB, so the
-    float32 working copy is freed as soon as each step is done with it rather
-    than being held until the function returns.
-    """
+    """Memory-conscious PyTorch fallback: the float32 working copy is freed as soon as each step is
+    done with it (a single expert weight can be several GB)."""
     block_size0, block_size1 = weight_block_size[0], weight_block_size[1]
     assert block_size0 == block_size1, 'The PyTorch fallback requires a square block size'
 
@@ -222,21 +208,14 @@ def scaled_fp8_blockwise(data_hp: torch.Tensor,
                          use_ue8m0: bool = False) -> Tuple[torch.Tensor, torch.Tensor]:
     """Cast a high-precision tensor to blockwise FP8.
 
-    Accepts a 2D weight ``(M, N)`` or a stacked 3D expert weight
-    ``(num_experts, M, N)``. The 3D form is quantized per expert, matching how
-    vLLM's fused-MoE layers store block scales -- ``(num_experts, M/block,
-    N/block)`` -- so a bridge that emits pre-fused expert tensors is handled
-    without the caller reshaping. A single scale spanning several experts would be
-    wrong: each expert's weights have their own dynamic range.
+    Accepts ``(M, N)`` or stacked expert weights ``(E, M, N)``; the 3D form is quantized per expert
+    (each expert has its own dynamic range), matching vLLM's fused-MoE block-scale layout.
 
     Args:
         data_hp: Input tensor of shape ``(M, N)`` or ``(E, M, N)`` in bf16/fp16/fp32.
         weight_block_size: ``[BLOCK_M, BLOCK_N]``, normally ``[128, 128]``.
-        use_ue8m0: Constrain every block scale to a power of two. Required for a
-            checkpoint that declares ``scale_fmt: ue8m0`` (DeepSeek-V4): its weights
-            already sit on that grid, so a power-of-two scale reproduces them
-            exactly, whereas a free fp32 scale re-quantizes onto a different grid
-            and perturbs even a weight that training never touched.
+        use_ue8m0: Constrain every block scale to a power of two; required for checkpoints declaring
+            ``scale_fmt: ue8m0`` (DeepSeek-V4) so untouched weights are reproduced exactly.
 
     Returns:
         ``(fp8_data, descale)`` where ``descale`` holds the per-block factors to
@@ -260,12 +239,8 @@ def scaled_fp8_blockwise(data_hp: torch.Tensor,
 
 def scaled_fp8_per_tensor(data_hp: torch.Tensor,
                           logical_widths: Optional[Sequence[int]] = None) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Quantize a 2-D weight to FP8 with ONE scale per logical matrix along dim 0.
-
-    The engine's per-tensor layout (an ``Fp8Config`` without ``weight_block_size``) stores a scale
-    vector with one entry per logical width of the layer: a fused qkv holds three, a plain linear
-    one. Each row band therefore gets its own amax. Returns ``(fp8 weight, scale vector)``.
-    """
+    """Quantize a 2-D weight to FP8 with ONE scale per logical matrix along dim 0 (a fused qkv holds
+    three, a plain linear one). Returns ``(fp8 weight, scale vector)``."""
     if data_hp.ndim != 2:
         raise RuntimeError(f'Per-tensor FP8 export expects a 2D weight, got {data_hp.ndim}D')
     widths = list(logical_widths) if logical_widths else [data_hp.shape[0]]

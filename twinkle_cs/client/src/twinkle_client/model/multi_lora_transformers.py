@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 from __future__ import annotations
 
 import itertools
@@ -35,16 +37,11 @@ def _data_refs(inputs: DataRef | list[DataRef]) -> list[dict[str, Any]]:
 
 
 class MultiLoraTransformersModel:
-    """Client wrapper for TrainableModel that calls server HTTP endpoints.
+    """Client wrapper for TrainableModel over server HTTP endpoints.
 
-    This client manages adapters and sends training/inference requests to the model server.
-    The session authenticates requests; executed training work renews the idle deadline.
-
-    Every method builds its endpoint's request model rather than a dict, so a
-    misspelled or wrongly-typed argument fails here -- in the caller's own stack trace,
-    with no request sent. Arguments that are not declared fields (loss inputs, plugin
-    constructor arguments) are routed into that model's passthrough region, so public
-    signatures stay ``**kwargs`` and callers are unchanged.
+    Each method builds its endpoint's request model, so misspelled or wrongly-typed
+    arguments fail in-process with no request sent; undeclared arguments (loss inputs,
+    plugin constructor arguments) route into the model's passthrough region.
     """
 
     def __init__(
@@ -67,9 +64,8 @@ class MultiLoraTransformersModel:
         self._training_changed = threading.Condition(self._training_lock)
         self._close_lock = threading.Lock()
         self._closing = False
-        # Per-client monotonic sequence for idempotent dedup of stateful training ops:
-        # the server dedups on (training_id, session, operation, seq_id), so each update is
-        # applied at most once. Reserved once per call and reused on retry.
+        # Monotonic per-client seq for idempotent dedup: the server dedups on
+        # (training_id, session, operation, seq_id); reserved once per call, reused on retry.
         self._seq_counter = itertools.count(1)
         self._seq_lock = threading.Lock()
         # The server-side component is created lazily on first use rather than in
@@ -91,16 +87,12 @@ class MultiLoraTransformersModel:
         with self._training_lock:
             return self._last_checkpoint
 
-    # ------------------------------------------------------------------ #
-    # Request plumbing
-    # ------------------------------------------------------------------ #
+    # ── Request plumbing ──
 
     def _ensure_created(self) -> None:
-        """Create the server-side model component once, on first use.
+        """Create the server-side model component once, on first use; idempotent and thread-safe.
 
-        Deferred out of ``__init__`` so construction has no side effect: a failed
-        ``create`` surfaces from the first operation instead of leaving a
-        half-initialised object published. Idempotent and thread-safe.
+        Deferred out of ``__init__`` so construction performs no network I/O.
         """
         if self._created:
             return
@@ -160,12 +152,8 @@ class MultiLoraTransformersModel:
         return result
 
     def _await_task(self, response, model_cls, *, on_progress=None):
-        """Resolve a Submit_Endpoint response through the Client_Future_Layer.
-
-        Blocks until the task is terminal and returns the deserialized ``model_cls``
-        result (or ``None``), raising ``TaskFailedError`` on a failed terminal state.
-        Keeps every public method's synchronous signature unchanged.
-        """
+        """Resolve a submit response: blocks until terminal, returns the deserialized
+        ``model_cls`` result (or ``None``), raises ``TaskFailedError`` on failure."""
         from twinkle_client._future import resolve_response
         return resolve_response(response, model_cls, transport=self._transport, on_progress=on_progress)
 
@@ -174,9 +162,7 @@ class MultiLoraTransformersModel:
         with self._seq_lock:
             return next(self._seq_counter)
 
-    # ------------------------------------------------------------------ #
-    # Adapter lifecycle
-    # ------------------------------------------------------------------ #
+    # ── Adapter lifecycle ──
 
     @_guarded_operation
     def add_adapter_to_model(
@@ -188,10 +174,9 @@ class MultiLoraTransformersModel:
         """Add a new adapter to the model and return the server-side training id.
 
         Pass a peft ``LoraConfig`` (or its dict form) for LoRA training against a
-        LoRA-mode deployment. Pass ``config=None`` for full-parameter training
-        against a ``train_mode: full`` deployment. The returned id names the
-        server-side run (checkpoint store, training-run API, explicit stop);
-        ``None`` only when a future schema stops carrying it.
+        LoRA-mode deployment; ``config=None`` for full-parameter training against a
+        ``train_mode: full`` deployment. The id names the server-side run (checkpoint
+        store, training-run API, explicit stop).
         """
         if isinstance(config, Mapping):
             from peft import LoraConfig
@@ -282,9 +267,7 @@ class MultiLoraTransformersModel:
                 if name == self.adapter_name:
                     self.adapter_name = None
 
-    # ------------------------------------------------------------------ #
-    # Inline forward family
-    # ------------------------------------------------------------------ #
+    # ── Inline forward family ──
 
     def forward(self, inputs: Any, **kwargs) -> model_types.ForwardResponse:
         """Execute forward pass on inline model inputs."""
@@ -317,9 +300,7 @@ class MultiLoraTransformersModel:
         """Execute backward pass."""
         self._submit('backward', model_types.AdapterRequest, None, **kwargs)
 
-    # ------------------------------------------------------------------ #
-    # Data-plane forward family
-    # ------------------------------------------------------------------ #
+    # ── Data-plane forward family ──
 
     def forward_from_data_plane(
         self,
@@ -382,9 +363,7 @@ class MultiLoraTransformersModel:
             kwarg_fields=kwarg_fields or {},
             **kwargs)
 
-    # ------------------------------------------------------------------ #
-    # Optimizer / scheduler steps
-    # ------------------------------------------------------------------ #
+    # ── Optimizer / scheduler steps ──
 
     def step(self, **kwargs) -> None:
         """Execute optimizer step."""
@@ -421,9 +400,7 @@ class MultiLoraTransformersModel:
             norm_type=norm_type,
             **kwargs)
 
-    # ------------------------------------------------------------------ #
-    # Plugin setters
-    # ------------------------------------------------------------------ #
+    # ── Plugin setters ──
 
     def set_loss(self, loss_cls: str, **kwargs) -> None:
         """Set the loss function."""
@@ -440,10 +417,8 @@ class MultiLoraTransformersModel:
     def set_template(self, template_cls: str, **kwargs) -> None:
         """Set the template for data processing.
 
-        ``model_id`` is not injected here: the backend always overrides it with its own
-        tokenizer id, so sending it made the request advertise a parameter that had no
-        effect. A caller that passes it explicitly still reaches the template
-        constructor through the passthrough region.
+        ``model_id`` is not injected: the backend overrides it with its own tokenizer id;
+        an explicit caller value still reaches the template constructor via passthrough.
         """
         self._submit('set_template', model_types.SetTemplateRequest, None, template_cls=template_cls, **kwargs)
 
@@ -470,21 +445,15 @@ class MultiLoraTransformersModel:
             **kwargs)
 
     def task_head_temperatures(self, **kwargs) -> model_types.TaskHeadTemperaturesResponse:
-        """Read or replace the current training handle's task-head temperatures.
-
-        The same method face the in-process TrainableModel serves for local/ray runs;
-        here it crosses HTTP to the training handle's head buffers. ``update`` is the
-        write form (global_temperature / kind_temperatures); without it the call reads.
-        """
+        """Read or replace the training handle's task-head temperatures; pass ``update``
+        (global_temperature / kind_temperatures) to write, otherwise read."""
         return self._submit(
             'task_head_temperatures',
             model_types.TaskHeadTemperaturesRequest,
             model_types.TaskHeadTemperaturesResponse,
             **kwargs)
 
-    # ------------------------------------------------------------------ #
-    # Checkpoint I/O
-    # ------------------------------------------------------------------ #
+    # ── Checkpoint I/O ──
 
     def save(self, name: str | None = None, **kwargs) -> model_types.SaveResponse:
         """Save model checkpoint."""
@@ -522,10 +491,7 @@ class MultiLoraTransformersModel:
         client_upload_id: str | None = None,
         on_progress: Callable[[UploadProgress], None] | None = None,
     ) -> model_types.UploadToHubResponse | None:
-        """Upload model checkpoint to hub.
-
-        Submits the upload task and blocks (via the Client_Future_Layer) until it
-        finishes, raising ``TaskFailedError`` on failure.
+        """Upload model checkpoint to hub; blocks until finished, raising ``TaskFailedError`` on failure.
 
         Args:
             checkpoint_dir: The directory path of the checkpoint to upload.

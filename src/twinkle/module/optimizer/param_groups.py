@@ -1,16 +1,13 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 """Backend-neutral application of an optimizer param-group *spec*.
 
-dev's ``swift.dev.builders.optimizer.build_param_groups_spec`` emits a serializable, ordered list of rules --
-first match wins, most specific first -- and hands it to ``set_optimizer`` as ``param_groups_spec``.
-This module is the shared kernel both twinkle backends use to turn that spec into their local
-param-group form, so the two stay equivalent and twinkle hardcodes no model / tuner / tower naming:
+An ordered, serializable list of rules (first match wins) handed to ``set_optimizer`` as
+``param_groups_spec``; the shared kernel both twinkle backends use:
 
-- transformers: :func:`apply_param_groups_spec` splits the decay / no-decay groups built by
-  ``TransformersModel._create_param_group`` into per-rule sub-groups, each keeping its ``param_names``
-  (checkpointing relies on them).
+- transformers: :func:`apply_param_groups_spec` splits the decay / no-decay groups into per-rule
+  sub-groups, each keeping its ``param_names`` (checkpointing relies on them).
 - megatron: :func:`build_param_group_overrides` translates each rule into an mcore
-  ``{ParamKey: ParamGroupOverride}`` entry, to be layered on top of ``get_standard_config_overrides``.
+  ``{ParamKey: ParamGroupOverride}`` entry, layered on top of ``get_standard_config_overrides``.
 
 A rule is a plain dict::
 
@@ -26,15 +23,10 @@ A rule is a plain dict::
       'weight_decay': 0.0,          # optional; omitted/None inherits the group's decay class
     }
 
-The ``tower`` role keeps the spec backend-neutral: each backend resolves it to the name prefixes its
-own parameters use and passes them in as ``tower_prefixes`` (transformers from the threaded
-``ModelArch``; megatron from the live model's ``visual._vision_tower`` / ``_aligner``). Matching
-therefore runs worker-side against the real parameters -- the driver only ever ships data, which is
-what lets the customization cross the Ray boundary (the driver's model is a PROXY with no parameters).
-
-mcore *merges* every matching ``ParamKey`` per parameter rather than taking the first, so
-:func:`build_param_group_overrides` makes each rule exclusive -- its predicate fires only when that
-rule is the parameter's first match -- which is what reproduces first-match-wins on megatron.
+Matching runs worker-side against the real parameters (the driver's model is a proxy with none);
+each backend resolves the ``tower`` roles to its own name prefixes (``tower_prefixes``). mcore
+*merges* every matching ``ParamKey``, so each rule's predicate fires only on the parameter's first
+match -- exclusivity reproduces first-match-wins on megatron.
 """
 from __future__ import annotations
 
@@ -62,10 +54,8 @@ _RULE_KEYS = frozenset({'match', 'lr', 'lr_mult', 'weight_decay'})
 def _logical_name(name: str) -> str:
     """Strip the wrappers each backend adds, down to the path the prefixes / globs are written against.
 
-    Megatron wraps every chunk in DDP + Float16Module (two leading ``module.``); a peft-wrapped
-    transformers model carries ``base_model.model.``. Removing them yields the same logical module
-    path a plain ``named_parameters()`` on the unwrapped model would give, which is what ``ModelArch``
-    (transformers) and the ``visual.``-prefixed megatron tower names are expressed in.
+    Megatron's two leading ``module.`` (DDP + Float16Module) and peft's ``base_model.model.`` are
+    removed, yielding the plain ``named_parameters()`` path on the unwrapped model.
     """
     name = name.removeprefix('module.').removeprefix('module.')
     return name.removeprefix('base_model.model.')
@@ -83,10 +73,9 @@ def _match_tower(logical: str, role: str, tower_prefixes: Dict[str, List[str]]) 
 def _transformers_module_type_resolver(model) -> Callable[[Any, str, str], bool]:
     """Resolve ``module_type`` by walking to the parameter's parent module and isinstance-checking it.
 
-    Mirrors legacy swift's LoRA+ ``get_module``: a lora parameter's grandparent is the wrapped module
-    (drop the ``.lora_X.<adapter>`` tail), any other parameter's parent is one level up (drop the
-    ``.weight`` / ``.bias`` tail). ``raw_name`` is used -- not the logical name -- so the walk root and
-    the name stay consistent with the ``named_parameters()`` that produced it.
+    A lora parameter's grandparent is the wrapped module (drop the ``.lora_X.<adapter>`` tail); any
+    other parameter's parent is one level up (drop the ``.weight`` / ``.bias`` tail). ``raw_name`` is
+    used so the walk root stays consistent with the ``named_parameters()`` that produced it.
     """
 
     def resolve(param: Any, raw_name: str, module_type: str) -> bool:
@@ -106,10 +95,9 @@ def _transformers_module_type_resolver(model) -> Callable[[Any, str, str], bool]
 def _megatron_module_type_resolver() -> Callable[[Any, str, str], bool]:
     """Resolve ``module_type`` the megatron-native way: mcore tags params instead of walking modules.
 
-    A ``with_name_predicate`` only receives ``(param, name)`` and megatron shards modules across
-    pipeline ranks, so there is no single root to walk. mcore already marks the word-embedding /
-    output-layer weights with ``is_embedding_or_output_parameter`` (the same attribute its decoupled-lr
-    path uses), which is the megatron equivalent of an ``isinstance(nn.Embedding)`` parent check.
+    Modules are sharded across pipeline ranks, so there is no single root to walk; mcore's
+    ``is_embedding_or_output_parameter`` tag is the equivalent of an ``isinstance(nn.Embedding)``
+    parent check.
     """
 
     def resolve(param: Any, raw_name: str, module_type: str) -> bool:
@@ -193,9 +181,8 @@ def _check_tower_roles(spec: Sequence[Dict[str, Any]], tower_prefixes: Dict[str,
 def _rule_is_noop(rule: Dict[str, Any], base_lr: Optional[float]) -> bool:
     """True when a rule re-assigns the base lr and inherits weight decay, so it changes nothing.
 
-    Such a rule is emitted only to *claim* parameters for ordering -- e.g. the aligner rule that keeps
-    a nested aligner's params out of the broader vision_tower rule under first-match-wins -- not to move
-    any learning rate, so matching zero of them is never worth surfacing.
+    Such a rule only *claims* parameters for ordering under first-match-wins; matching zero of
+    them is never worth surfacing.
     """
     if rule.get('weight_decay') is not None:
         return False
@@ -210,13 +197,9 @@ def _warn_unmatched(spec: Sequence[Dict[str, Any]], matched: Sequence[int],
                     tower_prefixes: Dict[str, List[str]], base_lr: Optional[float] = None) -> None:
     """Surface a per-tower learning rate that caught nothing.
 
-    Only ``tower`` rules are checked: each maps one-to-one onto a user knob (``vit_lr`` / ``aligner_lr``),
-    so an empty match means that knob had no effect -- either the tower is frozen (``freeze_vit`` left it
-    untrained) or the model has no such part. Finer-grained ``name`` / ``ndim`` / ``module_type`` rules
-    stay silent when empty: LoRA+'s embedding and ``ndim == 1`` sub-groups are legitimately empty in an
-    ordinary LoRA run (no embedding rows or length-1 params are trained), so warning on them would be
-    noise -- this matches legacy swift, which simply skips an empty group. A no-op rule (one that only
-    re-assigns the base lr) is silent for the same reason.
+    Only ``tower`` rules are checked (each maps onto a user knob like ``vit_lr`` / ``aligner_lr``);
+    an empty match means the knob had no effect (frozen tower or absent part). Finer-grained rules
+    and no-op rules stay silent when empty -- legitimately empty in an ordinary LoRA run.
     """
     for index, rule in enumerate(spec):
         if matched[index] > 0:
@@ -237,10 +220,9 @@ def _warn_unmatched(spec: Sequence[Dict[str, Any]], matched: Sequence[int],
 def resolve_tower_prefixes(model_arch: Optional[Dict[str, Any]]) -> Dict[str, List[str]]:
     """Resolve the tower roles from a serializable ModelArch mapping (transformers backend).
 
-    ``model_arch`` is the plain ``{'vision_tower': [...], 'aligner': [...], 'language_model': [...]}``
-    dict threaded from dev's loader -- HF module-name prefixes, which is exactly the space a transformers
-    ``named_parameters()`` (after :func:`_logical_name`) lives in. All three roles are always present
-    (empty when the model has no such part) so a spec resolves identically on both backends.
+    HF module-name prefixes, the space a transformers ``named_parameters()`` (after
+    :func:`_logical_name`) lives in. All three roles are always present (empty when the model has
+    no such part) so a spec resolves identically on both backends.
     """
     model_arch = model_arch or {}
     return {role: list(model_arch.get(role) or []) for role in TOWER_ROLES}
@@ -249,14 +231,10 @@ def resolve_tower_prefixes(model_arch: Optional[Dict[str, Any]]) -> Dict[str, Li
 def resolve_megatron_tower_prefixes(model_chunks: Sequence[Any]) -> Dict[str, List[str]]:
     """Resolve the tower roles from a live megatron model (mcore module-name space).
 
-    Megatron parameters are named in mcore space, not HF space, so the transformers ``ModelArch``
-    prefixes do not transfer. mcore-bridge declares the partition on the model instead: a multimodal
-    chunk is a ``MultimodalGPTModel`` whose LLM sits under ``language_model`` and whose
-    ``model_meta.visual_cls`` carries ``_vision_tower`` / ``_aligner`` (relative to ``visual``) as
-    *class* attributes -- the same source legacy swift megatron reads. Being class attributes, they
-    resolve on every pipeline rank even where the ``visual`` instance itself is ``None`` (only the
-    first stage builds it). A plain ``GPTModel`` has no ``visual_cls``, so every prefix stays empty and
-    no tower rule matches -- the correct "treat the whole model uniformly" behavior for a plain LLM.
+    mcore-bridge declares the partition on the model: a ``MultimodalGPTModel``'s LLM sits under
+    ``language_model`` and ``model_meta.visual_cls`` carries ``_vision_tower`` / ``_aligner``
+    (relative to ``visual``) as class attributes, so they resolve on every pipeline rank. A plain
+    ``GPTModel`` has no ``visual_cls``: every prefix stays empty and no tower rule matches.
     """
     prefixes: Dict[str, List[str]] = {role: [] for role in TOWER_ROLES}
     for chunk in model_chunks:
@@ -281,10 +259,8 @@ def apply_param_groups_spec(groups: List[dict],
     """Split transformers param groups by the spec, preserving each group's decay class.
 
     Runs after ``_create_param_group`` (so the decay / no-decay split and ``param_names`` exist) and
-    before GaLore / Muon reshaping. Every group is partitioned by first-match-wins into a base bucket
-    (no rule matched -> untouched lr / weight_decay) plus one bucket per matched rule, so the tower x
-    decay cross-product falls out naturally and matches legacy ``MultimodalOptimizerCallback`` /
-    LoRA+ grouping.
+    before GaLore / Muon reshaping. Every group is partitioned by first-match-wins into a base
+    bucket (no rule matched -> untouched lr / weight_decay) plus one bucket per matched rule.
     """
     validate_param_groups_spec(spec)
     _check_tower_roles(spec, tower_prefixes)
@@ -349,14 +325,10 @@ def build_param_group_overrides(spec: Sequence[Dict[str, Any]],
                                 base_min_lr: float = 0.0) -> Dict[Any, Dict[str, Any]]:
     """Translate the spec into mcore ``{ParamKey: ParamGroupOverride}`` for the megatron backend.
 
-    The caller layers the result on top of ``get_standard_config_overrides(config)`` so per-tower /
-    LoRA+ learning rates do not drop mcore's default bias / length-1 weight-decay skip: the two sets
-    of keys merge per parameter (an mcore ``ParamKey`` is not first-match-wins), which is also why each
-    rule's predicate fires only when that rule is the parameter's *first* match -- exclusivity is what
-    reproduces the spec's ordering under merge semantics.
-
-    ``min_lr`` is scaled by the same ratio as ``max_lr`` so the whole schedule moves together, matching
-    legacy swift megatron (``_lr_mult = vit_lr / lr`` applied to the schedule, not just the peak).
+    Layered on top of ``get_standard_config_overrides(config)`` so mcore's default bias / length-1
+    weight-decay skip is kept; keys merge per parameter, so each rule's predicate fires only on the
+    parameter's *first* match (exclusivity reproduces the spec's ordering under merge semantics).
+    ``min_lr`` is scaled by the same ratio as ``max_lr`` so the whole schedule moves together.
     """
     from megatron.core.optimizer.optimizer_config import ParamKey, ParamWithNamePredicate
 

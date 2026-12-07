@@ -1,9 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Gloo backend: tensors over TCP through host memory.
-
-Serves CPU-only hosts, platforms without a device collective library (MPS) and the
-backend-neutral test suite. Non-CPU tensors are staged through a host copy.
-"""
+"""Gloo backend: tensors over TCP through host memory; non-CPU tensors are staged through a host copy."""
 from __future__ import annotations
 from datetime import timedelta
 

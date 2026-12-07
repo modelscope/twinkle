@@ -1,5 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Shard snapshots and HF delta export based on verl."""
+# Shard snapshots and HF delta export based on verl.
 import torch
 
 _DTYPE_INT = {1: torch.uint8, 2: torch.int16, 4: torch.int32, 8: torch.int64}
@@ -39,14 +39,10 @@ def _hf_entry_identity(name, spec, place, lidx, lval):
 
 
 def hf_delta_export(gen, snaps: dict, entry_fn):
-    """STEADY export: wrap a raw ``(name, local_shard, spec)`` exporter into final
-    HF-coordinate delta entries ``(slots, dtype_str, counts, hf_idx, hf_val,
-    gather_group)`` -- diff against the pinned snapshot, refresh it, then hand the
-    shard-local delta to ``entry_fn(name, spec, place, lidx, lval)``, the engine's
-    per-param entry builder (FSDP: identity only; veomni adds the EP converter).
-    The delta engine consumes these entries verbatim (batch -> gather -> wire); no
-    spec, no placement and no conversion cross the boundary. Requires a prior seed
-    pass."""
+    """STEADY export: wrap a raw ``(name, local_shard, spec)`` exporter into HF-coordinate delta
+    entries ``(slots, dtype_str, counts, hf_idx, hf_val, gather_group)``. Diffs against the pinned
+    snapshot, refreshes it, then calls ``entry_fn(name, spec, place, lidx, lval)``. Requires a
+    prior seed pass."""
     from .spec import derive_dtensor_placement
 
     for name, local, spec in gen:
@@ -73,15 +69,10 @@ def hf_delta_export(gen, snaps: dict, entry_fn):
 
 
 def prime_delta_snapshots(gen, snaps: dict, pin: bool) -> None:
-    """Snapshot each rank's current shards to CPU as the steady diff base. Run
-    right after the seed's full-weight sync: weights do not move during the
-    sync, so the snapshots equal exactly what the rollout side received.
+    """Snapshot each rank's current shards to CPU as the steady diff base; run right after the seed sync.
 
-    ``pin`` selects pinned vs pageable host memory and is the ENGINE's call
-    (``BaseEngine.delta_pin_snapshots``): pinning a whole shard set
-    (cudaHostAlloc) competes with everything else that pins on the node and its
-    failure surfaces as a CUDA out-of-memory; pageable costs a slower H2D on
-    the diff read-back but cannot OOM the device."""
+    ``pin`` is the engine's call: pinned memory speeds the diff read-back but competes with other
+    pinned pools on the node and can OOM; pageable is slower but cannot OOM the device."""
     for name, local, _spec in gen:
         local = local.detach().contiguous().view(-1)
         snap = snaps.get(name)

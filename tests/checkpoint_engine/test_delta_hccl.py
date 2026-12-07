@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""DeltaHCCLCheckpointEngine with fake torch.npu, communicator and sockets (CPU only)."""
 from __future__ import annotations
 
 import asyncio
@@ -153,9 +152,8 @@ def test_prepare_publishes_effective_hccl_env(env, monkeypatch):
     e.prepare()
     derived = _derive_hccl_socket_env_defaults(222)
     assert e.hccl_env == dict(derived, HCCL_IF_BASE_PORT='12345')
-    # 183fa921: prepare() now pins the derived layout into the process env (ensure_hccl_socket_env,
-    # setdefault) so the published layout is the one this process will apply; explicit user overrides
-    # (HCCL_IF_BASE_PORT above) are preserved rather than overwritten.
+    # prepare() pins the derived layout into the process env (setdefault), so the published
+    # layout is the one applied; explicit user overrides are preserved.
     for key, value in e.hccl_env.items():
         assert os.environ[key] == value
     e.close()

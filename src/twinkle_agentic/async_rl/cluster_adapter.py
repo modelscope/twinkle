@@ -304,10 +304,8 @@ class RLResourceEstimator:
         kv_budget = budget - memory.weight_bytes - memory.runtime_reserve_bytes - memory.graph_reserve_bytes
         if kv_budget <= 0:
             raise ValueError('sampler KV budget is non-positive after weights and runtime reserves.')
-        # Tokens the KV cache can hold -- the cap on live sequences. The per-step scheduler
-        # budget (max_num_batched_tokens) is NOT derived here: it is a throughput knob with no
-        # memory-physics behind it (chunked prefill splits long prompts on its own), so the
-        # engine default stands unless the user sets it in the engine kwargs.
+        # Tokens the KV cache can hold -- the cap on live sequences. max_num_batched_tokens is a
+        # throughput knob, not derived here; the engine default stands unless the user sets it.
         kv_tokens = max(1, math.floor(0.95 * kv_budget / max(1, memory.kv_bytes_per_token)))
         configured_seqs = getattr(rollout_config, 'vllm_max_num_seqs', None) if backend == 'vllm' else None
         max_seqs = max(1, kv_tokens // max(1, total_p95))
@@ -329,11 +327,8 @@ class RLResourceEstimator:
         total_cap = getattr(rollout_config, 'resource_total_gpus', None)
         auto_filled = False
         if total_cap is not None and 'sampler_replicas' not in overrides:
-            # An explicit cap asks the plan to USE the GPUs: beyond the fixed roles (trainer,
-            # auxiliaries, the flex reservation) and the default one sampler replica, every whole
-            # replica the remaining cards can hold becomes a real sampler replica instead of idling.
-            # An explicit sampler_replicas override wins over the fill; leftover cards below one
-            # replica's width stay unused and the cap check below still rejects a too-small cap.
+            # An explicit cap fills whole extra sampler replicas from the remaining cards; an
+            # explicit sampler_replicas override wins, and leftover cards below one width stay unused.
             fixed = trainer_gpus + flex_gpus + sum(int(width) for _, width in auxiliary_widths.items())
             extra = max(0, total_cap - fixed - sampler_width) // sampler_width
             sampler_replicas += extra
@@ -480,44 +475,20 @@ def resource_device_groups(plan: RLResourcePlan) -> List[Tuple[str, List[int]]]:
 class ClusterAdapter:
     """Moves replicas toward the busiest role, and lends the trainer's devices while it waits.
 
-    ``roles`` maps a name to a pool handle (the sampler, each reward / PRM worker): anything with
-    ``pressure()`` / ``add_workers`` / ``remove_workers``. The driver makes three calls:
+    ``roles`` maps a name to a pool handle with ``pressure()`` / ``add_workers`` /
+    ``remove_workers``. :meth:`adjust` moves one replica's devices to the busiest role when its
+    windowed average pressure exceeds the idlest by ``ratio_up`` (until ``ratio_down``),
+    ``cooldown`` calls apart. :meth:`lend` offloads ``model`` and grows the busiest role onto
+    ``lend_ranks`` while the trainer waits, only when the wait outruns the measured lend-cycle
+    cost; :meth:`reclaim` retires those replicas and reloads the model. With
+    ``engine_memory_fraction``, a lend is skipped when measured headroom cannot fit the
+    engine's reserve (OOM on the grown replica is the last-resort guard). New replicas pass
+    through ``warmups[role]``; ``widths[role]`` is one replica's device count. Paired
+    ``before_lend`` / ``after_reclaim`` callbacks prepare and restore weights around
+    offload/reload.
 
-    * :meth:`adjust` after each version change reads every role's ``pressure()`` and averages the
-      last ``window`` readings. Once the busiest role's average exceeds the idlest one's by
-      ``ratio_up``, one replica's devices move to it: from ``spare_ranks`` when they hold one, else
-      by retiring the idlest role's least loaded replica. Moves go on, one per call and ``cooldown``
-      calls apart, until the ratio falls under ``ratio_down``.
-    * :meth:`lend` while the trainer waits for a batch: when it spent more than ``lend_idle_ratio``
-      of the last step waiting, ``model`` is offloaded and the busiest role grows onto
-      ``lend_ranks`` -- but only when that wait also outruns the measured cost of a lend cycle
-      (the rolling average of the last few cycles; 10 s stand-in until one is measured).
-    * :meth:`reclaim` before the batch is handed out retires the replicas on ``lend_ranks`` (their
-      requests are resubmitted to the other replicas) and reloads ``model``.
-
-    A lend is planned against the measured headroom when ``engine_memory_fraction`` is given: once
-    the trainer is offloaded, the adapter asks it how much of each card a reserve of that fraction
-    would leave free, and skips the lend (trainer reloaded, the tightest margin logged) instead of
-    growing an engine that cannot fit. The out-of-memory error on the grown replica stays as the
-    last-resort guard, classified through ``Platform.is_out_of_memory``.
-
-    A new replica is passed to ``warmups[role]`` before it takes requests (the sampler's
-    ``checkpoint_manager.warm`` loads the current weights into it). ``widths[role]`` is the device
-    count of one replica of that role (default 1). Paired ``before_lend`` / ``after_reclaim``
-    callbacks prepare weights before offloading and restore them after reloading the trainer,
-    including when growing or warming a replica fails.
-
-    Known gap (TODO): ``adjust``'s move does not weigh its own cost, the way :meth:`lend` weighs
-    a lend cycle against its measured seconds. Retiring the idlest role's replica aborts its
-    in-flight requests (each resubmits elsewhere -- at-least-once re-execution of paid work) and
-    the grown role pays a warmup weight sync before the new replica serves; the decision sees
-    only the pressure ratio and a blind ``cooldown`` between moves. Nor is the re-execution
-    visible anywhere: resubmitted requests are counted only inside the continuous-work retry
-    budget. First steps when this is picked up: surface the resubmission count as a metric, time
-    each move the way ``_switch_overheads`` times lend cycles, and gate moves on measured cost
-    vs. expected benefit instead of the flat cooldown. Neither signal here answers whether a
-    role sits on the iteration's critical path (parallel roles can be busy without deciding the
-    wall time) -- that needs the offline timeline (chrome trace) on a real run, driven by hand.
+    Known gap (TODO): ``adjust``'s move does not weigh its own cost (resubmitted in-flight
+    requests, warmup weight sync); it sees only the pressure ratio and a blind cooldown.
     """
 
     def __init__(self,
@@ -582,10 +553,8 @@ class ClusterAdapter:
         self._lock = threading.Lock()
 
     def __getstate__(self):
-        # The adapter is pickled into the remote StreamingDriver actor (ray argument serialization).
-        # Every operand it holds is a ray proxy (model, sampler roles, manager.warm bound method) and
-        # pickles fine; only this process-local lock cannot cross the boundary. Drop it and rebuild on
-        # the receiving side -- the actor copy's concurrent adjust/lend/reclaim still need guarding.
+        # Pickled into the remote StreamingDriver actor: only the process-local lock cannot
+        # cross the boundary; drop it and rebuild on the receiving side.
         state = self.__dict__.copy()
         state.pop('_lock', None)
         return state
@@ -615,10 +584,8 @@ class ClusterAdapter:
     def lend(self, train_idle_ratio: float, waited: Optional[float] = None) -> None:
         """Offload the trainer and grow the busiest role onto ``lend_ranks``; only while it waits.
 
-        ``waited`` is the last wait's sampler-caused seconds (the trainer's whole wait minus the
-        machinery's own reclaim cost): lending costs one grow leg plus one reclaim leg, so it is
-        skipped unless that wait would have outrun the cycles' measured cost (``None`` leaves the
-        decision to ``train_idle_ratio`` alone).
+        ``waited`` is the last wait's sampler-caused seconds; lending is skipped unless it
+        outruns the measured cycle cost (``None`` leaves the decision to ``train_idle_ratio``).
         """
         with self._lock:
             if (not self.lend_ranks or self._lent is not None or self._pending_restore is not None
@@ -639,11 +606,8 @@ class ClusterAdapter:
                 if name in self.before_lend:
                     self.before_lend[name]()
                 self.model.offload_to_cpu()
-                # Budget first: the trainer's residual footprint (staging buffers, NCCL groups,
-                # context) stays on its ranks after the offload, so an engine's reserve (fraction x
-                # the whole card) can exceed what is left. Measured before anything is grown, the
-                # skip costs one trainer reload; caught as an OOM it would also cost a half-built
-                # replica and its teardown.
+                # Budget first: the trainer's residual footprint stays on its ranks after the
+                # offload, so the engine's reserve can exceed what is left; skipping costs one reload.
                 headroom = self._lend_headroom()
                 if headroom is not None and headroom < 0:
                     self._restore_trainer()
@@ -658,10 +622,8 @@ class ClusterAdapter:
                 if not Platform.is_out_of_memory(exc):
                     self._restore_trainer()
                     raise
-                # The reserve fit at plan time but the engine still ran out (the trainer's own
-                # allocations between plan and grow, engine overheads outside its reserve).
-                # Retire the half-built replica, reload the trainer, and skip the lend (training
-                # continues) instead of crashing; lowering the utilization enables it.
+                # The engine still ran out despite the plan: retire the half-built replica,
+                # reload the trainer and skip the lend instead of crashing.
                 try:
                     self.roles[name].remove_workers(ranks=lend_targets)
                 except BaseException:
@@ -692,10 +654,11 @@ class ClusterAdapter:
             self._lend_duration = 0.0
 
     def _lend_headroom(self) -> float | None:
-        """The card fraction left at the tightest trainer rank once the grown engine has taken
-        ``engine_memory_fraction`` of it. ``None`` means there is no budget to plan with -- no
-        fraction was given, or this trainer / platform cannot measure free memory -- and the
-        out-of-memory guard on the grow stays the only check."""
+        """The card fraction left at the tightest trainer rank after the engine's reserve.
+
+        ``None`` means no budget to plan with (no fraction given or unmeasurable); the OOM
+        guard on the grow stays the only check.
+        """
         if self.engine_memory_fraction is None:
             return None
         probe = getattr(self.model, 'lend_headroom', None)

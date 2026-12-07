@@ -1,15 +1,5 @@
-"""Cross-backend tests for the Ray-actor and Redis state backends.
-
-Exercises atomic updates, leases, close semantics, and logical key prefixes:
-- read-transform-write returns the new value
-- ``transform`` returning ``None`` is a no-op and returns the existing value
-- ``ttl`` shapes the new value's expiry
-- concurrent atomic updates serialize correctly (no lost write)
-- Redis: WATCH-style retries succeed under contention
-
-Redis-backed cases are skipped automatically when the test Redis at
-``TWINKLE_TEST_REDIS_URL`` is unreachable.
-"""
+# Copyright (c) ModelScope Contributors. All rights reserved.
+"""Redis-backed cases are skipped when the test Redis at TWINKLE_TEST_REDIS_URL is unreachable."""
 from __future__ import annotations
 
 import asyncio

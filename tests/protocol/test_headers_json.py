@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Unit tests for the pure protocol helpers (routing headers, json_safe)."""
 import torch
 from pydantic import BaseModel
 

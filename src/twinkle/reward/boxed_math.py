@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Accuracy reward for math trajectories with boxed final answers."""
 
 from __future__ import annotations
 

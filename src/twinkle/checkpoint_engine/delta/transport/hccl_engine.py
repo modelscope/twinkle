@@ -1,26 +1,11 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""HCCL (Ascend NPU) transport for the delta pipeline (the pipeline itself lives in :mod:`.pipeline`).
+"""HCCL (Ascend NPU) sender transport for the delta pipeline; import-safe without torch_npu.
 
-Group membership: trainer rank 0 is group rank 0 and the vLLM worker processes
-themselves are group ranks 1..N. There are no rollout-side CheckpointEngine
-workers on NPU, so this engine only SENDS; the receiver is a vLLM-side component.
-
-Lazy communicator
------------------
-``init_process_group`` only records rank, world size and the rendezvous metadata.
-Trainer rank 0 builds the PyHccl communicator inside ``_ensure_wire()``, i.e. at
-the first publish. The group completes only after every receiver has joined, and
-every receiver connects its zmq SUB *before* joining the group, so "communicator
-ready" implies "all receivers subscribed". A zmq PUB drops messages sent before a
-subscriber has connected, so publishing the first manifest right after
-``_ensure_wire()`` is lossless. The communicator is persistent across sync rounds
-(HCCL group setup is expensive) and destroyed only in ``close()``.
-
-Wire order per flush: manifest (zmq) -> positions broadcast (absent for values-only
-flushes) -> values broadcast (HCCL, src=0).
-
-All ``torch.npu`` / ``vllm_ascend`` usage is inside methods, so this module imports
-on machines without torch_npu.
+Trainer rank 0 is group rank 0; the vLLM workers are ranks 1..N (this engine only SENDS). The
+communicator is built lazily at the first publish and persists until ``close()``; receivers
+connect their zmq SUB before joining the group, so the first manifest is lossless. Wire order
+per flush: manifest (zmq) -> positions broadcast (absent for values-only flushes) -> values
+broadcast (HCCL, src=0).
 """
 
 from __future__ import annotations
@@ -91,9 +76,8 @@ class DeltaHCCLCheckpointEngine(DeltaSyncMixin, CheckpointEngine):
             self.dist_port = find_free_port()
             self.auth_key = generate_auth_key()
             self.socket = start_publisher(self.ip, self.zmq_port)
-            # The FSDP process group may already have pinned these from MASTER_PORT; workers must
-            # match. Pin here too, so the published layout is the one this process will apply --
-            # a snapshot of a layout another group might pin first would be a different answer.
+            # Pin the socket env here too so the published layout is the one this process applies;
+            # the FSDP group may already have pinned ports from MASTER_PORT and workers must match.
             ensure_hccl_socket_env(self.dist_port)
             self.hccl_env = hccl_socket_env(self.dist_port)
         return MasterMetadata(zmq_ip=self.ip, zmq_port=self.zmq_port, dist_ip=self.ip, dist_port=self.dist_port,

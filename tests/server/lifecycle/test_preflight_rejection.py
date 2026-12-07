@@ -1,10 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Decision_Boundary tests: preflight rejects with real status codes and zero writes.
-
-Covers the case where a rejected request writes no future record, plus the
-TwinkleServerError handler wire shape. No Ray or GPU is involved: the
-task queue is driven with a spy state that counts ``store_future_status`` calls.
-"""
 from __future__ import annotations
 
 import pytest

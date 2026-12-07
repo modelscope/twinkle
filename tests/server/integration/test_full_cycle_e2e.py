@@ -1,30 +1,6 @@
-"""Twinkle full-cycle e2e: SFT → save → load → resume → sampler.
+# Copyright (c) ModelScope Contributors. All rights reserved.
 
-Six-phase smoke that walks every stateful surface of the twinkle
-client/server stack against a real (non-mock) backend. Drives a 4-app
-Ray Serve cluster (server + model + sampler + processor) with Qwen3.5-4B.
-
-Backend selection via env var TWINKLE_TEST_BACKEND:
-  - "transformers" (default): all 6 phases run strictly
-  - "megatron": all 6 phases run strictly (requires a working optimizer-resume backend)
-
-Phase A — initial training (STEPS_PHASE_A steps)
-Phase B — keep training STEPS_PHASE_B more steps, save again
-Phase C — RELOAD VERIFY: load() ckpt_a, forward_only on fixed batch,
-  assert token log probabilities match Phase A end
-Phase D — RESUME VERIFY: resume_from_checkpoint(ckpt_b), train more
-Phase E + F — vLLM LoRA-effect greedy probe
-
-## How to run
-
-    # Transformers backend (default)
-    TWINKLE_TEST_GPU_E2E=1 python -u tests/server/integration/test_full_cycle_e2e.py
-
-    # Megatron backend
-    TWINKLE_TEST_GPU_E2E=1 TWINKLE_TEST_BACKEND=megatron python -u tests/server/integration/test_full_cycle_e2e.py
-
-Expected last line: ``ALL PHASES PASSED``.
-"""
+"""Requires a running server; set TWINKLE_TEST_GPU_E2E=1, backend via TWINKLE_TEST_BACKEND."""
 from __future__ import annotations
 
 import dotenv
@@ -77,9 +53,7 @@ def _build_dataset_loader(batch_size: int = 4):
     return DataLoader(dataset=dataset, batch_size=batch_size)
 
 
-# GA=2 matches the cookbook configuration.
-# For Megatron backend GA>=2 is REQUIRED (GA=1 causes optimizer no-op).
-# For Transformers backend GA=2 also works and keeps behaviour consistent.
+# GA=2 matches the cookbook; Megatron requires GA>=2 (GA=1 makes the optimizer a no-op).
 GRADIENT_ACCUMULATION_STEPS = 2
 
 
@@ -99,9 +73,8 @@ def _configure_model(adapter_name: str, *, save_dir: str = SAVE_DIR) -> MultiLor
 
 
 def _train_n_steps(model, dataloader, n: int, *, label: str, start_step: int = 0) -> list[tuple[int, float]]:
-    """Train for n data steps. Logs metric every GRADIENT_ACCUMULATION_STEPS.
+    """Train n data steps, logging every GA steps (one optimizer step each).
 
-    With GA=2, each logged metric represents one actual optimizer step.
     Returns list of (data_step, loss) for the logged steps.
     """
     losses: list[tuple[int, float]] = []
@@ -133,13 +106,8 @@ def _record_fixed_batch_logps(model, batch, *, label: str):
     return values
 
 
-# Probe prompts for vLLM LoRA-effect verification. Mixing different prompt
-# styles is deliberate: prompts where the base model has a very strong
-# template prior (e.g. "Who are you?") emit a fixed "## " markdown header
-# regardless, and the small LoRA delta can't move that top-1 token. Prompts
-# with weaker priors (e.g. "What is your name?") diverge at token 0.
-# Greedy (temperature=0) makes any divergence purely a LoRA effect, not
-# sampling noise.
+# Mix weak/strong-prior prompts: strong template priors can mask the LoRA delta at top-1.
+# Greedy (temperature=0) makes any divergence a pure LoRA effect, not sampling noise.
 PROBE_PROMPTS = [
     'What is your name?',  # weak-prior — should diverge after non-trivial training
     'Who are you? Reply in one short sentence.',  # strong-prior — typically does NOT diverge
@@ -150,8 +118,7 @@ PROBE_PROMPTS = [
 def _greedy_sample(sampler: vLLMSampler, prompt: str, *, adapter_uri: str | None) -> list[int]:
     """Greedy-sample one prompt and return raw token ids.
 
-    Greedy (temperature=0) is deterministic — any divergence between
-    base and adapter is a pure LoRA effect, not sampling noise.
+    Temperature=0 is deterministic: divergence is a pure LoRA effect, not sampling noise.
     """
     trajectory = {
         'messages': [
@@ -195,9 +162,7 @@ def main() -> int:
     for m in client.get_server_capabilities().supported_models:
         logger.info(f'  - {m.model_name}')
 
-    # ---------------------------------------------------------------------
     # Phase A — initial training
-    # ---------------------------------------------------------------------
     logger.info('=' * 60)
     logger.info('Phase A: initial training (%d steps)', STEPS_PHASE_A)
     logger.info('=' * 60)
@@ -218,9 +183,7 @@ def main() -> int:
     ckpt_a = ckpt_a_resp.twinkle_path
     logger.info(f'Phase A saved to {ckpt_a}')
 
-    # ---------------------------------------------------------------------
     # Phase B — continue training and save again
-    # ---------------------------------------------------------------------
     logger.info('=' * 60)
     logger.info('Phase B: continue training (%d more steps)', STEPS_PHASE_B)
     logger.info('=' * 60)
@@ -233,9 +196,7 @@ def main() -> int:
     ckpt_b = ckpt_b_resp.twinkle_path
     logger.info(f'Phase B saved to {ckpt_b}')
 
-    # ---------------------------------------------------------------------
     # Phase C — RELOAD VERIFY (reuse model_a, load ckpt_a, fixed batch)
-    # ---------------------------------------------------------------------
     logger.info('=' * 60)
     logger.info('Phase C: reload-verify (load ckpt_a, fixed batch)')
     logger.info('=' * 60)
@@ -246,9 +207,7 @@ def main() -> int:
     delta = float(np.max(np.abs(logps_c_fixed - logps_a_fixed)))
     logger.info('Phase C reload max logprob error: %.6f', delta)
 
-    # ---------------------------------------------------------------------
     # Phase D — RESUME VERIFY
-    # ---------------------------------------------------------------------
     logger.info('=' * 60)
     logger.info('Phase D: resume-verify (resume ckpt_b, train %d steps)', STEPS_PHASE_D)
     logger.info('=' * 60)
@@ -264,9 +223,7 @@ def main() -> int:
             f'Phase D FAILED at step {step_d}: loss {loss_d:.4f} > {RESUME_LOSS_BAND}x last-B {last_b_loss:.4f}')
     logger.info(f'Phase D OK: all {len(losses_d)} resumed steps within {RESUME_LOSS_BAND}x of last-B={last_b_loss:.4f}')
 
-    # ---------------------------------------------------------------------
     # Phase E + F — SAMPLER greedy probe (base vs adapter, multi-prompt)
-    # ---------------------------------------------------------------------
     logger.info('=' * 60)
     logger.info('Phase E + F: greedy probe across %d prompts (base vs adapter_uri=%s)', len(PROBE_PROMPTS), ckpt_b)
     logger.info('=' * 60)
@@ -290,9 +247,7 @@ def main() -> int:
                              f'either the adapter was not applied or training was too short.')
     logger.info(f'Phase F OK: vLLM LoRA observably applied on {n_diverged}/{len(PROBE_PROMPTS)} prompts')
 
-    # ---------------------------------------------------------------------
     # Summary
-    # ---------------------------------------------------------------------
     logger.info('=' * 60)
     logger.info('SUMMARY (backend=%s)', BACKEND)
     logger.info('=' * 60)

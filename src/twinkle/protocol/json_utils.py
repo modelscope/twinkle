@@ -1,5 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Lightweight JSON conversion helpers shared by component clients and servers."""
+# Must not import twinkle: protocol types load while the top-level package is still initializing.
 from __future__ import annotations
 
 import base64
@@ -14,11 +14,7 @@ _PRIMITIVE_TYPES = (str, Number, bool, bytes, type(None))
 
 
 def json_safe(obj: Any) -> Any:
-    """Recursively convert models, tensors, and arrays into JSON-compatible values.
-
-    This module intentionally does not import :mod:`twinkle`: component protocol
-    types are imported while the top-level package is still being initialized.
-    """
+    """Recursively convert models, tensors, and arrays into JSON-compatible values."""
     if isinstance(obj, BaseModel):
         return json_safe(obj.model_dump())
     if is_dataclass(obj) and not isinstance(obj, type):

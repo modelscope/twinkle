@@ -1,4 +1,5 @@
-"""Full Python GC remains periodic and mandatory when the rollout reservation is at risk."""
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 from unittest.mock import Mock
 
 import pytest

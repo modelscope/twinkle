@@ -7,8 +7,7 @@ from typing import Dict, List, Optional, Union
 
 from .platforms import Platform
 
-# Parallel-spec string vocabulary for DeviceMesh.parse_spec / from_spec: each size key maps to a
-# from_sizes keyword, and 'sp' is the Megatron sequence-parallel boolean flag (a bare key, no size).
+# Parallel-spec vocabulary: each size key maps to a from_sizes keyword; 'sp' is a bare boolean flag.
 # Separators between tokens are ignored, so 'dp2tp2' and 'dp2_tp2' parse identically.
 _SPEC_SIZE_KEYS = {
     'dp': 'dp_size',
@@ -38,13 +37,6 @@ class DeviceMesh:
     - cp: Context Parallel
     - ep: Expert Parallel
     - vpp: Virtual Pipeline Parallel
-
-    Examples:
-        # 8 GPUs: fsdp=4, dp=2
-        mesh = DeviceMesh.from_sizes(fsdp_size=4, dp_size=2)
-
-        # 16 GPUs: dp=2, cp=2, tp=2, pp=2
-        mesh = DeviceMesh.from_sizes(dp_size=2, cp_size=2, tp_size=2, pp_size=2)
     """
     mesh: np.ndarray
     mesh_dim_names: Optional[tuple[str, ...]]
@@ -95,9 +87,8 @@ class DeviceMesh:
         """
 
         origin_world_size = world_size
-        # world_size-only callers (the launcher's rank count, no declared split) leave every axis
-        # at its default; dp is then the residual axis -- the default dp of 1 would try to
-        # reshape N ranks into a 1-slot mesh and crash.
+        # world_size-only callers leave every axis at its default; dp becomes the residual axis
+        # (a default dp of 1 would try to reshape N ranks into a 1-slot mesh).
         other_axes = (fsdp_size, pp_size, cp_size, tp_size, ep_size, etp_size)
         if dp_size == 1 and origin_world_size > 1 and all(size is None or size == 1 for size in other_axes):
             dp_size = origin_world_size
@@ -133,9 +124,7 @@ class DeviceMesh:
         if ep_size is not None and ep_size > 1 and ep_fsdp_size is None:
             ep_fsdp_size = world_size // ep_size
         # Fail with an actionable message BEFORE the reshape: a layout whose declared axes do not
-        # tile world_size (e.g. parallel_spec fsdp2 with nproc_per_node=4) otherwise dies as a bare
-        # numpy "cannot reshape array of size 4 into shape (2,1)", preempting every caller's own
-        # size guard (swift build_dp_mesh's "implies N ranks but nproc_per_node=M" never runs).
+        # tile world_size would otherwise die as a bare numpy reshape error.
         known_prod = 1
         for size in mesh_dim_sizes:
             if size != -1:
@@ -164,15 +153,9 @@ class DeviceMesh:
     def parse_spec(spec: str) -> Dict[str, object]:
         """Parse a parallel-layout string into ``from_sizes`` keyword arguments.
 
-        The grammar is a concatenation of ``key`` + ``size`` tokens, e.g. ``dp4tp2pp2`` or
-        ``dp2_cp2_tp2`` (the separators ``_ - , .`` and whitespace are ignored). Every size key takes a
-        positive integer; ``sp`` is a bare boolean flag (Megatron sequence parallelism) and rejects a
-        size. Parsing is strict -- an unknown key, a repeated key, a missing or non-positive size, or a
-        size attached to ``sp`` raises ``ValueError`` instead of being silently dropped.
-
-        The returned dict never contains ``world_size``: the caller either passes it explicitly to
-        :meth:`from_spec` or lets :meth:`from_sizes` infer it from the mesh dimensions. So
-        ``from_sizes(**DeviceMesh.parse_spec(s))`` is exactly equivalent to spelling the sizes out.
+        Grammar: ``key`` + ``size`` tokens (e.g. ``dp4tp2pp2``; separators ``_ - , .`` and whitespace
+        ignored); ``sp`` is a bare boolean flag. Strict: unknown/repeated keys, missing or non-positive
+        sizes, or a size on ``sp`` raise ``ValueError``. The dict never contains ``world_size``.
         """
         import re
         if not isinstance(spec, str) or not spec.strip():
@@ -220,13 +203,8 @@ class DeviceMesh:
     @staticmethod
     def from_spec(spec: str, *, world_size: Optional[int] = None,
                   device_type: Optional[str] = None) -> 'DeviceMesh':
-        """Build a DeviceMesh from a parallel-layout string -- sugar over :meth:`from_sizes`.
-
-        ``DeviceMesh.from_spec('dp2tp2pp2')`` equals ``DeviceMesh.from_sizes(dp_size=2, tp_size=2,
-        pp_size=2)``. When ``world_size`` is omitted it is inferred from the mesh dimensions exactly as
-        :meth:`from_sizes` does (the product of the real mesh dims; ulysses/ep/etp/vpp are attributes
-        rather than rank dims, so they do not multiply into it). See :meth:`parse_spec` for the grammar.
-        """
+        """Build a DeviceMesh from a parallel-layout string -- sugar over :meth:`from_sizes`;
+        ``world_size`` is inferred from the mesh dimensions when omitted. See :meth:`parse_spec`."""
         kwargs = DeviceMesh.parse_spec(spec)
         if world_size is not None:
             kwargs['world_size'] = world_size
@@ -577,7 +555,7 @@ class DeviceMesh:
         if pp_dim_idx is None:
             if stage == 0:
                 return self.mesh.flatten().tolist()
-            raise None
+            return None
 
         indices = [slice(None)] * len(self.mesh.shape)
         indices[pp_dim_idx] = stage
@@ -592,13 +570,8 @@ class DeviceMesh:
         return self.get_pp_stage_ranks(pp_world_size - 1)
 
     def get_collect_ranks(self) -> list[int]:
-        """Get ranks for collecting slice_dp dispatch results.
-
-        For slice_dp dispatch, data is split by data_rank (DP/FSDP dimensions).
-        Within each data_rank group, outputs are identical (after all-gather for TP, etc.),
-        so we only need one representative per data_rank.
-
-        Returns: One rank per data_rank, preferring PP last stage.
+        """Get ranks for collecting slice_dp dispatch results: outputs are identical within each
+        data_rank group, so one representative per data_rank suffices (preferring PP last stage).
         """
         cached = getattr(self, '_collect_ranks_cache', None)
         if cached is not None:
@@ -669,9 +642,8 @@ class DeviceGroup:
 def data_parallel_width(mesh) -> int:
     """How many data-parallel shards a ``slice_dp`` dispatch splits a batch into (1 without a mesh).
 
-    A batch handed to such a call must hold at least this many elements: an empty shard would
-    leave its worker out of the collective. A caller that cannot guarantee it repeats the last
-    element up to the width and trims the collected results.
+    A batch must hold at least this many elements (an empty shard leaves its worker out of the
+    collective); callers that cannot guarantee it repeat the last element and trim the results.
     """
     value = getattr(mesh, "data_world_size", None)
     return value if isinstance(value, int) and value > 0 else 1

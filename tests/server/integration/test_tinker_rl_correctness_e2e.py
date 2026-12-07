@@ -1,10 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Real Tinker RL correctness checks against a running training + vLLM server.
-
-Enable with TWINKLE_TEST_GPU_E2E=1. Set TWINKLE_SERVER_URL,
-TWINKLE_TEST_MODEL_ID (public routing alias), and TWINKLE_TEST_MODEL_PATH
-(local tokenizer path). The training deployment must have data_world_size=1;
-the sampler must return raw logprobs. No datasets or mocks are used.
+"""Enable with TWINKLE_TEST_GPU_E2E=1; set TWINKLE_SERVER_URL, TWINKLE_TEST_MODEL_ID
+and TWINKLE_TEST_MODEL_PATH. Training needs data_world_size=1; sampler must return raw logprobs.
 """
 from __future__ import annotations
 

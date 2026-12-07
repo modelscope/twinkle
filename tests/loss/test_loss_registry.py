@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Registry smoke tests: every advertised loss must import, construct and be re-exported."""
 import inspect
 
 import pytest

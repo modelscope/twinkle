@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Accuracy reward for the Answer-style format used by DAPO-Math."""
 
 from __future__ import annotations
 

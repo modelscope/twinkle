@@ -1,17 +1,6 @@
-"""The advantage family: trajectories and forward lanes in, training-target columns out.
+# Copyright (c) ModelScope Contributors. All rights reserved.
 
-Recipes flatten the forwards themselves (``reference.forward_only(inputs=trajs,
-output_frame='response', output_fields=('logps',))`` and friends) and call the estimator handle
-with them: ``advantage(trajs, scores=..., ref_out=..., value_out=...)``. The driver hands the
-score columns out BESIDE the rows (it never opens one), so the named reward maps arrive as the
-row-aligned ``scores`` argument and meet the trajectories here, inside the worker. This base owns
-the numeric half
-shared by the family -- reward folding, group-relative estimation over the per-sequence math
-each subclass provides, KL, PRM segment broadcast, teacher reweighting, the write-back -- and
-returns ``(updated_trajs, summary)`` like every trajectory transform. Each CONCRETE subclass
-carries ``@remote_class`` itself: the worker's class identity is the decorated class, so an
-undecorated base keeps the math constructible and runnable wherever it is called.
-"""
+"""Advantage estimation base; each concrete subclass must carry ``@remote_class`` itself."""
 import logging
 import math
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -32,15 +21,9 @@ logger = logging.getLogger(__name__)
 
 
 def weighted_score(values: Optional[Sequence[Any]], weights: Optional[Sequence[float]]) -> float:
-    """One score row folded by ``weights`` (default all-ones); failed entries drop out.
+    """One score row folded by ``weights`` (default all-ones); failed (None/nan) entries drop out.
 
-    A ``None`` / nan entry is one reward function that did not score, so it contributes nothing and
-    the valid ones beside it still fold -- the same ``nansum`` semantics ``reduce_rewards`` applies
-    to the reward matrix. A row where EVERY entry failed (or that is empty) folds to **nan**, not
-    0.0: that sample was never scored, and a fake 0 is indistinguishable from a genuine zero score.
-    The distinction matters wherever the fold is subtracted or bootstrapped rather than averaged --
-    a remax baseline of 0 turns ``reward - baseline`` into the full reward, fabricating an advantage
-    on a row that carries no signal. Callers mask the nan rows out and count them.
+    A row where every entry failed (or empty) folds to nan, not 0.0; callers mask nan rows out.
     """
     row = [float('nan') if value is None or value != value else float(value) for value in (values or ())]
     if not row or all(value != value for value in row):
@@ -72,12 +55,9 @@ def _absmean(rows: Sequence[Sequence[float]]) -> float:
 
 
 def _zero_row_fraction(rows: Sequence[Sequence[float]]) -> float:
-    """The fraction of rows whose advantage is zero on every token.
+    """The fraction of rows whose advantage is zero on every token (degenerate groups).
 
-    A group whose members all scored the same is centered to exactly zero, so it contributes no
-    gradient at all. ``mean_advantage`` cannot report this: centering makes it near zero whether
-    every group is degenerate or none is, which is why a run that learned nothing and a run that
-    learned normally look the same on that number.
+    ``mean_advantage`` cannot report this: centering makes it near zero either way.
     """
     if not rows:
         return 0.0
@@ -86,12 +66,7 @@ def _zero_row_fraction(rows: Sequence[Sequence[float]]) -> float:
 
 
 def _check_unit(name: str, value: float) -> float:
-    """Reject a discount / trace-decay knob outside [0, 1], where the recursion stops converging.
-
-    Both the constructor and a per-call override go through this, so one range rule covers the two
-    ways a caller can set the knob. Validating only the override would let ``gamma=1.1`` in at
-    construction and silently produce advantages that grow instead of decay.
-    """
+    """Reject a discount / trace-decay knob outside [0, 1], where the recursion stops converging."""
     if not 0.0 <= value <= 1.0:
         raise ValueError(f'{name} must be in [0, 1]')
     return value
@@ -170,18 +145,12 @@ def _combine_lanes(signals: Sequence[Any], weights: Optional[Sequence[float]] = 
 class Advantage:
     """The model-free advantage estimation step: one call per rollout batch, before training.
 
-    GRPO-family estimators read the outcome rewards (the ``scores`` argument's
-    ``rewards['orm']`` / ``rewards['baseline']``, optionally ``prm_segments``) plus the reference /
-    teacher / pre-update-policy forward lanes and
-    produce response-framed ``advantages`` (the per-sequence scalar is broadcast onto the response
-    tokens by this component); ``estimator='gae'`` (PPO) reads them plus the critic's ``value_out``
-    and produces token-level ``advantages`` / ``returns``. The training-target columns land on
-    copies of the trajectories, returned with a light numeric summary -- the caller replaces its
-    old references; nothing mutates an already-published ObjectRef. ``advantage_estimator`` is a
-    registered estimator name, an ``Advantage`` subclass of your own, or a ready instance -- the
-    estimator subclasses are the algorithm extension point, and they run inside this call's
-    worker. Every constructor knob is scalar formula configuration, and a knob this
-    configuration does not read is rejected at construction rather than silently ignored.
+    Reads the ``scores`` reward maps plus the reference / teacher / pre-update-policy / critic
+    forward lanes and returns ``(updated_trajs, summary)`` with response-framed ``advantages``
+    (token-level ``advantages`` / ``returns`` for gae) written onto copies of the trajectories;
+    nothing mutates an already-published ObjectRef. ``advantage_estimator`` may be a registered
+    name, an ``Advantage`` subclass, or a ready instance. A knob this configuration does not read
+    is rejected at construction.
     """
 
     # The token-level (critic) half of the family; scalar estimators leave it False.
@@ -253,11 +222,8 @@ class Advantage:
                       # estimator has no episode fold to discount.
                       ('segment_discount', segment_discount != 1.0)]
             if kl_coef == 0.0:
-                # kl_kind reaches the token-reward fold only through kl_coef, so with kl_coef at 0
-                # nothing reads it. Two values are still legitimate: 'k3' is this constructor's own
-                # default, i.e. the caller never set it, and 'k1' is what the PPO assembly always
-                # passes alongside kl_coef=beta -- a beta=0 run leaves it unread by choice, not by a
-                # wiring mistake. Any other kind was set on purpose and will be silently ignored.
+                # kl_kind is unread when kl_coef=0; 'k3' (the default) and 'k1' (PPO's pairing
+                # with kl_coef=beta) stay legal, any other kind was set on purpose.
                 unused.append(('kl_kind', kl_kind not in ('k1', 'k3')))
         else:
             unused = [('gamma', gamma != 1.0), ('gae_lambda', gae_lambda != 0.95),
@@ -285,9 +251,8 @@ class Advantage:
                              'or pick the estimator that consumes them.')
         self.num_generations = num_generations
         self.reward_weights = reward_weights
-        # Negative would flip the env-family rewards' signal direction -- a config error, not a
-        # training choice. 0.0 stays legal (record the rewards in the metrics, keep them out of
-        # the training fold).
+        # Negative would flip the env rewards' signal (a config error); 0.0 is legal: record the
+        # rewards in the metrics, keep them out of the training fold.
         if env_reward_weight < 0:
             raise ValueError(f'env_reward_weight must be non-negative, got {env_reward_weight}.')
         self.env_reward_weight = float(env_reward_weight)
@@ -317,10 +282,8 @@ class Advantage:
         if gae_lambda_alpha is not None and gae_lambda_alpha <= 0:
             raise ValueError(f'gae_lambda_alpha must be positive, got {gae_lambda_alpha}.')
         self.gae_lambda_alpha = gae_lambda_alpha
-        # An episode delivered as several rows (collected segments) shares one advantage; this
-        # discounts an earlier row's share by the trainable tokens its episode still generates
-        # after it (CompactionRL's trajectory-position correction, gamma-only): 1.0 -- the
-        # default -- is the uniform broadcast.
+        # segment_discount discounts an earlier segment row by the trainable tokens its episode
+        # still generates after it; 1.0 (the default) is the uniform broadcast.
         self.segment_discount = _check_unit('segment_discount', float(segment_discount))
         self.normalize = normalize
         # Pure math, instantiated locally: the subclass is the remote boundary, these run in it.
@@ -336,17 +299,10 @@ class Advantage:
               global_step: int = 0) -> Tuple[List[Trajectory], Dict[str, Any]]:
         """Guards plus the family dispatch: estimate once for the whole batch.
 
-        ``scores`` is the delivery facts' row-aligned score column: one row-shaped entry per
-        trajectory (``rewards.orm`` / ``rewards.baseline`` named maps, optionally ``prm_segments``),
-        as the driver hands them out beside the rows. ``ref_out`` / ``teacher_out`` / ``old_out`` /
-        ``value_out`` are the response-framed
-        ``forward_only`` outputs (or their lazy handles; the dispatch resolves them here in the
-        worker) the estimator reads -- GRPO-family lanes are ``ref_out`` / ``teacher_out`` /
-        ``old_out`` (the pre-update policy forward), the gae lane pair is ``ref_out`` +
-        ``value_out`` (the pre-update critic). The result writes the training-target columns
-        onto copies of the trajectories; group estimation happens over the whole batch, never
-        per training micro-batch, and a batch already carrying targets is refused rather than
-        re-initialized.
+        ``scores`` is row-aligned (one entry per trajectory); ``ref_out`` / ``teacher_out`` /
+        ``old_out`` / ``value_out`` are response-framed ``forward_only`` outputs (or lazy handles
+        resolved here). Group estimation covers the whole batch, never per training micro-batch;
+        a batch already carrying targets is refused. Results land on copies of the trajectories.
         """
         if not trajs:
             raise ValueError('advantage received an empty batch.')
@@ -376,18 +332,14 @@ class Advantage:
         return result
 
     def _probe_inputs(self, traj: Trajectory, score: Dict[str, Any]) -> Dict[str, Any]:
-        """The inputs this estimator read for ``traj``, recorded raw by :func:`twinkle.advantage.probe.record_probe`.
+        """The inputs this estimator read for ``traj``, recorded raw by ``probe.record_probe``.
 
-        A reader rebuilds the baseline independently only from what the formula consumed. This base
-        names what its own shared flow reads for the row; a subclass adds what only its formula does
-        (opo the response length, remax the greedy baseline), so a column never describes an input
-        the estimator did not use.
+        A reader rebuilds the baseline only from what the formula consumed; a subclass adds what
+        only its own formula reads.
         """
         inputs: Dict[str, Any] = {
-            # Which regeneration attempt this row's group was admitted on. dynamic_sample's
-            # contract is that a group whose spread comes only from failed scorers is resampled,
-            # not kept; the attempt index is what tells a resampled-then-exhausted group from one
-            # the admission kept outright, which a reward column alone cannot distinguish.
+            # The regeneration attempt the group was admitted on: distinguishes a
+            # resampled-then-exhausted group from one the admission kept outright.
             'group_attempt': traj.get('group_attempt'),
             # An episode delivered as several rows is folded to one unit of estimation; the group and
             # the turn count identify which rows were folded together.
@@ -395,10 +347,8 @@ class Advantage:
             'turns': traj.get('turns'),
         }
         if self.use_prm:
-            # Each segment's end turn and every scorer's raw segment score, beside the turn
-            # boundaries the PRM broadcast fills against: without them a reader can see each
-            # segment's score but neither rebuild mix*process + (1-mix)*orm for the scored rows nor
-            # check a score landed on the turns its segment closed.
+            # Segment end turns, raw scorer scores and turn boundaries: needed to rebuild the
+            # mix*process + (1-mix)*orm blend and check each score landed on its segment's turns.
             inputs['prm_segments'] = score.get('prm_segments')
             inputs['turn_spans'] = [list(span) for span in turn_token_spans(traj)]
         return inputs
@@ -417,8 +367,7 @@ class Advantage:
                       **kwargs) -> Any:
         """The per-sequence scalar math -- one advantage per sample, the subclass's own formula.
 
-        The family's shared flow calls it with the folded reward matrix and the
-        estimator-specific inputs ``compute_advantages`` wires (``reward_weights``,
+        Called with the folded reward matrix and estimator-specific inputs (``reward_weights``,
         ``kl_in_reward`` / ``beta`` / ``kl_values``, gpg's ``f_norm``, opo's ``response_lengths``,
         remax's ``reward_baselines``).
         """
@@ -431,10 +380,8 @@ class Advantage:
                         ref_out: Optional[ModelOutput], teacher_out: Optional[ModelOutput],
                         old_out: Optional[ModelOutput], global_step: int
                         ) -> Tuple[List[Trajectory], Dict[str, Any]]:
-        # defect73 (candidate b): a collect batch may carry inert DP pad rows (run_grpo pads the
-        # segment-row count up to a multiple of data_world_size so the fixed-micro-batch forward lanes
-        # split evenly). Estimate the real rows only and re-append the pads with advantage=0; with no
-        # pad row this dispatch is skipped and the path below is byte-for-byte the original.
+        # Inert DP pad rows must not enter the group statistics: estimate the real rows only and
+        # re-append the pads with advantage=0.
         pad_mask = [bool(traj.get('_dp_pad')) for traj in trajs]
         if any(pad_mask):
             return self._estimate_group_padded(
@@ -458,13 +405,8 @@ class Advantage:
         kl_values = None
         if self.kl_in_reward:
             kl_values = self._kl(old_logps, ref_logps, kind=self.kl_kind)
-        # None (an unparseable judge verdict) rides as nan, exactly as the scorer recorded it; a
-        # no-scorer row (no ORM wired) stays [nan] -- a zero-column tensor cannot carry a group mean.
-        # The nan rows then land per estimator: the grpo / rloo / passk lanes exclude them from the
-        # group statistics and zero their advantage (see reduce_rewards / nanstd); the remaining
-        # scalar estimators and gae fold them to 0, and gae refuses a batch with no valid score at
-        # all. The env-family columns (the rollout's own ``rewards.env`` / ``rewards.check``, read
-        # off the trajectories below) fold with the same nan contract.
+        # Unscored entries ride as nan: grpo/rloo/passk exclude them from group stats and zero their
+        # advantage; other estimators fold them to 0 (gae refuses an all-nan batch). Same for env.
         orm_rows = [self._orm_row(score) for score in scores]
         env_keys, env_rows = self._env_family_rows(trajs)
         reward_rows = [list(orm) + list(env) for orm, env in zip(orm_rows, env_rows)]
@@ -475,9 +417,8 @@ class Advantage:
             raise ValueError(f'the trajectories carry different reward column counts {sorted(widths)}; every '
                              'row of a batch is scored by the same scorer set (a missing score is None, not '
                              'a shorter row).')
-        # An episode delivered as several rows (collected segments) counts ONCE in the group
-        # statistics -- its reward entering the mean per row would weight compacted episodes by
-        # their segment count -- and the per-episode advantage is broadcast back to every row.
+        # An episode delivered as several rows counts ONCE in the group statistics; its advantage
+        # is broadcast back to every row.
         folded, owner = self._episode_fold(trajs)
         if folded is None:
             reward_matrix = torch.tensor(matrix_rows, dtype=torch.float32)
@@ -498,12 +439,8 @@ class Advantage:
         baselines = ([weighted_score(row, self.reward_weights) for row in baseline_rows]
                      if any(baseline_rows) else None)
         if folded is not None:
-            # The KL lane and the remax baselines are per-row while the folded reward matrix is
-            # per-episode: fold them along the same owner map, or the per-row inputs would not
-            # carry the episode count compute_advantages sees. The KL folds as the response-token
-            # weighted mean (each row's value is its per-token mean, so the episode's is the mean
-            # over all its tokens); a baseline is stamped on every row of the episode, so its
-            # first row carries it.
+            # Fold the per-row KL and baselines to per-episode along the owner map: KL as the
+            # response-token weighted mean; a baseline is identical on every row, take the first.
             if kl_values is not None:
                 totals = [0.0] * len(folded)
                 weights = [0] * len(folded)
@@ -515,8 +452,8 @@ class Advantage:
                 kl_values = [total / max(1, weights[episode]) for episode, total in enumerate(totals)]
             if baselines is not None:
                 baselines = [baselines[index] for index in folded]
-        # The env-family columns fold at env_reward_weight beside the ORM weights: with no env
-        # column the pass-through is byte-identical to the pre-env fold (None stays None).
+        # Env columns fold at env_reward_weight beside the ORM weights; None stays None with no
+        # env column.
         fold_weights = self.reward_weights
         if env_keys:
             orm_width = len(orm_rows[0])
@@ -544,10 +481,8 @@ class Advantage:
             # is standard GRPO, mix=1 pure PRM. The scalar ORM lane broadcasts over the token rows.
             process = [self._process_row(traj, score) for traj, score in zip(trajs, scores)]
             mix = float(self.prm_orm_mix)
-            # A segment whose every scorer failed folds to nan, so that episode's process reward is
-            # unusable. Zeroing the nan keeps it from poisoning the blend (nan * 0 is still nan, so
-            # even mix=0 would otherwise come out nan), and when the process lane actually carries
-            # weight the row loses its signal entirely rather than training on a fabricated blend.
+            # An all-failed segment folds to nan; zero it so it cannot poison the blend (nan*0 is
+            # nan), and zero the whole row when the process lane carries weight.
             prm_unscored = [any(value != value for value in row) for row in process]
             process = [[0.0 if value != value else value for value in row] for row in process]
             advantages = _combine_lanes([process, advantages], weights=[mix, 1.0 - mix])
@@ -581,9 +516,8 @@ class Advantage:
                                    'mean_advantage': _mean(advantages),
                                    'absmean_advantage': _absmean(advantages),
                                    'zero_advantage_rows': _zero_row_fraction(advantages)}
-        # Rows that carried no signal, counted per lane so a silently broken scorer is visible:
-        # zero advantage alone cannot distinguish "never scored" from "scored and average".
-        # The env-family lanes report the same way: each source stays independently observable.
+        # Count never-scored rows per lane: zero advantage alone cannot distinguish "never scored"
+        # from "scored and average".
         summary['unscored_orm_rows'] = sum(all(value is None or value != value for value in row)
                                           for row in orm_rows)
         for key_index, key in enumerate(env_keys):
@@ -605,14 +539,11 @@ class Advantage:
                                teacher_out: Optional[ModelOutput], old_out: Optional[ModelOutput],
                                global_step: int, pad_mask: List[bool]
                                ) -> Tuple[List[Trajectory], Dict[str, Any]]:
-        """Estimate a batch carrying inert DP pad rows (defect73 candidate b).
+        """Estimate a batch carrying inert DP pad rows.
 
-        The pad rows ride the forward lanes (their logps are computed so the per-rank micro-batch
-        counts agree) but must NOT enter the group statistics. Filter them out, estimate the real rows
-        through the ordinary path on row-sliced lane outputs, then re-append each pad row with
-        advantage=0 so the returned batch stays row-aligned with the caller's padded input. run_grpo
-        strips the pads before training, so they never reach the loss, the group normalization, or the
-        training-row count. The summary is the real rows' own (pads excluded from every metric).
+        Pads ride the forward lanes but must NOT enter the group statistics: estimate the real
+        rows on row-sliced lanes, then re-append each pad with advantage=0 so the batch stays
+        row-aligned. The summary covers the real rows only.
         """
         real_idx = [i for i, pad in enumerate(pad_mask) if not pad]
         pad_idx = [i for i, pad in enumerate(pad_mask) if pad]
@@ -660,12 +591,9 @@ class Advantage:
     def _episode_fold(trajs: List[Trajectory]) -> Tuple[Optional[List[int]], List[int]]:
         """Fold the batch's rows to one per episode: ``(folded, owner)``.
 
-        An episode delivered as several rows (collected segments under
-        ``segment_policy='collect'``) is ONE unit of training: its reward counts once in the
-        group statistics and once in every length-based correction. ``owner[i]`` is the folded
-        row index the i-th trajectory belongs to; ``folded`` lists the index of each distinct
-        episode's first row, or is ``None`` when every episode is one row (the identity path,
-        byte-for-byte the batch as it arrived). Rows of one episode must arrive consecutively.
+        ``owner[i]`` is the folded row index of trajectory i; ``folded`` lists each episode's
+        first row, or is ``None`` when every episode is one row. Rows of one episode must arrive
+        consecutively.
         """
         owner: List[int] = []
         index_of: Dict[Any, int] = {}
@@ -692,11 +620,7 @@ class Advantage:
     def _segment_scale(self, trajs: List[Trajectory], owner: List[int]) -> List[float]:
         """One row's broadcast multiplier: gamma ** (trainable tokens after it, same episode).
 
-        With ``segment_discount=1`` -- the default -- every row of an episode carries the
-        episode's advantage verbatim (the uniform broadcast). Below 1, a row is discounted by
-        the tokens its episode still generates after it, so the outcome reaches earlier
-        segments weakened the further away it happened to end (CompactionRL's
-        trajectory-position correction, gamma-only).
+        With ``segment_discount=1`` (default) every row carries the episode's advantage verbatim.
         """
         if self.segment_discount >= 1.0:
             return [1.0] * len(trajs)
@@ -743,23 +667,16 @@ class Advantage:
         return list((rewards.get('orm') or {}).values())
 
     def _env_family_rows(self, trajs: List[Trajectory]) -> Tuple[List[str], List[List[Optional[float]]]]:
-        """The env-sourced reward keys of the batch and their row values.
+        """The env-sourced reward keys (``rewards.env`` / ``rewards.check``) and their row values.
 
-        The rollout owns two reward keys that ride the trajectory itself (the driver's score
-        entry never carries them): ``rewards.env``, the episode's env session reward, and
-        ``rewards.check``, terminal checks run inside that session (a compile, a run, a file
-        assertion). A key present on any row of the batch becomes one column for every row --
-        a missing entry stays None, the same "a missing score is None, not a shorter row"
-        contract the ORM columns keep -- and folds at ``env_reward_weight`` (default 1.0: the
-        env-family rewards simply add to the ORM fold). Setting the weight while no row carries
-        either key is refused: nothing would ever read it.
+        A key present on any row becomes one column for every row (missing entries stay None)
+        and folds at ``env_reward_weight``.
         """
         keys = [key for key in ('env', 'check')
                 if any((traj.get('rewards') or {}).get(key) is not None for traj in trajs)]
         if not keys and self.env_reward_weight not in (1.0, 0.0):
-            # The config-level form of this (the weight set with no sandbox env wired) is refused at
-            # startup; what is left is content-dependent -- an env batch whose rows carried no env /
-            # check score -- so it is reported, not raised: a batch must not die over it.
+            # Content-dependent (an env batch whose rows carried no env/check score): warn, do not
+            # raise; the config-level form is already refused at startup.
             logger.warning(
                 '%s reads env_reward_weight only when a trajectory carries rewards.env or '
                 'rewards.check; no row of this batch does, so the weight went unread.', type(self).__name__)
@@ -770,10 +687,8 @@ class Advantage:
         """Broadcast one trajectory's PRM segment scores over the turns they closed.
 
         ``prm_segments`` is ``{'end_turns': [...], 'scores': {scorer: [per-segment float | None]}}``:
-        ``end_turns[k]`` is the cumulative count of assistant turns closed by segment ``k``, and
-        segment ``k``'s ``prm_weights``-folded score covers the response tokens of its turns
-        (``turn_token_spans`` of the trajectory). Reads the score row the driver stamped
-        (``prm_segments``), never the sample record.
+        ``end_turns[k]`` is the cumulative count of assistant turns closed by segment ``k``; its
+        ``prm_weights``-folded score covers those turns' response tokens.
         """
         segments = score.get('prm_segments')
         if not segments:
@@ -802,11 +717,9 @@ class Advantage:
     def _prm_turn_scores(self, traj: Trajectory, score: Dict[str, Any]) -> Optional[List[float]]:
         """One PRM score per assistant turn, aligned with ``turn_token_spans(traj)`` (or ``None``).
 
-        The token-level (GAE) counterpart of :meth:`_process_row`: each turn carries the
-        ``prm_weights``-folded score of the segment that closed it, but yielded once per turn rather
-        than broadcast over its tokens -- the GAE reward-level fusion places it on the turn's LAST
-        token as an intermediate MDP reward (the critic then sees it through the returns target).
-        ``None`` when the driver stamped no ``prm_segments`` (this row has no process reward).
+        Each turn carries its closing segment's ``prm_weights``-folded score, yielded once per
+        turn; GAE places it on the turn's LAST token as an intermediate reward. ``None`` when the
+        driver stamped no ``prm_segments``.
         """
         segments = score.get('prm_segments')
         if not segments:

@@ -1,9 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""
-Twinkle-native gateway handlers.
-
-All endpoints are prefixed /twinkle/* and registered via _register_gateway_twinkle_routes(app, self_fn).
-"""
 from __future__ import annotations
 import asyncio
 
@@ -46,11 +41,8 @@ def _register_gateway_twinkle_routes(app: FastAPI, self_fn: Callable[[], Gateway
             request: Request,
             self: GatewayServer = Depends(self_fn),
     ) -> dict:
-        """Deep health check: verifies model actors are alive, not just the gateway.
-
-        Returns 503 if any model deployment's actors are unreachable (e.g. OOM/SIGSEGV).
-        The entrypoint watchdog should poll this endpoint to detect silent failures.
-        """
+        """Deep health check: 503 if any model deployment's actors are unreachable;
+        the entrypoint watchdog should poll this to detect silent failures."""
         from fastapi.responses import JSONResponse
 
         results = {}
@@ -128,17 +120,10 @@ def _register_gateway_twinkle_routes(app: FastAPI, self_fn: Callable[[], Gateway
     ) -> types.TaskEnvelope:
         """Long-poll a twinkle-native task to a terminal state.
 
-        Returns 200 for every outcome except a request_id that stayed invisible for
-        a whole window -- the HTTP call succeeded, it successfully reported the
-        task's state. Unlike the tinker endpoint next door, ``completed`` with a
-        null result is a valid success (step / zero_grad / lr_step all return None),
-        so this handler never raises the tinker endpoint's
-        ``HTTPException(500, 'Task completed but no result found')``.
-
-        A fixed interval, not exponential backoff: measured on real hardware, a
-        0.05->1.0s doubling schedule is ~22% SLOWER per step because its interval
-        grows fastest across the 0.5-1.2s band where data-plane tasks actually
-        finish. See ``poll_config`` for the numbers.
+        200 for every outcome except a request_id invisible for a whole window;
+        ``completed`` with a null result is a valid success (step / zero_grad /
+        lr_step return None). Polling uses a fixed interval — exponential backoff
+        measured ~22% slower per step (see ``poll_config``).
         """
         request_id = body.request_id
         outcome = await poll_future(
@@ -154,12 +139,8 @@ def _register_gateway_twinkle_routes(app: FastAPI, self_fn: Callable[[], Gateway
             body: types.CancelRequest,
             self: GatewayServer = Depends(self_fn),
     ) -> types.CancelResponse:
-        """Best-effort cancel of a not-yet-started task.
-
-        Drops the task from the compute queue only if it has not begun running; a
-        running or already-terminal task is reported but never interrupted, so cancel
-        can never corrupt in-flight GPU/optimizer state.
-        """
+        """Best-effort cancel: drops a not-yet-started task from the compute queue;
+        running or terminal tasks are reported but never interrupted."""
         await self.state.assert_future_owner(body.request_id, get_token_from_request(request))
         result = await self.state.cancel_future(body.request_id)
         return types.CancelResponse(**result)

@@ -36,6 +36,10 @@ bash "$build_script" observability 20261125-1
 
 GPU C 的动态池包含 Gemma 4 E2B、E4B 和 12B Unified 的 BF16 LoRA 训练路由。每个模型用 Transformers 单卡按需启动，单条样本上限为 4096 token，空闲 900 秒后释放资源。C 上的 4B sampler 常驻占一张卡，其余七张由所有动态 trainer 共享。
 
+该配置的训练句柄最长可用 10 小时。长训练按步数保存 checkpoint，在句柄到期前完成保存，之后创建新句柄从已保存的 checkpoint 续跑。
+
+正式三机配置使用 `TWINKLE_MODEL_SNAPSHOT_ROOT` 指向 NAS 上本次发布的模型目录。发布端先按审核过的 ModelScope revision 核对已有快照，只下载缺失的版本。下载直接写 NAS 暂存目录，确认配置、权重索引和全部权重分片齐全后再发布目录。以 `Qwen/Qwen4-35B-A3B` 为例，该目录下用同名路径指向完整快照，trainer 与 sampler 使用同一个路径。切换前从三个 Rank 核对这些路径可读，缺失文件先补齐再发版。
+
 设置 `TWINKLE_SERVER_URL` 和 `TWINKLE_SERVER_TOKEN` 后，从仓库根目录运行 `python cookbook/client/twinkle/seq_cls.py`，即可在 4B 上创建并更新 embedding、reranker、seq_cls 三个 adapter。每个 adapter 占一个槽位。
 
 ## Spectrum GPU 成组验收
@@ -48,9 +52,11 @@ bash cookbook/client/server/megatron/deployment/build-and-push-gpu-image.sh
 
 构建机只用 CPU。脚本从当前 Git 提交构建，打印依赖版本，检查 vLLM 能为正式 Qwen4 配置找到已注册的模型实现并加载分词器，再用微型 Qwen4 验证一次参数更新。两项都通过后才推送 `-candidate` 标签。
 
+构建预检还会检查 Server 配置和 OpenTelemetry 日志 handler。用候选镜像的 digest 在三机上跑实际业务后，再记录它对应的完整源码 SHA、Runtime 版本、YAML 摘要和模型快照版本。
+
 Qwen4 sampler 按 [ms-swift #10680](https://github.com/modelscope/ms-swift/pull/10680) 的方式，在部署 YAML 中通过 `hf_overrides` 让 vLLM 0.33.0 选择已注册的 `Qwen4ExpForConditionalGeneration`。采样预检和服务使用同一份配置。
 
-使用同一 Git 提交，在有两张空闲 H20 的测试机运行 `bash cookbook/client/server/megatron/deployment/build-and-push-gpu-image.sh --verify`。微型模型保留 Qwen4 的线性注意力、稀疏注意力、MoE 和 N-gram embedding。脚本在同两张卡上依次训练并保存 LoRA、用 vLLM 加载基础模型和训练出的 LoRA 采样、用 Megatron 复算生成 token 的 logprob。逐 token 绝对误差阈值为 0.15，同一段 LoRA 输出与训练后权重的误差还须小于与基础模型的误差。全部通过才会推正式标签。此模式验证算子和客户端链路。要验真实权重和生产四卡布局，用 `--verify-full`。默认分别使用 0、1 或 0 到 3 号卡，可通过 `QWEN4_GPU_DEVICES` 指定。通过 `MODELSCOPE_CACHE` 复用下载。部署时用 `TWINKLE_QWEN4_MODEL_PATH` 让训练和采样读取同一份已验收快照。
+使用同一 Git 提交，在有两张空闲 H20 的测试机运行 `bash cookbook/client/server/megatron/deployment/build-and-push-gpu-image.sh --verify`。微型模型保留 Qwen4 的线性注意力、稀疏注意力、MoE 和 N-gram embedding。脚本在同两张卡上依次训练并保存 LoRA、用 vLLM 加载基础模型和训练出的 LoRA 采样、用 Megatron 复算生成 token 的 logprob。逐 token 绝对误差阈值为 0.15，同一段 LoRA 输出与训练后权重的误差还须小于与基础模型的误差。全部通过才会推正式标签。此模式验证算子和客户端链路。要验真实权重和生产四卡布局，用 `--verify-full`。默认分别使用 0、1 或 0 到 3 号卡，可通过 `QWEN4_GPU_DEVICES` 指定。构建验收通过 `MODELSCOPE_CACHE` 复用下载，正式部署从前文的 NAS 模型目录读取已验收快照。
 
 Qwen4 训练进程使用 Transformers 5.26、固定版本的 mcore-bridge 和 FLA 0.5.2。35B sampler 使用官方 vLLM 包及模型自带的分词器。两者读同一份 Qwen4 权重，验收覆盖纯文本 BF16 采样和 LoRA rollout。
 
@@ -60,6 +66,10 @@ Qwen4 训练进程使用 Transformers 5.26、固定版本的 mcore-bridge 和 FL
 2. 创建一个成组部署，基数选 3，组数填 1。扩展配置开启 `{"cache_volume":{"enabled":true,"scope":"application"}}`。[GPU 私有配置模板](gpu-group.runtime.env.example) 中的变量可以填到部署环境变量，也可以放在应用卷的 `runtime-config/twinkle-gpu.env`。Redis URL 和 Grafana 必须指向同一个 Redis 和 key prefix，Grafana 使用独立的快照只读账户。验双机时同时把基数和 `TWINKLE_EXPECTED_RAY_NODES` 改为 2。
 3. 先核对平台给的 Rank、Ray 的 24 张卡和三个节点的任务落点，再通过 Head 的 `/readyz` 检查业务路由。默认 [4B 验收配置](../server_config_h20_smoke.yaml) 把 Megatron 放 A，在 B 预热一个 vLLM 实例，C 参与 Ray 组网。使用 [3×8 正式模型配置](../server_config_h20_3x8.yaml) 时显式设置 `TWINKLE_SERVER_CONFIG`，单独验收各模型。
 4. 运行客户端训练并对账。训练活跃时查 Grafana 的 **Current trainings**，打开对应 trace 的 `task_queue.execute`，通过 **Allocated GPU utilization** 或 **Allocated GPU memory** 查实际分配的卡。在同一次训练中保存训练和采样 checkpoint，让 B 从共享卷读取采样权重。上传 ModelScope 时只使用获准的私有仓库。
+
+### Ray Serve 入口指标
+
+启用前从 Observability CPU 验证 Ray Head 内网的 `/api/prometheus/sd` 和它返回的各节点 `/metrics` 端口。填 `OBS_RAY_METRICS_DISCOVERY_URL` 后重启 Observability Runtime。用并发 HTTP 请求确认 Mimir 中的 `ray_serve_request_router_fulfillment_time_ms_bucket{handle_source="PROXY"}` 有数据，Grafana 的 **Serve ingress wait p95** 和 **Serve ingress waits over 1 s** 随流量变化。若 Head 地址变化，确认发现 URL 仍指向当前 Head。Ray 路由等待和 Twinkle 计算队列分开核对。
 
 ### 三机原地更新
 
@@ -92,3 +102,7 @@ python3 "$release_cli" --root "$release_root" switch "$candidate" --drained
 `switch` 等三个 Rank 报告旧进程已停，再下发本轮发布代次。Rank 0 检查来自同一 Head 启动轮次的三个 Ray 成员及 GPU 数后才启动 Server。脚本等三个 Rank 回报和 Head `/readyz`，随后需用真实 SDK 跑训练、checkpoint 保存与恢复、采样，并确认 Redis、Grafana。Worker 替换时读取当前发布代次，Head 替换时创建新的启动轮次，Worker 重新加入。
 
 用 `python3 "$release_cli" --root "$release_root" status` 查看进度。排空后的回退命令为 `python3 "$release_cli" --root "$release_root" rollback --drained`。停止阶段超时会保留停止状态，不发布候选。排查后重跑 `switch` 可继续，或用 `rollback` 恢复停止前的版本。启动阶段超时保持停收，核对 Rank 日志后回退。控制端中断时也可从清单状态继续。
+
+依赖更新也在现有部署上进行。排空后用 `stop --drained` 停稳三 Rank，再更新 Runtime。核对新实例已挂载同一个应用卷、读取同一个停止代次后执行 `switch`。回退依赖时恢复上一 Runtime 与对应的源码清单。GPU 池只容纳一组时，提交更新前核对更新策略能先释放旧组。
+
+验收组的旧版本持续启动失败时，确认排空后执行 `python3 "$release_cli" --root "$release_root" stop --drained`。三个 Rank 停止 Ray 和训练进程，平台保留原容器和 NAS。快照和 YAML 校验通过后，执行 `switch "$candidate" --drained` 恢复服务。

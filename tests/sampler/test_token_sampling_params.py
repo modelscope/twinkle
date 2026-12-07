@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 """Preserve sampled-token log-probs and text-dependent stop semantics."""
 import pytest
 

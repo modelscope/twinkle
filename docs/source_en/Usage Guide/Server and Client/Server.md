@@ -463,7 +463,7 @@ Set the per-token quota as a positive integer in GB (1 GB = 1,000,000,000 bytes)
 checkpoint_storage_limit_gb: 300
 ```
 
-The training backend writes directly to a temporary directory on shared storage. The server publishes the checkpoint once the write completes.
+The server publishes each checkpoint to shared storage once its files are complete.
 
 Training checkpoints and named sampler checkpoints share the quota. The server checks the net increase against the currently published checkpoints. Even when a save exceeds the quota, clients can read, resume from, upload, and delete existing checkpoints. Use the same quota configuration for all writers sharing a storage root.
 
@@ -471,11 +471,17 @@ Twinkle `ClientCheckpointManager.sync_weights()` and Tinker's unnamed sampler sa
 
 Training scripts control the save schedule. Save after a chosen number of optimizer updates and at the end of training. Choose the interval based on how much work can be replayed, the cost of each save, and how many versions to retain.
 
+### Local checkpoint scratch space
+
+When a Megatron LoRA replica and all its ranks share a node, a full training save stages on local disk before publication to shared storage. A restore of a managed checkpoint can copy it to local disk before applying it. Other adapters can keep training during the shared-storage copy.
+
+Set `TWINKLE_CHECKPOINT_SCRATCH_DIR` before launching the server to use a writable, node-local directory. The default is under the process temporary directory. Replicas on the same node should use the same path and user so they share the space reservation. Set `checkpoint_scratch_save_reserve_gb` to a conservative upper estimate for one local save, in decimal GB. The default is 4 GB. Restores reserve the checkpoint's file size. The service keeps 5% of the filesystem free, up to 10 GB. A request that exceeds the available scratch space returns a retryable task error. The next checkpoint admission reclaims scratch directories whose server and rank processes have all released them.
+
 ## Request timeouts and resource release
 
 `queue_timeout` limits how long a request can wait for admission. `execution_timeout` applies after execution starts and defaults to 1800 seconds. A value of `0` uses 3600 seconds. A Ray call can declare its own deadline for waiting for results.
 
-Saving and restoring checkpoints use shared storage directly. Training requests on the same replica wait during checkpoint I/O. If a checkpoint call fails or reaches its execution deadline, the service holds the files until the ranks stop using them. A restore that times out after it starts fences the training replica. An execution deadline can therefore be reached before the operation has released its files or the server can reuse the replica.
+Tasks for the same training handle wait for its checkpoint operation. If a checkpoint call fails or reaches its execution deadline, the service holds the files until the ranks stop using them. A restore that times out after it starts fences the training replica. An execution deadline can therefore be reached before the operation has released its files or the server can reuse the replica.
 
 Future records carry an absolute deadline for state cleanup.
 
@@ -509,6 +515,7 @@ The training service can load the model when a request arrives and release the d
 | `min_replicas` | The number of training instances kept at startup. When set to `0`, the first training run has to wait for the model to load. |
 | `max_replicas` | The maximum number of training instances to start. |
 | `max_loras` | The maximum number of LoRA training runs each instance holds at the same time. LoRA mode only. |
+| `kernels` | Kernel ops to install, e.g. `[fla]` for FLA on Ascend. Transformers backend only; ops the current device lacks are skipped. |
 | `idle_timeout_s` | How long a training run stays idle before its handle is released automatically, in seconds. Heartbeats and result polling do not extend this time, and training runs that are queued or executing are not interrupted by it. |
 | `adapter_config.adapter_timeout` | How long the client can go without sending a session heartbeat before the training handle is released, in seconds, default `1800`. The SDK sends heartbeats automatically; set it to `null` to disable this check, but the handle still becomes invalid after the session is deleted. |
 | `adapter_config.adapter_max_lifetime` | The maximum time a training handle is kept from its creation, in seconds, default `36000` (10 hours). Set it to `null` to remove this limit. |

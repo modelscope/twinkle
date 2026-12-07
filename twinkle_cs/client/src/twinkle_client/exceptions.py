@@ -1,18 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Twinkle_Client exceptions for the request lifecycle.
-
-Two axes, kept deliberately distinct:
-
-- Transport / HTTP failures (:class:`TwinkleHTTPError`) inherit ``requests.HTTPError``
-  so existing ``except requests.HTTPError`` clauses keep working. They carry the
-  server's ``error_code`` / ``category`` when the response body had them.
-- Task-outcome and polling failures (:class:`TaskFailedError`,
-  :class:`TaskWaitTimeoutError`, :class:`TaskRecordLostError`) do NOT inherit
-  ``requests.HTTPError``: a task that reaches a ``failed`` terminal state is
-  delivered over HTTP 200, so it is not an HTTP-level error.
-- Request-construction failures (:class:`TwinkleClientValidationError`) happen before
-  any HTTP call is made.
-"""
 from __future__ import annotations
 
 import requests
@@ -35,12 +21,10 @@ class TwinkleClientValidationError(ValueError):
 
 
 class TwinkleHTTPError(requests.HTTPError):
-    """An HTTP 4xx/5xx (other than 410) from a twinkle endpoint.
+    """An HTTP 4xx/5xx (other than 410) from a twinkle endpoint; a ``requests.HTTPError`` subclass.
 
-    Inherits ``requests.HTTPError`` so callers already catching that keep working.
-    ``status_code`` is the HTTP status; ``error_code`` / ``category`` come from the
-    server's structured error body when present. ``category`` always uses the
-    lowercase :class:`ErrorCategory` wire value.
+    ``error_code`` / ``category`` come from the server's structured error body when
+    present; ``category`` uses the lowercase :class:`ErrorCategory` wire value.
     """
 
     def __init__(
@@ -66,10 +50,7 @@ class TwinkleHTTPError(requests.HTTPError):
 class TaskFailedError(Exception):
     """A task reached the ``failed`` terminal state (delivered over HTTP 200).
 
-    The twinkle counterpart of tinker's ``RequestFailedError``
-    (``tinker/_exceptions.py``; carries ``message`` / ``request_id`` / ``category``).
-    Deliberately NOT a ``requests.HTTPError`` subclass: the HTTP call succeeded, it
-    is the *task* that failed, so this is not an HTTP-level error.
+    Deliberately NOT a ``requests.HTTPError``: the HTTP call succeeded; the task failed.
     """
 
     def __init__(
@@ -92,12 +73,8 @@ class TaskFailedError(Exception):
 
 
 class TaskCancelledError(Exception):
-    """A task reached the ``cancelled`` terminal state (delivered over HTTP 200).
-
-    Distinct from :class:`TaskFailedError`: the task did not fail, it was cancelled
-    before it started running (client cancel). Not a ``requests.HTTPError`` -- the
-    HTTP call succeeded; the task was simply dropped.
-    """
+    """A task was cancelled before it started running (delivered over HTTP 200);
+    not a ``requests.HTTPError``."""
 
     def __init__(
         self,
@@ -113,12 +90,8 @@ class TaskCancelledError(Exception):
 
 
 class TaskWaitTimeoutError(Exception):
-    """The Client_Future_Layer stopped polling after ``total_timeout`` seconds.
-
-    "I am not waiting any longer" -- distinct from :class:`TaskRecordLostError`,
-    which indicates a state-layer problem. The task itself is guaranteed to reach a
-    terminal state by the server; this only means the client gave up.
-    """
+    """The client stopped polling after ``total_timeout`` seconds; the server still
+    guarantees the task reaches a terminal state."""
 
     def __init__(self, *, request_id: str, waited: float) -> None:
         super().__init__(f'Timed out after {waited:.1f}s waiting for task {request_id}')
@@ -127,12 +100,8 @@ class TaskWaitTimeoutError(Exception):
 
 
 class TaskRecordLostError(Exception):
-    """Retrieve_Endpoint returned 404 for a whole run of consecutive attempts.
-
-    Distinct from :class:`TaskWaitTimeoutError`: a 404 run points at the state layer
-    (Redis blip, actor restart) rather than a slow task, so the operator response
-    differs.
-    """
+    """Retrieve returned 404 for a whole run of consecutive attempts: a state-layer
+    problem (Redis blip, actor restart), not a slow task."""
 
     def __init__(self, *, request_id: str) -> None:
         super().__init__(f'Task record for {request_id} was not found after repeated retries')

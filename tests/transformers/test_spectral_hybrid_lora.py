@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 import json
 from contextlib import contextmanager
 
@@ -1121,7 +1123,7 @@ def test_hybrid_save_writes_deployable_model_and_lossless_training_state(tmp_pat
             return False
 
         @staticmethod
-        def save_optimizer_checkpoint(_model, optimizer, output_path, *, param_name_mapping=None):
+        def save_optimizer_checkpoint(_model, optimizer, output_path, *, param_name_mapping=None, param_state_transform=None):
             from twinkle.model.state_dict_utils import remap_optimizer_state_names
             state = optimizer.state_dict()
             remap_optimizer_state_names(state, param_name_mapping or {})
@@ -1135,7 +1137,7 @@ def test_hybrid_save_writes_deployable_model_and_lossless_training_state(tmp_pat
             return os.path.exists(os.path.join(output_dir, 'optimizer.pt'))
 
         @staticmethod
-        def load_optimizer_checkpoint(_model, optimizer, input_path, *, param_name_mapping=None):
+        def load_optimizer_checkpoint(_model, optimizer, input_path, *, param_name_mapping=None, param_state_transform=None):
             from twinkle.model.state_dict_utils import remap_optimizer_state_names
             state = torch.load(input_path, map_location='cpu', weights_only=False)
             remap_optimizer_state_names(state, param_name_mapping or {})
@@ -1255,7 +1257,7 @@ def test_hybrid_optimizer_resume_matches_uninterrupted_training(tmp_path):
             return False
 
         @staticmethod
-        def save_optimizer_checkpoint(_model, optimizer, output_path, *, param_name_mapping=None):
+        def save_optimizer_checkpoint(_model, optimizer, output_path, *, param_name_mapping=None, param_state_transform=None):
             from twinkle.model.state_dict_utils import remap_optimizer_state_names
             state = optimizer.state_dict()
             remap_optimizer_state_names(state, param_name_mapping or {})
@@ -1269,7 +1271,7 @@ def test_hybrid_optimizer_resume_matches_uninterrupted_training(tmp_path):
             return os.path.exists(os.path.join(output_dir, 'optimizer.pt'))
 
         @staticmethod
-        def load_optimizer_checkpoint(_model, optimizer, input_path, *, param_name_mapping=None):
+        def load_optimizer_checkpoint(_model, optimizer, input_path, *, param_name_mapping=None, param_state_transform=None):
             from twinkle.model.state_dict_utils import remap_optimizer_state_names
             state = torch.load(input_path, map_location='cpu', weights_only=False)
             remap_optimizer_state_names(state, param_name_mapping or {})

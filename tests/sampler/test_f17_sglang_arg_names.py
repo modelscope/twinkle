@@ -1,11 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""F17 row 15-D-2 / R-2 / 15-F-4: sglang_engine_arg_names is public and fails loud.
-
-Kills: 15-D-2 -- the probe was private and swallowed EVERY exception, silently disabling the
-downstream default filters. Reverse: widen the except back to Exception and the non-ImportError
-propagation assertion goes red.
-Oracle: the installed sglang's ServerArgs field names (or None when sglang is absent).
-"""
+"""``sglang_engine_arg_names`` is public: it returns the installed ServerArgs field names
+(None when sglang is absent) and propagates non-ImportError failures."""
 import sys
 import types
 

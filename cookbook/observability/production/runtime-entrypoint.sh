@@ -29,5 +29,9 @@ start_service mimir -config.file="$work_dir/mimir.yaml"
 start_service loki -config.file="$work_dir/loki.yaml"
 start_service tempo -config.file="$work_dir/tempo.yaml"
 start_service /run.sh
-start_service otelcol-contrib --config="$work_dir/collector.yaml"
+collector_configs=(--config="$work_dir/collector.yaml")
+if [[ -f "$work_dir/collector-ray.yaml" ]]; then
+    collector_configs+=(--config="$work_dir/collector-ray.yaml")
+fi
+start_service otelcol-contrib "${collector_configs[@]}"
 wait_for_services

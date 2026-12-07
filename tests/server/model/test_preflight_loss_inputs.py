@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Both backend entry points share one full-batch preflight implementation."""
 from __future__ import annotations
 
 from types import SimpleNamespace

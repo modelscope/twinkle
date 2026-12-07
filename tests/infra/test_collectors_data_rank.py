@@ -1,32 +1,7 @@
-# Copyright (c) Alibaba, Inc. and its affiliates.
-"""defect78-s1 permanent gate: slice_dp collection must reassemble in DATA-RANK order.
+# Copyright (c) ModelScope Contributors. All rights reserved.
 
-PLAN (case | input | expected | failure it kills):
-1 fsdp2dp2 stride1 row identity | real from_sizes(fsdp2,dp2) mesh, outputs[w] tagged dr(w)
-  | dr order 0..3 | worker-order concat permutation (the exact old red: response-framed
-  logps misaligned vs trajectory order)
-2 fsdp2dp2 tensor_dict list channel | per-worker {'logps': [row tensors tagged dr]}
-  | stacked rows in dr order | same permutation through the tensor_dict list-merge path
-3 stride>1 membership (tp2 fsdp2dp2, 8 ranks / 4 actors) | 4 actor outputs tagged dr(actor)
-  | all 4 shards exactly once, dr order | old membership filter compared WORKER indices
-  against GLOBAL ranks -> wrong subset under stride>1 (dropped shards)
-4 pure dp4 identity | from_sizes(dp4) | identity order | over-reordering regression on the
-  always-green path
-5 fsdp4 dp1 identity | from_sizes(fsdp4) | identity order | same
-6 unequal shard row counts | lists of lengths 1,3,2,4 | exact per-shard rows once, dr order
-  | offset/padding misalignment class (ref_logps 388 vs 327)
-7 single output | one worker's list | passthrough unchanged | single-worker micro-batch frame
-  contract
-8 empty | [] | [] / {} | empty guard
-9 mixed tensor / variable-seq list channel (G46-4) | dr0 stacked [2,3], dr1 per-mb list [2],[4]
-  | 4 rows flattened in dr+mb order, seq padded | old tensor-only branch 'list has no ndim'
-  (megatron R2 RECORD variable-seq return across dp ranks)
-
-Oracle: expected data rank per worker computed independently from the mesh ARRAY coordinates
-(dr = dp_idx * fsdp_ws + fsdp_idx), never via _data_rank_order/get_data_rank_from_global_rank.
-Reverse-verify: restoring the old membership filter (worker order) turns cases 1/2/3/6 RED,
-cases 4/5/7/8 stay GREEN.
-"""
+"""slice_dp collection must reassemble in DATA-RANK order (dr = dp_idx * fsdp_ws + fsdp_idx),
+with the expected order computed from the mesh array, never via the product's own helpers."""
 import numpy as np
 import pytest
 import torch
@@ -121,12 +96,9 @@ def test_empty_outputs():
 
 
 def test_tensor_dict_mixed_tensor_and_variable_seq_list():
-    """G46-4 defect gate: a variable-seq channel (megatron R2 RECORD routing) is a STACKED tensor
-    on ranks whose local micro-batches share a shape and a per-micro-batch LIST on ranks that do
-    not (assemble_recorded_routing). tensor_dict must flatten both domains in data-rank order --
-    the old tensor-only branch raised AttributeError('list' object has no attribute 'ndim') the
-    moment one rank stacked and another listed (chain20 window 3, real MoE GRPO R2 run).
-    """
+    """A variable-seq channel is a STACKED tensor on ranks whose local micro-batches share a shape
+    and a per-micro-batch LIST on ranks that do not; tensor_dict must flatten both domains in
+    data-rank order."""
     mesh = DeviceMesh.from_sizes(dp_size=2)
     drs = _worker_data_ranks(mesh, 2)
     assert drs == [0, 1]

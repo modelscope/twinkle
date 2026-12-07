@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""CPU placement probes for the lazy-wrap / colocated-offload boundary."""
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -32,9 +31,8 @@ def strategy(monkeypatch):
     from twinkle.utils.framework import Torch
     monkeypatch.setattr(torch.cuda, 'is_available', lambda: False)
     monkeypatch.setattr(offload, 'release_caching_allocator', lambda: None)
-    # Torch._device_module() is lru_cached per process, so a prior test's CPU resolution
-    # would otherwise mask this test's torch.cuda.synchronize patch. Clear it on both sides
-    # so each test's own is_available patch decides the device module, independent of order.
+    # Torch._device_module() is lru_cached; clear it on both sides so each test's own
+    # is_available patch decides the device module, independent of order.
     Torch._device_module.cache_clear()
     yield NativeFSDPStrategy(enable_ep=False)
     Torch._device_module.cache_clear()

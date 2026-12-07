@@ -1,17 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""End-to-end tests for the shared input-handling seam in ``twinkle.sampler.base.Sampler``.
-
-Every sampler backend (transformers / vLLM / SGLang) inherits ``Sampler``'s input
-classification (a not-yet-encoded ``Trajectory`` vs an already-encoded ``InputFeature``),
-its trajectory encode/decode transformation, and the fail-loudly guards. That logic is
-pure and backend-independent, so it is exercised here on CPU with a minimal concrete
-``Sampler`` (its two abstract methods are never reached by the seam under test) and a
-template collaborator that mirrors ``Template.encode`` / ``Template.decode``.
-
-Consistent with ``test_sampler_over_existing_model.py``: these cases pin the seam -- how
-the base class turns a template's output into an ``InputFeature``, which keys it keeps,
-and where it refuses -- not generation itself.
-"""
+"""The shared backend-independent input-handling seam in twinkle.sampler.base.Sampler, on CPU."""
 
 import pytest
 import torch
@@ -129,9 +117,7 @@ class TestInputClassification:
         assert sampler._normalize_inputs(tuple(batch)) == batch
 
 
-# ---------------------------------------------------------------------------
 # encode_trajectory
-# ---------------------------------------------------------------------------
 
 
 class TestEncodeTrajectory:
@@ -177,9 +163,7 @@ class TestEncodeTrajectory:
         assert result["extra"] == "x"
 
 
-# ---------------------------------------------------------------------------
 # decode_response
-# ---------------------------------------------------------------------------
 
 
 class TestDecodeResponse:
@@ -196,9 +180,7 @@ class TestDecodeResponse:
         assert template.decode_calls == [[1, 2, 3]]
 
 
-# ---------------------------------------------------------------------------
 # default encode (pooling) refuses loudly
-# ---------------------------------------------------------------------------
 
 
 class TestDefaultEncode:

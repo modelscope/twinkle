@@ -1,4 +1,5 @@
-"""Actual text and image MoE forwards with the production SP input boundaries."""
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 import copy
 import json
 import os

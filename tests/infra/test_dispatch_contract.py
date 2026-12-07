@@ -1,9 +1,7 @@
-"""The two contracts ``remote_class`` / ``remote_function`` keep with Ray (19-D-1, 19-D-2).
+# Copyright (c) ModelScope Contributors. All rights reserved.
 
-Ray reads an actor method off the class it serialises: its signature from ``inspect.unwrap(method)``
-and its return count from that same object (``ray/actor.py``). Both tests pin the driver side of
-that contract on CPU, without a cluster.
-"""
+"""Ray reads an actor method's signature and return count off the class it serialises, via
+``inspect.unwrap(method)``; the driver side must present the same contract."""
 import functools
 import inspect
 

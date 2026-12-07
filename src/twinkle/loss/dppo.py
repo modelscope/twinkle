@@ -1,9 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""DPPO (Divergence-bounded Policy Optimization) losses — TV and KL variants.
+# Matches verl's ``@register_policy_loss("dppo_tv")`` and ``@register_policy_loss("dppo_kl")``.
 
-Matches verl's ``@register_policy_loss("dppo_tv")`` and ``@register_policy_loss("dppo_kl")``.
-Reference: https://arxiv.org/pdf/2602.04879
-"""
 from typing import TYPE_CHECKING, Dict, Optional
 
 from twinkle.data_format import LossOutput
@@ -16,19 +13,10 @@ if TYPE_CHECKING:
 class DPPOTVLoss(GRPOLoss):
     """DPPO with Total Variation divergence threshold.
 
-    Instead of clipping the importance ratio, DPPO-TV masks out tokens where the
-    probability difference ``|π_θ - π_old|`` exceeds a divergence threshold:
-        valid_positive = (prob - old_prob) <= clip_divergence_high
-        valid_negative = (prob - old_prob) >= -clip_divergence_low
-        valid_mask = where(advantage > 0, valid_positive, valid_negative)
-        L = -advantage * truncated_ratio * log_prob * valid_mask
-
-    verl reuses ``clip_ratio_high``/``clip_ratio_low`` as ``clip_divergence_high``/``_low``
-    (core_algos.py:1414-1416), so the threshold here is the inherited ``epsilon_high``/``epsilon``
-    -- there is deliberately no separate ``clip_divergence`` knob.
-
-    The ``truncated_ratio = clamp(ratio, max=clip_ratio_c).detach()`` provides
-    additional stability (Section 5.4 of the paper recommends a large threshold).
+    Masks out tokens whose probability difference ``|π_θ - π_old|`` exceeds the divergence
+    threshold instead of clipping the importance ratio. The threshold is the inherited
+    ``epsilon_high``/``epsilon`` (deliberately no separate ``clip_divergence`` knob); the
+    truncated ratio ``clamp(ratio, max=clip_ratio_c).detach()`` adds stability.
     """
 
     def __init__(self, clip_ratio_c: float = 20.0, **kwargs):
@@ -76,14 +64,9 @@ class DPPOTVLoss(GRPOLoss):
 class DPPOKLLoss(GRPOLoss):
     """DPPO with Binary KL divergence threshold.
 
-    Similar to DPPO-TV but uses binary KL divergence for the validity mask:
-        binary_kl = old_prob * (old_log_prob - log_prob)
-                  + (1 - old_prob) * log((1 - old_prob) / (1 - prob))
-        valid_positive = (binary_kl <= clip_divergence_high) | (prob <= old_prob)
-        valid_negative = (binary_kl <= clip_divergence_low) | (prob >= old_prob)
-
-    As in DPPO-TV, ``clip_divergence_high``/``_low`` are the inherited ``epsilon_high``/``epsilon``
-    (verl reuses ``clip_ratio_high``/``clip_ratio_low``; core_algos.py:1495-1497).
+    Like DPPO-TV, but the validity mask uses the binary KL divergence between the old and
+    current token probabilities. ``clip_divergence_high``/``_low`` are the inherited
+    ``epsilon_high``/``epsilon``.
     """
 
     def __init__(self, clip_ratio_c: float = 20.0, **kwargs):

@@ -20,6 +20,7 @@ RUN mkdir -p /opt/twinkle-observability/plugins && \
 
 COPY cookbook/client/server/twinkle-runtime-common.sh /opt/twinkle-observability/
 COPY cookbook/observability/production/collector.yaml \
+     cookbook/observability/production/collector-ray.yaml \
      cookbook/observability/production/mimir.yaml \
      cookbook/observability/production/loki.yaml \
      cookbook/observability/production/tempo.yaml \

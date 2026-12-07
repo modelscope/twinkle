@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""EnvTool: bridges one episode's Env session to ToolManager."""
 from typing import Any, Dict, List, Optional, Tuple
 
 from twinkle.data_format.message import Tool as ToolInfo
@@ -57,14 +56,8 @@ class EnvTool:
     def from_schemas(cls, env: Env, episode_id: str, schemas: List[ToolInfo]) -> List['EnvTool']:
         """Bind an externally-declared tool list to the episode's session on ``env``.
 
-        Used when an agent framework owns the tool names/schemas that go into
-        the prompt and the Env only supplies the implementation, so training
-        and serving advertise the same tools. Every returned tool shares the
-        session, which lets :meth:`ToolManager.call_many` collapse a whole turn
-        into one :meth:`Env.step_batch`.
-
-        Each name is forwarded to ``env.step`` verbatim, so the Env must accept
-        exactly these names.
+        All returned tools share the session so a whole turn collapses into one ``Env.step_batch``;
+        names are forwarded to ``env.step`` verbatim, so the Env must accept exactly these names.
         """
         tools = []
         for info in schemas or []:

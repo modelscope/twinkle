@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Exercise dev task entry points on real tiny decoder models without downloads."""
 import copy
 
 import pytest
@@ -74,7 +73,9 @@ def test_head_lora_tenants_and_cold_optimizer_resume(tmp_path, monkeypatch, task
 
     def add(model, name):
         model.add_adapter_to_model(name, LoraConfig(r=4, lora_alpha=8, target_modules=targets),
-                                   gradient_accumulation_steps=2)
+                                   gradient_accumulation_steps=2,
+                                   **({} if task == 'embedding' else
+                                      {'task': task, **({'num_labels': 3} if task == 'seq_cls' else {})}))
         model.set_processor('InputProcessor', padding_side='right', adapter_name=name)
         if task == 'embedding':
             model.set_loss('InfonceLoss', temperature=0.1, use_batch=True, adapter_name=name)
@@ -97,7 +98,8 @@ def test_head_lora_tenants_and_cold_optimizer_resume(tmp_path, monkeypatch, task
     model = build()
     add(model, 'a')
     add(model, 'b')
-    base = {k: p.detach().clone() for k, p in model.model.named_parameters() if 'lora_' not in k}
+    base = {k: p.detach().clone() for k, p in model.model.named_parameters()
+            if 'lora_' not in k and 'task_head_slot' not in k}
     initial, peer = read(model, 'a'), read(model, 'b')
     for _ in range(3):
         step(model, 'a')
@@ -121,8 +123,10 @@ def test_head_lora_tenants_and_cold_optimizer_resume(tmp_path, monkeypatch, task
     saved = model.save('trained', output_dir=str(tmp_path), adapter_name='a',
                        save_optimizer=True, consumed_train_samples=4 * len(batch))
     if task != 'embedding':
-        head = {k: v for k, v in load_file(saved + '/adapter_model.safetensors').items() if 'score.' in k}
-        assert head and any(torch.count_nonzero(v) for k, v in head.items() if 'lora_B' in k)
+        # The bound task-head slot is the trainable readout (a full-param SeqClsHead saved in
+        # task_head.safetensors); the model's native score head is bypassed, so its LoRA stays at init.
+        head = load_file(saved + '/task_head.safetensors')
+        assert head and any(torch.count_nonzero(v) for k, v in head.items() if 'classifier' in k)
     step(model, 'a')
     step(model, 'a')
     continued = read(model, 'a')

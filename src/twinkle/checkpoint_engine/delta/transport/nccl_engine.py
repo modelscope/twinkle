@@ -1,6 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""NCCL transport for the delta pipeline (the pipeline itself lives in :mod:`.pipeline`)."""
-
 from __future__ import annotations
 
 import json
@@ -27,9 +25,8 @@ logger = logging.getLogger(__name__)
 
 
 def _record_delta_flush_fp(side, seq, pos_u8, val_u8, rank):
-    # Env-gated transport fingerprint (no-op unless TWINKLE_WEIGHT_SYNC_FINGERPRINT). The delta wire
-    # carries flushes -- raw uint8 position/value blobs -- not per-param tensors, so send/recv pair by
-    # (name, flush occurrence): the k-th __values__ on each side is the k-th flush's weight bytes.
+    # Env-gated fingerprint (TWINKLE_WEIGHT_SYNC_FINGERPRINT): the delta wire carries raw blobs, so
+    # send/recv pair by (name, flush occurrence) -- the k-th __values__ is the k-th flush's bytes.
     from twinkle.checkpoint_engine.weight_keys import record_weight_fingerprint
     if pos_u8 is not None:
         record_weight_fingerprint('delta', side, seq, '__positions__', pos_u8, tag=f'rank{rank}')
@@ -39,11 +36,8 @@ def _record_delta_flush_fp(side, seq, pos_u8, val_u8, rank):
 class DeltaShardedCheckpointEngine(DeltaSyncMixin, NCCLCheckpointEngine):
     """Sparse delta weight sync over NCCL, diffed on each rank's local shard.
 
-    The transport-agnostic pipeline (``send_weights`` state machine, bucketing,
-    gather batching, flush assembly) comes from :class:`DeltaSyncMixin`; this class
-    is the NCCL transport: it reuses NCCLCheckpointEngine's group/zmq machinery,
-    implements the four transport hooks on top of its communicator and holds the
-    rollout-side ``receive_weights``.
+    The pipeline comes from :class:`DeltaSyncMixin`; this class implements the NCCL transport
+    hooks on NCCLCheckpointEngine's group/zmq machinery and the rollout-side ``receive_weights``.
     """
 
     wire_format = "delta_flush"

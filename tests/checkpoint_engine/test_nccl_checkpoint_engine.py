@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""NCCL checkpoint engines across real GPUs: full sync (reused and rebuilt groups) and delta sync."""
 from __future__ import annotations
 
 from types import SimpleNamespace
@@ -127,11 +126,10 @@ def test_rendezvous_master_aborts_when_a_peer_failed():
 
 
 def test_rendezvous_master_waits_until_every_receiver_holds_the_last_probe():
-    """Rank 0 keeps probing while a receiver has not consumed the probe sent before the collective.
+    """Rank 0 keeps probing until every receiver holds the probe sent before the collective.
 
-    Kills: a ready test that passes on the first collective whatever the receivers hold (the
-    receivers cannot know how many probes rank 0 sent, so the test must use the number carried by
-    the collective), which lets a slow joiner miss the first manifest.
+    The ready test must use the probe count carried by the collective: receivers cannot know how
+    many probes rank 0 sent.
     """
     socket = SimpleNamespace(sent=[], send_string=lambda *a, **k: None)
     socket.send = lambda msg: socket.sent.append(msg)
@@ -155,9 +153,8 @@ def test_rendezvous_master_times_out_when_a_receiver_never_subscribes():
 def test_rendezvous_receiver_with_an_empty_queue_is_not_ready():
     """A receiver that has consumed no probe yet is not counted as holding the latest one.
 
-    Kills: a ready test that treats ``consumed == -1`` as ``consumed >= probes_sent - 1`` on the
-    receivers, where ``probes_sent`` never grows (only rank 0 counts), i.e. that returns on the
-    first collective whatever the receiver's queue holds.
+    ``consumed == -1`` must never satisfy readiness on the receivers, where ``probes_sent`` never
+    grows (only rank 0 counts).
     """
     topics = []
     from twinkle.checkpoint_engine.nccl_checkpoint_engine import NCCLCheckpointEngine
@@ -187,8 +184,8 @@ def test_failed_init_destroys_the_half_built_group(monkeypatch):
 def test_rendezvous_receiver_drains_every_queued_probe():
     """A receiver holding several re-sent probes consumes all of them before it reports ready.
 
-    The rendezvous must return with an empty queue: the first manifest is read without any
-    stale-probe skip (the drain loops are gone), so a leftover probe would be unpickled as one.
+    The rendezvous must return with an empty queue: the first manifest is read directly, so a
+    leftover probe would be unpickled as one.
     """
     from twinkle.checkpoint_engine.nccl_checkpoint_engine import NCCLCheckpointEngine
 
@@ -200,10 +197,8 @@ def test_rendezvous_receiver_drains_every_queued_probe():
     topics, payloads = [engine.topic + '__wire_probe__'] * 2, list(wire.sent)
     engine.socket = SimpleNamespace(poll=lambda ms: bool(topics), recv_string=lambda: topics.pop(0),
                                     recv=lambda copy=True: payloads.pop(0))
-    # Rank 0 sent probes 0 and 1 and the peer receiver holds probe 1 too, so the one collective
-    # ends the rendezvous. state[1] carries rank 0's LAST sent round index, so the peers must
-    # contribute sent=1: readiness is sum_consumed == sent * receivers (2 == 1 * 2). Contributing
-    # sent=0 makes that equality unreachable and the rendezvous spins forever.
+    # state[1] carries rank 0's LAST sent round index; readiness is sum_consumed == sent * receivers,
+    # so the peers must contribute sent=1 here (2 == 1 * 2), else the rendezvous spins forever.
     engine._comm = _FakeComm(peers=[[1, 1, 0, 0]])
     engine._rendezvous_subscribers()
     assert not topics and not payloads and engine._comm.reduces == 1

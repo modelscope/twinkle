@@ -1,18 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""H02b T34/T35/T37/T38/T42: the speculative-drafter handoff in the quantized weight sync.
-
-vLLM keeps the drafter (MTP/EAGLE) as a separate module tree; walking its weights on the target
-raised KeyError and aborted every quantized MTP sync, and a drafter that is never fed keeps
-rolling out with stale weights. Covered here, all on fake module trees (the real FP8 x MTP engine
-arm is H06):
-
-* T34 ``_owning_module``: target KeyError / mapper-None retries on the drafter; no drafter ->
-  the KeyError propagates (refusing-to-guess contract intact);
-* T35 ``is_fp8_weight``: a draft-only FP8 weight is decided on the drafter's LinearBase;
-* T37 ``load_quanted_weights``: the drafter receives the SAME materialized quantized stream;
-* T38 the quant ``_load_weights`` override: load -> drafter handoff -> target repack order;
-* T42 ``feed_drafter`` / ``_load_drafter_weights``: load then repack; None drafter is a no-op.
-"""
+"""Speculative-drafter handoff in the quantized weight sync, exercised on fake module trees."""
 from __future__ import annotations
 
 from types import SimpleNamespace

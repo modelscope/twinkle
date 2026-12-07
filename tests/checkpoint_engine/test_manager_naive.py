@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""CPU-only tests for CheckpointEngineManager mode selection and direct sync."""
 
 import asyncio
 
@@ -36,9 +35,8 @@ class _Model:
         return {'r': 8, 'target_modules': ['q_proj']}
 
     def checkpoint_transfer_capabilities(self):
-        # Capability contract (58b2b979): a local object answers with the plain dict (direct-stream
-        # co-execution); a Ray actor handler answers with a pending handle (callable), whose non-dict
-        # shape is what tells the manager the role runs elsewhere. Mirror that via ``_actors``.
+        # Capability contract: a local object answers with a plain dict; a Ray actor handler answers
+        # with a callable pending handle, whose non-dict shape tells the manager the role runs elsewhere.
         cap = {'direct_stream': True, 'device_type': 'GPU'}
         return (lambda: cap) if getattr(self, '_actors', None) else cap
 
@@ -51,9 +49,8 @@ class _Sampler:
         self.loaded = []
         self.fail = fail
         self._checkpoint_engine = None
-        # One timeline for the gate and the transfer, so "weights are swapped while generation is held"
-        # is assertable as an ordering rather than implied by two separate lists happening to be
-        # non-empty. The manager's contract is pause -> transfer -> resume.
+        # One timeline for the gate and the transfer, so the manager's pause -> transfer -> resume
+        # contract is assertable as an ordering.
         self.gate = []
 
     def get_state_keys(self):
@@ -197,11 +194,8 @@ def test_local_weight_generator_failure_does_not_mark_base_sync_done():
 
 
 def test_abandon_channel_marks_dirty_and_resets_asynchronously():
-    # 7675d550: a failed sync must abandon the channel (members=None, base_sync_done=False) and
-    # dispatch the peer reset on a daemon thread WITHOUT waiting for it. A synchronous close would
-    # re-enter this actor through Ray and block on _sync_lock (or on a peer stuck in the failed
-    # collective), swallowing the original error. Kills a revert to synchronous teardown: the
-    # blocking close below would then run inside _abandon_channel and `assert not closed` fails.
+    # A failed sync must dispatch the peer reset on a daemon thread WITHOUT waiting: a synchronous
+    # close would re-enter this actor through Ray and block on _sync_lock, swallowing the original error.
     import threading
     import time
 
@@ -232,7 +226,6 @@ def test_abandon_channel_marks_dirty_and_resets_asynchronously():
 
 def test_abandon_channel_reset_error_does_not_propagate():
     # The reset runs best-effort: a peer that cannot serve it must not mask the original sync error.
-    # Kills a revert that lets the reset exception escape _abandon_channel synchronously.
     model = _Model([('q_proj.weight', 'base')])
     manager = CheckpointEngineManager(model, _Sampler(), platform='CPU')
     manager._members = ['replica']
@@ -248,13 +241,8 @@ def test_abandon_channel_reset_error_does_not_propagate():
 
 
 def test_close_checkpoint_channel_resets_both_sides_concurrently():
-    # defect116: NCCL comm teardown is a rendezvous -- dropping the model rank0 PG runs
-    # ProcessGroupNCCL::~ProcessGroupNCCL -> abort() -> waitForFutureOrTimeout, which blocks until
-    # the receiver peers abort too. The old sequential `model.reset(); receiver.reset()` deadlocked:
-    # model.reset waits for a receiver that is only reset after model.reset returns (D3 adaptive
-    # switch hung at step18, native stack confirmed). Model the rendezvous with a 2-party barrier
-    # each reset must reach: sequential code leaves model waiting alone -> BrokenBarrierError on
-    # timeout (RED); the concurrent _together dispatch passes both sides (GREEN).
+    # NCCL comm teardown is a rendezvous: each side's abort blocks until the peers abort too, so the
+    # resets must run concurrently (modeled by a 2-party barrier); sequential resets deadlock.
     import threading
 
     barrier = threading.Barrier(2, timeout=5)
@@ -278,9 +266,8 @@ def test_close_checkpoint_channel_resets_both_sides_concurrently():
 
 
 def test_mixed_deployment_shape_resolves_standalone(monkeypatch):
-    # 58b2b979 replaced the _actors "same deployment shape" rejection with capability-based auto
-    # resolution: a non-direct endpoint forces standalone (the local role joins the collective in
-    # process), so a mixed local/actor pair is no longer an initialization error.
+    # Capability-based auto resolution: a non-direct endpoint forces standalone (the local role joins
+    # the collective in process), so a mixed local/actor pair is not an initialization error.
     model = _Model([])
     sampler = _Sampler()
     sampler._actors = [object()]
@@ -313,9 +300,8 @@ def test_explicit_mode_validates_deployment_shape(mode, use_actors, match):
 
 @pytest.mark.parametrize('mode', ['colocate', 'standalone'])
 def test_explicit_colocate_standalone_trust_allocation(mode, monkeypatch):
-    # 58b2b979: colocate/standalone are explicit allocation choices. The capability contract no
-    # longer rejects them for local objects -- a local role participates in the collective in
-    # process -- so the manager trusts the requested mode instead of gating on _actors.
+    # colocate/standalone are explicit allocation choices: a local role joins the collective in
+    # process, so the manager trusts the requested mode instead of gating on _actors.
     model = _Model([])
     sampler = _Sampler()
     monkeypatch.setattr(CheckpointEngineManager, 'decide_backend_engine',
@@ -430,9 +416,8 @@ def test_auto_ray_actor_sync_keeps_standalone_checkpoint_engine_lifecycle(monkey
             return lambda: events.append(('sampler_init_waited', kwargs))
 
         def activate_checkpoint_engine(self, backend, channel, auth_key=None):
-            # The receiver half reports the replicas the channel was opened for. Not recorded in
-            # ``events``: this case is about the standalone prepare/init/receive/finalize lifecycle, and
-            # which engine the actors were configured with is what the colocate case asserts.
+            # The receiver half reports the channel's replicas; not recorded in ``events`` because
+            # this case asserts only the standalone prepare/init/receive/finalize lifecycle.
             return ['member']
 
         def receive_weights(self, **kwargs):
@@ -457,12 +442,8 @@ def test_auto_ray_actor_sync_keeps_standalone_checkpoint_engine_lifecycle(monkey
     assert manager.requested_mode == 'auto'
     assert manager.mode == 'standalone'
     assert manager.backend == 'nccl'
-    # The two rendezvous pairs run on their own threads through ``_together``, which submits both
-    # calls before waiting on either -- but nothing orders the two threads against each other, so one
-    # may submit and finish waiting before the other submits at all. What the product guarantees is
-    # which events exist, the order of the calls it makes serially, and that each half of a rendezvous
-    # is submitted before it is waited on. Asserting a total order over the concurrent pairs asserted
-    # one interleaving out of several legal ones, and failed whenever the pool scheduled the other.
+    # ``_together`` submits both calls before waiting on either, but the two threads are unordered;
+    # assert event presence, the serial call order, and submit-before-wait within each rendezvous half.
     names = [event if isinstance(event, str) else event[0] for event in events]
     assert sorted(names) == sorted([
         'model_prepare', 'sampler_prepare', 'build_topology',
@@ -492,10 +473,8 @@ def test_auto_ray_actor_sync_keeps_standalone_checkpoint_engine_lifecycle(monkey
 
 
 def test_naive_sync_ema_blends_live_reference_parameters():
-    # A6: _sync_ema_naive called self.blend_ema(...), but blend_ema is a staticmethod on
-    # CheckpointEngineMixin and the manager does not inherit that mixin -> AttributeError on
-    # every naive-mode EMA sync. The fix routes through CheckpointEngineMixin.blend_ema; pin
-    # the numeric contract too: ref = alpha*ref + (1-alpha)*policy, elementwise, in place.
+    # blend_ema is a staticmethod on CheckpointEngineMixin, which the manager does not inherit; the
+    # numeric contract is ref = alpha*ref + (1-alpha)*policy, elementwise, in place.
     import torch
 
     class _EmaModel(_Model):
@@ -508,9 +487,8 @@ def test_naive_sync_ema_blends_live_reference_parameters():
             return self._state
 
         def _get_local_ema_source_state(self):
-            # The manager reads the policy through this hook (manager.py::_sync_ema_naive).
-            # Mirror the mixin default (CheckpointEngineMixin._get_local_ema_source_state):
-            # a plain policy answers with its raw LOCAL state -- the live parameters.
+            # Mirror the mixin default: a plain policy answers this hook with its raw LOCAL state
+            # (the live parameters).
             return self._get_local_state_dict()
 
     class _EmaSampler(_Sampler):
@@ -550,17 +528,10 @@ def test_naive_sync_ema_blends_live_reference_parameters():
 
 
 def test_naive_sync_ema_reads_the_policy_in_the_reference_key_space():
-    """The in-process EMA reads the policy through ``_get_local_ema_source_state``.
+    """The in-process EMA must read the policy only through ``_get_local_ema_source_state``.
 
-    A PEFT policy's raw state is spelled ``base_model.model.*`` and carries adapter tensors; the bare
-    reference blends by canonical names, so reading the raw state KeyErrors on the first weight (the
-    naive path never supported an adapter policy). The policy-side hook is the ONE seam: it answers in
-    the reference's key space, the manager must not reach for the raw state beside it.
-
-    PLAN (case | input | expected | failure it kills):
-    peft_spelled | policy whose raw state (PEFT names, adapter tensors) is UNREADABLE on purpose, source
-    state = canonical names | every reference weight is blended from the SAME-NAMED source tensor |
-    the manager blending the raw state (KeyError / wrong pairing)
+    The hook answers in the reference's key space; a PEFT policy's raw state is spelled
+    ``base_model.model.*`` and must never be read for the blend.
     """
     import torch
 

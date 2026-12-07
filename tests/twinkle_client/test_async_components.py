@@ -1,12 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Client-side wire shape of the async / data-plane component calls.
-
-The recorded body is the *serialized request model*, not a hand-built dict: every
-twinkle-native client method now instantiates its endpoint's model and posts one
-``model_dump_json``. Asserting on the parsed JSON therefore checks the real wire shape,
-including the fact that a caller's undeclared arguments land in the model's passthrough
-region rather than at the top level.
-"""
 from __future__ import annotations
 
 import asyncio
@@ -33,7 +25,7 @@ class _Response:
 
 
 def _completed(result):
-    """Wrap a business result in a completed Task_Envelope (the new wire shape)."""
+    """Wrap a business result in a completed Task_Envelope."""
     return {'request_id': 'req-test', 'status': 'completed', 'result': result}
 
 
@@ -164,11 +156,8 @@ def test_model_add_adapter_serializes_dict_lora_config(monkeypatch) -> None:
 
 
 def test_undeclared_forward_arguments_are_routed_to_loss_kwargs(monkeypatch) -> None:
-    """A loss input is not a declared field, so it travels in the passthrough region.
-
-    The public signature is unchanged -- callers still pass ``advantages=...`` -- which is
-    what lets the body be strict without breaking existing scripts.
-    """
+    """A loss input is not a declared field, so it travels in the passthrough region while the
+    public signature (``advantages=...``) stays unchanged."""
     from twinkle_client.model import multi_lora_transformers as module
 
     calls: list = []
@@ -437,10 +426,8 @@ def test_sample_submission_retries_a_timeout_only_when_server_can_replay(monkeyp
     from twinkle_client.sampler import vllm_sampler as module
 
     posts = []
-    # 012aff34 complete-Trajectory contract: sample() validates one response per input and a
-    # complete new_input_feature per sequence, then restores media/user_data onto frozen wire
-    # copies. Use the real (frozen) response models so the retry/idempotency assertions compare
-    # genuine wire records by value.
+    # sample() validates one response per input and a complete new_input_feature per sequence;
+    # use the real frozen response models so assertions compare genuine wire records by value.
     from twinkle.protocol.types import SampledSequenceModel, SampleResponseModel
     reply = SampleResponseModel(sequences=[
         SampledSequenceModel(stop_reason='stop', tokens=[], new_input_feature={'input_ids': [1, 2]})])

@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Helpers for constructing protocol-layer ``ErrorPayload`` values."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -40,6 +39,7 @@ class FailureResponse:
             'batch_size_invalid': cls(error_code=422, category=ErrorCategory.User),
             'rate_limit_exceeded': cls(error_code=429, category=ErrorCategory.User),
             'resource_quota_exceeded': cls(error_code=429, category=ErrorCategory.User),
+            'checkpoint_scratch_unavailable': cls(error_code=503, category=ErrorCategory.Server),
             'cancelled': cls(error_code=499, category=ErrorCategory.User),
             'endpoint_unavailable': cls(error_code=501, category=ErrorCategory.Server),
             'state_contention': cls(error_code=503, category=ErrorCategory.Server),

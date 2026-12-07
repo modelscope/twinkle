@@ -1,15 +1,11 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""
-Unified model management application.
-
-Builds a single Ray Serve deployment (ModelManagement) that simultaneously handles
-both Tinker (/tinker/*) and Twinkle (/twinkle/*) model endpoints.
-"""
 from __future__ import annotations
 
 import asyncio
 import importlib
+import os
 
+import ray
 from fastapi import FastAPI, Request
 from typing import Any
 
@@ -33,18 +29,16 @@ logger = get_logger()
 
 __all__ = ['ModelManagement', 'build_model_app']
 
-# Ctor kwargs consumed by the MultiLora wrappers' signatures but unknown to the
-# plain model classes, where **kwargs flows into HF ``from_pretrained``. Dropped when the class
-# being constructed is not a MultiLora wrapper.
+# Ctor kwargs consumed only by the MultiLora wrappers; dropped for plain classes whose
+# **kwargs flows into HF ``from_pretrained``.
 _LORA_ONLY_CTOR_KWARGS = ('max_loras', 'max_r', 'max_length', 'target_modules', 'lora_config', 'max_num_labels')
 
 
 def _strip_lora_only_ctor_kwargs(cls: type, kw: dict[str, Any]) -> None:
     """Drop the wrapper-only ctor kwargs when ``cls`` is not a MultiLora wrapper.
 
-    The wrappers declare ``max_loras`` in their signature; a plain class does not, and its
-    ``**kwargs`` would carry the keys into HF ``from_pretrained`` (``unexpected keyword argument
-    'max_loras'``). Read the base class before the compat mixin is composed onto it.
+    A plain class would carry them into HF ``from_pretrained``; read the base class
+    before the compat mixin is composed onto it.
     """
     import inspect
 
@@ -57,18 +51,10 @@ def _strip_lora_only_ctor_kwargs(cls: type, kw: dict[str, Any]) -> None:
 def _validate_model_task(kw: dict[str, Any]) -> None:
     """Resolve the declared ``task_type`` once, before choosing a backend.
 
-    The readout family (seq_cls / reranker / value) is dual-path, like the model layer:
-    a checkpoint that persists its own classification head (``*ForSequenceClassification``
-    architectures) keeps the legacy path -- the head lives in the base and LoRA targets it
-    (``score`` in ``target_modules``). Any other checkpoint gets the ATTACHED standard head
-    instead: ``task=`` reaches the model constructor, which builds one head slot per LoRA
-    slot (see ``MultiLoraTaskHeadSlots``). Either way ``task_type`` never leaks into the
-    model's own construction kwargs.
-
-    ``task_type`` is optional: it only sets the DEFAULT head task for a tenant that names
-    none. The host itself pre-allocates the standard classification head for every slot and,
-    where the deployment's model loader names an attachable family head, that family head too
-    (see ``_resolve_decision_factory``), so one deployment serves tenants of different tasks.
+    Checkpoints with a persisted classification head (``*ForSequenceClassification``)
+    keep the legacy path where LoRA targets the head; others get an attached standard
+    head via ``task=``. ``task_type`` is optional, only sets the default head task, and
+    never leaks into the model's own construction kwargs.
     """
     task_type = kw.pop('task_type', None)
     if task_type is None:
@@ -121,11 +107,8 @@ def _validate_model_task(kw: dict[str, Any]) -> None:
 def _resolve_decision_factory(kw: dict[str, Any]) -> None:
     """Name the family head a multi-LoRA deployment pre-allocates, when the deployment did not.
 
-    A deployment whose model loader is a decision family gets that family's head on every slot
-    without having to declare ``task_type: decision``: the factory NAME is read off the loader
-    here, the same way an explicit ``task_type=decision`` does. Families whose head is not an
-    attachable module (they replace the forward instead) say so by raising NotImplementedError
-    from ``task_head_loader``; they keep their native model path and get no decision leaf.
+    Loaders whose head is not an attachable module raise NotImplementedError from
+    ``task_head_loader``; they keep their native model path and get no decision leaf.
     """
     if kw.get('task_head_loader') is not None:
         return
@@ -148,13 +131,11 @@ def _make_mock_model(kw: dict[str, Any]) -> Any:
 
 
 def _make_model_class(base: type) -> type:
-    """Compose a model class with twinkle's tinker/twinkle compat mixin.
+    """Compose a model class with twinkle's tinker/twinkle compat mixin at runtime.
 
-    This is the composition ``TwinkleCompatTransformersModel`` bakes in at import time, done at runtime
-    for a class that arrives as an import spec. The result is decorated with ``remote_class`` for the
-    same reason the built-in compat classes are: the outermost decorator layer is what names the class
-    the workers hold, so a subclass that only inherits the (already wrapped) base ``__init__`` would
-    spawn workers of the base class and lose every compat method.
+    Must be decorated with ``remote_class``: the outermost decorator names the class the
+    workers hold, otherwise a subclass would spawn workers of the wrapped base class and
+    lose every compat method.
 
     Args:
         base: The model class named by ``ModelArgs.model_cls``.
@@ -173,10 +154,8 @@ def _make_transformers_model(kw: dict[str, Any]) -> Any:
         kw['model_arch'] = {name: getattr(arch, name) for name in
                             ('language_model', 'vision_tower', 'aligner', 'lm_head')
                             if getattr(arch, name, None)}
-    # ``model_cls`` arrives as plain data and is resolved here, so the class object never reaches the
-    # constructor -- it would either be rejected by the remote-class layer in safe mode
-    # (``TWINKLE_TRUST_REMOTE_CODE=0``) or leak into every worker's constructor kwargs. The schema
-    # allows it for non-hybrid transformers deployments.
+    # ``model_cls`` arrives as plain data and is resolved here so the class object never reaches
+    # the constructor (rejected in safe mode, or leaked into every worker's ctor kwargs).
     model_cls_spec = kw.pop('model_cls', None)
     if train_mode == 'full':
         from .backends.transformers_model import TwinkleCompatFullTransformersModel
@@ -222,13 +201,8 @@ def _make_megatron_model(kw: dict[str, Any]) -> Any:
 
 
 def _require_trusted_imports(spec: str) -> None:
-    """Gate a ``module:attr`` import spec behind the trust-remote-code switch.
-
-    The specs are plain data crossing the Ray boundary, which is exactly what lets them slip past
-    the remote-class layer's ``check_unsafe`` (that check sees only the constructor kwargs, not the
-    import the replica performs later). Importing arbitrary code on request of a deployment config
-    must stay behind the same switch the rest of remote-code execution honors, or safe mode
-    (``TWINKLE_TRUST_REMOTE_CODE=0``) would promise more than it delivers.
+    """Gate a ``module:attr`` import spec behind the trust-remote-code switch: specs cross the
+    Ray boundary as plain data and slip past the remote-class layer's ``check_unsafe``.
     """
     if not trust_remote_code():
         raise ValueError(f'import spec {spec!r} requires TWINKLE_TRUST_REMOTE_CODE != 0')
@@ -237,10 +211,8 @@ def _require_trusted_imports(spec: str) -> None:
 def _resolve_model_loader(spec: str, model_id: str) -> Any:
     """Resolve a ``module:callable`` loader-factory spec and build the loader for ``model_id``.
 
-    The deployment config names the factory as plain data (it crosses the Ray boundary), so it is
-    imported generically here -- twinkle never imports a concrete model registry. swift points this at
-    its own ``swift.dev.model.loader:build_model_loader``, which owns family resolution and returns a
-    ``ModelLoaderProtocol`` object, or ``None`` to keep the generic AutoConfig/AutoModel path.
+    The factory returns a ``ModelLoaderProtocol`` object, or ``None`` to keep the generic
+    AutoConfig/AutoModel path.
     """
     _require_trusted_imports(spec)
     module_name, _, attr = spec.partition(':')
@@ -258,13 +230,7 @@ def _resolve_model_loader(spec: str, model_id: str) -> Any:
 
 
 def _resolve_model_cls(spec: str) -> type:
-    """Resolve a ``module:attr`` import spec into the model class it names.
-
-    The sibling of ``_resolve_model_loader``: the class arrives as plain data (it crosses the Ray
-    boundary), so it is imported generically here -- twinkle never imports a concrete model registry.
-    swift points this at its own class, e.g.
-    ``swift.dev.model.multi_lora_sentence_transformer_model:MultiLoraSentenceTransformerModel``.
-    """
+    """Resolve a ``module:attr`` import spec into the TrainableModel subclass it names."""
     _require_trusted_imports(spec)
     module_name, _, attr = spec.partition(':')
     if not attr:
@@ -287,23 +253,13 @@ MODEL_SELECTOR = BackendSelector(
 
 
 class ModelManagement(TrainingRuntime, TaskQueueMixin):
-    """Unified model management service.
+    """Unified model management service: base model plus multi-tenant LoRA adapters, Tinker
+    (/tinker/*, async/polling) and Twinkle (/twinkle/*, synchronous) endpoints, per-user rate
+    limiting via TaskQueueMixin.
 
-    Handles:
-    - Base model and multiple LoRA adapters (multi-user)
-    - Tinker training operations via /tinker/* endpoints (async/polling)
-    - Twinkle training operations via /twinkle/* endpoints (synchronous)
-    - Worker-local gradient state is keyed by the controller-issued training handle.
-    - Per-user rate limiting via TaskQueueMixin
-
-    ``__init__`` must stay synchronous: Ray Serve's FastAPI ingress wrapper calls the
-    user constructor synchronously (ASGIIngressWrapper in ray/serve/api.py) -- an async
-    ``__init__``'s coroutine is never awaited, so none of its body runs and the first
-    request dies on a missing attribute. The startup body needs awaits throughout
-    (runtime registration, model validation, worker readiness), so it lives in
-    :meth:`_complete_startup`, completed once from :meth:`check_health` -- the first
-    instance method Ray Serve awaits. Failing there still fails the deployment loudly,
-    matching the old async-init semantics.
+    ``__init__`` must stay synchronous: Ray Serve's ingress wrapper never awaits an async
+    constructor. The async startup body lives in :meth:`_complete_startup`, completed once
+    from :meth:`check_health`; a failure there fails the deployment loudly.
     """
 
     def __init__(self,
@@ -330,6 +286,7 @@ class ModelManagement(TrainingRuntime, TaskQueueMixin):
         self.device_group = DeviceGroup(**device_group)
         self.training_context = TrainingRuntimeContext.model_validate(kwargs.pop('training_context'))
         allocation_node = kwargs.pop('allocation_node', None)
+        allocation_node_id = kwargs.pop('allocation_node_id', None)
         allocation_devices = kwargs.pop('allocation_devices')
         await self.initialize_training_runtime(self.training_context, kwargs.pop('placement_group'), allocation_devices)
         self.device_mesh = init_twinkle_runtime(
@@ -341,15 +298,15 @@ class ModelManagement(TrainingRuntime, TaskQueueMixin):
         self.replica_id = self.training_context.instance_id
         self.max_loras = kwargs.get('max_loras', 5)
         self.base_model = model_id
-        # ``train_mode`` selects LoRA multi-tenant (default) or exclusive
-        # full-parameter training. Popped here so the underlying model
-        # constructor never receives it; re-injected into ctor_kwargs so the
-        # backend builder can pick the full vs LoRA wrapper class.
+        # ``train_mode`` selects LoRA multi-tenant (default) or full-parameter training; popped here
+        # so the model constructor never receives it, re-injected so the builder picks the wrapper.
         self.train_mode = kwargs.pop('train_mode', 'lora')
+        self.node_local_checkpoints = (
+            os.name == 'posix' and self.backend == 'megatron' and self.train_mode == 'lora'
+            and allocation_node_id is not None and allocation_node_id == ray.get_runtime_context().get_node_id())
         self._startup_template = kwargs.pop('template', None)
-        # ``model_loader`` arrives as an import spec (plain data across the Ray boundary); resolve it to
-        # the loader object here, in the replica, right before construction. ``None`` (unset, or no
-        # family matched) leaves the generic AutoConfig/AutoModel path untouched.
+        # ``model_loader`` arrives as an import spec; resolve it here in the replica. ``None``
+        # keeps the generic AutoConfig/AutoModel path untouched.
         model_loader_spec = kwargs.pop('model_loader', None)
 
         ctor_kwargs: dict[str, Any] = {
@@ -381,6 +338,7 @@ class ModelManagement(TrainingRuntime, TaskQueueMixin):
             deployment_name='Model',
             enable_admission_gate=True,
             on_backend_timeout=self._probe_after_timeout,
+            on_distributed_failure=self.mark_unhealthy,
             collect_width=len(actors) if actors else 1,
             telemetry_base_model=self._telemetry_base_model,
             compute_node=allocation_node,
@@ -392,12 +350,7 @@ class ModelManagement(TrainingRuntime, TaskQueueMixin):
 
     @property
     def data_world_size(self) -> int:
-        """Effective data-parallel world size.
-
-        Returns the real ``device_mesh.data_world_size`` for distributed
-        backends; falls back to 1 on the ``mock`` backend where
-        ``device_mesh`` is None.
-        """
+        """Effective data-parallel world size; 1 on the ``mock`` backend where ``device_mesh`` is None."""
         return self.device_mesh.data_world_size if self.device_mesh is not None else 1
 
     async def _register_replica_on_startup(self) -> None:
@@ -408,9 +361,8 @@ class ModelManagement(TrainingRuntime, TaskQueueMixin):
             self._replica_registered = True
 
     async def check_health(self) -> None:
-        # First awaited instance method after the synchronous constructor: complete the
-        # startup body once. A failure here fails the deployment loudly, exactly like
-        # the old async-init semantics.
+        # First awaited instance method after the sync constructor: complete the startup body
+        # once; a failure here fails the deployment loudly.
         if not self._startup_async_done:
             self._startup_async_done = True
             await self._complete_startup()
@@ -441,17 +393,15 @@ class ModelManagement(TrainingRuntime, TaskQueueMixin):
 
     async def check_model_health(self) -> dict:
         """Run one coalesced actor probe outside the event loop."""
+        if self._model_unhealthy:
+            return {'healthy': False, 'detail': 'model runtime unavailable'}
         current = getattr(self, '_health_probe_task', None)
         if current is None or current.done():
             self._health_probe_task = asyncio.create_task(self._run_model_health_probe())
         return await asyncio.shield(self._health_probe_task)
 
-    def mark_unhealthy(self) -> None:
-        """Flag this training runtime unhealthy until the controller replaces it."""
-        self._model_unhealthy = True
-
     async def _probe_after_timeout(self) -> None:
-        self._model_unhealthy = True
+        self.mark_unhealthy()
 
     @property
     def is_full_mode(self) -> bool:
@@ -501,9 +451,8 @@ def build_model_app(model_id: str,
     # this builder at startup, so the error surfaces before deployment).
     backend = MODEL_SELECTOR.validate(backend)
 
-    # Build the FastAPI app + middleware stack + routes via the shared scaffold,
-    # then bind the Ray Serve deployment. The Model passes its ``shutdown()``
-    # teardown via ``on_shutdown``; the training controller owns handle routing.
+    # Build the app via the shared scaffold, then bind the deployment; the Model passes its
+    # ``shutdown()`` teardown via ``on_shutdown``.
     def register_routes(app: FastAPI, get_self: Any) -> None:
         _register_model_tinker_routes(app, get_self)
         _register_model_twinkle_routes(app, get_self)

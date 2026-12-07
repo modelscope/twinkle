@@ -1,4 +1,5 @@
-# quantizer decision-surface tests (plan T5-01..T5-07, T5-11).
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 import pytest
 import torch
 
@@ -11,7 +12,7 @@ class _Dummy(Quantizer):
 
 
 class TestQuantizerBase:
-    """T5-01/T5-02: unknown-kwarg warning and the abstract quantize guard."""
+    """Unknown-kwarg warning and the abstract quantize guard."""
 
     def test_unknown_kwargs_warn_with_class_name(self, caplog):
         import logging
@@ -26,7 +27,7 @@ class TestQuantizerBase:
 
 
 class TestQuantizerRegistry:
-    """T5-11: every registered class carries a distinct quant_method key."""
+    """Every registered class carries a distinct quant_method key."""
 
     def test_mapping_covers_all_families(self):
         expected = {'awq', 'gptq', 'gptq_v2', 'bnb', 'fp8', 'hqq', 'quanto', 'eetq'}
@@ -44,7 +45,7 @@ class TestQuantizerRegistry:
 
 
 class TestAwqQuantizer:
-    """T5-05 (awq half): quant_bits value-domain guard (constructor-time)."""
+    """quant_bits value-domain guard (constructor-time)."""
 
     @pytest.fixture(autouse=True)
     def _autoawq(self):
@@ -60,7 +61,7 @@ class TestAwqQuantizer:
 
 
 class TestFp8Quantizer:
-    """T5-07/T5-08: quant_bits is not a knob; modules_to_not_convert passes through."""
+    """quant_bits is not a knob; modules_to_not_convert passes through."""
 
     def test_quant_bits_ignored(self):
         pytest.importorskip('transformers')
@@ -75,7 +76,7 @@ class TestFp8Quantizer:
 
 
 class TestBnbQuantizer:
-    """T5-04/T5-05/T5-06: 4/8bit branches, the value guard, and dtype string resolution."""
+    """4/8bit branches, the value guard, and dtype string resolution."""
 
     @pytest.fixture()
     def _bnb(self):

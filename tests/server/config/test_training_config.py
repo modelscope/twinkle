@@ -33,7 +33,6 @@ def model_application():
 @pytest.mark.asyncio
 @pytest.mark.parametrize('mode', ['lora', 'full'])
 async def test_custom_model_specs_survive_catalog_roundtrip_and_worker_construction(monkeypatch, mode):
-    from types import SimpleNamespace
     from unittest.mock import AsyncMock, Mock
     from twinkle_server.config.training import TrainingModelConfig
     from twinkle_server.model import app as model_app
@@ -52,9 +51,7 @@ async def test_custom_model_specs_survive_catalog_roundtrip_and_worker_construct
     monkeypatch.setattr(importlib.import_module('ray.util.placement_group'), 'get_placement_group',
                         lambda name: object())
     driver = RayInstanceDriver(catalog, None, 'custom-config-test', 'controller')
-    driver.runtime = SimpleNamespace(
-        pool=SimpleNamespace(name=lambda *args: 'owned-instance'),
-        deployment_options=lambda *args: {}, deploy=AsyncMock())
+    monkeypatch.setattr(driver.runtime, 'deploy', AsyncMock())
     await driver.deploy(InstanceRecord(instance_id='instance', controller_epoch='epoch',
                                       base_model=spec.name, mode=mode, startup_deadline=0), spec)
     assert captured.call_args.kwargs['model_cls'] == app['args']['model_cls']
@@ -106,6 +103,7 @@ def deployment_endpoints(monkeypatch):
     monkeypatch.setenv('TWINKLE_OTLP_ENDPOINT', 'http://127.0.0.1:4317')
     monkeypatch.setenv('TWINKLE_REDIS_KEY_PREFIX', 'twinkle:test:')
     monkeypatch.setenv('TWINKLE_GATEWAY_API_KEY', 'test-only-key')
+    monkeypatch.setenv('TWINKLE_MODEL_SNAPSHOT_ROOT', '/tmp/model-snapshots')
 
 
 def test_existing_yaml_uses_explicit_instance_limits_and_business_idle(deployment_endpoints):
@@ -165,6 +163,16 @@ def test_cross_field_constraints(mutation):
         model['config'].update(min_replicas=2, max_replicas=1)
     with pytest.raises(ValidationError):
         TrainingConfig(models=models)
+
+
+def test_kernels_are_a_transformers_only_model_field():
+    model = model_config()
+    model['config']['kernels'] = ['fla']
+    assert TrainingConfig(models=[model]).models[0].config.kernels == ['fla']
+    model['backend'] = 'megatron'
+    model['config']['device_mesh'] = {'dp_size': 2}
+    with pytest.raises(ValidationError, match='kernels requires the transformers backend'):
+        TrainingConfig(models=[model])
 
 
 def test_full_only_is_explicit_and_lora_is_unavailable():

@@ -1,5 +1,4 @@
-# Copyright (c) Twinkle Contributors. All rights reserved.
-"""Skills loading framework - extensible providers for agent skill injection."""
+# Copyright (c) ModelScope Contributors. All rights reserved.
 
 from twinkle_client.skills.base import SkillProvider
 from twinkle_client.skills.local_provider import LocalSkillProvider

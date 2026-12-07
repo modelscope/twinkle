@@ -1,6 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Offline conversion of checkpoint directories and metadata to the managed layout."""
-
 import re
 from contextlib import ExitStack
 from pathlib import Path

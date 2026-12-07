@@ -1,16 +1,4 @@
-# Copyright (c) Twinkle Contributors. All rights reserved.
-"""Training monitor - LLM-driven periodic health check.
-
-Every poll cycle, the monitor gathers ALL available signals about the current
-training run (process status, output logs, metrics) and feeds them to the LLM.
-The LLM decides:
-- LGTM: everything normal, no action needed
-- WARNING: report an observation to the user (metrics anomaly, slow progress, etc.)
-- FIX: the script has a bug → LLM outputs a fixed script → monitor applies it and restarts
-
-This unified approach handles crashes, hangs, abnormal training, and metrics
-anomalies in a single loop without separate hard-coded detection logic.
-"""
+# Copyright (c) ModelScope Contributors. All rights reserved.
 
 from __future__ import annotations
 
@@ -85,12 +73,8 @@ what action (if any) to take.
 
 
 class TrainingMonitor:
-    """Unified LLM-driven training health monitor.
-
-    Every poll cycle, collects all available signals and asks the LLM
-    to analyze. The LLM may respond with LGTM, a warning, or a FIX
-    (complete fixed script). The monitor applies fixes automatically.
-    """
+    """LLM-driven training health monitor: each cycle collects signals and asks the LLM,
+    which returns LGTM, a warning, or a FIX script that is applied automatically."""
 
     _MAX_METRICS_FOR_LLM = 30
 
@@ -130,9 +114,7 @@ class TrainingMonitor:
     def stop(self) -> None:
         self._running = False
 
-    # ──────────────────────────────────────────────────────────────────────
-    # Core: gather signals → ask LLM → act on response
-    # ──────────────────────────────────────────────────────────────────────
+    # ── Core: gather signals → ask LLM → act on response ──
 
     async def _check(self) -> None:
         """Single monitoring cycle."""
@@ -326,9 +308,7 @@ class TrainingMonitor:
             logger.debug(f'Monitor LLM call failed: {e}')
             return None
 
-    # ──────────────────────────────────────────────────────────────────────
-    # Act on LLM response
-    # ──────────────────────────────────────────────────────────────────────
+    # ── Act on LLM response ──
 
     async def _act_on_response(self, run_id: str, response: str, snapshot: dict[str, Any]) -> None:
         """Parse LLM response and take appropriate action."""

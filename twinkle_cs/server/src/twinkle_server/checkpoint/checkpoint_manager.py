@@ -1,12 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Shared checkpoint storage workflows for both client protocols.
-
-Handlers bind backend arguments and construct Tinker or Twinkle responses.
-The checkpoint manager owns names, token-scoped paths, metadata and publication.
-
-Both checkpoint kinds stage files before publishing a version link and
-committing the run metadata. Unnamed sampler saves publish an ephemeral URI that points directly to its version.
-"""
 from __future__ import annotations
 
 import asyncio
@@ -17,22 +9,26 @@ import shutil
 import tempfile
 import time
 import uuid
-from collections.abc import Awaitable, Iterator
-from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, nullcontext
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import AsyncExitStack, ExitStack, asynccontextmanager, contextmanager, nullcontext
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Protocol
 
+from filelock import FileLock
+
 from twinkle import get_logger
 from twinkle.hub import HubOperation
-from twinkle.protocol.types import ResolvedLoadPath
 from twinkle.protocol.types.training import Checkpoint, CheckpointsListResponse, ParsedCheckpointTwinklePath
-from twinkle.utils.parallel import FileLock, acquire_lock, release_lock
+from twinkle.utils.parallel import acquire_lock, release_lock
 from twinkle.utils.storage import is_remote_url
 from twinkle_server.config.env_propagation import CHECKPOINT_STORAGE_LIMIT_ENV
 from twinkle_server.exceptions import RequestRejectedError, ResourceQuotaExceededError
+from twinkle_server.telemetry.tracing import traced_operation
 from .paths import (CHECKPOINT_INFO_FILENAME, SAVE_DIR_POINTER_KEY, TRAIN_RUN_INFO_FILENAME, ensure_inside,
                     validate_user_path)
+from .scratch import finish_scratch_write, reserve_checkpoint_scratch, save_reservation_bytes
 from .versions import CheckpointPin, reclaim_retired_versions, retire_version
 from .training_run_manager import TrainingRunManager
 
@@ -56,13 +52,22 @@ async def await_checkpoint_io(pending):
         raise
 
 
-async def _commit_in_thread(commit, *args):
-    pending = asyncio.get_running_loop().run_in_executor(None, commit, *args)
+async def run_checkpoint_io(operation, *args):
+    pending = asyncio.create_task(asyncio.to_thread(operation, *args))
     return await await_checkpoint_io(pending)
 
 
+@asynccontextmanager
+async def checkpoint_scratch(size: int):
+    resources = ExitStack()
+    try:
+        yield await run_checkpoint_io(resources.enter_context, reserve_checkpoint_scratch(size))
+    finally:
+        await run_checkpoint_io(resources.close)
+
+
 def _checkpoint_lock(directory: Path) -> FileLock:
-    return FileLock(str(directory / '.save.lock'))
+    return FileLock(str(directory / '.save.lock'), thread_local=False)
 
 
 def _persistent_size(record: dict[str, Any]) -> int:
@@ -77,12 +82,12 @@ def _persistent_size(record: dict[str, Any]) -> int:
 @asynccontextmanager
 async def _hold_checkpoint_lock(directory: Path):
     lock = _checkpoint_lock(directory)
-    while not acquire_lock(lock, blocking=False):
-        await asyncio.sleep(0.05)
     try:
+        while not await run_checkpoint_io(acquire_lock, lock, False):
+            await asyncio.sleep(0.05)
         yield
     finally:
-        release_lock(lock)
+        await run_checkpoint_io(release_lock, lock)
 
 
 @asynccontextmanager
@@ -96,14 +101,23 @@ async def _hold_checkpoint_read_lock(directory: Path):
             yield
         return
 
-    with (directory / '.save.lock').open('a+') as lock:
-        while True:
-            try:
-                fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
-                break
-            except BlockingIOError:
-                await asyncio.sleep(0.05)
+    resources = ExitStack()
+
+    def open_lock():
+        return resources.enter_context((directory / '.save.lock').open('a+'))
+
+    try:
+        with traced_operation('checkpoint.read_lock'):
+            lock = await run_checkpoint_io(open_lock)
+            while True:
+                try:
+                    await run_checkpoint_io(fcntl.flock, lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    await asyncio.sleep(0.05)
         yield
+    finally:
+        await run_checkpoint_io(resources.close)
 
 
 @asynccontextmanager
@@ -119,19 +133,30 @@ async def hold_checkpoint_for_read(checkpoint_dir: str | Path, *, physical_path:
         yield await asyncio.to_thread(source.resolve, strict=True)
 
 
+@dataclass(frozen=True)
+class _ResolvedLoadPath:
+    checkpoint_name: str
+    checkpoint_dir: str | None = None
+
+    @property
+    def managed_directory(self) -> str | None:
+        if self.checkpoint_dir is None:
+            return None
+        return str(Path(self.checkpoint_dir) / self.checkpoint_name)
+
+
 class _CheckpointWeightSaver(Protocol):
     """Backend callback writes weights into ``output_dir / name``."""
 
-    def __call__(self, *, name: str, output_dir: str) -> Awaitable[str | None]:
+    def __call__(self, *, name: str, output_dir: str, scratch: Path | None = None) -> Awaitable[str | None]:
         ...
 
 
 class _CheckpointFiles:
     """Filesystem publication and rollback for one save.
 
-    The public checkpoint path is a link to an immutable physical version.
-    Keep its previous target until the caller commits the run metadata. A
-    failure before that commit restores the old link.
+    The public path links to an immutable version; keep the previous target
+    until the caller commits run metadata (a failure before commit rolls back).
     Staging-directory lifetime and save serialization belong to the caller.
     """
 
@@ -185,41 +210,17 @@ class CheckpointManager:
     path_prefix = 'twinkle://'
 
     def __init__(self, token: str, training_run_manager: TrainingRunManager):
-        """
-        Initialize the manager with a user token.
-
-        Args:
-            token: User's authentication token for directory isolation
-            training_run_manager: Associated training run manager
-        """
+        """Bind the user token (directory isolation) and its training-run manager."""
         self.token = token
         self.training_run_manager = training_run_manager
 
     def get_ckpt_dir(self, model_id: str, checkpoint_id: str) -> Path:
-        """
-        Get checkpoint directory with token-based isolation.
-
-        Args:
-            model_id: The model identifier
-            checkpoint_id: The checkpoint identifier
-
-        Returns:
-            Path to checkpoint directory
-        """
+        """Token-isolated checkpoint directory for model_id/checkpoint_id."""
         model_dir = self.training_run_manager.get_model_dir(model_id)
         return ensure_inside(model_dir, model_dir / checkpoint_id)
 
     def get_save_dir(self, model_id: str, is_sampler: bool = False) -> str:
-        """
-        Get save directory with token-based isolation.
-
-        Args:
-            model_id: The model identifier
-            is_sampler: Whether this is for sampler weights
-
-        Returns:
-            String path to save directory
-        """
+        """Token-isolated save directory; ``is_sampler`` selects sampler_weights."""
         weights_type = 'sampler_weights' if is_sampler else 'weights'
         save_path = self.training_run_manager.get_model_dir(model_id) / weights_type
         return save_path.as_posix()
@@ -234,16 +235,7 @@ class CheckpointManager:
         return datetime.now().strftime('%Y%m%d_%H%M%S')
 
     def _read_ckpt_info(self, model_id: str, checkpoint_id: str) -> dict[str, Any] | None:
-        """
-        Read checkpoint metadata from disk.
-
-        Args:
-            model_id: The model identifier
-            checkpoint_id: The checkpoint identifier
-
-        Returns:
-            Dictionary with checkpoint metadata or None if not found
-        """
+        """Read checkpoint metadata from disk, or None if not found."""
         return self._read_checkpoint_record(self.get_ckpt_dir(model_id, checkpoint_id))
 
     @staticmethod
@@ -318,8 +310,31 @@ class CheckpointManager:
             user_metadata=run_info.get('user_metadata')).model_dump(mode='json')
 
     async def save_training(self, model_id: str, name: str | None,
-                            save_weights: _CheckpointWeightSaver) -> tuple[str, str | None]:
-        return await self._save_transaction(model_id, self.get_ckpt_name(name), save_weights, is_sampler=False)
+                            save_weights: _CheckpointWeightSaver, *,
+                            allow_peer_compute: Callable[[], None] | None = None) -> tuple[str, str | None]:
+        name = self.get_ckpt_name(name)
+        if allow_peer_compute is None:
+            return await self._save_transaction(model_id, name, save_weights, is_sampler=False)
+
+        # All ranks in a managed replica share this node's local storage. Only
+        # the immutable, complete snapshot crosses the NAS boundary.
+        allow_peer_compute()
+        async with checkpoint_scratch(save_reservation_bytes()) as scratch:
+            backend_path = await save_weights(name=name, output_dir=str(scratch), scratch=scratch)
+            await run_checkpoint_io(finish_scratch_write, scratch)
+            with traced_operation('checkpoint.publish'):
+                directory = await run_checkpoint_io(self._publish_training_snapshot, model_id, name, scratch / name)
+        uri = f'{self.path_prefix}{model_id}/weights/{name}'
+        return uri, directory if backend_path is not None else None
+
+    def _publish_training_snapshot(self, model_id: str, name: str, snapshot: Path) -> str:
+        save_dir = Path(self.get_save_dir(model_id))
+        save_dir.mkdir(parents=True, exist_ok=True)
+        with _checkpoint_lock(save_dir), tempfile.TemporaryDirectory(prefix='.pending-', dir=save_dir) as staging:
+            files = _CheckpointFiles(save_dir, Path(staging), name, uuid.uuid4().hex)
+            shutil.copytree(snapshot, files.staged_checkpoint)
+            self._commit_checkpoint(files, model_id, name, is_sampler=False, ephemeral=False)
+        return files.checkpoint_path.as_posix()
 
     async def save_sampler(self, model_id: str, name: str | None,
                            save_weights: _CheckpointWeightSaver) -> tuple[str, str]:
@@ -334,26 +349,36 @@ class CheckpointManager:
         version_id = uuid.uuid4().hex
         ephemeral = name is None
         name = name or f'live_{version_id}'
-        save_dir = Path(await asyncio.to_thread(self.get_save_dir, model_id, is_sampler=is_sampler))
-        save_dir.mkdir(parents=True, exist_ok=True)
+
+        def prepare_directory():
+            directory = Path(self.get_save_dir(model_id, is_sampler=is_sampler))
+            directory.mkdir(parents=True, exist_ok=True)
+            return directory
+
+        with traced_operation('checkpoint.prepare'):
+            save_dir = await asyncio.to_thread(prepare_directory)
         async with _hold_checkpoint_lock(save_dir):
-            staging = tempfile.TemporaryDirectory(prefix='.pending-', dir=save_dir, ignore_cleanup_errors=True)
+            resources = ExitStack()
+
+            def stage_checkpoint():
+                staging = resources.enter_context(
+                    tempfile.TemporaryDirectory(prefix='.pending-', dir=save_dir, ignore_cleanup_errors=True))
+                return _CheckpointFiles(save_dir, Path(staging), name, version_id)
+
             try:
-                files = _CheckpointFiles(
-                    save_dir=save_dir,
-                    staging_dir=Path(staging.name),
-                    name=name,
-                    version_id=version_id)
+                with traced_operation('checkpoint.stage'):
+                    files = await run_checkpoint_io(stage_checkpoint)
                 perf = os.environ.get('TWINKLE_PERF') == '1'
                 t0 = time.perf_counter() if perf else 0.0
-                backend_path = await save_weights(name=name, output_dir=staging.name)
+                backend_path = await save_weights(name=name, output_dir=str(files.staged_checkpoint.parent))
                 if perf:
                     logger.info('[server][perf] weight-save total %.3fs model=%s ckpt=%s sampler=%s',
                                 time.perf_counter() - t0, model_id, name, is_sampler)
 
-                await _commit_in_thread(self._commit_checkpoint, files, model_id, name, is_sampler, ephemeral)
+                with traced_operation('checkpoint.publish'):
+                    await run_checkpoint_io(self._commit_checkpoint, files, model_id, name, is_sampler, ephemeral)
             finally:
-                await _commit_in_thread(staging.cleanup)
+                await run_checkpoint_io(resources.close)
         directory = files.checkpoint_path.as_posix() if is_sampler or backend_path is not None else None
         weights_type = 'sampler_weights' if is_sampler else 'weights'
         return f'{self.path_prefix}{model_id}/{weights_type}/{name}', directory
@@ -409,16 +434,7 @@ class CheckpointManager:
                 logger.warning('Could not reclaim retired sampler checkpoint %s', pending.name, exc_info=True)
 
     def get(self, model_id: str, checkpoint_id: str) -> Checkpoint | None:
-        """
-        Get checkpoint metadata.
-
-        Args:
-            model_id: The model identifier
-            checkpoint_id: The checkpoint identifier
-
-        Returns:
-            Checkpoint object or None if not found
-        """
+        """Get checkpoint metadata, or None if not found."""
         data = self._read_ckpt_info(model_id, checkpoint_id)
         if not data:
             return None
@@ -498,15 +514,7 @@ class CheckpointManager:
         self.training_run_manager.set_last_checkpoint(model_id, latest, is_sampler=weight_dir.name == 'sampler_weights')
 
     def parse_path(self, path: str) -> ParsedCheckpointTwinklePath | None:
-        """
-        Parse a path into its components.
-
-        Args:
-            path: The path string (e.g., twinkle://model_id/weights/name)
-
-        Returns:
-            ParsedCheckpointPath or None if invalid format
-        """
+        """Parse ``twinkle://model_id/weights/name`` into components; None if invalid."""
         if not path.startswith(self.path_prefix):
             return None
         parts = path[len(self.path_prefix):].split('/')
@@ -525,29 +533,23 @@ class CheckpointManager:
 
     def get_weights_info(self, checkpoint_path: str) -> dict[str, Any] | None:
         """Read local or Hub checkpoint metadata; unavailable weights return None."""
+        if is_remote_url(checkpoint_path):
+            return None
+        if not checkpoint_path.startswith(self.path_prefix):
+            return self._get_weights_info_from_hub(checkpoint_path)
+        parsed = self.parse_path(checkpoint_path)
+        if parsed is None:
+            return None
         try:
-            resolved = self.resolve_load_path(checkpoint_path, validate_exists=False)
+            ckpt_data = self._read_ckpt_info(parsed.training_run_id, parsed.checkpoint_id)
         except ValueError:
             return None
-
-        if not resolved.is_twinkle_path:
-            return self._get_weights_info_from_hub(checkpoint_path)
-
-        ckpt_data = self._read_ckpt_info(resolved.training_run_id, resolved.checkpoint_id)
         if not ckpt_data or not ckpt_data.get('base_model'):
             return None
         return ckpt_data
 
     def _get_weights_info_from_hub(self, hub_model_id: str) -> dict[str, Any] | None:
-        """
-        Download and parse checkpoint_metadata.json from hub.
-
-        Args:
-            hub_model_id: The hub model ID (e.g., 'user/model-name')
-
-        Returns:
-            Checkpoint metadata, or None if unavailable.
-        """
+        """Download and parse checkpoint_metadata.json from the Hub; None if unavailable."""
         try:
             # Download only the checkpoint_metadata.json file from hub
             local_dir = HubOperation.download_model(
@@ -617,26 +619,15 @@ class CheckpointManager:
                 raise RequestRejectedError(f'Checkpoint directory does not exist for {adapter_uri}') from error
             yield str(resolved), True
 
-    def resolve_load_path(self, path: str, validate_exists: bool = True) -> ResolvedLoadPath:
-        """Resolve a service URI to the parent/name arguments expected by model.load.
-
-        External paths and Hub IDs pass through as the name, with no parent directory.
-        By default, require metadata in the caller's token-scoped run directory and
-        an existing parent. ``validate_exists=False`` skips those existence checks.
-        Malformed service URIs and unavailable checkpoints raise ValueError.
-        """
+    def resolve_load_path(self, path: str) -> _ResolvedLoadPath:
+        """Resolve a managed URI to its verified directory or pass an external model name through."""
         if not path.startswith(self.path_prefix):
             if is_remote_url(path):
                 raise ValueError(
                     f'object-store checkpoint paths are not supported server-side: {path}. '
                     'The server stores checkpoints on local disk and hands out twinkle:// URIs; '
                     'load from oss:// / s3:// in a local/ray run instead.')
-            return ResolvedLoadPath(
-                checkpoint_name=path,
-                checkpoint_dir=None,
-                is_twinkle_path=False,
-                training_run_id=None,
-                checkpoint_id=None)
+            return _ResolvedLoadPath(path)
 
         parsed = self.parse_path(path)
         if not parsed:
@@ -645,30 +636,27 @@ class CheckpointManager:
         training_run_id = parsed.training_run_id
         checkpoint_id = parsed.checkpoint_id
         checkpoint_name = checkpoint_id.split('/')[-1]
-        if validate_exists:
-            checkpoint = self.get(training_run_id, checkpoint_id)
-            if not checkpoint:
-                raise ValueError(f'Checkpoint not found or access denied: {path}')
+        if not self.get(training_run_id, checkpoint_id):
+            raise ValueError(f'Checkpoint not found or access denied: {path}')
 
         checkpoint_dir = self.get_ckpt_dir(training_run_id, checkpoint_id).parent
-        if validate_exists and not checkpoint_dir.exists():
+        if not checkpoint_dir.exists():
             raise ValueError(f'Checkpoint directory not found: {checkpoint_dir}')
 
-        return ResolvedLoadPath(
-            checkpoint_name=checkpoint_name,
-            checkpoint_dir=checkpoint_dir.as_posix(),
-            is_twinkle_path=True,
-            training_run_id=training_run_id,
-            checkpoint_id=checkpoint_id)
+        return _ResolvedLoadPath(checkpoint_name, checkpoint_dir.as_posix())
 
     def resolve_checkpoint_dir(self, path: str) -> str:
-        """Resolve a full directory for resume/upload; preserve external paths.
-
-        ``resolve_load_path`` supplies parent/name arguments to model.load.
-        Resume and upload instead consume the full checkpoint directory.
-        Sampler caching uses ``parse_adapter_uri`` to resolve version symlinks.
-        """
+        """Resolve a full checkpoint directory for resume/upload; external paths pass through."""
+        # A hub repo id never reaches this method: the resume route downloads it itself
+        # (twinkle_handlers) and the upload holder only passes managed or filesystem paths.
         return self.resolve_load_path(path).managed_directory or path
+
+    def record_hub_upload(self, training_run_id: str, hub_model_id: str, revision: str | None) -> None:
+        """Note a published checkpoint on its training run, so run listings say where it went."""
+        metadata = {'hub_model_id': HubOperation.remove_source_type(hub_model_id)}
+        if revision:
+            metadata['hub_revision'] = revision
+        self.training_run_manager.update_user_metadata(training_run_id, metadata)
 
     @contextmanager
     def hold_upload_dir(self, path: str):

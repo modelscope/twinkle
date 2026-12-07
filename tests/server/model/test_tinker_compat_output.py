@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 import pytest
 import torch
 from tinker import types
@@ -66,10 +68,8 @@ def test_tinker_build_output_handles_tensor_rows_from_transformers_backend():
 
 
 def test_tinker_build_output_trims_batch_padded_logps_to_datum_lengths():
-    # Regression (G19/C3-SV06): the public tinker forward pass must return one logprob
-    # per input token. The transformers backend pads a ragged batch to the max length
-    # ([B, T] tensor); the default build path must trim each row back to its datum length
-    # so logprobs stays aligned with target_tokens/weights (tinker SDK contract).
+    # The transformers backend pads ragged batches to max length; each row must be
+    # trimmed back to its datum length so logprobs aligns with target_tokens/weights.
     inputs = [_datum(17), _datum(17), _datum(16), _datum(15)]
     outputs = {'logps': torch.arange(4 * 17, dtype=torch.float32).view(4, 17)}
 

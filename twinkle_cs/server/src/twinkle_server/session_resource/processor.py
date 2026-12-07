@@ -1,10 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""
-Processor Lifecycle Manager Mixin for Twinkle Server.
-
-Adds a global per-token processor limit to session resources.
-Sessions are tracked via session ID; processors expire when their session expires.
-"""
 from __future__ import annotations
 
 from abc import abstractmethod
@@ -16,17 +10,10 @@ logger = get_logger()
 
 
 class ProcessorManagerMixin(SessionResourceMixin):
-    """Mixin for processor lifecycle management with session-based expiration.
+    """Processor lifecycle mixin with session-based expiration and a per-token limit.
 
-    Manages processor sessions with a global per-token processor limit.
-
-    Inheriting classes should:
-    1. Call _init_processor_manager() in __init__
-    2. Override _on_processor_expired() to handle cleanup
-
-    The inactivity timeout is stored on the base mixin as ``_resource_timeout``
-    (set via ``_init_processor_manager``); ``_per_token_processor_limit`` caps the
-    active processors per user token.
+    Subclasses call _init_processor_manager() in __init__ and override
+    _on_processor_expired() to handle cleanup.
     """
 
     # Set resource type for logging
@@ -40,10 +27,8 @@ class ProcessorManagerMixin(SessionResourceMixin):
         """Initialize the processor manager.
 
         Args:
-            processor_timeout: Timeout in seconds to determine if a session is alive.
-                Default is 1800.0 (30 minutes).
+            processor_timeout: Session inactivity timeout in seconds.
             per_token_processor_limit: Maximum active processors per user token.
-                Default is 20.
         """
         self._init_resource_manager(
             resource_timeout=processor_timeout,
@@ -66,9 +51,8 @@ class ProcessorManagerMixin(SessionResourceMixin):
                 lease_seconds=self._processor_quota_lease_seconds,
             )
         except Exception as exc:
-            # Keep the local processor during a transient backend outage. Once the
-            # backend recovers, a lost/expired reservation returns False and the
-            # countdown loop removes the unaccounted local resource.
+            # Keep the local processor during a transient backend outage; once recovered, a
+            # lost/expired reservation returns False and the countdown loop removes it.
             logger.warning('[ProcessorManager] Failed to renew quota lease for %s: %r', resource_id, exc)
             return True
         if not renewed:
@@ -76,12 +60,8 @@ class ProcessorManagerMixin(SessionResourceMixin):
         return renewed
 
     async def _on_resource_expired(self, resource_id: str) -> None:
-        """Base-class expiry hook; forwards to the domain hook ``_on_processor_expired``.
-
-        ``_on_processor_expired`` is the supported extension point: the
-        processor-domain name is kept deliberately so subclass authors override a
-        method named for processors rather than the generic base-class hook.
-        """
+        """Base-class expiry hook; forwards to the supported extension point
+        ``_on_processor_expired``."""
         await self._on_processor_expired(resource_id)
 
     @abstractmethod

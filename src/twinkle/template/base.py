@@ -42,11 +42,8 @@ ImageInput = Union[str, "Image.Image", "torch.Tensor"]
 VideoInput = Union[str, list["Image.Image"], "torch.Tensor"]
 AudioInput = Union[str, np.ndarray, "torch.Tensor"]
 
-# What an appended turn is to a trainer: the policy's own completion (scored, and
-# a log-prob exists for each of its tokens), someone else's completion offered
-# for imitation (scored, no log-prob -- usable by SFT but not by RL), or history
-# that no loss may touch. There is deliberately no fourth role: a log-prob is
-# only ever needed for a token that is also scored.
+# What an appended turn is to a trainer: the policy's own completion (scored, with log-probs),
+# a demonstration (scored, no log-prob -- SFT only), or context that no loss may touch.
 _APPEND_ROLES = ("completion", "demonstration", "context")
 
 
@@ -108,12 +105,8 @@ class Template:
     ):
         self.model_id = model_id or getattr(processor, 'name_or_path', None)
         self._processor_kwargs = dict(kwargs)
-        # Custom-code checkpoints (auto_map) without trust_remote_code send transformers into
-        # its interactive trust prompt, which installs signal.SIGALRM -- a ValueError on any
-        # non-main thread (e.g. the Ray actor worker thread running set_template). Follow the
-        # model loaders' trust convention, gated by twinkle's own policy
-        # (TWINKLE_TRUST_REMOTE_CODE); an explicit caller kwarg still wins. Applies to the
-        # AutoConfig built beside a given processor too, not only to the processor path.
+        # trust_remote_code follows twinkle's policy (TWINKLE_TRUST_REMOTE_CODE; explicit kwarg wins):
+        # the interactive trust prompt installs SIGALRM, a ValueError on non-main threads.
         kwargs.setdefault('trust_remote_code', trust_remote_code())
         if processor is None:
             if model_id is None:
@@ -167,12 +160,8 @@ class Template:
 
 
     def parse_tool_call(self, decoded: str) -> list[dict[str, Any]]:
-        """Parse tool calls from the assistant's decoded output.
-
-        Polls registered :class:`ToolCallParser` in order; first parser whose
-        ``detect`` matches takes ownership and produces the result. Other
-        parsers are not invoked on the same text — prevents nested re-extraction.
-        """
+        """Parse tool calls from the assistant's decoded output; the first registered parser whose
+        ``detect`` matches takes ownership (no nested re-extraction by other parsers)."""
         parser = ToolCallRegistry.detect_first(decoded or "")
         return parser.parse(decoded) if parser else []
 
@@ -182,24 +171,15 @@ class Template:
         return parser.clean(decoded) if parser else (decoded or "").rstrip()
 
     def tool_call_errors(self, decoded: str) -> list[str]:
-        """Why ``parse_tool_call`` returned fewer calls than the text asked for.
-
-        Same parser choice as ``parse_tool_call``, so the two describe one pass
-        over the reply. Empty when the reply carries no tool-call markup at all --
-        a reply that simply answered is not a failure.
-        """
+        """Why ``parse_tool_call`` returned fewer calls than the text asked for (same parser choice);
+        empty when the reply carries no tool-call markup at all."""
         parser = ToolCallRegistry.detect_first(decoded or "")
         return parser.parse_errors(decoded) if parser else []
 
     @property
     def tool_call_stop(self) -> str | None:
-        """The string a caller stops generation at to hold a reply to one tool call.
-
-        Cannot be answered by ``detect``, which needs the reply that does not
-        exist yet, so each template names its own format. None means the format
-        has no closing marker -- ReAct and a bare call list end where the reply
-        does -- and a caller then lets the reply run to its end.
-        """
+        """The string a caller stops generation at to hold a reply to one tool call; None means the
+        format has no closing marker and the reply runs to its end."""
         return None
 
     def _infer_media_types(self):
@@ -447,11 +427,8 @@ class Template:
                     if not isinstance(block, dict):
                         continue
                     btype = block.get("type")
-                    # OpenAI vision/audio parts nest the media reference one level down --
-                    # {"type": "image_url", "image_url": {"url": ...}} (likewise video_url/audio_url).
-                    # Unwrap them in place to twinkle's {"type": <media>, "url": ...} so the reference is
-                    # preprocessed into pixels exactly like the native format; left untouched the block
-                    # reaches the chat template as an unknown type and the media is silently dropped.
+                    # Unwrap OpenAI vision/audio parts ({"type": "image_url", "image_url": {"url": ...}})
+                    # to twinkle's {"type": <media>, "url": ...}, or the media is silently dropped.
                     if btype in ("image_url", "video_url", "audio_url"):
                         payload = block.pop(btype, None) or {}
                         block["url"] = payload.get("url") if isinstance(payload, dict) else payload
@@ -601,14 +578,8 @@ class Template:
 
     @staticmethod
     def decode_tool_calls(message: dict[str, Any]) -> dict[str, Any]:
-        """Return ``message`` with ``tool_calls`` in the shape a chat template renders.
-
-        OpenAI-shaped calls carry ``function.arguments`` as a JSON string, and an
-        Arrow round-trip can turn the whole list into one; templates index them as
-        objects. Arguments that will not parse become ``{}`` rather than reaching
-        Jinja as a string it would render verbatim. The message is returned
-        untouched when it carries no calls.
-        """
+        """Return ``message`` with ``tool_calls`` in the shape a chat template renders: JSON-string
+        arguments become objects (unparseable ones become ``{}``); messages without calls pass through."""
         tool_calls = message.get("tool_calls")
         if isinstance(tool_calls, str):
             tool_calls = json.loads(tool_calls) if tool_calls else []
@@ -629,15 +600,9 @@ class Template:
 
     @staticmethod
     def _collapse_system_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """Merge every system message into one leading message (blank-line-joined).
-
-        The OpenAI protocol allows several system messages, but most model chat
-        templates accept exactly one at the beginning -- Qwen3.5's even raises
-        "System message must be at the beginning" on a second one, which the
-        sampler surfaced as a silent empty stream. A lone non-leading system
-        message moves up for the same reason. Non-system messages keep their
-        relative order; content blocks (multimodal) concatenate as-is.
-        """
+        """Merge every system message into one leading message (blank-line-joined): most chat
+        templates accept exactly one system message at the beginning. Non-system messages keep
+        their relative order."""
         system_msgs = [m for m in messages if m.get("role") == "system"]
         if not system_msgs:
             return messages
@@ -655,9 +620,8 @@ class Template:
                     new = [b for b in c if isinstance(b, dict)]
                 else:
                     new = []
-                # Blank-line-join the system messages, mirroring the string path above:
-                # without the separator the folded instructions render as one run-on
-                # sentence and diverge from the swift encoder's "\n\n" join (17-F-1).
+                # Blank-line-join the system messages, mirroring the string path above and the
+                # swift encoder's "\n\n" join.
                 if blocks and new:
                     blocks.append({"type": "text", "text": "\n\n"})
                 blocks.extend(new)
@@ -720,9 +684,8 @@ class Template:
             kwargs.setdefault('preserve_thinking', self.preserve_thinking)
         messages = [dict(message) for message in trajectory["messages"]]
         messages = self._collapse_system_messages(messages)
-        # Arrow serialization may pad content blocks with null keys (e.g. 'image': None
-        # on text-only blocks). Jinja checks `'image' in item` on dict keys, so these
-        # phantom keys cause wrong token counts. Strip them here.
+        # Arrow serialization may pad content blocks with null keys; Jinja checks key presence,
+        # so strip the phantom keys to keep token counts right.
         for msg in messages:
             if not isinstance(msg.get("content"), list):
                 continue
@@ -738,12 +701,8 @@ class Template:
         # :mod:`twinkle.data_format.message`); pass them through verbatim.
         tools = list(trajectory.get("tools") or [])
 
-        # Every processor knob goes through ``processor_kwargs``: transformers < 5.23 REPLACES
-        # the processor's kwargs with whatever non-template kwargs reach ``apply_chat_template``
-        # at top level, so a top-level ``padding`` silently dropped the user's
-        # ``mm_processor_kwargs`` (image resolution etc.) on those versions and warned once per
-        # sample. ``tokenize``/``return_dict``/``return_tensors`` are chat-template variables
-        # with their own parameters and stay top level.
+        # Processor knobs go through ``processor_kwargs``: transformers < 5.23 REPLACES the processor's
+        # kwargs with top-level non-template kwargs. tokenize/return_dict/return_tensors stay top level.
         processor_kwargs = {**(trajectory.get('mm_processor_kwargs') or {}),
                             **(kwargs.pop('processor_kwargs', None) or {})}
         processor_kwargs.setdefault('padding', False)
@@ -762,13 +721,8 @@ class Template:
     def _encode_messages(self, trajectory: Trajectory, add_generation_prompt: bool = False,
                          *, with_labels: bool = True, **kwargs) -> InputFeature:
         """Encode a single trajectory's messages into InputFeature."""
-        # Normalize multiple system messages into one leading message BEFORE labeling:
-        # TokenizeByRound locates assistant boundaries by prefix-encode LENGTH -- if the
-        # full encode merges a trailing system into the head while the prefix slices do
-        # not contain it, every boundary shifts and labels silently mark system tokens
-        # trainable. Collapsing here (idempotent) keeps full and prefix encodes on the
-        # same message sequence. The render entries collapse again for direct inference
-        # callers -- idempotent.
+        # Collapse system messages BEFORE labeling: TokenizeByRound locates assistant boundaries by
+        # prefix-encode length, so full and prefix encodes must see the same message sequence.
         if self.use_chat_template:
             trajectory['messages'], kwargs = self._prepare_chat_template(trajectory, **kwargs)
         else:
@@ -808,11 +762,8 @@ class Template:
             assert len(trajectory["messages"]) == 1 and trajectory["messages"][0]["role"] == "user"
             text = trajectory["messages"][0]["content"]
             if isinstance(text, list):
-                # The multimodal pre-pipeline (_build_standard_messages) standardizes content
-                # into blocks and only collapses it back to str for non-multimodal templates,
-                # so a multimodal-family checkpoint reaches this branch with a block list.
-                # A raw tokenizer consumes text only: join the text blocks and fail loudly on
-                # media, which the non-chat path cannot encode.
+                # A multimodal-family checkpoint reaches this branch with a block list; a raw
+                # tokenizer consumes text only: join text blocks and fail loudly on media.
                 media_types = [block.get("type") for block in text if block.get("type") != "text"]
                 if media_types:
                     raise ValueError(f"use_chat_template=False cannot encode media content blocks: {media_types}. "
@@ -923,10 +874,8 @@ class Template:
                             renderer = self.replace(max_length=None)
                             row = renderer._invoke_pre_pipeline([row])[0]
                             return renderer._encode_messages(row, add_generation_prompt=False, **options)['input_ids']
-                        # Project onto the COLLAPSED messages: ``original_ids`` and every
-                        # ``render_prefix`` row are renders of the collapsed sequence, so spans
-                        # recovered against the raw message list would miss or mis-place a
-                        # system message that the collapse moved into the head (17-F-1).
+                        # Project onto the COLLAPSED messages: original_ids and render_prefix are
+                        # renders of the collapsed sequence, so spans must be recovered against it.
                         result['messages'] = project_sliced_messages(
                             rendered['messages'], original_ids, kept, render_prefix=render_prefix,
                             span_cache=span_cache,
@@ -1064,10 +1013,8 @@ class Template:
     ) -> Trajectory:
         """Grow ``prompt`` by one assistant turn of ``tokens``.
 
-        ``message`` is the already-decoded form of ``tokens``; pass it when the turn was not
-        produced by decoding (an external API answered with its own text), and the decoder is
-        skipped. Everything else -- the feature append, ``messages``/``tools`` bookkeeping and
-        ``engine_input_ids`` -- runs once, here, for both callers.
+        ``message`` is the already-decoded form of ``tokens`` (e.g. an external API's own text);
+        pass it to skip the decoder.
         """
         prefix = copy_trajectory(prompt)
         ids = engine_input_ids(prefix)

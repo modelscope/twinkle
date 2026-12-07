@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""HTTP integration with both installed SDKs and a CPU mock model."""
 import json
 import os
 import ray

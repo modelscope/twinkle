@@ -1,12 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""F17 rows 12-F-3 (WriteLease) and 12-F-4 (read-cache key includes the endpoint).
-
-Kills: 12-F-3 -- a seal used to hold a plain barrier a failed rank never reached, and an abort
-could delete the shared target. Reverse: restore the bare barrier / target deletion and the
-cross-rank raise or the target-survival assertion goes red.
-Kills: 12-F-4 -- the cache key used to hash only the bucket path, so two endpoints shared one
-cache. Reverse: drop the endpoint from the key and the two-endpoint divergence assertion goes red.
-"""
+"""WriteLease seal exchanges outcomes across ranks (any failure raises everywhere, the shared target
+survives); the remote read-cache key includes the endpoint, not just the bucket path."""
 import hashlib
 import json
 import os
@@ -23,11 +17,8 @@ from twinkle.utils.storage import LocalDiskStorage, S3Storage, Storage, WriteLea
 
 
 class _CopyStorage(Storage):
-    """Remote-storage stand-in whose 'upload' copies into a local target directory.
-
-    The transport is replaced (no object store in a CPU test); the lease semantics under test
-    (flush -> outcome exchange -> markers last -> cleanup) run unchanged.
-    """
+    """Remote-storage stand-in whose 'upload' copies into a local target directory; the lease
+    semantics under test (flush -> outcome exchange -> markers last -> cleanup) run unchanged."""
 
     remote = True
 

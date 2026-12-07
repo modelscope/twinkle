@@ -1,16 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Resource (CPU / Memory / GPU) observable gauges.
-
-Registers OTEL ``observable_gauge`` instruments for CPU utilization, memory
-usage (system + process), GPU utilization, and GPU memory. The data sources
-(``psutil`` for CPU/memory, ``pynvml`` for GPU) are **optional telemetry
-dependencies** — when either is missing, the corresponding gauges report no
-data and the collector does not raise.
-
-The collector is started by :func:`worker_init.ensure_telemetry_initialized`
-in each worker. One process per node and telemetry destination reports node
-metrics, while each worker reports its own RSS.
-"""
+"""Resource (CPU/Memory/GPU) observable gauges; psutil/pynvml are optional -- missing
+sources report no data and the collector never raises."""
 from __future__ import annotations
 import fcntl
 import os

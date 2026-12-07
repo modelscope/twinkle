@@ -1,9 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Backend-backed registry of replica capacity and liveness.
-
-Capacity and ``last_seen`` use separate keys so sampler liveness does not alter
-the model-capacity data shape.
-"""
 from __future__ import annotations
 
 import time

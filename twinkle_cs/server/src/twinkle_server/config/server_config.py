@@ -1,17 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Aggregate-root server configuration.
-
-``ServerConfig`` is the single Pydantic model that nests every configuration
-subsystem the launcher consumes (telemetry, persistence, task-queue, and the
-list of ``ApplicationSpec``). Loading a YAML file and validating it goes
-through one entry point — ``ServerConfig.from_yaml(path)`` — so the launcher
-no longer reaches into a raw dict.
-
-Top-level fields use their current names with no aliases for legacy names
-(``telemetry_config``, ``persistence_config``); the model is configured with
-``extra='forbid'`` so a YAML that uses a legacy field is rejected with the
-offending name pointed at.
-"""
+"""Aggregate-root server configuration; ``extra='forbid'`` rejects unknown or legacy field names."""
 from __future__ import annotations
 from pathlib import Path
 from typing import Any
@@ -20,6 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from twinkle_server.exceptions import ConfigParseError
 from .application_spec import ApplicationSpec, HttpOptions
+from .env_propagation import CHECKPOINT_SCRATCH_SAVE_RESERVE_DEFAULT_GB
 from .persistence import PersistenceConfig
 from .resource_options import ResourceOptions
 from .task_queue import TaskQueueConfig
@@ -41,6 +30,9 @@ class ServerConfig(BaseModel):
     persistence: PersistenceConfig = Field(default_factory=PersistenceConfig)
     checkpoint_storage_limit_gb: int | None = Field(
         default=None, gt=0, strict=True, description='Persistent checkpoint quota per token in decimal GB.')
+    checkpoint_scratch_save_reserve_gb: int = Field(
+        default=CHECKPOINT_SCRATCH_SAVE_RESERVE_DEFAULT_GB, gt=0, strict=True,
+        description='Estimated local disk space reserved per in-progress training checkpoint write, in decimal GB.')
     task_queue: TaskQueueConfig = Field(default_factory=TaskQueueConfig)
     resources: ResourceOptions = Field(default_factory=ResourceOptions)
     applications: list[ApplicationSpec] = Field(default_factory=list)

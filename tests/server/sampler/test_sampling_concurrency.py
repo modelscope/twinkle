@@ -1,4 +1,4 @@
-"""Sampler route concurrency, weight ownership and request failure recovery."""
+# Copyright (c) ModelScope Contributors. All rights reserved.
 from __future__ import annotations
 
 import asyncio

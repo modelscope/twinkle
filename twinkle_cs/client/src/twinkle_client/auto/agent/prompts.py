@@ -1,5 +1,4 @@
-# Copyright (c) Twinkle Contributors. All rights reserved.
-"""System prompts for the auto-research embedded agent."""
+# Copyright (c) ModelScope Contributors. All rights reserved.
 
 SYSTEM_PROMPT = """\
 You are the Twinkle Training Assistant, an AI agent embedded in a terminal chat interface \

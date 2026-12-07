@@ -1,9 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""In-process execution records, never HTTP/Ray wire models.
-
-Coroutine factories, asyncio tasks, and callbacks belong here. Public task and
-queue state enums live in twinkle.protocol.types and are shared by SDK/server.
-"""
+"""In-process execution records only -- never HTTP/Ray wire models."""
 from __future__ import annotations
 import asyncio
 from collections.abc import Callable, Coroutine
@@ -21,6 +17,7 @@ class CheckpointExecution:
     """Record whether the replica can safely accept subsequent model calls."""
 
     backend_unsafe: bool = False
+    io_started: asyncio.Event = field(default_factory=asyncio.Event)
 
 
 checkpoint_execution: ContextVar[CheckpointExecution | None] = ContextVar('checkpoint_execution', default=None)

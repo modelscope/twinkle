@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Serializable training identities and states shared by controller and model layers."""
 
 from __future__ import annotations
 from typing import Any, Literal

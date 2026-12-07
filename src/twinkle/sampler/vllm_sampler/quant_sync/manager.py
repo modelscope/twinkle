@@ -1,24 +1,12 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Entry point for refitting a quantized vLLM engine during RL rollout.
-
-Everything the weight-sync paths call lives here: startup patching
-(``apply_vllm_quant_patches``), the BF16 -> FP8 quantization of the outgoing
-weight stream (``quant_weights``), the load itself (``load_quanted_weights``), and
-the prepare/finalize pair that brackets a bucketed transfer
-(``prepare_quanted_weights_for_loading`` / ``process_quanted_weights_after_loading``).
-
-The layout surgery each quantization scheme needs is delegated to a sibling
-module: ``vllm_fp8`` for ``Fp8LinearMethod`` / ``Fp8MoEMethod``, and ``vllm_mxfp4``
-for ``Mxfp4MoEMethod`` (DeepSeek-V4 routed experts). Each exposes a stage/process
-pair that returns an empty result when the model has no layer it owns, so the
-dispatch below stays unconditional.
-
-refer: verl (``verl/utils/vllm/vllm_quant_utils.py``).
-"""
+"""Entry points for refitting a quantized vLLM engine: startup patching, quantization of the outgoing
+weight stream, the load, and the prepare/finalize pair bracketing a bucketed transfer.
+refer: verl (``verl/utils/vllm/vllm_quant_utils.py``)."""
 import functools
 import glob
 import json
 import os
+import weakref
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Set, Tuple
 
@@ -51,11 +39,32 @@ class _QuantState:
 _quant_state = _QuantState()
 
 
-def is_quantized_sync_model(vllm_config) -> bool:
-    """Whether weight sync into this engine has to go through quantization.
+def _online_fp8_weight_keys(quant_config):
+    """Yield the weight QuantKeys an ``OnlineQuantizationConfig`` resolves to, covering the
+    ``linear``/``moe`` specs and per-layer ``targets`` overrides via vLLM's shorthand table."""
+    args = getattr(quant_config, 'args', None)
+    if args is None:
+        return
+    for attr in ('linear', 'moe'):
+        spec = getattr(args, attr, None)
+        if spec is not None:
+            yield getattr(spec, 'weight', None)
+    targets = getattr(args, 'targets', None)
+    if targets:
+        from vllm.config.quantization import _ONLINE_SHORTHANDS
+        for shorthand in targets.values():
+            sub = _ONLINE_SHORTHANDS.get(shorthand)
+            if sub is None:
+                continue
+            for attr in ('linear', 'moe'):
+                spec = getattr(sub, attr, None)
+                if spec is not None:
+                    yield getattr(spec, 'weight', None)
 
-    True when vLLM built the model with a block-FP8 quant config
-    """
+
+def is_quantized_sync_model(vllm_config) -> bool:
+    """Whether weight sync into this engine has to go through quantization: a block-FP8 quant config,
+    an online FP8 config, or a DeepSeek-V4 model."""
     if vllm_config is None:
         return False
 
@@ -65,6 +74,19 @@ def is_quantized_sync_model(vllm_config) -> bool:
             from vllm.model_executor.layers.quantization.fp8 import Fp8Config
             if isinstance(quant_config, Fp8Config):
                 return True
+        except ImportError:
+            pass
+        try:
+            from vllm.model_executor.layers.quantization.online.base import OnlineQuantizationConfig
+            if isinstance(quant_config, OnlineQuantizationConfig):
+                from vllm.model_executor.layers.quantization.utils.quant_utils import (
+                    kFp8Static128BlockSym,
+                    kFp8StaticChannelSym,
+                    kFp8StaticTensorSym,
+                )
+                fp8_keys = {kFp8StaticTensorSym, kFp8Static128BlockSym, kFp8StaticChannelSym}
+                if any(key in fp8_keys for key in _online_fp8_weight_keys(quant_config)):
+                    return True
         except ImportError:
             pass
 
@@ -80,12 +102,8 @@ def is_quantized_sync_model(vllm_config) -> bool:
 def _resolve_moe_classes():
     """Resolve the module classes that hold fused expert weights.
 
-    vLLM 0.24 (MoE refactor, vllm-project/vllm#41184) turned ``FusedMoE`` from an
-    ``nn.Module`` class into a factory *function* that builds a ``MoERunner``, and
-    moved the fused expert tensors onto a ``RoutedExperts`` submodule. Calling
-    ``isinstance(x, FusedMoE)`` when ``FusedMoE`` is a function raises TypeError,
-    so the concrete classes are resolved here and the callers duck-type. Resolved
-    on first use, not at import, so importing the package never loads vLLM.
+    ``FusedMoE`` may be a factory function (not a class) since vLLM 0.24, so isinstance would raise;
+    callers duck-type. Resolved on first use so importing the package never loads vLLM.
     """
     stop_classes: List[type] = []
     weight_classes: List[type] = []
@@ -117,35 +135,24 @@ def _resolve_moe_classes():
 
 
 def _is_expert_weight_module(module) -> bool:
-    """Whether ``module`` directly owns fused expert weights.
-
-    True for the pre-0.24 ``FusedMoE`` module and the post-0.24 ``RoutedExperts``
-    module (both expose ``w13_weight`` / ``w2_weight``). Falls back to duck typing
-    so the check keeps working even if the concrete classes cannot be imported.
-    """
+    """Whether ``module`` directly owns fused expert weights (``w13_weight`` / ``w2_weight``);
+    falls back to duck typing when the concrete classes cannot be imported."""
     if isinstance(module, _resolve_moe_classes()[1]):
         return True
     return hasattr(module, 'w13_weight') and hasattr(module, 'w2_weight')
 
 
 def _is_fused_moe_block(module) -> bool:
-    """Whether traversal must stop here.
-
-    The remaining name parts below a fused-MoE block (the expert index, the
-    per-expert projection name) are not real submodules -- vLLM's fused weight
-    loader consumes them -- so descending further would fail.
-    """
+    """Whether traversal must stop here: name parts below a fused-MoE block (expert index, projection
+    name) are not real submodules -- vLLM's fused weight loader consumes them."""
     if isinstance(module, _resolve_moe_classes()[0]):
         return True
     return hasattr(module, 'routed_experts') or _is_expert_weight_module(module)
 
 
 def _resolve_expert_weight_module(module):
-    """Return the submodule that actually owns the fused expert weights.
-
-    On vLLM >= 0.24 the walked module is a ``MoERunner`` whose ``routed_experts``
-    child holds the weights; on older vLLM the module already holds them.
-    """
+    """Return the submodule that actually owns the fused expert weights: the ``routed_experts`` child
+    on newer vLLM, the module itself on older versions."""
     routed_experts = getattr(module, 'routed_experts', None)
     if routed_experts is not None:
         return routed_experts
@@ -153,18 +160,9 @@ def _resolve_expert_weight_module(module):
 
 
 def _to_vllm_param_name(model, name: str) -> Optional[str]:
-    """Translate an HF checkpoint name into the vLLM name, via the model's own mapper.
-
-    ``load_weights`` maps every incoming name through ``hf_to_vllm_mapper`` before it
-    resolves anything, so a lookup that skips the mapper is asking about a name the
-    module tree does not have. For DeepSeek-V4 the two spellings differ structurally --
-    ``layers.0.attn.wq_b.weight`` lives at ``model.layers.0.attn.wq_b``, ``embed.weight``
-    at ``model.embed_tokens``, ``head.weight`` at ``lm_head`` -- so without this the walk
-    fails on nearly every weight.
-
-    Returns ``None`` when the mapper drops the name, which is vLLM's way of saying the
-    weight is not loaded into this model at all.
-    """
+    """Translate an HF checkpoint name into the vLLM name via the model's own ``hf_to_vllm_mapper``
+    (``load_weights`` maps every name before resolving). Returns ``None`` when the mapper drops the
+    name, i.e. the weight is not loaded into this model at all."""
     mapper = getattr(model, 'hf_to_vllm_mapper', None)
     if mapper is None:
         return name
@@ -204,16 +202,11 @@ def _walk_to_module(model, name: str):
 
 
 def get_module_from_param_name(model, name: str):
-    """Walk ``model`` to the module owning the parameter called ``name``.
+    """Walk ``model`` to the module owning the parameter called ``name`` (HF names are mapped through
+    ``hf_to_vllm_mapper``; packed modules are reached via ``packed_modules_mapping`` in reverse).
 
-    The incoming names are HF checkpoint names, so they are translated through the
-    model's own ``hf_to_vllm_mapper`` first, and a packed module is reached through
-    ``packed_modules_mapping`` in reverse (``q_proj`` lives on ``qkv_proj`` in vLLM).
-
-    Raises when neither spelling resolves. A silent answer here is what made a
-    DeepSeek-V4 refit produce NaN logprobs: 365 of 390 FP8 dense weights failed to
-    resolve, ``is_fp8_weight`` therefore reported "not FP8", and the weights were
-    streamed as unquantized BF16 with no scale into staged FP8 parameters.
+    Raises when neither spelling resolves: treating an unresolved weight as un-quantized would
+    silently load BF16 into a quantized parameter.
     """
     mapped = _to_vllm_param_name(model, name)
     if mapped is None:
@@ -231,22 +224,16 @@ def get_module_from_param_name(model, name: str):
     return module
 
 
-# Leaf names that can be FP8 weights: dense/per-expert weights end in "weight", while
-# vLLM's packed fused-MoE expert params use projection names with no suffix. Mirrors
-# verl's _FP8_CANDIDATE_LEAVES so a generic block-FP8 MoE (e.g. a future DeepSeek) whose
-# experts export under the packed names is not silently skipped by the pre-screen below.
+# Leaf names that can be FP8 weights: dense/per-expert weights end in "weight"; packed fused-MoE
+# expert params use projection names with no suffix (mirrors verl's _FP8_CANDIDATE_LEAVES).
 _FP8_CANDIDATE_LEAVES = frozenset({'gate_up_proj', 'down_proj'})
 
 
 def _owning_module(name: str, model, drafter):
     """The module whose parameter ``name`` is: on ``model``, else on the drafter.
 
-    vLLM keeps the speculative drafter (MTP / EAGLE) as a separate module tree with its
-    own mapper, and its draft weights resolve only there -- walking them on the target
-    raised ``KeyError`` and aborted every quantized sync of an MTP model. A name the
-    target cannot walk, or that the target's own mapper drops, is retried on
-    ``drafter``; the drafter's own ``KeyError`` propagates when it cannot walk it either
-    (the same refusing-to-guess contract as on the target).
+    The speculative drafter is a separate module tree with its own mapper; a name the target cannot
+    walk (or its mapper drops) is retried there, and the drafter's KeyError propagates.
     """
     try:
         module = get_module_from_param_name(model, name)
@@ -262,15 +249,8 @@ def _owning_module(name: str, model, drafter):
 def is_fp8_weight(name: str, model, drafter=None) -> bool:
     """Whether the weight called ``name`` must be quantized before loading.
 
-    Decided from the owning module's type and its *actual* parameter dtype rather
-    than from the parameter name. A name-pattern heuristic would have to enumerate
-    every DeepSeek-specific layer (MLA, the DSA indexer, linear attention) and
-    silently mis-handle whatever it missed. The leaf-name pre-screen below is only a
-    cheap filter before the module walk; the dtype check is what actually decides, so
-    widening the pre-screen cannot mis-quantize a non-FP8 weight.
-
-    ``drafter`` is the speculative-decoding draft model, when the engine has one: the
-    draft weights are looked up on it (see :func:`_owning_module`).
+    Decided from the owning module's actual parameter dtype, not the name; the leaf-name pre-screen
+    is only a cheap filter. ``drafter`` is the speculative draft model, when the engine has one.
     """
     if name in _quant_state.fp8_param_names:
         return True
@@ -303,13 +283,119 @@ def is_fp8_weight(name: str, model, drafter=None) -> bool:
     return False
 
 
+_OWNER_MAPPERS: 'weakref.WeakKeyDictionary' = weakref.WeakKeyDictionary()
+
+
+def _owner_mappers(owner) -> List[Any]:
+    """The ``hf_to_vllm_mapper``s reachable from ``owner``, its own first.
+
+    Stacked shard metadata may live on nested submodules, so the module tree is scanned too;
+    the scan is cached per owner (weakly).
+    """
+    try:
+        cached = _OWNER_MAPPERS.get(owner)
+    except TypeError:  # unhashable owner: scan without caching
+        cached = None
+    if cached is not None:
+        return cached
+    mappers: List[Any] = []
+    queue = [owner]
+    seen: Set[int] = set()
+    while queue:
+        cur = queue.pop(0)
+        if id(cur) in seen:
+            continue
+        seen.add(id(cur))
+        mapper = getattr(cur, 'hf_to_vllm_mapper', None)
+        if mapper is not None and not any(mapper is m for m in mappers):
+            mappers.append(mapper)
+        # ``_modules`` through getattr: nn.Module raises AttributeError for a partially-initialized
+        # module, and a CUDAGraphWrapper forwards the lookup to the wrapped model.
+        children = getattr(cur, '_modules', None)
+        if isinstance(children, dict):
+            queue.extend(children.values())
+    try:
+        _OWNER_MAPPERS[owner] = mappers
+    except TypeError:
+        pass
+    return mappers
+
+
+def _resolve_shard_id(name: str, model, drafter):
+    """The fused-shard id the engine assigns to an HF weight name, or ``None`` for a non-packed weight.
+
+    The model's ``hf_to_vllm_mapper`` is authoritative (it carries stacked shard metadata); the reverse
+    ``packed_modules_mapping`` position is the fallback for mappers that fuse by name only.
+    """
+    from vllm.model_executor.models.utils import WeightsMapper
+
+    # ``_map_name_with_shard`` is a private vLLM API: if a rename skips every mapper, the fallback
+    # carries no stacked-shard metadata, so refuse instead of silently degrading.
+    if not hasattr(WeightsMapper, '_map_name_with_shard'):
+        import vllm
+
+        raise RuntimeError(
+            f"vLLM {getattr(vllm, '__version__', '?')} WeightsMapper no longer has "
+            "'_map_name_with_shard'; the per-tensor FP8 weight sync cannot resolve the shard of a "
+            'fused weight. Update the shard lookup in quant_sync/manager.py to the new vLLM API.')
+
+    for owner in (model, drafter):
+        if owner is None:
+            continue
+        for mapper in _owner_mappers(owner):
+            map_with_shard = getattr(mapper, '_map_name_with_shard', None)
+            if map_with_shard is None:
+                continue
+            result = map_with_shard(name)
+            if result is not None and result[1] is not None:
+                return result[1]
+
+    # The packed components are module names, not the trailing parameter leaf:
+    # '...in_proj_qkv.weight' packs under 'in_proj_qkv', so strip '.weight' first.
+    stem = name[:-len('.weight')] if name.endswith('.weight') else name
+    leaf = stem.rsplit('.', 1)[-1]
+    for owner in (model, drafter):
+        if owner is None:
+            continue
+        mapping = getattr(owner, 'packed_modules_mapping', None) or {}
+        for components in mapping.values():
+            if leaf in components:
+                return components.index(leaf)
+    return None
+
+
+def _per_tensor_shard_widths(name: str, module, model, drafter, rows: Optional[int] = None) -> List[int]:
+    """The logical widths that tile the rows of the weight actually being synced.
+
+    A packed component resolves onto its fused module, whose widths cover the whole pack; only the
+    shard's subset applies. A tuple shard spanning several matrices collapses to ONE per-tensor band:
+    vLLM's per-tensor loader fills every slot of a multi-index shard with a single scalar scale.
+    """
+    logical_widths = list(module.logical_widths)
+    shard_id = _resolve_shard_id(name, model, drafter)
+    if shard_id is None:
+        return logical_widths
+    if isinstance(shard_id, str):
+        shard_id = {'q': 0, 'k': 1, 'v': 2}.get(shard_id, shard_id)
+    if isinstance(shard_id, tuple):
+        indices = list(shard_id)
+    elif isinstance(shard_id, int):
+        indices = [shard_id]
+    else:
+        return logical_widths
+    widths = [logical_widths[i] for i in indices]
+    if len(widths) > 1:
+        widths = [sum(widths)]
+    if rows is not None and sum(widths) != rows and sum(logical_widths) == rows:
+        # The outgoing tensor already spans the whole pack (a fused-on-disk name can substring-match
+        # a stacked entry); shrinking it would break the kernel's tiling guard.
+        return logical_widths
+    return widths
+
+
 def _engine_weight_block_size(quant_config) -> Optional[Tuple[int, int]]:
     """The block layout the ENGINE built its FP8 layers with; ``None`` means per-tensor scales.
-
-    Read off the engine's own quant config, never defaulted: a per-tensor engine (an ``Fp8Config``
-    without ``weight_block_size``) holds one scale per logical matrix, and a blockwise stream
-    handed to it fails the first weight's shape assert.
-    """
+    Read off the engine's own quant config, never defaulted."""
     block_size = getattr(quant_config, 'weight_block_size', None)
     if block_size is None and isinstance(quant_config, dict):
         block_size = quant_config.get('weight_block_size')
@@ -322,16 +408,8 @@ _CHECKPOINT_SCALES: Dict[str, Dict[str, torch.Tensor]] = {}
 def load_checkpoint_scales(model_dir: str) -> Dict[str, torch.Tensor]:
     """The checkpoint's ``*.scale`` tensors, keyed by the ``*.weight`` they belong to.
 
-    This is the criterion NVIDIA's Megatron-Bridge uses in
-    ``requantize_hf_weight_scale_pairs``: a weight is block-quantized exactly when the
-    checkpoint carries a sibling ``.scale`` for it, and the target geometry and dtype come
-    from that source scale. It replaces walking the vLLM module tree, which cannot answer
-    the question for DeepSeek-V4: the stream carries HF names while vLLM fuses
-    ``attn.wq_a`` and ``attn.wkv`` into ``attn.fused_wqa_wkv`` and exposes no
-    ``packed_modules_mapping`` for it, so 365 of 390 dense weights failed to resolve and
-    were silently streamed unquantized.
-
-    The scales are small (a few hundred KB in total), so they are read in full and cached
+    A weight is block-quantized exactly when the checkpoint carries a sibling ``.scale``; geometry
+    and dtype come from that source scale (NVIDIA Megatron-Bridge's criterion). Small and cached
     per ``model_dir``.
     """
     cached = _CHECKPOINT_SCALES.get(model_dir)
@@ -351,9 +429,8 @@ def load_checkpoint_scales(model_dir: str) -> Dict[str, torch.Tensor]:
                 by_shard.setdefault(shard, []).append(key)
         shards = {os.path.join(model_dir, shard): keys for shard, keys in by_shard.items()}
     else:
-        # An unsharded checkpoint carries no index, so its keys have to be read from the
-        # shard itself. Treating that as "no scales" would stream every weight
-        # unquantized into the engine's FP8 parameters.
+        # An unsharded checkpoint has no index: read keys from the shards themselves; treating that
+        # as "no scales" would stream every weight unquantized into FP8 parameters.
         files = sorted(glob.glob(os.path.join(model_dir, '*.safetensors')))
         if not files:
             logger.warning(f'No safetensors under {model_dir!r}; cannot tell which weights are block-quantized.')
@@ -377,14 +454,8 @@ def load_checkpoint_scales(model_dir: str) -> Dict[str, torch.Tensor]:
 
 def _quantize_like_source_scale(weight: torch.Tensor, source_scale: torch.Tensor,
                                 name: str) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Quantize ``weight`` to FP8 on the grid ``source_scale`` describes.
-
-    Mirrors ``quantize_fp8_e4m3fn_like_scale`` / ``scale_from_amax``: the block size comes
-    from the source scale's geometry and a UE8M0 source dtype forces power-of-two scales
-    (``exp2(ceil(log2(s)))``), which is what reproduces an untouched DeepSeek-V4 weight
-    exactly. The geometry is checked rather than assumed, so a layout this does not model
-    fails loudly instead of writing a mis-shaped scale.
-    """
+    """Quantize ``weight`` to FP8 on the grid ``source_scale`` describes: block size from the scale's
+    geometry, UE8M0 source dtype forces power-of-two scales. Unmodelled layouts fail loudly."""
     if weight.ndim != 2:
         raise RuntimeError(f'Block-FP8 export expects a 2D weight for {name!r}, got {weight.ndim}D')
     if source_scale.ndim != 2:
@@ -412,31 +483,15 @@ def _quant_deepseek_v4_weights(weights: Iterable[Tuple[str, torch.Tensor]],
                                experts_staged: bool = False) -> Iterator[Tuple[str, torch.Tensor]]:
     """Prepare a DeepSeek-V4 stream for ``load_weights``.
 
-    Three cases, because the stream's provenance decides what each tensor needs:
-
-    * Routed experts still in their packed form (``int8`` / ``float8_e8m0fnu``) come
-      straight from a checkpoint and only need to be seen as the ``uint8`` bytes
-      ``Mxfp4MoEMethod`` allocated.
-    * Routed experts in high precision come from a bridge that unpacked FP4 and folded
-      the block scale back in (mcore_bridge does exactly this). They are always
-      re-quantized to MXFP4 on the grid their checkpoint ``.scale`` describes and emitted
-      as the packed weight plus a sibling ``.scale``. Re-quantizing an untouched expert is
-      value-exact (verified bit-identical in an A/B run with frozen experts), so carrying
-      them is safe whether or not they were trained -- which is why neither the colocate
-      nor the server path needs ``tuner_type`` here. A *small* update, such as a merged
-      LoRA delta of ~1e-4 relative, still falls below FP4's grid step (roughly 40% of the
-      mean weight magnitude) and measures as a change 187x its own norm, which is why
-      adapters on the expert linears stay refused upstream (``check_mxfp4_experts_are_syncable``).
-    * Everything the checkpoint carries a sibling ``.scale`` for is quantized here, on the
-      grid that scale describes -- the criterion and the geometry/dtype handling both
-      mirror NVIDIA's ``requantize_hf_weight_scale_pairs``. DeepSeek-V4 declares
-      ``scale_fmt: ue8m0``, so those scales are powers of two and requantizing an
-      untouched weight reproduces it exactly.
+    * Packed routed experts (int8 / float8_e8m0fnu) pass through viewed as uint8 bytes.
+    * High-precision routed experts are re-quantized to MXFP4 on their checkpoint ``.scale`` grid
+      (value-exact for untouched experts; small LoRA deltas fall below the grid step and are
+      refused upstream by ``check_mxfp4_experts_are_syncable``).
+    * Any weight with a sibling checkpoint ``.scale`` is quantized on that scale's grid; UE8M0
+      scales are powers of two, so untouched weights are reproduced exactly.
     """
-    # Whole-model property, so it is resolved once: only ``expert_dtype=fp4`` builds
-    # MXFP4 experts. A Flash-Base engine serves block-FP8 experts, which the UE8M0
-    # branch below reproduces exactly, so those requantize through the sibling-scale
-    # path like any other dense weight.
+    # Only ``expert_dtype=fp4`` builds MXFP4 experts; block-FP8 experts requantize through the
+    # sibling-scale path like any other dense weight.
     experts_are_mxfp4 = has_mxfp4_experts(model)
     checkpoint_scales = load_checkpoint_scales(model_dir) if model_dir else {}
     if not checkpoint_scales:
@@ -494,6 +549,16 @@ def _quant_deepseek_v4_weights(weights: Iterable[Tuple[str, torch.Tensor]],
                          'engine.')
 
 
+def _is_online_quant_method(module) -> bool:
+    """Whether the owning layer quantizes itself in ``process_weights_after_loading``.
+
+    Online quant methods derive the FP8 weight and scale from the checkpoint-dtype buffer at
+    post-load time; pre-quantizing on the sender side would be quantized a second time.
+    """
+    quant_method = getattr(module, 'quant_method', None)
+    return bool(getattr(quant_method, 'uses_meta_device', False))
+
+
 def quant_weights(weights: Iterable[Tuple[str, torch.Tensor]],
                   model,
                   quant_config,
@@ -521,27 +586,32 @@ def quant_weights(weights: Iterable[Tuple[str, torch.Tensor]],
             yield (name, weight)
             continue
 
+        module = _owning_module(name, model, drafter)
+        if _is_online_quant_method(module):
+            # Online-quantized layer: stream the checkpoint-dtype weight and let the engine's own
+            # post-load hook quantize it; no sibling scale is emitted (the hook recomputes it).
+            yield (name, weight.to(dtype))
+            del weight
+            continue
+
         if weight_block_size is None:
             # A per-tensor engine: ``<name>_scale`` holds one scale per logical matrix of the layer
             # (three for a fused qkv), exactly the vector its ``PerTensorScaleParameter`` loads.
-            module = _owning_module(name, model, drafter)
             if not name.endswith('weight') or getattr(module, 'logical_widths', None) is None:
                 raise RuntimeError(
                     f'Per-tensor FP8 weight sync is implemented for dense linear layers only; {name!r} '
                     'belongs to {kind}. Use a block-quantized FP8 engine (weight_block_size) for it.'
                     .format(kind='a fused MoE layer' if module is not None else 'no resolvable layer'))
-            param_lp, param_scale = scaled_fp8_per_tensor(weight.to(dtype), module.logical_widths)
+            widths = _per_tensor_shard_widths(name, module, model, drafter, rows=weight.shape[0])
+            param_lp, param_scale = scaled_fp8_per_tensor(weight.to(dtype), widths)
             yield (name, param_lp)
             yield (name + '_scale', param_scale)
             del weight, param_lp, param_scale
             continue
 
         param_lp, param_scale = scaled_fp8_blockwise(weight.to(dtype), weight_block_size=weight_block_size)
-        # No squeeze here: the kernel already returns exactly
-        # (ceil(M/block), ceil(N/block)), or that with a leading expert dim. verl
-        # squeezes the last dim to paper over a backend that returned a trailing
-        # singleton; doing so would destroy a legitimately size-1 block dim, which
-        # is what a weight with N <= block_size produces.
+        # No squeeze: the kernel returns the exact block grid; squeezing would destroy a legitimate
+        # size-1 block dim (a weight with N <= block_size).
 
         yield (name, param_lp)
         yield (name + '_scale_inv', param_scale)
@@ -552,25 +622,10 @@ def quant_weights(weights: Iterable[Tuple[str, torch.Tensor]],
 def prepare_quanted_weights_for_loading(model) -> Dict[str, Any]:
     """Restore quantized params to the layout their ``weight_loader`` expects.
 
-    Must run once before the first bucket, and pairs with
-    ``process_quanted_weights_after_loading``, which re-applies the inference
-    layout once the last bucket has landed. Each backend selects its own work by
-    inspecting the model and returns an empty result when it finds nothing, so
-    this is safe to call for any quantization scheme. The returned value is opaque
-    reload state for the paired call.
-
-    MXFP4 routed experts are staged whenever the engine actually serves them
-    (``has_mxfp4_experts``), because the sync always re-quantizes and re-sends them.
-    Carrying them is safe even when they were not trained: re-packing an untouched
-    expert onto the grid its checkpoint ``.scale`` describes is value-exact -- an A/B
-    run (LoRA, experts frozen) produced bit-identical ``rollout_correction/kl`` whether
-    the experts were carried or dropped. This is what lets both the colocate and the
-    vLLM-server paths work without knowing ``tuner_type``.
-
-    Staging is gated on ``has_mxfp4_experts`` rather than applied unconditionally
-    because it is not free: ``_mxfp4_staging_data`` clones the live parameter, which
-    already holds the kernel layout, and ``process`` replays the kernel transform on it.
-    When the engine has no MXFP4 experts there is nothing to stage and the list is empty.
+    Must run once before the first bucket; pairs with ``process_quanted_weights_after_loading``.
+    Safe for any quantization scheme (backends return empty results when they own nothing); the
+    returned value is opaque reload state. MXFP4 experts are staged only when the engine serves
+    them (``has_mxfp4_experts``): staging clones the live parameter and is not free.
     """
     stage_experts = has_mxfp4_experts(model)
     return {
@@ -597,9 +652,8 @@ def load_quanted_weights(weights: Iterable[Tuple[str, torch.Tensor]],
                          drafter=None):
     """Quantize ``weights`` and load them into a quantized vLLM model.
 
-    With a speculative ``drafter`` the same quantized stream is handed to it too: the
-    drafter's ``load_weights`` keeps only what it owns (the draft layers and the shared
-    embedding), exactly as the unquantized loader does.
+    With a speculative ``drafter`` the same quantized stream is handed to it too; its
+    ``load_weights`` keeps only what it owns.
     """
     experts_staged = (reload_state or {}).get('experts_staged', False)
     weights_quantized = quant_weights(
@@ -614,9 +668,8 @@ def load_quanted_weights(weights: Iterable[Tuple[str, torch.Tensor]],
         # Consumed twice (target, then drafter): materialised for that span only.
         weights_quantized = list(weights_quantized)
 
-    # Temporarily restore each parameter's vLLM subclass: some models dispatch on
-    # the parameter type to pick the right weight loader, and the post-load hooks
-    # have since rebuilt these as plain Parameters.
+    # Temporarily restore each parameter's vLLM subclass: some models dispatch on the parameter
+    # type to pick the weight loader, and post-load hooks rebuilt these as plain Parameters.
     restored = []
     for _, param in model.named_parameters():
         subclass_type = getattr(param, 'subclass_type', None)
@@ -634,15 +687,8 @@ def load_quanted_weights(weights: Iterable[Tuple[str, torch.Tensor]],
             param.__class__ = orig_type
 
     if reload_state is not None:
-        # Which staged layers actually received data. A staged block-FP8 layer that got
-        # nothing must not be re-derived: its staged view reinterprets the live packed
-        # scale bytes as the checkpoint dtype, and re-deriving from that misread input
-        # fills the scale with 0xFF, making the layer emit NaN.
-        #
-        # Accumulated, not assigned: the colocate paths call this once per refit, but the
-        # vLLM server worker calls it once per weight bucket, so assigning would leave only
-        # the last bucket's names. Every layer loaded by an earlier bucket would then look
-        # untouched and be restored verbatim, silently discarding its synced weights.
+        # Accumulated, not assigned (the server worker calls this per bucket): a staged layer that
+        # received nothing must not be re-derived -- its staged view misreads packed scale bytes (NaN).
         previous = reload_state.get('loaded_params') or ()
         reload_state['loaded_params'] = set(previous) | set(loaded_params or ())
 
@@ -663,18 +709,8 @@ def vllm_version_ge(min_version: str) -> bool:
 
 
 def apply_vllm_quant_patches() -> None:
-    """Install the vLLM patches the refit path depends on. Must run pre-engine.
-
-    These have to be in place before the engine builds, because recording each
-    layer's checkpoint layout happens inside the patched hook during the initial
-    load. The mxfp4 path needs no startup patch -- it derives the checkpoint
-    layout from the quant method and patches ``replace_parameter`` only for the
-    duration of its own post-processing call.
-
-    Runs in the vLLM worker subprocess (see
-    :meth:`QuantSyncWorkerExtension.__new__`): the post-load hooks being patched
-    execute there, not in the sampler/driver process that built the engine.
-    """
+    """Install the vLLM patches the refit path depends on. Must run pre-engine, in the vLLM worker
+    subprocess: the patched post-load hooks record each layer's checkpoint layout during initial load."""
     if _quant_state.vllm_patches:
         logger.debug('vLLM quantization patches are already applied.')
         return

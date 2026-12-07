@@ -1,15 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""End-to-end tests for the reranker (cross-encoder) losses (``reranker.py``).
-
-A reranker scores each (query, document) pair jointly through a classification head, so the
-signal lives in ``outputs['logits']`` (shape ``[B]`` or ``[B, 1]``) rather than in a pooled
-embedding, and there is no pair interleaving. ``PointwiseRerankerLoss`` treats every document
-as an independent binary-relevance example (BCE); ``ListwiseRerankerLoss`` runs a softmax over
-each query's candidate list with the positive at index 0 (CE).
-
-Every case drives the real ``__call__`` on real score tensors with ``backward()`` and numeric
-assertions against closed-form references. CPU only, no stubs.
-"""
 import math
 
 import pytest

@@ -1,11 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Correlation key constants for business-layer spans.
-
-All correlation attributes share the ``twinkle.`` prefix so operators can
-filter Tempo / Loki by ``twinkle.session_id``, ``twinkle.model_id``, etc.
-The ``set_correlation_attrs`` helper attaches only present (non-None) values
-so partially-known operations don't end up with empty attributes.
-"""
+"""Correlation key constants; all attributes share the ``twinkle.`` prefix."""
 from __future__ import annotations
 
 import os
@@ -29,11 +23,8 @@ def telemetry_node() -> str:
 
 
 def set_correlation_attrs(span: Any, values: Mapping[str, Any] | None) -> None:
-    """Attach the given correlation attributes to ``span``.
-
-    Skips ``None`` values and is a no-op for NoOp spans returned when the
-    OTEL SDK is not installed.
-    """
+    """Attach correlation attributes to ``span``, skipping None values; a no-op for
+    NoOp spans returned when the OTEL SDK is not installed."""
     if not values or span is None:
         return
     setter = getattr(span, 'set_attribute', None)

@@ -1,13 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Trainer-backend contract for sharded delta synchronization.
-
-The delta engine only needs a training object that can export (1) the full HF-keyed
-weights for the seed, (2) its local parameter shards with placement metadata, and
-(3) final HF-coordinate sparse deltas. A backend implements the first two plus a
-config check and, when its local coordinates are not already HF coordinates,
-overrides :meth:`DeltaTrainerBackend._hf_delta_entry`. Snapshots and diffing are
-shared and need no backend code.
-"""
+"""Trainer-backend contract: export HF-keyed weights and local shards; override
+``_hf_delta_entry`` when local coordinates are not already HF coordinates."""
 from __future__ import annotations
 
 from collections.abc import Iterator

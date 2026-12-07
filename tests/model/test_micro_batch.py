@@ -135,20 +135,16 @@ def test_loss_without_micro_batch_semantics_fails_when_split():
 
 def test_transformers_forward_backward_keeps_original_default_path():
     class ModelHarness:
-        # Collaborators of the borrowed ``TransformersModel`` methods. Each is a ``staticmethod`` on
-        # ``TrainableModel``; a bare assignment would rebind it as an instance method and hand ``self``
-        # to its first parameter. Borrowed uniformly because which subset a given entry point reaches
-        # depends on the branches the case drives, not on the class.
+        # Borrowed collaborators are ``staticmethod``s on ``TrainableModel``; re-wrap them or a
+        # bare assignment binds ``self`` into the first parameter.
         _rollout_features = staticmethod(TransformersModel._rollout_features)
         resolve_output_frame_request = staticmethod(TransformersModel.resolve_output_frame_request)
+        _detach_outputs = staticmethod(TransformersModel._detach_outputs)
         _capture_response_rows = staticmethod(TransformersModel._capture_response_rows)
         # The loop drives the update here rather than an engine, which is the path under test.
         strategy = SimpleNamespace(owns_update_step=lambda: False)
 
         _forward_backward_single = TransformersModel._forward_backward_single
-        # # ``{n}`` is a ``staticmethod`` on ``TrainableModel``; a bare assignment would rebind it as an
-        # # instance method here and hand ``self`` to its first parameter.
-        _rollout_features = staticmethod(TransformersModel._rollout_features)
         _forward_backward_micro_batch = TransformersModel._forward_backward_micro_batch
         _not_encoded = staticmethod(lambda inputs: False)
 
@@ -205,20 +201,16 @@ def test_transformers_forward_backward_executes_real_micro_batches(
             pass
 
     class ModelHarness:
-        # Collaborators of the borrowed ``TransformersModel`` methods. Each is a ``staticmethod`` on
-        # ``TrainableModel``; a bare assignment would rebind it as an instance method and hand ``self``
-        # to its first parameter. Borrowed uniformly because which subset a given entry point reaches
-        # depends on the branches the case drives, not on the class.
+        # Borrowed collaborators are ``staticmethod``s on ``TrainableModel``; re-wrap them or a
+        # bare assignment binds ``self`` into the first parameter.
         _rollout_features = staticmethod(TransformersModel._rollout_features)
         resolve_output_frame_request = staticmethod(TransformersModel.resolve_output_frame_request)
+        _detach_outputs = staticmethod(TransformersModel._detach_outputs)
         _capture_response_rows = staticmethod(TransformersModel._capture_response_rows)
         # The loop drives the update here rather than an engine, which is the path under test.
         strategy = SimpleNamespace(owns_update_step=lambda: False)
 
         _forward_backward_single = TransformersModel._forward_backward_single
-        # # ``{n}`` is a ``staticmethod`` on ``TrainableModel``; a bare assignment would rebind it as an
-        # # instance method here and hand ``self`` to its first parameter.
-        _rollout_features = staticmethod(TransformersModel._rollout_features)
         _build_micro_batch_plan = TransformersModel._build_micro_batch_plan
         _forward_backward_micro_batch = TransformersModel._forward_backward_micro_batch
         _forward_backward_micro_batches = TransformersModel._forward_backward_micro_batches
@@ -457,12 +449,11 @@ def test_forward_only_micro_batches_restore_order_and_slice_masks(algorithm, mic
     import torch
 
     class ModelHarness:
-        # Collaborators of the borrowed ``TransformersModel`` methods. Each is a ``staticmethod`` on
-        # ``TrainableModel``; a bare assignment would rebind it as an instance method and hand ``self``
-        # to its first parameter. Borrowed uniformly because which subset a given entry point reaches
-        # depends on the branches the case drives, not on the class.
+        # Borrowed collaborators are ``staticmethod``s on ``TrainableModel``; re-wrap them or a
+        # bare assignment binds ``self`` into the first parameter.
         _rollout_features = staticmethod(TransformersModel._rollout_features)
         resolve_output_frame_request = staticmethod(TransformersModel.resolve_output_frame_request)
+        _detach_outputs = staticmethod(TransformersModel._detach_outputs)
         _capture_response_rows = staticmethod(TransformersModel._capture_response_rows)
         # The loop drives the update here rather than an engine, which is the path under test.
         strategy = SimpleNamespace(owns_update_step=lambda: False)
@@ -485,8 +476,6 @@ def test_forward_only_micro_batches_restore_order_and_slice_masks(algorithm, mic
 
         _prepare_forward_only_inputs = TransformersModel._prepare_forward_only_inputs
         _forward_only_micro_batches = TransformersModel._forward_only_micro_batches
-        # # ``{n}`` is a ``staticmethod`` on ``TrainableModel``; a bare assignment would rebind it as an
-        # # instance method here and hand ``self`` to its first parameter.
         resolve_output_frame_request = staticmethod(TransformersModel.resolve_output_frame_request)
 
         def _forward_only_single(self, *, inputs, sampling_masks, **kwargs):
@@ -517,12 +506,11 @@ def test_forward_only_micro_batches_restore_order_and_slice_masks(algorithm, mic
 
 def test_forward_only_without_micro_batches_prepares_inputs_once():
     class ModelHarness:
-        # Collaborators of the borrowed ``TransformersModel`` methods. Each is a ``staticmethod`` on
-        # ``TrainableModel``; a bare assignment would rebind it as an instance method and hand ``self``
-        # to its first parameter. Borrowed uniformly because which subset a given entry point reaches
-        # depends on the branches the case drives, not on the class.
+        # Borrowed collaborators are ``staticmethod``s on ``TrainableModel``; re-wrap them or a
+        # bare assignment binds ``self`` into the first parameter.
         _rollout_features = staticmethod(TransformersModel._rollout_features)
         resolve_output_frame_request = staticmethod(TransformersModel.resolve_output_frame_request)
+        _detach_outputs = staticmethod(TransformersModel._detach_outputs)
         _capture_response_rows = staticmethod(TransformersModel._capture_response_rows)
         # The loop drives the update here rather than an engine, which is the path under test.
         strategy = SimpleNamespace(owns_update_step=lambda: False)
@@ -561,10 +549,8 @@ def test_merge_micro_batch_outputs_handles_nested_results():
 
 
 def test_merge_micro_batch_outputs_passes_module_handle_through():
-    # A fused-linear forward stashes the lm_head MODULE under outputs['lm_head']
-    # (TransformersFusedCEPatch). The merger must pass the same module object through
-    # so a micro-batched forward_only (eval) keeps the fused contract end-to-end
-    # instead of raising "unsupported micro-batch output type: Linear" (G63 arm b).
+    # A fused-linear forward stashes the lm_head MODULE under outputs['lm_head']; the merger
+    # must pass the same module object through to keep the fused contract end-to-end.
     import torch
     from twinkle.model.micro_batch import merge_micro_batch_outputs
 
@@ -658,12 +644,11 @@ def test_forward_only_accumulates_aux_loss_using_training_micro_batch_scale(redu
     loss = CrossEntropyLoss(reduction=reduction)
 
     class ModelHarness:
-        # Collaborators of the borrowed ``TransformersModel`` methods. Each is a ``staticmethod`` on
-        # ``TrainableModel``; a bare assignment would rebind it as an instance method and hand ``self``
-        # to its first parameter. Borrowed uniformly because which subset a given entry point reaches
-        # depends on the branches the case drives, not on the class.
+        # Borrowed collaborators are ``staticmethod``s on ``TrainableModel``; re-wrap them or a
+        # bare assignment binds ``self`` into the first parameter.
         _rollout_features = staticmethod(TransformersModel._rollout_features)
         resolve_output_frame_request = staticmethod(TransformersModel.resolve_output_frame_request)
+        _detach_outputs = staticmethod(TransformersModel._detach_outputs)
         _capture_response_rows = staticmethod(TransformersModel._capture_response_rows)
         # The loop drives the update here rather than an engine, which is the path under test.
         strategy = SimpleNamespace(owns_update_step=lambda: False)
@@ -681,8 +666,6 @@ def test_forward_only_accumulates_aux_loss_using_training_micro_batch_scale(redu
 
         _prepare_forward_only_inputs = TransformersModel._prepare_forward_only_inputs
         _forward_only_micro_batches = TransformersModel._forward_only_micro_batches
-        # # ``{n}`` is a ``staticmethod`` on ``TrainableModel``; a bare assignment would rebind it as an
-        # # instance method here and hand ``self`` to its first parameter.
         resolve_output_frame_request = staticmethod(TransformersModel.resolve_output_frame_request)
 
         def _forward_only_single(self, *, inputs, **kwargs):
@@ -769,12 +752,11 @@ def test_forward_only_encodes_trajectories_once(micro_batch_size):
     optimizer_config = SimpleNamespace(template=template)
 
     class ModelHarness:
-        # Collaborators of the borrowed ``TransformersModel`` methods. Each is a ``staticmethod`` on
-        # ``TrainableModel``; a bare assignment would rebind it as an instance method and hand ``self``
-        # to its first parameter. Borrowed uniformly because which subset a given entry point reaches
-        # depends on the branches the case drives, not on the class.
+        # Borrowed collaborators are ``staticmethod``s on ``TrainableModel``; re-wrap them or a
+        # bare assignment binds ``self`` into the first parameter.
         _rollout_features = staticmethod(TransformersModel._rollout_features)
         resolve_output_frame_request = staticmethod(TransformersModel.resolve_output_frame_request)
+        _detach_outputs = staticmethod(TransformersModel._detach_outputs)
         _capture_response_rows = staticmethod(TransformersModel._capture_response_rows)
         # The loop drives the update here rather than an engine, which is the path under test.
         strategy = SimpleNamespace(owns_update_step=lambda: False)
@@ -782,8 +764,6 @@ def test_forward_only_encodes_trajectories_once(micro_batch_size):
         optimizer_group = {'adapter': optimizer_config}
         _prepare_forward_only_inputs = TransformersModel._prepare_forward_only_inputs
         _forward_only_micro_batches = TransformersModel._forward_only_micro_batches
-        # # ``{n}`` is a ``staticmethod`` on ``TrainableModel``; a bare assignment would rebind it as an
-        # # instance method here and hand ``self`` to its first parameter.
         resolve_output_frame_request = staticmethod(TransformersModel.resolve_output_frame_request)
 
         def _get_default_group(self):
@@ -891,11 +871,8 @@ class TestSelectBatch:
         assert select_batch(3.5, [0], 3) == 3.5
 
 def test_calculate_loss_reads_the_status_of_the_adapters_own_last_forward():
-    """The module train/eval flag is shared by all tenants; calculate_loss must not follow it.
-
-    Tenant A runs forward_only (eval status) while tenant B's forward_backward has since put the
-    shared module back into train mode; A's calculate_loss still has to read A's eval status.
-    """
+    """The module train/eval flag is shared by all tenants; calculate_loss must read the
+    adapter's own last-forward status, not the shared flag."""
     import inspect
     import torch
 

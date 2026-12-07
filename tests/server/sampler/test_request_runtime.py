@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Sampler runtime initialization, completion ownership and cancellation."""
 import asyncio
 import threading
 from types import SimpleNamespace

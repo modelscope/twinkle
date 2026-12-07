@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 from functools import wraps
 from inspect import unwrap
 from typing import Optional
@@ -7,22 +9,21 @@ from transformers.utils.import_utils import is_flash_linear_attention_available
 
 from twinkle import Platform
 from twinkle.patch import Patch
+from twinkle.utils.transformers_utils import is_gated_delta_net
 from twinkle.utils.utils import call_with_supported_kwargs
 
 
 def _find_gdn_class_pairs(module: Optional[torch.nn.Module], enable_sp: bool):
     if module is None or enable_sp:
         return ()
-    supported_names = {'Qwen3_5GatedDeltaNet', 'Qwen3_5MoeGatedDeltaNet', 'Qwen4ExpTextGatedDeltaNet'}
     class_pairs = []
     for layer in module.modules():
         gdn = getattr(layer, 'linear_attn', None)
         if not isinstance(gdn, torch.nn.Module):
             continue
-        if type(gdn).__name__ not in supported_names:
+        # Match concrete classes without inheriting support through the MRO.
+        if not is_gated_delta_net(gdn):
             continue
-        # Match concrete class names without inheriting support through the MRO.
-        # No Transformers internal import path is needed.
         # Qwen4Exp forwards varlen kwargs natively; its decoder also owns PLE and hyper-connections.
         decoder_cls = None if type(gdn).__name__ == 'Qwen4ExpTextGatedDeltaNet' else type(layer)
         pair = (decoder_cls, type(gdn))
@@ -51,10 +52,10 @@ def _patch_gdn_kernels_for_cu_seqlens(
     forward_args,
     forward_kwargs,
 ) -> torch.Tensor:
-    from twinkle.kernel.ops.fla.npu import causal_conv1d_channel_first, is_npu_tensor
+    from twinkle.kernel.ops.fla.npu import causal_conv1d_channel_first, installed_fla_ops, is_npu_tensor
 
     is_npu = is_npu_tensor(forward_args[0])
-    npu_ops = getattr(mod, '_twinkle_npu_fla_ops', None)
+    npu_ops = installed_fla_ops(mod)
     if is_npu:
         if npu_ops is None:
             raise NotImplementedError('Packed GatedDeltaNet on Ascend requires the NPU flash-linear-attention kernels.')

@@ -1,4 +1,5 @@
-"""Real trainer-process -> two vLLM-style TP worker processes, without a model engine."""
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 import asyncio
 import os
 import threading
@@ -182,12 +183,9 @@ def test_direct_authenticated_multi_bucket_transfer_and_reused_buffer(tmp_path, 
 
 
 def _drive_chunked_receive(monkeypatch, *, oom_assembly):
-    """Drive the real ``_receive_weights_from_ipc`` chunked path on one CUDA worker.
-
-    ``oom_assembly=True`` makes the full-tensor GPU assembly allocation raise OutOfMemoryError,
-    simulating a colocated low-headroom sync (defect117 e2e init-crash); the small IPC bucket
-    still maps fine, so only the assembly buffer is starved. Oracle = loaded bytes == source.
-    """
+    """Drive the real ``_receive_weights_from_ipc`` chunked path on one CUDA worker;
+    ``oom_assembly=True`` makes only the full-tensor GPU assembly allocation raise
+    OutOfMemoryError while the small IPC bucket still maps."""
     from twinkle.sampler.vllm_sampler import vllm_worker_extension as extension
     dev = torch.device('cuda', 0)
     src = torch.arange(256, dtype=torch.float32, device=dev)
@@ -247,7 +245,7 @@ def _drive_chunked_receive(monkeypatch, *, oom_assembly):
 
 @pytest.mark.accel(1)
 def test_chunked_assembly_oom_falls_back_to_cpu(monkeypatch):
-    """Low-headroom chunked sync assembles on CPU instead of crashing the engine (defect117)."""
+    """Low-headroom chunked sync assembles on CPU instead of crashing the engine."""
     if not torch.cuda.is_available():
         pytest.skip('CUDA headroom gate')
     loaded, devices, src = _drive_chunked_receive(monkeypatch, oom_assembly=True)

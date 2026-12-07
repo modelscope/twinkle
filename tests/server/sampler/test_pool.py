@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Pool decisions against a controllable driver, without Ray or GPU side effects."""
 import asyncio
 import json
 from functools import partial
@@ -245,6 +244,79 @@ async def test_cold_sample_retry_joins_disconnected_submission(monkeypatch):
         driver.finish.set()
         await pool.shutdown()
         provider.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_tinker_capacity_failure_replays_after_disconnect(monkeypatch):
+    from tests.server.state.fake_backend import FakeBackend
+    from twinkle_server.resources.allocation import CapacityUnavailableError
+    from twinkle_server.state.future_manager import FutureManager
+
+    pool, driver, _ = setup(minimum=0, maximum=1)
+    driver.base_model = 'public-model'
+    futures = FutureManager(FakeBackend(), 300)
+    monkeypatch.setattr('twinkle_server.sampler.pool.controller.get_server_state',
+                        lambda: SimpleNamespace(futures=futures))
+    entered, resume = asyncio.Event(), asyncio.Event()
+    attempts = []
+
+    async def unavailable(instance):
+        attempts.append(instance.identity)
+        entered.set()
+        await resume.wait()
+        raise CapacityUnavailableError('No single-node allocation available for 2 GPU devices')
+
+    monkeypatch.setattr(driver, 'start', unavailable)
+    payload = request('tinker/asample')
+    submission = SampleSubmission('req_capacity', 'fingerprint')
+
+    async def submit():
+        return await pool.request(payload, submission=submission, owner_token='alice')
+
+    original = asyncio.create_task(submit())
+    try:
+        await entered.wait()
+        original.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await original
+        retry = asyncio.create_task(submit())
+        resume.set()
+        response = await retry
+        assert response['status'] == 200
+        assert json.loads(response['body'])['request_id'] == submission.request_id
+        assert await submit() == response
+        record = await futures.get_submission(submission.request_id, submission.fingerprint, 'alice')
+        assert record.status == 'failed' and record.failure.reason_code == 'capacity_unavailable'
+        assert 'public-model' in record.failure.message
+        assert len(attempts) == 1 and driver.calls == []
+
+        untracked = await pool.request(payload)
+        assert untracked['status'] == 409
+        assert '2 GPU' in json.loads(untracked['body'])['error']
+    finally:
+        resume.set()
+        await pool.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_busy_sampler_serves_requests_when_expansion_fails(monkeypatch):
+    from twinkle_server.resources.allocation import CapacityUnavailableError
+
+    pool, driver, _ = setup(minimum=1, maximum=2)
+    try:
+        await pool.request(request())
+
+        async def unavailable(instance):
+            raise CapacityUnavailableError('No capacity for another sampler')
+
+        monkeypatch.setattr(driver, 'start', unavailable)
+        assert (await pool.request(request('tinker/asample')))['status'] == 200
+        await settle_starts(pool)
+        assert len(driver.calls) == 2
+        assert driver.calls[0][0] == driver.calls[1][0]
+    finally:
+        driver.finish.set()
+        await pool.shutdown()
 
 
 @pytest.mark.asyncio
@@ -538,14 +610,8 @@ async def test_partial_control_broadcast_fences_all_participants(fault):
 @pytest.mark.asyncio
 @pytest.mark.parametrize('fault_at,expect_fence', [(1, False), (2, True)])
 async def test_user_error_rejection_fences_only_after_partial_apply(fault_at, expect_fence):
-    """A 4xx Decision_Boundary-left rejection leaves replica state unchanged (RequestRejectedError).
-
-    When the FIRST replica rejects, nothing was applied anywhere and the pool is still
-    homogeneous -- the healthy replicas must NOT be fenced (they keep serving). When a LATER
-    replica rejects after an earlier one already applied, pool state diverged and fencing is
-    still required. Regression gate for the gateway-hang root cause: a pinned-template
-    set_template 400 used to fence the whole pool on every OpenAI chat.
-    """
+    """A 4xx rejection (RequestRejectedError) before any replica applied keeps healthy
+    replicas serving; a rejection after partial apply must fence the diverged pool."""
     pool, driver, _ = setup()
     driver.finish.set()
     await pool.initialize()
@@ -570,8 +636,7 @@ async def test_user_error_rejection_fences_only_after_partial_apply(fault_at, ex
             assert not driver.stopped
             assert len(pool._ready_instances()) == 2
             assert not pool._actions  # a rejection commits nothing
-            # The healthy pool must keep serving immediately after the rejection
-            # (the gateway-hang defect fenced it into an engine restart instead).
+            # The healthy pool must keep serving immediately after the rejection.
             driver.invoke = invoke
             reply = await pool.request(request())
             assert reply['status'] == 200

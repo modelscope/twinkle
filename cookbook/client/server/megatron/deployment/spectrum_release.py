@@ -144,15 +144,19 @@ def activate(root, release, command, timeout):
             release = old['release'] if old['phase'] == 'stopped' else old['previous']
             if release is None:
                 raise RuntimeError('No previous release.')
-        checked_release(root, release)
-        if old['phase'] == 'running' and old['release'] == release:
-            wait_for(root, old, 'ready', timeout)
-            return
+        if command != 'stop':
+            checked_release(root, release)
+            if old['phase'] == 'running' and old['release'] == release:
+                wait_for(root, old, 'ready', timeout)
+                return
         stopped = old
         if old['phase'] == 'running':
             stopped = {**old, 'phase': 'stopped', 'generation': uuid.uuid4().hex}
             write_json(current, stopped)
         wait_for(root, stopped, 'stopped', timeout)
+        if command == 'stop':
+            print(f'Stopped: {stopped["release"]} ({stopped["generation"]})', flush=True)
+            return
         previous = old['previous'] if old['release'] == release else old['release']
         desired = {**stopped, 'release': release, 'phase': 'running', 'previous': previous}
         write_json(current, desired)
@@ -269,7 +273,7 @@ def main():
     stage_cmd.add_argument('--repo', type=Path, required=True)
     stage_cmd.add_argument('--config', type=Path, required=True)
     commands.add_parser('init', help='Select the baseline before installing the Runtime').add_argument('release')
-    for mode in ('switch', 'rollback'):
+    for mode in ('stop', 'switch', 'rollback'):
         activate_cmd = commands.add_parser(mode, help=f'{mode.capitalize()} all ranks after draining requests')
         if mode == 'switch':
             activate_cmd.add_argument('release')
@@ -291,7 +295,7 @@ def main():
             names = ['current', 'head', *(f'rank-{rank}' for rank in RANKS)]
             print(json.dumps({name: read_json(root / f'{name}.json') for name in names}, indent=2))
         else:
-            activate(root, args.release if args.command != 'rollback' else None, args.command,
+            activate(root, getattr(args, 'release', None), args.command,
                      getattr(args, 'timeout', None))
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         cli.exit(1, f'{error}\n')

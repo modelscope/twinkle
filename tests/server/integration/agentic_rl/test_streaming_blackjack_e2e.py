@@ -1,16 +1,9 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Run the actual streaming cookbook against an existing Model/Sampler server.
+"""Run the streaming cookbook against an existing Model/Sampler server.
 
-Run on the server host so the saved adapter files are accessible. Configure
-TWINKLE_SERVER_URL, TWINKLE_SERVER_TOKEN and TWINKLE_TEMPLATE_MODEL_ID, then run:
-
-    TWINKLE_TEST_GPU_E2E=1 pytest --noconftest -q -s tests/server/integration/agentic_rl/test_streaming_blackjack_e2e.py
-
-Use --noconftest: the shared server fixtures start and reset a unit-test Ray
-runtime, whereas this test only connects to the existing server over HTTP.
-
-This checks a finite Blackjack training/publish flow, not learning improvement
-or AgentENV isolation. A run with no informative group is not a passing E2E.
+Run on the server host (needs its checkpoint files) with TWINKLE_SERVER_URL/TOKEN and
+TWINKLE_TEMPLATE_MODEL_ID set, TWINKLE_TEST_GPU_E2E=1, and --noconftest (the shared fixtures
+would start a unit-test Ray runtime instead of connecting over HTTP).
 """
 import importlib.util
 import math

@@ -1,4 +1,4 @@
-# KTO / PreferenceLossBase / distance-metric tests (plan T10a-01..T10a-03, T10a-12, T10a-13).
+# Copyright (c) ModelScope Contributors. All rights reserved.
 import math
 
 import pytest
@@ -10,12 +10,8 @@ from twinkle.loss.infonce import cosine_distance, euclidean_distance, manhattan_
 
 
 def _kto_batch():
-    """Two unpaired completions; labels valid on the first two positions of each row.
-
-    Per-token logps are chosen so the SEQUENCE log-ratios are exactly +1 and -1:
-        row 0 (desirable):   policy [.5, .5] - ref [0, 0]   -> +1.0
-        row 1 (undesirable): policy [-.5, -.5] - ref [0, 0] -> -1.0
-    """
+    """Two unpaired completions, labels valid on the first two positions of each row;
+    sequence log-ratios are exactly +1 (desirable) and -1 (undesirable)."""
     labels = torch.tensor([[7, 8, -100, -100], [7, 8, -100, -100]])
     policy = torch.tensor([[0.5, 0.5, 0.0, 0.0], [-0.5, -0.5, 0.0, 0.0]])
     ref = torch.zeros_like(policy)
@@ -23,7 +19,7 @@ def _kto_batch():
 
 
 class TestKTOLoss:
-    """T10a-01/T10a-02: the KTO prospect-theory formula and the z_KL anchor, hand-computed."""
+    """The KTO prospect-theory formula and the z_KL anchor, hand-computed."""
 
     def test_symmetric_pair_hand_computed(self):
         # beta=0.5, z_kl=0: both sides lose 1 - sigmoid(0.5) = 0.377541.
@@ -88,7 +84,7 @@ class TestKTOLoss:
 
 
 class TestPreferenceLossBase:
-    """T10a-12: the shared base carries ignore_index for every preference subclass."""
+    """The shared base carries ignore_index for every preference subclass."""
 
     def test_kto_is_preference_base(self):
         assert isinstance(KTOLoss(), PreferenceLossBase)
@@ -98,7 +94,7 @@ class TestPreferenceLossBase:
 
 
 class TestDistanceMetrics:
-    """T10a-13: the three Siamese distance metrics, exact hand-computed values."""
+    """The three Siamese distance metrics, exact hand-computed values."""
 
     def test_cosine_orthogonal_is_one(self):
         # [0,3] vs [4,0]: similarity 0 -> distance 1.

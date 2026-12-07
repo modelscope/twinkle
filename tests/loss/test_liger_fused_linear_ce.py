@@ -1,10 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Tests for LigerFusedLinearCrossEntropyLoss.
-
-CPU tests (always run) cover registration + the eval fallback path (standard
-CE from materialised logits). Device tests (Liger kernel on CUDA/NPU) cover the
-fused-path numerical correctness vs CrossEntropyLoss.
-"""
 import pytest
 import torch
 import torch.nn.functional as F
@@ -33,14 +27,8 @@ def _has_accelerator():
 
 
 def _probe_accelerator():
-    """Return ``(device, skip_reason)`` for a device that can actually execute kernels.
-
-    ``is_available()`` only reports that a device exists. A device running against a CANN install
-    whose kernel package is missing or version-mismatched still accepts H2D copies but fails every
-    compute op with ``ACLNN_ERR_INNER_NULLPTR`` (561103, "Parse dynamic kernel config fail").
-    Probing a trivial tensor op once turns that into a skip that carries the real error, instead of
-    one opaque failure per fused-path test.
-    """
+    """Return ``(device, skip_reason)``; probe a trivial tensor op because ``is_available()``
+    only reports existence, not that the device can execute kernels."""
     device = _has_accelerator()
     if device is None:
         return None, 'no CUDA/NPU available for Liger kernel'
@@ -57,13 +45,8 @@ requires_device = pytest.mark.skipif(_DEVICE is None, reason=_DEVICE_SKIP_REASON
 
 
 def _device_fixtures(bs, seq, hidden, vocab, seed, *, ignore_second_half=True, freeze_head=False):
-    """Seeded fixtures built on CPU, then moved to the accelerator.
-
-    The fused and reference paths only need to share the same values, so they are not generated
-    with backend RNG kernels: NPU routes ``randint``/``randn`` through ``aclnnInplaceRandom``, which
-    some CANN builds reject with error 561103. Building on CPU also keeps the fixture identical on
-    CUDA, NPU and CPU-only boxes.
-    """
+    """Seeded fixtures built on CPU then moved to the accelerator: backend RNG kernels can
+    fail on some CANN builds, and CPU generation keeps fixtures identical across devices."""
     assert _DEVICE is not None, _DEVICE_SKIP_REASON
     torch.manual_seed(seed)
     hidden_states = torch.randn(bs, seq, hidden, dtype=torch.float32).to(_DEVICE).requires_grad_(True)
@@ -226,10 +209,8 @@ def test_construction_without_device_is_lazy():
 @requires_liger
 @requires_device
 def test_fused_kernel_failure_falls_back_to_materialised_ce():
-    """When the Liger fused kernel raises (any device/shape), the loss must
-    fall back to materialised-CE via the stashed lm_head weight (NOT its
-    identity-patched forward) and match CrossEntropyLoss; subsequent calls must
-    skip the fused path (broken flag)."""
+    """On a fused-kernel raise, fall back to materialised CE via the stashed lm_head weight
+    (NOT its identity-patched forward) and skip the fused path on subsequent calls."""
     bs, seq, hidden, vocab = 2, 6, 8, 14
     hidden_states, lm_head, labels = _device_fixtures(
         bs, seq, hidden, vocab, seed=5, ignore_second_half=False, freeze_head=True)
@@ -241,9 +222,8 @@ def test_fused_kernel_failure_falls_back_to_materialised_ce():
 
     fused = LigerFusedLinearCrossEntropyLoss(ignore_index=-100, reduction='mean')
 
-    # Force the fused kernel to raise on the first call by swapping the Liger
-    # module for a raising callable (assigning .__call__ on an nn.Module instance
-    # doesn't work — Module.__call__ is class-level).
+    # Swap the Liger module for a raising callable; assigning .__call__ on an nn.Module
+    # instance doesn't work (Module.__call__ is class-level).
     class _Boom:
         def __call__(self, *a, **k):
             raise RuntimeError('simulated fused-kernel failure (e.g. unsupported shape)')

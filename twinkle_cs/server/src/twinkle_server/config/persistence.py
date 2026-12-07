@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Persistence backend configuration model."""
 from __future__ import annotations
 import os
 from typing import Literal
@@ -27,11 +26,8 @@ class PersistenceConfig(BaseModel):
 
     @classmethod
     def from_env(cls) -> PersistenceConfig | None:
-        """Reconstruct a PersistenceConfig from env vars set by the launcher.
-
-        Returns ``None`` when ``TWINKLE_PERSISTENCE_MODE`` is unset, so callers
-        can distinguish "no env-configured persistence" from "memory mode".
-        """
+        """Reconstruct from launcher env vars; ``None`` when
+        ``TWINKLE_PERSISTENCE_MODE`` is unset (distinct from memory mode)."""
         mode = os.environ.get('TWINKLE_PERSISTENCE_MODE')
         if not mode:
             return None

@@ -1,6 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""One named controller actor per server namespace."""
-
 from __future__ import annotations
 import asyncio
 import time
@@ -122,9 +120,8 @@ class TrainingControllerActor:
             await asyncio.sleep(self.config.sweep_interval_s)
 
     async def _recover_lost_state(self):
-        # Reconstruct enough ownership for the next epoch to fail pending
-        # futures and terminate compute. Sessions were lost, so old handles
-        # cannot be reused, even while these rows are being restored.
+        # Reconstruct ownership so the next epoch fails pending futures and terminates
+        # compute; lost sessions mean old handles cannot be reused.
         failure = FutureFailureRecord(
             reason_code="orphaned_replica",
             attribution="server",
@@ -177,7 +174,7 @@ class TrainingControllerActor:
             if base_model is None or instance.base_model == base_model
         ]
         return {
-            "ready": self.core._ready and self.core.residents_ready,
+            "ready": self.core._ready and self.core.residents_ready(base_model),
             "epoch": self.core.epoch,
             "instances": instances,
         }

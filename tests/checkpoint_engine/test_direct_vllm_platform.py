@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""CUDA and Ascend must use the same device-paired direct transport."""
 import asyncio
 import pickle
 import sys

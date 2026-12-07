@@ -1,12 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""#10071: the CP split and its inverse must restore the original token order.
-
-Context parallelism slices each packed segment into ``2*cp`` chunks and gives rank ``r`` chunks
-``[r, 2*cp-1-r]`` (load-balanced). If the inverse gather put those chunks back in a different order,
-every CP rank would score a permuted sequence: token ``i``'s prediction would be matched against a
-neighbour's label while every shape still checks out. The two functions are exclusive inverses, so a
-round trip over distinguishing values proves the order survives.
-"""
+"""CP split and its inverse gather must restore the original token order: rank r holds chunks
+[r, 2*cp-1-r] of each packed segment, and the gather must put them back in that order."""
 import os
 import socket
 

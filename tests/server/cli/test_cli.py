@@ -1,9 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Typer CLI tests.
-
-Pins the behaviour of the launcher CLI (``twinkle_server.cli.app``): config
-loading and env-var overrides.
-"""
+"""Typer launcher CLI: config loading and env-var overrides."""
 from __future__ import annotations
 
 import json

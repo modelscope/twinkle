@@ -1,11 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Env-gated probe files: diagnostic JSON lines a user opts into when debugging a run.
-
-One environment variable names a directory; every probe that shares it appends its own JSON-lines file
-under it. A probe explains a run, it is never part of it: when there is nowhere to write -- the variable
-is unset, the mount is full or read-only, the directory cannot be created -- the record is dropped and the
-failure is logged once per variable per process.
-"""
+"""Env-gated diagnostic JSON-lines probes; write failures are dropped and logged once, never raised."""
 import json
 import os
 
@@ -19,11 +13,10 @@ _reported: set = set()
 
 
 class ProbeFile:
-    """One JSON-lines file a probe appends to, under the directory ``$<env_var>`` names.
+    """One JSON-lines file under the directory ``$<env_var>`` names.
 
-    Enter it to create the directory and open the file for appending; a variable that is unset or a file
-    that cannot be opened yields a closed probe whose :meth:`write` is a no-op. Raising here would let a
-    debugging aid fail the step or drop the completion event it was recording.
+    Enter to open for appending; an unset variable or unopenable file yields a closed probe
+    whose writes are no-ops, so a debugging aid never fails the step.
     """
 
     def __init__(self, env_var: str, filename: str):
@@ -82,8 +75,7 @@ class ProbeFile:
 def append_probe(env_var: str, filename: str, record: dict) -> None:
     """Append ``record`` as one JSON line to ``$<env_var>/<filename>``; a no-op when ``env_var`` is unset.
 
-    For one record per call. A probe that writes a batch reuses one :class:`ProbeFile` instead of
-    reopening the file per record.
+    For one record per call; batch writers should reuse one :class:`ProbeFile`.
     """
     with ProbeFile(env_var, filename) as probe:
         probe.write(record)

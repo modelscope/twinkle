@@ -1,16 +1,7 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""vLLM Worker Extension for weight synchronization.
-
-This module provides a Worker extension class that enables weight
-synchronization from training to vLLM inference workers via collective_rpc.
-
-The extension class is injected into vLLM workers via the `worker_extension_cls`
-parameter and provides methods for:
-- Direct weight loading via model.load_weights()
-- LoRA adapter loading via add_lora()
-
-Reference: verl's vLLMColocateWorkerExtension implementation.
-"""
+"""vLLM worker extension for weight synchronization via collective_rpc (direct ``load_weights`` and
+LoRA ``add_lora``), injected through ``worker_extension_cls``.
+Reference: verl's vLLMColocateWorkerExtension implementation."""
 import ctypes
 import gc
 import os
@@ -85,14 +76,8 @@ def _rebuild_ipc(handle, device_id: Optional[int] = None) -> torch.Tensor:
 
 
 def _ipc_handle_signature(handle) -> Optional[tuple]:
-    """Derive a stable signature for an accelerator IPC handle.
-
-    ``reduce_tensor`` returns ``(func, args)`` where ``args`` contains the
-    IPC storage handle bytes, storage size, ref-counter handle, etc.
-    Two handles are equivalent (i.e. map the same device memory region) when
-    these inner fields match. We hash only the parts that are picklable and
-    comparable to avoid accidental mismatches due to local objects.
-    """
+    """Derive a stable signature for an accelerator IPC handle: two handles map the same device
+    memory region when their inner fields match; only picklable/comparable parts are hashed."""
     try:
         _, args = handle
     except Exception:
@@ -119,16 +104,15 @@ def _rebuild_shared_memory(name: str, size: int):
     return tensor, shm
 
 
+def _fc_weight_sum(model) -> float | None:
+    """Sum of the draft head's ``fc.weight``; None when the draft architecture has no such head."""
+    weight = next((p for n, p in model.named_parameters() if n.endswith('fc.weight')), None)
+    return float(weight.float().sum()) if weight is not None else None
+
+
 class TwinkleWorkerExtension:
-    """Extension class for vLLM workers to support weight synchronization.
-
-    Mixed into vLLM's Worker class via ``worker_extension_cls``.  Methods
-    are called from the vLLMSampler Ray actor through
-    ``AsyncLLM.collective_rpc()``.
-
-    Usage:
-        worker_extension_cls="twinkle.sampler.vllm_sampler.vllm_worker_extension.TwinkleWorkerExtension"
-    """
+    """Extension mixed into vLLM's Worker via ``worker_extension_cls``; methods are called from the
+    vLLMSampler Ray actor through ``AsyncLLM.collective_rpc()``."""
 
     def __new__(cls, *args, **kwargs):
         from twinkle.patch.vllm_lora_weights import VLLMLoraWeights
@@ -171,13 +155,8 @@ class TwinkleWorkerExtension:
         }
 
     def _delta_update_info_for_this_worker(self, update_info: List[Dict]) -> Dict:
-        """Pick this worker's entry from a per-worker ``update_info`` list.
-
-        Same indexing as vLLM's GPU ``Worker.update_weights``: ``data_parallel_index * world_size + rank``
-        (a list indexed by global worker rank across data-parallel replicas). vllm-ascend's
-        ``NPUWorker.update_weights`` only accepts a dict, so the entry is selected here instead of relying
-        on the worker class to do it.
-        """
+        """Pick this worker's entry from a per-worker ``update_info`` list, indexed by
+        ``data_parallel_index * world_size + rank`` (vllm-ascend's worker only accepts a dict)."""
         parallel_config = getattr(getattr(self, 'vllm_config', None), 'parallel_config', None)
         dp_index = int(getattr(parallel_config, 'data_parallel_index', 0) or 0)
         world_size = int(getattr(parallel_config, 'world_size', 1) or 1)
@@ -209,9 +188,7 @@ class TwinkleWorkerExtension:
         from twinkle.patch.vllm_moe_loader import VLLMMoEWeights
         VLLMMoEWeights()(self.model_runner.model)
 
-    # -----------------------------------------------------------------
     # Public API — called via collective_rpc from VLLMEngine
-    # -----------------------------------------------------------------
 
     def weight_sync_metadata(self):
         """One endpoint per physical worker, cached across full-weight publications."""
@@ -257,18 +234,11 @@ class TwinkleWorkerExtension:
         auth_key,
         independent,
     ) -> None:
-        """Receive and load weights via ZMQ + device IPC/SHM.
+        """Receive and load weights via ZMQ + device IPC/SHM, in buckets.
 
-        Called via ``collective_rpc("update_weights_from_ipc", ...)`` from
-        :meth:`VLLMEngine.update_weights`.  The VLLMEngine sends weights
-        in buckets over a ZMQ REQ/REP channel backed by device IPC
-        (accelerator tensors) or shared memory (CPU tensors).
-
-        In the shared-bucket path, only TP rank 0 communicates with the VLLMEngine over
-        ZMQ.  It broadcasts the IPC handle and bucket metadata to other
-        ranks via ``torch.distributed``, so every rank can read the shared
-        buffer and call ``load_weights`` for its own TP shard. ``independent=True``
-        instead connects each worker to its own colocated sender.
+        In the shared-bucket path only TP rank 0 talks to the sender; it broadcasts the IPC handle and
+        bucket metadata to the other ranks, which load their own TP shard. ``independent=True`` instead
+        connects each worker to its own colocated sender.
 
         Args:
             peft_config: If provided with base_sync_done, loads as LoRA.
@@ -282,8 +252,7 @@ class TwinkleWorkerExtension:
         from twinkle.checkpoint_engine.zmq_auth import recv_auth_pyobj
 
         if self.device is None:
-            # fix: In some worker paths, omitting local_rank can pick the wrong device / trigger get_device arg issues.
-            # fix: Pass local_rank when available so each worker binds to the expected local device.
+            # Pass local_rank when available so each worker binds to the expected local device.
             local_rank = getattr(self, 'local_rank', None)
             device_str = Torch.get_device(local_rank)
             logger.info(f'vLLM worker bind device: local_rank={local_rank}, device={device_str}')
@@ -361,12 +330,8 @@ class TwinkleWorkerExtension:
 
             if not use_shm:
                 handle = comm_metadata
-                # All TP ranks rebuild the IPC buffer from the same handle.
-                # Device IPC allows any process on the same node to map the memory.
-                # Reuse a cached buffer across syncs when the sender reuses the
-                # same IPC handle: this avoids creating a fresh device IPC mapping
-                # per sync, which the driver releases lazily and is the root
-                # cause of the apparent GPU memory growth under frequent syncs.
+                # All TP ranks rebuild the IPC buffer from the same handle. Reuse the cached buffer
+                # when the sender reuses the handle: fresh per-sync mappings grow GPU memory.
                 handle_signature = _ipc_handle_signature(handle)
                 cached_buffer = getattr(self, '_twinkle_ipc_buffer', None)
                 cached_signature = getattr(self, '_twinkle_ipc_handle_signature', None)
@@ -464,10 +429,8 @@ class TwinkleWorkerExtension:
 
                     state = partial_tensors.get(name)
                     if state is None:
-                        # Colocated low-headroom sync: the full-tensor assembly buffer can exceed the
-                        # free GPU memory left after the trainer + engine weights (defect117). Fall back
-                        # to CPU so the receive completes instead of crashing the EngineCore; the bucket
-                        # copy_ below already crosses devices, and _load_weights stages onto the target.
+                        # Colocated low-headroom sync: the assembly buffer may exceed free GPU memory;
+                        # fall back to CPU so the receive completes (the copy_ below crosses devices).
                         try:
                             assembly = torch.empty(total_nbytes, dtype=torch.uint8, device=buffer.device)
                         except torch.OutOfMemoryError:
@@ -520,9 +483,8 @@ class TwinkleWorkerExtension:
                     # Finish loading views (including asynchronous copies) BEFORE that ACK.
                     self._load_weights(weights, peft_config=peft_config, base_sync_done=base_sync_done)
 
-                # Wait for this worker's own clones out of the shared buffer. Pass the device
-                # explicitly: TP workers inherit the actor's LOCAL_RANK, so the default would
-                # point at the wrong card.
+                # Wait for this worker's own clones out of the shared buffer; pass the device explicitly
+                # (TP workers inherit the actor's LOCAL_RANK, so the default would point at the wrong card).
                 Torch.synchronize(self.device)
                 if borrow_bucket:
                     # Keep direct IPC mappings alive until queued device copies finish.
@@ -571,9 +533,8 @@ class TwinkleWorkerExtension:
             assembled = None
             state = None
         finally:
-            # Close the REP socket on EVERY exit (timeout/metadata raises and the
-            # empty-sync return included): a leaked open socket makes a later GC of
-            # the cached context block forever in __del__ -> destroy -> term().
+            # Close the REP socket on EVERY exit: a leaked open socket makes a later GC of the
+            # cached context block forever in __del__ -> destroy -> term().
             if is_driver and socket is not None:
                 socket.close()
         del buffer
@@ -599,16 +560,8 @@ class TwinkleWorkerExtension:
         peft_config: Optional[Dict] = None,
         base_sync_done: bool = False,
     ) -> None:
-        """Load weights received from the checkpoint engine.
-
-        Called via ``collective_rpc("load_synced_weights", kwargs=...)``
-        from :meth:`VLLMEngine.update_weights`.
-
-        Two modes:
-        - **Base model** (``base_sync_done=False``):
-          Strips PEFT prefixes and loads via ``model.load_weights()``.
-        - **LoRA adapter** (``base_sync_done=True`` + ``peft_config``):
-          Converts names to vLLM LoRA format and loads via ``add_lora()``.
+        """Load weights received from the checkpoint engine: base model via ``model.load_weights()``,
+        or LoRA (``base_sync_done=True`` + ``peft_config``) via ``add_lora()``.
 
         Args:
             weights: Dict mapping weight names to tensors.
@@ -626,9 +579,7 @@ class TwinkleWorkerExtension:
         gc.collect()
         Torch.empty_cache()
 
-    # -----------------------------------------------------------------
     # Internal helpers
-    # -----------------------------------------------------------------
 
     @contextmanager
     def _reload_moe_weights(self, peft_config, base_sync_done):
@@ -669,48 +620,24 @@ class TwinkleWorkerExtension:
 
     @staticmethod
     def _convert_peft_to_vllm_lora_name(name: str) -> str:
-        """Convert PEFT LoRA weight name to vLLM format.
-
-        PEFT names look like:
-            base_model.model.model.layers.0.self_attn.q_proj.lora_A.default.weight
-        vLLM expects:
-            base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight
-
-        Only the adapter-name segment (e.g. ``.default.``) between
-        ``lora_A``/``lora_B`` and ``weight`` needs to be removed.
-        """
+        """Convert PEFT LoRA weight names to vLLM format: remove the adapter-name segment
+        (e.g. ``.default.``) between ``lora_A``/``lora_B`` and ``weight``."""
         name = re.sub(r'\.lora_A\.[^.]+\.', '.lora_A.', name)
         name = re.sub(r'\.lora_B\.[^.]+\.', '.lora_B.', name)
         return name
 
-    # Stacked parameter mapping matching vLLM Qwen2 model:
-    # (stacked_param_name, source_shard_name, shard_id)
     def _load_weights(
         self,
         weights: List[Tuple[str, torch.Tensor]],
         peft_config: Optional[Dict],
         base_sync_done: bool,
     ) -> None:
-        """Load a batch of weights into vLLM.
-
-        Two modes:
-
-        * **LoRA mode** (``peft_config`` set and ``base_sync_done=True``):
-          loads weights as a tensor-based LoRA adapter via ``add_lora()``.
-        * **Base model mode** (all other cases): delegates to
-          ``model.load_weights()`` which handles stacked-parameter merging
-          (q/k/v → qkv, gate/up → gate_up) and prefix mapping internally.
-
-        Weight names are expected to arrive **already normalised** by the
-        sender (``TransformersModel.send_weights`` /
-        ``MegatronModel.send_weights``), so no name transformation is done
-        here.
+        """Load a batch of weights into vLLM: LoRA mode (``peft_config`` + ``base_sync_done=True``)
+        via ``add_lora()``, otherwise ``model.load_weights()`` (which handles stacked-parameter
+        merging and prefix mapping). Names must arrive already normalised by the sender.
         """
-        # The last point before these tensors become vLLM's own weights. Every transport (device IPC,
-        # shared memory, chunked reassembly) and every call site (borrowed bucket, cloned bucket, LoRA
-        # accumulation, the collective_rpc path) funnels through here, so one record covers them all.
-        # Tagged with this worker's rank because each TP worker loads its own shard. Recorded before
-        # the LoRA name conversion below so the names pair with the sender's.
+        # The last point before these tensors become vLLM's own weights: every transport and call
+        # site funnels through here. Recorded before the LoRA name conversion, tagged with the rank.
         from twinkle.checkpoint_engine.weight_keys import record_weight_fingerprint
         for _seq, (_name, _tensor) in enumerate(weights):
             record_weight_fingerprint('vllm_worker', 'recv', _seq, _name, _tensor,
@@ -737,9 +664,8 @@ class TwinkleWorkerExtension:
             if not converted:
                 return
 
-            # vLLM's LoRA MoE wrapper (FusedMoEWithLoRA) exposes no load_weights, so the
-            # model-level AutoWeightsLoader cannot resolve expert tensors against it.
-            # Dispatch that slice straight to the wrapped runner's fused/per-expert loader.
+            # FusedMoEWithLoRA exposes no load_weights, so dispatch the expert slice straight to
+            # the wrapped runner's fused/per-expert loader.
             remaining = self._load_lora_wrapped_moe_experts(converted)
             self.model_runner.model.load_weights(remaining)
             self._load_drafter_weights(converted)
@@ -747,26 +673,10 @@ class TwinkleWorkerExtension:
             logger.info(f'Loaded {len(converted)} base weights')
 
     def _load_lora_wrapped_moe_experts(self, weights: List[Tuple[str, torch.Tensor]]) -> List[Tuple[str, torch.Tensor]]:
-        """Load expert tensors of LoRA-wrapped MoE layers via the wrapped runner.
-
-        vLLM 0.27.1 wraps ``experts`` as ``FusedMoEWithLoRA`` when ``enable_lora`` is on.
-        The wrapper has no ``load_weights``, so ``AutoWeightsLoader`` recurses into its
-        children and rejects every expert name (fused HF ``experts.gate_up_proj`` /
-        ``experts.down_proj`` 3-D tensors from transformers>=5 fused-MoE checkpoints, or
-        per-expert ``experts.{i}.gate_proj.weight`` from Megatron) with ValueError — the
-        only child is ``base_layer``. The wrapped ``MoERunner`` DOES carry the proper
-        loader (``RoutedExperts.load_weights``: fused-3D orientation, per-expert mapping,
-        TP/EP sharding), so route the expert slice of the stream to it directly.
-
-        ``routed_experts.lora_base_layer_prefix`` ('base_layer.', set by the wrapper)
-        targets the legacy full-checkpoint-name mapping; in this runner-relative dispatch
-        it would bake 'base_layer.' into the resolved param attribute and break the
-        getattr lookup, so it is cleared for the load and restored afterwards.
-
-        Returns the weights NOT consumed here (everything outside the wrapped experts),
-        which continue through the normal model-level loader. Non-LoRA engines and
-        non-MoE models are untouched (no wrapped modules -> identity).
-        """
+        """Load expert tensors of LoRA-wrapped MoE layers via the wrapped runner (the wrapper has no
+        ``load_weights``). ``lora_base_layer_prefix`` is cleared for the load and restored afterwards,
+        or it would break the runner-relative getattr lookup. Returns the weights NOT consumed here;
+        non-LoRA engines and non-MoE models pass through untouched."""
         try:
             from vllm.lora.layers.fused_moe import FusedMoEWithLoRA
         except ImportError:
@@ -799,24 +709,11 @@ class TwinkleWorkerExtension:
 
     @staticmethod
     def _repack_derived_weights(root: torch.nn.Module) -> int:
-        """Recompute parameters that a backend derives from a *source* weight at load time.
+        """Recompute parameters that a backend derives from a *source* weight at load time (e.g.
+        vllm-ascend's packed conv1d copy), which ``load_weights`` alone does not refresh.
 
-        ``load_weights`` only writes the tensors the training side sends; whatever the model
-        computed from them during ``process_weights_after_loading`` keeps the values it saw when
-        the model was built. On Ascend that is not a rounding detail: vllm-ascend's GDN kernel
-        reads ``conv1d.ascend_conv1d_weight``, a kernel-layout copy of ``conv1d.weight`` that only
-        a repack refreshes ("Register the packed weight and repack it after every source load" --
-        ``vllm_ascend/ops/gdn.py``), and its own repack is wired to ``process_weights_after_loading``.
-        A full-sync therefore leaves every hybrid layer convolving with its initial random weights
-        while all other tensors match the trainer bit for bit. CUDA models expose no such hook, so
-        the walk finds nothing there and costs one pass over ``modules()``.
-
-        Two passes, on purpose. The hook is backend-private and optional, so a backend that renames
-        or drops it would be repaired silently by the second pass, which keys off the packed
-        *parameter* (``refresh_derived_weights``, already used by the delta path) and validates the
-        layout instead of silently skipping modules it does not recognise. Neither pass hides a
-        failure: a sync that cannot repack must fail, because the alternative is a rollout that
-        looks healthy and emits garbage.
+        Two passes: the backend-private ``_pack_conv_weights`` hook, then ``refresh_derived_weights``
+        keyed off the packed parameter. A sync that cannot repack must fail, not roll out garbage.
         """
         from twinkle.sampler.vllm_sampler.delta.weight_update_utils import refresh_derived_weights
 
@@ -837,17 +734,13 @@ class TwinkleWorkerExtension:
     def _drafter_model(self):
         """The speculative-decoding draft model, or None when there is no weight-bearing drafter.
 
-        vLLM keeps the drafter as a *separate* ``nn.Module`` (``EagleProposer.model`` and friends,
-        built by its own ``get_model()``), and the target model's ``load_weights`` deliberately skips
-        the MTP / draft keys -- ``deepseek_v2`` bails out on ``get_spec_layer_idx_from_weight_name``,
-        ``qwen3_next`` on a ``mtp.`` prefix. So MTP weights arrive, are dropped by the target, and the
-        drafter is never touched by anything vLLM exposes: there is no ``update_weights`` for it.
-        Left alone, an RL run keeps rolling out with the draft head it started with, and the
-        acceptance rate quietly decays as the target moves away from it.
-
-        n-gram and suffix-decoding proposers have no model at all; those return None legitimately.
+        The drafter is a separate ``nn.Module`` and the target's ``load_weights`` skips draft keys,
+        so it must be fed explicitly. n-gram/suffix proposers have no model and return None.
         """
+        # The v2 runner keeps the proposer on ``speculator``; older releases use ``drafter``.
         drafter = getattr(self.model_runner, 'drafter', None)
+        if drafter is None:
+            drafter = getattr(self.model_runner, 'speculator', None)
         if drafter is None:
             return None
         model = getattr(drafter, 'model', None)
@@ -872,35 +765,33 @@ class TwinkleWorkerExtension:
     def _load_drafter_weights(self, weights: list[tuple[str, torch.Tensor]]) -> None:
         """Feed the same weight stream to the drafter, which keeps only what it owns.
 
-        The whole stream is handed over (not a filtered subset) because the key -> draft-parameter
-        mapping belongs to the drafter: ``Qwen3NextMTP`` rewrites ``mtp.`` to ``model.``,
-        ``DeepSeekMTP`` filters by spec-layer index, and both also need the shared embedding under
-        main-model names.
-
-        Logged because a name mismatch here is invisible: vLLM's target loader drops the draft keys
-        silently, so the draft would keep its launch-time head until the acceptance rate collapses.
+        The whole stream is handed over (not a filtered subset): the key -> draft-parameter mapping
+        belongs to the drafter. Logged because a name mismatch here would otherwise be invisible.
         """
         drafter_model = self._drafter_model()
         if drafter_model is None:
             return
         mtp_tensors = [name for name, _ in weights if 'mtp.' in name]
-        before = float(next(
-            (p for n, p in drafter_model.named_parameters() if n.endswith('fc.weight')), torch.zeros(())).sum())
+        has_head = any(name.endswith('fc.weight') for name, _ in weights)
+        before = _fc_weight_sum(drafter_model) if has_head else None
         self.feed_drafter(drafter_model, weights)
-        after = float(next(
-            (p for n, p in drafter_model.named_parameters() if n.endswith('fc.weight')), torch.zeros(())).sum())
+        after = None
+        if has_head:
+            # ``load_weights`` only queues its copies; without draining them this reads the old values.
+            Torch.synchronize(self.device)
+            after = _fc_weight_sum(drafter_model)
         # One call per bucket: most buckets carry no MTP tensors, so keep those off the info level.
-        log = logger.info if mtp_tensors else logger.debug
-        log(f'Drafter sync: {len(mtp_tensors)} MTP tensors, fc.weight {before} -> {after}')
+        log = logger.info if (mtp_tensors or has_head) else logger.debug
+        detail = f', fc.weight {before:.4f} -> {after:.4f}' if after is not None else ''
+        log(f'Drafter sync: {len(mtp_tensors)} MTP tensors{detail}')
 
     def get_state_keys(self):
         """Return internal parameter names; each loader adapts its own input names."""
         keys = list(self.model_runner.model.state_dict().keys())
         drafter_model = self._drafter_model()
         if drafter_model is not None:
-            # The union, because callers use these keys to decide how to *name* what they send
-            # (e.g. whether a LoRA base layer keeps its ``.base_layer`` suffix). Reporting only the
-            # target's keys would make those decisions wrong for every MTP weight.
+            # The union: callers use these keys to decide how to name what they send, so reporting
+            # only the target's keys would be wrong for every MTP weight.
             keys.extend(drafter_model.state_dict().keys())
         return keys
 

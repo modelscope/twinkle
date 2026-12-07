@@ -1,21 +1,9 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Guards for multimodal media loading: SSRF-safe URL fetching and a local-path allowlist.
+"""SSRF-safe media fetching and a local-path allowlist.
 
-Two defenses shared by every media entry point (template encoding and the vision
-tools -- which together cover training-dataset rows and serving requests):
-
-* :func:`safe_http_get` resolves the host and rejects non-public targets
-  (private / loopback / link-local / reserved / multicast ranges -- the cloud
-  metadata endpoint 169.254.169.254 is link-local) BEFORE the request, then
-  follows redirects manually and re-validates every hop: a public URL that
-  redirects to an internal address is an exfiltration attempt, not a media file.
-* :func:`checked_media_path` gates local reads on the ``SWIFT_MEDIA_ALLOWED_DIRS``
-  allowlist (colon-separated, the same variable legacy swift reads, so one ops
-  contract covers both). Unset means unrestricted: the single-node training
-  case, where dataset rows legitimately reference files anywhere on disk.
-
-Both raise ``ValueError`` naming the refused target, so a refused fetch is loud
-rather than a silently missing image.
+``safe_http_get`` rejects non-public targets and re-validates every redirect hop;
+``checked_media_path`` gates local reads on ``SWIFT_MEDIA_ALLOWED_DIRS`` (colon-separated,
+unset means unrestricted). Both raise ``ValueError`` naming the refused target.
 """
 
 from __future__ import annotations
@@ -36,13 +24,7 @@ _MAX_REDIRECTS = 5
 
 
 def _assert_public_host(host: str) -> None:
-    """Refuse hosts whose ANY resolved address is non-public.
-
-    All addresses are checked (not just the first) so a DNS name that answers
-    with both a public and a private address cannot slip through; resolving
-    once and connecting later is the DNS-rebinding window this closes on the
-    resolve side.
-    """
+    """Refuse hosts whose ANY resolved address is non-public, closing the DNS-rebinding window."""
     try:
         addrinfos = socket.getaddrinfo(host, None)
     except socket.gaierror as exc:
@@ -59,12 +41,9 @@ def _assert_public_host(host: str) -> None:
 def safe_http_get(url: str, *, timeout: float = 30.0, session: Optional[requests.Session] = None) -> requests.Response:
     """GET a public http(s) URL, validating the target address at every redirect hop.
 
-    A caller-supplied ``session`` keeps its own retry policy and connection pool;
-    redirects are still followed here (``allow_redirects=False`` per hop) because
-    the validation must see -- and refuse -- each intermediate location. Raises
-    ``ValueError`` for a refused target or a redirect loop past the cap; HTTP
-    error statuses raise through ``raise_for_status`` as a plain ``requests`` call
-    would.
+    A caller-supplied ``session`` keeps its retry policy and pool; redirects are followed here
+    so each hop is validated. Raises ``ValueError`` for a refused target or too many redirects;
+    HTTP errors raise via ``raise_for_status``.
     """
     own_session = session is None
     if own_session:
@@ -92,12 +71,10 @@ def safe_http_get(url: str, *, timeout: float = 30.0, session: Optional[requests
 
 
 def checked_media_path(path: str) -> str:
-    """Return ``path`` unchanged when it lies inside the media allowlist.
+    """Return ``path`` unchanged when inside the ``SWIFT_MEDIA_ALLOWED_DIRS`` allowlist (unset = unrestricted).
 
-    The allowlist (``SWIFT_MEDIA_ALLOWED_DIRS``, colon-separated) is unset by
-    default, which leaves local reads unrestricted -- the single-node training
-    case. When set, every path is resolved through ``realpath`` first, so
-    symlinks and ``..`` segments cannot traverse out of an allowed directory.
+    Paths are resolved through ``realpath`` first, so symlinks and ``..`` cannot escape an
+    allowed directory.
     """
     allowed = os.environ.get(MEDIA_ALLOWED_DIRS_ENV, '').strip()
     if not allowed:

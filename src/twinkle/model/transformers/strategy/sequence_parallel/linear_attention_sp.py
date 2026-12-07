@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 import warnings
 from functools import wraps
 from importlib import import_module
@@ -16,6 +18,7 @@ from twinkle.model.transformers.strategy.sequence_parallel.utils import (
     seq_to_head_shard,
 )
 from twinkle.patch import Patch
+from twinkle.utils.transformers_utils import iter_gated_delta_net_classes
 
 if is_flash_linear_attention_available():
     from fla.modules.convolution import causal_conv1d as _FLA_CAUSAL_CONV1D_FN
@@ -76,7 +79,7 @@ def _apply_conv_activation(x: torch.Tensor, activation) -> torch.Tensor:
 def _linear_attention_kernels(mod: torch.nn.Module, hidden_states: torch.Tensor):
     """Choose SP kernels without replacing the native HF layer's operators."""
     on_npu = npu.is_npu_tensor(hidden_states)
-    npu_ops = getattr(mod, '_twinkle_npu_fla_ops', None)
+    npu_ops = npu.installed_fla_ops(mod)
     if on_npu and npu_ops is not None:
         return *npu_ops, False
 
@@ -90,10 +93,8 @@ def _linear_attention_kernels(mod: torch.nn.Module, hidden_states: torch.Tensor)
         backend=None,
         cu_seqlens=None,
     ):
-        # Fallback priority:
-        # 1. flash-linear-attention kernels handle padding_free/packed cu_seqlens and are selected above.
-        # 2. causal-conv1d package accelerates non-packed convolution when flash-linear-attention is unavailable.
-        # 3. plain torch conv1d is the final non-packed fallback.
+        # Fallback priority: flash-linear-attention (packed-aware, selected above) > causal-conv1d
+        # (non-packed) > plain torch conv1d.
         del backend
         if cu_seqlens is not None:
             raise NotImplementedError(
@@ -127,20 +128,6 @@ def _linear_attention_kernels(mod: torch.nn.Module, hidden_states: torch.Tensor)
                                               torch_chunk_gated_delta_rule)
     warnings.warn(_SP_LINEAR_KERNEL_FALLBACK_WARNING, stacklevel=2)
     return _torch_causal_conv1d_fn, torch_chunk_gated_delta_rule, True
-
-
-def _iter_qwen35_gated_delta_net_classes():
-    class_specs = (
-        ('transformers.models.qwen3_5.modeling_qwen3_5', 'Qwen3_5GatedDeltaNet'),
-        ('transformers.models.qwen3_5_moe.modeling_qwen3_5_moe', 'Qwen3_5MoeGatedDeltaNet'),
-        ('transformers.models.qwen4_exp.modeling_qwen4_exp', 'Qwen4ExpTextGatedDeltaNet'),
-    )
-    for module_name, class_name in class_specs:
-        try:
-            modeling_module = import_module(module_name)
-            yield getattr(modeling_module, class_name)
-        except Exception:
-            continue
 
 
 def _get_local_conv_weights(
@@ -201,10 +188,8 @@ class Qwen3_5GatedDeltaNetUlyssesPatch(Patch):
                 hidden_states.shape[1],
                 sequence_parallel_context,
             )
-            # Ulysses alignment padding can put zeroed padding rows in any local shard,
-            # including batch==1 shards that apply_mask_to_padding_states skips. Mask the
-            # padding rows explicitly so they stay zero in forward AND backward, matching
-            # the FA2 varlen unpad semantics for sequence-parallel padding rows.
+            # Ulysses alignment padding can land in any local shard (even batch==1 shards that
+            # apply_mask_to_padding_states skips); mask padding rows explicitly in fwd and bwd.
             hidden_states = hidden_states * local_attention_mask.to(hidden_states.dtype)[:, :, None]
         else:
             hidden_states = apply_mask_to_padding_states(hidden_states, local_attention_mask)
@@ -342,7 +327,7 @@ class Qwen3_5GatedDeltaNetUlyssesPatch(Patch):
             raise NotImplementedError('Qwen3.5 linear attention sequence parallel does not support rp_world_size > 1 '
                                       '(derived ring attention).')
 
-        for gated_delta_net_cls in _iter_qwen35_gated_delta_net_classes():
+        for gated_delta_net_cls in iter_gated_delta_net_classes():
             if getattr(gated_delta_net_cls, '_twinkle_sp_linear_patched', False):
                 continue
 

@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Sampler-shaped adapter for external generation APIs."""
 
 from typing import Any, Literal, Optional, Union
 
@@ -45,19 +44,16 @@ def _normalise_assistant(reply: Any, turn: int) -> dict[str, Any]:
 
 
 class APISampler:
-    """Normalize one :class:`API` turn into a :class:`SampledSequence`.
+    """Normalize one :class:`API` turn into a :class:`SampledSequence`; also sampler-shaped (:meth:`sample`).
 
-    Holds the local ``template`` (an API turn's text must be tokenised the way
-    the trainer reads it back, not by the endpoint) and the tool schema the
-    endpoint should see; both live on the complete trajectory.
-
-    Also sampler-shaped (:meth:`sample`), so a rollout takes it in place of a sampler.
+    With a local ``template`` the turn is tokenised locally and carries token ids;
+    without one the turn is adopted on the message list only and carries no tokens.
     """
 
     def __init__(
         self,
         api: API,
-        template: Template,
+        template: Template | None = None,
         *,
         tools: list[dict[str, Any]] | None = None,
         appended_as: Literal["demonstration", "context"] = "demonstration",
@@ -65,6 +61,8 @@ class APISampler:
     ):
         """
         Args:
+            template: the local template to tokenise the reply with; ``None`` when the
+                served model has no local copy (the reply then stays text-only).
             appended_as: how the turn enters training -- ``'demonstration'``
                 (scored by SFT, skipped by RL) or ``'context'`` (no loss).
                 ``'completion'`` is refused: it would claim a per-token log-prob
@@ -87,9 +85,8 @@ class APISampler:
     ) -> SampledSequence:
         """Generate one external turn in the callback's normalized shape.
 
-        ``adapter_kwargs`` (``adapter_path`` / ``use_base_model``) name a weight
-        set the API does not have; they are accepted and ignored so callback code
-        can forward the same values to either backend.
+        ``adapter_kwargs`` (``adapter_path`` / ``use_base_model``) name a weight set
+        the API does not have; they are accepted and ignored.
         """
         if sampling_params is None:
             sampling_params = SamplingParams()
@@ -118,14 +115,20 @@ class APISampler:
         turn = sum(message.get("role") == "assistant" for message in messages) + 1
         reply = _normalise_assistant(reply, turn)
 
-        if "input_ids" not in feature:
-            feature = self.template.encode_prompt(feature, backend="transformers")
-        new_tokens = encode_appended_turn(messages, reply, self.template, tools)
-        # The reply is already a decoded message: append it through the template's single
-        # "append one turn" entry, which owns the messages / engine ids / reasoning_started
-        # bookkeeping, instead of re-deriving that tail here.
-        new_input_feature = self.template.append_completion(
-            feature, new_tokens, appended_as=self.appended_as, message=reply)
+        if self.template is None:
+            # No local template to encode with: adopt the reply as the next assistant message
+            # (its tool calls stay structural) and report no tokens.
+            feature["messages"] = [*messages, reply]
+            new_tokens = []
+            new_input_feature = feature
+        else:
+            if "input_ids" not in feature:
+                feature = self.template.encode_prompt(feature, backend="transformers")
+            new_tokens = encode_appended_turn(messages, reply, self.template, tools)
+            # Append the decoded reply through the template's single "append one turn" entry,
+            # which owns the messages / engine ids / reasoning_started bookkeeping.
+            new_input_feature = self.template.append_completion(
+                feature, new_tokens, appended_as=self.appended_as, message=reply)
 
         return SampledSequence(
             stop_reason=_FINISH_TO_STOP.get(reply.get("finish_reason"), "stop"),
@@ -136,9 +139,5 @@ class APISampler:
         )
 
     def sample(self, inputs: list[Any], sampling_params: SamplingParams | None = None, **kwargs) -> list[SampleResponse]:
-        """One API turn per input, in the sampler's return shape.
-
-        ``kwargs`` (``adapter_path`` / ``use_base_model`` / ``session_id``) name things the API
-        does not have, and are ignored.
-        """
+        """One API turn per input, in the sampler's return shape; kwargs the API lacks are ignored."""
         return [SampleResponse(sequences=[self(item, sampling_params)]) for item in inputs]

@@ -1,19 +1,8 @@
 #!/usr/bin/env python
-"""Test weight sync with Qwen3-30B-A3B-Base (MoE ~30B params).
+# Copyright (c) ModelScope Contributors. All rights reserved.
 
-Verifies:
-  1. Streaming weight sync does NOT OOM on rollout GPUs.
-  2. vllm_tp > 1 does NOT hang during sync.
-
-Usage:
-    # Test: 2 model GPUs + 2 sampler GPUs, TP=2
-    CUDA_VISIBLE_DEVICES=0,1,2,3 python tests/sampler/test_30b_weight_sync.py \
-        --model-gpus 2 --sampler-gpus 2 --vllm-tp 2
-
-    # Test: 4 model GPUs + 4 sampler GPUs, TP=1
-    python tests/sampler/test_30b_weight_sync.py \
-        --model-gpus 4 --sampler-gpus 4 --vllm-tp 1
-"""
+"""Streaming weight sync on a ~30B MoE must not OOM or hang; the model weights must already
+be cached locally (override via TEST_MODEL_ID)."""
 import argparse
 import datetime
 import os
@@ -27,9 +16,8 @@ os.environ['NCCL_CUMEM_ENABLE'] = '0'
 
 MODEL_ID = os.environ.get('TEST_MODEL_ID', 'Qwen/Qwen3-30B-A3B-Base')
 
-# Tiering instead of a hard skip: daily-only, needs 3 GPUs at the pytest defaults
-# (2 model + 1 sampler). The 30B MoE weights must already be cached -- this suite's
-# contract is streaming-sync OOM/hang on a large MoE, not downloading 60GB in CI.
+# Needs 3 GPUs at the pytest defaults (2 model + 1 sampler); the 30B MoE weights must
+# already be cached -- this suite does not download 60GB in CI.
 SKIP_MODEL_DOWNLOAD = os.getenv('SKIP_MODEL_DOWNLOAD', 'false').lower() == 'true'
 
 
@@ -51,11 +39,8 @@ pytestmark = [
 
 @pytest.fixture(autouse=True)
 def _twinkle_ray_isolation():
-    # twinkle.initialize is once-per-process: RayHelper caches the ResourceManager from the FIRST
-    # call and the shared registry's group config is first-write-wins. When the tiered suite runs
-    # several ray-mode weight-sync tests in one pytest process, a later test's different topology
-    # is silently ignored (it inherits this test's groups/placements) and leaked actors keep GPU
-    # memory. Release everything after each test so the next initialize builds its own topology.
+    # twinkle.initialize is once-per-process (first-write-wins groups/placements); release
+    # everything after each test so the next initialize builds its own topology.
     yield
     import twinkle
     twinkle.shutdown()
@@ -178,11 +163,8 @@ def test_weight_sync(model_gpus: int = 2, sampler_gpus: int = 1, vllm_tp: int = 
 
     # Base model sync
     sync_start = time.time()
-    # Current contract (same as test_weight_sync.py, re-anchored in 139cfed5): an enable_lora
-    # receiver takes merge_and_sync=False -- the first call syncs the base (renamed to vLLM's
-    # .base_layer params), later calls sync only the LoRA delta of the auto-detected default
-    # adapter. The default merge_and_sync=True sends canonical names the LoRA-wrapped receiver
-    # does not expose (embed_tokens.weight vs embed_tokens.base_layer.weight).
+    # An enable_lora receiver takes merge_and_sync=False: the first call syncs the base, later
+    # calls sync only the LoRA delta; merged canonical names are not exposed by the receiver.
     manager.sync_weights(merge_and_sync=False)
     # lora-only incremental
     manager.sync_weights(merge_and_sync=False)
@@ -218,8 +200,7 @@ def test_weight_sync(model_gpus: int = 2, sampler_gpus: int = 1, vllm_tp: int = 
     log(f'  Base sync: {base_time:.2f}s, LoRA sync: {lora_time:.2f}s')
     sampler.shutdown()
     assert base_time > 0, base_time  # a real sync was timed; reaching here IS the rest of the check
-    # The sample above used to be logged and discarded, so a sync that left the engine mute still
-    # passed. Require decoded text -- the point of sampling after a sync is that the receiver generates.
+    # Require decoded text: a sync that left the engine mute must not pass.
     assert any(t.strip() for t in texts), 'no decoded text after sync — the sampler produced nothing'
 
 
