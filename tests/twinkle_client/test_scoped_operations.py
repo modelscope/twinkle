@@ -88,6 +88,104 @@ def client_for(session):
     return TwinkleClient(transport=transport)
 
 
+def test_native_close_submits_all_releases_before_polling_a_slow_one():
+    class SlowRelease(Session):
+        def post(self, url, **kwargs):
+            endpoint = url.rsplit('/', 1)[-1]
+            if endpoint == 'add_adapter_to_model':
+                name = json.loads(kwargs['data'])['adapter_name']
+                return Response({'request_id': name, 'status': 'completed',
+                                 'result': {'training_id': f'training-{name}', 'adapter_name': name}})
+            if endpoint == 'remove_adapter':
+                training_id = json.loads(kwargs['data'])['training_id']
+                self.calls.append(training_id)
+                assert 0 < kwargs['timeout'].total <= 1
+                status = 'running' if training_id == 'training-saving' else 'completed'
+                return Response({'request_id': training_id, 'status': status})
+            if endpoint == 'retrieve_future':
+                self.calls.append(endpoint)
+                assert 0 < kwargs['timeout'].total <= 5
+                raise requests.Timeout('checkpoint still saving')
+            return super().post(url, **kwargs)
+
+    session = SlowRelease()
+    client = client_for(session)
+    model = client.model('model')
+    model.add_adapter_to_model('saving')
+    model.add_adapter_to_model('idle')
+    client.close()
+    client.close()
+    assert session.calls == ['create', 'training-saving', 'training-idle', 'retrieve_future']
+    assert model._training_ids == {'saving': 'training-saving'}
+    assert session.closed
+
+
+def test_native_close_does_not_wait_for_an_inflight_create():
+    started, reply = threading.Event(), threading.Event()
+
+    class DelayedCreate(Session):
+        def post(self, url, **kwargs):
+            if url.endswith('/add_adapter_to_model'):
+                started.set()
+                assert reply.wait(5)
+            return super().post(url, **kwargs)
+
+    session = DelayedCreate()
+    client = client_for(session)
+    model = client.model('model')
+    with ThreadPoolExecutor(1) as pool:
+        creating = pool.submit(model.add_adapter_to_model, 'slot')
+        try:
+            assert started.wait(5)
+            client.close()
+        finally:
+            reply.set()
+        with pytest.raises(RuntimeError, match='server lease will expire'):
+            creating.result(5)
+    assert 'remove_adapter' not in session.calls
+
+
+def test_native_script_exit_releases_training_over_http():
+    releases = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+            action = self.path.rsplit('/', 1)[-1]
+            replies = {
+                'create_session': {'session_id': 'script-session'},
+                'session_heartbeat': {},
+                'create': {'training_handles': True},
+                'add_adapter_to_model': {'request_id': 'create', 'status': 'completed',
+                                         'result': {'training_id': 'script-training', 'adapter_name': 'slot'}},
+                'remove_adapter': {'request_id': 'release', 'status': 'completed'},
+            }
+            if action == 'remove_adapter':
+                releases.append((self.headers['X-Twinkle-Session-Id'], body['training_id']))
+            data = json.dumps(replies[action]).encode()
+            self.send_response(200)
+            self.send_header('Content-Length', str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            result = subprocess.run([sys.executable, '-c',
+                'from twinkle_client import init_twinkle_client; '
+                f"client = init_twinkle_client(base_url='http://127.0.0.1:{server.server_port}', api_key='test'); "
+                "client.model('model').add_adapter_to_model('slot')"], capture_output=True, text=True, timeout=30)
+        finally:
+            server.shutdown()
+            thread.join()
+    assert result.returncode == 0, result.stderr
+    assert releases == [('script-session', 'script-training')]
+
+
 @pytest.mark.parametrize('failure,error_type', [
     ('timeout', requests.Timeout), ('failed_task', TaskFailedError), ('poll_rejected', TwinkleHTTPError),
     ('request_timeout', TwinkleHTTPError),
@@ -192,7 +290,6 @@ def test_expired_training_handle_does_not_prevent_close():
 
     assert session.closed
     assert not model._training_ids
-    assert not resources._operation_scope._training_releases
     assert session.calls.count('remove_adapter') == 1
     resources.close()
 
@@ -208,7 +305,6 @@ def test_explicit_expired_release_forgets_scope_before_raising():
     assert caught.value.status_code == 404
     assert session.closed
     assert not model._training_ids
-    assert not resources._operation_scope._training_releases
     assert session.calls.count('remove_adapter') == 1
 
 
@@ -231,7 +327,6 @@ def test_route_not_found_does_not_settle_training_release():
 
     assert not session.closed
     assert model._training_ids == {'slot': 'training-1'}
-    assert resources._operation_scope._training_releases
     session.missing = False
     resources.close()
     assert session.closed and not model._training_ids

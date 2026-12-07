@@ -18,7 +18,7 @@ from twinkle.protocol.types.component import DataRef
 from twinkle.protocol.types.lifecycle import UploadProgress
 from twinkle.utils.logger import get_logger
 from twinkle_client._request_builder import build_request, to_wire_value
-from twinkle_client.exceptions import TwinkleHTTPError
+from twinkle_client._training_releases import _TrainingRelease
 from twinkle_client.http import ClientTransport
 from twinkle_client.http.context import capture_transport
 from twinkle_client.operations import _guarded_operation
@@ -207,12 +207,11 @@ class MultiLoraTransformersModel:
                 save_dir=save_dir,
                 **kwargs)
             with self._training_lock:
+                releases = self._transport._training_releases
+                if releases is not None:
+                    releases.add(self._adapter_release(adapter_name, result.training_id))
                 self._training_ids[adapter_name] = result.training_id
                 self.adapter_name = adapter_name
-            scope = self._transport._operation_scope
-            if scope is not None:
-                scope.own_training(
-                    result.training_id, lambda: self._release_adapter(adapter_name, result.training_id, missing_ok=True))
             return result.training_id
         finally:
             with self._training_changed:
@@ -242,22 +241,17 @@ class MultiLoraTransformersModel:
         name = adapter_name or self.adapter_name
         with self._training_lock:
             training_id = self._training_ids.get(name)
-        self._release_adapter(name, training_id)
+        if training_id is None:
+            raise RuntimeError('Create this training with add_adapter_to_model on this object before using it.')
+        release = self._adapter_release(name, training_id)
+        release.confirm(release.submit(self._transport), self._transport)
 
-    def _release_adapter(self, name, training_id, missing_ok=False):
-        missing_error = None
-        try:
-            self._submit('remove_adapter', model_types.AdapterRequest, None, adapter_name=name, training_id=training_id)
-        except TwinkleHTTPError as exc:
-            if exc.status_code != 404 or exc.error_code != 404:
-                raise
-            missing_error = exc
-        self._forget_training(name, training_id)
-        scope = self._transport._operation_scope
-        if scope is not None:
-            scope.forget_training(training_id)
-        if missing_error is not None and not missing_ok:
-            raise missing_error
+    def _adapter_release(self, name, training_id):
+        return _TrainingRelease(
+            f'{self.server_url}/remove_adapter',
+            model_types.AdapterRequest(adapter_name=name, training_id=training_id),
+            lambda: self._forget_training(name, training_id),
+        )
 
     def _forget_training(self, name: str, training_id: str) -> None:
         """A late response must never erase a newer same-name binding."""
@@ -266,6 +260,9 @@ class MultiLoraTransformersModel:
                 self._training_ids.pop(name, None)
                 if name == self.adapter_name:
                     self.adapter_name = None
+            releases = self._transport._training_releases
+            if releases is not None:
+                releases.discard(training_id)
 
     # ── Inline forward family ──
 

@@ -84,6 +84,4 @@ info = client.get_weights_info('twinkle://run_id/weights/checkpoint')
 
 ## 清理
 
-```python
-client.close()  # 停止心跳线程（也通过 atexit 自动注册）
-```
+SDK 会在脚本正常退出或离开 `with` 时自动释放此 Client 创建的训练句柄。Notebook 中可以调用 `client.close()` 提前释放。Client 会短暂等待释放结果，然后停止心跳并关闭连接。服务端等已受理的训练请求和 checkpoint 保存结束后再回收资源。进程被强制终止时，服务端按租约回收训练资源。

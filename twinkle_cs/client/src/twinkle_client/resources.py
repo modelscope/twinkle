@@ -44,7 +44,12 @@ class RolloutResources:
                 if client.transport._operation_scope is not None:
                     raise ValueError('client already belongs to a resource scope')
                 client.transport._operation_scope = self._operation_scope
-                self._close_client = client._close_transport
+
+                def close_client():
+                    client.transport._training_releases.release_all(client.transport)
+                    client._close_transport()
+
+                self._close_client = close_client
             else:
                 self._close_client = lambda: client.close()
             self.client = client
@@ -102,8 +107,6 @@ class RolloutResources:
                     self._environments.pop(id(env))
 
             attempt(shutdown)
-        if not attempt(self._operation_scope.release_trainings):
-            return
         if self.client is not None and attempt(self._close_client):
             self.client = self._close_client = None
 

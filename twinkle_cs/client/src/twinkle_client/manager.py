@@ -3,8 +3,11 @@ from __future__ import annotations
 import atexit
 import os
 import threading
+import time
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
+
+import requests
 
 from twinkle import get_logger
 from twinkle.protocol.types.server import CapacityInfoResponse, DeleteCheckpointResponse, GetServerCapabilitiesResponse
@@ -16,6 +19,7 @@ from twinkle.protocol.types.training import (
     TrainingRun,
     WeightsInfoResponse,
 )
+from twinkle_client._training_releases import _TrainingReleases
 from twinkle_client.exceptions import TwinkleHTTPError
 from twinkle_client.http import ClientContext, ClientTransport
 from twinkle_client.http.client import DEFAULT_TIMEOUT
@@ -31,6 +35,7 @@ if TYPE_CHECKING:
     from twinkle_client.dataloader import DataLoader
 
 logger = get_logger()
+_CLOSE_TIMEOUT_SECONDS = 5.0
 
 
 class TwinkleClient:
@@ -50,6 +55,7 @@ class TwinkleClient:
     ) -> None:
         """Build an already-connected client without performing remote I/O."""
         self._transport = transport
+        self._transport._training_releases = _TrainingReleases()
         self._heartbeat_transport = heartbeat_transport or transport
         self.base_url = transport.context.base_url
         self.api_key = transport.context.api_key
@@ -86,7 +92,8 @@ class TwinkleClient:
             )
             session_id = CreateSessionResponse.model_validate(response.json()).session_id
             transport.bind_context(replace(context, session_id=session_id))
-            heartbeat_transport = ClientTransport(transport.context)
+            # Keep heartbeats and bounded shutdown requests off the compute connection pool.
+            heartbeat_transport = ClientTransport(transport.context, session=requests.Session())
             client = cls(
                 transport=transport,
                 heartbeat_transport=heartbeat_transport,
@@ -161,7 +168,6 @@ class TwinkleClient:
     def _touch_session_loop(self) -> None:
         """Touch the session every ``_heartbeat_interval`` seconds at a fixed rate:
         elapsed call time is subtracted from the subsequent sleep."""
-        import time
         while not self._stop_event.is_set():
             t0 = time.monotonic()
             success = False
@@ -187,30 +193,37 @@ class TwinkleClient:
         if scope is not None:
             scope.close()
         else:
-            self._close_transport()
+            self._close_transport(release_trainings=True)
 
-    def _close_transport(self) -> None:
+    def _close_transport(self, *, release_trainings=False) -> None:
         with self._close_lock:
             if self._closed:
                 return
             self._closed = True
-        self._stop_event.set()
-        if self._heartbeat_thread is not None and self._heartbeat_thread.is_alive():
-            self._heartbeat_thread.join(timeout=max(2, min(self._heartbeat_interval, 10)))
-        clear_default_transport(self._transport)
-        if self._heartbeat_transport is not self._transport:
-            self._heartbeat_transport.close()
-        self._transport.close()
+        deadline = time.monotonic() + _CLOSE_TIMEOUT_SECONDS
         try:
+            if release_trainings:
+                self._transport._training_releases.close(self._heartbeat_transport, deadline)
+        finally:
+            self._stop_event.set()
+            if self._heartbeat_thread is not None and self._heartbeat_thread.is_alive():
+                self._heartbeat_thread.join(timeout=max(0, deadline - time.monotonic()))
+            clear_default_transport(self._transport)
+            if self._heartbeat_transport is not self._transport:
+                self._heartbeat_transport.close()
+            self._transport.close()
             atexit.unregister(self.close)
-        except Exception:
-            pass
 
     def __enter__(self) -> TwinkleClient:
         return self
 
     def __exit__(self, exc_type, exc_value, traceback) -> None:
-        self.close()
+        try:
+            self.close()
+        except BaseException:
+            if exc_value is None:
+                raise
+            exc_value.add_note('Client cleanup was interrupted or failed.')
 
     def model(self, model_id: str, **kwargs: Any):
         """Create a remote training model bound explicitly to this client."""

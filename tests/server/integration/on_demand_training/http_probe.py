@@ -91,6 +91,50 @@ def verify_remote_processors(base):
         serve.delete('processor')
 
 
+
+def verify_native_close(base, controller):
+    from acceptance_support import wait_until
+    from filelock import FileLock
+    from peft import LoraConfig
+    from twinkle.protocol.types.model import SaveRequest, SaveResponse
+    from twinkle_client._future import resolve_response
+
+    token = 'probe-owner'
+    config = LoraConfig(r=8, target_modules='all-linear')
+
+    def active_ids():
+        return {training_id for item in ray.get(controller.diagnostics.remote(), timeout=5)['instances']
+                for training_id in item['training_ids']}
+
+    with init_twinkle_client(base_url=base, api_key=token) as peer:
+        peer_model = peer.model('small')
+        peer_id = peer_model.add_adapter_to_model('same', config)
+        with init_twinkle_client(base_url=base, api_key=token) as owner:
+            model = owner.model('small')
+            training_id = model.add_adapter_to_model('same', config)
+            assert training_id != peer_id
+            checkpoint_dir = Path(model.save('before-close').checkpoint_dir).parent
+            # Hold the real save lock until after the client stops waiting for release.
+            with FileLock(str(checkpoint_dir / '.save.lock')):
+                response = owner.transport.post_model(f'{model.server_url}/save', SaveRequest(
+                    training_id=training_id, adapter_name='same', name='during-close'), timeout=5)
+                assert response.json()['status'] in {'pending', 'running'}
+                start = time.monotonic()
+                owner.close()
+                close_seconds = time.monotonic() - start
+                assert close_seconds < 7, close_seconds
+                assert {training_id, peer_id} <= active_ids()
+                assert not (checkpoint_dir / 'during-close').exists()
+
+        saved = resolve_response(response, SaveResponse, transport=peer.transport)
+        assert Path(saved.checkpoint_dir).is_dir()
+        wait_until(lambda: training_id not in active_ids(), 15, 'Training remained allocated after checkpoint completion')
+        assert peer_id in active_ids()
+        peer_model.load(saved.twinkle_path)
+        peer_model.zero_grad()
+    return close_seconds
+
+
 def main():
     started = time.monotonic()
 
@@ -258,6 +302,8 @@ def main():
         native_lora.zero_grad()
         native_lora.remove_adapter()
         phase('native_lifecycle_verified')
+        close_seconds = verify_native_close(base, controller)
+        phase('native_close_verified', close_s=round(close_seconds, 3))
         init_tinker_client()
         from tinker import ServiceClient
         service = ServiceClient(base_url=base, api_key='probe-tinker')
@@ -327,16 +373,16 @@ def main():
         final = ray.get(controller.diagnostics.remote())
         assert all(item['state'] == 'STOPPED' for item in final['instances'])
         live = MultiLoraTransformersModel('other', transport=transport)
-        live.add_adapter_to_model('state-loss', None)
-        native.close()
+        live_id = live.add_adapter_to_model('state-loss', None)
         ray.kill(ray.get_actor('twinkle_state_actor', namespace=namespace), no_restart=False)
         after_loss = wait_epoch(controller, final['epoch'])
         assert not [item for item in after_loss['instances'] if item['state'] != 'STOPPED']
+        native.close()
         fresh_native = init_twinkle_client(base_url=base, api_key='probe-owner')
         fresh_transport = fresh_native.transport
         fresh = MultiLoraTransformersModel('other', transport=fresh_transport)
         fresh.add_adapter_to_model('state-loss', None)
-        assert fresh._training_ids['state-loss'] != live._training_ids['state-loss']
+        assert fresh._training_ids['state-loss'] != live_id
         fresh.remove_adapter()
         phase('state_loss_recovered')
         evidence = {
@@ -345,6 +391,7 @@ def main():
             'native_stable_routing': native_owners,
             'tinker_stable_routing': tinker_owners,
             'native_lora': True,
+            'native_close': True,
             'tinker_shared': True,
             'tinker_full': True,
             'restart': True,

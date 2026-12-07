@@ -7,6 +7,7 @@ import requests
 from collections.abc import Mapping
 from requests.adapters import HTTPAdapter
 from typing import Any
+from urllib3.util import Timeout
 from urllib3.util.retry import Retry
 
 from twinkle.protocol.headers import H_SESSION_ID, build_request_headers
@@ -117,6 +118,7 @@ class ClientTransport:
         self._published = False
         self._capabilities: object | None = None
         self._operation_scope = None
+        self._training_releases = None
 
     @property
     def context(self) -> ClientContext:
@@ -160,7 +162,7 @@ class ClientTransport:
             headers.update(additional_headers)
         return headers
 
-    def _request_timeout(self, timeout: object) -> float | None:
+    def _request_timeout(self, timeout: object) -> float | Timeout | None:
         return self._timeout if timeout is DEFAULT_TIMEOUT else timeout  # type: ignore[return-value]
 
     def _ensure_open(self) -> None:
@@ -188,7 +190,7 @@ class ClientTransport:
              json_data: Mapping[str, Any] | None = None,
              data: Any = None,
              headers: Mapping[str, str] | None = None,
-             timeout: float | None | object = DEFAULT_TIMEOUT) -> requests.Response:
+             timeout: float | Timeout | None | object = DEFAULT_TIMEOUT) -> requests.Response:
         self._ensure_open()
         if isinstance(data, (bytes, bytearray, memoryview)):
             raise TwinkleClientValidationError('Binary request bodies are not supported by this transport')
@@ -209,7 +211,7 @@ class ClientTransport:
                    body: Any,
                    *,
                    headers: Mapping[str, str] | None = None,
-                   timeout: float | None | object = DEFAULT_TIMEOUT) -> requests.Response:
+                   timeout: float | Timeout | None | object = DEFAULT_TIMEOUT) -> requests.Response:
         from twinkle_client._request_builder import request_json
         self._ensure_open()
         request_headers = {'content-type': 'application/json', **dict(headers or {})}
