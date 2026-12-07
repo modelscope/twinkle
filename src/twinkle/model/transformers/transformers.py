@@ -590,11 +590,11 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         the generic ``resize_token_embeddings`` would also widen the tied output head (a reward
         model's ``v_head``), corrupting it. Resize the input embedding alone.
 
-        Runs worker-side on every construction path, gated on the genuine mismatch; a weightless
-        meta build is left to its shard load.
+        Meta builds resize too: only the loading rank holds real weights, so skipping meta would
+        leave the ranks with different vocab widths for the rank0-sourced shard broadcast.
         """
         emb = self.model.get_input_embeddings()
-        if emb is None or emb.weight.device.type == 'meta':
+        if emb is None:
             return
         processor = self._default_tokenizer
         if processor is None:
@@ -607,11 +607,12 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             return
         from torch import nn
         new_emb = nn.Embedding(new_vocab, emb.weight.shape[1], dtype=emb.weight.dtype, device=emb.weight.device)
-        with torch.no_grad():
-            new_emb.weight[:old_vocab] = emb.weight
-            # New rows take the mean of the existing embeddings (matching resize_token_embeddings);
-            # a fresh N(0,1) row on tokens present in every input overflows the forward to NaN.
-            new_emb.weight[old_vocab:] = emb.weight.mean(dim=0, keepdim=True)
+        if emb.weight.device.type != 'meta':
+            with torch.no_grad():
+                new_emb.weight[:old_vocab] = emb.weight
+                # New rows take the mean of the existing embeddings (matching resize_token_embeddings);
+                # a fresh N(0,1) row on tokens present in every input overflows the forward to NaN.
+                new_emb.weight[old_vocab:] = emb.weight.mean(dim=0, keepdim=True)
         self.model.set_input_embeddings(new_emb)
         logger.info_once(
             '[TransformersModel] widened input embedding %d -> %d to cover the tokenizer vocab '
