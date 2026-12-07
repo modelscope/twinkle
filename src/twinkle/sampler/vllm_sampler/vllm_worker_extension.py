@@ -670,7 +670,7 @@ class TwinkleWorkerExtension:
             self.model_runner.model.load_weights(remaining)
             self._load_drafter_weights(converted)
             self._repack_derived_weights(self.model_runner.model)
-            logger.info(f'Loaded {len(converted)} base weights')
+            logger.debug(f'Loaded {len(converted)} base weights')
 
     def _load_lora_wrapped_moe_experts(self, weights: List[Tuple[str, torch.Tensor]]) -> List[Tuple[str, torch.Tensor]]:
         """Load expert tensors of LoRA-wrapped MoE layers via the wrapped runner (the wrapper has no
