@@ -1,42 +1,46 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
+"""H02b T3: XCCLCheckpointEngine.finalize tears the channel down ONLY with the group.
+
+Under ``rebuild_group=False`` the channel stays alive for the next sync, so the socket, the ZMQ
+context and the communicator must all survive; with ``rebuild_group=True`` they are released.
+The stand-ins record calls (the real socket/communicator need a multi-rank XPU group).
+"""
 from __future__ import annotations
 
 from twinkle.checkpoint_engine.xpu_checkpoint_engine import XCCLCheckpointEngine
 
 
-class _RecordingRelay:
+class _Recording:
 
     def __init__(self):
-        self.closed = 0
+        self.calls = 0
 
     def close(self):
-        self.closed += 1
+        self.calls += 1
+
+    term = destroy = close
 
 
 def _engine(rebuild_group):
     engine = object.__new__(XCCLCheckpointEngine)
     engine.rebuild_group = rebuild_group
-    engine._relay = _RecordingRelay()
-    engine._pg = object()
-    engine._store = object()
-    engine.socket = None
-    engine._comm = None
+    engine.socket = _Recording()
+    engine._zmq_ctx = _Recording()
+    engine._comm = _Recording()
     return engine
 
 
-def test_finalize_keeps_the_relay_open_when_the_group_is_reused():
+def test_finalize_keeps_the_channel_open_when_the_group_is_reused():
     engine = _engine(rebuild_group=False)
-    relay, pg, store = engine._relay, engine._pg, engine._store
+    socket, ctx, comm = engine.socket, engine._zmq_ctx, engine._comm
     engine.finalize()
-    assert relay.closed == 0
-    assert engine._relay is relay
-    assert engine._pg is pg and engine._store is store
+    assert (socket.calls, ctx.calls, comm.calls) == (0, 0, 0)
+    assert engine.socket is socket and engine._zmq_ctx is ctx and engine._comm is comm
 
 
-def test_finalize_closes_the_relay_with_the_group():
+def test_finalize_releases_the_channel_with_the_group():
     engine = _engine(rebuild_group=True)
-    relay = engine._relay
+    socket, ctx, comm = engine.socket, engine._zmq_ctx, engine._comm
     engine.finalize()
-    assert relay.closed == 1
-    assert engine._relay is None
-    assert engine._pg is None and engine._store is None
+    assert (socket.calls, ctx.calls, comm.calls) == (1, 1, 1)
+    assert engine.socket is None and engine._zmq_ctx is None and engine._comm is None

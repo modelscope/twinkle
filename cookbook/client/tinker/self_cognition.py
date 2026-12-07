@@ -3,16 +3,16 @@
 # This script demonstrates two workflows using the Tinker-compatible client:
 #   1. train(): Fine-tune a model on a self-cognition dataset so it learns
 #      a custom identity (name, author).
-#   2. eval():  Load a trained checkpoint and sample from it to verify
-#      that the model has learned the custom identity.
+#   2. Run with --eval to sample from this run's trained weights.
 # Start the server with `twinkle-server launch -c cookbook/client/server/transformer/server_config.yaml`.
+import argparse
 import os
 import numpy as np
 from tqdm import tqdm
 from tinker import types
 from twinkle_client import init_tinker_client
 from twinkle.data_format import Message, Trajectory
-from twinkle.template import Template
+from twinkle.template import Qwen3_5Template
 from twinkle.dataloader import DataLoader
 from twinkle.dataset import Dataset, DatasetMeta
 from twinkle.preprocessor import SelfCognitionProcessor
@@ -29,7 +29,7 @@ base_url = os.environ.get('TWINKLE_SERVER_URL', 'http://localhost:8000')
 api_key = os.environ.get('TWINKLE_SERVER_TOKEN', 'EMPTY_TOKEN')
 
 
-def train():
+def train(evaluate_after_training=False):
     # Step 1: Prepare the dataset
 
     # Load the self-cognition dataset from ModelScope (first 500 examples)
@@ -87,20 +87,19 @@ def train():
         save_result = save_future.result()
         print(f'Saved checkpoint to {save_result.path}')
 
+    if evaluate_after_training:
+        sampler_weights = training_client.save_weights_for_sampler('self-cognition-final').result()
+        print(f'Saved sampler weights to {sampler_weights.path}')
+        evaluate(service_client, sampler_weights.path)
 
-def eval():
-    # Step 1: Load the trained LoRA checkpoint for inference
 
-    # Path to a previously saved LoRA checkpoint (twinkle:// URI)
-    weight_path = 'twinkle://20260301_142318-Qwen_Qwen3-4B-199d2cdb/weights/twinkle-lora-0'
-
-    service_client = ServiceClient(base_url=base_url, api_key=api_key)
+def evaluate(service_client, weight_path):
     sampling_client = service_client.create_sampling_client(model_path=weight_path, base_model=base_model)
 
     # Step 2: Prepare the chat prompt
 
     # Build a multi-turn conversation to test the model's self-cognition
-    template = Template(model_id=f'ms://{base_model}')
+    template = Qwen3_5Template(model_id=f'ms://{base_model}')
 
     trajectory = Trajectory(
         messages=[
@@ -133,5 +132,6 @@ def eval():
 
 
 if __name__ == '__main__':
-    train()   # Uncomment to run training
-    # eval()      # Run evaluation / inference
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--eval', action='store_true', help='Sample from this run’s LoRA after training.')
+    train(evaluate_after_training=parser.parse_args().eval)

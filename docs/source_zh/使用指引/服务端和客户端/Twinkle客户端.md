@@ -280,6 +280,8 @@ TWINKLE_MAX_STEPS=6 python cookbook/client/async_rl/client_orchestrated_grpo.py
 
 沿用上面的服务地址和令牌。默认模型是 `Qwen/Qwen3.5-4B`，可通过 `TWINKLE_MODEL_ID` 指定服务配置里的模型。客户端使用与服务一致的 tokenizer 和模板。服务模型名是别名，或客户端离线运行时，将 `TWINKLE_TEMPLATE_MODEL_ID` 设为对应的模型 ID 或本地模板目录。
 
+在普通客户端终端运行示例。如果在 Server Worker 容器里运行客户端，在 Python 命令前加上 `env -u WORKER_NAME -u RAY_ADDRESS TWINKLE_MODE=local`。客户端在本进程准备批次，并向 `TWINKLE_SERVER_URL` 发送训练和采样请求。
+
 先在仓库根目录安装公共客户端依赖。运行 E2B 版本也需要这一步。
 
 ```bash

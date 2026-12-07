@@ -118,7 +118,6 @@ class _OperationScope:
     def __init__(self, operations, close):
         self.operations = operations
         self.close = close
-        self._training_releases = {}
         self._lock = threading.RLock()
         self._local = threading.local()
         self.uncertain_errors = []
@@ -127,7 +126,7 @@ class _OperationScope:
         if getattr(self._local, 'active', False):
             self._local.request_path = path
 
-    def _invoke(self, operation, args, kwargs, *, track_uncertainty=True):
+    def _invoke(self, operation, args, kwargs):
         from requests import HTTPError
 
         from .exceptions import TaskCancelledError
@@ -142,7 +141,7 @@ class _OperationScope:
             path = self._local.request_path
             rejected = (path is not None and 400 <= (status or 0) < 500 and status not in (408, 499)
                         and not path.rstrip('/').endswith('/retrieve_future'))
-            if track_uncertainty and path is not None and not rejected and not isinstance(error, TaskCancelledError):
+            if path is not None and not rejected and not isinstance(error, TaskCancelledError):
                 self.uncertain_errors.append(error)
             raise
         finally:
@@ -156,24 +155,6 @@ class _OperationScope:
             return self._invoke(operation, args, kwargs)
         with self._lock:
             return self.operations.run(self._invoke, operation, args, kwargs)
-
-    def own_training(self, training_id, release):
-        self._training_releases[training_id] = release
-
-    def forget_training(self, training_id):
-        self._training_releases.pop(training_id, None)
-
-    def release_trainings(self):
-        """Release settled handles after the regular operation sequence has drained."""
-        errors = []
-        for release in tuple(self._training_releases.values()):
-            try:
-                # The owned handle stays registered on failure. Retrying its release is safe.
-                self._invoke(release, (), {}, track_uncertainty=False)
-            except BaseException as error:
-                errors.append(error)
-        if errors:
-            raise BaseExceptionGroup('training handle release is unconfirmed', errors)
 
 
 def _guarded_operation(operation):
