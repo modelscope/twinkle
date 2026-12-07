@@ -555,7 +555,7 @@ class DeviceMesh:
         if pp_dim_idx is None:
             if stage == 0:
                 return self.mesh.flatten().tolist()
-            raise None
+            return None
 
         indices = [slice(None)] * len(self.mesh.shape)
         indices[pp_dim_idx] = stage
