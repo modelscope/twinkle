@@ -1,4 +1,4 @@
-# Twinkle Server launch candidate | 3 nodes × 8 H20 | ModelScope
+# Twinkle Server launch candidate | 3 nodes × 8 H20 | shared model snapshots
 # twinkle-runtime head waits for all 24 GPUs, then launches this YAML.
 # Run twinkle-runtime h20-a, h20-b and h20-c to register the Ray node labels.
 # Set RAY_ADDRESS to the Ray head address for the server and worker roles.
@@ -8,11 +8,12 @@
 # via TWINKLE_DEFAULT_SAVE_DIR. Keep the Serve port on the private network.
 # Set TWINKLE_TELEMETRY_USER_ID_KEY for tenant usage and Redis snapshots.
 # The external gateway must authenticate callers and preserve tenant identity.
-# Record the exact ModelScope checkpoint revisions used in acceptance testing.
+# Set TWINKLE_MODEL_SNAPSHOT_ROOT to the shared NAS model directory.
+# Store complete snapshots under <provider>/<model>/<snapshot> on all three nodes.
 # Each resident trainer or sampler reserves a single-node 4-GPU group.
 # Node selectors place 27B on A, 35B on B and dynamic models on C.
 # The three GPU nodes share the same checkpoint mount.
-# Resident budget: 8 training GPUs + 8 sampling GPUs. Dynamic budget: 7 + 1.
+# A/B reserve 16 GPUs. C reserves one sampler GPU and shares seven for on-demand training.
 ray_namespace: twinkle-h20
 # Routers forward via localhost. Each node with a Serve replica needs a proxy.
 proxy_location: EveryNode
@@ -26,7 +27,9 @@ http_options:
 persistence:
   mode: redis
   redis_url: "${oc.env:TWINKLE_REDIS_URL}"
-  key_prefix: "twinkle:h20:"
+  key_prefix: "${oc.env:TWINKLE_REDIS_KEY_PREFIX,'twinkle:h20:'}"
+
+checkpoint_storage_limit_gb: 300
 
 telemetry:
   enabled: true
@@ -63,7 +66,7 @@ applications:
     import_path: model
     route_prefix: /api/v1/model/Qwen/Qwen3.8-27B
     args:
-      model_id: ms://Qwen/Qwen3.8-27B
+      model_id: &qwen27_weights "${oc.env:TWINKLE_MODEL_SNAPSHOT_ROOT}/Qwen/Qwen3.8-27B/6e218df9c23850fe143662112737b1fcb62ee880"
       node_selector: {twinkle-node: a}
       backend: megatron
       train_mode: lora
@@ -84,11 +87,13 @@ applications:
       device_mesh: {device_type: cuda, dp_size: 1, tp_size: 4, pp_size: 1, cp_size: 1, sequence_parallel: true}
 
   # Resident 35B trainer: attention DP2 × TP2. Experts use EP4 × ETP1.
-  - name: train-qwen36-35b-a3b
+  - name: train-qwen4-35b-a3b
     import_path: model
-    route_prefix: /api/v1/model/Qwen/Qwen3.6-35B-A3B
+    route_prefix: /api/v1/model/Qwen/Qwen4-35B-A3B
     args:
-      model_id: ms://Qwen/Qwen3.6-35B-A3B
+      model_id: &qwen4_weights "${oc.env:TWINKLE_MODEL_SNAPSHOT_ROOT}/Qwen/Qwen4-35B-A3B/validated-9de58b38a12f"
+      template: {template_cls: Template, trust_remote_code: true}
+      env_vars: {TWINKLE_TRUST_REMOTE_CODE: "1"}
       node_selector: {twinkle-node: b}
       backend: megatron
       train_mode: lora
@@ -102,8 +107,8 @@ applications:
       # Two full-length samples fit the 32768-token request budget, one on each DP rank.
       max_length: 16384
       queue_config: *lm_queue
-      # Preallocate supported text linear layers. Twinkle clients can select a subset.
-      target_modules: all-linear
+      # This checkpoint's Megatron GDN splits the input projection into QKVZ and BA.
+      target_modules: [in_proj_qkvz, in_proj_ba, out_proj, linear_proj, linear_qkv]
       nproc_per_node: 4
       device_group: {name: model, ranks: 4, device_type: cuda}
       device_mesh: {device_type: cuda, dp_size: 2, tp_size: 2, pp_size: 1, cp_size: 1, ep_size: 4, etp_size: 1, sequence_parallel: true}
@@ -114,7 +119,7 @@ applications:
     import_path: sampler
     route_prefix: /api/v1/sampler/Qwen/Qwen3.8-27B
     args:
-      model_id: ms://Qwen/Qwen3.8-27B
+      model_id: *qwen27_weights
       node_selector: {twinkle-node: a}
       sampler_type: vllm
       min_replicas: 1
@@ -125,6 +130,7 @@ applications:
       queue_config: {rps_limit: 20, max_input_tokens: 32768, tps_limit: 65536, concurrent_task_limit: 8}
       engine_args: &resident_sampler_engine
         tensor_parallel_size: 2
+        safetensors_load_strategy: prefetch
         dtype: bfloat16
         language_model_only: true
         # Includes prompt and generated tokens in each sequence.
@@ -137,11 +143,13 @@ applications:
         logprobs_mode: processed_logprobs
         trust_remote_code: false
 
-  - name: sample-qwen36-35b-a3b
+  # Text BF16 rollouts use the same Qwen4 snapshot as the trainer.
+  - name: sample-qwen4-35b-a3b
     import_path: sampler
-    route_prefix: /api/v1/sampler/Qwen/Qwen3.6-35B-A3B
+    route_prefix: /api/v1/sampler/Qwen/Qwen4-35B-A3B
     args:
-      model_id: ms://Qwen/Qwen3.6-35B-A3B
+      model_id: *qwen4_weights
+      template: {template_cls: Template, trust_remote_code: true}
       node_selector: {twinkle-node: b}
       sampler_type: vllm
       min_replicas: 1
@@ -152,14 +160,18 @@ applications:
       queue_config: &sampler_queue {rps_limit: 20, max_input_tokens: 16384, tps_limit: 32768, concurrent_task_limit: 8}
       engine_args:
         <<: *resident_sampler_engine
+        trust_remote_code: true
         max_model_len: 16384
+        # ms-swift #10680 selects this implementation on vLLM 0.33.0.
+        hf_overrides:
+          architectures: [Qwen4ExpForConditionalGeneration]
 
-  # Dynamic pool: 2 + 2 + 1 + 2 training GPUs, plus 1 GPU for 4B rollouts.
+  # Dynamic pool: trainers acquire cards on demand alongside the resident 4B sampler.
   - name: train-qwen35-4b
     import_path: model
     route_prefix: /api/v1/model/Qwen/Qwen3.5-4B
     args:
-      model_id: ms://Qwen/Qwen3.5-4B
+      model_id: &qwen4b_weights "${oc.env:TWINKLE_MODEL_SNAPSHOT_ROOT}/Qwen/Qwen3.5-4B/ed182e32090db791077e12e0f58d22f3daafa173"
       node_selector: {twinkle-node: c}
       backend: megatron
       train_mode: lora
@@ -182,7 +194,7 @@ applications:
     import_path: model
     route_prefix: /api/v1/model/Qwen/Qwen3.5-9B
     args:
-      model_id: ms://Qwen/Qwen3.5-9B
+      model_id: "${oc.env:TWINKLE_MODEL_SNAPSHOT_ROOT}/Qwen/Qwen3.5-9B/460979c3d11864dd16408d860ac930a360a2fac2"
       node_selector: {twinkle-node: c}
       backend: megatron
       train_mode: lora
@@ -208,11 +220,12 @@ applications:
     import_path: model
     route_prefix: /api/v1/model/Qwen/Qwen3-Embedding-0.6B
     args:
-      model_id: ms://Qwen/Qwen3-Embedding-0.6B
+      model_id: "${oc.env:TWINKLE_MODEL_SNAPSHOT_ROOT}/Qwen/Qwen3-Embedding-0.6B/dd3e37eb506b3addbd930037796e25d349ae9010"
       node_selector: {twinkle-node: c}
       backend: transformers
       model_cls: "swift.dev.model.multi_lora_sentence_transformer_model:MultiLoraSentenceTransformerModel"
-      env_vars: {TWINKLE_TRUST_REMOTE_CODE: "1"}
+      # Use the image's rotary implementation so training stays offline after loading the snapshot.
+      env_vars: {TWINKLE_TRUST_REMOTE_CODE: "1", USE_HUB_KERNELS: "NO"}
       train_mode: lora
       task_type: embedding
       mixed_precision: bf16
@@ -236,7 +249,7 @@ applications:
     import_path: model
     route_prefix: /api/v1/model/Qwen/Qwen3-Reranker-0.6B
     args:
-      model_id: ms://Qwen/Qwen3-Reranker-0.6B
+      model_id: "${oc.env:TWINKLE_MODEL_SNAPSHOT_ROOT}/Qwen/Qwen3-Reranker-0.6B/0311d7b88fd535395d154b17fe08f85327306508"
       node_selector: {twinkle-node: c}
       backend: megatron
       train_mode: lora
@@ -255,17 +268,57 @@ applications:
       device_group: {name: model, ranks: 2, device_type: cuda}
       device_mesh: {device_type: cuda, dp_size: 2}
 
-  # One on-demand vLLM sampler for the 4B model, including LoRA GRPO rollouts.
+  # Gemma 4 uses its native Transformers architectures (including 12B Unified).
+  - name: train-gemma4-e2b
+    import_path: model
+    route_prefix: /api/v1/model/google/gemma-4-E2B-it
+    args: &gemma4_trainer
+      model_id: "${oc.env:TWINKLE_MODEL_SNAPSHOT_ROOT}/google/gemma-4-E2B-it/validated-9de58b38a12f"
+      node_selector: {twinkle-node: c}
+      backend: transformers
+      # Keep the training-mode activation kernels local, just as weight loading is local to NAS.
+      env_vars: {USE_HUB_KERNELS: "NO"}
+      train_mode: lora
+      mixed_precision: bf16
+      torch_dtype: bfloat16
+      min_replicas: 0
+      max_replicas: 1
+      idle_timeout_s: 900
+      adapter_config: *lora_lifetime
+      max_loras: 3
+      max_r: 16
+      max_length: 4096
+      queue_config: {rps_limit: 20, max_input_tokens: 8192, tps_limit: 32768}
+      # Audio and vision use wrapped projections. Adapt only the text layers.
+      target_modules: 'model\.language_model\.layers\.\d+\.self_attn\.(q_proj|v_proj)'
+      nproc_per_node: 1
+      device_group: {name: model, ranks: 1, device_type: cuda}
+      device_mesh: {device_type: cuda, dp_size: 1}
+
+  - name: train-gemma4-e4b
+    import_path: model
+    route_prefix: /api/v1/model/google/gemma-4-E4B-it
+    args:
+      <<: *gemma4_trainer
+      model_id: "${oc.env:TWINKLE_MODEL_SNAPSHOT_ROOT}/google/gemma-4-E4B-it/validated-9de58b38a12f"
+
+  - name: train-gemma4-12b
+    import_path: model
+    route_prefix: /api/v1/model/google/gemma-4-12B-it
+    args:
+      <<: *gemma4_trainer
+      model_id: "${oc.env:TWINKLE_MODEL_SNAPSHOT_ROOT}/google/gemma-4-12B-it/validated-9de58b38a12f"
+
+  # One resident vLLM sampler for the 4B model, including LoRA GRPO rollouts.
   - name: sample-qwen35-4b
     import_path: sampler
     route_prefix: /api/v1/sampler/Qwen/Qwen3.5-4B
     args:
-      model_id: ms://Qwen/Qwen3.5-4B
+      model_id: *qwen4b_weights
       node_selector: {twinkle-node: c}
       sampler_type: vllm
-      min_replicas: 0
+      min_replicas: 1
       max_replicas: 1
-      idle_timeout_s: 600
       target_ongoing_requests: 8
       queue_config: *sampler_queue
       nproc_per_node: 1
@@ -273,6 +326,7 @@ applications:
       device_mesh: {device_type: cuda, dp_size: 1}
       engine_args:
         tensor_parallel_size: 1
+        safetensors_load_strategy: prefetch
         dtype: bfloat16
         language_model_only: true
         max_model_len: 8192
