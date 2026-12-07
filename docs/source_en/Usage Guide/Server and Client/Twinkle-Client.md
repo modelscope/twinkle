@@ -280,6 +280,8 @@ The model calls `play(hit/stand)`, and the environment returns the hand and the 
 
 Reuse the server address and token above. The default model is `Qwen/Qwen3.5-4B`; use `TWINKLE_MODEL_ID` to specify a model from the service configuration. The client uses the tokenizer and template consistent with the service. When the service model name is an alias, or the client runs offline, set `TWINKLE_TEMPLATE_MODEL_ID` to the corresponding model ID or a local template directory.
 
+Run the recipe in a regular client shell. If you use a server worker container as your client host, prefix the Python command with `env -u WORKER_NAME -u RAY_ADDRESS TWINKLE_MODE=local`. The client then prepares its own batches and sends training and sampling requests to `TWINKLE_SERVER_URL`.
+
 First install the common client dependencies in the repository root. Running the E2B version needs this step too.
 
 ```bash

@@ -8,6 +8,7 @@ import time
 import uuid
 from collections.abc import Callable
 from typing import Any
+from urllib3.util import Timeout
 
 from twinkle.protocol.headers import H_REQUEST_ID
 from twinkle.protocol.types.lifecycle import TERMINAL_STATUSES, TaskEnvelope, UploadProgress
@@ -49,13 +50,19 @@ def _best_effort_cancel(request_id: str, transport: ClientTransport) -> None:
 
 
 def _post_retrieve(
-    request_id: str, transport: ClientTransport, *, http_request_id: str, after_progress: int | None = None
+    request_id: str,
+    transport: ClientTransport,
+    *,
+    http_request_id: str,
+    after_progress: int | None = None,
+    deadline: float | None = None,
 ) -> TaskEnvelope:
     """POST one retrieve and parse the reply; raises ``requests.HTTPError`` on non-2xx."""
     body: dict[str, Any] = {'request_id': request_id}
     if after_progress is not None:
         body['after_progress'] = after_progress
-    response = transport.post(_retrieve_url(transport), json_data=body, headers={H_REQUEST_ID: http_request_id})
+    timeout = {} if deadline is None else {'timeout': Timeout(total=max(0.001, deadline - time.monotonic()))}
+    response = transport.post(_retrieve_url(transport), json_data=body, headers={H_REQUEST_ID: http_request_id}, **timeout)
     return TaskEnvelope.model_validate(response.json())
 
 
@@ -110,11 +117,13 @@ def resolve(
     transport: ClientTransport | None = None,
     on_progress: Callable[[UploadProgress], None] | None = None,
     on_terminal: Callable[[TaskEnvelope], None] | None = None,
+    deadline: float | None = None,
 ) -> Any:
     """Block until ``submit``'s task reaches a terminal state, then return its result.
 
     A terminal submit envelope is unwrapped directly with no retrieve request.
     Waiting is delegated to the retrieve long-poll; only transport retries back off.
+    A shutdown deadline also bounds the HTTP read and leaves the task running on interruption.
     """
     cursor = 0
 
@@ -135,26 +144,34 @@ def resolve(
         return unwrap(submit)
 
     resolved_transport = capture_transport(transport)
-    deadline = time.monotonic() + total_timeout
+    start = time.monotonic()
+    bounded = deadline is not None
+    stop_at = deadline if deadline is not None else start + total_timeout
     transport_failures = not_found_count = 0
     poll_request_id = uuid.uuid4().hex
     try:
         report_progress(submit)
         while True:
-            if time.monotonic() >= deadline:
-                raise TaskWaitTimeoutError(request_id=submit.request_id, waited=total_timeout)
+            if time.monotonic() >= stop_at:
+                raise TaskWaitTimeoutError(request_id=submit.request_id, waited=max(0, stop_at - start))
             try:
                 cursor_args = {} if on_progress is None else {'after_progress': cursor}
+                if bounded:
+                    cursor_args['deadline'] = stop_at
                 reply = _post_retrieve(
                     submit.request_id, resolved_transport, http_request_id=poll_request_id, **cursor_args)
                 transport_failures = not_found_count = 0
             except (requests.ConnectionError, requests.Timeout):
+                if bounded:
+                    raise
                 transport_failures += 1
                 if transport_failures > _TRANSPORT_RETRY_MAX:
                     raise
                 time.sleep(min(2**transport_failures, 30))
                 continue
             except requests.HTTPError as e:
+                if bounded:
+                    raise
                 status = _status_of(e)
                 if status == 404:
                     not_found_count += 1
@@ -176,7 +193,8 @@ def resolve(
     except (KeyboardInterrupt, SystemExit):
         # Caller abandoned the wait: best-effort ask the server to drop the task if it
         # has not started, then re-raise so the interrupt is never swallowed.
-        _best_effort_cancel(submit.request_id, resolved_transport)
+        if not bounded:
+            _best_effort_cancel(submit.request_id, resolved_transport)
         raise
 
 

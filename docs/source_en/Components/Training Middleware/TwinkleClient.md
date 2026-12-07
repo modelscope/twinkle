@@ -84,6 +84,4 @@ info = client.get_weights_info('twinkle://run_id/weights/checkpoint')
 
 ## Cleanup
 
-```python
-client.close()  # stops the heartbeat thread (also registered automatically via atexit)
-```
+The SDK releases the training handles created by this client when the script exits normally or leaves a `with` block. Call `client.close()` to release them early in a notebook. The client waits briefly for release before stopping its heartbeat and closing its connections. The server lets accepted training requests and checkpoint saves finish before reclaiming resources. If the process is killed, the server reclaims training resources when their leases expire.

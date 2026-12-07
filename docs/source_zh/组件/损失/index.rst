@@ -3,17 +3,17 @@
 .. toctree::
    :maxdepth: 1
 
-   构建损失.md
+   Building-Loss.md
    CrossEntropy.md
    ChunkedCrossEntropy.md
    ChunkedLinearCrossEntropy.md
    MSELoss.md
    GRPOLoss.md
-   策略梯度变体.md
+   Policy-Gradient-Variants.md
    DPOLoss.md
    GKDLoss.md
-   蒸馏损失.md
+   Distillation-Loss.md
    InfoNCELoss.md
-   嵌入损失变体.md
-   排序与分类损失.md
-   融合与分组损失.md
+   Embedding-Loss-Variants.md
+   Ranking-and-Classification-Loss.md
+   Fused-and-Grouped-Loss.md

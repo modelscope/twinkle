@@ -16,7 +16,7 @@ _metric = metric.calculate()
 | 参数 | 含义 |
 |---|---|
 | `strategy` | `'token'`（默认）每个监督位置独立计分；`'seq'` 一行算一个样本，只有该行全部监督 token 都对才算对，没有监督 token 的行不计入 |
-| `device_mesh` / `process_group` | 跨 DP 组聚合用，见[构建指标](构建指标.md) |
+| `device_mesh` / `process_group` | 跨 DP 组聚合用，见[构建指标](Building-Metrics.md) |
 
 ## 统计范围
 

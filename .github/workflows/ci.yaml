@@ -66,6 +66,11 @@ jobs:
       image: ${{ matrix.image }}
       options: ${{ matrix.options }} --volume=${{ vars.CI_MODELSCOPE_CACHE }}:/root/.cache/modelscope
     steps:
+      # The CI image bakes filter.lfs.required=true into /etc/gitconfig but ships a broken
+      # git-lfs hook setup, so actions/checkout fails its git subprocess on the post-merge
+      # step. None of these repos track LFS objects, so relaxing the requirement is safe.
+      - name: Relax LFS filter requirement
+        run: git config --global filter.lfs.required false
       - uses: actions/checkout@v4
       - if: matrix.accelerator == 'cuda'
         name: Claim this slot's GPUs

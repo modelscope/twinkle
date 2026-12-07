@@ -62,9 +62,9 @@ model.forward_backward(inputs, loss_weight=1.0, finalize_gradients=True, **kw)  
 
 | 家族 | 损失 | 页面 |
 |---|---|---|
-| 监督训练 | `CrossEntropyLoss`、`ChannelLoss`、`ChunkedCrossEntropyLoss`、`LigerFusedLinearCrossEntropyLoss`、`MSELoss` | [交叉熵](CrossEntropy.md)、[分块交叉熵](ChunkedCrossEntropy.md)、[MSE 损失](MSELoss.md)、[融合与分组损失](融合与分组损失.md) |
-| 策略梯度 | `GRPOLoss`、`PPOLoss`、`GSPOLoss`、`CISPOLoss`、`DISLoss`、`BNPOLoss`、`DRGRPOLoss`、`SAPOLoss`、`REALLoss`、`GPGLoss`、`DROLoss`、`GeoMeanLoss`、`DPPOTVLoss`、`DPPOKLLoss`、`ClipCovLoss`、`KLCovLoss`、`LigerFusedLinearGRPOLoss` | [GRPO 损失](GRPOLoss.md)、[策略梯度变体](策略梯度变体.md)、[融合与分组损失](融合与分组损失.md) |
+| 监督训练 | `CrossEntropyLoss`、`ChannelLoss`、`ChunkedCrossEntropyLoss`、`LigerFusedLinearCrossEntropyLoss`、`MSELoss` | [交叉熵](CrossEntropy.md)、[分块交叉熵](ChunkedCrossEntropy.md)、[MSE 损失](MSELoss.md)、[融合与分组损失](Fused-and-Grouped-Loss.md) |
+| 策略梯度 | `GRPOLoss`、`PPOLoss`、`GSPOLoss`、`CISPOLoss`、`DISLoss`、`BNPOLoss`、`DRGRPOLoss`、`SAPOLoss`、`REALLoss`、`GPGLoss`、`DROLoss`、`GeoMeanLoss`、`DPPOTVLoss`、`DPPOKLLoss`、`ClipCovLoss`、`KLCovLoss`、`LigerFusedLinearGRPOLoss` | [GRPO 损失](GRPOLoss.md)、[策略梯度变体](Policy-Gradient-Variants.md)、[融合与分组损失](Fused-and-Grouped-Loss.md) |
 | 偏好优化 | `DPOLoss`、`KTOLoss`、`SimPOLoss`、`CPOLoss`、`ORPOLoss` | [DPO 损失](DPOLoss.md) |
-| 蒸馏 | `GKDLoss`、`OPSDLoss`、`MOPDLoss` | [GKD 损失](GKDLoss.md)、[蒸馏损失](蒸馏损失.md) |
-| 嵌入 | `InfonceLoss`、`CosineSimilarityLoss`、`ContrastiveLoss`、`OnlineContrastiveLoss` | [InfoNCE 损失](InfoNCELoss.md)、[嵌入损失变体](嵌入损失变体.md) |
-| 排序 / 分类 / 打分 | `PointwiseRerankerLoss`、`ListwiseRerankerLoss`、`SeqClsLoss`、`RewardLoss`、`PPOValueLoss` | [排序与分类损失](排序与分类损失.md) |
+| 蒸馏 | `GKDLoss`、`OPSDLoss`、`MOPDLoss` | [GKD 损失](GKDLoss.md)、[蒸馏损失](Distillation-Loss.md) |
+| 嵌入 | `InfonceLoss`、`CosineSimilarityLoss`、`ContrastiveLoss`、`OnlineContrastiveLoss` | [InfoNCE 损失](InfoNCELoss.md)、[嵌入损失变体](Embedding-Loss-Variants.md) |
+| 排序 / 分类 / 打分 | `PointwiseRerankerLoss`、`ListwiseRerankerLoss`、`SeqClsLoss`、`RewardLoss`、`PPOValueLoss` | [排序与分类损失](Ranking-and-Classification-Loss.md) |

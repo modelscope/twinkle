@@ -188,8 +188,15 @@ def get_multimodal_target_regex(model: nn.Module,
             f'the threaded model_arch does not match this model. Check the loader\'s ModelArch.')
     # The QSA indexer (qwen4_exp/qwen4_moe) is not trained by the causal-LM loss; its linears share
     # leaf names with attention projections, so exclude the subtree by name, detected by class.
-    has_indexer = any('qsaindexer' in type(module).__name__.lower() for _, module in model.named_modules())
-    prefix = r'^(?!.*\bindexer\.)' if has_indexer else '^'
+    # Inkling's loop-specific projections and MoE router are likewise excluded (main's
+    # lora_exclude_modules), detected by the model's class names.
+    class_names = [type(module).__name__.lower() for _, module in model.named_modules()]
+    exclusions = []
+    if any('qsaindexer' in name for name in class_names):
+        exclusions.append(r'.*\bindexer\.')
+    if any('inkling2loop' in name for name in class_names):
+        exclusions.append(r'.*(?:sink_proj|sconv|message_gate|\.mlp\.gate)')
+    prefix = rf'^(?!(?:{"|".join(exclusions)}))' if exclusions else '^'
     return rf'{prefix}({"|".join(res)})$'
 
 

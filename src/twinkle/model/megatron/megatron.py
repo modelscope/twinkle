@@ -699,6 +699,13 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
     def backward(self, **kwargs):
         raise NotImplementedError('Megatron only supports `forward_backward` and `forward_only`')
 
+    def _before_backward_schedule(self, optimizer_config: MegatronOptimizerGroup) -> None:
+        """Prepare model-specific state after validation and before running the training schedule."""
+
+    def _distributed_training_scope(self, operation: str | None = None) -> contextlib.AbstractContextManager[None]:
+        """Let runtimes observe failures in an operation that can affect other ranks."""
+        return contextlib.nullcontext()
+
     @remote_function(dispatch='slice_dp', collect='tensor_dict')
     @timed
     def forward_backward(self,
@@ -1197,176 +1204,181 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         # Run forward-backward with Megatron's scheduler; the gradient-hook surgery for a
         # transactional / deferred-finalize pass is owned by the strategy.
         rr.arm()
-        with self.strategy.transactional_grad_schedule(
-                self.model,
-                forward_only=forward_only,
-                transactional=transactional,
-                loss_weight=loss_weight,
-                finalize_gradients=finalize_gradients,
-                completing_pending=completing_pending,
-                global_normalizer=global_normalizer,
-                **kwargs):
-            with get_task_spec_obj(task).megatron_context(self.strategy.unwrap_model(self.model)):
-                # Eval builds no graph: without no_grad every logps/reference/teacher forward retains
-                # the whole logits chain for a backward that never comes.
-                with (torch.no_grad() if forward_only else contextlib.nullcontext()):
-                    losses = forward_backward_func(
-                        forward_step_func=forward_step_func,
-                        data_iterator=data_iter,
-                        model=self.model,
-                        num_microbatches=len(inputs),
-                        seq_length=seq_length,
-                        micro_batch_size=micro_batch_size,
-                        forward_only=forward_only,
-                    )
+        with contextlib.ExitStack() as training_scope:
+            with self.strategy.transactional_grad_schedule(
+                    self.model,
+                    forward_only=forward_only,
+                    transactional=transactional,
+                    loss_weight=loss_weight,
+                    finalize_gradients=finalize_gradients,
+                    completing_pending=completing_pending,
+                    global_normalizer=global_normalizer,
+                    **kwargs):
+                with get_task_spec_obj(task).megatron_context(self.strategy.unwrap_model(self.model)):
+                    # Eval builds no graph: without no_grad every logps/reference/teacher forward retains
+                    # the whole logits chain for a backward that never comes.
+                    with (torch.no_grad() if forward_only else contextlib.nullcontext()):
+                        if not forward_only:
+                            self._before_backward_schedule(optimizer_config)
+                            # Keep the scope open through result processing and the PP broadcast.
+                            training_scope.enter_context(self._distributed_training_scope())
+                        losses = forward_backward_func(
+                            forward_step_func=forward_step_func,
+                            data_iterator=data_iter,
+                            model=self.model,
+                            num_microbatches=len(inputs),
+                            seq_length=seq_length,
+                            micro_batch_size=micro_batch_size,
+                            forward_only=forward_only,
+                        )
 
-        # Extract loss from results (only last PP stage returns non-empty)
-        loss = torch.tensor(0.0).to(Platform.get_local_device())
-        logits = []
-        logps = []
-        embedding_batches = []
-        option_masks = []
-        decision_kinds = []
-        decision_counts = []
-        channel_loss = {}
-        count = 0
-        n_loss_entries = 0
-        if losses:
-            for loss_dict in losses:
-                if isinstance(loss_dict, dict):
-                    if 'loss' in loss_dict:
-                        loss += loss_dict['loss']
-                        n_loss_entries += 1
-                    if loss_dict.get('logits') is not None:
-                        logits.append(loss_dict['logits'])
-                    if loss_dict.get('logps') is not None:
-                        logps.append(loss_dict['logps'])
-                    if loss_dict.get('embeddings') is not None:
-                        embedding_batches.append(loss_dict['embeddings'])
-                    if loss_dict.get('option_mask') is not None:
-                        option_masks.append(loss_dict['option_mask'])
-                    if loss_dict.get('kinds') is not None:
-                        decision_kinds.append(loss_dict['kinds'])
-                    if loss_dict.get('counts') is not None:
-                        decision_counts.append(loss_dict['counts'])
-                    if 'num_tokens' in loss_dict:
-                        count += loss_dict['num_tokens']
-                    for channel, stats in loss_dict.get('channel_loss', {}).items():
-                        if channel in channel_loss:
-                            channel_loss[channel] = channel_loss[channel] + stats
-                        else:
-                            channel_loss[channel] = stats
-                elif isinstance(loss_dict, torch.Tensor):
-                    raise ValueError('Expected loss dict, got tensor')
-        if n_loss_entries > 1 and not count:
-            # MEAN-contract losses (no num_tokens): average per-microbatch losses, never sum (a sum
-            # scales with num_microbatches). SUM-contract losses must NOT be averaged: LossMetric divides once.
-            loss = loss / n_loss_entries
+            # Extract loss from results (only last PP stage returns non-empty)
+            loss = torch.tensor(0.0).to(Platform.get_local_device())
+            logits = []
+            logps = []
+            embedding_batches = []
+            option_masks = []
+            decision_kinds = []
+            decision_counts = []
+            channel_loss = {}
+            count = 0
+            n_loss_entries = 0
+            if losses:
+                for loss_dict in losses:
+                    if isinstance(loss_dict, dict):
+                        if 'loss' in loss_dict:
+                            loss += loss_dict['loss']
+                            n_loss_entries += 1
+                        if loss_dict.get('logits') is not None:
+                            logits.append(loss_dict['logits'])
+                        if loss_dict.get('logps') is not None:
+                            logps.append(loss_dict['logps'])
+                        if loss_dict.get('embeddings') is not None:
+                            embedding_batches.append(loss_dict['embeddings'])
+                        if loss_dict.get('option_mask') is not None:
+                            option_masks.append(loss_dict['option_mask'])
+                        if loss_dict.get('kinds') is not None:
+                            decision_kinds.append(loss_dict['kinds'])
+                        if loss_dict.get('counts') is not None:
+                            decision_counts.append(loss_dict['counts'])
+                        if 'num_tokens' in loss_dict:
+                            count += loss_dict['num_tokens']
+                        for channel, stats in loss_dict.get('channel_loss', {}).items():
+                            if channel in channel_loss:
+                                channel_loss[channel] = channel_loss[channel] + stats
+                            else:
+                                channel_loss[channel] = stats
+                    elif isinstance(loss_dict, torch.Tensor):
+                        raise ValueError('Expected loss dict, got tensor')
+            if n_loss_entries > 1 and not count:
+                # MEAN-contract losses (no num_tokens): average per-microbatch losses, never sum (a sum
+                # scales with num_microbatches). SUM-contract losses must NOT be averaged: LossMetric divides once.
+                loss = loss / n_loss_entries
 
-        # Report the LOCAL token-sum and denominator: LossMetric's sum branch divides once and its
-        # dp_group gather does the DP reduction; mcore normalizes the backward tensor itself.
-        num_tokens = count
+            # Report the LOCAL token-sum and denominator: LossMetric's sum branch divides once and its
+            # dp_group gather does the DP reduction; mcore normalizes the backward tensor itself.
+            num_tokens = count
 
-        # PP > 1: broadcast loss/count from the last stage so every PP rank reports consistently
-        # (calculate_metric collects 'last_pp_first').
-        if mpu.get_pipeline_model_parallel_world_size() > 1:
-            src_rank = mpu.get_pipeline_model_parallel_last_rank()
-            pp_group = mpu.get_pipeline_model_parallel_group()
-            loss_f = loss.detach().float() if isinstance(loss, torch.Tensor) else torch.tensor(
-                float(loss), device=Platform.get_local_device())
-            count_f = torch.as_tensor(float(num_tokens), device=loss_f.device, dtype=torch.float32)
-            # One broadcast carries both scalars so the collective count stays identical on all stages.
-            packed = torch.stack([loss_f, count_f])
-            torch.distributed.broadcast(packed, src=src_rank, group=pp_group)
-            loss = packed[0]
-            num_tokens = packed[1]
+            # PP > 1: broadcast loss/count from the last stage so every PP rank reports consistently
+            # (calculate_metric collects 'last_pp_first').
+            if mpu.get_pipeline_model_parallel_world_size() > 1:
+                src_rank = mpu.get_pipeline_model_parallel_last_rank()
+                pp_group = mpu.get_pipeline_model_parallel_group()
+                loss_f = loss.detach().float() if isinstance(loss, torch.Tensor) else torch.tensor(
+                    float(loss), device=Platform.get_local_device())
+                count_f = torch.as_tensor(float(num_tokens), device=loss_f.device, dtype=torch.float32)
+                # One broadcast carries both scalars so the collective count stays identical on all stages.
+                packed = torch.stack([loss_f, count_f])
+                torch.distributed.broadcast(packed, src=src_rank, group=pp_group)
+                loss = packed[0]
+                num_tokens = packed[1]
 
-        if not forward_only and finalize_gradients:
-            optimizer_config.cur_step += 1
+            if not forward_only and finalize_gradients:
+                optimizer_config.cur_step += 1
 
-        if logps and not self.variable_seq_lengths:
-            logps = torch.cat(logps, dim=0)
-        elif not logps:
-            logps = None
-        if logits:
-            if forward_only and task == 'decision' and return_logits:
-                logits = pad_and_stack_tensors(logits, pad_value=0)
-            elif not self.variable_seq_lengths:
-                logits = torch.cat(logits, dim=0)
-            elif not get_task_spec(task).token_level_labels:
-                # Pooled tasks: per-sample outputs carry no sequence axis -- pad-and-stack instead of
-                # cat (decision's option width differs per micro-batch; constant widths pad no-op).
-                logits = pad_and_stack_tensors(logits, pad_value=0)
-        if transactional:
-            dp_world_size = self.device_mesh._get_dp_fsdp_world_size()
-            loss = loss * (float(loss_weight) * dp_world_size / global_normalizer.clamp(min=1))
-            num_tokens = 0
-        elif not forward_only and loss_weight != 1.0:
-            loss = loss * float(loss_weight)
-        if isinstance(loss, torch.Tensor):
-            loss = loss.detach().float().item()
-        if isinstance(num_tokens, torch.Tensor):
-            num_tokens = num_tokens.detach().float().item()
-        if not return_logits or (isinstance(logits, list) and not logits):
-            logits = None
-        inputs = processor.unpack_inputs(inputs, task=task)
-        model_output = ModelOutput(logits=logits, loss=loss, logps=logps, num_tokens=num_tokens)
-        if task == 'value' and logits is not None:
-            # The value readout rides the logits channel internally; expose it on 'values' too
-            # (the transformers backend's key). The legacy logits key stays for old callers.
-            model_output['values'] = model_output['logits']
-        if embedding_batches:
-            model_output['embeddings'] = torch.cat(embedding_batches, dim=0)
-        if option_masks:
-            # Pad to the logits' option width: False (=0) marks the padded non-options, exactly
-            # the mask semantics the decision metric applies.
-            model_output['option_mask'] = pad_and_stack_tensors(option_masks, pad_value=0)
-        if decision_kinds:
-            model_output['kinds'] = torch.cat(decision_kinds, dim=0)
-        if decision_counts:
-            model_output['counts'] = torch.cat(decision_counts, dim=0)
-        if channel_loss:
-            model_output['channel_loss'] = channel_loss
-        # R2 RECORD: hand the captured whole-model routing back to the driver (symmetric with
-        # TransformersModel.forward's return_outputs['routed_experts']).
-        rr.finish(model_output, unwrapped_model.config, num_microbatches, vpp_size,
-                  router_replay_manual_cleanup)
-        # Mirror TransformersModel._finalize_forward_outputs: record which status this
-        # forward populated, so a later calculate_loss reads the right one.
-        optimizer_config.last_forward_training = not forward_only
-        if forward_only:
-            optimizer_config.eval_status.inputs = inputs
-            optimizer_config.eval_status.outputs = model_output
-            optimizer_config.eval_status.forward_kwargs = kwargs
-            if output_frame == 'response':
-                # The public return copy only; eval_status.outputs keeps the full-length tensors.
-                model_output = self._project_response_output(model_output, inputs, response_rows, optimizer_config)
-            # Under PP > 1 only the last stage produces the payload channels and only its return is
-            # collected; the other stages' empty outputs have no reader.
-            if output_fields and mpu.is_pipeline_last_stage():
-                for field in output_fields:
-                    if model_output.get(field) is None:
-                        raise ValueError(f'output_fields requested {field!r} but this forward produced none')
-        else:
-            status = optimizer_config.train_status
-            status.inputs = inputs
-            status.outputs = model_output
-            status.forward_kwargs = {**kwargs, '_metric_loss_key': loss_key}
-            status.loss_reduction = 'mean' if transactional else getattr(loss_instance, 'reduction', 'mean')
+            if logps and not self.variable_seq_lengths:
+                logps = torch.cat(logps, dim=0)
+            elif not logps:
+                logps = None
+            if logits:
+                if forward_only and task == 'decision' and return_logits:
+                    logits = pad_and_stack_tensors(logits, pad_value=0)
+                elif not self.variable_seq_lengths:
+                    logits = torch.cat(logits, dim=0)
+                elif not get_task_spec(task).token_level_labels:
+                    # Pooled tasks: per-sample outputs carry no sequence axis -- pad-and-stack instead of
+                    # cat (decision's option width differs per micro-batch; constant widths pad no-op).
+                    logits = pad_and_stack_tensors(logits, pad_value=0)
             if transactional:
-                metric_step = optimizer_config.cur_step - 1 if finalize_gradients else optimizer_config.cur_step
-                optimizer_config.accumulate_metrics(True, include_default=False, metric_step=metric_step)
-                status.inputs = None
-                status.outputs = None
-                total_loss = optimizer_config.record_transaction_loss(model_output.get('loss', 0.0),
-                                                                     finalize_gradients)
-                if finalize_gradients:
-                    status.inputs = {}
-                    status.outputs = ModelOutput(loss=total_loss)
-                    status.forward_kwargs = {}
-                    status.loss_reduction = 'mean'
-                    return ModelOutput(loss=total_loss)
-        return model_output
+                dp_world_size = self.device_mesh._get_dp_fsdp_world_size()
+                loss = loss * (float(loss_weight) * dp_world_size / global_normalizer.clamp(min=1))
+                num_tokens = 0
+            elif not forward_only and loss_weight != 1.0:
+                loss = loss * float(loss_weight)
+            if isinstance(loss, torch.Tensor):
+                loss = loss.detach().float().item()
+            if isinstance(num_tokens, torch.Tensor):
+                num_tokens = num_tokens.detach().float().item()
+            if not return_logits or (isinstance(logits, list) and not logits):
+                logits = None
+            inputs = processor.unpack_inputs(inputs, task=task)
+            model_output = ModelOutput(logits=logits, loss=loss, logps=logps, num_tokens=num_tokens)
+            if task == 'value' and logits is not None:
+                # The value readout rides the logits channel internally; expose it on 'values' too
+                # (the transformers backend's key). The legacy logits key stays for old callers.
+                model_output['values'] = model_output['logits']
+            if embedding_batches:
+                model_output['embeddings'] = torch.cat(embedding_batches, dim=0)
+            if option_masks:
+                # Pad to the logits' option width: False (=0) marks the padded non-options, exactly
+                # the mask semantics the decision metric applies.
+                model_output['option_mask'] = pad_and_stack_tensors(option_masks, pad_value=0)
+            if decision_kinds:
+                model_output['kinds'] = torch.cat(decision_kinds, dim=0)
+            if decision_counts:
+                model_output['counts'] = torch.cat(decision_counts, dim=0)
+            if channel_loss:
+                model_output['channel_loss'] = channel_loss
+            # R2 RECORD: hand the captured whole-model routing back to the driver (symmetric with
+            # TransformersModel.forward's return_outputs['routed_experts']).
+            rr.finish(model_output, unwrapped_model.config, num_microbatches, vpp_size,
+                      router_replay_manual_cleanup)
+            # Mirror TransformersModel._finalize_forward_outputs: record which status this
+            # forward populated, so a later calculate_loss reads the right one.
+            optimizer_config.last_forward_training = not forward_only
+            if forward_only:
+                optimizer_config.eval_status.inputs = inputs
+                optimizer_config.eval_status.outputs = model_output
+                optimizer_config.eval_status.forward_kwargs = kwargs
+                if output_frame == 'response':
+                    # The public return copy only; eval_status.outputs keeps the full-length tensors.
+                    model_output = self._project_response_output(model_output, inputs, response_rows, optimizer_config)
+                # Under PP > 1 only the last stage produces the payload channels and only its return is
+                # collected; the other stages' empty outputs have no reader.
+                if output_fields and mpu.is_pipeline_last_stage():
+                    for field in output_fields:
+                        if model_output.get(field) is None:
+                            raise ValueError(f'output_fields requested {field!r} but this forward produced none')
+            else:
+                status = optimizer_config.train_status
+                status.inputs = inputs
+                status.outputs = model_output
+                status.forward_kwargs = {**kwargs, '_metric_loss_key': loss_key}
+                status.loss_reduction = 'mean' if transactional else getattr(loss_instance, 'reduction', 'mean')
+                if transactional:
+                    metric_step = optimizer_config.cur_step - 1 if finalize_gradients else optimizer_config.cur_step
+                    optimizer_config.accumulate_metrics(True, include_default=False, metric_step=metric_step)
+                    status.inputs = None
+                    status.outputs = None
+                    total_loss = optimizer_config.record_transaction_loss(model_output.get('loss', 0.0),
+                                                                         finalize_gradients)
+                    if finalize_gradients:
+                        status.inputs = {}
+                        status.outputs = ModelOutput(loss=total_loss)
+                        status.forward_kwargs = {}
+                        status.loss_reduction = 'mean'
+                        return ModelOutput(loss=total_loss)
+            return model_output
 
     @remote_function(dispatch='all')
     def clip_grad_norm(self, max_grad_norm: float = 1.0, norm_type: int = 2, **kwargs):
