@@ -242,7 +242,10 @@ class DeviceMesh:
                 slices.append(coords[i])
 
         ranks = sorted(self.mesh[tuple(slices)].flatten().tolist())
-        return dist.new_group(ranks=ranks)
+        # Each rank creates only its own sub-group here, so different ranks create different groups at
+        # the same call index. Local synchronization names the group by its member ranks instead of
+        # that index, which keeps the groups' connection data from colliding.
+        return dist.new_group(ranks=ranks, use_local_synchronization=True)
 
     def get_dim_group(self, dims):
         import torch.distributed as dist
