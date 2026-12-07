@@ -69,7 +69,9 @@ Qwen4 训练进程使用 Transformers 5.26、固定版本的 mcore-bridge 和 FL
 
 ### Ray Serve 入口指标
 
-启用前从 Observability CPU 验证 Ray Head 内网的 `/api/prometheus/sd` 和它返回的各节点 `/metrics` 端口。填 `OBS_RAY_METRICS_DISCOVERY_URL` 后重启 Observability Runtime。用并发 HTTP 请求确认 Mimir 中的 `ray_serve_request_router_fulfillment_time_ms_bucket{handle_source="PROXY"}` 有数据，Grafana 的 **Serve ingress wait p95** 和 **Serve ingress waits over 1 s** 随流量变化。若 Head 地址变化，确认发现 URL 仍指向当前 Head。Ray 路由等待和 Twinkle 计算队列分开核对。
+Head 提供私网发现接口时，填 `OBS_RAY_METRICS_DISCOVERY_URL`。成组 Runtime 默认关闭 Ray Dashboard，可在已授权的 Ray 会话中用 `ray.nodes()` 读取每个活跃节点的 `NodeManagerAddress` 和 `MetricsExportPort`，将地址列表填到 `OBS_RAY_METRICS_TARGETS`。从 Observability CPU 确认各节点的 `/metrics` 可达后重启 Observability Runtime。实例替换后回读地址和端口，必要时更新列表。
+
+用并发 HTTP 请求确认 Mimir 中的 `ray_serve_request_router_fulfillment_time_ms_bucket{handle_source="PROXY"}` 有数据，Grafana 的 **Serve ingress wait p95** 和 **Serve ingress waits over 1 s** 随流量变化。Ray 路由等待和 Twinkle 计算队列分开核对。
 
 ### 三机原地更新
 
