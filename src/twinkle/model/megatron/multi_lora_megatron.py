@@ -29,7 +29,7 @@ from ..base import ModelLoaderProtocol
 from ..multi_lora import MultiLora, MultiLoraTaskHeadSlots
 from ..tasks import get_task_spec_obj
 from .utils._mindspeed_runtime import ensure_mindspeed_adaptor_patched, finalize_megatron_npu_patches
-from .megatron import MegatronModel
+from .megatron import MegatronModel, MegatronOptimizerGroup
 from .mtp.mtp import MtpTrainingState
 from .strategy import MegatronStrategy
 
@@ -92,8 +92,6 @@ def _pin_dynamo_static_defaults():
 
 @remote_class(execute='all')
 class MultiLoraMegatronModel(MegatronModel):
-    _guard_backward_until_stashed = True
-
     # Class-level defaults (_head_task / task_head_slots) are inherited from TrainableModel
     # -- see the attached-head lifecycle there; a slot-less host reads as None either way.
 
@@ -300,6 +298,10 @@ class MultiLoraMegatronModel(MegatronModel):
         if not kwargs.get('forward_only'):
             self.optimizer_group[adapter_name].pending_failed = False
         return outputs
+
+    def _before_backward_schedule(self, optimizer_config: MegatronOptimizerGroup) -> None:
+        # The tenant's gradients are safe to reuse only after the writeback succeeds.
+        optimizer_config.pending_failed = True
 
     @remote_function(dispatch='all')
     def step(self, **kwargs):

@@ -132,6 +132,7 @@ def schedule_model(shared_model, monkeypatch):
     inputs = [{'input_ids': [1], 'labels': [1]}]
     group = model.optimizer_group['left']
     group.train_status = TrainStatus()
+    group.eval_status = TrainStatus()
     group.loss_instance = Mock(batch_normalizer=Mock(return_value=1))
     group.processor = Mock(spec=InputProcessor, return_value=[{'input_ids': torch.tensor([[1]])}])
     group.processor.unpack_inputs.return_value = inputs
@@ -199,12 +200,14 @@ def test_backward_validation_error_allows_retry(schedule_model):
         assert left.main_grad.item() == 4.
 
 
-def test_single_rank_backward_keeps_the_original_error(schedule_model):
+@pytest.mark.parametrize('world_size, forward_only', [(1, False), (2, True)], ids=['single-rank', 'forward-only'])
+def test_other_schedule_failures_keep_the_original_error(schedule_model, world_size, forward_only):
     model, _, _, inputs, schedule = schedule_model
-    model.device_mesh.world_size = 1
-    failure = ValueError('injected backward failure')
+    model.device_mesh.world_size = world_size
+    failure = ValueError('injected schedule failure')
     schedule.side_effect = failure
 
     with pytest.raises(ValueError) as error:
-        model.forward_backward(inputs=inputs, adapter_name='left')
+        model.forward_backward(inputs=inputs, adapter_name='left', forward_only=forward_only)
     assert error.value is failure
+    assert model.optimizer_group['left'].pending_failed == (not forward_only)
