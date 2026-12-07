@@ -12,6 +12,7 @@ from twinkle.model.megatron.megatron import MegatronOptimizerGroup
 from twinkle.model.megatron.multi_lora_megatron import MultiLoraMegatronModel
 from twinkle.model.optimizer_group import BaseOptimizerGroup, TrainStatus
 from twinkle.processor import InputProcessor
+from twinkle.utils.exceptions import DistributedBackwardError
 from twinkle.utils.trainer_state import dump_trainer_state
 
 
@@ -116,7 +117,8 @@ def schedule_model(shared_model, monkeypatch):
     model.multi_adapter.adapter = lambda name: nullcontext()
     model.model[0].config = SimpleNamespace()
     model.variable_seq_lengths = True
-    model.device_mesh = SimpleNamespace(cp_world_size=1, vpp_size=1, _get_dp_fsdp_world_size=lambda: 1)
+    model.device_mesh = SimpleNamespace(world_size=2, cp_world_size=1, vpp_size=1,
+                                        _get_dp_fsdp_world_size=lambda: 1)
     model._router_replay_enabled = False
     model._mtp = SimpleNamespace(note_num_microbatches=Mock())
     monkeypatch.setattr(model, '_mtp_training_enabled', lambda **kwargs: False)
@@ -158,8 +160,9 @@ def test_failed_backward_discards_partial_gradients_and_blocks_training(
         raise RuntimeError('injected backward failure')
 
     schedule.side_effect = partial_backward
-    with pytest.raises(RuntimeError, match='injected backward failure'):
+    with pytest.raises(DistributedBackwardError, match='injected backward failure') as error:
         model.forward_backward(inputs=inputs, adapter_name='left', finalize_gradients=finalize_gradients)
+    assert isinstance(error.value.__cause__, RuntimeError)
 
     assert left.main_grad.item() == 0.
     with model._stashed_gradients('left'):
@@ -194,3 +197,14 @@ def test_backward_validation_error_allows_retry(schedule_model):
     model.optimizer_group['left'].require_finalized('step the optimizer')
     with model._stashed_gradients('left'):
         assert left.main_grad.item() == 4.
+
+
+def test_single_rank_backward_keeps_the_original_error(schedule_model):
+    model, _, _, inputs, schedule = schedule_model
+    model.device_mesh.world_size = 1
+    failure = ValueError('injected backward failure')
+    schedule.side_effect = failure
+
+    with pytest.raises(ValueError) as error:
+        model.forward_backward(inputs=inputs, adapter_name='left')
+    assert error.value is failure

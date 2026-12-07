@@ -14,6 +14,60 @@ from tests.server.training.helpers import create, setup
 
 
 @pytest.mark.asyncio
+async def test_interrupted_backward_fences_the_training_replica_on_first_error():
+    from functools import partial
+
+    from ray.exceptions import RayTaskError
+
+    from twinkle.utils.exceptions import DistributedBackwardError
+    from twinkle_server.exceptions import BackendBusyError
+    from twinkle_server.model.pool.actor import TrainingControllerActor
+
+    controller, state, driver, _ = await setup(min_replicas=1, max_replicas=1)
+    training = await create(controller, state, 'affected')
+    instance = controller.instances[controller.trainings[training].instance_id]
+    queue = RuntimeQueue(controller, state, instance, execution_timeout=5)
+    queue.model = SimpleNamespace()
+    monitor = TrainingControllerActor.__ray_metadata__.modified_class
+    owner = SimpleNamespace(core=controller, driver=driver)
+    owner._fail_unhealthy = partial(monitor._fail_unhealthy, owner)
+    driver.health = lambda instance: queue.runtime_identity()
+
+    async def fail_backward(cause):
+        def worker_error():
+            raise RayTaskError('forward_backward', 'rank traceback', cause)
+
+        ref = await queue.schedule_task(
+            lambda: queue.call_backend(worker_error),
+            model_id=training, token='owner', task_type='forward_backward')
+        return await settle(state, ref['request_id'])
+
+    try:
+        validation_error = await fail_backward(ValueError('invalid input'))
+        assert validation_error['status'] == 'failed'
+        assert not (await queue.runtime_identity())['unhealthy']
+        assert await queue.call_backend(lambda: 'still accepting') == 'still accepting'
+
+        failure = await fail_backward(DistributedBackwardError('rank 0 backward failed'))
+        assert failure['status'] == 'failed'
+        assert 'rank 0 backward failed' in failure['failure']['message']
+        assert (await queue.runtime_identity())['unhealthy']
+        with pytest.raises(BackendBusyError):
+            await queue.call_backend(pytest.fail, 'Failed replica accepted another backend call')
+
+        await monitor._check_instance_health(owner, instance)
+        await controller.wait_for_jobs()
+        assert instance.state == 'STOPPED'
+        assert controller.trainings[training].state == 'FAILED'
+        await controller.sweep()
+        await controller.wait_for_jobs()
+        assert controller.residents_ready('small')
+    finally:
+        await queue.shutdown_task_queue()
+        await controller.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_execution_timeout_keeps_live_thread_and_allocation_quarantined():
     controller, state, runtime, _ = await setup(devices=2)
     identity = await create(controller, state, 1)
