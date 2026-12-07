@@ -200,6 +200,33 @@ def test_backward_validation_error_allows_retry(schedule_model):
         assert left.main_grad.item() == 4.
 
 
+@pytest.mark.parametrize('forward_only', [False, True], ids=['training', 'forward-only'])
+def test_pipeline_result_packing_failure(schedule_model, monkeypatch, forward_only):
+    model, left, _, inputs, schedule = schedule_model
+    mpu = sys.modules['megatron.core'].parallel_state
+    mpu.get_pipeline_model_parallel_world_size = lambda: 2
+    mpu.get_pipeline_model_parallel_last_rank = lambda: 1
+    mpu.get_pipeline_model_parallel_group = object
+    failure = torch.OutOfMemoryError('injected failure packing pipeline results')
+    broadcast = Mock()
+
+    def fail_packing(tensors):
+        schedule.assert_called_once()
+        assert len(tensors) == 2 and all(tensor.ndim == 0 for tensor in tensors)
+        raise failure
+
+    monkeypatch.setattr(torch, 'stack', fail_packing)
+    monkeypatch.setattr(torch.distributed, 'broadcast', broadcast)
+    error_type = torch.OutOfMemoryError if forward_only else DistributedTrainingError
+    with pytest.raises(error_type, match='injected failure packing pipeline results') as error:
+        model.forward_backward(inputs=inputs, adapter_name='left', forward_only=forward_only)
+
+    assert (error.value if forward_only else error.value.__cause__) is failure
+    assert model.optimizer_group['left'].pending_failed == (not forward_only)
+    assert left.main_grad.item() == 0.
+    broadcast.assert_not_called()
+
+
 def test_gradient_writeback_failure_fences_distributed_training(schedule_model, monkeypatch):
     model, left, _, inputs, schedule = schedule_model
     group = model.optimizer_group['left']
