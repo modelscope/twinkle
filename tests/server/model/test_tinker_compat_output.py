@@ -3,11 +3,13 @@
 import pytest
 import torch
 from tinker import types
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 from twinkle_server.model.tinker_datum import extract_rl_features_for_loss
 from twinkle_server.model.backends.common import TwinkleCompatModelBase
-from twinkle_server.exceptions import RequestRejectedError
+from twinkle_server.model.backends.megatron_model import _MegatronTinkerCompatMixin
+from twinkle_server.exceptions import DistributedTrainingError, RequestRejectedError
 
 
 def _datum(seq_len: int, *, ref_logps=None, old_logps=None, advantages=None):
@@ -25,6 +27,38 @@ def _datum(seq_len: int, *, ref_logps=None, old_logps=None, advantages=None):
         model_input=types.ModelInput.from_ints(list(range(seq_len))),
         loss_fn_inputs=loss_fn_inputs,
     )
+
+
+@pytest.mark.parametrize('tinker', [False, True], ids=['twinkle', 'tinker'])
+@pytest.mark.parametrize('training_started, world_size', [(False, 2), (True, 1), (True, 2)],
+                         ids=['validation', 'single-rank', 'distributed'])
+def test_megatron_entry_points_classify_only_distributed_training_failures(tinker, training_started, world_size):
+    failure = ValueError('rank-local failure')
+
+    class Rank:
+        def forward_backward(self, **kwargs):
+            if not training_started:
+                raise failure
+            with self._distributed_training_scope():
+                raise failure
+
+    class Backend(_MegatronTinkerCompatMixin, Rank):
+        device_mesh = SimpleNamespace(world_size=world_size)
+        _tinker_setup_loss = Mock()
+
+        def get_template(self, adapter_name):
+            return SimpleNamespace(_add_attention_fields=lambda features: [features])
+
+    model = Backend()
+    distributed_failure = training_started and world_size > 1
+    error_type = DistributedTrainingError if distributed_failure else ValueError
+    with pytest.raises(error_type, match='rank-local failure') as error:
+        if tinker:
+            model.tinker_forward_backward(inputs=[_datum(3)], adapter_name='', loss_fn='cross_entropy')
+        else:
+            model.forward_backward(inputs=[{'input_ids': [1]}], adapter_name='')
+
+    assert (error.value.__cause__ if distributed_failure else error.value) is failure
 
 
 @pytest.mark.parametrize('loss_fn', ['ppo', 'cispo', 'dro', 'typo'])
