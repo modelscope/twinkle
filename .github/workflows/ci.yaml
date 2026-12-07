@@ -45,7 +45,7 @@ jobs:
       matrix:
         include:
           - accelerator: cuda
-            runner: gpu
+            runner: ms-ci2
             image: ${{ vars.CI_GPU_IMAGE }}
             options: --gpus all --shm-size=16gb
           - accelerator: npu
