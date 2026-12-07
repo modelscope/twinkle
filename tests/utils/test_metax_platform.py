@@ -2,7 +2,7 @@
 import importlib
 import sys
 from importlib.machinery import ModuleSpec
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 
 import twinkle.utils.platforms.base as platforms_base
 from twinkle.utils.platforms import metax
@@ -87,3 +87,43 @@ def test_ensure_vllm_metax_patch_applies_once(monkeypatch):
     metax.ensure_vllm_metax_patch()
     assert len(calls) == 1
     assert 'vllm_metax.patch' in sys.modules
+
+
+def test_metax_workers_get_disjoint_maca_visibility(monkeypatch):
+    """Two Metax workers must get disjoint, mirrored MACA/CUDA visible devices."""
+    from unittest.mock import Mock
+
+    import ray.util.scheduling_strategies
+
+    from twinkle.infra._ray.ray_helper import RayHelper
+
+    pg = object()
+    devices = ['0', '1', '2', '3']
+    table = {rank: {
+        'gpu_rank': device, 'placement_group': pg, 'node_ip': '127.0.0.1'
+    } for rank, device in enumerate(devices)}
+    monkeypatch.setattr(ray, 'get', lambda value, **kwargs: value)
+    monkeypatch.setattr(RayHelper, 'resource_manager', SimpleNamespace(rank_placements=table))
+    info = {'device_type': 'MXC'}
+    monkeypatch.setattr(RayHelper, 'group_info', lambda group: info)
+    monkeypatch.setattr(RayHelper, 'get_master_id_port', lambda placement_group: ('127.0.0.1', 12345))
+    monkeypatch.setattr(RayHelper, '_created_actors', [])
+    monkeypatch.setattr(Platform, 'get_platform', lambda platform: metax.Metax)
+    monkeypatch.setattr(ray.util.scheduling_strategies, 'PlacementGroupSchedulingStrategy',
+                        lambda **kwargs: SimpleNamespace(**kwargs))
+    remote = Mock()
+    remote.options.return_value = remote
+    monkeypatch.setattr(RayHelper, '_get_remote_component', lambda worker_cls: remote)
+
+    class Worker:
+        pass
+
+    placements = RayHelper.rank_placements([0, 1, 2, 3], width=2)
+    info['placements'] = placements
+    RayHelper.create_workers(Worker, 'sampler', 'all', instance_id='metax-visibility', placements=placements)
+
+    environments = [call.kwargs['runtime_env']['env_vars'] for call in remote.options.call_args_list]
+    pinned = [env['CUDA_VISIBLE_DEVICES'] for env in environments]
+    assert pinned == ['0,1', '2,3']
+    assert [env['MACA_VISIBLE_DEVICES'] for env in environments] == pinned
+    assert not set(pinned[0].split(',')) & set(pinned[1].split(','))
