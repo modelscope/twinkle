@@ -1210,6 +1210,8 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
                 # Eval builds no graph: without no_grad every logps/reference/teacher forward retains
                 # the whole logits chain for a backward that never comes.
                 with (torch.no_grad() if forward_only else contextlib.nullcontext()):
+                    if not forward_only and getattr(self, "_guard_backward_until_stashed", False):
+                        optimizer_config.pending_failed = True
                     losses = forward_backward_func(
                         forward_step_func=forward_step_func,
                         data_iterator=data_iter,

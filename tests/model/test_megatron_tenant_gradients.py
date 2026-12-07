@@ -7,9 +7,11 @@ import pytest
 import torch
 from torch import nn
 
-from twinkle.model.megatron.megatron import MegatronModel, MegatronOptimizerGroup
+from twinkle import Platform
+from twinkle.model.megatron.megatron import MegatronOptimizerGroup
 from twinkle.model.megatron.multi_lora_megatron import MultiLoraMegatronModel
-from twinkle.model.optimizer_group import BaseOptimizerGroup
+from twinkle.model.optimizer_group import BaseOptimizerGroup, TrainStatus
+from twinkle.processor import InputProcessor
 from twinkle.utils.trainer_state import dump_trainer_state
 
 
@@ -107,20 +109,88 @@ def test_save_with_optimizer_rejects_unfinished_backward_before_writing(shared_m
     assert not list(tmp_path.iterdir())
 
 
-def test_failed_backward_keeps_ownership_of_partially_written_gradients(shared_model, monkeypatch):
+@pytest.fixture
+def schedule_model(shared_model, monkeypatch):
     model, left, right = shared_model
+    model.active_group = None
     model.multi_adapter.adapter = lambda name: nullcontext()
+    model.model[0].config = SimpleNamespace()
+    model.variable_seq_lengths = True
+    model.device_mesh = SimpleNamespace(cp_world_size=1, vpp_size=1, _get_dp_fsdp_world_size=lambda: 1)
+    model._router_replay_enabled = False
+    model._mtp = SimpleNamespace(note_num_microbatches=Mock())
+    monkeypatch.setattr(model, '_mtp_training_enabled', lambda **kwargs: False)
+    monkeypatch.setattr(Platform, 'get_local_device', lambda: torch.device('cpu'))
+    model.strategy = SimpleNamespace(
+        unwrap_model=lambda chunks: chunks,
+        transactional_grad_schedule=lambda *args, **kwargs: nullcontext(),
+        uses_fsdp=lambda config: False,
+        ddp_config={},
+    )
+    inputs = [{'input_ids': [1], 'labels': [1]}]
+    group = model.optimizer_group['left']
+    group.train_status = TrainStatus()
+    group.loss_instance = Mock(batch_normalizer=Mock(return_value=1))
+    group.processor = Mock(spec=InputProcessor, return_value=[{'input_ids': torch.tensor([[1]])}])
+    group.processor.unpack_inputs.return_value = inputs
+    schedule = Mock(return_value=[])
+    pp = SimpleNamespace(get_forward_backward_func=lambda: schedule)
+    mpu = SimpleNamespace(get_pipeline_model_parallel_world_size=lambda: 1,
+                          get_data_parallel_group=lambda **kwargs: SimpleNamespace(size=lambda: 1))
+    monkeypatch.setitem(sys.modules, 'megatron.core', SimpleNamespace(parallel_state=mpu))
+    monkeypatch.setitem(sys.modules, 'megatron.core.pipeline_parallel', pp)
+    return model, left, right, inputs, schedule
+
+
+@pytest.mark.parametrize('finalize_gradients', [True, False], ids=['ordinary', 'deferred'])
+def test_failed_backward_discards_partial_gradients_and_blocks_training(
+        schedule_model, tmp_path, finalize_gradients):
+    model, left, right, inputs, schedule = schedule_model
+    group = model.optimizer_group['left']
+    group.optimizer = Mock()
+    with model._stashed_gradients('left'):
+        left.main_grad.fill_(3.)
     with model._stashed_gradients('right'):
         right.main_grad.fill_(7.)
 
-    def partial_backward(self, **kwargs):
-        left.main_grad.fill_(3.)
+    def partial_backward(**kwargs):
+        left.main_grad.add_(5.)
         raise RuntimeError('injected backward failure')
 
-    monkeypatch.setattr(MegatronModel, 'forward_backward', partial_backward)
+    schedule.side_effect = partial_backward
     with pytest.raises(RuntimeError, match='injected backward failure'):
-        model.forward_backward(inputs=[], adapter_name='left', finalize_gradients=False)
+        model.forward_backward(inputs=inputs, adapter_name='left', finalize_gradients=finalize_gradients)
 
     assert left.main_grad.item() == 0.
+    with model._stashed_gradients('left'):
+        assert left.main_grad.item() == 3.
     with model._stashed_gradients('right'):
         assert right.main_grad.item() == 7.
+
+    with pytest.raises(RuntimeError, match='Cannot step the optimizer.*backward.*interrupted'):
+        model.step(adapter_name='left')
+    group.optimizer.step.assert_not_called()
+    with pytest.raises(RuntimeError, match='Cannot save training state.*backward.*interrupted'):
+        model.save('step', str(tmp_path), adapter_name='left', save_optimizer=True)
+    assert not list(tmp_path.iterdir())
+    with pytest.raises(RuntimeError, match='backward.*interrupted'):
+        model.forward_backward(inputs=inputs, adapter_name='left')
+    schedule.assert_called_once()
+
+
+def test_backward_validation_error_allows_retry(schedule_model):
+    model, left, _, inputs, schedule = schedule_model
+    with pytest.raises(ValueError, match='inputs empty'):
+        model.forward_backward(inputs=[], adapter_name='left')
+    schedule.assert_not_called()
+
+    def successful_backward(**kwargs):
+        left.main_grad.add_(2.)
+        return []
+
+    schedule.side_effect = successful_backward
+    for _ in range(2):
+        model.forward_backward(inputs=inputs, adapter_name='left')
+    model.optimizer_group['left'].require_finalized('step the optimizer')
+    with model._stashed_gradients('left'):
+        assert left.main_grad.item() == 4.

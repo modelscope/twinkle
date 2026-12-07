@@ -92,6 +92,8 @@ def _pin_dynamo_static_defaults():
 
 @remote_class(execute='all')
 class MultiLoraMegatronModel(MegatronModel):
+    _guard_backward_until_stashed = True
+
     # Class-level defaults (_head_task / task_head_slots) are inherited from TrainableModel
     # -- see the attached-head lifecycle there; a slot-less host reads as None either way.
 
@@ -291,9 +293,13 @@ class MultiLoraMegatronModel(MegatronModel):
                          *,
                          inputs: Union[InputFeature, List[InputFeature], Trajectory, List[Trajectory]],
                          **kwargs):
-        self._check_adapter_valid(kwargs.get('adapter_name'))
-        with self.multi_adapter.adapter(kwargs.get('adapter_name')), self._stashed_gradients(kwargs.get('adapter_name')):
-            return super().forward_backward(inputs=inputs, **kwargs)
+        adapter_name = kwargs.get('adapter_name')
+        self._check_adapter_valid(adapter_name)
+        with self.multi_adapter.adapter(adapter_name), self._stashed_gradients(adapter_name):
+            outputs = super().forward_backward(inputs=inputs, **kwargs)
+        if not kwargs.get('forward_only'):
+            self.optimizer_group[adapter_name].pending_failed = False
+        return outputs
 
     @remote_function(dispatch='all')
     def step(self, **kwargs):
@@ -360,29 +366,35 @@ class MultiLoraMegatronModel(MegatronModel):
         Every tenant's parameters live in the one mcore grad buffer, whose zeroing and
         all-reduce cover the whole buffer. A request of another tenant interleaving between
         this tenant's backward and step would then wipe or re-reduce its gradients. So a
-        gradient request starts by moving the tenant's stash into the buffer and ends by
-        moving the buffer back into the stash and zeroing the tenant's slots. The parameters
-        are the tenant's optimizer view (``optimizer_context``): its LoRA slot and head slot. A
-        parameter created after the wrap keeps its gradients on ``.grad`` and is already private.
+        gradient request restores the tenant's stash into the buffer, writes it back on success,
+        and always zeros the tenant's slots. The parameters are the tenant's optimizer view
+        (``optimizer_context``): its LoRA slot and head slot. A parameter created after the wrap
+        keeps its gradients on ``.grad`` and is already private.
         """
         stash = self._tenant_grads.get(tenant_adapter_name)
         if stash is None:
             with self.optimizer_context(tenant_adapter_name):
                 stash = self._tenant_grads[tenant_adapter_name] = {
                     param: None for module in self.model for _, param in module.named_parameters() if hasattr(param, 'main_grad')}
-        for param, saved in stash.items():
-            if saved is not None:
-                param.main_grad.copy_(saved)
         try:
+            for param, saved in stash.items():
+                if saved is not None:
+                    param.main_grad.copy_(saved)
             yield
-        finally:
+            optimizer_config = self.optimizer_group[tenant_adapter_name]
+            pending_failed = optimizer_config.pending_failed
+            # A failed writeback can leave only some of the gradients updated.
+            optimizer_config.pending_failed = True
             for param, saved in stash.items():
                 main_grad = param.main_grad
                 if saved is None:
                     stash[param] = main_grad.detach().clone()
                 else:
                     saved.copy_(main_grad)
-                main_grad.zero_()
+        finally:
+            for param in stash:
+                param.main_grad.zero_()
+        optimizer_config.pending_failed = pending_failed
 
     @remote_function(dispatch='all')
     def set_optimizer(self, optimizer_cls: Union[Optimizer, Type[Optimizer], str], **kwargs):
