@@ -7,4 +7,4 @@
    NCCLCheckpointEngine.md
    HCCLCheckpointEngine.md
    XCCLCheckpointEngine.md
-   增量同步.md
+   Incremental-Sync.md
