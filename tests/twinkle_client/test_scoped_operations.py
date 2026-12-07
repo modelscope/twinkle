@@ -424,11 +424,18 @@ def test_recipe_trains_and_publishes_through_real_sdk_methods():
     ]
     session = Session()
     sampler = SimpleNamespace(adapter_path=None)
+    advantage = GRPOAdvantage(num_generations=2, scale_rewards='none')
+
+    def check_advantage(rows, **kwargs):
+        updated, summary = advantage(rows, **kwargs)
+        assert [row['advantages'] for row in updated] == [[1.0], [-1.0]]
+        return updated, summary
+
     with RolloutResources(lambda: client_for(session)) as resources:
         model = resources.client.model('model')
         model.add_adapter_to_model('slot')
         checkpoints = ClientCheckpointManager(model, sampler)
-        assert train_batch(model, checkpoints, GRPOAdvantage(num_generations=2), rows)
+        assert train_batch(model, checkpoints, check_advantage, rows)
         assert model.completed_step_calls == checkpoints.version() == 1
         assert sampler.adapter_path == model.last_checkpoint.twinkle_path == 'twinkle://saved-policy'
     assert session.calls == ['create', 'add_adapter_to_model', 'forward_backward',
