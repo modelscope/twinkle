@@ -1,14 +1,34 @@
+import sys
 from contextlib import nullcontext
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
 from torch import nn
 
-from twinkle.model.megatron.megatron import MegatronModel
+from twinkle.model.megatron.megatron import MegatronModel, MegatronOptimizerGroup
 from twinkle.model.megatron.multi_lora_megatron import MultiLoraMegatronModel
 from twinkle.model.optimizer_group import BaseOptimizerGroup
 from twinkle.utils.trainer_state import dump_trainer_state
+
+
+def test_megatron_optimizer_groups_reuse_the_replica_data_parallel_group(monkeypatch):
+    data_parallel_group = object()
+    get_group = Mock(return_value=data_parallel_group)
+    mpu = SimpleNamespace(get_data_parallel_group=get_group)
+    monkeypatch.setitem(sys.modules, 'megatron.core', SimpleNamespace(mpu=mpu))
+    mesh = SimpleNamespace(data_world_size=2, create_process_group=Mock())
+
+    for _ in range(2):
+        group = MegatronOptimizerGroup(_device_mesh=mesh)
+        assert group._dp_group is data_parallel_group
+        assert all(metric.process_group is data_parallel_group
+                   for status in (group.train_status, group.eval_status) for metric in status.metrics)
+
+    assert get_group.call_count == 2
+    get_group.assert_called_with(with_context_parallel=False)
+    mesh.create_process_group.assert_not_called()
 
 
 @pytest.fixture

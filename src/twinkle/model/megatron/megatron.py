@@ -182,7 +182,11 @@ class MegatronOptimizerGroup(BaseOptimizerGroup):
 
     def __post_init__(self):
         if self._device_mesh.data_world_size > 1:
-            self._dp_group = self._device_mesh.create_process_group(['dp', 'fsdp'])
+            from megatron.core import mpu
+
+            # LoRA handles share the replica's ranks. Creating a group per handle
+            # leaves its communicator alive after the handle is released.
+            self._dp_group = mpu.get_data_parallel_group(with_context_parallel=False)
         train_metrics = [
             LossMetric(self._device_mesh, self._dp_group),
             TrainMetric(self._device_mesh, self._dp_group),
