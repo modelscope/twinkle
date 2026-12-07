@@ -192,10 +192,15 @@ def test_pipeline_exports_once_and_keeps_early_gauge_callbacks(monkeypatch) -> N
     import logging
 
     from opentelemetry import metrics, trace
-    from opentelemetry._logs import _internal as logs
-    from opentelemetry.sdk._logs.export import InMemoryLogRecordExporter
     from opentelemetry.sdk.metrics.export import InMemoryMetricReader
     from opentelemetry.util._once import Once
+
+    try:
+        from opentelemetry.logs import _internal as logs
+        from opentelemetry.sdk.logs.export import InMemoryLogRecordExporter
+    except ImportError:
+        from opentelemetry._logs import _internal as logs
+        from opentelemetry.sdk._logs.export import InMemoryLogRecordExporter
 
     from twinkle_server.task_queue.worker import logger as task_logger
     from twinkle_server.telemetry import provider
