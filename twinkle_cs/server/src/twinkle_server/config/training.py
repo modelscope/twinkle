@@ -52,6 +52,7 @@ class TrainingArguments(BaseModel):
     strategy: Literal["accelerate", "native_fsdp"] | None = None
     queue_config: TaskQueueConfig = Field(default_factory=TaskQueueConfig)
     node_selector: dict[str, str] = Field(default_factory=dict)
+    num_nodes: int = Field(default=1, gt=0, strict=True)
     max_length: int | None = Field(default=None, gt=0, strict=True)
     template: dict[str, Any] | None = None
     model_cls: str | None = None
@@ -198,6 +199,8 @@ class TrainingModeConfig(TrainingArguments):
 
     @model_validator(mode="after")
     def _validate_resources(self):
+        if self.num_devices % self.num_nodes:
+            raise ValueError("num_devices must be divisible by num_nodes")
         if self.device_mesh.world_size() != self.num_devices:
             raise ValueError("device_mesh world_size must equal num_devices")
         return self
@@ -273,8 +276,11 @@ class TrainingModelConfig(BaseModel):
         if mode == "lora":
             fields.update(LoraArguments.model_fields)
         config = {key: getattr(args, key) for key in fields}
+        num_devices = args.device_group.get("ranks", args.nproc_per_node * args.num_nodes)
+        if args.num_nodes > 1 and num_devices != args.nproc_per_node * args.num_nodes:
+            raise ValueError("device_group.ranks must equal num_nodes * nproc_per_node for multi-node training")
         config.update(
-            num_devices=args.device_group.get("ranks", args.nproc_per_node),
+            num_devices=num_devices,
             device_mesh={**args.device_mesh, "device_type": device_type},
         )
         env_vars = {

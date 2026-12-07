@@ -1,5 +1,5 @@
-# Four-layer DSV4 Multi-LoRA SFT on one node. DSV4_NPUS defaults to 4.
-# Set DSV4_MODEL_ID if the BF16 checkpoint is mounted elsewhere.
+# DeepSeek-V4-Flash BF16 checkpoint selected by DSV4_MODEL_ID, two LoRA tenants on one distributed instance.
+# Set DSV4_NPUS to DSV4_NNODES multiplied by DSV4_NPUS_PER_NODE.
 proxy_location: EveryNode
 trust_remote_code: true
 http_options:
@@ -10,6 +10,9 @@ telemetry:
   otlp_endpoint: http://localhost:4317
 persistence:
   mode: memory
+resources:
+  allocation_timeout_s: 120
+  startup_timeout_s: ${oc.decode:${oc.env:DSV4_STARTUP_TIMEOUT_S,21600}}
 applications:
 - name: server
   route_prefix: /api/v1
@@ -33,26 +36,25 @@ applications:
   import_path: model
   args:
     backend: transformers
-    model_id: ${oc.env:DSV4_MODEL_ID,/nas/disk1/DeepSeek-V4-Flash-0731-4layers-bf16}
+    model_id: ${oc.env:DSV4_MODEL_ID,/models/DeepSeek-V4-Flash-bf16}
     min_replicas: 1
     max_replicas: 1
-    max_length: 10240
-    nproc_per_node: &npu_count ${oc.decode:${oc.env:DSV4_NPUS,4}}
+    max_length: 2048
+    num_nodes: ${oc.decode:${oc.env:DSV4_NNODES,2}}
+    nproc_per_node: ${oc.decode:${oc.env:DSV4_NPUS_PER_NODE,16}}
     device_group:
       name: model
-      ranks: *npu_count
+      ranks: &world_size ${oc.decode:${oc.env:DSV4_NPUS,32}}
       device_type: npu
     device_mesh:
       device_type: npu
-      fsdp_size: *npu_count
+      fsdp_size: *world_size
       dp_size: 1
-      ep_size: *npu_count
+      ep_size: *world_size
     queue_config:
       rps_limit: 100
       tps_limit: 100000
-      max_input_tokens: 16384  # Also supports the eight-rank configuration at 2048 tokens per sample.
-    adapter_config:
-      adapter_timeout: 30
+      max_input_tokens: ${oc.decode:${oc.env:DSV4_MAX_INPUT_TOKENS,65536}}
     max_loras: 2
     max_r: 8
     target_modules:
@@ -66,7 +68,9 @@ applications:
       expert_parallel:
         enabled: true
         router_dtype: fp32
+    torch_dtype: bfloat16
     mixed_precision: bf16
+    gradient_checkpointing: true
   deployments:
   - name: ModelManagement
     autoscaling_config:

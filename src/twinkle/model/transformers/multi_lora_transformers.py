@@ -242,13 +242,9 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
         target_parameters = getattr(config, 'target_parameters', None)
         if not target_parameters:
             return
-        if self.multi_adapter.target_parameter_manager.wrappers:
-            # Subsequent C/S tenants reuse the preallocated slots; patch validates the target set.
-            self.multi_adapter.patch_target_parameters(self.model, target_parameters)
-            return
-        if self._model_wrapped:
+        if self._model_wrapped and not self.multi_adapter.target_parameter_manager.wrappers:
             raise RuntimeError('target_parameters LoRA must be installed before FSDP/DDP wrapping')
-        # The lazy wrap captures the source state after all expert slots have been installed.
+        # The first call installs slots. Later calls validate the requested targets for reuse.
         self.multi_adapter.patch_target_parameters(self.model, target_parameters)
 
     @contextmanager
@@ -457,8 +453,6 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
         for group in optimizer.param_groups:
             for name in group.get('param_names', []):
                 checkpoint_name = name.replace(physical_token, checkpoint_token)
-                if name.endswith(physical_token[:-1]):
-                    checkpoint_name = name[:-len(physical_token[:-1])] + checkpoint_token[:-1]
                 if head_prefix is not None and name.startswith(head_prefix):
                     checkpoint_name = f'task_head.{name[len(head_prefix):]}'
                 if checkpoint_name != name:

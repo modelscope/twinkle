@@ -59,6 +59,7 @@ class InstanceRecord(BaseModel):
     node_id: str | None = None
     node_name: str | None = None
     devices: list[str] = Field(default_factory=list)
+    bundle_node_ips: list[str] = Field(default_factory=list)
     incarnation: str | None = None
     dirty: bool = False
     failure: str | None = None

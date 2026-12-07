@@ -117,7 +117,7 @@ def test_worker_visibility_preserves_devices_and_orders_npu_ids(
     monkeypatch.setattr(RayHelper, 'get_config', lambda key: table)
     info = {'device_type': device_type}
     monkeypatch.setattr(RayHelper, 'group_info', lambda group: info)
-    monkeypatch.setattr(RayHelper, 'get_master_id_port', lambda placement_group: ('127.0.0.1', 12345))
+    monkeypatch.setattr(RayHelper, 'get_master_id_port', lambda placement_group, bundle_index: ('127.0.0.1', 12345))
     monkeypatch.setattr(RayHelper, '_created_actors', [])
     monkeypatch.setattr(Platform, 'get_platform', lambda platform: SimpleNamespace(
         visible_device_env=lambda: visible_env))

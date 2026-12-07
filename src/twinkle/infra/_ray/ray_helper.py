@@ -640,14 +640,18 @@ class RayHelper:
         return RayHelper._remote_components[component]
 
     @staticmethod
-    def get_master_id_port(placement_group):
+    def get_master_id_port(placement_group, bundle_index=-1):
         import ray
+        from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 
         @ray.remote
         def get_node_address():
-            return find_node_ip(), find_free_port()
+            # An allocated bundle uses the node address selected at Ray startup (multi-NIC hosts).
+            return (ray.util.get_node_ip_address() if bundle_index >= 0 else find_node_ip()), find_free_port()
 
-        ip, port = ray.get(get_node_address.options(placement_group=placement_group, num_cpus=0.01).remote())
+        strategy = PlacementGroupSchedulingStrategy(placement_group=placement_group,
+                                                    placement_group_bundle_index=bundle_index)
+        ip, port = ray.get(get_node_address.options(scheduling_strategy=strategy, num_cpus=0.01).remote())
         return ip, port
 
     @staticmethod
@@ -854,13 +858,13 @@ class RayHelper:
         key = f'{group_name}-{class_name}-{instance_id}'
         if execute == 'peer':
             placements = placements[Platform.get_peer_index(len(placements))]
-            ip, port = RayHelper.get_master_id_port(placements[0]['placement_group'])
+        elif execute == 'first':
+            placements = placements[:1]
+        master = placements[0]
+        ip, port = RayHelper.get_master_id_port(master['placement_group'], master.get('bundle_index', -1))
+        if execute == 'peer':
             ip = RayHelper.add_or_get_config(key + '-ip', ip)
             port = RayHelper.add_or_get_config(key + '-port', port)
-        else:
-            if execute == 'first':
-                placements = placements[:1]
-            ip, port = RayHelper.get_master_id_port(placements[0]['placement_group'])
 
         device_type_upper = (info['device_type'] or '').upper()
         world_size = len(placements)
@@ -904,7 +908,9 @@ class RayHelper:
             # The placement group reserves the full allocation and the visible-device env pins
             # the actor to its ranks, so no fractional accelerator is requested.
             worker_options = {
-                'scheduling_strategy': PlacementGroupSchedulingStrategy(placement_group=placement['placement_group']),
+                'scheduling_strategy': PlacementGroupSchedulingStrategy(
+                    placement_group=placement['placement_group'],
+                    placement_group_bundle_index=placement.get('bundle_index', -1)),
                 'name': worker_name,
                 'namespace': os.environ.get('TWINKLE_RAY_NAMESPACE', 'default'),
                 'runtime_env': runtime_env,

@@ -289,7 +289,9 @@ class ModelManagement(TrainingRuntime, TaskQueueMixin):
         allocation_node = kwargs.pop('allocation_node', None)
         allocation_node_id = kwargs.pop('allocation_node_id', None)
         allocation_devices = kwargs.pop('allocation_devices')
-        await self.initialize_training_runtime(self.training_context, kwargs.pop('placement_group'), allocation_devices)
+        bundle_node_ips = kwargs.pop('allocation_bundle_node_ips', ())
+        await self.initialize_training_runtime(self.training_context, kwargs.pop('placement_group'),
+                                               allocation_devices, bundle_node_ips)
         self.device_mesh = init_twinkle_runtime(
             is_mock=(backend == 'mock'),
             nproc_per_node=nproc_per_node,
@@ -343,7 +345,7 @@ class ModelManagement(TrainingRuntime, TaskQueueMixin):
             collect_width=len(actors) if actors else 1,
             telemetry_base_model=self._telemetry_base_model,
             compute_node=allocation_node,
-            gpu_devices=allocation_devices if self.device_group.device_type == 'cuda' else (),
+            gpu_devices=allocation_devices if self.device_group.device_type == 'cuda' and len(bundle_node_ips) <= 1 else (),
         )
         self.model._ray_get_timeout = self.task_queue_config.effective_execution_timeout
         self._training_states = {}
