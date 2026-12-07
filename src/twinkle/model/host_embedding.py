@@ -1,5 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 
+import torch
 from torch import nn
 
 
@@ -9,6 +10,7 @@ class HostEmbedding(nn.Module):
     The table is deliberately not a child parameter or buffer: FSDP must not
     broadcast or all-gather it onto the accelerator. Full checkpoint collection
     includes it explicitly; adapter checkpoints retain the base checkpoint reference.
+    Gathering into a pinned staging buffer lets the device copy run asynchronously.
     """
 
     def __init__(self, embedding: nn.Embedding):
@@ -17,13 +19,35 @@ class HostEmbedding(nn.Module):
             raise ValueError("HostEmbedding requires a materialized, frozen embedding table.")
         embedding.to(device="cpu")
         object.__setattr__(self, "_embedding", embedding)
+        object.__setattr__(self, "_staging", None)
 
     @property
     def weight(self):
         return self._embedding.weight
 
+    def _staging_buffer(self, n: int, use_event: bool):
+        table = self._embedding.weight
+        buffer, event = self._staging or (None, None)
+        if buffer is None or buffer.shape[0] < n:
+            if event is not None:
+                event.synchronize()  # an in-flight copy may still be reading the old buffer
+            buffer = torch.empty(n, table.shape[-1], dtype=table.dtype, pin_memory=torch.cuda.is_available())
+            event = torch.cuda.Event() if use_event and buffer.is_pinned() else None
+            object.__setattr__(self, "_staging", (buffer, event))
+        return buffer[:n], event
+
     def forward(self, input_ids):
-        return self._embedding(input_ids.to("cpu")).to(input_ids.device)
+        table = self._embedding.weight
+        ids = input_ids.detach().to("cpu", copy=False)
+        # `torch.cuda.Event` only orders streams on CUDA devices.
+        buffer, event = self._staging_buffer(ids.numel(), use_event=input_ids.device.type == "cuda")
+        if event is not None:
+            event.synchronize()  # the previous asynchronous copy must land before refilling
+        torch.index_select(table, 0, ids.reshape(-1).long(), out=buffer)
+        rows = buffer.to(input_ids.device, non_blocking=event is not None)
+        if event is not None:
+            event.record()
+        return rows.view(*input_ids.shape, table.shape[-1])
 
     @staticmethod
     def load_host_state(model, state_dict):
