@@ -34,16 +34,31 @@ class _OTLPTransportFilter(logging.Filter):
 # ---------------------------------------------------------------------------
 try:
     from opentelemetry import metrics, trace
-    from opentelemetry._logs import set_logger_provider
     from opentelemetry.metrics import Observation
-    from opentelemetry.sdk._logs import LoggerProvider, LoggingHandler
-    from opentelemetry.sdk._logs.export import BatchLogRecordProcessor, ConsoleLogExporter
     from opentelemetry.sdk.metrics import MeterProvider
     from opentelemetry.sdk.metrics.export import ConsoleMetricExporter, PeriodicExportingMetricReader
     from opentelemetry.sdk.metrics.view import ExplicitBucketHistogramAggregation, View
     from opentelemetry.sdk.resources import Resource
     from opentelemetry.sdk.trace import TracerProvider
     from opentelemetry.sdk.trace.export import BatchSpanProcessor, ConsoleSpanExporter
+
+    try:
+        from opentelemetry.logs import set_logger_provider
+        from opentelemetry.sdk.logs import LoggerProvider
+        from opentelemetry.sdk.logs.export import BatchLogRecordProcessor, ConsoleLogRecordExporter
+    except ImportError:
+        from opentelemetry._logs import set_logger_provider
+        from opentelemetry.sdk._logs import LoggerProvider
+        from opentelemetry.sdk._logs.export import BatchLogRecordProcessor
+        try:
+            from opentelemetry.sdk._logs.export import ConsoleLogRecordExporter
+        except ImportError:
+            from opentelemetry.sdk._logs.export import ConsoleLogExporter as ConsoleLogRecordExporter
+
+    try:
+        from opentelemetry.instrumentation.logging.handler import LoggingHandler
+    except ImportError:
+        from opentelemetry.sdk._logs import LoggingHandler
 
     _OTEL_AVAILABLE = True
     _OTEL_IMPORT_ERROR: BaseException | None = None
@@ -188,7 +203,7 @@ def init_telemetry(config: TelemetryConfig) -> bool:
 
     # ---- Logs -----------------------------------------------------------
     if use_console:
-        log_exporter = ConsoleLogExporter()
+        log_exporter = ConsoleLogRecordExporter()
     else:
         log_exporter = OTLPLogExporter(endpoint=config.otlp_endpoint)
 

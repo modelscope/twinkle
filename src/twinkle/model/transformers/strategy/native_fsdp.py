@@ -278,7 +278,7 @@ class NativeFSDPStrategy(TransformerStrategyBase):
         return StateDictOptions(
             full_state_dict=True,
             cpu_offload=not for_load,
-            broadcast_from_rank0=for_load,
+            broadcast_from_rank0=for_load and dist.is_available() and dist.is_initialized(),
         )
 
     def needs_wrapped_optimizer_state(self) -> bool:
