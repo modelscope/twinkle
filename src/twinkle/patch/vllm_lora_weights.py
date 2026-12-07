@@ -1,4 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
+# code borrowed from verl.utils.vllm.utils.py
 import torch
 from dataclasses import field
 from typing import Dict, Optional

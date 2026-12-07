@@ -1,4 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
+# This matches verl's ``reinforce_plus_plus_baseline``
 from typing import TYPE_CHECKING, List, Literal, Union
 
 from twinkle import remote_class, remote_function

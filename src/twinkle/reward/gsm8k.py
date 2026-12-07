@@ -1,4 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
+# Use the same math-verify parsing and equivalence check as AReaL.
 
 import logging
 import multiprocessing as mp

@@ -279,7 +279,7 @@ class Value(SeqCls):
 
 class Decision(TaskSpec):
     """The decision (System-1 scoring) readout task: no patch on either backend -- the loader
-    installed a load-time custom forward (``task_forward``) or an attachable head (``task_head``)
+    installed a load-time custom forward (``task_forward``, transformers only) or an attachable head (``task_head``)
     driven by the forward-layer readout. Its heads are family artifacts rebuilt from the dev
     family loader's NAME (see ``twinkle/module/head.py``)."""
 

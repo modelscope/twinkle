@@ -1,6 +1,10 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 """Qwen3.5 GatedDeltaNet ``in_proj_ba`` LoRA support for sglang, loaded via SGLANG_EXTERNAL_MODEL_PACKAGE
-in every model-resolving process (including TP workers); activated only when an adapter targets ``in_proj_ba``."""
+in every model-resolving process (including TP workers); activated only when an adapter targets ``in_proj_ba``.
+
+sglang 0.5.x fuses ``in_proj_b`` + ``in_proj_a`` into one module its LoRA system does not know:
+``get_hidden_dim`` raises NotImplementedError, ``get_stacked_multiply`` defaults to 1, and it is
+absent from the attention-TP LoRA name set."""
 from sglang.srt.models.qwen3_5 import (Qwen3_5ForCausalLM, Qwen3_5ForConditionalGeneration,
                                        Qwen3_5MoeForCausalLM, Qwen3_5MoeForConditionalGeneration)
 from sglang.srt.lora import mem_pool as _mem_pool

@@ -1,4 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
+# Delta payload schema and checksum based on verl.
 from __future__ import annotations
 
 from dataclasses import dataclass

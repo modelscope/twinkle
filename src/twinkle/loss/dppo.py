@@ -1,4 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
+# Matches verl's ``@register_policy_loss("dppo_tv")`` and ``@register_policy_loss("dppo_kl")``.
 
 from typing import TYPE_CHECKING, Dict, Optional
 

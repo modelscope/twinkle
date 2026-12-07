@@ -388,7 +388,7 @@ class RayHelper:
             num_gpus = None
             if resources:
                 num_gpus = int(resources.pop('GPU')) if 'GPU' in resources else None
-            # The setup hook must be installed here at the job level: Ray accepts a per-actor
+            # The setup hook must be installed here at the job level: Ray 2.56 accepts a per-actor
             # runtime_env's worker_process_setup_hook and then silently never calls it.
             ray.init(ignore_reinit_error=True,
                      resources=resources or None,

@@ -1,4 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
+# Adapted from https://github.com/AMAP-ML/GPG (VisualThinker-R1-Zero).
 
 from typing import TYPE_CHECKING
 

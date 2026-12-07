@@ -1,4 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
+# Bucketed weight transfer based on verl.
 """
 TODO(code review 16-D-1 follow-up): every ``send_pyobj`` / ``recv_pyobj`` on this channel is an
 unauthenticated pickle round trip (bucket metadata, the reduced CUDA IPC handle, the shared-memory

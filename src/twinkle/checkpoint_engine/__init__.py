@@ -1,4 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
+# Reference: https://github.com/volcengine/verl/tree/main/verl/checkpoint_engine
 from .base import CheckpointEngine, TensorMeta
 from .delta import DeltaShardedCheckpointEngine, DeltaSyncConfig
 from .hccl_checkpoint_engine import HCCLCheckpointEngine
