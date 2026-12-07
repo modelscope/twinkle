@@ -364,16 +364,16 @@ def test_expired_handle_can_be_removed_and_recreated_on_same_object(monkeypatch)
     _patch_transport(monkeypatch, calls, lambda url: _completed(None))
     model = MultiLoraTransformersModel('base')
     model.add_adapter_to_model('same', None)
-    submit = model._submit
+    submit = model._transport.post_model
 
     def expired(*args, **kwargs):
         raise TwinkleHTTPError('Training handle expired', status_code=404, error_code=404)
 
-    monkeypatch.setattr(model, '_submit', expired)
+    monkeypatch.setattr(model._transport, 'post_model', expired)
     with pytest.raises(TwinkleHTTPError) as error:
         model.remove_adapter('same')
     assert error.value.status_code == 404
-    monkeypatch.setattr(model, '_submit', submit)
+    monkeypatch.setattr(model._transport, 'post_model', submit)
     model.add_adapter_to_model('same', None)
     model.zero_grad()
     assert calls[-1][1]['training_id'] == model._training_ids['same']
@@ -391,7 +391,7 @@ def test_failed_release_keeps_handle_when_outcome_is_unknown(monkeypatch):
     for error in (TwinkleHTTPError('Unavailable', status_code=503), TimeoutError('ACK unknown')):
         def failed(*args, **kwargs):
             raise error
-        monkeypatch.setattr(model, '_submit', failed)
+        monkeypatch.setattr(model._transport, 'post_model', failed)
         with pytest.raises(type(error)):
             model.remove_adapter('same')
         assert model._training_ids['same'] == identity

@@ -1,14 +1,14 @@
 # Tinker-Compatible Client - Sampling / Inference Example
 #
-# This script demonstrates how to use a previously trained LoRA checkpoint
-# for text generation (sampling) via the Tinker-compatible client API.
+# Sample from the base model. Set TWINKLE_ADAPTER_URI to a sampler checkpoint
+# returned by save_weights_for_sampler under the same server and token to use LoRA.
 # Start the server with `twinkle-server launch -c cookbook/client/server/transformer/server_config.yaml`.
 
 import os
 from tinker import types
 
 from twinkle.data_format import Message, Trajectory
-from twinkle.template import Template, Qwen3_5Template
+from twinkle.template import Qwen3_5Template
 from twinkle_client import init_tinker_client
 
 # Step 1: Initialize Tinker client
@@ -23,18 +23,16 @@ service_client = ServiceClient(
     api_key=os.environ.get('TWINKLE_SERVER_TOKEN', 'EMPTY_TOKEN'),
 )
 
-# Step 3: Create a sampling client by loading weights from a saved checkpoint.
-# The model_path is a twinkle:// URI pointing to a previously saved LoRA checkpoint.
-# The server will load the base model and apply the LoRA adapter weights.
+# Step 3: Select the base model or its published LoRA weights.
 sampling_client = service_client.create_sampling_client(
-    model_path='twinkle://20260409_202355-Qwen_Qwen3_5-4B-d0360fdb/sampler_weights/20260409_202639',
-    base_model=base_model
+    model_path=os.environ.get('TWINKLE_ADAPTER_URI') or None,
+    base_model=base_model,
 )
 
 # Step 4: Load the tokenizer locally to encode the prompt and decode the results
 print(f'Using model {base_model}')
 
-template = Qwen3_5Template(model_id=f'ms://{base_model}')
+template = Qwen3_5Template(model_id=os.environ.get('TWINKLE_TEMPLATE_MODEL_ID', f'ms://{base_model}'))
 
 trajectory = Trajectory(
     messages=[
