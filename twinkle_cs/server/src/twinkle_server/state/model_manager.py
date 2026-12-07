@@ -2,6 +2,8 @@
 from __future__ import annotations
 import functools
 import time
+from collections.abc import Iterable
+from typing import Any
 
 from twinkle_server.exceptions import ResourceQuotaExceededError
 from .backend.base import StateBackend
@@ -36,6 +38,21 @@ async def _remove_with_record(manager: ModelManager, model_id: str, record: Mode
             functools.partial(_counter_delta_transform, delta=-1),
         )
     return True
+
+
+def lora_usage(capacities: dict[str, int], records: Iterable[ModelRecord], tokens: list[str]) -> dict[str, Any]:
+    """A LoRA is used when its record sits on a replica that has LoRA capacity."""
+    replicas = {identity for identity, capacity in capacities.items() if capacity > 0}
+    usage = dict.fromkeys(tokens, 0)
+    used = 0
+    for record in records:
+        if record.replica_id not in replicas:
+            continue
+        used += 1
+        if record.token in usage:
+            usage[record.token] += 1
+    total = sum(capacities[identity] for identity in replicas)
+    return {'max_loras': total, 'used_loras': used, 'free_loras': max(0, total - used), 'usage': usage}
 
 
 class ModelManager(BaseManager[ModelRecord]):
@@ -79,16 +96,13 @@ class ModelManager(BaseManager[ModelRecord]):
 
     async def get_capacity_info(self) -> dict[str, int]:
         """Return global LoRA capacity across all registered replicas."""
-        capacities = await self._replicas.get_all()
-        replicas = {identity: capacity for identity, capacity in capacities.items() if capacity > 0}
-        loaded_per_replica = await self._loaded_per_replica()
-        total_max = sum(replicas.values())
-        total_used = sum(loaded_per_replica.get(rid, 0) for rid in replicas)
-        return {
-            'max_loras': total_max,
-            'used_loras': total_used,
-            'free_loras': max(0, total_max - total_used),
-        }
+        usage = await self.get_lora_usage([])
+        usage.pop('usage')
+        return usage
+
+    async def get_lora_usage(self, tokens: list[str]) -> dict[str, Any]:
+        """Return global LoRA capacity plus the loaded-LoRA count of each given token."""
+        return lora_usage(await self._replicas.get_all(), (await self.get_all()).values(), tokens)
 
     # ----- Replica Registration ------------------------------------------ #
 
@@ -211,15 +225,3 @@ class ModelManager(BaseManager[ModelRecord]):
     async def _models_for_replica(self, replica_id: str) -> list[str]:
         all_records = await self.get_all()
         return [mid for mid, r in all_records.items() if r.replica_id == replica_id]
-
-    async def _loaded_per_replica(self, replica_filter: set[str] | None = None) -> dict[str, int]:
-        all_records = await self.get_all()
-        counts: dict[str, int] = {}
-        for record in all_records.values():
-            rid = record.replica_id
-            if rid is None:
-                continue
-            if replica_filter is not None and rid not in replica_filter:
-                continue
-            counts[rid] = counts.get(rid, 0) + 1
-        return counts

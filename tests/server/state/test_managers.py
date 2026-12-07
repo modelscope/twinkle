@@ -186,6 +186,27 @@ class TestModelManager:
         assert info['free_loras'] == 2
 
     @pytest.mark.asyncio
+    async def test_lora_usage_per_token(self, manager):
+        """Per-token occupancy and global capacity come from the same snapshot."""
+        await manager.register_replica('r1', max_loras=4)
+        await manager.register_replica('sampler', max_loras=0)
+        await manager.add('m1', ModelRecord(token='busy', replica_id='r1'))
+        await manager.add('on-sampler', ModelRecord(token='busy', replica_id='sampler'))
+        await manager.add('m2', ModelRecord(token='busy', replica_id='r1'))
+        await manager.add('m3', ModelRecord(token='other', replica_id='r1'))
+        await manager.add('pending', ModelRecord(token='idle'))
+        await manager.add('gone', ModelRecord(token='idle', replica_id='unregistered'))
+
+        info = await manager.get_lora_usage(['busy', 'idle', 'unknown'])
+
+        assert info == {
+            'max_loras': 4,
+            'used_loras': 3,
+            'free_loras': 1,
+            'usage': {'busy': 2, 'idle': 0, 'unknown': 0},
+        }
+
+    @pytest.mark.asyncio
     async def test_indexes_derived_from_backend(self, manager):
         """Per-token / per-replica counts are derived from the backend."""
         record1 = ModelRecord(token='tok1', replica_id='r1')
