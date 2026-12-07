@@ -1,7 +1,9 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 
-"""Unified exception hierarchy: every exception carries an HTTP-shaped ``error_code``
-(400-599) and an ``ErrorCategory`` used to build the structured top-level response body."""
+"""Server exceptions and signals from backend workers.
+
+``TwinkleServerError`` carries an HTTP status and category for structured responses.
+"""
 
 from __future__ import annotations
 
@@ -175,3 +177,7 @@ class ResourceReleaseError(TwinkleServerError, RuntimeError):
 
 class BackendBusyError(ResourceExhaustedError, RuntimeError):
     """A timed-out backend still owns execution/weight resources on this replica."""
+
+
+class DistributedTrainingError(RuntimeError):
+    """A rank failed during training and the distributed replica cannot safely continue."""

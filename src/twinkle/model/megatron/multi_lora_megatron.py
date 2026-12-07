@@ -23,7 +23,6 @@ from twinkle.loss import Loss
 from twinkle.metric import Metric
 from twinkle.processor import InputProcessor
 from twinkle.utils import get_logger
-from twinkle.utils.exceptions import DistributedTrainingError
 from twinkle.utils.safetensors import load_state_dict, save_state_dict
 from twinkle.utils.trainer_state import dump_trainer_state, load_trainer_state
 from ..base import ModelLoaderProtocol
@@ -366,13 +365,12 @@ class MultiLoraMegatronModel(MegatronModel):
 
     @contextmanager
     def _tenant_gradient_io(self, optimizer_config: MegatronOptimizerGroup, operation: str):
-        try:
-            yield
-        except Exception as exc:
-            optimizer_config.pending_failed = True
-            if self.device_mesh.world_size > 1:
-                raise DistributedTrainingError(f'Failed to {operation} tenant gradients: {exc}') from exc
-            raise
+        with self._distributed_training_scope(f'{operation} tenant gradients'):
+            try:
+                yield
+            except Exception:
+                optimizer_config.pending_failed = True
+                raise
 
     @contextmanager
     def _stashed_gradients(self, tenant_adapter_name: str):

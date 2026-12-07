@@ -48,7 +48,6 @@ from twinkle.processor.tasks import get_task_spec
 from twinkle.template import Template
 from twinkle.template.utils import construct_template
 from twinkle.utils import construct_class, get_logger, pad_and_stack_tensors, selective_log_softmax
-from twinkle.utils.exceptions import DistributedTrainingError
 from twinkle.utils.storage import Storage, is_remote_url, to_local
 from twinkle.utils.trainer_state import dump_trainer_state, load_trainer_state
 from .moe.router_replay import RouterReplay
@@ -703,6 +702,10 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
     def _before_backward_schedule(self, optimizer_config: MegatronOptimizerGroup) -> None:
         """Prepare model-specific state after validation and before running the training schedule."""
 
+    def _distributed_training_scope(self, operation: str | None = None) -> contextlib.AbstractContextManager[None]:
+        """Let runtimes observe failures in an operation that can affect other ranks."""
+        return contextlib.nullcontext()
+
     @remote_function(dispatch='slice_dp', collect='tensor_dict')
     @timed
     def forward_backward(self,
@@ -1201,8 +1204,7 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         # Run forward-backward with Megatron's scheduler; the gradient-hook surgery for a
         # transactional / deferred-finalize pass is owned by the strategy.
         rr.arm()
-        training_started = False
-        try:
+        with contextlib.ExitStack() as training_scope:
             with self.strategy.transactional_grad_schedule(
                     self.model,
                     forward_only=forward_only,
@@ -1218,7 +1220,8 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
                     with (torch.no_grad() if forward_only else contextlib.nullcontext()):
                         if not forward_only:
                             self._before_backward_schedule(optimizer_config)
-                            training_started = True
+                            # Keep the scope open through result processing and the PP broadcast.
+                            training_scope.enter_context(self._distributed_training_scope())
                         losses = forward_backward_func(
                             forward_step_func=forward_step_func,
                             data_iterator=data_iter,
@@ -1376,11 +1379,6 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
                         status.loss_reduction = 'mean'
                         return ModelOutput(loss=total_loss)
             return model_output
-        except Exception as exc:
-            # A peer can still be in the schedule or waiting for pipeline results.
-            if training_started and self.device_mesh.world_size > 1:
-                raise DistributedTrainingError(str(exc)) from exc
-            raise
 
     @remote_function(dispatch='all')
     def clip_grad_norm(self, max_grad_norm: float = 1.0, norm_type: int = 2, **kwargs):

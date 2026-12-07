@@ -13,8 +13,7 @@ from typing import Any
 from ray.exceptions import GetTimeoutError, RayTaskError
 from torch.distributed import DistBackendError
 
-from twinkle.utils.exceptions import DistributedTrainingError
-from twinkle_server.exceptions import BackendBusyError
+from twinkle_server.exceptions import BackendBusyError, DistributedTrainingError
 from .types import checkpoint_execution
 
 # Backend execution has the same deadline semantics for asyncio and Ray waits.

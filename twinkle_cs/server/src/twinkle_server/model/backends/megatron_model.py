@@ -1,10 +1,12 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 import torch
+from contextlib import contextmanager
 from tinker import types
 
 from twinkle import remote_class, remote_function
 from twinkle.data_format import InputFeature, Trajectory
 from twinkle.model.megatron import MegatronModel, MultiLoraMegatronModel
+from twinkle_server.exceptions import DistributedTrainingError
 from twinkle_server.model.backends.common import (TwinkleCompatModelBase, clean_metrics,
                                                   collect_forward_backward_results, decision_forward_output,
                                                   to_cpu_safe_output)
@@ -15,10 +17,19 @@ from twinkle.utils.nccl_safe import nccl_safe_megatron
 class _MegatronTinkerCompatMixin(TwinkleCompatModelBase):
     """Tinker/Twinkle-compat methods shared by LoRA and full-parameter wrappers.
 
-    Bodies only call ``super()`` so either ``MultiLoraMegatronModel`` or ``MegatronModel``
-    can be next in the MRO; full-parameter training uses the empty-string default
-    optimizer group as ``adapter_name``.
+    Both ``MultiLoraMegatronModel`` and ``MegatronModel`` can be next in the MRO.
+    Full-parameter training uses the empty-string default optimizer group as ``adapter_name``.
     """
+
+    @contextmanager
+    def _distributed_training_scope(self, operation: str | None = None):
+        try:
+            yield
+        except Exception as exc:
+            if self.device_mesh.world_size > 1:
+                message = str(exc) if operation is None else f'Failed to {operation}: {exc}'
+                raise DistributedTrainingError(message) from exc
+            raise
 
     @remote_function(dispatch='slice_dp', collect=collect_forward_backward_results, sync=True)
     @nccl_safe_megatron

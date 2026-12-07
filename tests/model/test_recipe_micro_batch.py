@@ -235,6 +235,7 @@ def test_native_megatron_mean_losses_keep_existing_micro_batch_reduction(
         ),
     )
     runtime._before_backward_schedule = MethodType(MegatronModel._before_backward_schedule, runtime)
+    runtime._distributed_training_scope = MethodType(MegatronModel._distributed_training_scope, runtime)
     result = inspect.unwrap(MegatronModel.forward_backward)(
         runtime, inputs=rows, micro_batch_size=micro_batch_size, task=task)
     torch.testing.assert_close(internal.weight.grad, baseline.weight.grad)

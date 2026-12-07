@@ -19,8 +19,7 @@ async def test_interrupted_backward_fences_the_training_replica_on_first_error()
 
     from ray.exceptions import RayTaskError
 
-    from twinkle.utils.exceptions import DistributedTrainingError
-    from twinkle_server.exceptions import BackendBusyError
+    from twinkle_server.exceptions import BackendBusyError, DistributedTrainingError
     from twinkle_server.model.pool.actor import TrainingControllerActor
 
     controller, state, driver, _ = await setup(min_replicas=1, max_replicas=1)
