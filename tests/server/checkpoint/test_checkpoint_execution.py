@@ -10,12 +10,23 @@ from types import SimpleNamespace
 
 import pytest
 from twinkle_server.checkpoint import create_checkpoint_manager
+from twinkle_server.checkpoint import scratch as scratch_module
 from twinkle_server.config.task_queue import TaskQueueConfig
-from twinkle_server.model.checkpoint import restore_checkpoint_weights, save_checkpoint_weights, training_snapshot_ready
+from twinkle_server.model.checkpoint import (allow_checkpoint_peer_compute, restore_checkpoint_weights,
+                                            save_checkpoint_weights)
 from twinkle_server.task_queue.backend_gate import BackendGate
 from twinkle_server.task_queue.types import CheckpointExecution, checkpoint_execution
 
 from tests.server.task_queue.helpers import _DummyQueue
+
+
+@pytest.fixture
+def scratch_root(tmp_path, monkeypatch):
+    root = tmp_path / 'scratch'
+    monkeypatch.setenv('TWINKLE_CHECKPOINT_SCRATCH_DIR', str(root))
+    monkeypatch.setattr(scratch_module, '_MAX_FREE_DISK_HEADROOM', 10)
+    monkeypatch.setattr('twinkle_server.checkpoint.checkpoint_manager.save_reservation_bytes', lambda: 64)
+    return root
 
 
 async def _terminal(queue, request_id):
@@ -99,10 +110,17 @@ async def test_direct_save_serializes_peer_training_and_publishes_only_on_succes
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('fail_publish', [False, True])
-async def test_save_releases_peer_compute_while_publishing(tmp_path, monkeypatch, fail_publish):
+async def test_save_releases_peer_compute_while_publishing(tmp_path, monkeypatch, scratch_root, fail_publish):
     monkeypatch.setattr('twinkle_server.checkpoint.training_run_manager.TWINKLE_DEFAULT_SAVE_DIR', str(tmp_path))
     manager = create_checkpoint_manager('one-token')
-    manager.training_run_manager._write_info('training-a', {'base_model': 'test-model'})
+    for name in ('training-a', 'training-b'):
+        manager.training_run_manager._write_info(name, {'base_model': 'test-model'})
+    source = tmp_path / 'restore-source'
+    source.mkdir()
+    (source / 'weights').write_bytes(bytes(64))
+    free = 1024
+    monkeypatch.setattr(scratch_module.shutil, 'disk_usage', lambda _root: SimpleNamespace(total=200, free=free))
+    staged = []
     queue = _DummyQueue()
     queue.enable_compute_worker()
     gate = BackendGate(enable_admission_gate=True)
@@ -112,7 +130,7 @@ async def test_save_releases_peer_compute_while_publishing(tmp_path, monkeypatch
     publish = manager._publish_training_snapshot
 
     def slow_publish(model_id, name, snapshot):
-        assert not snapshot.is_relative_to(tmp_path)
+        assert snapshot.is_relative_to(scratch_root)
         loop.call_soon_threadsafe(copying.set)
         assert resume_copy.wait(5)
         if fail_publish:
@@ -121,18 +139,21 @@ async def test_save_releases_peer_compute_while_publishing(tmp_path, monkeypatch
 
     monkeypatch.setattr(manager, '_publish_training_snapshot', slow_publish)
 
-    def write(_operation, *, name, output_dir):
-        path = Path(output_dir, name)
-        path.mkdir()
-        (path / 'weights').write_text('complete')
-        return str(path)
+    def write(_operation, *, name, output_dir, _checkpoint_scratch):
+        assert Path(output_dir) == _checkpoint_scratch
+        staged.append(name)
+        with scratch_module.pin_checkpoint_scratch(_checkpoint_scratch):
+            path = Path(output_dir, name)
+            path.mkdir()
+            (path / 'weights').write_text('complete')
+            return str(path)
 
     service = SimpleNamespace(node_local_checkpoints=True, call_backend=gate.call,
                               model=SimpleNamespace(checkpoint_io=write))
 
-    async def save():
-        uri, _ = await manager.save_training('training-a', 'step', partial(save_checkpoint_weights, service),
-                                             snapshot_ready=training_snapshot_ready(service, True))
+    async def save(training_id='training-a', name='step'):
+        uri, _ = await manager.save_training(training_id, name, partial(save_checkpoint_weights, service),
+                                             allow_peer_compute=allow_checkpoint_peer_compute(service, True))
         return uri
 
     async def train_peer():
@@ -144,6 +165,16 @@ async def test_save_releases_peer_compute_while_publishing(tmp_path, monkeypatch
     try:
         saving = await queue.schedule_task(save, model_id='training-a', checkpoint_kind='save')
         await asyncio.wait_for(copying.wait(), 4)
+        free = 73
+        save_b = partial(save, 'training-b', 'step-b')
+        restore_b = partial(restore_checkpoint_weights, service, 'resume_from_checkpoint', str(source),
+                            managed_directory=source)
+        for call, kind in ((save_b, 'save'), (restore_b, 'restore')):
+            request = await queue.schedule_task(call, model_id='training-b', checkpoint_kind=kind)
+            rejected = await _terminal(queue, request['request_id'])
+            assert rejected['status'] == 'failed'
+            assert rejected['failure']['reason_code'] == 'checkpoint_scratch_unavailable'
+        assert staged == ['step']
         later = await queue.schedule_task(train_same, model_id='training-a')
         peer = await queue.schedule_task(train_peer, model_id='training-b')
         assert (await _terminal(queue, peer['request_id']))['result'] == 'peer advanced'
@@ -156,6 +187,12 @@ async def test_save_releases_peer_compute_while_publishing(tmp_path, monkeypatch
         assert same_training.is_set()
         assert final['status'] == ('failed' if fail_publish else 'completed')
         assert manager.get_ckpt_dir('training-a', 'weights/step').exists() != fail_publish
+        if not fail_publish:
+            free = 1024
+            retry = await queue.schedule_task(save_b, model_id='training-b', checkpoint_kind='save')
+            assert (await _terminal(queue, retry['request_id']))['status'] == 'completed'
+            assert manager.get_ckpt_dir('training-b', 'weights/step-b').exists()
+        assert not list(scratch_root.glob('*/checkpoint-*'))
     finally:
         resume_copy.set()
         await queue._compute_worker.stop()
@@ -164,7 +201,7 @@ async def test_save_releases_peer_compute_while_publishing(tmp_path, monkeypatch
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('fail_read', [False, True])
-async def test_restore_reads_checkpoint_while_peer_advances(tmp_path, monkeypatch, fail_read):
+async def test_restore_reads_checkpoint_while_peer_advances(tmp_path, monkeypatch, scratch_root, fail_read):
     import shutil
 
     source = tmp_path / 'step'
@@ -186,11 +223,12 @@ async def test_restore_reads_checkpoint_while_peer_advances(tmp_path, monkeypatc
             raise OSError('injected NAS read failure')
         return copy_tree(checkpoint, local, *args, **kwargs)
 
-    def apply(operation, local):
+    def apply(operation, local, *, _checkpoint_scratch):
         assert operation == 'resume_from_checkpoint'
-        assert not Path(local).is_relative_to(tmp_path)
-        assert (Path(local) / 'weights').read_text() == 'committed'
-        operations.append('apply')
+        assert Path(local).is_relative_to(scratch_root)
+        with scratch_module.pin_checkpoint_scratch(_checkpoint_scratch):
+            assert (Path(local) / 'weights').read_text() == 'committed'
+            operations.append('apply')
 
     monkeypatch.setattr(shutil, 'copytree', slow_copy)
     service = SimpleNamespace(node_local_checkpoints=True, call_backend=gate.call,

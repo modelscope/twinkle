@@ -28,6 +28,7 @@ from twinkle_server.exceptions import RequestRejectedError, ResourceQuotaExceede
 from twinkle_server.telemetry.tracing import traced_operation
 from .paths import (CHECKPOINT_INFO_FILENAME, SAVE_DIR_POINTER_KEY, TRAIN_RUN_INFO_FILENAME, ensure_inside,
                     validate_user_path)
+from .scratch import finish_scratch_write, reserve_checkpoint_scratch, save_reservation_bytes
 from .versions import CheckpointPin, reclaim_retired_versions, retire_version
 from .training_run_manager import TrainingRunManager
 
@@ -51,9 +52,18 @@ async def await_checkpoint_io(pending):
         raise
 
 
-async def _checkpoint_io(operation, *args):
+async def run_checkpoint_io(operation, *args):
     pending = asyncio.create_task(asyncio.to_thread(operation, *args))
     return await await_checkpoint_io(pending)
+
+
+@asynccontextmanager
+async def checkpoint_scratch(size: int):
+    resources = ExitStack()
+    try:
+        yield await run_checkpoint_io(resources.enter_context, reserve_checkpoint_scratch(size))
+    finally:
+        await run_checkpoint_io(resources.close)
 
 
 def _checkpoint_lock(directory: Path) -> FileLock:
@@ -73,11 +83,11 @@ def _persistent_size(record: dict[str, Any]) -> int:
 async def _hold_checkpoint_lock(directory: Path):
     lock = _checkpoint_lock(directory)
     try:
-        while not await _checkpoint_io(acquire_lock, lock, False):
+        while not await run_checkpoint_io(acquire_lock, lock, False):
             await asyncio.sleep(0.05)
         yield
     finally:
-        await _checkpoint_io(release_lock, lock)
+        await run_checkpoint_io(release_lock, lock)
 
 
 @asynccontextmanager
@@ -98,16 +108,16 @@ async def _hold_checkpoint_read_lock(directory: Path):
 
     try:
         with traced_operation('checkpoint.read_lock'):
-            lock = await _checkpoint_io(open_lock)
+            lock = await run_checkpoint_io(open_lock)
             while True:
                 try:
-                    await _checkpoint_io(fcntl.flock, lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                    await run_checkpoint_io(fcntl.flock, lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
                     break
                 except BlockingIOError:
                     await asyncio.sleep(0.05)
         yield
     finally:
-        await _checkpoint_io(resources.close)
+        await run_checkpoint_io(resources.close)
 
 
 @asynccontextmanager
@@ -138,7 +148,7 @@ class _ResolvedLoadPath:
 class _CheckpointWeightSaver(Protocol):
     """Backend callback writes weights into ``output_dir / name``."""
 
-    def __call__(self, *, name: str, output_dir: str) -> Awaitable[str | None]:
+    def __call__(self, *, name: str, output_dir: str, scratch: Path | None = None) -> Awaitable[str | None]:
         ...
 
 
@@ -301,18 +311,19 @@ class CheckpointManager:
 
     async def save_training(self, model_id: str, name: str | None,
                             save_weights: _CheckpointWeightSaver, *,
-                            snapshot_ready: Callable[[], None] | None = None) -> tuple[str, str | None]:
+                            allow_peer_compute: Callable[[], None] | None = None) -> tuple[str, str | None]:
         name = self.get_ckpt_name(name)
-        if snapshot_ready is None:
+        if allow_peer_compute is None:
             return await self._save_transaction(model_id, name, save_weights, is_sampler=False)
 
         # All ranks in a managed replica share this node's local storage. Only
         # the immutable, complete snapshot crosses the NAS boundary.
-        with tempfile.TemporaryDirectory(prefix='twinkle-checkpoint-') as scratch:
-            backend_path = await save_weights(name=name, output_dir=scratch)
-            snapshot_ready()
+        allow_peer_compute()
+        async with checkpoint_scratch(save_reservation_bytes()) as scratch:
+            backend_path = await save_weights(name=name, output_dir=str(scratch), scratch=scratch)
+            await run_checkpoint_io(finish_scratch_write, scratch)
             with traced_operation('checkpoint.publish'):
-                directory = await _checkpoint_io(self._publish_training_snapshot, model_id, name, Path(scratch) / name)
+                directory = await run_checkpoint_io(self._publish_training_snapshot, model_id, name, scratch / name)
         uri = f'{self.path_prefix}{model_id}/weights/{name}'
         return uri, directory if backend_path is not None else None
 
@@ -356,7 +367,7 @@ class CheckpointManager:
 
             try:
                 with traced_operation('checkpoint.stage'):
-                    files = await _checkpoint_io(stage_checkpoint)
+                    files = await run_checkpoint_io(stage_checkpoint)
                 perf = os.environ.get('TWINKLE_PERF') == '1'
                 t0 = time.perf_counter() if perf else 0.0
                 backend_path = await save_weights(name=name, output_dir=str(files.staged_checkpoint.parent))
@@ -365,9 +376,9 @@ class CheckpointManager:
                                 time.perf_counter() - t0, model_id, name, is_sampler)
 
                 with traced_operation('checkpoint.publish'):
-                    await _checkpoint_io(self._commit_checkpoint, files, model_id, name, is_sampler, ephemeral)
+                    await run_checkpoint_io(self._commit_checkpoint, files, model_id, name, is_sampler, ephemeral)
             finally:
-                await _checkpoint_io(resources.close)
+                await run_checkpoint_io(resources.close)
         directory = files.checkpoint_path.as_posix() if is_sampler or backend_path is not None else None
         weights_type = 'sampler_weights' if is_sampler else 'weights'
         return f'{self.path_prefix}{model_id}/{weights_type}/{name}', directory

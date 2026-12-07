@@ -16,7 +16,8 @@ from twinkle_server.exceptions import RequestRejectedError
 from twinkle_server.lifecycle.submit import submit_training_task
 from twinkle_server.validation import assert_sampler_weights_supported
 from twinkle_server.validation.tinker_loss import validate_tinker_loss
-from .checkpoint import resolve_checkpoint_load_path, restore_checkpoint_weights, save_checkpoint_weights, training_snapshot_ready
+from .checkpoint import (allow_checkpoint_peer_compute, resolve_checkpoint_load_path, restore_checkpoint_weights,
+                          save_checkpoint_weights)
 
 logger = get_logger()
 
@@ -206,7 +207,7 @@ def _register_model_tinker_routes(app: FastAPI, self_fn: Callable[[], ModelManag
                 adapter_name=self.resolve_model_adapter_name(adapter_name),
                 save_optimizer=True)
             tinker_path, _ = await checkpoint_manager.save_training(
-                body.model_id, body.path, save_weights, snapshot_ready=training_snapshot_ready(self, True))
+                body.model_id, body.path, save_weights, allow_peer_compute=allow_checkpoint_peer_compute(self, True))
             return types.SaveWeightsResponse(path=tinker_path, type='save_weights')
 
         return await submit_training_task(

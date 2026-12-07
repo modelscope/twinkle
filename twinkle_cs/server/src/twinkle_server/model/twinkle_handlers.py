@@ -22,7 +22,8 @@ from twinkle_server.model.data_plane_inputs import (data_plane_request_shape, me
                                                     resolve_data_plane_model_inputs, select_output_rows)
 from twinkle_server.validation import BackendCapability, assert_sampler_weights_supported
 from twinkle.utils.logger import get_logger
-from .checkpoint import resolve_checkpoint_load_path, restore_checkpoint_weights, save_checkpoint_weights, training_snapshot_ready
+from .checkpoint import (allow_checkpoint_peer_compute, resolve_checkpoint_load_path, restore_checkpoint_weights,
+                          save_checkpoint_weights)
 
 logger = get_logger()
 
@@ -560,7 +561,8 @@ def _register_model_twinkle_routes(app: FastAPI, self_fn: Callable[[], ModelMana
                 twinkle_path, checkpoint_dir = await checkpoint_manager.save_sampler(adapter_name, body.name, save_weights)
             else:
                 twinkle_path, checkpoint_dir = await checkpoint_manager.save_training(
-                    adapter_name, body.name, save_weights, snapshot_ready=training_snapshot_ready(self, body.save_optimizer))
+                    adapter_name, body.name, save_weights,
+                    allow_peer_compute=allow_checkpoint_peer_compute(self, body.save_optimizer))
             return {'twinkle_path': twinkle_path, 'checkpoint_dir': checkpoint_dir}
 
         if body.is_sampler:

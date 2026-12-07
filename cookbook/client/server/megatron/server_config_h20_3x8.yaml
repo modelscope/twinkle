@@ -30,6 +30,7 @@ persistence:
   key_prefix: "${oc.env:TWINKLE_REDIS_KEY_PREFIX,'twinkle:h20:'}"
 
 checkpoint_storage_limit_gb: 300
+checkpoint_scratch_save_reserve_gb: 32
 
 telemetry:
   enabled: true

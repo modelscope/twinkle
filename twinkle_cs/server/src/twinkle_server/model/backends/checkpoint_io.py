@@ -1,7 +1,9 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
+from pathlib import Path
 from typing import Literal
 
 from twinkle import remote_function
+from twinkle_server.checkpoint.scratch import pin_checkpoint_scratch
 
 
 class CheckpointIOMixin:
@@ -20,5 +22,8 @@ class CheckpointIOMixin:
             raise
 
     @remote_function(dispatch='all', collect='first', lazy_collect=True, timeout=3600)
-    def _dispatch_checkpoint(self, operation, *args, **kwargs):
+    def _dispatch_checkpoint(self, operation, *args, _checkpoint_scratch: Path | None = None, **kwargs):
+        if _checkpoint_scratch is not None:
+            with pin_checkpoint_scratch(_checkpoint_scratch):
+                return getattr(self, operation)(*args, **kwargs)
         return getattr(self, operation)(*args, **kwargs)

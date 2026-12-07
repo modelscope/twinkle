@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import os
 
 import ray
 from fastapi import FastAPI, Request
@@ -300,8 +301,9 @@ class ModelManagement(TrainingRuntime, TaskQueueMixin):
         # ``train_mode`` selects LoRA multi-tenant (default) or full-parameter training; popped here
         # so the model constructor never receives it, re-injected so the builder picks the wrapper.
         self.train_mode = kwargs.pop('train_mode', 'lora')
-        self.node_local_checkpoints = (allocation_node_id is not None and self.backend == 'megatron' and self.train_mode == 'lora'
-                                       and allocation_node_id == ray.get_runtime_context().get_node_id())
+        self.node_local_checkpoints = (
+            os.name == 'posix' and self.backend == 'megatron' and self.train_mode == 'lora'
+            and allocation_node_id is not None and allocation_node_id == ray.get_runtime_context().get_node_id())
         self._startup_template = kwargs.pop('template', None)
         # ``model_loader`` arrives as an import spec; resolve it here in the replica. ``None``
         # keeps the generic AutoConfig/AutoModel path untouched.

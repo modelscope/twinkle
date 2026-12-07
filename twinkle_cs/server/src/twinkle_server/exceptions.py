@@ -78,6 +78,10 @@ class ResourceExhaustedError(TwinkleServerError):
     category = ErrorCategory.Server
 
 
+class CheckpointScratchUnavailableError(ResourceExhaustedError):
+    """The node cannot admit a checkpoint write on its local scratch filesystem."""
+
+
 class EndpointUnavailableError(TwinkleServerError):
     """The endpoint is not implemented by this deployment's backend."""
 

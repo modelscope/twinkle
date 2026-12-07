@@ -17,6 +17,7 @@ from twinkle_server.config.task_queue import TaskQueueConfig
 from twinkle_server.exceptions import (
     BackendBusyError,
     BatchSizeError,
+    CheckpointScratchUnavailableError,
     EndpointUnavailableError,
     FullModeBusyError,
     InputTokensExceededError,
@@ -84,6 +85,7 @@ def _reason_code_for_server_error(exc: TwinkleServerError) -> str:
         (BatchSizeError, 'batch_size_invalid'),
         (RateLimitExceededError, 'rate_limit_exceeded'),
         (ResourceQuotaExceededError, 'resource_quota_exceeded'),
+        (CheckpointScratchUnavailableError, 'checkpoint_scratch_unavailable'),
         (EndpointUnavailableError, 'endpoint_unavailable'),
         (ConcurrencyError, 'state_contention'),
         (StateBackendError, 'backend_gate_unavailable'),
