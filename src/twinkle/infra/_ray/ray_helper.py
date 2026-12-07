@@ -873,7 +873,7 @@ class RayHelper:
             env_vars.update({
                 'WORLD_SIZE': str(world_size),
                 'RANK': str(index),
-                'LOCAL_RANK': str(0),
+                'LOCAL_RANK': str(index),
                 'CLUSTER_NAME': group_name,
                 'TWINKLE_NODE_IP': placement['node_ip'],
                 'WORKER_NAME': worker_name,
@@ -882,12 +882,28 @@ class RayHelper:
             })
             if device_type_upper != 'CPU':
                 gpu_ranks = placement['gpu_rank']
-                if device_type_upper == 'NPU':
-                    # Ascend requires ascending visible IDs. Normalize each worker's assigned devices
-                    # here for both initial and dynamically added workers, preserving allocation metadata.
-                    gpu_ranks = sorted(gpu_ranks, key=int)
-                env_vars[Platform.get_platform(device_type_upper).visible_device_env()] = ','.join(
-                    str(r) for r in gpu_ranks)
+                visible_env = Platform.get_platform(device_type_upper).visible_device_env()
+                if device_type_upper == 'XPU':
+                    # Uniform layout: every worker sees ALL cards on its node,
+                    # LOCAL_RANK=rank binds rank i to card i. Required for XCCL
+                    # xlink ring order (rank order must match physical card order).
+                    node_ip = placement['node_ip']
+                    node_cards = sorted({
+                        int(r)
+                        for p in placements
+                        if p.get('node_ip') == node_ip
+                        for r in p.get('gpu_rank', ())
+                    })
+                    if not node_cards:
+                        node_cards = sorted(int(r) for r in gpu_ranks)
+                    env_vars[visible_env] = ','.join(str(r) for r in node_cards)
+                    env_vars['BKCL_NONUNIFORM_VISIBLE_DEVICES'] = '0'
+                else:
+                    if device_type_upper == 'NPU':
+                        # Ascend requires ascending visible IDs. Normalize each worker's assigned devices
+                        # here for both initial and dynamically added workers, preserving allocation metadata.
+                        gpu_ranks = sorted(gpu_ranks, key=int)
+                    env_vars[visible_env] = ','.join(str(r) for r in gpu_ranks)
                 env_vars['MASTER_ADDR'] = ip
                 env_vars['MASTER_PORT'] = str(port)
                 # Prevent Ray from overriding CUDA_VISIBLE_DEVICES set in runtime_env

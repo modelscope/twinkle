@@ -109,9 +109,15 @@ class ResourceManager:
         if not device_types:
             # Pure cpu task
             device_type = 'CPU'
+            self._platform_cls = None
         else:
             device_type = next(iter(device_types))
-            device_type = Platform.get_platform(device_type).__name__
+            platform_cls = Platform.get_platform(device_type)
+            device_type = platform_cls.__name__
+            # Kunlun XPU registers its cards as Ray's built-in GPU resource
+            # (XPU.ray_resources), because Ray has no XPU resource. Remember the
+            # platform class so the resource name can be resolved after ray.init.
+            self._platform_cls = platform_cls
 
         for group in groups:
             ranks = group.ranks
@@ -147,8 +153,12 @@ class ResourceManager:
                     f"Shared DeviceGroup '{group.name}' references unallocated physical ranks {missing}; "
                     'shared ranks must be a subset of non-shared DeviceGroup ranks.')
         if device_type != 'CPU':
+            # Resolve after ray.init: XPU.ray_resources() counts torch devices and
+            # returns {'GPU': n}; NPU returns {'NPU': n}; CUDA returns {} and keeps
+            # its own class name, which is already the Ray resource name.
+            ray_resource = next(iter(self._platform_cls.ray_resources()), device_type)
             if nproc_per_node is None:
-                nproc_per_node = self.infer_nproc_per_node(device_type, max(all_ranks) + 1)
+                nproc_per_node = self.infer_nproc_per_node(ray_resource, max(all_ranks) + 1)
             # Calculate required nodes based on actual node indices spanned by all_ranks
             if all_ranks:
                 node_indices = [rank // nproc_per_node for rank in all_ranks]
@@ -168,7 +178,7 @@ class ResourceManager:
                 continue
             resource = node['Resources']
             if device_type != 'CPU':
-                node_device_num = int(resource.get(device_type, 0))
+                node_device_num = int(resource.get(ray_resource, 0))
                 if node_device_num >= nproc_per_node:
                     self.nodes.append(node)
             else:
@@ -182,9 +192,9 @@ class ResourceManager:
         assert self.nnodes <= len(self.nodes), (
             f'Not enough resources, required nodes: {self.nnodes}, available: {len(self.nodes)}. '
             f'The device plan allocates physical ranks {sorted(all_ranks)}, which at {nproc_per_node} '
-            f'{device_type}(s) per node spans {self.nnodes} node(s); only {len(self.nodes)} alive node(s) '
-            f'have at least {nproc_per_node} {device_type}(s) '
-            f'(per-node counts: {[int(n["Resources"].get(device_type, 0)) for n in ray.nodes() if n.get("Alive", True)]}). '
+            f'{ray_resource}(s) per node spans {self.nnodes} node(s); only {len(self.nodes)} alive node(s) '
+            f'have at least {nproc_per_node} {ray_resource}(s) '
+            f'(per-node counts: {[int(n["Resources"].get(ray_resource, 0)) for n in ray.nodes() if n.get("Alive", True)]}). '
             'Give the run more devices, or shrink the group widths -- auxiliary models (reference/teacher/'
             'reward) plan disjoint devices on top of the trainer and sampler.')
 
@@ -201,7 +211,7 @@ class ResourceManager:
                     node = self.nodes[0]
                 node_cpu = int(node['Resources']['CPU'])
                 bundles.append({
-                    device_type: nproc_per_node,
+                    ray_resource: nproc_per_node,
                     'CPU': _gpu_placement_group_cpus(node_cpu, nproc_per_node),
                 })
 
@@ -251,20 +261,23 @@ class ResourceManager:
 
         self.visible_devices = []
 
+        visible_env = self._platform_cls.visible_device_env() if device_type != 'CPU' else ''
+
         @ray.remote
         def get_visible_devices():
-            return os.environ.get(Platform.get_platform(device_type).visible_device_env())
+            return os.environ.get(visible_env)
 
         if self.placement_groups:
             visible_device_futures = []
             for pg in self.placement_groups:
                 probe_options = {'placement_group': pg}
-                if device_type == 'GPU':
+                if ray_resource == 'GPU':
                     # Ask Ray for the GPUs owned by this placement group: a no-GPU probe only
                     # sees the node-global visible list and every group would select its first entry.
+                    # XPU cards are registered as this same built-in GPU resource.
                     probe_options['num_gpus'] = nproc_per_node
                 else:
-                    probe_options['resources'] = {device_type: nproc_per_node}
+                    probe_options['resources'] = {ray_resource: nproc_per_node}
                 visible_device_futures.append(get_visible_devices.options(**probe_options).remote())
             self.visible_devices = ray.get(visible_device_futures)
 

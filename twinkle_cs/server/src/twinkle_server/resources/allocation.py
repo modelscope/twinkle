@@ -74,7 +74,11 @@ class DevicePool:
 
         if type(num_devices) is not int or num_devices <= 0:
             raise ValueError("num_devices must be a positive integer")
-        resource = "CPU" if device_type == "cpu" else Platform.get_platform(device_type).__name__
+        # Ray names the resource, not the platform class. XPU advertises itself
+        # as 'GPU' (Ray has no XPU resource); NPU keeps 'NPU'; CUDA's empty map
+        # falls back to its own class name, which already matches.
+        platform = Platform.get_platform(device_type)
+        resource = "CPU" if device_type == "cpu" else next(iter(platform.ray_resources()), platform.__name__)
         count = num_devices
         name = self.name(epoch, instance_id)
         creating = asyncio.create_task(asyncio.to_thread(self._create_group, resource, count, name, node_selector))
