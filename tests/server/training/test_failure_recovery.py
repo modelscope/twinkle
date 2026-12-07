@@ -186,6 +186,34 @@ async def test_failed_resident_is_excluded_when_rebuilding_minimum_replicas(monk
 
 
 @pytest.mark.asyncio
+async def test_repeated_resident_failure_waits_before_reallocation():
+    controller, _, driver, clock = await setup(backend=FakeBackend(), min_replicas=1, max_replicas=1)
+    failed = next(iter(controller.instances.values()))
+    failure = FutureFailureRecord(reason_code='orphaned_replica', attribution='server', message='Worker died')
+    try:
+        await controller.fail_instance(failed.instance_id, failure)
+        driver.fail_start = True
+        await controller.sweep()
+        await controller.wait_for_jobs()
+        assert driver.starts == 2
+        assert not driver.allocations
+
+        driver.fail_start = False
+        clock.now = 29
+        await controller.sweep()
+        assert driver.starts == 2
+        assert not controller.residents_ready('small')
+
+        clock.now = 30
+        await controller.sweep()
+        await controller.wait_for_jobs()
+        assert driver.starts == 3
+        assert controller.residents_ready('small')
+    finally:
+        await controller.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_shutdown_waits_for_an_in_flight_instance_close():
     controller, _, runtime, _ = await setup(backend=FakeBackend(), min_replicas=1)
     instance = next(iter(controller.instances.values()))

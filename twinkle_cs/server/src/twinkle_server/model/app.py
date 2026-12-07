@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import os
 
+import ray
 from fastapi import FastAPI, Request
 from typing import Any
 
@@ -284,6 +286,7 @@ class ModelManagement(TrainingRuntime, TaskQueueMixin):
         self.device_group = DeviceGroup(**device_group)
         self.training_context = TrainingRuntimeContext.model_validate(kwargs.pop('training_context'))
         allocation_node = kwargs.pop('allocation_node', None)
+        allocation_node_id = kwargs.pop('allocation_node_id', None)
         allocation_devices = kwargs.pop('allocation_devices')
         await self.initialize_training_runtime(self.training_context, kwargs.pop('placement_group'), allocation_devices)
         self.device_mesh = init_twinkle_runtime(
@@ -298,6 +301,9 @@ class ModelManagement(TrainingRuntime, TaskQueueMixin):
         # ``train_mode`` selects LoRA multi-tenant (default) or full-parameter training; popped here
         # so the model constructor never receives it, re-injected so the builder picks the wrapper.
         self.train_mode = kwargs.pop('train_mode', 'lora')
+        self.node_local_checkpoints = (
+            os.name == 'posix' and self.backend == 'megatron' and self.train_mode == 'lora'
+            and allocation_node_id is not None and allocation_node_id == ray.get_runtime_context().get_node_id())
         self._startup_template = kwargs.pop('template', None)
         # ``model_loader`` arrives as an import spec; resolve it here in the replica. ``None``
         # keeps the generic AutoConfig/AutoModel path untouched.
@@ -332,6 +338,7 @@ class ModelManagement(TrainingRuntime, TaskQueueMixin):
             deployment_name='Model',
             enable_admission_gate=True,
             on_backend_timeout=self._probe_after_timeout,
+            on_distributed_failure=self.mark_unhealthy,
             collect_width=len(actors) if actors else 1,
             telemetry_base_model=self._telemetry_base_model,
             compute_node=allocation_node,
@@ -386,17 +393,15 @@ class ModelManagement(TrainingRuntime, TaskQueueMixin):
 
     async def check_model_health(self) -> dict:
         """Run one coalesced actor probe outside the event loop."""
+        if self._model_unhealthy:
+            return {'healthy': False, 'detail': 'model runtime unavailable'}
         current = getattr(self, '_health_probe_task', None)
         if current is None or current.done():
             self._health_probe_task = asyncio.create_task(self._run_model_health_probe())
         return await asyncio.shield(self._health_probe_task)
 
-    def mark_unhealthy(self) -> None:
-        """Flag this training runtime unhealthy until the controller replaces it."""
-        self._model_unhealthy = True
-
     async def _probe_after_timeout(self) -> None:
-        self._model_unhealthy = True
+        self.mark_unhealthy()
 
     @property
     def is_full_mode(self) -> bool:

@@ -111,10 +111,13 @@ class BaseOptimizerGroup:
             self.pending_failed = False
             return float(local_loss)
         total_loss = self.pending_loss + float(local_loss) if self.pending_backward else float(local_loss)
+        self.reset_backward_transaction()
+        return total_loss
+
+    def reset_backward_transaction(self) -> None:
         self.pending_backward = False
         self.pending_failed = False
         self.pending_loss = 0.0
-        return total_loss
 
     def require_finalized(self, operation: str) -> None:
         if self.pending_failed:

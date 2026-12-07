@@ -784,8 +784,7 @@ def remote_function(dispatch: Union[Literal['slice', 'all', 'slice_dp'], Callabl
                     enable_continous_work: bool = False,
                     sticky_key: Optional[Union[str, Callable]] = None,
                     stash: Optional[Union[bool, Sequence[Union[int, str]]]] = None,
-                    offload_blocking: bool = False,
-                    wait_for_all: bool = False):
+                    offload_blocking: bool = False):
     """Patch each method called from remote(which class should be decorated with `remote_class`) with this decorator.
 
     Args:
@@ -813,8 +812,6 @@ def remote_function(dispatch: Union[Literal['slice', 'all', 'slice_dp'], Callabl
             add_adapter). Do not use it to order the ranks (actors run calls in submission order)
             and not on the training path: a large return would land in the driver.
         lazy_collect: Do lazy collect, this boolean value decides whether this function needs lazy collect. If setting to None, it will follow the global setting.
-        wait_for_all: For synchronous calls, wait for every rank to exit after an error
-            or timeout before releasing resources used by the call.
         timeout: Timeout in seconds for ray.get() when collecting results. The decorator's
             explicitly declared value takes priority; the instance attribute ``_ray_get_timeout``
             is the fallback for methods that declare none (``timeout if timeout is not None
@@ -890,7 +887,7 @@ def remote_function(dispatch: Union[Literal['slice', 'all', 'slice_dp'], Callabl
 
         def _call_replicas(self, args, kwargs):
             """Caller side of a ray handle: pick replicas, send, and collect (or hand back the handle)."""
-            from ._ray import RayHelper
+            from ._ray.ray_helper import LazyCollect, RayHelper
             infra = _infra()
             _rgt = timeout if timeout is not None else getattr(self, '_ray_get_timeout', None)
             pool = getattr(type(self), '_twinkle_pool', False)
@@ -914,7 +911,7 @@ def remote_function(dispatch: Union[Literal['slice', 'all', 'slice_dp'], Callabl
                         f'{func.__name__}: no result within {_rgt}s') from exc
 
             execute_method = RayHelper.execute_all_async if not sync else functools.partial(
-                RayHelper.execute_all_sync, timeout=_rgt, wait_for_all=wait_for_all)
+                RayHelper.execute_all_sync, timeout=_rgt)
             workers = _pool_view(self).actors() if pool else list(self._actors)
             workers = _get_workers(workers, execute)
             if not workers:
@@ -934,7 +931,7 @@ def remote_function(dispatch: Union[Literal['slice', 'all', 'slice_dp'], Callabl
             _method_name = (_WORKER_ASYNC_PREFIX + func.__name__) if offload_blocking else func.__name__
             result = execute_method(_method_name, _workers_and_args)
             # This is a result future, call it to get the actual result
-            result_func = RayHelper.do_get_and_collect_func(_collect_func, collect, result, _mesh, timeout=_rgt)
+            result_func = LazyCollect(result, collect, _collect_func, _mesh, timeout=_rgt)
             if func.__name__ == '__iter__':
                 # __iter__ stores the iterator on the replica and __next__ reads it back there;
                 # waiting here ensures the first __next__ cannot arrive before the iterator exists.

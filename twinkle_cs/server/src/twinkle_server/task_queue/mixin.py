@@ -53,6 +53,7 @@ class TaskQueueMixin:
         *,
         enable_admission_gate: bool = False,
         on_backend_timeout: Callable[[], Coroutine[Any, Any, None]] | None = None,
+        on_distributed_failure: Callable[[], None] | None = None,
         collect_width: int = 1,
         telemetry_base_model: str | None = None,
         compute_node: str | None = None,
@@ -108,7 +109,8 @@ class TaskQueueMixin:
             gpu_devices=gpu_devices,
         )
 
-        self._backend_gate = BackendGate(enable_admission_gate=enable_admission_gate)
+        self._backend_gate = BackendGate(
+            enable_admission_gate=enable_admission_gate, on_distributed_failure=on_distributed_failure)
         #: Strong references to in-flight fire-and-forget background tasks (see schedule_background_task).
         self._background_tasks: set = set()
         self._event_loop: asyncio.AbstractEventLoop | None = None

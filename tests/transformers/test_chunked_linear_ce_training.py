@@ -82,7 +82,7 @@ def test_temperature_scales_logps_without_copying_unused_logits(keep_logits):
     original = raw.clone()
     labels = torch.tensor([[1, 2, -100], [3, -100, 4]])
     outputs = {"logits": raw}
-    TransformersModel._postprocess_forward_outputs(
+    outputs = TransformersModel._postprocess_forward_outputs(
         None, outputs, labels=labels, task="causal_lm", temperature=2.0, sampling_masks=None,
         return_logits=False, loss_instance=SimpleNamespace(require_logits=keep_logits, require_logps=True))
     expected = (original / 2).log_softmax(-1).gather(-1, labels.clamp(min=0)[..., None]).squeeze(-1)
@@ -93,6 +93,32 @@ def test_temperature_scales_logps_without_copying_unused_logits(keep_logits):
     else:
         assert outputs["logits"] is None
         torch.testing.assert_close(raw, original / 2)
+
+
+def test_forward_postprocess_accepts_read_only_media_properties():
+    from dataclasses import dataclass
+    from types import SimpleNamespace
+
+    from transformers.utils import ModelOutput
+
+    from twinkle.model.transformers.transformers import TransformersModel
+
+    @dataclass
+    class MultimodalOutput(ModelOutput):
+        logits: torch.Tensor = None
+
+        @property
+        def image_hidden_states(self):
+            return self.logits
+
+    raw = MultimodalOutput(logits=torch.ones(1, 2, 3))
+    outputs = TransformersModel._postprocess_forward_outputs(
+        None, raw, labels=None, task='causal_lm', temperature=1.0, sampling_masks=None,
+        return_logits=True, loss_instance=SimpleNamespace())
+
+    assert outputs['logits'] is raw.logits
+    assert outputs['image_hidden_states'] is None
+    assert raw.image_hidden_states is raw.logits
 
 
 @pytest.mark.parametrize("field,value,blocked", [

@@ -75,6 +75,14 @@ class RayInstanceDriver:
             kwargs["hybrid"] = spec.config.hybrid
         kwargs["train_mode"] = "hybrid" if kwargs.get("hybrid") else spec.mode
         options = self.runtime.deployment_options(spec.deploy_options, name, spec.env_vars)
+        actor_options = options["ray_actor_options"]
+        if (spec.backend == "megatron" and kwargs["train_mode"] == "lora" and instance.node_id
+                and not options.get("placement_group_bundles") and not actor_options.get("fallback_strategy")):
+            # The training PG pins the model ranks, but does not pin the Serve replica.
+            # Keep the checkpoint publisher on the same node as the local snapshots.
+            labels = dict(actor_options.get("label_selector") or {})
+            labels.setdefault("ray.io/node-id", instance.node_id)
+            actor_options["label_selector"] = labels
         app = build_model_app(
             model_id=spec.model_id,
             telemetry_base_model=instance.base_model,
@@ -89,6 +97,7 @@ class RayInstanceDriver:
             placement_group=await asyncio.to_thread(get_placement_group, name),
             allocation_devices=list(instance.devices),
             allocation_node=instance.node_name,
+            allocation_node_id=instance.node_id,
             **kwargs,
         )
         await self.runtime.deploy(

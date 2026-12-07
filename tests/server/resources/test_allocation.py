@@ -123,3 +123,20 @@ async def test_removal_rpc_cannot_block_quarantine_deadline(monkeypatch, blocked
         resume.set()
         await asyncio.gather(operation, return_exceptions=True)
         await asyncio.to_thread(returned.wait, 3)
+
+
+@pytest.mark.asyncio
+async def test_probe_timeout_after_allocation_is_not_capacity_failure(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    import ray
+
+    pool = DevicePool('test', allocation_timeout=1, shutdown_timeout=.01)
+    pg = SimpleNamespace(ready=AsyncMock())
+    monkeypatch.setattr(pool, '_create_group', lambda *args: pg)
+    monkeypatch.setattr(pool, 'remove', AsyncMock())
+    probe = SimpleNamespace(remote=lambda *args: asyncio.Event().wait())
+    monkeypatch.setattr(ray, 'remote', lambda fn: SimpleNamespace(options=lambda **opts: probe))
+    with pytest.raises(TimeoutError):
+        await pool.allocate(1, 'cpu', 'epoch', 'test')
+    pool.remove.assert_awaited_once_with(pool.name('epoch', 'test'))

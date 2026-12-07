@@ -17,6 +17,7 @@ class CheckpointExecution:
     """Record whether the replica can safely accept subsequent model calls."""
 
     backend_unsafe: bool = False
+    io_started: asyncio.Event = field(default_factory=asyncio.Event)
 
 
 checkpoint_execution: ContextVar[CheckpointExecution | None] = ContextVar('checkpoint_execution', default=None)

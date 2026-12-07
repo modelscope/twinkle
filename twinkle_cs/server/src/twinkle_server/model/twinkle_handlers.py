@@ -22,7 +22,8 @@ from twinkle_server.model.data_plane_inputs import (data_plane_request_shape, me
                                                     resolve_data_plane_model_inputs, select_output_rows)
 from twinkle_server.validation import BackendCapability, assert_sampler_weights_supported
 from twinkle.utils.logger import get_logger
-from .checkpoint import restore_checkpoint_weights, save_checkpoint_weights
+from .checkpoint import (allow_checkpoint_peer_compute, resolve_checkpoint_load_path, restore_checkpoint_weights,
+                          save_checkpoint_weights)
 
 logger = get_logger()
 
@@ -556,8 +557,12 @@ def _register_model_twinkle_routes(app: FastAPI, self_fn: Callable[[], ModelMana
                 adapter_name=self.resolve_model_adapter_name(adapter_name),
                 save_optimizer=body.save_optimizer,
                 **backend_kwargs(body))
-            save_checkpoint = checkpoint_manager.save_sampler if body.is_sampler else checkpoint_manager.save_training
-            twinkle_path, checkpoint_dir = await save_checkpoint(adapter_name, body.name, save_weights)
+            if body.is_sampler:
+                twinkle_path, checkpoint_dir = await checkpoint_manager.save_sampler(adapter_name, body.name, save_weights)
+            else:
+                twinkle_path, checkpoint_dir = await checkpoint_manager.save_training(
+                    adapter_name, body.name, save_weights,
+                    allow_peer_compute=allow_checkpoint_peer_compute(self, body.save_optimizer))
             return {'twinkle_path': twinkle_path, 'checkpoint_dir': checkpoint_dir}
 
         if body.is_sampler:
@@ -571,7 +576,7 @@ def _register_model_twinkle_routes(app: FastAPI, self_fn: Callable[[], ModelMana
 
         async def _call(self, body, adapter_name, token):
             checkpoint_manager = create_checkpoint_manager(token)
-            resolved = checkpoint_manager.resolve_load_path(body.name)
+            resolved = await resolve_checkpoint_load_path(checkpoint_manager, body.name)
             model_adapter = self.resolve_model_adapter_name(adapter_name)
             await restore_checkpoint_weights(
                 self, 'load', managed_directory=resolved.managed_directory, name=resolved.checkpoint_name,
@@ -588,10 +593,10 @@ def _register_model_twinkle_routes(app: FastAPI, self_fn: Callable[[], ModelMana
 
         async def _call(self, body, adapter_name, token):
             checkpoint_manager = create_checkpoint_manager(token)
-            resolved = checkpoint_manager.resolve_load_path(body.name)
+            resolved = await resolve_checkpoint_load_path(checkpoint_manager, body.name)
             model_adapter = self.resolve_model_adapter_name(adapter_name)
             checkpoint_dir = resolved.managed_directory or resolved.checkpoint_name
-            if resolved.managed_directory is None and not os.path.isdir(checkpoint_dir):
+            if resolved.managed_directory is None and not await asyncio.to_thread(os.path.isdir, checkpoint_dir):
                 # A Hub repo id: the network I/O of its download stays off the event loop.
                 checkpoint_dir = await asyncio.to_thread(HubOperation.download_model, checkpoint_dir, token=token)
             ret = await restore_checkpoint_weights(
