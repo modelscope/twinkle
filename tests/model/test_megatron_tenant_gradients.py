@@ -12,7 +12,7 @@ from twinkle.model.megatron.megatron import MegatronOptimizerGroup
 from twinkle.model.megatron.multi_lora_megatron import MultiLoraMegatronModel
 from twinkle.model.optimizer_group import BaseOptimizerGroup, TrainStatus
 from twinkle.processor import InputProcessor
-from twinkle.utils.exceptions import DistributedBackwardError
+from twinkle.utils.exceptions import DistributedTrainingError
 from twinkle.utils.trainer_state import dump_trainer_state
 
 
@@ -161,7 +161,7 @@ def test_failed_backward_discards_partial_gradients_and_blocks_training(
         raise RuntimeError('injected backward failure')
 
     schedule.side_effect = partial_backward
-    with pytest.raises(DistributedBackwardError, match='injected backward failure') as error:
+    with pytest.raises(DistributedTrainingError, match='injected backward failure') as error:
         model.forward_backward(inputs=inputs, adapter_name='left', finalize_gradients=finalize_gradients)
     assert isinstance(error.value.__cause__, RuntimeError)
 
@@ -198,6 +198,54 @@ def test_backward_validation_error_allows_retry(schedule_model):
     model.optimizer_group['left'].require_finalized('step the optimizer')
     with model._stashed_gradients('left'):
         assert left.main_grad.item() == 4.
+
+
+def test_gradient_writeback_failure_fences_distributed_training(schedule_model, monkeypatch):
+    model, left, _, inputs, schedule = schedule_model
+    group = model.optimizer_group['left']
+    group.optimizer = Mock()
+    original_clone = torch.Tensor.clone
+    failure = torch.OutOfMemoryError('injected gradient allocation failure')
+
+    def successful_backward(**kwargs):
+        left.main_grad.fill_(2.)
+        return []
+
+    def clone(tensor, *args, **kwargs):
+        if tensor.data_ptr() == left.main_grad.data_ptr():
+            assert tensor.item() == 2.
+            raise failure
+        return original_clone(tensor, *args, **kwargs)
+
+    schedule.side_effect = successful_backward
+    monkeypatch.setattr(torch.Tensor, 'clone', clone)
+    with pytest.raises(DistributedTrainingError, match='Failed to stash tenant gradients') as error:
+        model.forward_backward(inputs=inputs, adapter_name='left')
+
+    assert error.value.__cause__ is failure
+    assert left.main_grad.item() == 0.
+    assert group.pending_failed
+    with pytest.raises(RuntimeError, match='Cannot step the optimizer.*backward.*interrupted'):
+        model.step(adapter_name='left')
+    group.optimizer.step.assert_not_called()
+
+
+def test_forward_only_does_not_touch_tenant_gradients(schedule_model, monkeypatch):
+    model, left, _, inputs, schedule = schedule_model
+    group = model.optimizer_group['left']
+    with model._stashed_gradients('left'):
+        left.main_grad.fill_(3.)
+    stash = model._tenant_grads['left'][left]
+    monkeypatch.setattr(model.multi_adapter, 'adapter', lambda name, **kwargs: nullcontext())
+    monkeypatch.setattr(model, '_lazy_wrap_model', Mock())
+    monkeypatch.setattr(model, '_stashed_gradients', Mock(side_effect=AssertionError('unexpected gradient I/O')))
+
+    model.forward_only(inputs=inputs, adapter_name='left')
+
+    assert schedule.call_args.kwargs['forward_only']
+    assert stash.item() == 3.
+    assert left.main_grad.item() == 0.
+    assert not group.pending_failed
 
 
 @pytest.mark.parametrize('world_size, forward_only', [(1, False), (2, True)], ids=['single-rank', 'forward-only'])

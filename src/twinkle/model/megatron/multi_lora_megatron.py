@@ -23,6 +23,7 @@ from twinkle.loss import Loss
 from twinkle.metric import Metric
 from twinkle.processor import InputProcessor
 from twinkle.utils import get_logger
+from twinkle.utils.exceptions import DistributedTrainingError
 from twinkle.utils.safetensors import load_state_dict, save_state_dict
 from twinkle.utils.trainer_state import dump_trainer_state, load_trainer_state
 from ..base import ModelLoaderProtocol
@@ -293,10 +294,12 @@ class MultiLoraMegatronModel(MegatronModel):
                          **kwargs):
         adapter_name = kwargs.get('adapter_name')
         self._check_adapter_valid(adapter_name)
-        with self.multi_adapter.adapter(adapter_name), self._stashed_gradients(adapter_name):
-            outputs = super().forward_backward(inputs=inputs, **kwargs)
-        if not kwargs.get('forward_only'):
-            self.optimizer_group[adapter_name].pending_failed = False
+        with self.multi_adapter.adapter(adapter_name):
+            if kwargs.get('forward_only'):
+                return super().forward_backward(inputs=inputs, **kwargs)
+            with self._stashed_gradients(adapter_name):
+                outputs = super().forward_backward(inputs=inputs, **kwargs)
+        self.optimizer_group[adapter_name].pending_failed = False
         return outputs
 
     def _before_backward_schedule(self, optimizer_config: MegatronOptimizerGroup) -> None:
@@ -362,6 +365,16 @@ class MultiLoraMegatronModel(MegatronModel):
                 module.named_parameters = orig
 
     @contextmanager
+    def _tenant_gradient_io(self, optimizer_config: MegatronOptimizerGroup, operation: str):
+        try:
+            yield
+        except Exception as exc:
+            optimizer_config.pending_failed = True
+            if self.device_mesh.world_size > 1:
+                raise DistributedTrainingError(f'Failed to {operation} tenant gradients: {exc}') from exc
+            raise
+
+    @contextmanager
     def _stashed_gradients(self, tenant_adapter_name: str):
         """Keep a tenant's accumulated gradients out of the shared grad buffer between requests.
 
@@ -378,25 +391,24 @@ class MultiLoraMegatronModel(MegatronModel):
             with self.optimizer_context(tenant_adapter_name):
                 stash = self._tenant_grads[tenant_adapter_name] = {
                     param: None for module in self.model for _, param in module.named_parameters() if hasattr(param, 'main_grad')}
+        optimizer_config = self.optimizer_group[tenant_adapter_name]
         try:
-            for param, saved in stash.items():
-                if saved is not None:
-                    param.main_grad.copy_(saved)
+            with self._tenant_gradient_io(optimizer_config, 'restore'):
+                for param, saved in stash.items():
+                    if saved is not None:
+                        param.main_grad.copy_(saved)
             yield
-            optimizer_config = self.optimizer_group[tenant_adapter_name]
-            pending_failed = optimizer_config.pending_failed
-            # A failed writeback can leave only some of the gradients updated.
-            optimizer_config.pending_failed = True
-            for param, saved in stash.items():
-                main_grad = param.main_grad
-                if saved is None:
-                    stash[param] = main_grad.detach().clone()
-                else:
-                    saved.copy_(main_grad)
+            with self._tenant_gradient_io(optimizer_config, 'stash'):
+                for param, saved in stash.items():
+                    main_grad = param.main_grad
+                    if saved is None:
+                        stash[param] = main_grad.detach().clone()
+                    else:
+                        saved.copy_(main_grad)
         finally:
-            for param in stash:
-                param.main_grad.zero_()
-        optimizer_config.pending_failed = pending_failed
+            with self._tenant_gradient_io(optimizer_config, 'clear'):
+                for param in stash:
+                    param.main_grad.zero_()
 
     @remote_function(dispatch='all')
     def set_optimizer(self, optimizer_cls: Union[Optimizer, Type[Optimizer], str], **kwargs):

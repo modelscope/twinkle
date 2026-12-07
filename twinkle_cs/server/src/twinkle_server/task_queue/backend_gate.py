@@ -13,7 +13,7 @@ from typing import Any
 from ray.exceptions import GetTimeoutError, RayTaskError
 from torch.distributed import DistBackendError
 
-from twinkle.utils.exceptions import DistributedBackwardError
+from twinkle.utils.exceptions import DistributedTrainingError
 from twinkle_server.exceptions import BackendBusyError
 from .types import checkpoint_execution
 
@@ -97,7 +97,7 @@ class BackendGate:
             def release_gate(completed) -> None:
                 error = None if completed.cancelled() else completed.exception()
                 cause = error.cause if isinstance(error, RayTaskError) else error
-                distributed_failure = isinstance(cause, (DistBackendError, DistributedBackwardError))
+                distributed_failure = isinstance(cause, (DistBackendError, DistributedTrainingError))
 
                 def release() -> None:
                     if checkpoint is not None and (

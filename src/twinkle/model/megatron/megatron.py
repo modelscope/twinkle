@@ -48,7 +48,7 @@ from twinkle.processor.tasks import get_task_spec
 from twinkle.template import Template
 from twinkle.template.utils import construct_template
 from twinkle.utils import construct_class, get_logger, pad_and_stack_tensors, selective_log_softmax
-from twinkle.utils.exceptions import DistributedBackwardError
+from twinkle.utils.exceptions import DistributedTrainingError
 from twinkle.utils.storage import Storage, is_remote_url, to_local
 from twinkle.utils.trainer_state import dump_trainer_state, load_trainer_state
 from .moe.router_replay import RouterReplay
@@ -1229,7 +1229,7 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
                     except Exception as exc:
                         # Peers may still be waiting for this rank in a collective.
                         if not forward_only and self.device_mesh.world_size > 1:
-                            raise DistributedBackwardError(str(exc)) from exc
+                            raise DistributedTrainingError(str(exc)) from exc
                         raise
 
         # Extract loss from results (only last PP stage returns non-empty)

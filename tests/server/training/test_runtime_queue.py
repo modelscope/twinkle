@@ -19,7 +19,7 @@ async def test_interrupted_backward_fences_the_training_replica_on_first_error()
 
     from ray.exceptions import RayTaskError
 
-    from twinkle.utils.exceptions import DistributedBackwardError
+    from twinkle.utils.exceptions import DistributedTrainingError
     from twinkle_server.exceptions import BackendBusyError
     from twinkle_server.model.pool.actor import TrainingControllerActor
 
@@ -48,7 +48,7 @@ async def test_interrupted_backward_fences_the_training_replica_on_first_error()
         assert not (await queue.runtime_identity())['unhealthy']
         assert await queue.call_backend(lambda: 'still accepting') == 'still accepting'
 
-        failure = await fail_backward(DistributedBackwardError('rank 0 backward failed'))
+        failure = await fail_backward(DistributedTrainingError('rank 0 backward failed'))
         assert failure['status'] == 'failed'
         assert 'rank 0 backward failed' in failure['failure']['message']
         assert (await queue.runtime_identity())['unhealthy']
