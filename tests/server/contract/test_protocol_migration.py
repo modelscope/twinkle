@@ -15,7 +15,7 @@ ClipGradNormResponse CreateModelRequest CreateRequest CreateResponse CreateSessi
 DataAppendRequest DataGetRequest DataModel DataPlaneForwardOnlyRequest DataPlaneForwardRequest DataPlaneSampleRequest
 DataPutRequest DataRef DataReleaseRequest EncodeRequest DataRowsResponse DeleteCheckpointResponse FieldRole ForwardBackwardResponse
 ForwardBackwardTaskRequest ForwardOnlyRequest ForwardRequest ForwardResponse GetServerCapabilitiesResponse
-GetTrainConfigsResponse HealthResponse LoadRequest LoadResponse LoraConfig LrStepRequest LrStepResponse ModelResult
+GetTrainConfigsResponse HealthResponse LoraUsageRequest LoraUsageResponse LoadRequest LoadResponse LoraConfig LrStepRequest LrStepResponse ModelResult
 OkResponse ParsedCheckpointTwinklePath ProcessorCallRequest ProcessorCallResponse ProcessorCreateRequest
 ProcessorCreateResponse ProcessorHeartbeatRequest ProcessorHeartbeatResponse ProtocolLimits ResolvedLoadPath
 ResponseModel ResumeFromCheckpointRequest RetrieveFutureRequest SampleRequest SampleResponseModel
@@ -36,7 +36,7 @@ def test_protocol_exports_match_committed_snapshot() -> None:
     import twinkle.protocol.types as types
 
     assert set(types.__all__) == _MIGRATED_NAMES
-    assert len(types.__all__) == 125
+    assert len(types.__all__) == 127
     assert 'ErrorResponse' not in types.__all__
 
 

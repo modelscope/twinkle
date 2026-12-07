@@ -154,6 +154,9 @@ class ServerState:
     async def get_capacity_info(self) -> dict[str, int]:
         return await self._model_mgr.get_capacity_info()
 
+    async def get_lora_usage(self, tokens: list[str]) -> dict[str, Any]:
+        return await self._model_mgr.get_lora_usage(tokens)
+
     @property
     def models(self) -> ModelManager:
         return self._model_mgr

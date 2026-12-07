@@ -7,7 +7,13 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 from twinkle import get_logger
-from twinkle.protocol.types.server import CapacityInfoResponse, DeleteCheckpointResponse, GetServerCapabilitiesResponse
+from twinkle.protocol.types.server import (
+    CapacityInfoResponse,
+    DeleteCheckpointResponse,
+    GetServerCapabilitiesResponse,
+    LoraUsageRequest,
+    LoraUsageResponse,
+)
 from twinkle.protocol.types.session import CreateSessionRequest, CreateSessionResponse, SessionHeartbeatRequest
 from twinkle.protocol.types.training import (
     Checkpoint,
@@ -132,6 +138,26 @@ class TwinkleClient:
         response = self._transport.get(self._get_url('/capacity_info'))
         data = response.json()
         return CapacityInfoResponse(**data)
+
+    def get_lora_usage(self, tokens: list[str]) -> LoraUsageResponse:
+        """
+        Query global LoRA capacity and how many LoRAs each API key currently holds.
+
+        Args:
+            tokens: API keys to report on; unknown or idle keys report 0.
+
+        Returns:
+            :class:`~twinkle.protocol.types.server.LoraUsageResponse` with the
+            ``capacity_info`` fields plus a ``usage`` mapping of key to LoRA count.
+
+        Raises:
+            TwinkleHTTPError: If the request fails.
+        """
+        response = self._transport.post(
+            self._get_url('/lora_usage'),
+            json_data=LoraUsageRequest(tokens=tokens).model_dump(),
+        )
+        return LoraUsageResponse(**response.json())
 
     # ── Internal helpers ──
 

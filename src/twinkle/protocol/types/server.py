@@ -59,3 +59,13 @@ class CapacityInfoResponse(ResponseModel):
     max_loras: int
     used_loras: int
     free_loras: int
+
+
+class LoraUsageRequest(StrictRequest):
+    """Request body for POST /twinkle/lora_usage."""
+    tokens: list[str]
+
+
+class LoraUsageResponse(CapacityInfoResponse):
+    """Global LoRA capacity plus the number of LoRAs each requested API key holds."""
+    usage: dict[str, int]

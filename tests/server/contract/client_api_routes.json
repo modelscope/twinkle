@@ -267,6 +267,13 @@
       "response": "CreateSessionResponse",
       "statusCode": 200
     },
+    "POST /twinkle/lora_usage": {
+      "body": [
+        "LoraUsageRequest"
+      ],
+      "response": "LoraUsageResponse",
+      "statusCode": 200
+    },
     "POST /twinkle/retrieve_future": {
       "body": [
         "RetrieveFutureRequest"

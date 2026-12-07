@@ -156,3 +156,38 @@ def test_tinker_publish_holds_native_checkpoint_until_transfer_finishes(tmp_path
     response = client.post('/training_runs/run/checkpoints/weights/step/publish')
     assert response.status_code == 204
     assert not version.exists()
+
+
+def test_lora_usage_reports_occupancy_per_api_key():
+    """The platform asks which API keys currently hold a LoRA, alongside free capacity."""
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from tests.server.state.fake_backend import FakeBackend
+    from twinkle_server.gateway import twinkle_handlers
+    from twinkle_server.state.model_manager import ModelManager
+    from twinkle_server.state.models import ModelRecord
+
+    models = ModelManager(FakeBackend(), expiration_timeout=300.0)
+
+    async def _seed():
+        await models.register_replica('r1', max_loras=3)
+        await models.add('m1', ModelRecord(token='key-training', replica_id='r1'))
+
+    asyncio.run(_seed())
+
+    class _Gateway:
+        state = models
+
+    app = FastAPI()
+    twinkle_handlers._register_gateway_twinkle_routes(app, lambda: _Gateway())
+
+    resp = TestClient(app).post('/twinkle/lora_usage', json={'tokens': ['key-training', 'key-idle']})
+
+    assert resp.status_code == 200
+    assert resp.json() == {
+        'max_loras': 3,
+        'used_loras': 1,
+        'free_loras': 2,
+        'usage': {'key-training': 1, 'key-idle': 0},
+    }

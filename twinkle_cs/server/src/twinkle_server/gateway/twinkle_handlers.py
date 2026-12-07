@@ -32,6 +32,14 @@ def _register_gateway_twinkle_routes(app: FastAPI, self_fn: Callable[[], Gateway
         info = await self.state.get_capacity_info()
         return types.CapacityInfoResponse(**info)
 
+    @app.post('/twinkle/lora_usage', response_model=types.LoraUsageResponse)
+    async def get_lora_usage(
+            request: Request,
+            body: types.LoraUsageRequest,
+            self: GatewayServer = Depends(self_fn),
+    ) -> types.LoraUsageResponse:
+        return types.LoraUsageResponse(**await self.state.get_lora_usage(body.tokens))
+
     @app.get('/twinkle/healthz', response_model=types.HealthResponse)
     async def healthz(request: Request) -> types.HealthResponse:
         return types.HealthResponse(status='ok')
