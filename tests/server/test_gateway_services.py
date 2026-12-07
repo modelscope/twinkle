@@ -162,11 +162,11 @@ def test_lora_usage_reports_occupancy_per_api_key():
     """The platform asks which API keys currently hold a LoRA, alongside free capacity."""
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
-
-    from tests.server.state.fake_backend import FakeBackend
     from twinkle_server.gateway import twinkle_handlers
     from twinkle_server.state.model_manager import ModelManager
     from twinkle_server.state.models import ModelRecord
+
+    from tests.server.state.fake_backend import FakeBackend
 
     models = ModelManager(FakeBackend(), expiration_timeout=300.0)
 
