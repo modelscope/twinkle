@@ -111,7 +111,7 @@ class ResourceManager:
             device_type = 'CPU'
         else:
             device_type = next(iter(device_types))
-            device_type = Platform.get_platform(device_type).__name__
+            device_type = Platform.get_platform(device_type).ray_device_type()
 
         for group in groups:
             ranks = group.ranks

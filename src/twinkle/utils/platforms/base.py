@@ -7,6 +7,12 @@ from typing import Any, Dict, List, Optional, Tuple, Type
 
 class Platform(ABC):
 
+    ray_resource_name: str | None = None
+
+    @classmethod
+    def ray_device_type(cls) -> str:
+        return cls.ray_resource_name or cls.__name__
+
     @staticmethod
     def visible_device_env(platform: str = None) -> str:
         return Platform.get_platform(platform).visible_device_env()
