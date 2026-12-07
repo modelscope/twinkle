@@ -54,6 +54,7 @@ class TwinkleClient:
         session_heartbeat_interval: int = 10,
     ) -> None:
         """Build an already-connected client without performing remote I/O."""
+        self._owner_pid = os.getpid()
         self._transport = transport
         self._transport._training_releases = _TrainingReleases()
         self._heartbeat_transport = heartbeat_transport or transport
@@ -189,6 +190,9 @@ class TwinkleClient:
 
     def close(self) -> None:
         """Stop owned resources exactly once without affecting another client."""
+        # A forked child inherits the atexit hook and the parent's session identity.
+        if os.getpid() != self._owner_pid:
+            return
         scope = self._transport._operation_scope
         if scope is not None:
             scope.close()

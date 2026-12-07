@@ -145,7 +145,9 @@ def test_native_close_does_not_wait_for_an_inflight_create():
     assert 'remove_adapter' not in session.calls
 
 
-def test_native_script_exit_releases_training_over_http():
+@pytest.mark.parametrize('fork_child', [False, pytest.param(
+    True, marks=pytest.mark.skipif(not hasattr(os, 'fork'), reason='requires fork'))])
+def test_native_script_exit_releases_training_over_http(fork_child):
     releases = []
 
     class Handler(BaseHTTPRequestHandler):
@@ -175,10 +177,21 @@ def test_native_script_exit_releases_training_over_http():
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            result = subprocess.run([sys.executable, '-c',
-                'from twinkle_client import init_twinkle_client; '
-                f"client = init_twinkle_client(base_url='http://127.0.0.1:{server.server_port}', api_key='test'); "
-                "client.model('model').add_adapter_to_model('slot')"], capture_output=True, text=True, timeout=30)
+            script = (
+                'from twinkle_client import init_twinkle_client\n'
+                f"client = init_twinkle_client(base_url='http://127.0.0.1:{server.server_port}', api_key='test')\n"
+                "client.model('model').add_adapter_to_model('slot')\n"
+            )
+            if fork_child:
+                script += (
+                    'import os, sys\n'
+                    'pid = os.fork()\n'
+                    'if pid == 0:\n'
+                    '    client.close()\n'
+                    '    sys.exit(0)\n'
+                    'assert os.waitpid(pid, 0)[1] == 0\n'
+                )
+            result = subprocess.run([sys.executable, '-c', script], capture_output=True, text=True, timeout=30)
         finally:
             server.shutdown()
             thread.join()
