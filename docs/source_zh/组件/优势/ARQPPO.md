@@ -11,6 +11,64 @@ ARQ-PPO 面向单轨迹、多轮工具调用的 Agentic RL。它不使用组相�
 - `src/twinkle/arq.py`：值词元、turn 边界、共享 LM-head 的 V/Q 读数；
 - `src/twinkle/advantage/arq_ppo.py`：turn-level GAE、V/Q target；
 - `src/twinkle/loss/arq_ppo.py`：policy、V、Q 联合损失。
+- `src/twinkle/arq_ppo.py`：普通用户的高层配置与训练入口。
+
+## 快速开始
+
+普通用户只需要一次 `attach`。它会解析值词元、添加带可训练 LM head 的 LoRA、
+构造 loss/advantage、设置 `padding_free=False`，并封装采样参数、旧 V/Q 前向和
+PPO update：
+
+```python
+from twinkle import ARQPPOTrainer
+
+arq = ARQPPOTrainer.attach(
+    policy,
+    tokenizer,
+    positive_token='<|vision_start|>',
+    negative_token='<|vision_end|>',
+    reward_max=2.0,
+    lora_targets=['q_proj', 'k_proj', 'v_proj', 'o_proj'],
+)
+
+sampling_params = arq.sampling_params(max_tokens=96, temperature=0.8)
+update = arq.train(trajectories, epochs=2, micro_batch_size=1)
+```
+
+用户不再需要手动：
+
+- 把 `positive_token_id/negative_token_id/reward_max` 重复传给 loss 和 advantage；
+- 单独调用 `add_lora()` 或 `configure_policy()`；
+- 单独调用 `forward_only(..., output_fields=('arq_v_values', 'arq_q_values'))`；
+- 手动执行 `ARQPPOAdvantage` 或 `forward_backward`；
+- 记住 LoRA 的 `modules_to_save=['lm_head']`；
+- 为 vLLM 手写 `tie_word_embeddings=False`。
+
+高级实验仍可直接使用 `ARQPPOConfig`、`ARQConfig`、`ARQPPOLoss` 和
+`ARQPPOAdvantage`；所有 PPO/GAE/V-Q 超参数都保留。
+
+例如需要调整 GAE、KL、V/Q 权重和 value clipping 时：
+
+```python
+from twinkle import ARQPPOConfig, ARQPPOTrainer
+
+config = ARQPPOConfig.from_tokenizer(
+    tokenizer,
+    positive_token='<|vision_start|>',
+    negative_token='<|vision_end|>',
+    reward_max=2.0,
+    gamma=0.99,
+    gae_lambda=0.90,
+    beta=0.01,
+    epsilon=0.20,
+    epsilon_high=0.28,
+    cliprange_value=0.15,
+    vf_coef=0.5,
+    q_loss_coef=0.5,
+)
+trainer = ARQPPOTrainer(config)
+trainer.configure_policy(policy)
+```
 
 ## 算法语义
 
@@ -47,7 +105,15 @@ value = reward_max * tanh((logit_positive - logit_negative) / value_temperature)
 
 `V` 读取 action 开始前一个位置的 hidden state，`Q` 读取 action 最后一个 token 的 hidden state。实际实现只投影这两个 LM-head 行，不物化完整的 `[batch, sequence, vocab]` 张量。
 
-## 训练接口
+策略信用默认使用 `policy_advantage='v_gae'`，即 turn-level GAE；Q target
+使用 on-policy SARSA TD(0)。高级实验可设置 `policy_advantage='q_minus_v'`，
+让 `Q(s_t, a_t) - V(s_t)` 直接进入策略更新，并改用下一状态 V 构造 Q target。
+该选项目前用于 Process-MBPP 对照，完整验证前不作为默认值。
+
+## 高级训练接口
+
+需要替换其中一个阶段时，可以直接使用底层对象。以下代码展示的是低层路径，
+不是普通用户的默认路径。
 
 先读取旧 policy 的 turn 级 V/Q：
 

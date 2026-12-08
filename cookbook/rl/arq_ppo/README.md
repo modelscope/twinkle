@@ -8,7 +8,7 @@
 - rollout 在 `turn_token_spans` 对应的 assistant action 上记录 reward 和 done；
 - 两个值词元在 Transformers、vLLM 和 SGLang 采样路径中均被抑制。
 
-## 标准 MBPP 多轮对照
+## Process-MBPP 多轮对照
 
 `mbpp_train.py` 复用 Twinkle 现有 MBPP + OpenEnv 代码环境，对 ARQ、GRPO、
 独立-critic token-level PPO 使用同一任务、采样 seed、奖励和固定评测协议。
@@ -47,9 +47,37 @@ python cookbook/rl/arq_ppo/mbpp_train.py
 部分通过为 `0.1 + 0.4 * pass_rate`，未提交为 `0`。报告同时保留 pass@1、
 平均单测通过率、提交率、交互轮数、无效工具率和 shaping reward。
 
+过程监督开启时，每次 `run_python` 只执行该题首条公开断言，奖励为公开断言
+通过率的增量；其余测试不参与过程奖励，只在提交后用于终局评分。三种方法
+共享完全相同的过程与终局奖励，公开断言不会替代隐藏测试。
+
 当前 OpenEnv 后端是 AST 解释器，不是完整 CPython。官方答案抽测 32 条中有 30 条
 全通过，因此结果必须标注为“MBPP + OpenEnv AST”，不能与官方真实 Python 后端的
 绝对分数直接比较。该限制对三种方法一致；需要完整 Python 语义时应改用 AgentENV。
+
+使用 `q_minus_v` 策略信用运行 Process-MBPP 初步对照：
+
+```bash
+# ARQ-1；GRPO 使用 ARQ_ROLLOUTS_PER_TASK=4，PPO-1 使用 1。
+OPENENV_BASE_URL=http://127.0.0.1:18000 \
+ARQ_ALGORITHM=arq ARQ_VARIANT=q_v ARQ_ROLLOUTS_PER_TASK=1 \
+ARQ_MODEL_ID='ms://Qwen/Qwen3.5-4B' \
+ARQ_MAX_STEPS=10 ARQ_EVAL_SIZE=16 ARQ_SAVE_STEPS=0 \
+python cookbook/rl/arq_ppo/mbpp_train.py
+```
+
+2026-12-09 的 A3 初步结果使用 Qwen3.5-4B、三个 seed，每方法每 seed
+10 step 和固定 16 条官方 test eval：
+
+| 方法 | 平均 pass@1 | 合计成功 | 总 step 时间 |
+|---|---:|---:|---:|
+| ARQ-1 | **62.50%** | **30/48** | **972s** |
+| GRPO-4 | 58.33% | 28/48 | 3494s |
+| PPO-1 | 60.42% | 29/48 | 987s |
+
+ARQ 与 PPO 的 step 时间接近，但 ARQ 只需单卡，PPO 需要 policy、critic
+双卡。第三个 seed 上 PPO 最好，因此该表只说明 Process-MBPP 是 ARQ 的
+适用环境之一，不构成通用排名；更长训练、更大固定 eval 和资源测量仍需单独验证。
 
 ## 普通用户最短路径
 
@@ -84,6 +112,10 @@ update = arq.train(trajectories, epochs=2, micro_batch_size=1)
 - V target 来自 turn-level lambda return；
 - Q target 来自 on-policy SARSA TD(0)；
 - policy advantage 来自 turn-level GAE，并广播到该 action 的所有 token。
+
+默认 `policy_advantage='v_gae'` 保持以上语义。实验可设置
+`ARQ_VARIANT=q_v`，改用 `Q(s_t, a_t) - V(s_t)` 作为策略信用，并用下一状态
+`V(s_{t+1})` 构造 Q bootstrap target；该选项不会改变普通用户的默认路径。
 
 本版固定使用单轨迹、`num_samples=1`，不依赖 group-relative reward，也不创建独立 critic。
 
