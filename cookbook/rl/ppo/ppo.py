@@ -22,7 +22,7 @@ from twinkle.processor import InputProcessor
 from twinkle.preprocessor.llm import GSM8KProcessor
 from twinkle.reward import GSM8KAccuracyReward, GSM8KFormatReward, RewardShape
 from twinkle.sampler import vLLMSampler
-from twinkle.signals import KLEstimator, ResponseScores
+from twinkle.utils import KLEstimator
 
 logger = get_logger()
 
@@ -48,8 +48,7 @@ MAX_STEPS = 200
 BATCH_SIZE = 4
 MINI_BATCH_SIZE = 4
 MICRO_BATCH_SIZE = 1
-# Number of policy/value updates over each rollout batch.  Reuse the common
-# training argument whaohile preserving PPO's historical default.
+# Number of passes over each rollout batch.
 PPO_EPOCHS = 4
 SAVE_STEPS = 50
 ADAPTER_NAME = 'default'
@@ -133,8 +132,8 @@ def main():
         device_mesh=policy_mesh,
         remote_group='policy',
     )
-    gae = GAEAdvantage(GAMMA, GAE_LAMBDA, NORMALIZE_ADVANTAGES)
-    scores, kl, reward_shape = ResponseScores(), KLEstimator(), RewardShape()
+    gae = GAEAdvantage(gamma=GAMMA, gae_lambda=GAE_LAMBDA, normalize=NORMALIZE_ADVANTAGES)
+    kl, reward_shape = KLEstimator(), RewardShape()
     reward_metric = CompletionRewardMetric()
     sampling_params = SamplingParams(max_tokens=MAX_NEW_TOKENS, num_samples=1, logprobs=1)
 
@@ -164,14 +163,16 @@ def main():
                 rewards={'total': rewards, 'format': format_rewards, 'accuracy': accuracy_rewards},
             )
 
-            reference = policy.forward_only(inputs=trajectories, disable_lora=True)
-            ref_logps = scores(trajectories, reference)
-            critic_outputs = critic.forward_only(inputs=trajectories)
-            old_values = scores(trajectories, critic_outputs, output_key='values')
+            reference = policy.forward_only(
+                inputs=trajectories, disable_lora=True, output_frame='response', output_fields=('logps',))
+            ref_logps = reference['logps']
+            critic_outputs = critic.forward_only(
+                inputs=trajectories, output_frame='response', output_fields=('values',))
+            old_values = critic_outputs['values']
             # r_t = -kl_coef * (old_logp_t - ref_logp_t), plus the sequence reward on the last token
             token_kl = kl(old_logps, ref_logps, kind='k1', reduce='none')
             token_rewards = reward_shape(rewards, token_kl, beta=KL_COEF, profile='token')
-            advantages, returns = gae(token_rewards, old_values)
+            advantages, returns = gae.token_advantages(token_rewards, old_values)
 
             indices = list(range(len(trajectories)))
             for _ in range(PPO_EPOCHS):
@@ -208,8 +209,8 @@ def main():
                     break
 
             logs = reward_metric.calculate()
-            logs.update(policy.calculate_metric(is_training=True))
-            logs.update(critic.calculate_metric(is_training=True))
+            logs.update({f'policy/{key}': value for key, value in policy.calculate_metric(is_training=True).items()})
+            logs.update({f'critic/{key}': value for key, value in critic.calculate_metric(is_training=True).items()})
             rollout_step += 1
             logger.info(f'[Rollout {rollout_step}, optim step {optim_step}/{MAX_STEPS}] {logs}')
 
