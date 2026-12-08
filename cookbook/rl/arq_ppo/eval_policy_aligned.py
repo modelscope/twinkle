@@ -13,6 +13,8 @@ from typing import Any
 import json
 from arq_ppo import (
     DEVICE_TYPE,
+    ENV_NAME,
+    EVAL_REPEATS,
     EVAL_SEED,
     EVAL_SIZE,
     MAX_LENGTH,
@@ -26,8 +28,9 @@ from arq_ppo import (
     TEMPERATURE,
     VALUE_TEMPERATURE,
     VLLM_MEMORY_UTILIZATION,
-    CountingEnv,
-    make_prompts,
+    eval_set_digest,
+    make_eval_prompts,
+    make_env,
     summarize_rollouts,
 )
 from peft import LoraConfig
@@ -46,6 +49,8 @@ from twinkle_agentic.rollout.multi_turn import MultiTurnRollout
 
 logger = get_logger()
 ADAPTER_PATH = os.environ.get("ARQ_EVAL_ADAPTER_PATH", "")
+METHOD = os.environ.get("ARQ_EVAL_METHOD", "unknown")
+TRAIN_SEED = int(os.environ.get("ARQ_EVAL_TRAIN_SEED", "0"))
 METRICS_PATH = os.environ.get(
     "ARQ_ALIGNED_EVAL_METRICS_PATH",
     "arq-aligned-eval-metrics.jsonl",
@@ -145,7 +150,7 @@ def main() -> None:
         ),
         max_turns=MAX_TURNS,
         max_trajectory_tokens=MAX_LENGTH,
-        env=CountingEnv(),
+        env=make_env(),
         stop_after_stuck_turns=2,
         seed=SEED,
     )
@@ -153,7 +158,7 @@ def main() -> None:
     logger.info(get_device_placement())
     metrics_path = Path(METRICS_PATH)
     metrics_path.parent.mkdir(parents=True, exist_ok=True)
-    eval_prompts = make_prompts(EVAL_SIZE, seed=EVAL_SEED, split="eval")
+    eval_prompts = make_eval_prompts(EVAL_SIZE, seed=EVAL_SEED, repeats=EVAL_REPEATS)
     value_token_ids = set(arq.value_token_ids)
     with metrics_path.open("w", encoding="utf-8") as metrics_stream:
 
@@ -164,9 +169,14 @@ def main() -> None:
             metrics = {
                 "event": "eval",
                 "algorithm": "aligned_vllm_policy",
+                "method": METHOD,
+                "env_name": ENV_NAME,
+                "train_seed": TRAIN_SEED,
                 "phase": phase,
                 "eval_seed": EVAL_SEED,
                 "eval_size": EVAL_SIZE,
+                "eval_repeats": EVAL_REPEATS,
+                "eval_set_digest": eval_set_digest(seed=EVAL_SEED, count=EVAL_SIZE),
                 **summary,
                 "adapter_path": ADAPTER_PATH,
             }

@@ -1,4 +1,4 @@
-"""Token-level PPO baseline on the ARQ CountingEnv task.
+"""Token-level PPO baseline on the shared ARQ benchmark.
 
 This recipe is an experiment control, not a new core capability. It keeps the
 task, model, LoRA layout, rollout budget, and fixed evaluation set aligned with
@@ -21,6 +21,7 @@ import json
 from peft import LoraConfig
 
 import twinkle
+import torch
 from twinkle import DeviceGroup, DeviceMesh, get_device_placement, get_logger
 from twinkle.advantage import GAEAdvantage
 from twinkle.data_format import SamplingParams
@@ -57,7 +58,9 @@ PPO_EPOCHS = benchmark.PPO_EPOCHS
 POLICY_LR = benchmark.LEARNING_RATE
 CRITIC_LR = float(os.environ.get("ARQ_TOKEN_PPO_CRITIC_LR", str(POLICY_LR)))
 EVAL_SIZE = benchmark.EVAL_SIZE
+EVAL_REPEATS = benchmark.EVAL_REPEATS
 EVAL_SEED = benchmark.EVAL_SEED
+EVAL_BASE = benchmark.EVAL_BASE
 TEMPERATURE = benchmark.TEMPERATURE
 SEED = benchmark.SEED
 EPSILON = float(os.environ.get("ARQ_TOKEN_PPO_EPSILON", "0.2"))
@@ -88,17 +91,13 @@ def _validate_config() -> None:
 
 
 def _episode_reward_rows(trajectories: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Fold each episode's turn rewards into one ORM column for terminal GAE."""
-    return [
-        {
-            "rewards": {
-                "orm": {
-                    "episode_reward": float(sum(trajectory.get("arq_turn_rewards") or ())),
-                },
-            },
-        }
-        for trajectory in trajectories
-    ]
+    """Fold each episode outcome into one ORM column for terminal GAE."""
+    rows = []
+    for trajectory in trajectories:
+        env_reward = (trajectory.get("rewards") or {}).get("env")
+        reward = float(env_reward) if env_reward is not None else float(sum(trajectory.get("arq_turn_rewards") or ()))
+        rows.append({"rewards": {"orm": {"episode_reward": reward}}})
+    return rows
 
 
 def _loss_value(outputs: Any) -> float | None:
@@ -113,6 +112,13 @@ def _loss_value(outputs: Any) -> float | None:
 def main() -> None:
     _validate_config()
     random.seed(SEED)
+    torch.manual_seed(SEED)
+    benchmark.assert_split_disjoint(
+        train_seed=SEED,
+        eval_seed=EVAL_SEED,
+        train_count=MAX_STEPS,
+        eval_count=EVAL_SIZE,
+    )
 
     template_name = get_template_for_model(MODEL_ID)
     template_cls = Qwen3_5Template if template_name == "Qwen3_5Template" else Template
@@ -218,9 +224,10 @@ def main() -> None:
         sampling_params=sampling_params,
         max_turns=MAX_TURNS,
         max_trajectory_tokens=MAX_LENGTH,
-        env=benchmark.CountingEnv(),
+        env=benchmark.make_env(),
         stop_after_stuck_turns=2,
         seed=SEED,
+        concurrency=1,
     )
     advantage = GAEAdvantage(
         gamma=GAMMA,
@@ -239,13 +246,19 @@ def main() -> None:
     with metrics_file.open("w", encoding="utf-8") as metrics_stream:
 
         def record_evaluation(label: str, rows: list[dict[str, Any]]) -> None:
+            rows = benchmark.finalize_rollout_rewards(rows)
             summary = benchmark.summarize_rollouts(rows, set())
             metrics = {
                 "event": "eval",
                 "algorithm": "token_ppo",
                 "phase": label,
+                "env_name": benchmark.ENV_NAME,
+                "train_seed": SEED,
+                "sampler_backend": "transformers",
                 "eval_seed": EVAL_SEED,
                 "eval_size": EVAL_SIZE,
+                "eval_repeats": EVAL_REPEATS,
+                "eval_set_digest": benchmark.eval_set_digest(seed=EVAL_SEED, count=EVAL_SIZE),
                 **summary,
                 "kl_coef": KL_COEF,
                 "reference": "policy.forward_only(disable_lora=True)",
@@ -254,20 +267,22 @@ def main() -> None:
             metrics_stream.flush()
             logger.info("eval phase=%s summary=%s", label, summary)
 
-        eval_prompts = benchmark.make_prompts(EVAL_SIZE, seed=EVAL_SEED, split="eval")
-        record_evaluation("base", rollout(eval_prompts))
+        eval_prompts = benchmark.make_eval_prompts(EVAL_SIZE, seed=EVAL_SEED, repeats=EVAL_REPEATS)
+        if EVAL_BASE:
+            record_evaluation("base", rollout(eval_prompts))
 
         for step in range(MAX_STEPS):
             step_started = time.monotonic()
-            prompts = benchmark.make_prompts(
-                BATCH_PROMPTS,
+            prompts = benchmark.make_sampled_prompts(
+                step,
+                sample_count=BATCH_PROMPTS,
                 seed=SEED,
                 split="train",
-                offset=step * BATCH_PROMPTS,
             )
             rollout_rows = rollout(prompts)
             if not rollout_rows:
                 raise RuntimeError(f"token-level PPO step {step} produced no trajectories")
+            rollout_rows = benchmark.finalize_rollout_rewards(rollout_rows)
 
             summary = benchmark.summarize_rollouts(rollout_rows, set())
             trajectories = [row for row in rollout_rows if row.get("response_token_ids") and row.get("rollout_logps")]
@@ -339,7 +354,11 @@ def main() -> None:
                 **summary,
                 "event": "train",
                 "algorithm": "token_ppo",
+                "env_name": benchmark.ENV_NAME,
+                "train_seed": SEED,
+                "sampler_backend": "transformers",
                 "step": step,
+                "unique_train_prompts": 1,
                 "rollout_rows": len(rollout_rows),
                 "rows": len(trajectories),
                 "optimizer_steps": optimizer_steps,

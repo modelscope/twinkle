@@ -8,6 +8,72 @@
 - rollout 在 `turn_token_spans` 对应的 assistant action 上记录 reward 和 done；
 - 两个值词元在 Transformers、vLLM 和 SGLang 采样路径中均被抑制。
 
+## 标准 MBPP 多轮对照
+
+`mbpp_train.py` 复用 Twinkle 现有 MBPP + OpenEnv 代码环境，对 ARQ、GRPO、
+独立-critic token-level PPO 使用同一任务、采样 seed、奖励和固定评测协议。
+环境任务来自 `opencompass/mbpp`，按官方 task ID 隔离：test `11-510`、
+validation `511-600`、train `601-974`；`1-10` 只用于 prompting。
+本示例固定用任务 `2/3/4` 构造相同的三-shot 工具示例，不把它们用于训练或评测。
+
+先启动仅监听本机的 OpenEnv 服务，并验证已知正确解：
+
+```bash
+sh cookbook/rl/envs/openenv_server/install.sh
+HOST=127.0.0.1 PORT=18000 WORKERS=1 MAX_CONCURRENT_ENVS=16 \
+  sh cookbook/rl/envs/openenv_server/serve.sh
+
+# 另一个终端；已知正确解必须得到 reward=1.0、pass_rate=1.0。
+OPENENV_BASE_URL=http://127.0.0.1:18000 \
+  python cookbook/rl/arq_ppo/mbpp_benchmark.py
+```
+
+运行一个最小 ARQ smoke：
+
+```bash
+OPENENV_BASE_URL=http://127.0.0.1:18000 \
+ARQ_ALGORITHM=arq \
+ARQ_MODEL_ID='ms://Qwen/Qwen3.5-4B' \
+ARQ_MAX_STEPS=2 \
+ARQ_EVAL_SIZE=4 \
+ARQ_SAVE_STEPS=0 \
+python cookbook/rl/arq_ppo/mbpp_train.py
+```
+
+`ARQ_ALGORITHM` 可设为 `arq`、`grpo`、`token_ppo` 或 `base`。token-level PPO
+需要 policy、critic 两张卡，其余方法默认单卡。三种训练方法共用
+`run_python` 和 `submit_solution`；提交即终止，隐藏单测在 episode 结束前评分，
+再把同一个终局分数写入最后一个 turn。奖励保持现有示例约定：全通过为 `1.0`，
+部分通过为 `0.1 + 0.4 * pass_rate`，未提交为 `0`。报告同时保留 pass@1、
+平均单测通过率、提交率、交互轮数、无效工具率和 shaping reward。
+
+当前 OpenEnv 后端是 AST 解释器，不是完整 CPython。官方答案抽测 32 条中有 30 条
+全通过，因此结果必须标注为“MBPP + OpenEnv AST”，不能与官方真实 Python 后端的
+绝对分数直接比较。该限制对三种方法一致；需要完整 Python 语义时应改用 AgentENV。
+
+## 普通用户最短路径
+
+默认路径只需要 `attach -> sampling_params -> train` 三步。它统一处理值词元、
+loss、advantage、processor、LoRA 输出头、采样屏蔽和一次完整 ARQ update：
+
+```python
+from twinkle import ARQPPOTrainer
+
+arq = ARQPPOTrainer.attach(
+    policy,
+    tokenizer,
+    positive_token='<|vision_start|>',
+    negative_token='<|vision_end|>',
+    reward_max=2.0,
+    lora_targets=['q_proj', 'k_proj', 'v_proj', 'o_proj'],
+)
+
+sampling_params = arq.sampling_params(max_tokens=96, temperature=0.8)
+update = arq.train(trajectories, epochs=2, micro_batch_size=1)
+```
+
+只有需要替换 advantage、loss、值词元读数或更新循环时，才进入后文的底层接口。
+
 ## 算法语义
 
 对第 `t` 个 assistant action 的输入区间 `[start, end)`：
@@ -114,6 +180,9 @@ LoRA 输出头 checkpoint 保存/重新加载，不覆盖 HF `generate()` 在 FS
 5. `policy.forward_backward(..., temperature=...)` 在一次 backward 中联合更新 policy/V/Q；
 6. 每个 step 的奖励、turn 数、loss 和耗时写入 `ARQ_METRICS_PATH`；
 7. checkpoint 保存到 `arq-ppo-checkpoint-*`。
+
+上述第 3 到第 5 步已经由 `arq.train_batch()` 封装；只有高级实验才需要单独调用
+`forward_only()`、`ARQPPOAdvantage` 和 `forward_backward()`。
 
 ## 非饱和 benchmark
 
