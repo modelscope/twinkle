@@ -406,6 +406,7 @@ foundation for building customizable, enterprise-grade training services.
 | Component Type | Component Link                                                                                           | Component Function                                                                      | Author              |
 | -------------- | -------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------- | ------------------- |
 | Patch          | [qwen3_moe_transformers4_patch](https://www.modelscope.cn/models/twinkle-kit/qwen3_moe_transformers4_patch) | Fixes Qwen3 MoE model hang issue during FSDP2 training, effective for transformers==4.x | ModelScope Official |
+| Kernel | [Ascend GeGLU](src/twinkle/kernel/ops/geglu/npu.py) | Saves activations only for valid tokens in right-padded Gemma 3 batches. [Usage](docs/source_en/Components/Kernel/Kernel.md#ascend-geglu) | dengxl0615-code |
 
 ## Contributions
 
