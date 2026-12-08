@@ -145,7 +145,6 @@ def test_transformers_forward_backward_keeps_original_default_path():
         strategy = SimpleNamespace(owns_update_step=lambda: False)
 
         _forward_backward_single = TransformersModel._forward_backward_single
-        _rollout_features = staticmethod(TransformersModel._rollout_features)
         _forward_backward_micro_batch = TransformersModel._forward_backward_micro_batch
         _not_encoded = staticmethod(lambda inputs: False)
 
@@ -212,7 +211,6 @@ def test_transformers_forward_backward_executes_real_micro_batches(
         strategy = SimpleNamespace(owns_update_step=lambda: False)
 
         _forward_backward_single = TransformersModel._forward_backward_single
-        _rollout_features = staticmethod(TransformersModel._rollout_features)
         _build_micro_batch_plan = TransformersModel._build_micro_batch_plan
         _forward_backward_micro_batch = TransformersModel._forward_backward_micro_batch
         _forward_backward_micro_batches = TransformersModel._forward_backward_micro_batches

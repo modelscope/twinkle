@@ -67,7 +67,8 @@ def test_transformers_reload_preserves_training_progress_by_default(reload_kwarg
     wrapper.__dict__['model'] = model
     wrapper.model_id = 'local-reset-test'
     wrapper.optimizer_group = {'': previous}
-    wrapper.strategy = SimpleNamespace(load_full_state_dict=lambda value, state: value.load_state_dict(state))
+    wrapper.strategy = SimpleNamespace(unwrap_model=lambda value: value,
+                                      load_full_state_dict=lambda value, state: value.load_state_dict(state))
     initial = {'weight': torch.ones_like(model.weight)}
     with patch('twinkle.model.transformers.transformers._read_hf_state_dict', return_value=initial):
         wrapper.reload_initial_weights(**reload_kwargs)

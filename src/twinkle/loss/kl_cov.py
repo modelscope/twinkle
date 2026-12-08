@@ -1,4 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
+# Adapted from https://github.com/PRIME-RL/Entropy-Mechanism-of-RL
 
 from typing import TYPE_CHECKING, Dict, Optional
 

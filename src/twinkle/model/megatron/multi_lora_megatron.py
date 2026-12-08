@@ -29,7 +29,7 @@ from ..base import ModelLoaderProtocol
 from ..multi_lora import MultiLora, MultiLoraTaskHeadSlots
 from ..tasks import get_task_spec_obj
 from .utils._mindspeed_runtime import ensure_mindspeed_adaptor_patched, finalize_megatron_npu_patches
-from .megatron import MegatronModel
+from .megatron import MegatronModel, MegatronOptimizerGroup
 from .mtp.mtp import MtpTrainingState
 from .strategy import MegatronStrategy
 
@@ -291,9 +291,19 @@ class MultiLoraMegatronModel(MegatronModel):
                          *,
                          inputs: Union[InputFeature, List[InputFeature], Trajectory, List[Trajectory]],
                          **kwargs):
-        self._check_adapter_valid(kwargs.get('adapter_name'))
-        with self.multi_adapter.adapter(kwargs.get('adapter_name')), self._stashed_gradients(kwargs.get('adapter_name')):
-            return super().forward_backward(inputs=inputs, **kwargs)
+        adapter_name = kwargs.get('adapter_name')
+        self._check_adapter_valid(adapter_name)
+        with self.multi_adapter.adapter(adapter_name):
+            if kwargs.get('forward_only'):
+                return super().forward_backward(inputs=inputs, **kwargs)
+            with self._stashed_gradients(adapter_name):
+                outputs = super().forward_backward(inputs=inputs, **kwargs)
+        self.optimizer_group[adapter_name].pending_failed = False
+        return outputs
+
+    def _before_backward_schedule(self, optimizer_config: MegatronOptimizerGroup) -> None:
+        # The tenant's gradients are safe to reuse only after the writeback succeeds.
+        optimizer_config.pending_failed = True
 
     @remote_function(dispatch='all')
     def step(self, **kwargs):
@@ -354,33 +364,49 @@ class MultiLoraMegatronModel(MegatronModel):
                 module.named_parameters = orig
 
     @contextmanager
+    def _tenant_gradient_io(self, optimizer_config: MegatronOptimizerGroup, operation: str):
+        with self._distributed_training_scope(f'{operation} tenant gradients'):
+            try:
+                yield
+            except Exception:
+                optimizer_config.pending_failed = True
+                raise
+
+    @contextmanager
     def _stashed_gradients(self, tenant_adapter_name: str):
         """Keep a tenant's accumulated gradients out of the shared grad buffer between requests.
 
         Every tenant's parameters live in the one mcore grad buffer, whose zeroing and
         all-reduce cover the whole buffer. A request of another tenant interleaving between
         this tenant's backward and step would then wipe or re-reduce its gradients. So a
-        gradient request starts by moving the tenant's stash into the buffer and ends by
-        moving the buffer back into the stash and zeroing the tenant's slots. The parameters
-        are the tenant's optimizer view (``optimizer_context``): its LoRA slot and head slot. A
-        parameter created after the wrap keeps its gradients on ``.grad`` and is already private.
+        gradient request restores the tenant's stash into the buffer, writes it back on success,
+        and always zeros the tenant's slots. The parameters are the tenant's optimizer view
+        (``optimizer_context``): its LoRA slot and head slot. A parameter created after the wrap
+        keeps its gradients on ``.grad`` and is already private.
         """
         stash = self._tenant_grads.get(tenant_adapter_name)
         if stash is None:
             with self.optimizer_context(tenant_adapter_name):
                 stash = self._tenant_grads[tenant_adapter_name] = {
                     param: None for module in self.model for _, param in module.named_parameters() if hasattr(param, 'main_grad')}
-        for param, saved in stash.items():
-            if saved is not None:
-                param.main_grad.copy_(saved)
-        yield
-        for param, saved in stash.items():
-            main_grad = param.main_grad
-            if saved is None:
-                stash[param] = main_grad.detach().clone()
-            else:
-                saved.copy_(main_grad)
-            main_grad.zero_()
+        optimizer_config = self.optimizer_group[tenant_adapter_name]
+        try:
+            with self._tenant_gradient_io(optimizer_config, 'restore'):
+                for param, saved in stash.items():
+                    if saved is not None:
+                        param.main_grad.copy_(saved)
+            yield
+            with self._tenant_gradient_io(optimizer_config, 'stash'):
+                for param, saved in stash.items():
+                    main_grad = param.main_grad
+                    if saved is None:
+                        stash[param] = main_grad.detach().clone()
+                    else:
+                        saved.copy_(main_grad)
+        finally:
+            with self._tenant_gradient_io(optimizer_config, 'clear'):
+                for param in stash:
+                    param.main_grad.zero_()
 
     @remote_function(dispatch='all')
     def set_optimizer(self, optimizer_cls: Union[Optimizer, Type[Optimizer], str], **kwargs):
@@ -513,13 +539,15 @@ class MultiLoraMegatronModel(MegatronModel):
         optimizer_config = self.optimizer_group[adapter_name]
         if optimizer_config.cur_step % interval != 0:
             return
+        save_optimizer = kwargs.pop('save_optimizer', False)
+        if save_optimizer:
+            optimizer_config.require_finalized('save training state')
 
         if name is None:
             name = f'checkpoint-step-{optimizer_config.cur_step}'
         if output_dir is None:
             output_dir = 'output'
         checkpoint_dir = os.path.join(output_dir, name)
-        save_optimizer = kwargs.pop('save_optimizer', False)
 
         with self.multi_adapter.save_context(adapter_name) as real_adapter_name:
             save_format = kwargs.pop('save_format', 'hf')  # 'hf' or 'megatron'
@@ -593,6 +621,9 @@ class MultiLoraMegatronModel(MegatronModel):
             with self.optimizer_context(adapter_name):
                 self._load_multi_lora_optimizer(checkpoint_dir, adapter_name=adapter_name, **kwargs)
 
+        self._tenant_grads.pop(adapter_name, None)
+        if optimizer_config is not None:
+            optimizer_config.reset_backward_transaction()
         if dist.is_initialized():
             dist.barrier()
 

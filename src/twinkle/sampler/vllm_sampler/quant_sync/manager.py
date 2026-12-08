@@ -102,7 +102,7 @@ def is_quantized_sync_model(vllm_config) -> bool:
 def _resolve_moe_classes():
     """Resolve the module classes that hold fused expert weights.
 
-    ``FusedMoE`` may be a factory function (not a class) on newer vLLM, so isinstance would raise;
+    ``FusedMoE`` may be a factory function (not a class) since vLLM 0.24, so isinstance would raise;
     callers duck-type. Resolved on first use so importing the package never loads vLLM.
     """
     stop_classes: List[type] = []

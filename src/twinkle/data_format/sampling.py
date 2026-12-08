@@ -17,11 +17,8 @@ class SamplingParams:
     max_tokens: int | None = None
     seed: int | None = None
     stop: str | Sequence[str] | Sequence[int] | None = None
-    # Whether what ``stop`` matched stays in the output; vLLM drops it by default, which breaks
-    # stops that are part of the generated syntax (e.g. an agent stopping at '</tool_call>').</tool_call>' so it reads one
-    # observation before deciding the next call is exactly that case: without
-    # this, every turn the policy is trained on ends on an unclosed
-    # '<tool_call>' block.
+    # Whether what ``stop`` matched stays in the output; vLLM drops it by default (string and token-id
+    # forms alike), so an agent stopped at '</tool_call>' would train on unclosed blocks every turn.
     include_stop_str_in_output: bool = False
     temperature: float = 1.0
     top_k: int = -1

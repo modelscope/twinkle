@@ -1,4 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
+# Sparse gather of per-rank deltas to rank 0, based on verl.
 from __future__ import annotations
 
 import torch

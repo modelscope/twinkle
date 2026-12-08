@@ -9,10 +9,13 @@ from unittest.mock import Mock
 import pytest
 
 from twinkle_server.config.env_propagation import (
+    CHECKPOINT_SCRATCH_DIR_ENV,
+    CHECKPOINT_SCRATCH_SAVE_RESERVE_ENV,
     CHECKPOINT_STORAGE_LIMIT_ENV,
     SHARED_WORKER_ENV_KEYS,
     build_propagated_env_vars,
     build_shared_env_vars,
+    build_worker_env_vars,
 )
 
 
@@ -130,3 +133,15 @@ def test_launch_config_sets_driver_and_worker_trust_remote_code(monkeypatch, tmp
     override = {'ray_actor_options': {'runtime_env': {'env_vars': {key: 'deployment-override'}}}}
     assert launcher._deployment_options(override)['ray_actor_options']['runtime_env']['env_vars'][key] == (
         'deployment-override')
+
+
+def test_checkpoint_scratch_config_reaches_model_replicas(monkeypatch, tmp_path):
+    from twinkle_server.config import ServerConfig
+    from twinkle_server.launcher.server_launcher import ServerLauncher
+
+    monkeypatch.setenv(CHECKPOINT_SCRATCH_DIR_ENV, str(tmp_path))
+    monkeypatch.delenv(CHECKPOINT_SCRATCH_SAVE_RESERVE_ENV, raising=False)
+    ServerLauncher(ServerConfig(checkpoint_scratch_save_reserve_gb=48))._configure_environment()
+    worker_env = build_worker_env_vars()
+    assert worker_env[CHECKPOINT_SCRATCH_DIR_ENV] == str(tmp_path)
+    assert worker_env[CHECKPOINT_SCRATCH_SAVE_RESERVE_ENV] == '48'

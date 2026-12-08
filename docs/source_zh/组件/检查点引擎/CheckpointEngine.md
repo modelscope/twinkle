@@ -29,7 +29,7 @@ manager.sync_weights()          # 每个训练 step 后调用，阻塞到全部�
 | `model` / `sampler` | 权重发送方（训练模型）与接收方（采样器；`sync_ema` 时是参考模型） |
 | `mode` | `auto` / `naive` / `colocate` / `standalone`，见上 |
 | `platform` | 设备平台，决定选哪个传输引擎；不传时按两端能力推断 |
-| `sync_backend` | `'full'`（默认）每次全量；`'delta_sharded'` 只传变化，见[增量同步](增量同步.md) |
+| `sync_backend` | `'full'`（默认）每次全量；`'delta_sharded'` 只传变化，见[增量同步](Incremental-Sync.md) |
 | `delta_config` | `DeltaSyncConfig`，delta 模式的配置 |
 | `channel` | 传输通道名，共享同一组 actor 的多个 manager 用它隔离 |
 | `sleep_level` | 仅 colocate：同步时唤醒采样器权重的 sleep 级别，0 表示从不 sleep |

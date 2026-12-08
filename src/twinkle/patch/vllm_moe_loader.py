@@ -1,4 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
+# reference from https://github.com/volcengine/verl/blob/main/verl/utils/vllm/patch.py
 
 # Register each MoE model separately so an unsupported vLLM version only skips that model.
 from .base import Patch

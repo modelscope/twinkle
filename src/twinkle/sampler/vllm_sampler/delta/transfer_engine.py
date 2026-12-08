@@ -1,4 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
+# vLLM delta weight transfer based on verl.
 from __future__ import annotations
 
 import inspect

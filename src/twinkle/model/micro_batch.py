@@ -452,7 +452,7 @@ class _MicroBatchOutputMerger:
         path = f"outputs.{field}"
         if field == "aux_loss":
             return self._reduce_aux_loss(values, path, micro_batch_scales)
-        if field == "past_key_values":
+        if field in ("past_key_values", "cache"):
             if any(value is not None for value in values):
                 self._invalid(path, "forward_only expects None")
             return None

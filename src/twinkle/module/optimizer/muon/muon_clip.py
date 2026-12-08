@@ -171,7 +171,8 @@ class MuonClip(Optimizer):
         """The Muon update: the momentum buffer, orthogonalised and rescaled to an Adam-sized step.
 
         Nesterov is applied to the buffer *before* orthogonalisation, per the algorithm as stated
-        in `torch.optim.Muon` and the papers.
+        in `torch.optim.Muon` and the papers. The raw gradient is deliberately not added afterwards
+        (the swift implementation this was ported from does): it is not orthogonal to the update.
         """
         momentum = float(group['momentum'])
         if 'momentum_buffer' not in state:

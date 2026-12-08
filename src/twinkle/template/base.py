@@ -701,7 +701,7 @@ class Template:
         # :mod:`twinkle.data_format.message`); pass them through verbatim.
         tools = list(trajectory.get("tools") or [])
 
-        # Processor knobs go through ``processor_kwargs``: older transformers REPLACES the processor's
+        # Processor knobs go through ``processor_kwargs``: transformers < 5.23 REPLACES the processor's
         # kwargs with top-level non-template kwargs. tokenize/return_dict/return_tensors stay top level.
         processor_kwargs = {**(trajectory.get('mm_processor_kwargs') or {}),
                             **(kwargs.pop('processor_kwargs', None) or {})}

@@ -8,10 +8,12 @@ import contextlib
 import functools
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from ray.exceptions import GetTimeoutError
 from typing import Any
 
-from twinkle_server.exceptions import BackendBusyError
+from ray.exceptions import GetTimeoutError, RayTaskError
+from torch.distributed import DistBackendError
+
+from twinkle_server.exceptions import BackendBusyError, DistributedTrainingError
 from .types import checkpoint_execution
 
 # Backend execution has the same deadline semantics for asyncio and Ray waits.
@@ -25,11 +27,13 @@ class BackendGate:
     asyncio.Lock/Event bind to the running loop lazily, so this is safe outside a loop.
     """
 
-    def __init__(self, *, enable_admission_gate: bool = False) -> None:
+    def __init__(self, *, enable_admission_gate: bool = False,
+                 on_distributed_failure: Callable[[], None] | None = None) -> None:
         self._executor = ThreadPoolExecutor(thread_name_prefix='twinkle-backend')
         self._probe_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='twinkle-backend-probe')
         self._admission: asyncio.Lock | None = asyncio.Lock() if enable_admission_gate else None
         self._poisoned = asyncio.Event()
+        self._on_distributed_failure = on_distributed_failure
 
     async def _acquire(self, gate: asyncio.Lock) -> None:
         if self._poisoned.is_set():
@@ -87,21 +91,28 @@ class BackendGate:
                 gate.release()
             raise
 
-        def unsafe_failure(completed):
-            error = None if completed.cancelled() else completed.exception()
-            return error is not None and (fence_on_error or isinstance(error, GetTimeoutError))
-
         if gate is not None:
 
             def release_gate(completed) -> None:
+                error = None if completed.cancelled() else completed.exception()
+                cause = error.cause if isinstance(error, RayTaskError) else error
+                distributed_failure = isinstance(cause, (DistBackendError, DistributedTrainingError))
 
                 def release() -> None:
-                    if checkpoint is not None and (checkpoint.backend_unsafe or unsafe_failure(completed)):
-                        # A failed apply can leave ranks on different weights. Fence before waking peers.
+                    if checkpoint is not None and (
+                        distributed_failure or checkpoint.backend_unsafe
+                        or (error is not None and (fence_on_error or isinstance(error, GetTimeoutError)))
+                    ):
+                        # A failed apply can leave ranks on different weights.
                         checkpoint.backend_unsafe = True
+                    if distributed_failure or (checkpoint is not None and checkpoint.backend_unsafe):
                         self._poisoned.set()
                     else:
                         self._poisoned.clear()
+                    # Fence before waking another caller. The owner can then retire the
+                    # replica even if all Ray actors still answer liveness probes.
+                    if distributed_failure and self._on_distributed_failure is not None:
+                        self._on_distributed_failure()
                     if gate.locked():
                         gate.release()
 

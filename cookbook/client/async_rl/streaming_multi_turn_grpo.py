@@ -103,8 +103,8 @@ def setup_training(resources, env):
 
 
 def train_batch(model, checkpoints, advantage, rows):
-    scores = [{'rewards': {'orm': {'blackjack': row['rewards']['env']}}} for row in rows]
-    rows, summary = advantage(rows, scores=scores)
+    # The rollout already recorded the game reward on each trajectory.
+    rows, summary = advantage(rows)
     if summary['zero_advantage_rows'] == 1.0:
         logger.info('All advantages are zero; skipping the update.')
         return False

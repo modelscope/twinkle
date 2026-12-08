@@ -93,7 +93,7 @@ class BaseOptimizerGroup:
             raise ValueError(f'loss_weight must be finite and non-negative, got {loss_weight}')
         if self.pending_failed:
             raise RuntimeError(
-                'The deferred backward transaction was interrupted; its gradients cannot be reused safely. '
+                'The backward transaction was interrupted; its gradients cannot be reused safely. '
                 'Reinitialize the model/optimizer state before continuing.')
         completing_pending = self.pending_backward
         if not finalize_gradients:
@@ -111,15 +111,18 @@ class BaseOptimizerGroup:
             self.pending_failed = False
             return float(local_loss)
         total_loss = self.pending_loss + float(local_loss) if self.pending_backward else float(local_loss)
+        self.reset_backward_transaction()
+        return total_loss
+
+    def reset_backward_transaction(self) -> None:
         self.pending_backward = False
         self.pending_failed = False
         self.pending_loss = 0.0
-        return total_loss
 
     def require_finalized(self, operation: str) -> None:
         if self.pending_failed:
             raise RuntimeError(
-                f'Cannot {operation}: the deferred backward transaction was interrupted and its gradients '
+                f'Cannot {operation}: the backward transaction was interrupted and its gradients '
                 'cannot be reused safely. Reinitialize the model/optimizer state before continuing.')
         if self.pending_backward:
             raise RuntimeError(

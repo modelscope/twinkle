@@ -418,7 +418,7 @@ class VLLMEngine(BaseSamplerEngine):
         return spec_decode_metrics(reset=reset)
 
     async def get_tokenizer(self):
-        """Get the tokenizer; vLLM returns a sync object or a coroutine depending on version."""
+        """Get the tokenizer; vLLM >= 0.19 returns a sync object; older versions return a coroutine."""
         if self._tokenizer is None:
             tok = self.engine.get_tokenizer()
             if inspect.isawaitable(tok):
@@ -943,7 +943,7 @@ class VLLMEngine(BaseSamplerEngine):
 
         if self.engine is not None:
             try:
-                # AsyncLLM.shutdown() is sync on newer vLLM and was a coroutine on older versions:
+                # AsyncLLM.shutdown() is sync on vLLM >= 0.23 and was a coroutine on older versions:
                 # only await an awaitable result.
                 if hasattr(self.engine, 'shutdown'):
                     result = self.engine.shutdown()

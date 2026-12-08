@@ -176,6 +176,11 @@ def convert_checkpoint_keys_to_runtime(model, state_dict: dict) -> dict:
     """
     if hasattr(model, 'get_base_model'):
         model = model.get_base_model()
+    # The conversion path reads model.config below; only an HF model carries one. transformers
+    # returns generic renamings (LayerNorm.gamma->weight, ...) for ANY module, so `not conversions`
+    # cannot gate this -- a non-HF module (e.g. a bare nn.Linear) must return unchanged, not crash.
+    if getattr(model, 'config', None) is None:
+        return state_dict
     try:
         from transformers.core_model_loading import (
             WeightConverter,

@@ -273,7 +273,7 @@ def _make_process_weights_after_loading_wrapper(original_fn,
 
 
 def _process_weights_after_loading_for_vllm14(self, layer) -> None:
-    """Linear post-load for older vLLM: same transformation as upstream, but without creating new
+    """Linear post-load for vLLM 0.18-0.19: same transformation as upstream, but without creating new
     ``Parameter`` objects that would drop the ``weight_loader`` attribute the refit needs."""
     from torch.nn import Parameter
     from vllm.model_executor.layers.quantization.utils.fp8_utils import (

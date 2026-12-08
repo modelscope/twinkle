@@ -7,7 +7,7 @@ trust_remote_code: true
 
 # HTTP listener settings
 http_options:
-  host: 0.0.0.0        # Listen on all network interfaces
+  host: 127.0.0.1      # Local example. Configure authentication before binding a network interface.
   port: 8000            # Port number for the server
 
 # Telemetry: push traces/metrics/logs to LGTM's OTel Collector via OTLP

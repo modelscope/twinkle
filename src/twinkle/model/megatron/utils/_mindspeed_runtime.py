@@ -93,7 +93,7 @@ def _compute_optimization_level(config: Any) -> int:
 def _force_megatron_cp_te_patch(runtime_args: argparse.Namespace) -> None:
     """Twinkle-side override for MindSpeed TE CP class selection on NPU.
 
-    MindSpeed's TE CP factory only accepts `kvallgather_cp_algo`; Twinkle wants the default
+    MindSpeed 0.15.3's TE CP factory only accepts `kvallgather_cp_algo`; Twinkle wants the default
     `megatron_cp_algo` ring path, so override the TE class back to `MindSpeedCPDotProductAttention`
     from the Twinkle runtime layer instead of changing MindSpeed sources.
     """

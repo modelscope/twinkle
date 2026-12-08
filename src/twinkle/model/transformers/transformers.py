@@ -590,11 +590,11 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         the generic ``resize_token_embeddings`` would also widen the tied output head (a reward
         model's ``v_head``), corrupting it. Resize the input embedding alone.
 
-        Runs worker-side on every construction path, gated on the genuine mismatch; a weightless
-        meta build is left to its shard load.
+        Meta builds resize too: only the loading rank holds real weights, so skipping meta would
+        leave the ranks with different vocab widths for the rank0-sourced shard broadcast.
         """
         emb = self.model.get_input_embeddings()
-        if emb is None or emb.weight.device.type == 'meta':
+        if emb is None:
             return
         processor = self._default_tokenizer
         if processor is None:
@@ -607,11 +607,12 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             return
         from torch import nn
         new_emb = nn.Embedding(new_vocab, emb.weight.shape[1], dtype=emb.weight.dtype, device=emb.weight.device)
-        with torch.no_grad():
-            new_emb.weight[:old_vocab] = emb.weight
-            # New rows take the mean of the existing embeddings (matching resize_token_embeddings);
-            # a fresh N(0,1) row on tokens present in every input overflows the forward to NaN.
-            new_emb.weight[old_vocab:] = emb.weight.mean(dim=0, keepdim=True)
+        if emb.weight.device.type != 'meta':
+            with torch.no_grad():
+                new_emb.weight[:old_vocab] = emb.weight
+                # New rows take the mean of the existing embeddings (matching resize_token_embeddings);
+                # a fresh N(0,1) row on tokens present in every input overflows the forward to NaN.
+                new_emb.weight[old_vocab:] = emb.weight.mean(dim=0, keepdim=True)
         self.model.set_input_embeddings(new_emb)
         logger.info_once(
             '[TransformersModel] widened input embedding %d -> %d to cover the tokenizer vocab '
@@ -988,6 +989,8 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         when sampling replay is enabled. ``output_fields`` is the caller's explicit channel
         request: it widens the derivation gates beyond the loss's own require_* flags.
         """
+        # HF ModelOutput can expose read-only properties that its item assignment sets as attributes.
+        outputs = dict(outputs)
         loss_require_logits = getattr(loss_instance, 'require_logits', False) or 'logits' in output_fields
         loss_require_entropy = getattr(loss_instance, 'require_entropy', False) or 'entropies' in output_fields
         loss_require_logps = (
@@ -1033,6 +1036,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         outputs['audio_hidden_states'] = None
         if not (return_logits or loss_require_logits):
             outputs['logits'] = None
+        return outputs
 
     def _finalize_forward_outputs(self, inputs, outputs, *, processor, task, optimizer_config, is_training,
                                   forward_kwargs, loss_instance, return_logits, recorded_routing,
@@ -1305,7 +1309,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         self._restore_loss_inputs(inputs, labels, loss_scale, channel, completion_mask)
         if sequence_layout is not None:
             inputs['_sequence_layout'] = sequence_layout
-        self._postprocess_forward_outputs(
+        outputs = self._postprocess_forward_outputs(
             outputs,
             labels=labels,
             task=task,
@@ -1527,7 +1531,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             self._restore_loss_inputs(inputs, labels, loss_scale, channel, completion_mask)
             if sequence_layout is not None:
                 inputs['_sequence_layout'] = sequence_layout
-            self._postprocess_forward_outputs(
+            outputs = self._postprocess_forward_outputs(
                 outputs,
                 labels=labels,
                 task=task,

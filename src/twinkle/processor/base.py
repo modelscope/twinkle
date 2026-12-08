@@ -153,7 +153,8 @@ class InputProcessor:
         **kwargs,
     ):
         self.device_mesh = device_mesh
-        #: Kernel alignment every sequence's token count must reach (megatron fp8/fp4 GEMMs);
+        #: Kernel alignment every sequence's token count must reach (megatron fp8/fp4 GEMMs: 16
+        #: delayed/tensorwise, 32 mxfp8, 128 blockwise);
         #: ``pad_cp`` combines it with CP / SP. None or 1 disables it.
         self.seq_align_to = int(seq_align_to) if seq_align_to and seq_align_to > 1 else None
         # right is always used in training, and is fit for megatron

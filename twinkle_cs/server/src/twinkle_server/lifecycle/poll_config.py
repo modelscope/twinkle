@@ -17,6 +17,8 @@ _DEFAULT_LONG_POLL_TIMEOUT = 30.0
 
 # Fixed poll interval for BOTH retrieve endpoints (env ``TWINKLE_POLL_INTERVAL``);
 # neither endpoint may read ``os.environ`` on its own.
+# 0.05s rather than 0.5s: clip_grad_and_step takes 69-81ms, just past the 50ms inline window, so a
+# 0.5s tick cost ~0.72s of pure notification delay per step. Fixed beats backoff (~22% slower per step).
 _DEFAULT_POLL_INTERVAL = 0.05
 
 # Last window value warned about, keyed on value so a changed misconfiguration warns

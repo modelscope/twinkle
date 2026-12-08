@@ -1,4 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
+# Exact port of ``compute_sdar_loss`` in the reference (SDAR/verl/trainer/ppo/sdar_utils.py).
 """SDAR confidence-gated teacher distillation: an auxiliary term callers ADD to the policy loss (``loss = policy_loss + sdar_loss_coef * L_SDAR``), not a registered Loss.
 """
 from typing import Dict, Tuple

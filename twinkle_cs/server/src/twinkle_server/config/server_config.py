@@ -8,6 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from twinkle_server.exceptions import ConfigParseError
 from .application_spec import ApplicationSpec, HttpOptions
+from .env_propagation import CHECKPOINT_SCRATCH_SAVE_RESERVE_DEFAULT_GB
 from .persistence import PersistenceConfig
 from .resource_options import ResourceOptions
 from .task_queue import TaskQueueConfig
@@ -29,6 +30,9 @@ class ServerConfig(BaseModel):
     persistence: PersistenceConfig = Field(default_factory=PersistenceConfig)
     checkpoint_storage_limit_gb: int | None = Field(
         default=None, gt=0, strict=True, description='Persistent checkpoint quota per token in decimal GB.')
+    checkpoint_scratch_save_reserve_gb: int = Field(
+        default=CHECKPOINT_SCRATCH_SAVE_RESERVE_DEFAULT_GB, gt=0, strict=True,
+        description='Estimated local disk space reserved per in-progress training checkpoint write, in decimal GB.')
     task_queue: TaskQueueConfig = Field(default_factory=TaskQueueConfig)
     resources: ResourceOptions = Field(default_factory=ResourceOptions)
     applications: list[ApplicationSpec] = Field(default_factory=list)

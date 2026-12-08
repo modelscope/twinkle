@@ -82,15 +82,15 @@ def train():
                 logger.info(f'Reached max_steps={max_steps}, stopping training.')
                 break
 
-        if global_step >= max_steps:
-            break
-
-        twinkle_path = model.save(
+        checkpoint = model.save(
             name=f'twinkle-gemma4-epoch-{epoch}',
             save_optimizer=True,
             consumed_train_samples=dataloader.get_state()['consumed_train_samples'],
         )
-        logger.info(f'Saved checkpoint: {twinkle_path}')
+        logger.info(f'Saved checkpoint: {checkpoint.twinkle_path}')
+
+        if global_step >= max_steps:
+            break
 
 
 if __name__ == '__main__':

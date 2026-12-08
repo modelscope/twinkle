@@ -18,7 +18,7 @@ class MyProcessor(Preprocessor):
         return Trajectory(messages=[...])         # 一条样本一个 Trajectory
 ```
 
-`map_col_to_row` / `map_row_to_col` 是基类提供的静态转换方法。输出条数可以与输入不同：不写入结果列的行即被过滤，一条输入也可以展开成多条。内置处理器（`SelfCognitionProcessor`、`GSM8KProcessor` 等）都是这个形态，见[内置预处理器](内置预处理器.md)。
+`map_col_to_row` / `map_row_to_col` 是基类提供的静态转换方法。输出条数可以与输入不同：不写入结果列的行即被过滤，一条输入也可以展开成多条。内置处理器（`SelfCognitionProcessor`、`GSM8KProcessor` 等）都是这个形态，见[内置预处理器](Built-in-Preprocessors.md)。
 
 ```python
 dataset.map('SelfCognitionProcessor', model_name='some-model', model_author='some-author')

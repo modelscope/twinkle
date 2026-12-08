@@ -10,7 +10,7 @@ from twinkle.protocol.types import model as native
 from twinkle.protocol.types.training import CreateModelRequest
 from twinkle.protocol.types.training import LoraConfig as RunLoraConfig
 from twinkle_server.checkpoint import TrainingRunManager
-from twinkle_server.exceptions import ResourceNotFoundError
+from twinkle_server.exceptions import BackendBusyError, ResourceNotFoundError
 from twinkle_server.lifecycle.submit import backend_kwargs
 from twinkle_server.middleware.auth import get_session_id_from_request, get_token_from_request
 from twinkle_server.state.models import FutureFailureRecord
@@ -44,6 +44,10 @@ class TrainingRuntime:
 
     def assert_resource_exists(self, training_id: str) -> None:
         self.get_training_state(training_id)
+
+    def mark_unhealthy(self) -> None:
+        """Flag this training runtime unhealthy until the controller replaces it."""
+        self._model_unhealthy = True
 
     async def wait_for_training_workers(self):
         actors = getattr(self.model, "_actors", None) or []
@@ -116,6 +120,8 @@ class TrainingRuntime:
             await self._training_controller.mark_dirty.remote(context.instance_id, context.epoch)
 
     async def _run_lifecycle_operation(self, factory, task_type):
+        if self._model_unhealthy:
+            raise BackendBusyError("Training runtime is unavailable")
         ref = await self.schedule_task(factory, task_type=task_type)
         deadline = asyncio.get_running_loop().time() + self.task_queue_config.absolute_future_ttl(1)
         while True:
@@ -203,14 +209,17 @@ class TrainingRuntime:
     async def runtime_identity(self):
         import ray
 
-        actors = getattr(self.model, "_actors", None) or []
-        states = await asyncio.to_thread(
-            lambda: [ray._private.state.actors(actor._actor_id.hex()).get("State") for actor in actors]
-        )
+        unhealthy = self._model_unhealthy
+        if not unhealthy:
+            actors = getattr(self.model, "_actors", None) or []
+            unhealthy = await asyncio.to_thread(
+                lambda: any(ray._private.state.actors(actor._actor_id.hex()).get("State") != "ALIVE"
+                            for actor in actors)
+            )
         return {
             "pid": os.getpid(),
             "instance_id": self.training_context.instance_id,
-            "unhealthy": self._model_unhealthy or any(state != "ALIVE" for state in states),
+            "unhealthy": unhealthy or self._model_unhealthy,
         }
 
     async def verify_operation(self, request_id):

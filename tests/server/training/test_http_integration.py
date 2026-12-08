@@ -33,7 +33,7 @@ def test_installed_native_and_tinker_sdks_use_managed_http_routes(tmp_path):
     assert evidence['passed'] and evidence['native_recreation'] and evidence['tinker_shared']
     assert len(set(evidence['native_stable_routing'].values())) == 2
     assert len(set(evidence['tinker_stable_routing'].values())) == 2
-    assert evidence['native_lora']
+    assert evidence['native_lora'] and evidence['native_close']
     assert evidence['runtime_lifecycle_rejected']
     assert evidence['tinker_full']
     assert evidence['restart'] and evidence['state_loss'] and evidence['cycles'] == 3

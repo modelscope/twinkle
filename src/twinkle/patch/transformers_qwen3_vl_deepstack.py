@@ -44,8 +44,8 @@ class Qwen3VLDeepstackSPPatch(Patch):
                 if hidden_states.ndim == 3 and visual_pos_masks.ndim == 3:
                     # Squeeze the trailing mask dim for qwen3-omni on transformers<5.0.
                     visual_pos_masks = visual_pos_masks[..., 0]
-                # Clone the whole tensor: the scatter below writes in place, and hidden_states may
-                # be an autograd view under checkpointing/SP; mutating a view corrupts gradients.
+                # Clone the whole tensor, not just the masked slice (huggingface/transformers#41535):
+                # the scatter writes in place and hidden_states may be an autograd view under checkpointing/SP.
                 hidden_states = hidden_states.clone()
                 local_this = hidden_states[visual_pos_masks, :] + visual_embeds
                 hidden_states[visual_pos_masks, :] = local_this

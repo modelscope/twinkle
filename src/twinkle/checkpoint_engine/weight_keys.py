@@ -48,7 +48,7 @@ def add_base_layer_suffix(name: str, model_keys: Optional[List[str]]) -> str:
 def print_weight_example(names) -> None:
     """Log the first few synced names as a wiring sanity check."""
     for name in names[:3]:
-        logger.info(f'Sync weight: {name}')
+        logger.debug(f'Sync weight: {name}')
 
 
 def record_weight_fingerprint(via: str, side: str, seq: int, name: str, tensor, *, tag: str = '') -> None:

@@ -174,7 +174,7 @@ class TrainingControllerActor:
             if base_model is None or instance.base_model == base_model
         ]
         return {
-            "ready": self.core._ready and self.core.residents_ready,
+            "ready": self.core._ready and self.core.residents_ready(base_model),
             "epoch": self.core.epoch,
             "instances": instances,
         }
