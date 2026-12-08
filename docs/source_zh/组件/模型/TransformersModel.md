@@ -23,6 +23,7 @@ class TransformersModel:
                  vit_gradient_checkpointing: Optional[bool] = None,
                  vit_gradient_checkpointing_kwargs: Optional[Dict[str, Any]] = None,
                  model_arch: Optional[Dict[str, Any]] = None,
+                 language_model_only: bool = False,
                  neftune_noise_alpha: Optional[float] = None,
                  acc_strategy: str = 'token',
                  new_special_tokens: Optional[List[str]] = None,
@@ -46,6 +47,10 @@ class TransformersModel:
 - model_loader: 自定义加载器（`ModelLoaderProtocol`：`build_config` / `build_processor` / `build_model` 及 `process_*` 钩子），接管模型构造；不传时用 `AutoConfig` 加载 config，并会以 `trust_remote_code=True` 执行 checkpoint 自带的代码，只在信任的 checkpoint 上这样做
 - gradient_checkpointing: 默认开启梯度检查点；`gradient_checkpointing_kwargs` 透传给 `model.gradient_checkpointing_enable`。`vit_gradient_checkpointing(_kwargs)` 单独控制视觉塔
 - model_arch: 模型结构角色 `{'language_model', 'vision_tower', 'aligner'}` 对应的模块名列表，供参数分组与按角色冻结使用
+- language_model_only: 在原生多模态 checkpoint（如 Qwen3.5）上做纯文本训练时开启。加载后冻结 `model_arch` 指定的 `vision_tower` / `aligner` 模块，但保留它们：全参训练与完整 checkpoint 仍然有效，默认多模态模板也可继续使用。纯文本 batch 在视觉路径没有可训练参数时跳过假图前向；带图像输入时仍会运行冻结的视觉塔，若视觉 adapter 让参数重新可训练，则保留假图前向。
+  - `model_arch` 必须给出视觉塔前缀；模型带视觉模块但未声明前缀时，构造直接报错，而不是静默保留可训练状态；
+  - 视觉塔保留，因此序列并行走原有路径，不再需要特殊的纯文本 SP 分支；
+  - 冻结视觉塔不会启用 `vit_gradient_checkpointing`，否则只会触发 “does not expose input embeddings” 告警。
 - neftune_noise_alpha: NEFTune 噪声系数，`None` 不启用
 - acc_strategy: 默认 `Accuracy` 指标的统计方式
 - new_special_tokens: 新增的特殊 token，构造时扩展词表与 embedding

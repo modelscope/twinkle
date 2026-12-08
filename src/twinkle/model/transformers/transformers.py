@@ -345,6 +345,14 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         ddp_config: The DDP config to use.
         fsdp_config: The fsdp config to use.
         grad_scaler_config: The gradient scaler config to use.
+        language_model_only: Opt-in for text-only training on a natively multimodal checkpoint: the
+            vision tower/aligner modules named by ``model_arch`` are frozen after loading, but kept in
+            the model. Full-parameter training and full checkpoints stay valid, and the default
+            multimodal template keeps working. Text-only forwards skip the fake-image tower pass when
+            the visual path has no trainable parameters; image inputs still run the frozen tower, and a
+            vision adapter that re-enables trainable parameters keeps the dummy pass. ``model_arch``
+            must name the tower prefixes; a model that carries a tower under an empty declaration
+            raises instead of silently training it.
         kwargs: Any kwargs used in `from_pretrained` or `__init__`.
 
     If model_id is passed in, `from_pretrained` will be used, else `__init__` will be used.
@@ -377,6 +385,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             vit_gradient_checkpointing: Optional[bool] = None,
             vit_gradient_checkpointing_kwargs: Optional[Dict[str, Any]] = None,
             model_arch: Optional[Dict[str, Any]] = None,
+            language_model_only: bool = False,
             neftune_noise_alpha: Optional[float] = None,
             acc_strategy: str = 'token',
             new_special_tokens: Optional[List[str]] = None,
@@ -403,6 +412,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         for _role in ('language_model', 'vision_tower', 'aligner'):
             _value = self.model_arch.get(_role)
             self.model_arch[_role] = [_value] if isinstance(_value, str) else list(_value or [])
+        self.language_model_only = bool(language_model_only)
         self._memory_efficient_init = memory_efficient_init
         self._router_replay_enabled = bool(kwargs.pop('enable_router_replay', False))
         self._router_replay_applied = False
@@ -459,6 +469,10 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             load_kwargs = {**kwargs, **self.strategy.init_kwargs()}
             with self.strategy.pretrained_load_context():
                 self.model = model_cls.from_pretrained(model_id, config=self.hf_config, **load_kwargs)
+        if self.language_model_only:
+            from .frozen_tower import mark_language_model_only
+            mark_language_model_only(self.model, self.model_arch)
+            self._apply_parameter_freezes(freeze_towers={'vision_tower': True, 'aligner': True})
         # from_pretrained/from_config may deepcopy the config before applying runtime overrides;
         # keep Twinkle's config reference aligned with the config the model actually uses.
         self.hf_config = self.model.config
@@ -468,24 +482,11 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         # reach into ``model.model`` only touches the proxy stub and silently no-ops.
         if gradient_checkpointing:
             self.model.gradient_checkpointing_enable(gradient_checkpointing_kwargs=gradient_checkpointing_kwargs)
+        self._vit_gradient_checkpointing_config = (vit_gradient_checkpointing, vit_gradient_checkpointing_kwargs)
         vision_tower_names = self.model_arch.get('vision_tower')
         if vit_gradient_checkpointing is not None and vision_tower_names:
-            from twinkle.utils import deep_getattr
-            for tower_name in vision_tower_names:
-                tower = deep_getattr(self.model, tower_name)
-                if tower is None:
-                    continue
-                try:
-                    if vit_gradient_checkpointing:
-                        if vit_gradient_checkpointing_kwargs:
-                            tower.gradient_checkpointing_enable(
-                                gradient_checkpointing_kwargs=vit_gradient_checkpointing_kwargs)
-                        else:
-                            tower.gradient_checkpointing_enable()
-                    else:
-                        tower.gradient_checkpointing_disable()
-                except (NotImplementedError, AttributeError, ValueError) as exc:
-                    logger.warning(f'vision-tower gradient checkpointing skipped for {tower_name}: {exc}')
+            self._configure_vit_gradient_checkpointing(vit_gradient_checkpointing, vit_gradient_checkpointing_kwargs,
+                                                       vision_tower_names)
 
         if neftune_noise_alpha:
             self._activate_neftune(neftune_noise_alpha)
@@ -645,6 +646,43 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                 std = param.std()
                 if not torch.isfinite(mean_abs) or not torch.isfinite(std) or mean_abs > 1e7 or std > 1e7:
                     initialize(param)
+
+    def _refresh_vit_gradient_checkpointing(self):
+        """Re-evaluate ViT checkpointing after adapters may have changed tower trainability."""
+        enabled, gradient_checkpointing_kwargs = getattr(self, '_vit_gradient_checkpointing_config', (None, None))
+        tower_names = self.model_arch.get('vision_tower') or []
+        if enabled is not None and tower_names:
+            self._configure_vit_gradient_checkpointing(enabled, gradient_checkpointing_kwargs, tower_names)
+
+    def _configure_vit_gradient_checkpointing(self, enabled, gradient_checkpointing_kwargs, tower_names):
+        """Enable/disable ViT checkpointing, skipping a frozen tower.
+
+        HF's ``gradient_checkpointing_enable`` warns that a vision tower exposes no input
+        embeddings. A frozen tower needs no checkpointing and would only emit that warning,
+        so leave it disabled.
+        """
+        from twinkle.utils import deep_getattr
+
+        for tower_name in tower_names:
+            tower = deep_getattr(self.model, tower_name)
+            if tower is None:
+                continue
+            try:
+                if enabled:
+                    if isinstance(tower, torch.nn.Module) and not any(parameter.requires_grad
+                                                                      for parameter in tower.parameters()):
+                        tower.gradient_checkpointing_disable()
+                        logger.info_once(
+                            f'vision-tower gradient checkpointing skipped for {tower_name}: the tower is frozen')
+                        continue
+                    if gradient_checkpointing_kwargs:
+                        tower.gradient_checkpointing_enable(gradient_checkpointing_kwargs=gradient_checkpointing_kwargs)
+                    else:
+                        tower.gradient_checkpointing_enable()
+                else:
+                    tower.gradient_checkpointing_disable()
+            except (NotImplementedError, AttributeError, ValueError) as exc:
+                logger.warning(f'vision-tower gradient checkpointing skipped for {tower_name}: {exc}')
 
     def _should_init_empty_pretrained_model_on_this_rank(self) -> bool:
         use_rank0_broadcast = getattr(self.strategy, 'use_rank0_pretrained_broadcast', lambda: False)
@@ -3275,6 +3313,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         _gas_default = kwargs.get('gradient_accumulation_steps', 1)
         self.optimizer_group[adapter_name].gradient_accumulation_steps = _gas_default
         self._patch_frozen_towers(self.model)
+        self._refresh_vit_gradient_checkpointing()
         # Per-adapter readout head: decision families ship the loader's (module, class) NAME (a built
         # module cannot cross Ray); the FIRST head also lands on the single task_head/scoring_head names.
         task_head_loader = kwargs.pop('task_head_loader', None)

@@ -5,7 +5,7 @@ from copy import copy, deepcopy
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple, TypeVar
 
-from twinkle.data_format import Message, Trajectory
+from twinkle.data_format import LANGUAGE_MODEL_ONLY_FLAG, Message, Trajectory
 from twinkle.utils import get_logger, to_device
 
 if TYPE_CHECKING:
@@ -202,6 +202,13 @@ def get_inputs_embeds_hf(inputs_embeds, inputs, visual, processor, config):
     video_grid_thw = inputs.get('video_grid_thw')
     dtype = visual.dtype
     if pixel_values is None and pixel_values_videos is None:
+        # A text-only batch still has to enter the vision tower while anything in it trains
+        # (FSDP needs one entry per rank, and a vision adapter needs its gradient). A tower
+        # frozen by language_model_only has nothing to train, so the fake-image pass is pure
+        # overhead; skip it and keep the text embeddings unchanged.
+        if getattr(visual, LANGUAGE_MODEL_ONLY_FLAG, False) and not any(parameter.requires_grad
+                                                                        for parameter in visual.parameters()):
+            return inputs_embeds
         from PIL import Image
         images = [Image.new('RGB', (32, 32), (0, 0, 0))]
         media_inputs = processor.image_processor(images=images, return_tensors='pt')
