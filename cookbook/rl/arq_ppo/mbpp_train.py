@@ -187,7 +187,7 @@ def main() -> None:
             rollout_template.tokenizer,
             positive_token="<|vision_start|>",
             negative_token="<|vision_end|>",
-            value_temperature=1.0,
+            value_temperature=REWARD_MAX,
             reward_max=REWARD_MAX,
             lora_targets=LORA_TARGETS,
             lora_kwargs={"r": 8, "lora_alpha": 16, "lora_dropout": 0.05},

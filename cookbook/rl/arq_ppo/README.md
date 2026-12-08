@@ -81,7 +81,8 @@ ARQ 与 PPO 的 step 时间接近，但 ARQ 只需单卡，PPO 需要 policy、c
 
 该初步表保留最早 `reward_max=1` 的历史配置。后续校准发现过程奖励可为负，
 因此新实验按完整轨迹契约设置 `reward_max=MAX_TURNS+1`，覆盖每 turn 的正负
-过程增量和终局奖励；新旧配置不混算。
+过程增量和终局奖励，并让 `value_temperature` 使用相同尺度，避免放大初始
+readout 和回归梯度；新旧配置不混算。
 
 长训练可同时启用固定 64 条 test eval 和 20 个 validation 状态、每状态
 3 条 continuation 的 Q/V 校准：
