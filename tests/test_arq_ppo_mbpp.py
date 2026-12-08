@@ -92,6 +92,14 @@ def test_process_and_terminal_rewards_fit_the_value_range():
     result = mbpp_benchmark.finalize_rollout_rewards([row])[0]
     assert sum(result["arq_turn_rewards"]) == 2.0
     assert mbpp_benchmark.REWARD_MAX >= sum(result["arq_turn_rewards"])
+    worst_negative = {
+        "episode_id": "negative",
+        "arq_turn_rewards": [-1.0] * mbpp_benchmark.MAX_TURNS,
+        "arq_turn_dones": [False] * mbpp_benchmark.MAX_TURNS,
+        "episode_end": {"reward": 0.0, "pass_rate": 0.0, "submitted": False},
+    }
+    negative_result = mbpp_benchmark.finalize_rollout_rewards([worst_negative])[0]
+    assert abs(sum(negative_result["arq_turn_rewards"])) <= mbpp_benchmark.REWARD_MAX
 
 
 def test_mbpp_missing_score_is_rejected():

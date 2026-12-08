@@ -25,9 +25,10 @@ from cookbook.rl.envs._openenv import SYSTEM_PROMPT, TOOL_SCHEMA, _last_line, _o
 logger = get_logger()
 
 ENV_NAME = "mbpp"
-# One visible-test process delta and one terminal score can both reach 1.0.
-REWARD_MAX = 2.0
 MAX_TURNS = int(os.environ.get("ARQ_MAX_TURNS", "6"))
+# Every turn may carry a +/-1 visible-test delta and the terminal score is in
+# [0, 1]. Bound the complete episode return, not just its positive maximum.
+REWARD_MAX = float(MAX_TURNS + 1)
 OFFICIAL_SPLITS = {
     "prompt": range(1, 11),
     "test": range(11, 511),
