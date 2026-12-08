@@ -53,6 +53,19 @@ def test_turn_targets_hand_calculated():
     assert targets.td_errors == pytest.approx([0.7, -0.2])
 
 
+def test_q_target_can_bootstrap_from_next_state_value():
+    targets = compute_arq_turn_targets(
+        rewards=[1.0, 0.0],
+        dones=[False, True],
+        old_v_values=[0.5, 0.2],
+        old_q_values=[0.7, 0.4],
+        gamma=1.0,
+        gae_lambda=0.5,
+        q_bootstrap="v",
+    )
+    assert targets.q_targets == pytest.approx([1.2, 0.0])
+
+
 def test_done_stops_bootstrap_and_trace():
     targets = compute_arq_turn_targets(
         rewards=[1.0, 2.0],
@@ -107,6 +120,41 @@ def test_advantage_writes_turn_targets_and_broadcasts_tokens():
     assert row["arq_q_targets"] == pytest.approx([0.5, 1.0])
     assert summary["num_turns"] == 2
     validate_trajectory(row)
+
+
+def test_q_minus_v_actually_changes_policy_advantage():
+    input_ids = [10, 11, 2, 3, 12, 13, 4, 14]
+    trajectory = _trajectory(input_ids, [2, 3, 6], arq_turn_rewards=[0.0, 0.0], arq_turn_dones=[False, False])
+    value_out = {
+        "arq_v_values": [torch.tensor([0.2, 0.3])],
+        "arq_q_values": [torch.tensor([0.4, 0.5])],
+        "field_frames": {"arq_v_values": "turn", "arq_q_values": "turn"},
+    }
+    advantage = ARQPPOAdvantage(normalize=False, policy_advantage="q_minus_v", reward_max=10.0)
+    rows, summary = advantage._estimate(
+        [trajectory],
+        [[0.0, 0.0, 0.0]],
+        [{"rewards": {"orm": {"task": 1.0}}}],
+        ref_out=None,
+        teacher_out=None,
+        old_out=None,
+        value_out=value_out,
+    )
+    assert rows[0]["arq_turn_advantages"] == pytest.approx([0.2, 0.2])
+    assert rows[0]["arq_q_targets"] == pytest.approx([0.3, 1.0])
+    assert summary["policy_advantage"] == "q_minus_v"
+
+    value_out["arq_q_values"] = [torch.tensor([0.6, 0.7])]
+    changed, _ = advantage._estimate(
+        [trajectory],
+        [[0.0, 0.0, 0.0]],
+        [{"rewards": {"orm": {"task": 1.0}}}],
+        ref_out=None,
+        teacher_out=None,
+        old_out=None,
+        value_out=value_out,
+    )
+    assert changed[0]["arq_turn_advantages"] == pytest.approx([0.4, 0.4])
 
 
 def test_env_close_is_not_double_counted_after_step_rewards():

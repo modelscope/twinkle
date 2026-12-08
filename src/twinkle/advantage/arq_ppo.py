@@ -33,10 +33,13 @@ def compute_arq_turn_targets(
     *,
     gamma: float,
     gae_lambda: float,
+    q_bootstrap: str = "q",
 ) -> ARQTurnTargets:
-    """Compute turn-level GAE, lambda-return V targets, and SARSA TD(0) Q targets."""
+    """Compute turn-level GAE, lambda-return V targets, and Q targets."""
     gamma = _check_unit("gamma", float(gamma))
     gae_lambda = _check_unit("gae_lambda", float(gae_lambda))
+    if q_bootstrap not in {"q", "v"}:
+        raise ValueError(f"ARQ q_bootstrap must be 'q' or 'v', got {q_bootstrap!r}")
     rows = [list(rewards), list(dones), list(old_v_values), list(old_q_values)]
     lengths = {len(row) for row in rows}
     if len(lengths) != 1 or not lengths or next(iter(lengths)) == 0:
@@ -69,7 +72,8 @@ def compute_arq_turn_targets(
         td_errors[position] = td_error
         v_targets[position] = values_t[position] + last_gae
         next_q = q_values_t[position + 1] if position + 1 < length else torch.zeros(())
-        q_targets[position] = rewards_t[position] + gamma * continuation * next_q
+        next_q_target = next_value if q_bootstrap == "v" else next_q
+        q_targets[position] = rewards_t[position] + gamma * continuation * next_q_target
 
     return ARQTurnTargets(
         advantages=advantages.tolist(),
@@ -108,10 +112,14 @@ class ARQPPOAdvantage(Advantage):
         reward_weights: Sequence[float] | None = None,
         env_reward_weight: float = 1.0,
         reward_max: float = 1.0,
+        policy_advantage: str = "v_gae",
     ):
         if reward_max <= 0:
             raise ValueError(f"ARQ reward_max must be positive, got {reward_max}")
+        if policy_advantage not in {"v_gae", "q_minus_v"}:
+            raise ValueError(f"ARQ policy_advantage must be 'v_gae' or 'q_minus_v', got {policy_advantage!r}")
         self.reward_max = float(reward_max)
+        self.policy_advantage = policy_advantage
         super().__init__(
             gamma=gamma,
             gae_lambda=gae_lambda,
@@ -258,10 +266,13 @@ class ARQPPOAdvantage(Advantage):
                 [item["old_q"] for item in ordered],
                 gamma=self.gamma,
                 gae_lambda=self.gae_lambda,
+                q_bootstrap="v" if self.policy_advantage == "q_minus_v" else "q",
             )
             for index, item in enumerate(ordered):
                 entry_index = item["_index"]
-                raw_advantages[entry_index] = result.advantages[index]
+                raw_advantages[entry_index] = (
+                    item["old_q"] - item["old_v"] if self.policy_advantage == "q_minus_v" else result.advantages[index]
+                )
                 raw_v = result.v_targets[index]
                 raw_q = result.q_targets[index]
                 clipped_targets += int(abs(raw_v) > self.reward_max) + int(abs(raw_q) > self.reward_max)
@@ -323,6 +334,8 @@ class ARQPPOAdvantage(Advantage):
             "estimator": type(self).__name__,
             "num_rows": len(trajs),
             "num_turns": len(entries),
+            "policy_advantage": self.policy_advantage,
+            "absmean_raw_advantage": _absmean([[raw_advantages[index] for index in range(len(entries))]]),
             "mean_advantage": _mean(row_turn_advantages),
             "absmean_advantage": _absmean(row_turn_advantages),
             "mean_reward": _mean(row_turn_rewards),

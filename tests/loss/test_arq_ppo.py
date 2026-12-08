@@ -77,6 +77,8 @@ def test_arq_loss_jointly_updates_policy_v_and_q():
     assert hidden.grad.abs().sum() > 0
     assert head.weight.grad is not None and torch.isfinite(head.weight.grad).all()
     assert head.weight.grad.abs().sum() > 0
+    assert set(result["channel_loss"]) == {"policy", "v", "q"}
+    assert all(stats.shape == (2,) for stats in result["channel_loss"].values())
 
 
 def test_arq_policy_only_mode_is_valid_and_differentiable():

@@ -293,7 +293,15 @@ class ARQPPOLoss(Loss):
             q_loss = torch.stack(losses).mean()
 
         total = policy_loss + self.vf_coef * value_loss + self.q_loss_coef * q_loss
-        return LossOutput(loss=total, num_tokens=0)
+        return LossOutput(
+            loss=total,
+            num_tokens=0,
+            channel_loss={
+                "policy": torch.stack((policy_loss.detach(), policy_loss.new_tensor(1.0))),
+                "v": torch.stack(((self.vf_coef * value_loss).detach(), policy_loss.new_tensor(1.0))),
+                "q": torch.stack(((self.q_loss_coef * q_loss).detach(), policy_loss.new_tensor(1.0))),
+            },
+        )
 
     @property
     def value_token_ids(self) -> tuple[int, int]:
