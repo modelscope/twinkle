@@ -59,6 +59,8 @@ def summarize_calibration(records: list[dict[str, Any]], *, reward_max: float) -
     state_returns = []
     hits = 0
     regrets = []
+    nontrivial_hits = 0
+    nontrivial_regrets = []
     max_v_spread = 0.0
     for branches in states.values():
         if len(branches) < 2:
@@ -71,6 +73,9 @@ def summarize_calibration(records: list[dict[str, Any]], *, reward_max: float) -
         best_return = max(returns)
         hits += int(returns[predicted] == best_return)
         regrets.append(best_return - returns[predicted])
+        if best_return > min(returns):
+            nontrivial_hits += int(returns[predicted] == best_return)
+            nontrivial_regrets.append(best_return - returns[predicted])
         max_v_spread = max(max_v_spread, max(v_values) - min(v_values))
 
     predicted_q = [float(row["q"]) for row in records]
@@ -88,6 +93,13 @@ def summarize_calibration(records: list[dict[str, Any]], *, reward_max: float) -
         "v_bias": sum(v - actual for v, actual in zip(state_v, state_returns, strict=True)) / state_count,
         "best_continuation_hit_rate": hits / state_count,
         "mean_best_return_regret": sum(regrets) / state_count,
+        "nontrivial_states": len(nontrivial_regrets),
+        "nontrivial_best_continuation_hit_rate": (
+            nontrivial_hits / len(nontrivial_regrets) if nontrivial_regrets else None
+        ),
+        "nontrivial_mean_best_return_regret": (
+            sum(nontrivial_regrets) / len(nontrivial_regrets) if nontrivial_regrets else None
+        ),
         "max_within_state_v_spread": max_v_spread,
         "out_of_range_returns": sum(abs(value) > reward_max for value in realized_returns),
     }
@@ -104,10 +116,9 @@ def collect_calibration(
 ) -> dict[str, Any]:
     prompts = make_calibration_prompts(states, branches=branches, seed=seed)
     rows = finalize_rollout_rewards(rollout(prompts))
-    scores = [
-        {"rewards": {"orm": {"episode_reward": float((row.get("rewards") or {}).get("env", 0.0))}}} for row in rows
-    ]
-    prepared, advantage_summary = arq.prepare_batch(policy, rows, scores=scores)
+    # The rows already carry the terminal score on their last turn. Passing it
+    # again as ORM would fold the same outcome into that turn twice.
+    prepared, advantage_summary = arq.prepare_batch(policy, rows)
     gamma = float(arq.config.gamma)
     records = []
     for row in prepared:
