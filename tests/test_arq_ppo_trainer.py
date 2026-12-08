@@ -1,4 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -85,7 +87,13 @@ def test_from_tokenizer_builds_one_source_of_truth():
     assert trainer.config.reward_max == 2.0
     assert trainer.config.loss_kwargs()["reward_max"] == 2.0
     assert trainer.config.advantage_kwargs()["gamma"] == 0.9
-    assert trainer.vllm_hf_overrides == {"tie_word_embeddings": False}
+    config = SimpleNamespace(
+        tie_word_embeddings=True,
+        text_config=SimpleNamespace(tie_word_embeddings=True),
+    )
+    assert trainer.vllm_hf_overrides(config) is config
+    assert config.tie_word_embeddings is False
+    assert config.text_config.tie_word_embeddings is False
 
 
 def test_policy_advantage_is_configured_on_the_advantage_stage():

@@ -16,6 +16,15 @@ from twinkle.advantage.arq_ppo import ARQPPOAdvantage
 from twinkle.arq import ARQ_OUTPUT_FIELDS, ARQConfig
 
 
+def _disable_tied_word_embeddings(config):
+    """Untie flat and nested HF configs without replacing ``text_config``."""
+    config.tie_word_embeddings = False
+    text_config = getattr(config, "text_config", None)
+    if text_config is not None:
+        text_config.tie_word_embeddings = False
+    return config
+
+
 @dataclass(frozen=True)
 class ARQPPOConfig:
     """One source of truth for the common ARQ-PPO training knobs.
@@ -135,9 +144,9 @@ class ARQPPOConfig:
         }
 
     @property
-    def vllm_hf_overrides(self) -> dict[str, bool]:
+    def vllm_hf_overrides(self):
         """Required vLLM HF override for an independently trained LM head."""
-        return {"tie_word_embeddings": False}
+        return _disable_tied_word_embeddings
 
 
 @dataclass
@@ -288,7 +297,7 @@ class ARQPPOTrainer:
         return policy
 
     @property
-    def vllm_hf_overrides(self) -> dict[str, bool]:
+    def vllm_hf_overrides(self):
         return self.config.vllm_hf_overrides
 
     def mask_sampling_params(self, params):
