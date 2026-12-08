@@ -44,6 +44,7 @@ class GatewayServer(LazyCleanupMixin):
         # OpenAI-compat surface knobs: ``api_key`` gates every inference route with a Bearer check
         # (None = unauthenticated), ``owned_by`` is the ``owned_by`` field of ``/models`` entries.
         self.api_key = kwargs.get('api_key')
+        self.admin_token: str | None = kwargs.get('admin_token')
         self.owned_by = kwargs.get('owned_by') or 'twinkle'
         self._modelscope_config_lock = asyncio.Lock()
         self._state_cleanup_started = False
@@ -113,6 +114,32 @@ class GatewayServer(LazyCleanupMixin):
         if metadata and metadata.get('base_model'):
             return metadata['base_model']
         raise HTTPException(status_code=404, detail=f'Model {model_id} not found')
+
+    async def get_lora_usage(self) -> dict[str, Any]:
+        """Fetch a point-in-time per-pool LoRA occupancy snapshot from TrainingController."""
+        import os
+
+        import ray
+
+        from twinkle_server.exceptions import TwinkleServerError
+        from twinkle_server.identity import USER_ID_KEY_ENV, user_id_key
+        from twinkle_server.model.pool.actor import controller_name
+
+        if user_id_key() is None:
+            raise TwinkleServerError(
+                f'{USER_ID_KEY_ENV} must be configured to compute tenant fingerprints.',
+                error_code=503,
+            )
+        if not self._training_model_names:
+            return {'pools': []}
+        if not ray.is_initialized():
+            raise TwinkleServerError('Training controller is unavailable.', error_code=503)
+        namespace = os.environ.get('TWINKLE_STATE_RAY_NAMESPACE', 'twinkle_cluster')
+        try:
+            controller = ray.get_actor(controller_name(namespace), namespace=namespace)
+            return await controller.lora_usage.remote()
+        except (ValueError, ray.exceptions.RayError) as exc:
+            raise TwinkleServerError('Training controller is unavailable.', error_code=503) from exc
 
 
 def build_gateway_app(deploy_options: dict[str, Any],

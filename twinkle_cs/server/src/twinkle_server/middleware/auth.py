@@ -2,7 +2,7 @@
 import secrets
 from typing import Any
 
-from fastapi import Request
+from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse
 
 from twinkle.protocol.headers import H_AUTH, H_AUTH_TWINKLE, H_CLIENT_ID, H_REQUEST_ID, H_SESSION_ID
@@ -31,6 +31,16 @@ def deny_without_api_key(request: Request, api_key: str | None) -> JSONResponse 
             content={'detail': 'Missing or invalid API key; send "Authorization: Bearer <key>".'},
         )
     return None
+
+
+def verify_admin_token(request: Request, admin_token: str | None) -> None:
+    """Enforce a constant-time Bearer match against ``admin_token``; raise 403 otherwise."""
+    if not admin_token:
+        raise HTTPException(status_code=403, detail='Admin endpoint is not enabled.')
+    header = request.headers.get(H_AUTH_TWINKLE) or request.headers.get(H_AUTH) or ''
+    supplied = header[len('Bearer '):] if header.startswith('Bearer ') else ''
+    if not supplied or not secrets.compare_digest(supplied.encode(), admin_token.encode()):
+        raise HTTPException(status_code=403, detail='Invalid or missing admin token.')
 
 
 def install_api_key_gate(app, api_key: str | None, *, open_suffixes: tuple[str, ...] = ('/healthz',)) -> None:
@@ -77,7 +87,8 @@ async def verify_request_token(request: Request, call_next):
         return JSONResponse(status_code=403, content={'detail': 'Invalid token'})
 
     path = request.url.path
-    skip_request_id = '/healthz' in path or any(path.endswith(s) for s in _OPENAI_COMPAT_SUFFIXES)
+    is_admin_path = '/twinkle/admin/' in path
+    skip_request_id = '/healthz' in path or is_admin_path or any(path.endswith(s) for s in _OPENAI_COMPAT_SUFFIXES)
 
     request_id = request.headers.get(H_REQUEST_ID, '')
     if not skip_request_id and not request_id:
@@ -88,7 +99,7 @@ async def verify_request_token(request: Request, call_next):
     request.state.client_id = client_id or request_id
     request.state.token = token
     request.state.session_id = request.headers.get(H_SESSION_ID) or ''
-    request.state.tenant_fingerprint = tenant_fingerprint(token)
+    request.state.tenant_fingerprint = None if is_admin_path else tenant_fingerprint(token)
     binding = current_tenant_fingerprint.set(request.state.tenant_fingerprint)
     try:
         return await call_next(request)

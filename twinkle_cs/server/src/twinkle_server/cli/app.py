@@ -39,6 +39,13 @@ NAMESPACE_OPTION = typer.Option(
     envvar='TWINKLE_RAY_NAMESPACE',
     help='Ray namespace (overrides ray_namespace in the config).',
 )
+ADMIN_TOKEN_OPTION = typer.Option(
+    None,
+    '--admin-token',
+    '--admin_token',
+    envvar='TWINKLE_ADMIN_TOKEN',
+    help='Bearer token required for /twinkle/admin/* operational routes (overrides server args.admin_token).',
+)
 
 
 def _load_config(path: Path) -> ServerConfig:
@@ -61,9 +68,16 @@ def _load_config(path: Path) -> ServerConfig:
 def launch_cmd(
     config: Path = CONFIG_OPTION,
     namespace: str | None = NAMESPACE_OPTION,
+    admin_token: str | None = ADMIN_TOKEN_OPTION,
 ) -> None:
     """Start the Twinkle Server from a YAML config file."""
     cfg = _load_config(config)
+    if admin_token is not None:
+        if not admin_token:
+            raise typer.BadParameter('must be non-empty', param_hint='--admin_token')
+        for app_spec in cfg.applications:
+            if app_spec.import_path == 'server':
+                app_spec.args.admin_token = admin_token
 
     # Defer the heavy launcher import until after config validation so
     # `check-config` stays cheap and works without a Ray install.
