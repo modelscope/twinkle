@@ -1,6 +1,6 @@
 # Quick Start
 
-## ✨ What is Twinkle?
+## What is Twinkle?
 
 A component library for LLM training. Built on PyTorch: simpler, more flexible, production-ready.
 
@@ -845,7 +845,7 @@ ms://Qwen/Qwen3.5-4B -> hf://Qwen/Qwen3.5-4B
 
 Every component that accepts the `model_id` parameter supports this prefix-based routing.
 
-## 🛠️ Twinkle✨ Modular Ecosystem
+## Twinkle Modular Ecosystem
 
 <div align="center">
   <table style="width: 100%; border-collapse: separate; border-spacing: 8px;">

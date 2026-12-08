@@ -13,9 +13,9 @@ engine = HCCLCheckpointEngine(bucket_size=512<<20)
 
 ## 特性
 
-- **NPU 优化**: 专为昇腾 NPU 优化的权重传输
-- **高效通信**: 使用 HCCL 实现 NPU 间高速通信
-- **兼容接口**: 与 NCCLCheckpointEngine 保持一致的接口
+- **NPU 优化**：专为昇腾 NPU 优化的权重传输
+- **高效通信**：使用 HCCL 实现 NPU 间高速通信
+- **兼容接口**：与 NCCLCheckpointEngine 保持一致的接口
 
 ## 适用场景
 

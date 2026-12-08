@@ -1,6 +1,6 @@
 # GRPO 损失
 
-`GRPOLoss` 是 RL 训练的策略梯度损失：按 token 的重要性比率 `π_θ/π_old` 做 PPO 裁剪代理目标，可加对参考策略的 KL 惩罚与熵奖励。它是 `PPOLoss`、`GSPOLoss`、`CISPOLoss` 等一系列变体的基类，见[策略梯度变体](Policy-Gradient-Variants.md)。
+`GRPOLoss` 是 RL 训练的策略梯度损失：按 token 的重要性比率 `π_θ/π_old` 做 PPO 裁剪代理目标，可加对参考策略的 KL 惩罚与熵奖励。它是 `PPOLoss`、`GSPOLoss`、`CISPOLoss` 等一系列变体的基类，见 [策略梯度变体](Policy-Gradient-Variants.md)。
 
 ```python
 model.set_loss('GRPOLoss', epsilon=0.2, beta=0.0)

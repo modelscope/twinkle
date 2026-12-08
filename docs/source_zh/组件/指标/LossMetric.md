@@ -16,7 +16,7 @@ _metric = metric.calculate()
 | 参数 | 含义 |
 |---|---|
 | `is_training` | 默认 `True`。`False` 时（评估用）不输出 `train/n_trainable_tokens`，避免评估 token 数混进训练键 |
-| `device_mesh` / `process_group` | 跨 DP 组聚合用，见[构建指标](Building-Metrics.md) |
+| `device_mesh` / `process_group` | 跨 DP 组聚合用，见 [构建指标](Building-Metrics.md) |
 
 ## accumulate
 

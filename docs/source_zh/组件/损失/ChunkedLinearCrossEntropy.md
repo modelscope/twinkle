@@ -1,6 +1,6 @@
 # 分块线性交叉熵
 
-`ChunkedLinearCrossEntropyLoss` 用于带标准线性输出头（`lm_head`）的 Transformers 因果语言模型。与[分块交叉熵](ChunkedCrossEntropy.md)只对已生成的 logits 分块计算不同，它把输出头的线性投影也沿 token 维分块，避免为整批 token 一次性生成完整的词表 logits。
+`ChunkedLinearCrossEntropyLoss` 用于带标准线性输出头（`lm_head`）的 Transformers 因果语言模型。与 [分块交叉熵](ChunkedCrossEntropy.md) 只对已生成的 logits 分块计算不同，它把输出头的线性投影也沿 token 维分块，避免为整批 token 一次性生成完整的词表 logits。
 
 ```python
 from twinkle.loss import ChunkedLinearCrossEntropyLoss

@@ -270,7 +270,7 @@ pip install torch_npu-2.7.1-cp311-cp311-linux_aarch64.whl
 **问题**：CANN 版本与 torch_npu 不兼容。
 
 **解决方案**：
-- 参考[昇腾社区版本配套表](https://www.hiascend.com/document/detail/zh/CANNCommunityEdition/80RC1alpha002/softwareinstall/instg/atlasdeploy_03_0015.html)
+- 参考 [昇腾社区版本配套表](https://www.hiascend.com/document/detail/zh/CANNCommunityEdition/80RC1alpha002/softwareinstall/instg/atlasdeploy_03_0015.html)
 - 安装对应版本的 CANN 工具包
 
 ## 功能支持情况

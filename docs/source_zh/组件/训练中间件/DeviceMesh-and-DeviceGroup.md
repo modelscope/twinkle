@@ -17,7 +17,7 @@ class DeviceGroup:
 ```
 
 - name: 资源组名，须唯一
-- ranks: 占用硬件列表，如果是CPU资源仅支持int类型
+- ranks: 占用硬件列表，如果是 CPU 资源仅支持 int 类型
 - device_type: 硬件类型，例如 GPU/CPU/NPU 等
 - gpus_per_worker: 每个 worker 占用多少硬件
 - visible_devices: 可见资源列表，用于希望仅使用部分 rank 的硬件的情况

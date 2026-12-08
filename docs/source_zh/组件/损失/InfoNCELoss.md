@@ -39,7 +39,7 @@ labels:     [ 1,  0,    0,    0,  1,  0,    0,    0, ...]
 | `include_qq` | bool | False | 添加 query-query 相似度块 |
 | `include_dd` | bool | False | 添加 doc-doc 相似度块 |
 | `process_group` | group | None | all-gather 用的进程组，`None` 用默认组 |
-| `mrl_dims` | dict | None | Matryoshka 多前缀训练，`{维度: 权重}`，见[嵌入损失变体](Embedding-Loss-Variants.md) |
+| `mrl_dims` | dict | None | Matryoshka 多前缀训练，`{维度: 权重}`，见 [嵌入损失变体](Embedding-Loss-Variants.md) |
 
 ## 跨 Rank 聚合
 
