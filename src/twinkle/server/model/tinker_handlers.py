@@ -13,7 +13,7 @@ from collections.abc import Callable
 from fastapi import Depends, FastAPI, Request
 from functools import partial
 from tinker import types
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Annotated, Any
 
 if TYPE_CHECKING:
     from .app import ModelManagement
@@ -26,6 +26,13 @@ from twinkle.utils.logger import get_logger
 
 logger = get_logger()
 
+# Request-scoped ModelManagement dependency, rebound on every route registration.
+# It must live in module globals: `from __future__ import annotations` turns the endpoint
+# annotations into strings, and FastAPI resolves them against the endpoint function's
+# __globals__. A function-local alias is invisible there and FastAPI silently degrades
+# ``self`` into a required query parameter (422 at request time) instead of a dependency.
+ModelManagementDep: Any
+
 
 def _register_model_tinker_routes(app: FastAPI, self_fn: Callable[[], ModelManagement]) -> None:
     """Register all /tinker/* routes on the given FastAPI app.
@@ -33,18 +40,19 @@ def _register_model_tinker_routes(app: FastAPI, self_fn: Callable[[], ModelManag
     self_fn is a zero-argument callable that returns the current ModelManagement
     replica instance. It is wired in via Depends so it is resolved lazily at request time.
     """
+    global ModelManagementDep
+    ModelManagementDep = Annotated[Any, Depends(self_fn)]
 
     @app.post('/tinker/create_model')
     async def create_model(
-            request: Request,
-            body: types.CreateModelRequest,
-            self: ModelManagement = Depends(self_fn),
+        request: Request,
+        body: types.CreateModelRequest,
+        self: ModelManagementDep,
     ) -> types.UntypedAPIFuture:
         raise RequestRejectedError('Training lifecycle operations must use the catalog endpoint')
 
     @app.post('/tinker/get_info')
-    async def get_info(request: Request, body: types.GetInfoRequest,
-                       self: ModelManagement = Depends(self_fn)) -> types.GetInfoResponse:
+    async def get_info(request: Request, body: types.GetInfoRequest, self: ModelManagementDep) -> types.GetInfoResponse:
         token = await self._on_request_start(request)
         training_run_manager = create_training_run_manager(token, client_type='tinker')
         metadata = training_run_manager.get(str(body.model_id))
@@ -64,15 +72,14 @@ def _register_model_tinker_routes(app: FastAPI, self_fn: Callable[[], ModelManag
 
     @app.post('/tinker/unload_model')
     async def unload_model(
-            request: Request,
-            body: types.UnloadModelRequest,
-            self: ModelManagement = Depends(self_fn),
+        request: Request,
+        body: types.UnloadModelRequest,
+        self: ModelManagementDep,
     ) -> types.UntypedAPIFuture:
         raise RequestRejectedError('Training lifecycle operations must use the catalog endpoint')
 
     @app.post('/tinker/forward')
-    async def forward(request: Request, body: types.ForwardRequest,
-                      self: ModelManagement = Depends(self_fn)) -> types.UntypedAPIFuture:
+    async def forward(request: Request, body: types.ForwardRequest, self: ModelManagementDep) -> types.UntypedAPIFuture:
         token = await self._on_request_start(request)
 
         async def _do_forward():
@@ -107,9 +114,9 @@ def _register_model_tinker_routes(app: FastAPI, self_fn: Callable[[], ModelManag
 
     @app.post('/tinker/forward_backward')
     async def forward_backward(
-            request: Request,
-            body: types.ForwardBackwardRequest,
-            self: ModelManagement = Depends(self_fn),
+        request: Request,
+        body: types.ForwardBackwardRequest,
+        self: ModelManagementDep,
     ) -> types.UntypedAPIFuture:
         token = await self._on_request_start(request)
 
@@ -164,9 +171,9 @@ def _register_model_tinker_routes(app: FastAPI, self_fn: Callable[[], ModelManag
 
     @app.post('/tinker/optim_step')
     async def optim_step(
-            request: Request,
-            body: types.OptimStepRequest,
-            self: ModelManagement = Depends(self_fn),
+        request: Request,
+        body: types.OptimStepRequest,
+        self: ModelManagementDep,
     ) -> types.UntypedAPIFuture:
         token = await self._on_request_start(request)
 
@@ -194,9 +201,9 @@ def _register_model_tinker_routes(app: FastAPI, self_fn: Callable[[], ModelManag
 
     @app.post('/tinker/save_weights')
     async def save_weights(
-            request: Request,
-            body: types.SaveWeightsRequest,
-            self: ModelManagement = Depends(self_fn),
+        request: Request,
+        body: types.SaveWeightsRequest,
+        self: ModelManagementDep,
     ) -> types.UntypedAPIFuture:
         token = await self._on_request_start(request)
 
@@ -223,9 +230,9 @@ def _register_model_tinker_routes(app: FastAPI, self_fn: Callable[[], ModelManag
 
     @app.post('/tinker/save_weights_for_sampler')
     async def save_weights_for_sampler(
-            request: Request,
-            body: types.SaveWeightsForSamplerRequest,
-            self: ModelManagement = Depends(self_fn),
+        request: Request,
+        body: types.SaveWeightsForSamplerRequest,
+        self: ModelManagementDep,
     ) -> types.UntypedAPIFuture:
         token = await self._on_request_start(request)
 
@@ -267,9 +274,9 @@ def _register_model_tinker_routes(app: FastAPI, self_fn: Callable[[], ModelManag
 
     @app.post('/tinker/load_weights')
     async def load_weights(
-            request: Request,
-            body: types.LoadWeightsRequest,
-            self: ModelManagement = Depends(self_fn),
+        request: Request,
+        body: types.LoadWeightsRequest,
+        self: ModelManagementDep,
     ) -> types.UntypedAPIFuture:
         token = await self._on_request_start(request)
 

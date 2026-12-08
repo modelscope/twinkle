@@ -15,7 +15,7 @@ import uuid
 from collections.abc import Callable
 from fastapi import Depends, FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Annotated, Any
 
 from twinkle.protocol.headers import H_AUTH, H_AUTH_TWINKLE, build_routing_headers
 
@@ -90,13 +90,23 @@ async def _resolve_sampler_envelope(gateway: GatewayServer, sampler_data: dict[s
             f'Sampling task {envelope.request_id} did not finish within {timeout:g}s.') from None
 
 
+# Request-scoped GatewayServer dependency, rebound on every route registration.
+# It must live in module globals: `from __future__ import annotations` turns the endpoint
+# annotations into strings, and FastAPI resolves them against the endpoint function's
+# __globals__. A function-local alias is invisible there and FastAPI silently degrades
+# ``self`` into a required query parameter (422 at request time) instead of a dependency.
+GatewayServerDep: Any
+
+
 def _register_openai_routes(app: FastAPI, self_fn: Callable[[], GatewayServer]) -> None:
     """Register OpenAI-compatible routes on the gateway FastAPI app."""
+    global GatewayServerDep
+    GatewayServerDep = Annotated[Any, Depends(self_fn)]
 
     @app.post('/chat/completions')
     async def chat_completions(
-            request: Request,
-            self: GatewayServer = Depends(self_fn),
+        request: Request,
+        self: GatewayServerDep,
     ):
         """OpenAI-compatible chat completions endpoint.
 
@@ -258,8 +268,8 @@ def _register_openai_routes(app: FastAPI, self_fn: Callable[[], GatewayServer]) 
 
     @app.get('/models')
     async def list_models(
-            request: Request,
-            self: GatewayServer = Depends(self_fn),
+        request: Request,
+        self: GatewayServerDep,
     ):
         """OpenAI-compatible model listing endpoint."""
         models = []

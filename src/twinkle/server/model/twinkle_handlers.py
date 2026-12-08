@@ -15,7 +15,7 @@ import torch
 from collections.abc import Callable
 from fastapi import Depends, FastAPI, HTTPException, Request
 from functools import partial
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Annotated, Any
 
 if TYPE_CHECKING:
     from .app import ModelManagement
@@ -49,17 +49,27 @@ def _data_plane_metrics(self, body):
     return {'input_tokens': input_tokens, 'batch_size': batch_size, 'data_world_size': self.data_world_size}
 
 
+# Request-scoped ModelManagement dependency, rebound on every route registration.
+# It must live in module globals: `from __future__ import annotations` turns the endpoint
+# annotations into strings, and FastAPI resolves them against the endpoint function's
+# __globals__. A function-local alias is invisible there and FastAPI silently degrades
+# ``self`` into a required query parameter (422 at request time) instead of a dependency.
+ModelManagementDep: Any
+
+
 def _register_model_twinkle_routes(app: FastAPI, self_fn: Callable[[], ModelManagement]) -> None:
     """Register all /twinkle/* routes on the given FastAPI app.
 
     self_fn is a zero-argument callable that returns the current ModelManagement
     replica instance. It is wired in via Depends so it is resolved lazily at request time.
     """
+    global ModelManagementDep
+    ModelManagementDep = Annotated[Any, Depends(self_fn)]
 
     @app.get('/healthz')
     async def model_healthz(
-            request: Request,
-            self: ModelManagement = Depends(self_fn),
+        request: Request,
+        self: ModelManagementDep,
     ) -> dict:
         """Deep health probe: pings underlying model actors to verify liveness."""
         result = await self.check_model_health()
@@ -69,8 +79,7 @@ def _register_model_twinkle_routes(app: FastAPI, self_fn: Callable[[], ModelMana
         return result
 
     @app.post('/twinkle/create', response_model=types.CreateResponse)
-    async def create(request: Request, body: types.CreateRequest,
-                     self: ModelManagement = Depends(self_fn)) -> types.CreateResponse:
+    async def create(request: Request, body: types.CreateRequest, self: ModelManagementDep) -> types.CreateResponse:
         raise RequestRejectedError('Training lifecycle operations must use the catalog endpoint')
 
     # ------------------------------------------------------------------ #
@@ -78,8 +87,7 @@ def _register_model_twinkle_routes(app: FastAPI, self_fn: Callable[[], ModelMana
     # ------------------------------------------------------------------ #
 
     @app.post('/twinkle/forward', response_model=types.TaskEnvelope)
-    async def forward(request: Request, body: types.ForwardRequest,
-                      self: ModelManagement = Depends(self_fn)) -> types.TaskEnvelope:
+    async def forward(request: Request, body: types.ForwardRequest, self: ModelManagementDep) -> types.TaskEnvelope:
 
         async def _call(self, body, adapter_name, token):
             ret = await self.call_backend(
@@ -99,9 +107,8 @@ def _register_model_twinkle_routes(app: FastAPI, self_fn: Callable[[], ModelMana
             capability=BackendCapability.Forward)
 
     @app.post('/twinkle/forward_only', response_model=types.TaskEnvelope)
-    async def forward_only(
-        request: Request, body: types.ForwardOnlyRequest,
-        self: ModelManagement = Depends(self_fn)) -> types.TaskEnvelope:
+    async def forward_only(request: Request, body: types.ForwardOnlyRequest,
+                           self: ModelManagementDep) -> types.TaskEnvelope:
 
         async def _call(self, body, adapter_name, token):
             ret = await self.call_backend(
@@ -115,9 +122,8 @@ def _register_model_twinkle_routes(app: FastAPI, self_fn: Callable[[], ModelMana
             self, request, body, task_type='forward_only', backend_call=_call, metrics=_tokens_only_metrics)
 
     @app.post('/twinkle/forward_backward', response_model=types.TaskEnvelope)
-    async def forward_backward(
-        request: Request, body: types.ForwardBackwardTaskRequest,
-        self: ModelManagement = Depends(self_fn)) -> types.TaskEnvelope:
+    async def forward_backward(request: Request, body: types.ForwardBackwardTaskRequest,
+                               self: ModelManagementDep) -> types.TaskEnvelope:
 
         async def _call(self, body, adapter_name, token):
 
@@ -152,8 +158,8 @@ def _register_model_twinkle_routes(app: FastAPI, self_fn: Callable[[], ModelMana
             self, request, body, task_type='forward_backward', backend_call=_call, metrics=_dp_metrics)
 
     @app.post('/twinkle/calculate_loss', response_model=types.TaskEnvelope)
-    async def calculate_loss(
-        request: Request, body: types.AdapterRequest, self: ModelManagement = Depends(self_fn)) -> types.TaskEnvelope:
+    async def calculate_loss(request: Request, body: types.AdapterRequest,
+                             self: ModelManagementDep) -> types.TaskEnvelope:
 
         async def _call(self, body, adapter_name, token):
             ret = await self.call_backend(
@@ -171,8 +177,7 @@ def _register_model_twinkle_routes(app: FastAPI, self_fn: Callable[[], ModelMana
             capability=BackendCapability.CalculateLoss)
 
     @app.post('/twinkle/backward', response_model=types.TaskEnvelope)
-    async def backward(request: Request, body: types.AdapterRequest,
-                       self: ModelManagement = Depends(self_fn)) -> types.TaskEnvelope:
+    async def backward(request: Request, body: types.AdapterRequest, self: ModelManagementDep) -> types.TaskEnvelope:
 
         async def _call(self, body, adapter_name, token):
             await self.call_backend(
@@ -186,9 +191,8 @@ def _register_model_twinkle_routes(app: FastAPI, self_fn: Callable[[], ModelMana
     # ------------------------------------------------------------------ #
 
     @app.post('/twinkle/forward_from_data_plane', response_model=types.TaskEnvelope)
-    async def forward_from_data_plane(
-        request: Request, body: types.DataPlaneForwardRequest,
-        self: ModelManagement = Depends(self_fn)) -> types.TaskEnvelope:
+    async def forward_from_data_plane(request: Request, body: types.DataPlaneForwardRequest,
+                                      self: ModelManagementDep) -> types.TaskEnvelope:
 
         async def _call(self, body, adapter_name, token):
             raw_inputs, field_kwargs = await resolve_data_plane_model_inputs(body, self.data_plane)
@@ -210,9 +214,8 @@ def _register_model_twinkle_routes(app: FastAPI, self_fn: Callable[[], ModelMana
             capability=BackendCapability.Forward)
 
     @app.post('/twinkle/forward_only_from_data_plane', response_model=types.TaskEnvelope)
-    async def forward_only_from_data_plane(
-        request: Request, body: types.DataPlaneForwardOnlyRequest,
-        self: ModelManagement = Depends(self_fn)) -> types.TaskEnvelope:
+    async def forward_only_from_data_plane(request: Request, body: types.DataPlaneForwardOnlyRequest,
+                                           self: ModelManagementDep) -> types.TaskEnvelope:
 
         async def _call(self, body, adapter_name, token):
             raw_inputs, field_kwargs = await resolve_data_plane_model_inputs(body, self.data_plane)
@@ -238,9 +241,8 @@ def _register_model_twinkle_routes(app: FastAPI, self_fn: Callable[[], ModelMana
             metrics=_data_plane_metrics)
 
     @app.post('/twinkle/forward_backward_from_data_plane', response_model=types.TaskEnvelope)
-    async def forward_backward_from_data_plane(
-        request: Request, body: types.DataPlaneForwardRequest,
-        self: ModelManagement = Depends(self_fn)) -> types.TaskEnvelope:
+    async def forward_backward_from_data_plane(request: Request, body: types.DataPlaneForwardRequest,
+                                               self: ModelManagementDep) -> types.TaskEnvelope:
 
         async def _call(self, body, adapter_name, token):
             raw_inputs, field_kwargs = await resolve_data_plane_model_inputs(body, self.data_plane)
@@ -271,9 +273,8 @@ def _register_model_twinkle_routes(app: FastAPI, self_fn: Callable[[], ModelMana
     # ------------------------------------------------------------------ #
 
     @app.post('/twinkle/clip_grad_norm', response_model=types.TaskEnvelope)
-    async def clip_grad_norm(
-        request: Request, body: types.ClipGradNormRequest,
-        self: ModelManagement = Depends(self_fn)) -> types.TaskEnvelope:
+    async def clip_grad_norm(request: Request, body: types.ClipGradNormRequest,
+                             self: ModelManagementDep) -> types.TaskEnvelope:
 
         async def _call(self, body, adapter_name, token):
             ret = await self.call_backend(
@@ -287,8 +288,7 @@ def _register_model_twinkle_routes(app: FastAPI, self_fn: Callable[[], ModelMana
         return await run_submit(self, request, body, task_type='clip_grad_norm', backend_call=_call)
 
     @app.post('/twinkle/step', response_model=types.TaskEnvelope)
-    async def step(request: Request, body: types.StepRequest,
-                   self: ModelManagement = Depends(self_fn)) -> types.TaskEnvelope:
+    async def step(request: Request, body: types.StepRequest, self: ModelManagementDep) -> types.TaskEnvelope:
 
         async def _call(self, body, adapter_name, token):
             await self.call_backend(
@@ -297,8 +297,7 @@ def _register_model_twinkle_routes(app: FastAPI, self_fn: Callable[[], ModelMana
         return await run_submit(self, request, body, task_type='step', backend_call=_call)
 
     @app.post('/twinkle/zero_grad', response_model=types.TaskEnvelope)
-    async def zero_grad(request: Request, body: types.AdapterRequest,
-                        self: ModelManagement = Depends(self_fn)) -> types.TaskEnvelope:
+    async def zero_grad(request: Request, body: types.AdapterRequest, self: ModelManagementDep) -> types.TaskEnvelope:
 
         async def _call(self, body, adapter_name, token):
             await self.call_backend(
@@ -309,8 +308,7 @@ def _register_model_twinkle_routes(app: FastAPI, self_fn: Callable[[], ModelMana
         return await run_submit(self, request, body, task_type='zero_grad', backend_call=_call)
 
     @app.post('/twinkle/lr_step', response_model=types.TaskEnvelope)
-    async def lr_step(request: Request, body: types.LrStepRequest,
-                      self: ModelManagement = Depends(self_fn)) -> types.TaskEnvelope:
+    async def lr_step(request: Request, body: types.LrStepRequest, self: ModelManagementDep) -> types.TaskEnvelope:
 
         async def _call(self, body, adapter_name, token):
             await self.call_backend(
@@ -319,9 +317,8 @@ def _register_model_twinkle_routes(app: FastAPI, self_fn: Callable[[], ModelMana
         return await run_submit(self, request, body, task_type='lr_step', backend_call=_call)
 
     @app.post('/twinkle/clip_grad_and_step', response_model=types.TaskEnvelope)
-    async def clip_grad_and_step(
-        request: Request, body: types.ClipGradAndStepRequest,
-        self: ModelManagement = Depends(self_fn)) -> types.TaskEnvelope:
+    async def clip_grad_and_step(request: Request, body: types.ClipGradAndStepRequest,
+                                 self: ModelManagementDep) -> types.TaskEnvelope:
 
         async def _call(self, body, adapter_name, token):
             await self.call_backend(
@@ -334,8 +331,8 @@ def _register_model_twinkle_routes(app: FastAPI, self_fn: Callable[[], ModelMana
         return await run_submit(self, request, body, task_type='clip_grad_and_step', backend_call=_call)
 
     @app.post('/twinkle/get_train_configs', response_model=types.TaskEnvelope)
-    async def get_train_configs(
-        request: Request, body: types.AdapterRequest, self: ModelManagement = Depends(self_fn)) -> types.TaskEnvelope:
+    async def get_train_configs(request: Request, body: types.AdapterRequest,
+                                self: ModelManagementDep) -> types.TaskEnvelope:
 
         async def _call(self, body, adapter_name, token):
             ret = await self.call_backend(
@@ -347,8 +344,7 @@ def _register_model_twinkle_routes(app: FastAPI, self_fn: Callable[[], ModelMana
         return await run_submit(self, request, body, task_type='get_train_configs', backend_call=_call)
 
     @app.post('/twinkle/set_loss', response_model=types.TaskEnvelope)
-    async def set_loss(request: Request, body: types.SetLossRequest,
-                       self: ModelManagement = Depends(self_fn)) -> types.TaskEnvelope:
+    async def set_loss(request: Request, body: types.SetLossRequest, self: ModelManagementDep) -> types.TaskEnvelope:
 
         async def _call(self, body, adapter_name, token):
             await self.call_backend(
@@ -360,9 +356,8 @@ def _register_model_twinkle_routes(app: FastAPI, self_fn: Callable[[], ModelMana
         return await run_submit(self, request, body, task_type='set_loss', backend_call=_call)
 
     @app.post('/twinkle/set_optimizer', response_model=types.TaskEnvelope)
-    async def set_optimizer(
-        request: Request, body: types.SetOptimizerRequest,
-        self: ModelManagement = Depends(self_fn)) -> types.TaskEnvelope:
+    async def set_optimizer(request: Request, body: types.SetOptimizerRequest,
+                            self: ModelManagementDep) -> types.TaskEnvelope:
 
         async def _call(self, body, adapter_name, token):
             await self.call_backend(
@@ -374,9 +369,8 @@ def _register_model_twinkle_routes(app: FastAPI, self_fn: Callable[[], ModelMana
         return await run_submit(self, request, body, task_type='set_optimizer', backend_call=_call)
 
     @app.post('/twinkle/set_lr_scheduler', response_model=types.TaskEnvelope)
-    async def set_lr_scheduler(
-        request: Request, body: types.SetLrSchedulerRequest,
-        self: ModelManagement = Depends(self_fn)) -> types.TaskEnvelope:
+    async def set_lr_scheduler(request: Request, body: types.SetLrSchedulerRequest,
+                               self: ModelManagementDep) -> types.TaskEnvelope:
 
         async def _call(self, body, adapter_name, token):
             await self.call_backend(
@@ -388,9 +382,8 @@ def _register_model_twinkle_routes(app: FastAPI, self_fn: Callable[[], ModelMana
         return await run_submit(self, request, body, task_type='set_lr_scheduler', backend_call=_call)
 
     @app.post('/twinkle/set_template', response_model=types.TaskEnvelope)
-    async def set_template(
-        request: Request, body: types.SetTemplateRequest,
-        self: ModelManagement = Depends(self_fn)) -> types.TaskEnvelope:
+    async def set_template(request: Request, body: types.SetTemplateRequest,
+                           self: ModelManagementDep) -> types.TaskEnvelope:
 
         async def _call(self, body, adapter_name, token):
             await self.call_backend(
@@ -402,9 +395,8 @@ def _register_model_twinkle_routes(app: FastAPI, self_fn: Callable[[], ModelMana
         return await run_submit(self, request, body, task_type='set_template', backend_call=_call)
 
     @app.post('/twinkle/set_processor', response_model=types.TaskEnvelope)
-    async def set_processor(
-        request: Request, body: types.SetProcessorRequest,
-        self: ModelManagement = Depends(self_fn)) -> types.TaskEnvelope:
+    async def set_processor(request: Request, body: types.SetProcessorRequest,
+                            self: ModelManagementDep) -> types.TaskEnvelope:
 
         async def _call(self, body, adapter_name, token):
             await self.call_backend(
@@ -417,7 +409,7 @@ def _register_model_twinkle_routes(app: FastAPI, self_fn: Callable[[], ModelMana
 
     @app.post('/twinkle/add_metric', response_model=types.TaskEnvelope)
     async def add_metric(request: Request, body: types.AddMetricRequest,
-                         self: ModelManagement = Depends(self_fn)) -> types.TaskEnvelope:
+                         self: ModelManagementDep) -> types.TaskEnvelope:
 
         async def _call(self, body, adapter_name, token):
             metric_cls = deserialize_object(body.metric_cls)
@@ -431,9 +423,8 @@ def _register_model_twinkle_routes(app: FastAPI, self_fn: Callable[[], ModelMana
         return await run_submit(self, request, body, task_type='add_metric', backend_call=_call)
 
     @app.post('/twinkle/apply_patch', response_model=types.TaskEnvelope)
-    async def apply_patch(
-        request: Request, body: types.ApplyPatchRequest,
-        self: ModelManagement = Depends(self_fn)) -> types.TaskEnvelope:
+    async def apply_patch(request: Request, body: types.ApplyPatchRequest,
+                          self: ModelManagementDep) -> types.TaskEnvelope:
 
         async def _call(self, body, adapter_name, token):
             patch_cls = deserialize_object(body.patch_cls)
@@ -446,9 +437,8 @@ def _register_model_twinkle_routes(app: FastAPI, self_fn: Callable[[], ModelMana
         return await run_submit(self, request, body, task_type='apply_patch', backend_call=_call)
 
     @app.post('/twinkle/calculate_metric', response_model=types.TaskEnvelope)
-    async def calculate_metric(
-        request: Request, body: types.CalculateMetricRequest,
-        self: ModelManagement = Depends(self_fn)) -> types.TaskEnvelope:
+    async def calculate_metric(request: Request, body: types.CalculateMetricRequest,
+                               self: ModelManagementDep) -> types.TaskEnvelope:
 
         async def _call(self, body, adapter_name, token):
             ret = await self.call_backend(
@@ -465,8 +455,7 @@ def _register_model_twinkle_routes(app: FastAPI, self_fn: Callable[[], ModelMana
     # ------------------------------------------------------------------ #
 
     @app.post('/twinkle/save', response_model=types.TaskEnvelope)
-    async def save(request: Request, body: types.SaveRequest,
-                   self: ModelManagement = Depends(self_fn)) -> types.TaskEnvelope:
+    async def save(request: Request, body: types.SaveRequest, self: ModelManagementDep) -> types.TaskEnvelope:
 
         async def _call(self, body, adapter_name, token):
             checkpoint_manager = create_checkpoint_manager(token, client_type='twinkle')
@@ -483,8 +472,7 @@ def _register_model_twinkle_routes(app: FastAPI, self_fn: Callable[[], ModelMana
         return await run_submit(self, request, body, task_type='save', backend_call=_call)
 
     @app.post('/twinkle/load', response_model=types.TaskEnvelope)
-    async def load(request: Request, body: types.LoadRequest,
-                   self: ModelManagement = Depends(self_fn)) -> types.TaskEnvelope:
+    async def load(request: Request, body: types.LoadRequest, self: ModelManagementDep) -> types.TaskEnvelope:
 
         async def _call(self, body, adapter_name, token):
             checkpoint_manager = create_checkpoint_manager(token, client_type='twinkle')
@@ -501,9 +489,8 @@ def _register_model_twinkle_routes(app: FastAPI, self_fn: Callable[[], ModelMana
         return await run_submit(self, request, body, task_type='load', backend_call=_call)
 
     @app.post('/twinkle/resume_from_checkpoint', response_model=types.TaskEnvelope)
-    async def resume_from_checkpoint(
-        request: Request, body: types.ResumeFromCheckpointRequest,
-        self: ModelManagement = Depends(self_fn)) -> types.TaskEnvelope:
+    async def resume_from_checkpoint(request: Request, body: types.ResumeFromCheckpointRequest,
+                                     self: ModelManagementDep) -> types.TaskEnvelope:
 
         async def _call(self, body, adapter_name, token):
             checkpoint_manager = create_checkpoint_manager(token, client_type='twinkle')
@@ -522,15 +509,15 @@ def _register_model_twinkle_routes(app: FastAPI, self_fn: Callable[[], ModelMana
     # ------------------------------------------------------------------ #
 
     @app.post('/twinkle/remove_adapter', response_model=types.TaskEnvelope)
-    async def remove_adapter(
-        request: Request, body: types.AdapterRequest, self: ModelManagement = Depends(self_fn)) -> types.TaskEnvelope:
+    async def remove_adapter(request: Request, body: types.AdapterRequest,
+                             self: ModelManagementDep) -> types.TaskEnvelope:
         raise RequestRejectedError('Training lifecycle operations must use the catalog endpoint')
 
     @app.post('/twinkle/add_adapter_to_model', response_model=types.TaskEnvelope)
     async def add_adapter_to_model(
-            request: Request,
-            body: types.AddAdapterRequest,
-            self: ModelManagement = Depends(self_fn),
+        request: Request,
+        body: types.AddAdapterRequest,
+        self: ModelManagementDep,
     ) -> types.TaskEnvelope:
         # This endpoint creates the adapter, so it cannot use the standard resource
         # assertion. The Decision_Boundary left checks (train_mode 400 / full-mode
@@ -549,9 +536,9 @@ def _register_model_twinkle_routes(app: FastAPI, self_fn: Callable[[], ModelMana
 
     @app.post('/twinkle/upload_to_hub', response_model=types.TaskEnvelope)
     async def upload_to_hub(
-            request: Request,
-            body: types.UploadToHubRequest,
-            self: ModelManagement = Depends(self_fn),
+        request: Request,
+        body: types.UploadToHubRequest,
+        self: ModelManagementDep,
     ) -> types.TaskEnvelope:
         token = await self._on_request_start(request)
 

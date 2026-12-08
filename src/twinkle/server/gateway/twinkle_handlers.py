@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from fastapi import Depends, FastAPI, Request
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Annotated, Any
 
 if TYPE_CHECKING:
     from .app import GatewayServer
@@ -26,14 +26,23 @@ from .use_cases import get_weights_info, list_checkpoints, list_training_runs, p
 
 logger = get_logger()
 
+# Request-scoped GatewayServer dependency, rebound on every route registration.
+# It must live in module globals: `from __future__ import annotations` turns the endpoint
+# annotations into strings, and FastAPI resolves them against the endpoint function's
+# __globals__. A function-local alias is invisible there and FastAPI silently degrades
+# ``self`` into a required query parameter (422 at request time) instead of a dependency.
+GatewayServerDep: Any
+
 
 def _register_gateway_twinkle_routes(app: FastAPI, self_fn: Callable[[], GatewayServer]) -> None:
     """Register all /twinkle/* routes on the given FastAPI app."""
+    global GatewayServerDep
+    GatewayServerDep = Annotated[Any, Depends(self_fn)]
 
     @app.get('/twinkle/capacity_info', response_model=types.CapacityInfoResponse)
     async def get_capacity_info(
-            request: Request,
-            self: GatewayServer = Depends(self_fn),
+        request: Request,
+        self: GatewayServerDep,
     ) -> types.CapacityInfoResponse:
         info = await self.state.get_capacity_info()
         return types.CapacityInfoResponse(**info)
@@ -44,8 +53,8 @@ def _register_gateway_twinkle_routes(app: FastAPI, self_fn: Callable[[], Gateway
 
     @app.get('/twinkle/healthz/deep')
     async def healthz_deep(
-            request: Request,
-            self: GatewayServer = Depends(self_fn),
+        request: Request,
+        self: GatewayServerDep,
     ) -> dict:
         """Deep health check: verifies model actors are alive, not just the gateway.
 
@@ -85,8 +94,8 @@ def _register_gateway_twinkle_routes(app: FastAPI, self_fn: Callable[[], Gateway
 
     @app.get('/twinkle/get_server_capabilities', response_model=types.GetServerCapabilitiesResponse)
     async def get_server_capabilities(
-            request: Request,
-            self: GatewayServer = Depends(self_fn),
+        request: Request,
+        self: GatewayServerDep,
     ) -> types.GetServerCapabilitiesResponse:
         return types.GetServerCapabilitiesResponse(
             supported_models=self.training_models,
@@ -103,18 +112,18 @@ def _register_gateway_twinkle_routes(app: FastAPI, self_fn: Callable[[], Gateway
 
     @app.post('/twinkle/create_session', response_model=types.CreateSessionResponse)
     async def create_session(
-            request: Request,
-            body: types.CreateSessionRequest,
-            self: GatewayServer = Depends(self_fn),
+        request: Request,
+        body: types.CreateSessionRequest,
+        self: GatewayServerDep,
     ) -> types.CreateSessionResponse:
         session_id = await self.state.create_session(body.model_dump())
         return types.CreateSessionResponse(session_id=session_id)
 
     @app.post('/twinkle/session_heartbeat', response_model=types.SessionHeartbeatResponse)
     async def session_heartbeat(
-            request: Request,
-            body: types.SessionHeartbeatRequest,
-            self: GatewayServer = Depends(self_fn),
+        request: Request,
+        body: types.SessionHeartbeatRequest,
+        self: GatewayServerDep,
     ) -> types.SessionHeartbeatResponse:
         alive = await self.state.touch_session(body.session_id)
         if not alive:
@@ -123,9 +132,9 @@ def _register_gateway_twinkle_routes(app: FastAPI, self_fn: Callable[[], Gateway
 
     @app.post('/twinkle/retrieve_future', response_model=types.TaskEnvelope)
     async def retrieve_future(
-            request: Request,
-            body: types.RetrieveFutureRequest,
-            self: GatewayServer = Depends(self_fn),
+        request: Request,
+        body: types.RetrieveFutureRequest,
+        self: GatewayServerDep,
     ) -> types.TaskEnvelope:
         """Long-poll a twinkle-native task to a terminal state.
 
@@ -150,9 +159,9 @@ def _register_gateway_twinkle_routes(app: FastAPI, self_fn: Callable[[], Gateway
 
     @app.post('/twinkle/cancel', response_model=types.CancelResponse)
     async def cancel_future(
-            request: Request,
-            body: types.CancelRequest,
-            self: GatewayServer = Depends(self_fn),
+        request: Request,
+        body: types.CancelRequest,
+        self: GatewayServerDep,
     ) -> types.CancelResponse:
         """Best-effort cancel of a not-yet-started task.
 
@@ -232,8 +241,8 @@ def _register_gateway_twinkle_routes(app: FastAPI, self_fn: Callable[[], Gateway
 
     @app.get('/twinkle/status')
     async def status(
-            request: Request,
-            self: GatewayServer = Depends(self_fn),
+        request: Request,
+        self: GatewayServerDep,
     ) -> dict:
         cleanup_stats = await self.state.get_cleanup_stats()
         return {
