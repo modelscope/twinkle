@@ -138,6 +138,8 @@ def rotate_checkpoints(output_dir: str, current_checkpoint_dir: str, save_total_
 _LIFTED_TRAJECTORY_FIELDS = (
     'rollout_logps', 'rollout_topk_ids', 'rollout_topk_logps', 'sampling_masks', 'advantages', 'returns',
     'ref_logps', 'teacher_logps', 'old_logps', 'old_values', 'truncated',
+    'arq_turn_rewards', 'arq_turn_dones', 'arq_old_v_values', 'arq_old_q_values',
+    'arq_v_targets', 'arq_q_targets', 'arq_turn_advantages',
 )
 
 
@@ -762,7 +764,10 @@ class TrainableModel(ABC):
 
     # -- response-framed forward_only output (shared by both backends) ------------------
 
-    ALLOWED_OUTPUT_FIELDS = frozenset({'logps', 'values', 'entropies', 'logits', 'embeddings', 'routed_experts'})
+    ALLOWED_OUTPUT_FIELDS = frozenset({
+        'logps', 'values', 'entropies', 'logits', 'embeddings', 'routed_experts',
+        'arq_v_values', 'arq_q_values',
+    })
 
     @staticmethod
     def resolve_output_frame_request(kwargs: Dict[str, Any]) -> tuple:
@@ -787,6 +792,9 @@ class TrainableModel(ABC):
             raise ValueError(f'task {task!r} has no token-level labels; output_frame="response" does not apply')
         if output_fields and 'embeddings' in output_fields and task != 'embedding':
             raise ValueError(f'output_fields requested "embeddings" but task {task!r} does not produce them')
+        if (output_fields and {'arq_v_values', 'arq_q_values'}.intersection(output_fields)
+                and output_frame != 'response'):
+            raise ValueError('ARQ V/Q outputs are turn-framed and require output_frame="response"')
         return output_frame, (frozenset(output_fields) if output_fields else None), task
 
     @staticmethod
@@ -846,7 +854,18 @@ class TrainableModel(ABC):
             positions_rows.append(positions.tolist())
             token_rows.append(token_ids)
         projected = dict(outputs)
-        frames: Dict[str, str] = {}
+        frames: dict[str, str] = {}
+        for key in ('arq_v_values', 'arq_q_values'):
+            channel = outputs.get(key)
+            if channel is None:
+                continue
+            if rows is not None and len(channel) != len(rows):
+                raise ValueError(f'{key} carries {len(channel)} turn rows for {len(rows)} samples')
+            projected[key] = [
+                [float(value) for value in (row.tolist() if hasattr(row, 'tolist') else row)]
+                for row in channel
+            ]
+            frames[key] = 'turn'
         for key in ('logps', 'values', 'entropies'):
             channel = outputs.get(key)
             if channel is None:

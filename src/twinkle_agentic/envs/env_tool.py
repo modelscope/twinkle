@@ -20,6 +20,7 @@ class EnvTool:
         self._description = description
         self._parameters = parameters or {'type': 'object', 'properties': {}}
         self.last_result: Optional[StepResult] = None
+        self.last_results: list[StepResult] = []
 
     @property
     def session(self) -> Tuple[Env, str]:
@@ -29,11 +30,13 @@ class EnvTool:
     def __call__(self, tool_name: str, arguments: Dict[str, Any]) -> str:
         result = self._env.step(self._episode_id, tool_name, arguments)
         self.last_result = result
+        self.last_results = [result]
         return result.observation
 
     def call_many(self, calls: List[Tuple[str, Dict[str, Any]]]) -> List[str]:
         """Batch through ``Env.step_batch``."""
         results = self._env.step_batch(self._episode_id, list(calls))
+        self.last_results = list(results)
         if results:
             self.last_result = results[-1]
         return [r.observation for r in results]

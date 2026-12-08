@@ -1,5 +1,8 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 
+import time
+from types import SimpleNamespace
+
 import pytest
 
 from twinkle.data_format import ToolCall
@@ -8,7 +11,6 @@ from twinkle_agentic.envs.base import Env, StepResult
 from twinkle_agentic.envs.env_tool import EnvTool
 from twinkle_agentic.tools.base import Tool
 from twinkle_agentic.tools.tool_manager import ToolManager, _extract_name
-
 
 # Mock tools
 
@@ -274,6 +276,33 @@ class TestToolManager:
         ])
         assert env.batches == [('ep1', [('a1', {})])]
         assert out == ['ran a1', 'executed stateless with {}']
+
+    def test_threaded_stateful_tool_keeps_each_calls_result(self):
+        class StatefulTool(Tool):
+
+            def __init__(self):
+                self.last_result = None
+
+            def __call__(self, tool_name, arguments):
+                self.last_result = SimpleNamespace(
+                    reward=float(arguments['reward']),
+                    done=bool(arguments['done']),
+                )
+                time.sleep(float(arguments['delay']))
+                return str(arguments['reward'])
+
+            def tool_info(self):
+                return {'function': {'name': 'stateful'}}
+
+        manager = ToolManager([StatefulTool()])
+        out = manager.call_many([
+            {'function': {'name': 'stateful', 'arguments': {'reward': 1, 'done': False, 'delay': 0.03}}},
+            {'function': {'name': 'stateful', 'arguments': {'reward': 2, 'done': True, 'delay': 0.06}}},
+            {'function': {'name': 'stateful', 'arguments': {'reward': 3, 'done': False, 'delay': 0.09}}},
+        ], max_workers=3)
+        assert out == ['1', '2', '3']
+        assert [result.reward for result in manager.last_results] == [1.0, 2.0, 3.0]
+        assert [result.done for result in manager.last_results] == [False, True, False]
 
 
 class RecordingEnv(Env):

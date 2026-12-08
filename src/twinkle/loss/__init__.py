@@ -1,5 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 from .base import Loss
+from .arq_ppo import ARQPPOLoss, AutoregressiveQPPOLoss
 from .channel import ChannelLoss
 from .chunked_cross_entropy import ChunkedCrossEntropyLoss
 from .chunked_linear_cross_entropy import ChunkedLinearCrossEntropyLoss
@@ -40,6 +41,7 @@ torch_loss_mapping = {
     # dev recipes resolve PPO policy training to GRPOLoss instead -- both intentional.
     'ppo': PPOLoss,
     'ppo_value': PPOValueLoss,
+    'arq_ppo': ARQPPOLoss,
     'gspo': GSPOLoss,
     'sapo': SAPOLoss,
     'cispo': CISPOLoss,

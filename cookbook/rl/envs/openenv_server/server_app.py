@@ -2,7 +2,6 @@ import os
 
 from coding_env.models import CodeAction, CodeObservation
 from coding_env.server.python_codeact_env import PythonCodeActEnv
-from coding_env.server.python_executor import PyExecutor
 from openenv.core.env_server import create_app
 
 # Modules the sandboxed executor may import. Keep this list tight: it is the
@@ -35,21 +34,15 @@ class ConcurrentCodeEnv(PythonCodeActEnv):
     SUPPORTS_CONCURRENT_SESSIONS = True
 
     def __init__(self):
-        super().__init__()
-        self._configure()
+        super().__init__(additional_imports=list(ALLOWED_IMPORTS))
+        self.transform = None
 
     def reset(self, **kwargs):
-        # The parent's reset() rebuilds the executor and the transform with
-        # upstream defaults, so re-apply our config afterwards. **kwargs
-        # absorbs the seed / episode_id the server forwards from the client.
+        # The parent owns the isolated executor lifecycle. Only suppress its
+        # style transform after reset; hidden tests provide the task reward.
         observation = super().reset()
-        self._configure()
-        return observation
-
-    def _configure(self) -> None:
-        self._executor = PyExecutor(additional_imports=list(ALLOWED_IMPORTS))
-        # Drop the style/safety reward heuristics; reward comes from the tests.
         self.transform = None
+        return observation
 
 
 app = create_app(

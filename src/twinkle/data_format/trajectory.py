@@ -49,6 +49,15 @@ class Trajectory(InputFeature, total=False):
     old_logps: List[float]
     ref_logps: List[float]
     old_values: List[float]
+    # ARQ-PPO turn-frame state/value targets.  Each list has one entry per
+    # trainable assistant turn, aligned with ``turn_token_spans``.
+    arq_turn_rewards: list[float]
+    arq_turn_dones: list[bool]
+    arq_old_v_values: list[float]
+    arq_old_q_values: list[float]
+    arq_v_targets: list[float]
+    arq_q_targets: list[float]
+    arq_turn_advantages: list[float]
     # Teacher signals: single-teacher logps response-framed; multi-teacher is K x T_i per trajectory.
     teacher_logps: List[float]
     multi_teacher_logps: List[List[float]]
@@ -56,6 +65,7 @@ class Trajectory(InputFeature, total=False):
     teacher_weights: List[float]
     # Episode facts.
     truncated: bool
+    is_final_segment: bool
     stop_reason: Any
     turns: int
 
@@ -68,6 +78,11 @@ RESPONSE_FRAME_FIELDS = frozenset({
     'response_token_ids', 'rollout_logps', 'rollout_topk_ids', 'rollout_topk_logps',
     'ref_logps', 'old_logps', 'teacher_logps',
     'advantages', 'returns', 'old_values', 'sampling_masks',
+})
+
+ARQ_TURN_FIELDS = frozenset({
+    'arq_turn_rewards', 'arq_turn_dones', 'arq_old_v_values', 'arq_old_q_values',
+    'arq_v_targets', 'arq_q_targets', 'arq_turn_advantages',
 })
 
 
@@ -199,6 +214,15 @@ def validate_trajectory(trajectory: Trajectory) -> None:
     for field in RESPONSE_FRAME_FIELDS:
         if field in trajectory and trajectory[field] is not None:
             assert_response_frame(trajectory, field)
+    spans = turn_token_spans(trajectory)
+    for field in ARQ_TURN_FIELDS:
+        values = trajectory.get(field)
+        if values is None:
+            continue
+        if len(values) != len(spans):
+            raise ValueError(
+                f'{field} has {len(values)} turn entries but trajectory '
+                f'{trajectory.get("episode_id")!r} has {len(spans)} trainable assistant turns')
 
 
 def _input_order_labels(labels: List[int]) -> List[int]:

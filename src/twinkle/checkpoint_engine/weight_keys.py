@@ -1,6 +1,7 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 from __future__ import annotations
 
+import re
 from typing import List, Optional
 
 from twinkle.utils import get_logger
@@ -20,6 +21,7 @@ def normalize_param_name(name: str, keep_base_layer: bool) -> str:
     a LoRA layer) goes unless the receiver addresses it explicitly.
     """
     name = name.replace('base_model.model.', '')
+    name = re.sub(r'\.modules_to_save\.[^.]+\.', '.', name)
     if not keep_base_layer:
         name = name.replace('.base_layer', '')
     return name

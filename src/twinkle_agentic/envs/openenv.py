@@ -412,7 +412,7 @@ class OpenEnvClient(Env):
         self._action_mapper = action_mapper
         self._tools = list(tools) if tools is not None else [_DEFAULT_CODE_TOOL]
         self._custom_tools: List[ToolInfo] = []
-        self._custom_handlers: Dict[str, Callable[[ClientSession, Dict[str, Any]], str]] = {}
+        self._custom_handlers: Dict[str, Callable[[ClientSession, Dict[str, Any]], Union[str, StepResult]]] = {}
         self._reset_kwargs: Dict[str, Any] = dict(reset_kwargs or {})
 
     # Tool registration
@@ -423,8 +423,9 @@ class OpenEnvClient(Env):
 
         Args:
             tool_info: OpenAI-format tool schema exposed to the model.
-            handler: ``handler(session, arguments) -> str`` returning the
-                observation; shadows a server-backed tool of the same name.
+            handler: ``handler(session, arguments) -> str | StepResult``.
+                Returning StepResult can attach reward/done; a plain string
+                preserves the original observation-only behavior.
 
         Replicas added later are built from constructor args only; declare tools in a subclass for growing deployments.
         """
@@ -469,11 +470,13 @@ class OpenEnvClient(Env):
     def _step(self, state: ClientSession, tool_name: str, arguments: Dict[str, Any]) -> StepResult:
         if tool_name in self._custom_handlers:
             try:
-                observation = self._custom_handlers[tool_name](state, arguments)
+                custom_result = self._custom_handlers[tool_name](state, arguments)
             except Exception as e:  # noqa
                 logger.warning(f'OpenEnvClient handler error (tool={tool_name}): {e}')
-                observation = f'Error: {e}'
-            return StepResult(observation=observation)
+                custom_result = f'Error: {e}'
+            if isinstance(custom_result, StepResult):
+                return custom_result
+            return StepResult(observation=custom_result)
         try:
             result = state.execute(self._build_action(tool_name, arguments))
         except Exception as e:  # noqa

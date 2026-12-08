@@ -26,7 +26,7 @@ def test_top_k_minus_one_disables_top_k_in_every_backend():
     # vLLM/sglang accept -1 as "all tokens"; carrying it explicitly overrides any
     # model-declared default the engine would otherwise inject.
     assert params.to_sglang()['top_k'] == -1
-    vllm_params = pytest.importorskip('vllm').SamplingParams
+    pytest.importorskip('vllm')
     assert params.to_vllm().top_k in (-1, 0)
     # positive values still pass through unchanged
     assert SamplingParams(top_k=7).to_transformers()['top_k'] == 7
@@ -58,3 +58,29 @@ def test_string_stops_use_stop_string_criteria_not_eos_folding():
     # integer stops still extend eos_token_id
     gen_kwargs = SamplingParams(stop=[123]).to_transformers(tok)
     assert 123 in gen_kwargs['eos_token_id']
+
+
+def test_transformers_generation_config_tracks_request_sampling_flags():
+    from types import SimpleNamespace
+
+    from transformers import GenerationConfig
+
+    from twinkle.sampler.transformers_sampler.transformers_engine import TransformersEngine
+
+    engine = object.__new__(TransformersEngine)
+    engine.model = SimpleNamespace(generation_config=GenerationConfig(do_sample=False))
+    engine.tokenizer = None
+    params = SamplingParams(max_tokens=8, temperature=0.8, top_p=0.9, top_k=20)
+
+    gen_kwargs = engine._build_gen_kwargs(params, num_samples=1, logprobs=True)
+    generation_config = gen_kwargs['generation_config']
+    assert generation_config.do_sample is True
+    assert generation_config.temperature == pytest.approx(0.8)
+    assert generation_config.top_p == pytest.approx(0.9)
+    assert generation_config.top_k == 20
+
+
+def test_transformers_sampler_declares_transformers_template_backend():
+    from twinkle.sampler import TransformersSampler
+
+    assert TransformersSampler.template_backend == 'transformers'

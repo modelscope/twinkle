@@ -517,6 +517,13 @@ class TransformersEngine(BaseSamplerEngine):
             import copy
             generation_config = copy.copy(self.model.generation_config)
             generation_config.return_dict_in_generate = True
+            # Passing a config alongside generate kwargs can otherwise let the model's
+            # default do_sample=False suppress temperature/top-p even when the request
+            # explicitly enabled sampling. Keep the copied config consistent with this
+            # request so Transformers does not silently ignore those flags.
+            for name in ('do_sample', 'temperature', 'top_p', 'top_k', 'repetition_penalty'):
+                if name in gen_kwargs:
+                    setattr(generation_config, name, gen_kwargs[name])
             gen_kwargs['generation_config'] = generation_config
         return gen_kwargs
 

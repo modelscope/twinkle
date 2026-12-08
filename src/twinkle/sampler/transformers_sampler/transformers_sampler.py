@@ -27,6 +27,7 @@ logger = get_logger()
 class TransformersSampler(Sampler):
     """Sample with ``AutoModelForCausalLM.generate()``."""
 
+    template_backend = 'transformers'
 
     def __init__(
         self,
