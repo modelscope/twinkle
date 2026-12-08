@@ -51,6 +51,10 @@ def test_mbpp_group_and_eval_protocol(monkeypatch):
         eval_count=64,
     )
     assert mbpp_benchmark.eval_set_digest(seed=1, count=64) == mbpp_benchmark.eval_set_digest(seed=2, count=64)
+    calibration = mbpp_benchmark.make_calibration_prompts(20, branches=3, seed=77102026)
+    assert len(calibration) == 60
+    assert {user_data_get(row["user_data"], "mbpp_payload")["task_id"] for row in calibration} == set(range(511, 531))
+    assert len({row["episode_id"] for row in calibration}) == 60
 
 
 def test_mbpp_terminal_reward_and_metrics():
@@ -76,6 +80,18 @@ def test_mbpp_terminal_reward_and_metrics():
     assert summary["test_pass_rate"] == 1.0
     assert summary["submission_rate"] == 1.0
     assert summary["invalid_tool_rate"] == 0.0
+
+
+def test_process_and_terminal_rewards_fit_the_value_range():
+    row = {
+        "episode_id": "episode",
+        "arq_turn_rewards": [1.0, 0.0],
+        "arq_turn_dones": [False, False],
+        "episode_end": {"reward": 1.0, "pass_rate": 1.0, "submitted": True},
+    }
+    result = mbpp_benchmark.finalize_rollout_rewards([row])[0]
+    assert sum(result["arq_turn_rewards"]) == 2.0
+    assert mbpp_benchmark.REWARD_MAX >= sum(result["arq_turn_rewards"])
 
 
 def test_mbpp_missing_score_is_rejected():

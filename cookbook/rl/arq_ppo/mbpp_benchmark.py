@@ -25,7 +25,8 @@ from cookbook.rl.envs._openenv import SYSTEM_PROMPT, TOOL_SCHEMA, _last_line, _o
 logger = get_logger()
 
 ENV_NAME = "mbpp"
-REWARD_MAX = 1.0
+# One visible-test process delta and one terminal score can both reach 1.0.
+REWARD_MAX = 2.0
 MAX_TURNS = int(os.environ.get("ARQ_MAX_TURNS", "6"))
 OFFICIAL_SPLITS = {
     "prompt": range(1, 11),
@@ -213,7 +214,7 @@ def finalize_rollout_rewards(rows: list[dict[str, Any]]) -> list[dict[str, Any]]
 
 
 def _sampling_seed(seed: int, task_id: int, sample_index: int, split: str) -> int:
-    salt = {"train": 0x54524149, "eval": 0x4556414C}[split]
+    salt = {"train": 0x54524149, "eval": 0x4556414C, "calibration": 0x43414C49}[split]
     return ((int(seed) ^ salt) * 1_000_003 + task_id * 10_007 + sample_index) & 0x7FFFFFFF
 
 
@@ -315,6 +316,18 @@ def make_eval_prompts(batch_size: int, *, seed: int, repeats: int = 1) -> list[d
         _prompt(copy.deepcopy(sample), seed=seed, split="eval", sample_index=repeat)
         for repeat in range(repeats)
         for sample in samples[:batch_size]
+    ]
+
+
+def make_calibration_prompts(count: int, *, branches: int, seed: int) -> list[dict[str, Any]]:
+    """Branch each fixed validation state into independent stochastic continuations."""
+    samples = official_split("validation")
+    if not 1 <= count <= len(samples) or branches < 2:
+        raise ValueError(f"calibration requires 1-{len(samples)} states and at least two branches")
+    return [
+        _prompt(copy.deepcopy(sample), seed=seed, split="calibration", sample_index=branch)
+        for sample in samples[:count]
+        for branch in range(branches)
     ]
 
 

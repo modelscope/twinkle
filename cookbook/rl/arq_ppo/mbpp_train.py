@@ -41,6 +41,13 @@ except ModuleNotFoundError as error:
     )
 from peft import LoraConfig
 
+try:
+    from mbpp_calibration import collect_calibration
+except ModuleNotFoundError as error:
+    if error.name != "mbpp_calibration":
+        raise
+    from cookbook.rl.arq_ppo.mbpp_calibration import collect_calibration
+
 import twinkle
 from twinkle import DeviceGroup, DeviceMesh, get_device_placement, get_logger
 from twinkle.advantage import GAEAdvantage, GRPOAdvantage
@@ -72,6 +79,10 @@ EVAL_SIZE = int(os.environ.get("ARQ_EVAL_SIZE", "64"))
 EVAL_SEED = int(os.environ.get("ARQ_EVAL_SEED", "99102026"))
 EVAL_REPEATS = int(os.environ.get("ARQ_EVAL_REPEATS", "1"))
 EVAL_BASE = os.environ.get("ARQ_EVAL_BASE", "0").lower() not in {"0", "false", "no"}
+CALIBRATION_SIZE = int(os.environ.get("ARQ_CALIBRATION_SIZE", "0"))
+CALIBRATION_BRANCHES = int(os.environ.get("ARQ_CALIBRATION_BRANCHES", "3"))
+CALIBRATION_SEED = int(os.environ.get("ARQ_CALIBRATION_SEED", "77102026"))
+CALIBRATION_PATH = os.environ.get("ARQ_CALIBRATION_PATH", f"mbpp-{ALGORITHM}-calibration.json")
 SAVE_STEPS = int(os.environ.get("ARQ_SAVE_STEPS", "10"))
 METRICS_PATH = os.environ.get("ARQ_MBPP_METRICS_PATH", f"mbpp-{ALGORITHM}-metrics.jsonl")
 LORA_TARGETS = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
@@ -93,6 +104,18 @@ def _loss_value(outputs: Any) -> float | None:
     if loss is None:
         return None
     return float(loss.detach().cpu() if hasattr(loss, "detach") else loss)
+
+
+def _process_hbm_metrics() -> dict[str, int]:
+    if DEVICE_TYPE != "NPU" or not hasattr(torch, "npu"):
+        return {}
+    try:
+        return {
+            "process_hbm_allocated_bytes": int(torch.npu.memory_allocated()),
+            "process_hbm_peak_bytes": int(torch.npu.max_memory_allocated()),
+        }
+    except (RuntimeError, AttributeError):
+        return {}
 
 
 def _episode_reward_rows(rows):
@@ -123,6 +146,10 @@ def _validate_config() -> None:
         raise ValueError("only ARQ and token-PPO may change rollouts per task; GRPO uses four")
     if min(MAX_STEPS, GROUP_SIZE, MAX_NEW_TOKENS, MAX_LENGTH, MICRO_BATCH_SIZE, PPO_EPOCHS) <= 0:
         raise ValueError("steps, group size, token limits, micro-batch, and PPO epochs must be positive")
+    if CALIBRATION_SIZE and ALGORITHM != "arq":
+        raise ValueError("Q/V calibration is only defined for ARQ")
+    if CALIBRATION_SIZE < 0 or CALIBRATION_SIZE > 90 or (CALIBRATION_SIZE and CALIBRATION_BRANCHES < 2):
+        raise ValueError("calibration requires 0-90 validation states and at least two branches")
 
 
 def main() -> None:
@@ -272,6 +299,7 @@ def main() -> None:
             prompts = make_sampled_prompts(step, sample_count=ROLLOUTS_PER_TASK, seed=SEED)
             rollout_rows = finalize_rollout_rewards(rollout(prompts))
             rollout_summary = summarize_rollouts(rollout_rows, value_token_ids)
+            rollout_finished = time.monotonic()
             rows = list(rollout_rows) if ALGORITHM == "grpo" else _trainable_rows(rollout_rows)
             if not rows:
                 raise RuntimeError(f"MBPP step {step} produced no trainable trajectories")
@@ -389,6 +417,9 @@ def main() -> None:
                     for name, values in (component_losses if ALGORITHM == "arq" else {}).items()
                 },
                 "step_seconds": time.monotonic() - started,
+                "rollout_seconds": rollout_finished - started,
+                "update_seconds": time.monotonic() - rollout_finished,
+                **_process_hbm_metrics(),
             }
             metrics_stream.write(json.dumps(metrics, ensure_ascii=False) + "\n")
             metrics_stream.flush()
@@ -407,6 +438,32 @@ def main() -> None:
                     critic.save(f"mbpp-{ALGORITHM}-critic-checkpoint-{step + 1}")
 
         record_evaluation("trained", rollout(eval_prompts))
+        if CALIBRATION_SIZE:
+            calibration = collect_calibration(
+                policy,
+                rollout,
+                arq,
+                states=CALIBRATION_SIZE,
+                branches=CALIBRATION_BRANCHES,
+                seed=CALIBRATION_SEED,
+            )
+            calibration_path = Path(CALIBRATION_PATH)
+            calibration_path.parent.mkdir(parents=True, exist_ok=True)
+            calibration_path.write_text(json.dumps(calibration, ensure_ascii=False, indent=2), encoding="utf-8")
+            metrics_stream.write(
+                json.dumps(
+                    {
+                        "event": "calibration",
+                        "algorithm": ALGORITHM,
+                        "train_seed": SEED,
+                        **calibration["summary"],
+                    },
+                    ensure_ascii=False,
+                )
+                + "\n"
+            )
+            metrics_stream.flush()
+            logger.info("calibration summary=%s", calibration["summary"])
 
     policy.save(f"mbpp-{ALGORITHM}-final")
     if critic is not None:
