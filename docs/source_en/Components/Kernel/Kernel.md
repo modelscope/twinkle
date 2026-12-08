@@ -95,6 +95,36 @@ model = kernelize(model, {**DEFAULT_KERNEL_CONFIG,
 })
 ```
 
+### Ascend GeGLU
+
+For Gemma 3 training on Ascend, opt in once with `kernelize`. The default Gemma
+mapping stays unchanged. The forward pass computes all rows, but GeGLU saves
+only valid rows for backward when the batch has right padding.
+
+```python
+from twinkle.kernel import KernelChoice, kernelize
+from twinkle.kernel.ops.geglu.npu import right_padded_batch
+
+target = 'transformers.models.gemma3.modeling_gemma3.Gemma3MLP.forward'
+kernelize(model, {target: KernelChoice(op='geglu', backends=('npu',))})
+
+# For each microbatch, pass the valid prefix lengths from the data collator.
+with right_padded_batch(lengths, input_ids.size(1), input_ids.device, check_padding_grad=True):
+    loss = model(input_ids=input_ids, attention_mask=attention_mask, labels=labels).loss
+    loss.backward()
+```
+
+For a batch padded to width 8, `lengths=[3, 8]` keeps the first three tokens of
+the first sequence and all eight of the second. Supply these lengths on the CPU
+and include prompt tokens even when their labels are masked. Use this only when
+the upstream gradient at every padded MLP output is zero. The check above
+synchronizes the device, so disable it after validating the training setup.
+
+Keep the context active through backward for activation checkpointing. Compact
+storage supports first-order gradients with `gelu_pytorch_tanh` and matching
+FP32 or BF16 projections. Outside the context, the MLP uses its usual activation
+and multiplication.
+
 ### String key + direct impl (bypass selection)
 
 ```python

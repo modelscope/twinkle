@@ -68,6 +68,32 @@ model = kernelize(model, {**DEFAULT_KERNEL_CONFIG,
 })
 ```
 
+### 昇腾 GeGLU
+
+在昇腾上训练 Gemma 3 时，调用一次 `kernelize` 即可启用 NPU 后端。Gemma 的默认配置保持不变。
+对于右侧填充的微批次，GeGLU 仍计算所有位置的前向结果，只为反向传播保存有效位置的激活值。
+
+```python
+from twinkle.kernel import KernelChoice, kernelize
+from twinkle.kernel.ops.geglu.npu import right_padded_batch
+
+target = 'transformers.models.gemma3.modeling_gemma3.Gemma3MLP.forward'
+kernelize(model, {target: KernelChoice(op='geglu', backends=('npu',))})
+
+# 每个微批次都要传入数据整理阶段记录的有效前缀长度。
+with right_padded_batch(lengths, input_ids.size(1), input_ids.device, check_padding_grad=True):
+    loss = model(input_ids=input_ids, attention_mask=attention_mask, labels=labels).loss
+    loss.backward()
+```
+
+例如，填充后宽度为 8 时，`lengths=[3, 8]` 表示第一条序列保留前 3 个位置，第二条保留全部 8 个位置。
+请在 CPU 端提供长度，即使提示词的标签已被屏蔽，也要计入提示词长度。
+仅当所有填充位置在 MLP 输出处的上游梯度均为零时，才能使用此优化。
+示例中的梯度检查会触发设备同步，确认训练配置满足条件后可关闭。
+
+使用激活检查点时，需在上下文内完成反向传播。紧凑存储仅支持一阶梯度，要求激活函数为
+`gelu_pytorch_tanh`，且两路投影均为 FP32 或均为 BF16。离开上下文后，MLP 沿用原有的激活函数和乘法。
+
 ### 字符串 key + 直接 impl（绕过选择）
 
 ```python
