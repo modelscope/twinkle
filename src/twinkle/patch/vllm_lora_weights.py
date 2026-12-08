@@ -80,6 +80,13 @@ class VLLMLoraWeights(Patch):
                 if isinstance(lora_request, TensorLoRARequest):
                     peft_config = lora_request.peft_config
                     lora_tensors = lora_request.lora_tensors
+                    _raw = [
+                        (k, tuple(v.shape))
+                        for k, v in sorted(lora_tensors.items())
+                        if "layers.0.self_attn" in k
+                        and isinstance(v, torch.Tensor)
+                    ]
+                    print("[MOPD_RAW_LORA_TENSORS]", _raw[:30], flush=True)
                     peft_helper = PEFTHelper.from_dict(peft_config)
                 else:
                     lora_path = get_adapter_absolute_path(lora_request.lora_path)
@@ -94,8 +101,38 @@ class VLLMLoraWeights(Patch):
                 # (align with vllm.lora.worker_manager.WorkerLoRAManager._load_adapter)
                 model = self._adapter_manager.model
                 hf_to_vllm_mapper = getattr(model, 'hf_to_vllm_mapper', None)
-                if hf_to_vllm_mapper is not None and hasattr(hf_to_vllm_mapper, 'get_unstacked_mapper'):
-                    hf_to_vllm_mapper = hf_to_vllm_mapper.get_unstacked_mapper()
+                if hf_to_vllm_mapper is not None and hasattr(hf_to_vllm_mapper, 'orig_to_new_stacked'):
+                    from dataclasses import replace as _replace_mapper
+
+                    _stacked_before = dict(hf_to_vllm_mapper.orig_to_new_stacked)
+
+                    # LoRA parser uses _map_name(), which drops shard IDs.
+                    # Preserve original q/k/v names so LoRA manager can pack
+                    # them correctly through packed_modules_mapping.
+                    hf_to_vllm_mapper = _replace_mapper(
+                        hf_to_vllm_mapper,
+                        orig_to_new_stacked={},
+                    )
+
+                    print(
+                        "[MOPD_UNSTACKED_MAPPER]",
+                        f"before={_stacked_before}",
+                        f"after={hf_to_vllm_mapper.orig_to_new_stacked}",
+                        flush=True,
+                    )
+
+                    for _name in (
+                        "model.layers.0.self_attn.q_proj.lora_A.weight",
+                        "model.layers.0.self_attn.k_proj.lora_A.weight",
+                        "model.layers.0.self_attn.v_proj.lora_A.weight",
+                    ):
+                        print(
+                            "[MOPD_MAP_TEST]",
+                            _name,
+                            "=>",
+                            hf_to_vllm_mapper._map_name(_name),
+                            flush=True,
+                        )
 
                 lora_request_kwargs = {
                     'peft_helper': peft_helper,
@@ -128,6 +165,20 @@ class VLLMLoraWeights(Patch):
                     )
             except Exception as e:
                 raise e
+
+            _debug_loras = getattr(lora, "loras", None)
+            _debug_rows = []
+            if isinstance(_debug_loras, dict):
+                for _name, _weights in sorted(_debug_loras.items()):
+                    if "layers.0.self_attn" in _name:
+                        _a = getattr(_weights, "lora_a", None)
+                        _b = getattr(_weights, "lora_b", None)
+                        _debug_rows.append((
+                            _name,
+                            tuple(_a.shape) if isinstance(_a, torch.Tensor) else None,
+                            tuple(_b.shape) if isinstance(_b, torch.Tensor) else None,
+                        ))
+            print("[MOPD_LORA_MODEL_KEYS]", _debug_rows, flush=True)
 
             if hasattr(self.lora_config, 'lora_extra_vocab_size'):
                 if lora.extra_vocab_size > self.lora_config.lora_extra_vocab_size:

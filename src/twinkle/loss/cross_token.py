@@ -1034,13 +1034,17 @@ class CrossTokenLoss(Loss):
             spans: list = []
             for pos in range(len(ids)):
                 prefix = tokenizer.decode(
-                    ids[: pos + 1], skip_special_tokens=False
+                    ids[: pos + 1],
+                    skip_special_tokens=False,
+                    clean_up_tokenization_spaces=False,
                 )
                 if pos == 0:
                     prev_len = 0
                 else:
                     prev = tokenizer.decode(
-                        ids[:pos], skip_special_tokens=False
+                        ids[:pos],
+                        skip_special_tokens=False,
+                        clean_up_tokenization_spaces=False,
                     )
                     prev_len = len(prev)
                 end = len(prefix)

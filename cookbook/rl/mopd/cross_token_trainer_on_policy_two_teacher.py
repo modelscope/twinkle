@@ -236,7 +236,10 @@ def create_dataset():
     # Convert question into standard chat messages.
     # Ground-truth answers are intentionally excluded.
     raw_rows = raw_dataset.dataset
-    sample_count = min(10000, len(raw_rows))
+    fixed_sample_count = int(os.environ.get('FIXED_SAMPLE_COUNT', 4))
+    if fixed_sample_count <= 0 or len(raw_rows) < fixed_sample_count:
+        raise RuntimeError(f"Need {fixed_sample_count} fixed prompts, got {len(raw_rows)}")
+    sample_count = fixed_sample_count
 
     prompt_data = []
 
@@ -257,6 +260,20 @@ def create_dataset():
 
     if not prompt_data:
         raise RuntimeError("No valid GSM8K prompts were loaded.")
+
+    # FIXED_OVERFIT_DATASET
+    fixed_samples = int(os.environ.get('FIXED_OVERFIT_SAMPLES', '0'))
+    fixed_repeats = max(1, int(os.environ.get('FIXED_OVERFIT_REPEATS', '1')))
+
+    if fixed_samples > 0:
+        fixed_prompts = prompt_data[:fixed_samples]
+        if not fixed_prompts:
+            raise RuntimeError("Fixed overfit dataset is empty.")
+        prompt_data = fixed_prompts * fixed_repeats
+        logger.info(
+            f"FIXED OVERFIT: unique_prompts={len(fixed_prompts)}, "
+            f"repeats={fixed_repeats}, total_rows={len(prompt_data)}"
+        )
 
     logger.info(
         f'Loaded {len(prompt_data)} GSM8K prompts '
@@ -513,7 +530,7 @@ def train():
     student_sampler = vLLMSampler(
         model_id=STUDENT_MODEL_ID,
         engine_args={
-            'gpu_memory_utilization': 0.75,
+            'gpu_memory_utilization': 0.68,
             'max_model_len': 4096,
             'enable_lora': True,
             'max_lora_rank': 8,
@@ -582,10 +599,42 @@ def train():
         logger.info('  dynamic_loss_scaling=enabled')
 
     # ── Training Loop (On-Policy) ─────────────────────────────────────────────
+    output_dir = os.environ.get(
+        'MOPD_OUTPUT_DIR', '/workspace/outputs/mopd_e2e_3step',
+    )
+    initial_path = student_model.save(
+        'cross-token-on-policy-initial',
+        output_dir=output_dir,
+        adapter_name=ADAPTER_NAME,
+    )
+    logger.info(f'Initial adapter checkpoint saved to: {initial_path}')
+
     optim_step = 1
-    for batch in dataloader:
-        if optim_step > MAX_STEPS:
-            break
+    max_attempts = int(os.environ.get('MAX_ATTEMPTS', MAX_STEPS * 3))
+    attempts = 0
+    dataloader_iter = iter(dataloader)
+
+    while optim_step <= MAX_STEPS:
+        try:
+            batch = next(dataloader_iter)
+        except StopIteration:
+            logger.info(
+                f'Fixed prompt dataset exhausted; restarting iterator '
+                f'(updates={optim_step - 1}/{MAX_STEPS}).'
+            )
+            dataloader_iter = iter(dataloader)
+            try:
+                batch = next(dataloader_iter)
+            except StopIteration as exc:
+                raise RuntimeError('DataLoader is empty.') from exc
+
+        attempts += 1
+        if attempts > max_attempts:
+            raise RuntimeError(
+                f'Max attempts reached: {attempts - 1}; '
+                f'successful updates: {optim_step - 1}/{MAX_STEPS}'
+            )
+
         if callable(batch):
             batch = batch()
 
@@ -611,13 +660,20 @@ def train():
             for resp in sample_response
             for seq in resp.sequences
         ]
+        generated_lengths = []
         valid_pairs = []
         for resp, seq in pairs:
             gen_len = (
                     len(seq.new_input_feature['input_ids'])
                     - len(resp.prompt_token_ids)
             )
+            generated_lengths.append(gen_len)
             valid_pairs.append(gen_len >= MIN_GEN_TOKENS)
+
+        logger.info(
+            f'[Step {optim_step}] generated_tokens={generated_lengths} '
+            f'valid_samples={sum(valid_pairs)}/{len(valid_pairs)}'
+        )
         if not any(valid_pairs):
             logger.warning(
                 f'[Step {optim_step}] all samples filtered (short generation), '
@@ -723,11 +779,10 @@ def train():
         student_model.clip_grad_and_step(adapter_name=ADAPTER_NAME)
 
         # ── Logging ───────────────────────────────────────────────────────────
-        if optim_step > 0 and optim_step % 2 == 0:
-            metric = student_model.calculate_metric(
-                is_training=True, adapter_name=ADAPTER_NAME,
-            )
-            logger.info(f'[Step {optim_step}/{MAX_STEPS}] {metric}')
+        metric = student_model.calculate_metric(
+            is_training=True, adapter_name=ADAPTER_NAME,
+        )
+        logger.info(f'[Update {optim_step}/{MAX_STEPS}] {metric}')
 
         # ── Checkpoint ────────────────────────────────────────────────────────
         if optim_step > 0 and optim_step % 100 == 0:
@@ -739,12 +794,17 @@ def train():
         optim_step += 1
 
     # ── Save final checkpoint ─────────────────────────────────────────────────
-    student_model.save(
-        'cross-token-on-policy-final', adapter_name=ADAPTER_NAME,
+    final_path = student_model.save(
+        'cross-token-on-policy-final',
+        output_dir=output_dir,
+        adapter_name=ADAPTER_NAME,
+        save_optimizer=True,
+        consumed_train_samples=optim_step - 1,
     )
+    logger.info(f'Final checkpoint saved to: {final_path}')
 
     logger.info(
-        f'CrossToken on-policy training completed after {optim_step} steps.'
+        f'CrossToken on-policy training completed after {optim_step - 1} successful updates.'
     )
 
 
