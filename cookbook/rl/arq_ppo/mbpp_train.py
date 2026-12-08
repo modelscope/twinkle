@@ -84,6 +84,7 @@ CALIBRATION_BRANCHES = int(os.environ.get("ARQ_CALIBRATION_BRANCHES", "3"))
 CALIBRATION_SEED = int(os.environ.get("ARQ_CALIBRATION_SEED", "77102026"))
 CALIBRATION_PATH = os.environ.get("ARQ_CALIBRATION_PATH", f"mbpp-{ALGORITHM}-calibration.json")
 SAVE_STEPS = int(os.environ.get("ARQ_SAVE_STEPS", "10"))
+SAVE_FINAL = os.environ.get("ARQ_SAVE_FINAL", "1").lower() not in {"0", "false", "no"}
 METRICS_PATH = os.environ.get("ARQ_MBPP_METRICS_PATH", f"mbpp-{ALGORITHM}-metrics.jsonl")
 LORA_TARGETS = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
 ARQ_VARIANT = os.environ.get("ARQ_VARIANT", "baseline")
@@ -465,9 +466,10 @@ def main() -> None:
             metrics_stream.flush()
             logger.info("calibration summary=%s", calibration["summary"])
 
-    policy.save(f"mbpp-{ALGORITHM}-final")
-    if critic is not None:
-        critic.save(f"mbpp-{ALGORITHM}-critic-final")
+    if SAVE_FINAL:
+        policy.save(f"mbpp-{ALGORITHM}-final")
+        if critic is not None:
+            critic.save(f"mbpp-{ALGORITHM}-critic-final")
 
 
 if __name__ == "__main__":
