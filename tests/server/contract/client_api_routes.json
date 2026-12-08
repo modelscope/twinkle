@@ -80,6 +80,11 @@
       "response": "CheckpointsListResponse",
       "statusCode": 200
     },
+    "GET /twinkle/admin/lora_usage": {
+      "body": [],
+      "response": "LoraUsageResponse",
+      "statusCode": 200
+    },
     "GET /twinkle/capacity_info": {
       "body": [],
       "response": "CapacityInfoResponse",

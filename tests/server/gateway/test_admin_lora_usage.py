@@ -1,13 +1,10 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 from __future__ import annotations
-
 import logging
 
 import pydantic
 import pytest
 from fastapi.testclient import TestClient
-from typer.testing import CliRunner
-
 from twinkle_server.cli.app import app as cli_app
 from twinkle_server.config.application_spec import ServerArgs
 from twinkle_server.deployment import build_deployment_app
@@ -15,6 +12,7 @@ from twinkle_server.gateway.app import GatewayServer
 from twinkle_server.gateway.openai_handlers import _register_api_key_gate
 from twinkle_server.gateway.twinkle_handlers import _register_gateway_twinkle_routes
 from twinkle_server.identity import USER_ID_KEY_ENV, tenant_fingerprint
+from typer.testing import CliRunner
 
 
 def _build_gateway_test_app(gateway: object) -> TestClient:

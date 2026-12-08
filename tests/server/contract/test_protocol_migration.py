@@ -29,6 +29,7 @@ TrainingRunsResponse UnloadAdapterPathsRequest UploadToHubRequest VLM_TENSOR_FIE
 WeightsInfoResponse WireInputBatch WireInputFeature WireInputs WireMessage WireTrajectory ZeroGradResponse backend_kwarg
 backend_only declared_wire_keys export_batch fields_with_role passthrough read_backend_only read_field_role
 TaskHeadTemperaturesRequest TaskHeadTemperaturesResponse
+LoraUsageResponse PoolLoraUsage
 """.split())
 
 
@@ -36,7 +37,7 @@ def test_protocol_exports_match_committed_snapshot() -> None:
     import twinkle.protocol.types as types
 
     assert set(types.__all__) == _MIGRATED_NAMES
-    assert len(types.__all__) == 125
+    assert len(types.__all__) == 127
     assert 'ErrorResponse' not in types.__all__
 
 
