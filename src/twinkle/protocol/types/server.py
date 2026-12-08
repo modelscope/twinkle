@@ -1,6 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 from pydantic import BaseModel, Field
-from typing import List
+from typing import List, Literal
 
 from .base import ResponseModel, StrictRequest
 
@@ -59,3 +59,18 @@ class CapacityInfoResponse(ResponseModel):
     max_loras: int
     used_loras: int
     free_loras: int
+
+
+class PoolLoraUsage(ResponseModel):
+    """Point-in-time LoRA slot occupancy for one training pool."""
+    base_model: str
+    mode: Literal['lora', 'full']
+    max_loras: int | None
+    used_loras: int
+    free_loras: int | None
+    tenants: dict[str, int]
+
+
+class LoraUsageResponse(ResponseModel):
+    """Point-in-time LoRA occupancy across training pools, keyed by tenant fingerprint."""
+    pools: list[PoolLoraUsage]

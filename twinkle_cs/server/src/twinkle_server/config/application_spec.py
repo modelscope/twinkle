@@ -152,6 +152,7 @@ class ServerArgs(_ArgsBase):
     # '/api/v1' here (keeps the ray-serve entry route aligned); an explicit route_prefix wins.
     route_prefix: str | None = '/api/v1'
     api_key: str | None = None
+    admin_token: str | None = Field(default=None, min_length=1)
     owned_by: str = 'twinkle'
 
 

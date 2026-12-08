@@ -7,7 +7,7 @@ import logging
 import time
 import traceback
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from datetime import datetime
 from typing import Any, Protocol
 
@@ -18,13 +18,15 @@ from twinkle_server.exceptions import (
     ResourceNotFoundError,
     ResourceQuotaExceededError,
     TrainingExpiredError,
+    TwinkleServerError,
 )
-from twinkle_server.identity import tenant_fingerprint
+from twinkle_server.identity import USER_ID_KEY_ENV, tenant_fingerprint, user_id_key
 from twinkle_server.resources.allocation import CapacityUnavailableError
 from twinkle_server.resources.instances import InstanceLifecycle
 from twinkle_server.state.models import FutureFailureRecord
 from twinkle_server.state.training_records import (
     LIVE_INSTANCES,
+    OCCUPIED_TRAINING,
     TERMINAL_TRAINING,
     CreateTraining,
     InstanceRecord,
@@ -57,6 +59,32 @@ class InstanceDriver(Protocol):
     async def verify_operation(self, instance: InstanceRecord, request_id: str) -> dict[str, Any]: ...
 
     async def recover_orphans(self) -> None: ...
+
+
+def _pool_lora_usage(
+    spec: TrainingModelConfig,
+    trainings: Iterable[TrainingRecord],
+    fingerprint_fn: Callable[[str | None], str | None],
+) -> dict[str, Any]:
+    tenants: dict[str, int] = {}
+    used = 0
+    for training in trainings:
+        if (training.base_model, training.mode) != spec.key or training.state not in OCCUPIED_TRAINING:
+            continue
+        fp = fingerprint_fn(training.token)
+        assert fp is not None
+        tenants[fp] = tenants.get(fp, 0) + 1
+        used += 1
+    max_loras = spec.capacity * spec.config.max_replicas if spec.config.max_replicas is not None else None
+    free_loras = max(0, max_loras - used) if max_loras is not None else None
+    return {
+        "base_model": spec.name,
+        "mode": spec.mode,
+        "max_loras": max_loras,
+        "used_loras": used,
+        "free_loras": free_loras,
+        "tenants": tenants,
+    }
 
 
 def failure_for(exc: Exception) -> FutureFailureRecord:
@@ -900,6 +928,18 @@ class TrainingController:
             logger.exception("Operation reconciliation deferred for %s", request_id)
         finally:
             self._reconciling.discard(request_id)
+
+    async def lora_usage(self) -> dict[str, Any]:
+        """Point-in-time occupancy snapshot per pool, computed under the decision lock."""
+        if user_id_key() is None:
+            raise TwinkleServerError(
+                f"{USER_ID_KEY_ENV} must be configured to compute tenant fingerprints.",
+                error_code=503,
+            )
+        async with self._lock:
+            trainings = tuple(self.trainings.values())
+            pools = [_pool_lora_usage(spec, trainings, tenant_fingerprint) for spec in self.config.models]
+        return {"pools": pools}
 
     async def wait_for_jobs(self) -> None:
         await self.lifecycle.join()

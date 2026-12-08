@@ -578,7 +578,7 @@ def _register_api_key_gate(app: FastAPI, self_fn: Callable[[], GatewayServer]) -
             prefix = (gateway.route_prefix or '').rstrip('/')
             if prefix and path.startswith(prefix):
                 path = path[len(prefix):] or '/'
-            if path not in open_paths:
+            if path not in open_paths and not path.startswith('/twinkle/admin/'):
                 denied = _deny_without_key(request, gateway.api_key)
                 if denied is not None:
                     return denied

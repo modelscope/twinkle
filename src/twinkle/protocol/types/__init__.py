@@ -25,7 +25,8 @@ from .sampler import (EncodeRequest, SampledSequenceModel, SamplerAddAdapterRequ
                       SampleResponseModelList,
                       SamplerSetTemplateRequest, SamplerSetTemplateResponse, SamplingMaskModel)
 from .server import (CapacityInfoResponse, CheckpointPathResponse, ClientFeatures, DeleteCheckpointResponse,
-                     GetServerCapabilitiesResponse, HealthResponse, ProtocolLimits, SupportedModel, WeightsInfoRequest)
+                     GetServerCapabilitiesResponse, HealthResponse, LoraUsageResponse, PoolLoraUsage, ProtocolLimits,
+                     SupportedModel, WeightsInfoRequest)
 from .session import CreateSessionRequest, CreateSessionResponse, SessionHeartbeatRequest, SessionHeartbeatResponse
 from .training import (Checkpoint, CheckpointsListResponse, CreateModelRequest, Cursor, LoraConfig,
                        ParsedCheckpointTwinklePath, TrainingRun, TrainingRunsResponse, WeightsInfoResponse)
@@ -141,6 +142,8 @@ __all__ = [
     'DeleteCheckpointResponse',
     'GetServerCapabilitiesResponse',
     'HealthResponse',
+    'LoraUsageResponse',
+    'PoolLoraUsage',
     'ProtocolLimits',
     'SupportedModel',
     'WeightsInfoRequest',

@@ -811,3 +811,91 @@ async def test_two_device_lora_capacity_shares_two_instances_and_releases_them()
         assert all(instance.state == 'STOPPED' for instance in controller.instances.values())
     finally:
         await controller.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_lora_usage_counts_occupied_states_per_pool_and_fingerprints_tenants(monkeypatch):
+    from tests.server.state.fake_backend import FakeBackend
+    from twinkle_server.identity import USER_ID_KEY_ENV, tenant_fingerprint
+
+    monkeypatch.setenv(USER_ID_KEY_ENV, 'test-hmac-secret-key')
+    controller, state, runtime, _ = await setup(backend=FakeBackend(), max_replicas=2)
+    allow_release, allow_create = asyncio.Event(), asyncio.Event()
+    release_task = None
+    try:
+        active_id = await create(controller, state, 'active-a', token='token-a')
+        released_id = await create(controller, state, 'released-c', token='token-c')
+        await controller.release(released_id, 'token-c', 'session')
+
+        # Create a CLOSING training by blocking release_training.
+        closing_id = await create(controller, state, 'closing-b', token='token-b')
+        release_entered = asyncio.Event()
+        original_release = runtime.release_training
+
+        async def hold_release(instance, training):
+            release_entered.set()
+            await allow_release.wait()
+            await original_release(instance, training)
+
+        runtime.release_training = hold_release
+        release_task = asyncio.create_task(controller.release(closing_id, 'token-b', 'session'))
+        await release_entered.wait()
+
+        # Create a PENDING training by blocking create_training.
+        create_entered = asyncio.Event()
+        original_create = runtime.create_training
+
+        async def hold_create(instance, training, req):
+            create_entered.set()
+            await allow_create.wait()
+            await original_create(instance, training, req)
+
+        runtime.create_training = hold_create
+        await controller.create(request('pending-a', token='token-a'))
+        await create_entered.wait()
+
+        snapshot = await controller.lora_usage()
+        pools = {(p['base_model'], p['mode']): p for p in snapshot['pools']}
+
+        lora_pool = pools[('small', 'lora')]
+        assert lora_pool['max_loras'] == 10
+        assert lora_pool['used_loras'] == 3
+        assert lora_pool['free_loras'] == 7
+        assert lora_pool['tenants'] == {
+            tenant_fingerprint('token-a'): 2,
+            tenant_fingerprint('token-b'): 1,
+        }
+        assert 'token-a' not in lora_pool['tenants']
+        assert 'token-b' not in lora_pool['tenants']
+        assert tenant_fingerprint('token-c') not in lora_pool['tenants']
+        assert controller.trainings[active_id].state == 'ACTIVE'
+
+        full_pool = pools[('small-full', 'full')]
+        assert full_pool['max_loras'] is None
+        assert full_pool['used_loras'] == 0
+        assert full_pool['free_loras'] is None
+        assert full_pool['tenants'] == {}
+    finally:
+        allow_release.set()
+        allow_create.set()
+        if release_task is not None:
+            await release_task
+        await controller.wait_for_jobs()
+        await controller.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_lora_usage_fails_with_503_when_user_id_key_unconfigured(monkeypatch):
+    from tests.server.state.fake_backend import FakeBackend
+    from twinkle_server.exceptions import TwinkleServerError
+    from twinkle_server.identity import USER_ID_KEY_ENV
+
+    monkeypatch.delenv(USER_ID_KEY_ENV, raising=False)
+    controller, _, _, _ = await setup(backend=FakeBackend(), max_replicas=1)
+    try:
+        with pytest.raises(TwinkleServerError) as exc_info:
+            await controller.lora_usage()
+        assert exc_info.value.error_code == 503
+    finally:
+        await controller.shutdown()
+

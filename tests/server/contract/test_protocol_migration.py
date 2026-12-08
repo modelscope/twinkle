@@ -29,6 +29,7 @@ TrainingRunsResponse UnloadAdapterPathsRequest UploadToHubRequest VLM_TENSOR_FIE
 WeightsInfoResponse WireInputBatch WireInputFeature WireInputs WireMessage WireTrajectory ZeroGradResponse backend_kwarg
 backend_only declared_wire_keys export_batch fields_with_role passthrough read_backend_only read_field_role
 TaskHeadTemperaturesRequest TaskHeadTemperaturesResponse
+LoraUsageResponse PoolLoraUsage
 """.split())
 
 

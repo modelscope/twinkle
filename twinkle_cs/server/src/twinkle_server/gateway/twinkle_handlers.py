@@ -14,7 +14,7 @@ from twinkle_server.checkpoint import create_checkpoint_manager, TrainingRunMana
 from twinkle_server.exceptions import RequestRejectedError, ResourceNotFoundError
 from twinkle_server.lifecycle.envelope import envelope_from_record
 from twinkle_server.lifecycle.poll_config import long_poll_window
-from twinkle_server.middleware.auth import get_token_from_request
+from twinkle_server.middleware.auth import get_token_from_request, verify_admin_token
 from twinkle.utils.logger import get_logger
 from .use_cases import delete_checkpoint, poll_future
 
@@ -31,6 +31,28 @@ def _register_gateway_twinkle_routes(app: FastAPI, self_fn: Callable[[], Gateway
     ) -> types.CapacityInfoResponse:
         info = await self.state.get_capacity_info()
         return types.CapacityInfoResponse(**info)
+
+    def require_admin_token(
+            request: Request,
+            self: GatewayServer = Depends(self_fn),
+    ) -> None:
+        verify_admin_token(request, getattr(self, 'admin_token', None))
+
+    @app.get(
+        '/twinkle/admin/lora_usage',
+        response_model=types.LoraUsageResponse,
+        dependencies=[Depends(require_admin_token)],
+    )
+    async def get_admin_lora_usage(
+            request: Request,
+            self: GatewayServer = Depends(self_fn),
+    ) -> types.LoraUsageResponse:
+        """Return a point-in-time LoRA occupancy snapshot keyed by tenant fingerprint.
+
+        Advisory read: callers that need reservation guarantees must serialize their
+        own admission loop rather than relying on cross-request atomicity here.
+        """
+        return types.LoraUsageResponse(**await self.get_lora_usage())
 
     @app.get('/twinkle/healthz', response_model=types.HealthResponse)
     async def healthz(request: Request) -> types.HealthResponse:

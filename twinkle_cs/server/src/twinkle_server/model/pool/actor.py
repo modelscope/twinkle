@@ -179,6 +179,10 @@ class TrainingControllerActor:
             "instances": instances,
         }
 
+    async def lora_usage(self):
+        await self.initialize()
+        return await self.core.lora_usage()
+
     async def shutdown(self):
         if not self._initialization.done():
             self._initialization.cancel()
