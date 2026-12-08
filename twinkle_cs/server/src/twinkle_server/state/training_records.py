@@ -11,6 +11,7 @@ from .models import ModelRecord, RuntimeContext
 TrainingState = Literal["PENDING", "ACTIVE", "CLOSING", "RELEASED", "EXPIRED", "FAILED", "CANCELLED"]
 InstanceState = Literal["ALLOCATING", "STARTING", "READY", "RESETTING", "DRAINING", "STOPPED", "QUARANTINED"]
 TERMINAL_TRAINING = frozenset({"RELEASED", "EXPIRED", "FAILED", "CANCELLED"})
+OCCUPIED_TRAINING = frozenset({"PENDING", "ACTIVE", "CLOSING"})
 LIVE_INSTANCES = frozenset({"ALLOCATING", "STARTING", "READY", "RESETTING"})
 
 
