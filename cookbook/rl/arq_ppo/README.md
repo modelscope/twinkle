@@ -79,6 +79,28 @@ ARQ 与 PPO 的 step 时间接近，但 ARQ 只需单卡，PPO 需要 policy、c
 双卡。第三个 seed 上 PPO 最好，因此该表只说明 Process-MBPP 是 ARQ 的
 适用环境之一，不构成通用排名；更长训练、更大固定 eval 和资源测量仍需单独验证。
 
+该初步表保留最早 `reward_max=1` 的历史配置。后续校准发现过程奖励可为负，
+因此新实验按完整轨迹契约设置 `reward_max=MAX_TURNS+1`，覆盖每 turn 的正负
+过程增量和终局奖励；新旧配置不混算。
+
+长训练可同时启用固定 64 条 test eval 和 20 个 validation 状态、每状态
+3 条 continuation 的 Q/V 校准：
+
+```bash
+OPENENV_BASE_URL=http://127.0.0.1:18000 \
+ARQ_ALGORITHM=arq ARQ_VARIANT=q_v ARQ_ROLLOUTS_PER_TASK=1 \
+ARQ_MODEL_ID='ms://Qwen/Qwen3.5-4B' \
+ARQ_MAX_STEPS=100 ARQ_EVAL_SIZE=64 ARQ_SAVE_STEPS=0 ARQ_SAVE_FINAL=0 \
+ARQ_CALIBRATION_SIZE=20 ARQ_CALIBRATION_BRANCHES=3 \
+ARQ_CALIBRATION_PATH='mbpp-arq-calibration.json' \
+ARQ_MBPP_METRICS_PATH='mbpp-arq-metrics.jsonl' \
+python cookbook/rl/arq_ppo/mbpp_train.py
+```
+
+校准不回传梯度。它比较首个 turn 的 Q/V 与实际 continuation return，输出
+Spearman 相关、MAE、bias、最优 continuation 命中率和 regret；`out_of_range_returns`
+必须为 0。train、validation、test 使用官方互斥 split，校准集不会进入训练或固定评测。
+
 ## 普通用户最短路径
 
 默认路径只需要 `attach -> sampling_params -> train` 三步。它统一处理值词元、
