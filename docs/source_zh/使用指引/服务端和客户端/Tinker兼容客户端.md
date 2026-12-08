@@ -6,7 +6,7 @@ Tinker Client 适用于已有 Tinker 训练代码的场景。通过 `init_tinker
 
 兼容层接受 `cross_entropy` 和 `importance_sampling`。兼容层尚未实现 `ppo`、`cispo`、`dro`，会在任务入队、修改梯度之前返回 HTTP 400，不会自动替换成交叉熵。
 
-为兼容已有 Twinkle cookbook，`importance_sampling` 保留 Twinkle 的 **GRPO loss**：使用 PPO 风格裁剪（默认 `epsilon=0.2`）、可选 KL 惩罚（默认 `beta=0`），并按序列取平均。这与 Tinker 的[不裁剪、按 token 求和的 IS 目标](https://tinker-docs.thinkingmachines.ai/tinker/losses/importance-sampling/)不同，不能作为 Tinker IS 的完全等价替代。
+为兼容已有 Twinkle cookbook，`importance_sampling` 保留 Twinkle 的 **GRPO loss**：使用 PPO 风格裁剪（默认 `epsilon=0.2`）、可选 KL 惩罚（默认 `beta=0`），并按序列取平均。这与 Tinker 的 [不裁剪、按 token 求和的 IS 目标](https://tinker-docs.thinkingmachines.ai/tinker/losses/importance-sampling/) 不同，不能作为 Tinker IS 的完全等价替代。
 
 Twinkle 的 DPO 扩展也使用 `importance_sampling`，要求**每条** datum 都提供 `ref_logps`，并按 chosen/rejected 交替排列。每个数据并行分片都必须收到完整配对，单卡同样如此。普通 RL 样本不需要配对：数据并行数为 1 时，batch 为 1 或 3 均有效，但仍受通常的 token 和速率限制。
 

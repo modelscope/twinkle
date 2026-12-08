@@ -1,6 +1,6 @@
 # CheckpointEngine
 
-CheckpointEngine (检查点引擎) 是用于在训练器和推理进程之间同步模型权重的组件,主要用于 RLHF 训练中 Actor 模型和 Rollout 采样器之间的权重同步。
+CheckpointEngine (检查点引擎) 是用于在训练器和推理进程之间同步模型权重的组件，主要用于 RLHF 训练中 Actor 模型和 Rollout 采样器之间的权重同步。
 
 `CheckpointEngineManager` 提供四种模式：
 
@@ -29,7 +29,7 @@ manager.sync_weights()          # 每个训练 step 后调用，阻塞到全部�
 | `model` / `sampler` | 权重发送方（训练模型）与接收方（采样器；`sync_ema` 时是参考模型） |
 | `mode` | `auto` / `naive` / `colocate` / `standalone`，见上 |
 | `platform` | 设备平台，决定选哪个传输引擎；不传时按两端能力推断 |
-| `sync_backend` | `'full'`（默认）每次全量；`'delta_sharded'` 只传变化，见[增量同步](Incremental-Sync.md) |
+| `sync_backend` | `'full'`（默认）每次全量；`'delta_sharded'` 只传变化，见 [增量同步](Incremental-Sync.md) |
 | `delta_config` | `DeltaSyncConfig`，delta 模式的配置 |
 | `channel` | 传输通道名，共享同一组 actor 的多个 manager 用它隔离 |
 | `sleep_level` | 仅 colocate：同步时唤醒采样器权重的 sleep 级别，0 表示从不 sleep |
@@ -76,9 +76,9 @@ Twinkle 提供四种跨进程检查点引擎实现；`naive` 模式会绕过这�
 
 使用 NCCL 进行 GPU 间高速权重传输的检查点引擎。
 
-- 高速传输: 使用 NCCL 实现 GPU 间点对点高速传输
-- 零拷贝: 直接在 GPU 内存间传输,无需经过 CPU
-- 分桶传输: 支持大模型的分桶传输
+- 高速传输：使用 NCCL 实现 GPU 间点对点高速传输
+- 零拷贝：直接在 GPU 内存间传输，无需经过 CPU
+- 分桶传输：支持大模型的分桶传输
 
 详见: [NCCLCheckpointEngine](NCCLCheckpointEngine.md)
 
@@ -86,9 +86,9 @@ Twinkle 提供四种跨进程检查点引擎实现；`naive` 模式会绕过这�
 
 使用 HCCL 进行昇腾 NPU 间权重传输的检查点引擎。
 
-- NPU 优化: 专为昇腾 NPU 优化的权重传输
-- 高效通信: 使用 HCCL 实现 NPU 间高速通信
-- 兼容接口: 与 NCCLCheckpointEngine 保持一致的接口
+- NPU 优化：专为昇腾 NPU 优化的权重传输
+- 高效通信：使用 HCCL 实现 NPU 间高速通信
+- 兼容接口：与 NCCLCheckpointEngine 保持一致的接口
 
 详见: [HCCLCheckpointEngine](HCCLCheckpointEngine.md)
 
@@ -101,18 +101,18 @@ rank 绑定同一张 GPU，因此该拓扑必须通过 CUDA IPC 在进程间映�
 
 使用 BKCL（XCCL）在昆仑芯 XPU 上进行权重传输的检查点引擎。
 
-- XPU 支持: 在 cuda-alike XPU 路线上承担 NCCLCheckpointEngine 的角色
-- relay 兜底: 经 `twinkle.comm` 的 stateless `ProcessGroupXCCL` 加 socket 中继处理重复的 local device index
-- 独立实现: 直接继承 `CheckpointEngine`（不继承 NCCL 引擎），分桶与元数据握手沿用同一套接口
+- XPU 支持：在 cuda-alike XPU 路线上承担 NCCLCheckpointEngine 的角色
+- relay 兜底：经 `twinkle.comm` 的 stateless `ProcessGroupXCCL` 加 socket 中继处理重复的 local device index
+- 独立实现：直接继承 `CheckpointEngine`（不继承 NCCL 引擎），分桶与元数据握手沿用同一套接口
 
 详见: [XCCLCheckpointEngine](XCCLCheckpointEngine.md)
 
 ## 如何选择
 
-- **NCCLCheckpointEngine**: 适用于 GPU 环境,提供最高的传输性能
-- **HCCLCheckpointEngine**: 适用于昇腾 NPU 环境
-- **XCCLCheckpointEngine**: 适用于昆仑芯 XPU 环境（自动选择）
-- **IPCCheckpointEngine**: 适用于共享物理 GPU 的 colocated Ray actors
-- **不创建引擎 (`naive`)**: 适用于同一进程内的本地 model 和 sampler
+- **NCCLCheckpointEngine**：适用于 GPU 环境，提供最高的传输性能
+- **HCCLCheckpointEngine**：适用于昇腾 NPU 环境
+- **XCCLCheckpointEngine**：适用于昆仑芯 XPU 环境（自动选择）
+- **IPCCheckpointEngine**：适用于共享物理 GPU 的 colocated Ray actors
+- **不创建引擎 (`naive`)**：适用于同一进程内的本地 model 和 sampler
 
 > `merge_and_sync=False`（首次同步基模、之后只同步 LoRA 适配器）或按适配器名采样时，vLLM 启动参数须 `enable_lora=True`；`merge_and_sync=True` 或全参训练时设为 `False`。

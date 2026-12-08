@@ -27,7 +27,7 @@ Agentic RL 需要两个部分：供模型执行动作的执行环境，以及消
 
 **需要 `unittest` + `@patch`，或模型需要写文件、装包、开子进程**——只能用 AgentENV。此处有一个容易被忽略的失败模式：OpenEnv 的 `coding_env` 底层是 smolagents 的 `LocalPythonExecutor`，**一个 AST 解释器，而非操作系统级沙箱**。它对 `decorator_list` 没有任何处理，**装饰器会被静默忽略**——`@patch` 不生效、测试不报错，reward 产出一个形式正常的错误数值。这类隐形错误比崩溃难以定位。它适用于约束「仅允许 import 白名单」，不适用于执行对抗性代码。
 
-后端能力的完整对比见[执行环境](../组件/环境/Envs.md)。
+后端能力的完整对比见 [执行环境](../组件/环境/Envs.md)。
 
 ---
 
@@ -70,7 +70,7 @@ sh openenv_server/serve.sh      # 4 workers x 64 sessions = 256 并发
 
 ### 不使用上游 server 的原因
 
-`serve.sh` 启动的是[本目录下的 `server_app.py`](https://github.com/modelscope/twinkle/blob/main/cookbook/rl/envs/openenv_server/server_app.py)，而非上游的 `coding_env.server.app`。直接沿用 upstream 会遇到三个问题：
+`serve.sh` 启动的是 [本目录下的 `server_app.py`](https://github.com/modelscope/twinkle/blob/main/cookbook/rl/envs/openenv_server/server_app.py)，而非上游的 `coding_env.server.app`。直接沿用 upstream 会遇到三个问题：
 
 ```python
 class ConcurrentCodeEnv(PythonCodeActEnv):
