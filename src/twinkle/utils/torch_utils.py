@@ -470,18 +470,19 @@ def stateless_init_process_group(
     # Create the stateless process group
     launch_server = rank == 0
 
-    if launch_server and listen_socket is None:
-        # For master, create a listening socket if not provided
-        if is_valid_ipv6_address(master_address):
-            listen_socket = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
-        else:
-            listen_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        listen_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        listen_socket.bind((master_address, master_port))
-        listen_socket.listen()
-        listen_fd = listen_socket.fileno()
-    elif launch_server and listen_fd is None:
-        listen_fd = listen_socket.fileno()
+    if launch_server and listen_fd is None:
+        if listen_socket is None:
+            # For master, create a listening socket if not provided
+            if is_valid_ipv6_address(master_address):
+                listen_socket = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+            else:
+                listen_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            listen_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            listen_socket.bind((master_address, master_port))
+            listen_socket.listen()
+
+        # Transfer FD ownership to TCPStore
+        listen_fd = listen_socket.detach()
 
     store = TCPStore(
         host_name=master_address,
@@ -497,7 +498,6 @@ def stateless_init_process_group(
         rank=rank,
         world_size=world_size,
         store=store,
-        socket=listen_socket,
         data_expiration_seconds=3600,
     )
 

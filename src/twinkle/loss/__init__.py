@@ -8,8 +8,12 @@ from .grpo import BNPOLoss, CISPOLoss, DRGRPOLoss, GRPOLoss, GSPOLoss, PPOLoss, 
 from .infonce import InfonceLoss
 from .liger_fused_linear_cross_entropy import LigerFusedLinearCrossEntropyLoss
 from .mse import MSELoss
-from .opsd import OPSDLoss
 from .value import PPOValueLoss
+
+
+from .opsd import OPSDLoss
+from .gold import GOLDLoss
+from .cross_token import CrossTokenLoss
 
 torch_loss_mapping = {
     'mse': MSELoss,
@@ -36,4 +40,6 @@ torch_loss_mapping = {
     'orpo': ORPOLoss,
     # Embedding / contrastive losses
     'infonce': InfonceLoss,
+    'gold': GOLDLoss,
+    'cross_token': CrossTokenLoss
 }
