@@ -55,7 +55,11 @@ def _runs(roots: list[Path]) -> dict[Path, dict]:
                     pointers[info] = Path(save_dir).resolve() / owner.name / run.name
                 else:
                     token = data.get("model_owner")
-                    if not isinstance(token, str) or _hash_token(token) != owner.name:
+                    raw_owner_matches = isinstance(token, str) and _hash_token(token) == owner.name
+                    digest_owner_matches = (
+                        isinstance(token, str) and len(token) == 64 and token[:16] == owner.name
+                        and all(char in '0123456789abcdef' for char in token))
+                    if not raw_owner_matches and not digest_owner_matches:
                         raise ValueError(f"Run owner or TWINKLE_TOKEN_SALT does not match {info}")
                     runs[run] = data
     for info, target in pointers.items():
@@ -64,6 +68,14 @@ def _runs(roots: list[Path]) -> dict[Path, dict]:
         if target not in runs:
             raise ValueError(f"Missing run metadata for the pointer in {info}")
     return runs
+
+
+def _normalize_run_record(record: dict, run_id: str, source: Path) -> dict:
+    normalized = record.copy()
+    for field, kind in (("last_checkpoint", "weights"), ("last_sampler_checkpoint", "sampler_weights")):
+        if record.get(field) is not None:
+            normalized[field] = _normalize(record[field], run_id, kind, source)
+    return normalized
 
 
 def _normalize(record: dict, run_id: str, kind: str, source: Path) -> dict:
@@ -218,16 +230,20 @@ def migrate_checkpoints(save_roots: list[Path], *, apply: bool = False) -> tuple
         for run, data in _runs(roots).items():
             for kind in _KINDS:
                 _plan_kind(run / kind, run.name, moves, updates, legacy_live)
-            normalized = data.copy()
             info = run / TRAIN_RUN_INFO_FILENAME
-            for field, kind in (("last_checkpoint", "weights"), ("last_sampler_checkpoint", "sampler_weights")):
-                if data.get(field) is not None:
-                    normalized[field] = _normalize(data[field], run.name, kind, info)
+            normalized = _normalize_run_record(data, run.name, info)
             if normalized != data:
                 updates[info] = normalized
         if apply:
             for path, data in updates.items():
-                TrainingRunManager._write_json_atomic(path, data)
+                if path.name == TRAIN_RUN_INFO_FILENAME:
+                    with FileLock(str(path.parent / '.run.lock')):
+                        current = _read_record(path)
+                        normalized = _normalize_run_record(current, path.parent.name, path)
+                        if normalized != current:
+                            TrainingRunManager._write_json_atomic(path, normalized)
+                else:
+                    TrainingRunManager._write_json_atomic(path, data)
             for public in moves:
                 _publish_directory(public)
             for latest, alias in legacy_live.items():

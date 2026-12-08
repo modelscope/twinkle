@@ -155,13 +155,13 @@ async def test_sampler_holds_selected_version_through_generation_after_reply(
     driver.load_weights = load
     overwrite = None
     try:
-        reply = await asyncio.wait_for(pool.request(request(), checkpoint=('owner', uri)), 4)
+        reply = await asyncio.wait_for(pool.request(request(), checkpoint=('owner', uri), allow_full_checkpoint=True), 4)
         assert json.loads(reply['body'])['status'] == 'pending'
         assert driver.calls[-1][1]['checkpoint_path'] == str(old)
         if full_checkpoint:
             replay = Path(pool._actions[-1]['base_path'])
         if not full_checkpoint:
-            peer = await asyncio.wait_for(pool.request(request(), checkpoint=('owner', uri)), 4)
+            peer = await asyncio.wait_for(pool.request(request(), checkpoint=('owner', uri), allow_full_checkpoint=True), 4)
             assert json.loads(peer['body'])['status'] == 'pending'
             assert driver.calls[-1][1]['checkpoint_path'] == str(old)
         overwrite = asyncio.create_task(manager.save_sampler('run', 'step', partial(save, 'new')))
@@ -180,7 +180,7 @@ async def test_sampler_holds_selected_version_through_generation_after_reply(
             clock.now = 30
             await pool.sweep()
             assert not pool._ready_instances()
-            reply = await asyncio.wait_for(pool.request(request(), checkpoint=('owner', uri)), 4)
+            reply = await asyncio.wait_for(pool.request(request(), checkpoint=('owner', uri), allow_full_checkpoint=True), 4)
             assert reply['status'] == 200
             new = Path(public).resolve(strict=True)
             assert driver.calls[-1][1]['checkpoint_path'] == str(new)
@@ -689,6 +689,21 @@ def full_checkpoint_path(root, name):
     return str(directory)
 
 
+
+@pytest.mark.asyncio
+async def test_public_full_checkpoint_does_not_mutate_pool(tmp_path):
+    pool, driver, _ = setup(minimum=1, maximum=1)
+    driver.finish.set()
+    try:
+        with pytest.raises(RequestRejectedError, match='sampler management'):
+            await pool.request(request(), checkpoint=('owner', full_checkpoint_path(tmp_path, 'checkpoint')))
+        assert pool._base_path is None
+        assert not pool._actions
+        assert not [payload for _, payload in driver.calls if 'base_path' in payload]
+    finally:
+        await pool.shutdown()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize('kind', ['control', 'weights'])
 async def test_mutation_reserves_every_replica_against_idle_sweep(kind, tmp_path):
@@ -712,7 +727,7 @@ async def test_mutation_reserves_every_replica_against_idle_sweep(kind, tmp_path
         task = asyncio.create_task(pool.request(request('twinkle/set_template')))
     else:
         driver.load_weights = update
-        task = asyncio.create_task(pool.request(request(), checkpoint=('owner', full_checkpoint_path(tmp_path, 'B'))))
+        task = asyncio.create_task(pool.request(request(), checkpoint=('owner', full_checkpoint_path(tmp_path, 'B')), allow_full_checkpoint=True))
     try:
         await asyncio.wait_for(entered.wait(), 1)
         await pool.sweep()
@@ -741,7 +756,8 @@ async def test_control_deadline_fences_all_participants(stage, tmp_path):
     setattr(driver, stage, blocked)
     task = asyncio.create_task(pool.request(
         request() if stage == 'load_weights' else request('twinkle/set_template'),
-        checkpoint=('owner', full_checkpoint_path(tmp_path, 'B')) if stage == 'load_weights' else None))
+        checkpoint=('owner', full_checkpoint_path(tmp_path, 'B')) if stage == 'load_weights' else None,
+        allow_full_checkpoint=True))
     try:
         await asyncio.wait_for(entered.wait(), 1)
         with pytest.raises(TimeoutError):
@@ -764,7 +780,7 @@ async def test_original_weights_restored_before_ordinary_request(endpoint, tmp_p
     ordinary = None
     try:
         checkpoint = full_checkpoint_path(tmp_path, 'checkpoint')
-        await pool.request(request(), checkpoint=('owner', checkpoint))
+        await pool.request(request(), checkpoint=('owner', checkpoint), allow_full_checkpoint=True)
         ordinary = asyncio.create_task(pool.request(request(endpoint)))
         await asyncio.sleep(0)
         assert not ordinary.done()
@@ -799,7 +815,7 @@ async def test_superseded_checkpoint_is_not_needed_to_start_new_replica(tmp_path
     driver.load_weights = load
     try:
         for path in (first, second):
-            await pool.request(request(), checkpoint=('owner', path))
+            await pool.request(request(), checkpoint=('owner', path), allow_full_checkpoint=True)
             await settle_jobs(pool)
         valid.remove(first)
         instance = pool._new_instance()

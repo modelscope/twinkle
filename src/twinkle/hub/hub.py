@@ -115,7 +115,8 @@ class HubOperation:
         Hugging Face does not expose per-byte progress through this path.
         """
         if cls.source_type(repo_id) == 'hf':
-            return cls.push_to_hub(repo_id, folder_path, token=token, private=True).oid
+            return cls.push_to_hub(
+                repo_id, folder_path, token=token, private=True, ignore_patterns=['*twinkle_metadata.json*']).oid
         return MSHub.upload_checkpoint(cls.remove_source_type(repo_id), folder_path, token, report)
 
     @classmethod
@@ -283,7 +284,8 @@ class MSHub(HubOperation):
 
         # A fresh upload lets the Hub deduplicate bytes and still return its exact commit ID.
         result = api.upload_folder(
-            repo_id, 'model', folder_path, use_cache=False, disable_tqdm=True, progress_callback=progress)
+            repo_id, 'model', folder_path, use_cache=False, disable_tqdm=True, progress_callback=progress,
+            ignore_patterns=['*twinkle_metadata.json*'])
         commit = result[-1] if isinstance(result, list) and result else result
         revision = commit.get('commit_id') if isinstance(commit, dict) else None
         if not revision:

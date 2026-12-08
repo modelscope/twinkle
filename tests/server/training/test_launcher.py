@@ -221,7 +221,7 @@ def test_sampler_warmups_are_submitted_together_before_routes_are_published(monk
 
 
 def test_start_serve_starts_missing_instance_with_configured_listener(monkeypatch):
-    launcher = ServerLauncher(ServerConfig(proxy_location='HeadOnly'))
+    launcher = ServerLauncher(ServerConfig(proxy_location='HeadOnly', http_options={'ssl_ca_certfile': 'client-ca'}))
     # 58b2b979: a missing controller returns None (no exception) under the non-raising probe.
     client = Mock(return_value=None)
     start, shutdown = Mock(), Mock()
@@ -229,7 +229,9 @@ def test_start_serve_starts_missing_instance_with_configured_listener(monkeypatc
     monkeypatch.setattr('ray.serve.start', start)
     monkeypatch.setattr('ray.serve.shutdown', shutdown)
     launcher._start_serve()
-    start.assert_called_once_with(http_options=launcher.config.http_options.model_dump(), proxy_location='HeadOnly')
+    expected_options = launcher.config.http_options.model_dump()
+    expected_options.pop('ssl_ca_certfile')
+    start.assert_called_once_with(http_options=expected_options, proxy_location='HeadOnly')
     shutdown.assert_not_called()
     assert launcher._serve_started
 

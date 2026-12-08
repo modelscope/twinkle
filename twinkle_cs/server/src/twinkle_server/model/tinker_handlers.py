@@ -41,7 +41,7 @@ def _register_model_tinker_routes(app: FastAPI, self_fn: Callable[[], ModelManag
         request.state.training_id = body.model_id
         token = await self._on_request_start(request)
         training_run_manager = TrainingRunManager(token)
-        metadata = training_run_manager.get(str(body.model_id))
+        metadata = training_run_manager.get_with_permission(str(body.model_id))
         model_name = metadata.base_model if metadata else self.base_model
         lora_rank = None
         is_lora = False

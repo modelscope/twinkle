@@ -7,7 +7,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
-from twinkle_server.checkpoint.paths import TRAIN_RUN_INFO_FILENAME
+from twinkle_server.checkpoint.paths import TRAIN_RUN_INFO_FILENAME, _token_fingerprint, validate_ownership
 
 from twinkle_server.checkpoint import create_checkpoint_manager
 from twinkle_server.checkpoint.checkpoint_manager import hold_checkpoint_for_read
@@ -22,6 +22,48 @@ def manager(monkeypatch, tmp_path):
     manager.training_run_manager._write_info('run', {
         'training_run_id': 'run', 'model_owner': 'test-token', 'base_model': 'test-model', 'is_lora': True})
     return manager
+
+
+def test_new_run_metadata_never_writes_raw_token(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from twinkle_server.checkpoint.training_run_manager import TrainingRunManager
+    monkeypatch.setattr('twinkle_server.checkpoint.training_run_manager.TWINKLE_DEFAULT_SAVE_DIR', str(tmp_path))
+    runs = TrainingRunManager('new-secret-token')
+    config = SimpleNamespace(lora_config=None, base_model='model', user_metadata={}, save_dir=None)
+    runs.save('run', config)
+    metadata = (runs.get_model_dir('run') / TRAIN_RUN_INFO_FILENAME).read_text()
+    assert 'new-secret-token' not in metadata
+    assert runs.get('run').model_owner == _token_fingerprint('new-secret-token')
+
+
+def test_owner_fingerprint_replaces_legacy_raw_token_after_validation(manager):
+    run = manager.training_run_manager.get_with_permission('run')
+    assert run.model_owner == _token_fingerprint('test-token')
+    metadata = (manager.training_run_manager.get_model_dir('run') / TRAIN_RUN_INFO_FILENAME).read_text()
+    assert 'test-token' not in metadata
+    assert validate_ownership('test-token', run.model_owner)
+    assert not validate_ownership('other-token', run.model_owner)
+
+
+def test_list_runs_migrates_legacy_raw_owner(manager):
+    run = manager.training_run_manager.list_runs().training_runs[0]
+    assert run.model_owner == _token_fingerprint('test-token')
+    metadata = (manager.training_run_manager.get_model_dir('run') / TRAIN_RUN_INFO_FILENAME).read_text()
+    assert manager.token not in metadata
+
+
+def test_owner_fingerprint_lock_recheck_avoids_a_duplicate_write(manager, monkeypatch):
+    training_runs = manager.training_run_manager
+    legacy_run = training_runs.get('run')
+    migrated_run = legacy_run.model_copy(update={'model_owner': _token_fingerprint('test-token')})
+    monkeypatch.setattr(training_runs, 'get', lambda model_id: legacy_run)
+    monkeypatch.setattr(training_runs, '_read_info', lambda model_id: migrated_run.model_dump(mode='json'))
+
+    def unexpected_write(path, data):
+        raise AssertionError('A concurrent migration must not be written twice')
+
+    monkeypatch.setattr(training_runs, '_write_json_atomic', unexpected_write)
+    assert training_runs.get_with_permission('run').model_owner == migrated_run.model_owner
 
 
 def _writer(value, fail=False):

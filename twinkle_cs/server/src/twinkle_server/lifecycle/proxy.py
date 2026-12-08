@@ -42,7 +42,7 @@ class ServiceProxy:
         self.client = httpx.AsyncClient(
             timeout=httpx.Timeout(budget, connect=10, pool=10),
             trust_env=False,
-            verify=not self.http_options.get("ssl_certfile"),
+            verify=self.http_options.get("ssl_ca_certfile") or True,
         )
 
     async def close(self) -> None:

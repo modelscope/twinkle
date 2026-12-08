@@ -28,15 +28,23 @@ def is_full_checkpoint(resolved_uri: str | None) -> bool:
     return True
 
 
-async def resolve_sampler_weights(service, resolved_uri: str | None, *, full_checkpoint=None) -> str | None:
+async def resolve_sampler_weights(
+    service, resolved_uri: str | None, *, full_checkpoint=None, allow_full_checkpoint: bool = False
+) -> str | None:
     """Load base weights or return the adapter path."""
     if full_checkpoint is None:
         full_checkpoint = is_full_checkpoint(resolved_uri)
         if full_checkpoint:
+            if not allow_full_checkpoint:
+                raise RequestRejectedError('Full checkpoint loading is only available through sampler management.')
             return await service.sampling_guard.run(
-                lambda: resolve_sampler_weights(service, resolved_uri, full_checkpoint=True), exclusive=True)
+                lambda: resolve_sampler_weights(
+                    service, resolved_uri, full_checkpoint=True, allow_full_checkpoint=allow_full_checkpoint),
+                exclusive=True)
     if not full_checkpoint:
         return resolved_uri or None
+    if not allow_full_checkpoint:
+        raise RequestRejectedError('Full checkpoint loading is only available through sampler management.')
     try:
         await service.call_backend(service.sampler.load_full_weights_from_path, resolved_uri)
     except (FullWeightLoadError, *BACKEND_TIMEOUT_EXCEPTIONS) as error:
@@ -51,6 +59,8 @@ async def sample_with_weights(service, resolved_uri: str | None, generate, *, fu
     """Keep a full checkpoint's load and generation in the same exclusive job."""
     if full_checkpoint is None:
         full_checkpoint = is_full_checkpoint(resolved_uri)
+    if full_checkpoint:
+        raise RequestRejectedError('Full checkpoint loading is only available through sampler management.')
 
     async def job():
         adapter_path = await resolve_sampler_weights(service, resolved_uri, full_checkpoint=full_checkpoint)

@@ -113,6 +113,38 @@ async def test_migration_dry_run_resume_and_checkpoint_lifecycle(tmp_path, monke
     assert not original.exists()
 
 
+def test_migration_accepts_fingerprinted_run_owner(tmp_path, monkeypatch):
+    root = tmp_path / "save"
+    root.mkdir()
+    monkeypatch.setattr("twinkle_server.checkpoint.training_run_manager.TWINKLE_DEFAULT_SAVE_DIR", str(root))
+    manager = create_checkpoint_manager("owner")
+    _legacy_checkpoint(manager, None)
+    run = manager.training_run_manager.get_with_permission("run")
+    assert run.model_owner != manager.token
+    result = CliRunner().invoke(app, ["migrate-checkpoints", "--save-root", str(root)])
+    assert result.exit_code == 0, result.output
+
+
+def test_migration_preserves_current_fingerprinted_owner(tmp_path, monkeypatch):
+    root = tmp_path / "save"
+    root.mkdir()
+    monkeypatch.setattr("twinkle_server.checkpoint.training_run_manager.TWINKLE_DEFAULT_SAVE_DIR", str(root))
+    manager = create_checkpoint_manager("owner")
+    _legacy_checkpoint(manager, None)
+    run_dir = manager.training_run_manager.get_model_dir("run")
+    info = run_dir / "twinkle_metadata.json"
+    stale = json.loads(info.read_text())
+    migrated = manager.training_run_manager.get_with_permission("run")
+    assert migrated.model_owner != manager.token
+
+    import twinkle_server.checkpoint.migration as migration
+
+    monkeypatch.setattr(migration, "_runs", lambda roots: {run_dir: stale})
+    result = migration.migrate_checkpoints([root], apply=True)
+    assert result[1] == 2
+    assert json.loads(info.read_text())["model_owner"] == migrated.model_owner
+
+
 def test_migration_rejects_link_outside_save_root_before_moving(tmp_path, monkeypatch):
     root = tmp_path / "save"
     root.mkdir()

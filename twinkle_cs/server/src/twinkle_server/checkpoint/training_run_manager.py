@@ -12,7 +12,7 @@ from twinkle import get_logger
 from twinkle.protocol.types.training import Cursor, TrainingRun, TrainingRunsResponse
 from twinkle.utils.parallel import FileLock, acquire_lock, release_lock
 from .paths import (SAVE_DIR_POINTER_KEY, TRAIN_RUN_INFO_FILENAME, TWINKLE_DEFAULT_SAVE_DIR, _hash_token,
-                    _resolve_client_save_dir, ensure_inside, validate_ownership)
+                    _resolve_client_save_dir, _token_fingerprint, ensure_inside, validate_ownership)
 
 logger = get_logger()
 
@@ -109,7 +109,7 @@ class TrainingRunManager:
         lora = run_config.lora_config
         new_data = TrainingRun(
             training_run_id=model_id,
-            model_owner=self.token,
+            model_owner=_token_fingerprint(self.token),
             base_model=run_config.base_model,
             user_metadata=run_config.user_metadata,
             is_lora=lora is not None,
@@ -132,7 +132,25 @@ class TrainingRunManager:
 
     def get_with_permission(self, model_id: str) -> TrainingRun | None:
         run = self.get(model_id)
-        return run if run and validate_ownership(self.token, run.model_owner) else None
+        if not run or not validate_ownership(self.token, run.model_owner):
+            return None
+        owner_fingerprint = _token_fingerprint(self.token)
+        if run.model_owner == owner_fingerprint:
+            return run
+        model_dir = self.get_model_dir(model_id)
+        lock = FileLock(str(model_dir / '.run.lock'))
+        acquire_lock(lock, blocking=True)
+        try:
+            data = self._read_info(model_id)
+            if not data or not validate_ownership(self.token, data.get('model_owner', '')):
+                return None
+            if data['model_owner'] == owner_fingerprint:
+                return TrainingRun.model_validate(data)
+            data['model_owner'] = owner_fingerprint
+            self._write_json_atomic(model_dir / TRAIN_RUN_INFO_FILENAME, data)
+            return TrainingRun.model_validate(data)
+        finally:
+            release_lock(lock)
 
     def set_last_checkpoint(self, model_id: str, checkpoint: dict | None, *, is_sampler: bool) -> None:
         """Commit one checkpoint pointer without rewriting the run's storage location."""
@@ -177,7 +195,7 @@ class TrainingRunManager:
         # All runs in the token directory belong to this user
         runs = []
         for d in candidates:
-            run = self.get(d.name)
+            run = self.get_with_permission(d.name)
             if run:
                 runs.append(run)
 

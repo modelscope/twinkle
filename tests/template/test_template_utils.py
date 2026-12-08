@@ -145,6 +145,17 @@ class TestConstructTemplateSpecPath:
         with pytest.raises(TypeError, match='must be a Template instance, subclass or registered name'):
             construct_template(object, template_spec=object())
 
+    def test_dotted_import_is_rejected_in_safe_mode(self):
+        from unittest.mock import patch
+        with patch('twinkle.template.utils.trust_remote_code', return_value=False):
+            with pytest.raises(ValueError, match='safe mode'):
+                construct_template('builtins.object', template_spec=object())
+
+    def test_dotted_import_keeps_default_python_behavior(self, monkeypatch):
+        monkeypatch.delenv('TWINKLE_TRUST_REMOTE_CODE', raising=False)
+        with pytest.raises(TypeError, match='must be a Template instance, subclass or registered name'):
+            construct_template('builtins.object', template_spec=object())
+
     def test_class_without_from_spec_is_rejected(self):
 
         class NoFromSpec(Template):

@@ -289,7 +289,8 @@ class SamplerController:
 
     async def request(self, payload: ForwardedRequest, stream_queue=None, *,
                       submission: SampleSubmission | None = None, owner_token: str | None = None,
-                      checkpoint: tuple[str, str] | None = None) -> ForwardedReply:
+                      checkpoint: tuple[str, str] | None = None,
+                      allow_full_checkpoint: bool = False) -> ForwardedReply:
         await self.initialize()
         endpoint = payload["endpoint"]
         if endpoint == "twinkle/create":
@@ -416,7 +417,11 @@ class SamplerController:
                                 hold_sampling_checkpoint(token, uri)
                             )
                             payload["checkpoint_path"] = path
-                            full_path = path if await asyncio.to_thread(is_full_checkpoint, path) else None
+                            full_checkpoint = await asyncio.to_thread(is_full_checkpoint, path)
+                            if full_checkpoint and not allow_full_checkpoint:
+                                raise RequestRejectedError(
+                                    'Full checkpoint loading is only available through sampler management.')
+                            full_path = path if full_checkpoint else None
                     except TimeoutError as error:
                         raise ResourceExhaustedError("Timed out waiting for sampler checkpoint access") from error
                     await dispatch(max(0.0, deadline - loop.time()))

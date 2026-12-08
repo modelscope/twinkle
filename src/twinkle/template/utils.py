@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple, Ty
 
 from twinkle.data_format import Message, Trajectory
 from twinkle.utils import get_logger, to_device
+from twinkle.utils.unsafe import trust_remote_code
 
 if TYPE_CHECKING:
     from transformers import PreTrainedTokenizer
@@ -37,6 +38,8 @@ def construct_template(template_cls, *, _default_model_id=None, **kwargs):
                     '(e.g. swift.dev), set the model application env_vars '
                     'TWINKLE_WORKER_SETUP_HOOK=<module>:<register-fn> and make that package importable '
                     'on workers (PYTHONPATH is inherited through raylet).')
+            if not trust_remote_code():
+                raise ValueError('Twinkle does not support plugin in safe mode.')
             template_cls = getattr(importlib.import_module(module), name)
         elif template_cls.isidentifier():
             raise ValueError(

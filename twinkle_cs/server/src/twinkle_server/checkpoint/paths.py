@@ -1,6 +1,7 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 from __future__ import annotations
 
+import hmac
 import os
 import re
 from pathlib import Path
@@ -17,10 +18,14 @@ SAVE_DIR_POINTER_KEY = 'save_dir_pointer'
 _TOKEN_SALT = os.environ.get('TWINKLE_TOKEN_SALT', CHECKPOINT_SALT_DEFAULT)
 
 
+def _token_fingerprint(token: str) -> str:
+    return fingerprint(token, _TOKEN_SALT)
+
+
 def _hash_token(token: str) -> str:
     """Return a salted HMAC-SHA256 digest of *token* as the per-user directory
     name, so the raw token is never written to the filesystem."""
-    return fingerprint(token, _TOKEN_SALT)[:16]
+    return _token_fingerprint(token)[:16]
 
 
 def _resolve_client_save_dir(save_dir: str) -> Path:
@@ -80,4 +85,4 @@ def validate_ownership(token: str, model_owner: str) -> bool:
     """True if the token matches the resource owner."""
     if not token or not model_owner:
         return False
-    return token == model_owner
+    return hmac.compare_digest(token, model_owner) or hmac.compare_digest(_token_fingerprint(token), model_owner)

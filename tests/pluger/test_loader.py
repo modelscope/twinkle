@@ -63,6 +63,12 @@ class TestPluginLoad:
                 with pytest.raises(ValueError, match='Twinkle does not support plugin in safe mode'):
                     Plugin.load_plugin('ms://test/plugin', BasePlugin)
 
+    def test_load_local_plugin_safe_mode(self, tmp_path):
+        self._write_plugin(tmp_path, self._PLUGIN_BODY)
+        with patch('twinkle.utils.loader.trust_remote_code', return_value=False):
+            with pytest.raises(ValueError, match='Twinkle does not support plugin in safe mode'):
+                Plugin.load_plugin(str(tmp_path), BasePlugin)
+
     def test_load_plugin_missing_init_file(self):
         """Test loading plugin when __init__.py is missing."""
         with tempfile.TemporaryDirectory() as tmpdir:

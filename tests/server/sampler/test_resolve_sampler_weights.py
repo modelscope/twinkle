@@ -38,11 +38,25 @@ async def test_lora_dir_returns_adapter_path_and_loads_no_full_weights(tmp_path)
 
 
 @pytest.mark.asyncio
-async def test_full_checkpoint_loads_weights_and_returns_none(tmp_path):
+async def test_public_full_checkpoint_load_is_rejected(tmp_path):
     (tmp_path / 'model.safetensors').touch()
-    # The fake backend supplies loading; the helper checks the checkpoint layout.
     svc = _FakeService()
-    result = await resolve_sampler_weights(svc, str(tmp_path))
+
+    async def unexpected_guard(*args, **kwargs):
+        raise AssertionError('Rejected public full checkpoints must not acquire the sampling guard')
+
+    svc.sampling_guard.run = unexpected_guard
+    from twinkle_server.exceptions import RequestRejectedError
+    with pytest.raises(RequestRejectedError, match='sampler management'):
+        await resolve_sampler_weights(svc, str(tmp_path))
+    assert svc.full_weight_loads == []
+
+
+@pytest.mark.asyncio
+async def test_internal_full_checkpoint_loads_weights_and_returns_none(tmp_path):
+    (tmp_path / 'model.safetensors').touch()
+    svc = _FakeService()
+    result = await resolve_sampler_weights(svc, str(tmp_path), allow_full_checkpoint=True)
     assert result is None
     assert svc.full_weight_loads == [str(tmp_path)]
 

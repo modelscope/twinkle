@@ -109,8 +109,8 @@ def test_managed_replica_bootstrap_does_not_rewrite_process_environment(monkeypa
 @pytest.mark.parametrize(('yaml_value', 'inherited', 'expected'), [
     ('true', '0', '1'),
     ('false', '1', '0'),
-    (None, '0', '0'),
-    (None, None, None),
+    (None, '1', '0'),
+    (None, None, '0'),
 ])
 def test_launch_config_sets_driver_and_worker_trust_remote_code(monkeypatch, tmp_path, yaml_value, inherited, expected):
     from twinkle_server.config import ServerConfig
