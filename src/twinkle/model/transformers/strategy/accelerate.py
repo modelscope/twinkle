@@ -446,7 +446,27 @@ class AccelerateStrategy(TransformerStrategyBase):
         if fsdp_plugin is not None and fsdp_plugin.fsdp_version == 2:
             self._match_master_weight_precision(model)
         self._probe_load_precision(model, adapter_weights, after=False)
-        load_result = set_peft_model_state_dict(model, adapter_weights, adapter_name=adapter_name)
+        try:
+            load_result = set_peft_model_state_dict(model, adapter_weights, adapter_name=adapter_name)
+        except ImportError as error:
+            # peft's LoRA TP-sharding helper still imports EmbeddingParallel from the old
+            # transformers.integrations.tensor_parallel path; transformers >= 5.22 moved the TP API
+            # to transformers.distributed.tensor_parallel and dropped that name. This strategy trains
+            # plain DDP (no HF tensor-parallel plan), so the sharding step is a no-op: disable it for
+            # this load and retry once.
+            if 'tensor_parallel' not in str(error):
+                raise
+            import peft.utils.save_and_load as _peft_save_and_load
+            shard_for_tp = _peft_save_and_load._maybe_shard_state_dict_for_tp
+            _peft_save_and_load._maybe_shard_state_dict_for_tp = lambda *args, **kwargs: None
+            try:
+                load_result = set_peft_model_state_dict(model, adapter_weights, adapter_name=adapter_name)
+            finally:
+                _peft_save_and_load._maybe_shard_state_dict_for_tp = shard_for_tp
+         self._probe_load_precision(model, adapter_weights, after=True)
+         # A key the checkpoint holds but the model does not (or the reverse) is dropped silently by
+         # peft, leaving the resumed adapter short of the source run's -- so report rather than discard.
+
         self._probe_load_precision(model, adapter_weights, after=True)
         # peft silently drops keys held by only one side; report rather than discard. For an adapter
         # load, missing base keys are normal -- only absent adapter keys are a defect.
