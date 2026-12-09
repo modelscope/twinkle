@@ -463,7 +463,7 @@ class AccelerateStrategy(TransformerStrategyBase):
                 load_result = set_peft_model_state_dict(model, adapter_weights, adapter_name=adapter_name)
             finally:
                 _peft_save_and_load._maybe_shard_state_dict_for_tp = shard_for_tp
-         self._probe_load_precision(model, adapter_weights, after=True)
+        self._probe_load_precision(model, adapter_weights, after=True)
          # A key the checkpoint holds but the model does not (or the reverse) is dropped silently by
          # peft, leaving the resumed adapter short of the source run's -- so report rather than discard.
 
