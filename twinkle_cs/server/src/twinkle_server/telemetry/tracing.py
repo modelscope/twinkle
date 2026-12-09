@@ -1,11 +1,11 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 
 from __future__ import annotations
+
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
-from typing import Any
-
 from fastapi import Request
+from typing import Any
 
 try:
     from opentelemetry import context, trace
@@ -85,11 +85,11 @@ def traced_operation(
 
     tracer = trace.get_tracer(tracer_name)
     with tracer.start_as_current_span(
-        name,
-        context=parent_context,
-        kind=kind if kind is not None else trace.SpanKind.INTERNAL,
-        record_exception=False,
-        set_status_on_exception=False,
+            name,
+            context=parent_context,
+            kind=kind if kind is not None else trace.SpanKind.INTERNAL,
+            record_exception=False,
+            set_status_on_exception=False,
     ) as span:
         set_correlation_attrs(span, attrs)
         try:
@@ -105,7 +105,10 @@ def trace_http_client(method: str, service_type: str):
     return traced_operation(
         f'{method} {service_type}',
         kind=trace.SpanKind.CLIENT if _OTEL_AVAILABLE else None,
-        attrs={'http.request.method': method, 'twinkle.target': service_type},
+        attrs={
+            'http.request.method': method,
+            'twinkle.target': service_type
+        },
     )
 
 
@@ -161,12 +164,13 @@ def create_tracing_middleware(service_component: str):
                 if route is not None:
                     span.update_name(f'{method} {route}')
                     span.set_attribute('http.route', route)
-                set_correlation_attrs(span, {
-                    TENANT_FINGERPRINT: getattr(request.state, 'tenant_fingerprint', None),
-                    TRAINING_ID: getattr(request.state, 'training_id', None),
-                    TASK_ID: getattr(request.state, 'task_id', None),
-                    BASE_MODEL: getattr(request.state, 'base_model', None),
-                    'twinkle.http_request_id': getattr(request.state, 'request_id', None),
-                })
+                set_correlation_attrs(
+                    span, {
+                        TENANT_FINGERPRINT: getattr(request.state, 'tenant_fingerprint', None),
+                        TRAINING_ID: getattr(request.state, 'training_id', None),
+                        TASK_ID: getattr(request.state, 'task_id', None),
+                        BASE_MODEL: getattr(request.state, 'base_model', None),
+                        'twinkle.http_request_id': getattr(request.state, 'request_id', None),
+                    })
 
     return tracing_middleware

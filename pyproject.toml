@@ -79,4 +79,3 @@ include = ["twinkle", "twinkle.*", "twinkle_agentic", "twinkle_agentic.*"]
 
 [tool.setuptools.dynamic]
 version = {file = "VERSION"}
-

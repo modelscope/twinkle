@@ -10,6 +10,7 @@ if TYPE_CHECKING:
     from twinkle_server.state import ServerState
 
 from twinkle_server.exceptions import RequestRejectedError, ResourceNotFoundError
+
 from twinkle.utils.logger import get_logger
 
 logger = get_logger()

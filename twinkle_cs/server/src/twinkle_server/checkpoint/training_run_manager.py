@@ -12,8 +12,8 @@ from twinkle import get_logger
 from twinkle.protocol.types.training import Cursor, TrainingRun, TrainingRunsResponse
 from twinkle.utils.parallel import FileLock, acquire_lock, release_lock
 from .paths import (MODEL_OWNER_HMAC, MODEL_OWNER_SCHEME, SAVE_DIR_POINTER_KEY, TRAIN_RUN_INFO_FILENAME,
-                    TWINKLE_DEFAULT_SAVE_DIR, _hash_token,
-                    _resolve_client_save_dir, _token_fingerprint, ensure_inside, validate_ownership)
+                    TWINKLE_DEFAULT_SAVE_DIR, _hash_token, _resolve_client_save_dir, _token_fingerprint, ensure_inside,
+                    validate_ownership)
 
 logger = get_logger()
 

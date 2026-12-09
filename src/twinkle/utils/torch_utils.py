@@ -279,14 +279,12 @@ def selective_log_softmax(logits, index, return_entropy: bool = False, vocab_par
     vocab_size = logits.shape[-1]
     # FlashAttention CE accumulates in FP32; keep the input intact (in-place backward disabled)
     # since callers may need the logits for another loss. Other cases use the portable path below.
-    if (logits.is_cuda and logits.dtype in (torch.float16, torch.bfloat16, torch.float32)
-            and not return_entropy and logits.stride(-1) == 1
-            and not torch.are_deterministic_algorithms_enabled()
+    if (logits.is_cuda and logits.dtype in (torch.float16, torch.bfloat16, torch.float32) and not return_entropy
+            and logits.stride(-1) == 1 and not torch.are_deterministic_algorithms_enabled()
             and os.environ.get('TWINKLE_DISABLE_FLASH_ATTN_CE', '0') != '1'):
         cross_entropy = _flash_cross_entropy()
         if cross_entropy is not None:
-            losses, _ = cross_entropy(
-                logits.reshape(-1, vocab_size), index.reshape(-1), inplace_backward=False)
+            losses, _ = cross_entropy(logits.reshape(-1, vocab_size), index.reshape(-1), inplace_backward=False)
             return -losses.reshape(index.shape)
     flat_logits = logits.reshape(-1, vocab_size)
     flat_index = index.reshape(-1)
@@ -599,10 +597,9 @@ def ensure_default_process_group(force: bool = False, should_bind_device_id=None
     binding decision. Returns True when this call initialised the group.
     """
     import os
-    from datetime import timedelta
-
     import torch
     import torch.distributed as dist
+    from datetime import timedelta
 
     from .platforms import Platform
 
@@ -630,11 +627,11 @@ def ensure_default_process_group(force: bool = False, should_bind_device_id=None
         'world_size': Platform.get_world_size(),
         # This PG is created first, so accelerate's timeout never applies; without a long
         # timeout the torch default 600s watchdog kills ranks with slow checkpoint-load I/O skew.
-        'timeout': timedelta(
-            seconds=int(os.environ.get('TWINKLE_DIST_TIMEOUT_SECONDS', '7200'))),
+        'timeout': timedelta(seconds=int(os.environ.get('TWINKLE_DIST_TIMEOUT_SECONDS', '7200'))),
     }
-    bind = (should_bind_device_id(backend) if should_bind_device_id is not None
-            else Platform.get_platform().binds_device_id_to_process_group())
+    bind = (
+        should_bind_device_id(backend)
+        if should_bind_device_id is not None else Platform.get_platform().binds_device_id_to_process_group())
     if bind:
         init_kwargs['device_id'] = torch.device(Platform.get_local_device())
     dist.init_process_group(**init_kwargs)
@@ -788,6 +785,7 @@ def get_length_grouped_indices(lengths, batch_size, mega_batch_mult=None, genera
     Borrowed from ``transformers.trainer_pt_utils.get_length_grouped_indices`` (Apache-2.0).
     """
     import torch
+
     # Default for mega_batch_mult: 50 or the number to get 4 megabatches, whichever is smaller.
     if mega_batch_mult is None:
         mega_batch_mult = min(len(lengths) // (batch_size * 4), 50)
@@ -797,7 +795,7 @@ def get_length_grouped_indices(lengths, batch_size, mega_batch_mult=None, genera
 
     indices = torch.randperm(len(lengths), generator=generator)
     megabatch_size = mega_batch_mult * batch_size
-    megabatches = [indices[i: i + megabatch_size].tolist() for i in range(0, len(lengths), megabatch_size)]
+    megabatches = [indices[i:i + megabatch_size].tolist() for i in range(0, len(lengths), megabatch_size)]
     megabatches = [sorted(megabatch, key=lambda i: lengths[i], reverse=True) for megabatch in megabatches]
 
     # Each megabatch is sorted by descending length, so the longest element is its first; swap the two

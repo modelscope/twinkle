@@ -1,27 +1,20 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 
+import json
 from base64 import b64decode
 from collections.abc import Callable, Mapping, Sequence
 from copy import deepcopy
+from evalscope.api.messages import (ChatMessageAssistant, ContentAudio, ContentImage, ContentReasoning, ContentText,
+                                    ContentVideo)
+from evalscope.api.model import ChatCompletionChoice, GenerateConfig, ModelAPI, ModelOutput
+from evalscope.api.model.model_output import Logprob, Logprobs, ModelUsage, TopLogprob, as_stop_reason
+from evalscope.api.tool import ToolCall, ToolFunction
+from evalscope.models.utils.openai import openai_chat_completion_part
 from os.path import exists
 from threading import Lock
 from time import monotonic
 from typing import Any
 from urllib.parse import urlsplit
-
-import json
-from evalscope.api.messages import (
-    ChatMessageAssistant,
-    ContentAudio,
-    ContentImage,
-    ContentReasoning,
-    ContentText,
-    ContentVideo,
-)
-from evalscope.api.model import ChatCompletionChoice, GenerateConfig, ModelAPI, ModelOutput
-from evalscope.api.model.model_output import Logprob, Logprobs, ModelUsage, TopLogprob, as_stop_reason
-from evalscope.api.tool import ToolCall, ToolFunction
-from evalscope.models.utils.openai import openai_chat_completion_part
 
 from twinkle.data_format import SamplingParams
 from twinkle_agentic.protocol.openai import OpenAI
@@ -68,7 +61,8 @@ def _normalize_audio_source(source: str, mime_type: str) -> str:
 
 
 def _content_parts(
-    content: Any, convert_media: _MediaConverter | None,
+    content: Any,
+    convert_media: _MediaConverter | None,
 ) -> tuple[str | list[dict[str, Any]], str | None]:
     if isinstance(content, str):
         return content, None
@@ -87,8 +81,7 @@ def _content_parts(
             media_class = _MEDIA_TYPES[kind]
             media = part if isinstance(part, media_class) else media_class.model_validate(part)
             if isinstance(media, ContentVideo) and any(
-                hint is not None for hint in (media.start, media.end, media.fps)
-            ):
+                    hint is not None for hint in (media.start, media.end, media.fps)):
                 raise UnsupportedCapabilityError('Twinkle Evaluator supports whole videos without start, end, or fps')
             blocks.append(convert_media(media))
             has_media = True
@@ -113,7 +106,10 @@ def _tool_call_to_twinkle(tool_call: Any) -> dict[str, Any]:
     }
 
 
-def to_twinkle_trajectory(input: Sequence[Any], tools: Sequence[Any], *, include_tools: bool = True,
+def to_twinkle_trajectory(input: Sequence[Any],
+                          tools: Sequence[Any],
+                          *,
+                          include_tools: bool = True,
                           convert_media: _MediaConverter | None = None) -> dict[str, Any]:
     messages: list[dict[str, Any]] = []
     for source in input:
@@ -328,18 +324,16 @@ class ProtocolModelAPI(_BaseModelAPI):
             raise UnsupportedCapabilityError('Agent/tool evaluation requires generation_config.n == 1')
         request_id = self._next_request_id()
         is_openai = isinstance(self.api, OpenAI)
-        trajectory = to_twinkle_trajectory(input, tools, include_tools=tool_choice != 'none',
-                                           convert_media=self._convert_media if is_openai else None)
+        trajectory = to_twinkle_trajectory(
+            input, tools, include_tools=tool_choice != 'none', convert_media=self._convert_media if is_openai else None)
         params = self._sampling_params(config, is_openai=is_openai)
         overrides = self._api_overrides(config, tool_choice)
         include_logprobs = is_openai and config.logprobs
         started = monotonic()
         if include_logprobs:
             completion = self.api._create_completion(trajectory, params, overrides)
-            choices_raw = [
-                (self.api._choice_to_message(choice), choice.logprobs)
-                for choice in completion.choices or ()
-            ]
+            choices_raw = [(self.api._choice_to_message(choice), choice.logprobs)
+                           for choice in completion.choices or ()]
         else:
             response = self.api(trajectory, params, **overrides)
             choices_raw = [(message, None) for message in (response if isinstance(response, list) else [response])]
@@ -354,14 +348,15 @@ class ProtocolModelAPI(_BaseModelAPI):
             token_logprobs = logprobs.content if logprobs is not None else None
             if include_logprobs and message.get('content') and not token_logprobs:
                 raise BackendContractError(f'OpenAI choice {index} returned text without requested logprobs')
-            choices.append(_assistant_choice(
-                message,
-                model=self.model_name,
-                request_id=request_id,
-                choice_index=index,
-                stop_reason=read_value(message, 'finish_reason'),
-                logprobs=Logprobs.model_validate(logprobs.model_dump()) if token_logprobs is not None else None,
-            ))
+            choices.append(
+                _assistant_choice(
+                    message,
+                    model=self.model_name,
+                    request_id=request_id,
+                    choice_index=index,
+                    stop_reason=read_value(message, 'finish_reason'),
+                    logprobs=Logprobs.model_validate(logprobs.model_dump()) if token_logprobs is not None else None,
+                ))
         return ModelOutput(model=self.model_name, choices=choices, time=elapsed)
 
 
@@ -410,8 +405,8 @@ class SamplerModelAPI(_BaseModelAPI):
         if tools and tool_choice != 'none' and config.n not in (None, 1):
             raise UnsupportedCapabilityError('Agent/tool evaluation requires generation_config.n == 1')
         request_id = self._next_request_id()
-        trajectory = to_twinkle_trajectory(input, tools, include_tools=tool_choice != 'none',
-                                           convert_media=self._convert_media)
+        trajectory = to_twinkle_trajectory(
+            input, tools, include_tools=tool_choice != 'none', convert_media=self._convert_media)
         params = self._sampling_params(config)
         top_logprobs = config.top_logprobs or 0
         if config.logprobs:

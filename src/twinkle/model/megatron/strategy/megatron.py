@@ -1,7 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 import contextlib
 import gc
-
 import torch
 import torch.nn as nn
 from transformers import PretrainedConfig
@@ -293,8 +292,7 @@ class MegatronStrategy:
         if self.device_mesh.world_size <= 1:
             # Single-card still needs the MegatronDDP grad buffer: TE layers with
             # gradient_accumulation_fusion read weight.main_grad in backward; wrap like the world>1 path.
-            wrapped = self._wrap_with_megatron_ddp(
-                model, self.use_distributed_optimizer, {'grad_reduce_in_fp32': True})
+            wrapped = self._wrap_with_megatron_ddp(model, self.use_distributed_optimizer, {'grad_reduce_in_fp32': True})
             self._enable_text_vision_skip(wrapped)
             return wrapped
 
@@ -332,8 +330,9 @@ class MegatronStrategy:
         if getattr(self.config, 'cuda_graph_impl', 'none') != 'none':
             blocked.append('cuda graph')
         if blocked:
-            logger.warning('text-vision skip stays off (%s): all-text micro-batches keep running '
-                           'the vision tower on fabricated zero inputs.', ', '.join(blocked))
+            logger.warning(
+                'text-vision skip stays off (%s): all-text micro-batches keep running '
+                'the vision tower on fabricated zero inputs.', ', '.join(blocked))
             return
         for core in cores:
             core.enable_text_vision_skip = True
@@ -342,10 +341,11 @@ class MegatronStrategy:
         from megatron.core.distributed import DistributedDataParallel as MegatronDDP
         from megatron.core.transformer.module import Float16Module
         from torch.nn.parallel import DistributedDataParallel as TorchDDP
+
         # The distributed wrapper is a factory function here, so isinstance() needs the real classes.
         try:
             from megatron.core.distributed.fsdp.mcore_fsdp_adapter import (FullyShardedDataParallelV1,
-                                                                          FullyShardedDataParallelV2)
+                                                                           FullyShardedDataParallelV2)
             fsdp_wrappers: tuple = (FullyShardedDataParallelV1, FullyShardedDataParallelV2)
         except ImportError:  # pragma: no cover - depends on the installed megatron-core version
             from megatron.core.distributed import FullyShardedDataParallel
@@ -421,6 +421,7 @@ class MegatronStrategy:
         # ddp_config, not a flag flowing into the config object (which the run would silently ignore).
         if MegatronStrategy.uses_fsdp(ddp_config):
             from megatron.core.distributed import FullyShardedDataParallel as data_parallel_cls
+
             # Its uneven DTensor shards break mcore's ShardedTensor factories at save time.
             from twinkle.patch.megatron_fsdp_checkpoint import patch_megatron_fsdp_checkpoint
             patch_megatron_fsdp_checkpoint()
@@ -520,9 +521,9 @@ class MegatronStrategy:
         logger.info(f'NCCL communicator warm-up done ({warmed} groups).')
 
     @contextlib.contextmanager
-    def transactional_grad_schedule(self, model_chunks: List[nn.Module], *, forward_only: bool,
-                                    transactional: bool, loss_weight: float, finalize_gradients: bool,
-                                    completing_pending: bool, global_normalizer, **kwargs):
+    def transactional_grad_schedule(self, model_chunks: List[nn.Module], *, forward_only: bool, transactional: bool,
+                                    loss_weight: float, finalize_gradients: bool, completing_pending: bool,
+                                    global_normalizer, **kwargs):
         """Temporarily rewrite this strategy's gradient hooks for one schedule, then restore
         them -- the mcore ``config`` is shared by every later step, so per-call surgery must be
         undone even when the schedule raises. The model decides WHAT this pass is (the keyword
@@ -651,7 +652,7 @@ class MegatronStrategy:
         # FullyShardedDataParallel is a factory function on megatron-core>=0.20, not a class.
         try:
             from megatron.core.distributed.fsdp.mcore_fsdp_adapter import (FullyShardedDataParallelV1,
-                                                                          FullyShardedDataParallelV2)
+                                                                           FullyShardedDataParallelV2)
             fsdp_wrappers = (FullyShardedDataParallelV1, FullyShardedDataParallelV2)
         except ImportError:  # pragma: no cover - depends on the installed megatron-core version
             from megatron.core.distributed import FullyShardedDataParallel

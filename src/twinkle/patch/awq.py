@@ -4,8 +4,9 @@ from functools import wraps
 
 def apply_awq_compat(config) -> None:
     quantization = getattr(config, 'quantization_config', None)
-    method = (quantization.get('quant_method') if isinstance(quantization, dict)
-              else getattr(quantization, 'quant_method', None))
+    method = (
+        quantization.get('quant_method') if isinstance(quantization, dict) else getattr(
+            quantization, 'quant_method', None))
     if method != 'awq':
         return
     from packaging.version import Version
@@ -27,8 +28,8 @@ def apply_awq_compat(config) -> None:
     def process(self, model, *args, **kwargs):
         excluded = self.quantization_config.modules_to_not_convert
         if excluded is not None:
-            self.quantization_config.modules_to_not_convert = list(dict.fromkeys(
-                [*excluded, *get_keys_to_not_convert(model)]))
+            self.quantization_config.modules_to_not_convert = list(
+                dict.fromkeys([*excluded, *get_keys_to_not_convert(model)]))
         return original(self, model, *args, **kwargs)
 
     process._twinkle_awq_compat = True

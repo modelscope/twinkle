@@ -1,8 +1,7 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-from typing import List, Optional, Sequence
-
 import torch
 from torch.utils.data import Sampler
+from typing import List, Optional, Sequence
 
 from .random_state import derive_seed
 

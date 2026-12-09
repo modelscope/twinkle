@@ -34,7 +34,7 @@ def _fit_segments(i: torch.Tensor, j: torch.Tensor) -> tuple[torch.Tensor, torch
     keep[:-1] = (i[1:] == i[:-1] + 1) & (j[1:] == j[:-1] + 1)
     breaks = (~keep).nonzero().view(-1)
     pos_starts = torch.cat([torch.zeros(1, dtype=torch.int64, device=i.device), breaks + 1])
-    ends = torch.cat([breaks, torch.full((1,), i.numel(), dtype=torch.int64, device=i.device)])
+    ends = torch.cat([breaks, torch.full((1, ), i.numel(), dtype=torch.int64, device=i.device)])
     return i[pos_starts], j[pos_starts], ends - pos_starts
 
 
@@ -65,9 +65,8 @@ class MegatronDeltaBackend(DeltaTrainerBackend):
 
     def validate_delta_backend(self) -> None:
         if dist.is_initialized() and dist.get_world_size() > (1 << _PROBE_RANK_BITS):
-            raise ValueError(
-                f'megatron delta probe codes address at most {1 << _PROBE_RANK_BITS} trainer ranks, '
-                f'got world size {dist.get_world_size()}')
+            raise ValueError(f'megatron delta probe codes address at most {1 << _PROBE_RANK_BITS} trainer ranks, '
+                             f'got world size {dist.get_world_size()}')
         adapter_config = None
         group = self._get_default_group()
         optimizer_config = self.optimizer_group.get(group) if group else None
@@ -79,14 +78,12 @@ class MegatronDeltaBackend(DeltaTrainerBackend):
         for chunk in models:
             for param_name, param in chunk.named_parameters():
                 if param.dtype not in (torch.bfloat16, torch.float16, torch.float32):
-                    raise ValueError(
-                        f'megatron delta sync requires bf16/fp16/fp32 parameters, got {param.dtype} '
-                        '(quantized weights take the dequantize path in export and their probe '
-                        'codes would not survive it)')
+                    raise ValueError(f'megatron delta sync requires bf16/fp16/fp32 parameters, got {param.dtype} '
+                                     '(quantized weights take the dequantize path in export and their probe '
+                                     'codes would not survive it)')
                 if param.numel() >= _PROBE_ELEMENT_LIMIT:
-                    raise ValueError(
-                        f'megatron delta probe codes address at most {_PROBE_ELEMENT_LIMIT} elements '
-                        f'per parameter, got {param.numel()} on {param_name}')
+                    raise ValueError(f'megatron delta probe codes address at most {_PROBE_ELEMENT_LIMIT} elements '
+                                     f'per parameter, got {param.numel()} on {param_name}')
 
     def get_per_tensor_param(self) -> tuple[TensorWeights, None]:
         # The bridge export IS the seed contract: full HF keys, every rank iterates
@@ -104,8 +101,7 @@ class MegatronDeltaBackend(DeltaTrainerBackend):
 
         def generate():
             models = self.strategy.unwrap_model(self.model)
-            params = {f'chunk{ci}.{n}': p
-                      for ci, chunk in enumerate(models) for n, p in chunk.named_parameters()}
+            params = {f'chunk{ci}.{n}': p for ci, chunk in enumerate(models) for n, p in chunk.named_parameters()}
             for name in self._delta_param_order:
                 param = params.get(name)
                 # Replicated parameters (dense params the trainer does not shard: MoE
@@ -122,8 +118,7 @@ class MegatronDeltaBackend(DeltaTrainerBackend):
                     # place=0 keeps shard-local coordinates: the probe segments do the shard->HF
                     # translation in _hf_delta_entry, bypassing the generic placement machinery.
                     spec = ShardSpec(
-                        full_shape=tuple(param.data.shape), place=0,
-                        gather_group=world_group, contributes=True)
+                        full_shape=tuple(param.data.shape), place=0, gather_group=world_group, contributes=True)
                     local = param.data.reshape(-1)
                     if local.is_floating_point() and local.dtype != torch.bfloat16:
                         # Match the rollout's serving dtype: the bf16 rounding IS the
@@ -134,8 +129,7 @@ class MegatronDeltaBackend(DeltaTrainerBackend):
                     # count-matrix gather in lockstep and pins no snapshot memory.
                     dtype = getattr(torch, self._delta_param_meta[name])
                     local = torch.empty(0, dtype=dtype, device=self._delta_device)
-                    spec = ShardSpec(full_shape=(), place=0,
-                                     gather_group=world_group, contributes=False)
+                    spec = ShardSpec(full_shape=(), place=0, gather_group=world_group, contributes=False)
                 yield name, local, spec
 
         return generate(), None
@@ -161,8 +155,7 @@ class MegatronDeltaBackend(DeltaTrainerBackend):
         global_rank = dist.get_rank() if dist.is_initialized() else 0
         world = dist.get_world_size() if dist.is_initialized() else 1
         world_group = dist.group.WORLD
-        entries = [(f'chunk{ci}.{n}', p)
-                   for ci, chunk in enumerate(models) for n, p in chunk.named_parameters()]
+        entries = [(f'chunk{ci}.{n}', p) for ci, chunk in enumerate(models) for n, p in chunk.named_parameters()]
         param_meta: dict[str, str] = {}
         for key, param in entries:
             # The steady emit converts floating shards to bf16 (the rollout serving
@@ -178,9 +171,8 @@ class MegatronDeltaBackend(DeltaTrainerBackend):
             self._delta_replicated = {}
             return
         if len(entries) > (1 << _PROBE_PARAM_BITS):
-            raise ValueError(
-                f'megatron delta probe codes address at most {1 << _PROBE_PARAM_BITS} parameters '
-                f'per rank, this rank holds {len(entries)}')
+            raise ValueError(f'megatron delta probe codes address at most {1 << _PROBE_PARAM_BITS} parameters '
+                             f'per rank, this rank holds {len(entries)}')
 
         backups: list[tuple[torch.Tensor, torch.Tensor]] = []
         # The export reads across TP/ETP/PP/EP groups, so the overwrite and the restore in the
@@ -189,10 +181,11 @@ class MegatronDeltaBackend(DeltaTrainerBackend):
             dist.barrier(group=world_group)
         for param_id, (_key, param) in enumerate(entries):
             backups.append((param, param.detach().clone()))
-            codes = (torch.arange(param.numel(), dtype=torch.int64, device=param.device)
-                     | (global_rank << _PROBE_RANK_SHIFT)
-                     | (param_id << _PROBE_PARAM_SHIFT)
-                     | _PROBE_BASE)
+            codes = (
+                torch.arange(param.numel(), dtype=torch.int64, device=param.device)
+                | (global_rank << _PROBE_RANK_SHIFT)
+                | (param_id << _PROBE_PARAM_SHIFT)
+                | _PROBE_BASE)
             param.data = codes.view(torch.float64).reshape(param.shape)
         if world > 1:
             dist.barrier(group=world_group)
@@ -239,17 +232,15 @@ class MegatronDeltaBackend(DeltaTrainerBackend):
                 for dim in hf_shapes[hf_key]:
                     numel *= dim
                 if numel >= (1 << 31):
-                    raise ValueError(
-                        f'{hf_key}: {numel} elements exceeds the int32 position encoding')
+                    raise ValueError(f'{hf_key}: {numel} elements exceeds the int32 position encoding')
                 order = i_t.argsort()
                 starts, dsts, lens = _fit_segments(i_t[order], j_t[order])
                 table[hf_key] = (starts, dsts, lens)
             if not table:
                 # The export is model-complete: a held parameter with zero landings is a genuine
                 # probe failure, not a sharding-axis artifact.
-                raise RuntimeError(
-                    f'megatron delta probe found no export mapping for parameter {key!r}; '
-                    'the bridge export did not carry this rank\'s shard into any HF tensor')
+                raise RuntimeError(f'megatron delta probe found no export mapping for parameter {key!r}; '
+                                   'the bridge export did not carry this rank\'s shard into any HF tensor')
             segments[key] = table
             covered[key] = int(sum(int(seg[2].sum()) for seg in table.values()))
             slot_keys_local[key] = sorted(table)
@@ -261,8 +252,12 @@ class MegatronDeltaBackend(DeltaTrainerBackend):
         if world > 1:
             views = [None] * world
             dist.all_gather_object(
-                views,
-                {'params': param_meta, 'slots': slot_keys_local, 'covered': covered, 'held': held},
+                views, {
+                    'params': param_meta,
+                    'slots': slot_keys_local,
+                    'covered': covered,
+                    'held': held
+                },
                 group=world_group)
         else:
             views = [{'params': param_meta, 'slots': slot_keys_local, 'covered': covered, 'held': held}]
@@ -271,11 +266,15 @@ class MegatronDeltaBackend(DeltaTrainerBackend):
         # Each rank needs EVERY parameter's slot order to fill its own zero-count slots
         # for parameters it does not hold (PP/EP/DP ranks hold subsets).
         self._delta_slot_keys = {
-            name: sorted({key for v in views for key in v['slots'].get(name, ())})
-            for name in self._delta_param_order}
+            name: sorted({key
+                          for v in views
+                          for key in v['slots'].get(name, ())})
+            for name in self._delta_param_order
+        }
         self._delta_holders = {
             name: [r for r, v in enumerate(views) if name in v['held']]
-            for name in self._delta_param_order}
+            for name in self._delta_param_order
+        }
         self._delta_replicated = {}
         for name in self._delta_param_order:
             total = 0
@@ -286,8 +285,7 @@ class MegatronDeltaBackend(DeltaTrainerBackend):
                 total += numel
             # max(covered)==total means replicated; strict equality is conservative: a false
             # "sharded" only duplicates contributions, a false "replicated" would drop them.
-            self._delta_replicated[name] = bool(total) and (
-                max(v['covered'].get(name, 0) for v in views) == total)
+            self._delta_replicated[name] = bool(total) and (max(v['covered'].get(name, 0) for v in views) == total)
 
     # ------------------------------------------------------------ entry builder
 
@@ -295,8 +293,7 @@ class MegatronDeltaBackend(DeltaTrainerBackend):
         table = self._delta_segments.get(name) or {}
         slot_keys = self._delta_slot_keys.get(name)
         if slot_keys is None:
-            raise RuntimeError(
-                f'{name}: no probe-derived delta mapping; the probe pass did not cover this parameter')
+            raise RuntimeError(f'{name}: no probe-derived delta mapping; the probe pass did not cover this parameter')
         empty_i = torch.empty(0, dtype=torch.int32, device=lval.device)
         empty_v = torch.empty(0, dtype=lval.dtype, device=lval.device)
         slots: list[tuple[str, tuple]] = []

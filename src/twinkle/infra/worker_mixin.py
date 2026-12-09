@@ -11,7 +11,6 @@ import uuid
 from typing import Callable, Dict, List, Optional
 
 from twinkle.utils import get_logger
-
 from .continuous_work import _pool_view, worker_id_of
 
 logger = get_logger()
@@ -33,6 +32,7 @@ class WorkerMixin:
         if not hasattr(self, '_actors'):
             raise RuntimeError('add_workers needs ray mode: a local component has no replicas to add.')
         import ray
+
         from ._ray import RayHelper
         if n <= 0:
             return []
@@ -51,8 +51,15 @@ class WorkerMixin:
         # born from an in-place mesh here would disagree with them about the data world.
         kwargs = dict(kwargs)
         actors = RayHelper.create_workers(
-            cls, group, 'all', *args, instance_id=uuid.uuid4().hex, extra_torch_kwargs=torch_kwargs,
-            max_concurrency=self._max_concurrency, placements=placements, **kwargs)
+            cls,
+            group,
+            'all',
+            *args,
+            instance_id=uuid.uuid4().hex,
+            extra_torch_kwargs=torch_kwargs,
+            max_concurrency=self._max_concurrency,
+            placements=placements,
+            **kwargs)
         from .dispatch import _owner_identity
         owner = _owner_identity()
         if self.__dict__.get('_pool_actor_owner') != owner:
@@ -62,11 +69,17 @@ class WorkerMixin:
         worker_ids = [worker_id_of(actor) for actor in actors]
         key = self._pool_key
         try:
-            RayHelper.pool_put(key, {
-                worker_id: {'actor': actor, 'state': 'WARMING', 'group': group, 'slot': slot,
-                            'ranks': tuple(placement.get('ranks', ()))}
-                for worker_id, actor, slot, placement in zip(worker_ids, actors, slots, placements)
-            })
+            RayHelper.pool_put(
+                key, {
+                    worker_id: {
+                        'actor': actor,
+                        'state': 'WARMING',
+                        'group': group,
+                        'slot': slot,
+                        'ranks': tuple(placement.get('ranks', ()))
+                    }
+                    for worker_id, actor, slot, placement in zip(worker_ids, actors, slots, placements)
+                })
             if warmup is not None:
                 sub = copy.copy(self)
                 sub._actors = list(actors)
@@ -80,8 +93,9 @@ class WorkerMixin:
             except BaseException:
                 logger.exception('Pool-growth rollback is incomplete.')
             finally:
-                self._owned_pool_actors[:] = [actor for actor in self._owned_pool_actors
-                                             if actor in RayHelper._created_actors]
+                self._owned_pool_actors[:] = [
+                    actor for actor in self._owned_pool_actors if actor in RayHelper._created_actors
+                ]
             raise
         return worker_ids
 
@@ -94,14 +108,17 @@ class WorkerMixin:
         if not hasattr(self, '_actors'):
             raise RuntimeError('remove_workers needs ray mode: a local component has no replicas to remove.')
         import ray
+
         from ._ray import RayHelper
         key = self._pool_key
         view = _pool_view(self)
         members = RayHelper.pool_get(key)
         if ranks is not None:
             ranks = set(ranks)
-            targets = [worker_id for worker_id, member in members.items()
-                       if member['state'] == 'ACTIVE' and ranks & set(member.get('ranks') or ())]
+            targets = [
+                worker_id for worker_id, member in members.items()
+                if member['state'] == 'ACTIVE' and ranks & set(member.get('ranks') or ())
+            ]
         else:
             targets = view.least_loaded(k) if k > 0 else []
         if not targets:

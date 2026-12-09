@@ -15,7 +15,7 @@ __all__ = ['Perf']
 
 #: ``label -> actor handle``, filled by initialize and drained by shutdown. A module global:
 #: the actors are process-wide and loops tick/collect without threading handles through.
-_REGISTRY: Dict[str, Any] = {}
+_REGISTRY: dict[str, Any] = {}
 
 #: Namespace every perf key lives under; the per-actor merge swaps it for ``perf/<label>/``.
 _PREFIX = 'perf/'
@@ -28,8 +28,7 @@ class Perf:
     """
 
     @staticmethod
-    def initialize(actors: Any, *, enabled: Optional[bool] = None,
-                   profiler: Optional[Dict[str, Any]] = None) -> bool:
+    def initialize(actors: Any, *, enabled: bool | None = None, profiler: dict[str, Any] | None = None) -> bool:
         """Enable per-rank timing (and optionally the module profiler) across ``actors``; return whether perf is on.
 
         Args:
@@ -68,7 +67,7 @@ class Perf:
             handle.perf_step()
 
     @staticmethod
-    def collect_step_summary() -> Dict[str, float]:
+    def collect_step_summary() -> dict[str, float]:
         """Return this window's merged per-rank perf dict (``{}`` when perf is off).
 
         Snapshots + resets the driver's own recorder (label ``driver``), then merges each registered
@@ -95,7 +94,7 @@ class Perf:
     # Run inside ONE process and know nothing about Ray; @remote_class merely wraps them per rank.
 
     @staticmethod
-    def enable_process(*, model: Any = None, profiler_spec: Optional[Dict[str, Any]] = None) -> Any:
+    def enable_process(*, model: Any = None, profiler_spec: dict[str, Any] | None = None) -> Any:
         """Turn on this process's recorder; attach a module profiler to ``model`` when a spec is given.
 
         Returns the attached :class:`ModuleProfiler` (or ``None``) to pass back to step/dump/disable_process:
@@ -114,7 +113,7 @@ class Perf:
             profiler.advance_step()
 
     @staticmethod
-    def dump_process(profiler: Any = None) -> Dict[str, float]:
+    def dump_process(profiler: Any = None) -> dict[str, float]:
         """Snapshot + reset this process's recorder into the flat ``perf/*`` dict.
 
         Stage timings under ``perf/stage/`` plus ``_bubble_s``; with a ``profiler``, module stats under
@@ -142,7 +141,7 @@ class Perf:
         disable_perf()
 
     @staticmethod
-    def merge_actor_summary(label: str, summaries: Any, *, prefix: str = _PREFIX) -> Dict[str, float]:
+    def merge_actor_summary(label: str, summaries: Any, *, prefix: str = _PREFIX) -> dict[str, float]:
         """Namespace one actor's per-rank flat summaries under ``perf/<label>/rank<k>/`` (pure).
 
         ``summaries``: one flat dict per rank, or a bare dict for a single rank. Multi-rank keys get a
@@ -152,7 +151,7 @@ class Perf:
         if not isinstance(summaries, list):
             summaries = [summaries]
         multi_rank = len(summaries) > 1
-        metrics: Dict[str, float] = {}
+        metrics: dict[str, float] = {}
         for rank, summary in enumerate(summaries):
             rank_segment = f'rank{rank}/' if multi_rank else ''
             for key, value in (summary or {}).items():
@@ -161,7 +160,7 @@ class Perf:
         return metrics
 
     @staticmethod
-    def _normalize_actors(actors: Any) -> Dict[str, Any]:
+    def _normalize_actors(actors: Any) -> dict[str, Any]:
         """Coerce ``actors`` to a ``label -> handle`` mapping; non-dict inputs are labelled by class name."""
         if actors is None:
             return {}
@@ -177,7 +176,7 @@ class Perf:
         return os.environ.get('TWINKLE_PERF', '').strip().lower() in ('1', 'true', 'yes', 'on')
 
     @staticmethod
-    def _profiler_from_env() -> Optional[Dict[str, Any]]:
+    def _profiler_from_env() -> dict[str, Any] | None:
         """Build the module-profiler spec from env, or ``None`` to leave the forward hooks OFF.
 
         ``TWINKLE_PERF_SPEC`` (a JSON object; ``select``/``collectors`` must be strings) wins; otherwise

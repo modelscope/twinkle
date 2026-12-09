@@ -217,7 +217,8 @@ class AgenticChallenger(Challenger):
         self._backend = backend
         self._api = api
         self._adapter_kwargs = {
-            key: rollout_kwargs[key] for key in ('adapter_path', 'use_base_model') if rollout_kwargs.get(key)
+            key: rollout_kwargs[key]
+            for key in ('adapter_path', 'use_base_model') if rollout_kwargs.get(key)
         }
         # Per-episode proposing state (snapshot, script, check attempts), by episode id: the
         # follow-up hook is one function shared by every episode and finds its own here.

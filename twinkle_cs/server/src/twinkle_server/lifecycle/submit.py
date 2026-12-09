@@ -1,27 +1,22 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 from __future__ import annotations
+
 import asyncio
 import math
 import uuid
 from collections.abc import Callable, Coroutine
-from typing import TYPE_CHECKING, Any
-
 from fastapi import Request
+from twinkle_server.middleware.auth import get_session_id_from_request
+from twinkle_server.validation import assert_request_supported
+from typing import TYPE_CHECKING, Any
 
 from twinkle.data_format import InputFeature, Trajectory, is_encoded
 from twinkle.protocol.json_utils import json_safe
 from twinkle.protocol.types.base import FieldRole, fields_with_role
 from twinkle.protocol.types.data import VLM_TENSOR_FIELDS, export_batch
 from twinkle.protocol.types.lifecycle import TaskEnvelope
-from twinkle.protocol.types.model import (
-    AdapterRequest,
-    DataPlaneForwardRequest,
-    ForwardBackwardTaskRequest,
-    SaveRequest,
-    TrainingRequest,
-)
-from twinkle_server.middleware.auth import get_session_id_from_request
-from twinkle_server.validation import assert_request_supported
+from twinkle.protocol.types.model import (AdapterRequest, DataPlaneForwardRequest, ForwardBackwardTaskRequest,
+                                          SaveRequest, TrainingRequest)
 
 if TYPE_CHECKING:
     from twinkle_server.lifecycle.protocols import CheckpointKind, DataParallelDeployment, QueuedDeployment
@@ -49,11 +44,8 @@ def to_backend_inputs(inputs: Any, *, single: bool = False) -> Any:
     if isinstance(entries, list):
         # A packed group (list[list[...]], see WireInputs) is exported member by member and
         # stays one item of the batch.
-        return [
-            [_as_backend_entry(member) if isinstance(member, dict) else member for member in entry]
-            if isinstance(entry, list) else _as_backend_entry(entry) if isinstance(entry, dict) else entry
-            for entry in entries
-        ]
+        return [[_as_backend_entry(member) if isinstance(member, dict) else member for member in entry] if isinstance(
+            entry, list) else _as_backend_entry(entry) if isinstance(entry, dict) else entry for entry in entries]
     if isinstance(entries, dict):
         return [_as_backend_entry(entries)]
     return entries
@@ -181,6 +173,7 @@ async def run_submit(
 
 
 async def submit_tracked_save(self, factory, training_id, request_id, token, task_type, **kwargs):
+
     async def submit():
         # Save receipts are independent opaque IDs. They have no ordering or high-water mark.
         key = f'tracked-save::{request_id}'

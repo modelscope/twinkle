@@ -8,12 +8,11 @@ import contextlib
 import functools
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any
-
 from ray.exceptions import GetTimeoutError, RayTaskError
 from torch.distributed import DistBackendError
-
 from twinkle_server.exceptions import BackendBusyError, DistributedTrainingError
+from typing import Any
+
 from .types import checkpoint_execution
 
 # Backend execution has the same deadline semantics for asyncio and Ray waits.
@@ -27,7 +26,9 @@ class BackendGate:
     asyncio.Lock/Event bind to the running loop lazily, so this is safe outside a loop.
     """
 
-    def __init__(self, *, enable_admission_gate: bool = False,
+    def __init__(self,
+                 *,
+                 enable_admission_gate: bool = False,
                  on_distributed_failure: Callable[[], None] | None = None) -> None:
         self._executor = ThreadPoolExecutor(thread_name_prefix='twinkle-backend')
         self._probe_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='twinkle-backend-probe')
@@ -68,8 +69,14 @@ class BackendGate:
             gate.release()
             raise BackendBusyError('This replica cannot accept model calls while its backend state is uncertain.')
 
-    async def call(self, fn: Callable[..., Any], /, *args: Any, admit: bool = True,
-                   wait_on_cancel: bool = False, fence_on_error: bool = False, **kwargs: Any) -> Any:
+    async def call(self,
+                   fn: Callable[..., Any],
+                   /,
+                   *args: Any,
+                   admit: bool = True,
+                   wait_on_cancel: bool = False,
+                   fence_on_error: bool = False,
+                   **kwargs: Any) -> Any:
         """Run one backend call outside the event loop.
 
         Model calls serialize through the admission gate; a timeout while the thread is
@@ -99,10 +106,9 @@ class BackendGate:
                 distributed_failure = isinstance(cause, (DistBackendError, DistributedTrainingError))
 
                 def release() -> None:
-                    if checkpoint is not None and (
-                        distributed_failure or checkpoint.backend_unsafe
-                        or (error is not None and (fence_on_error or isinstance(error, GetTimeoutError)))
-                    ):
+                    if checkpoint is not None and (distributed_failure or checkpoint.backend_unsafe or
+                                                   (error is not None and
+                                                    (fence_on_error or isinstance(error, GetTimeoutError)))):
                         # A failed apply can leave ranks on different weights.
                         checkpoint.backend_unsafe = True
                     if distributed_failure or (checkpoint is not None and checkpoint.backend_unsafe):

@@ -68,8 +68,10 @@ class ProbeFile:
     def _report(self, root) -> None:
         if self.env_var not in _reported:
             _reported.add(self.env_var)
-            logger.warning(f'{self.env_var}={root!r}: could not write {self.filename!r}; further failures of this '
-                           'probe are not logged.', exc_info=True)
+            logger.warning(
+                f'{self.env_var}={root!r}: could not write {self.filename!r}; further failures of this '
+                'probe are not logged.',
+                exc_info=True)
 
 
 def append_probe(env_var: str, filename: str, record: dict) -> None:

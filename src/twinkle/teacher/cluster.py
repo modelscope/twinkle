@@ -1,9 +1,9 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 from __future__ import annotations
-from collections.abc import Sequence
-from typing import Any
 
 import torch
+from collections.abc import Sequence
+from typing import Any
 
 from twinkle import remote_class, remote_function
 from twinkle.data_format import ground_truth
@@ -94,8 +94,7 @@ class TeacherCluster:
             student_inputs = [inputs[index] for index in indices]
             result = (
                 scorer.score_logps(teacher_inputs, student_inputs, temperature=self.temperature)
-                if logps_only else scorer.score_gkd(teacher_inputs, student_inputs, topk=topk)
-            )
+                if logps_only else scorer.score_gkd(teacher_inputs, student_inputs, topk=topk))
             for local_index, original_index in enumerate(indices):
                 results[original_index] = TeacherScores(
                     logits=None if result.logits is None else result.logits[local_index],
@@ -108,8 +107,7 @@ class TeacherCluster:
             metrics[f'{prefix}/scored_samples'] = len(indices)
             metrics[f'{prefix}/token_frac'] = token_count / total_tokens if total_tokens else 0.0
             if self.self_teacher and result.logps is not None and all(
-                row.get('old_logps') is not None or row.get('rollout_logps') is not None for row in student_inputs
-            ):
+                    row.get('old_logps') is not None or row.get('rollout_logps') is not None for row in student_inputs):
                 divergences = []
                 for row, teacher_logps in zip(student_inputs, result.logps, strict=True):
                     baseline = row.get('old_logps')
@@ -132,21 +130,21 @@ class TeacherCluster:
         ordered = [result for result in results if result is not None]
         return TeacherScores(
             logits=[result.logits for result in ordered] if ordered and ordered[0].logits is not None else None,
-            topk_indices=[result.topk_indices for result in ordered]
-            if ordered and ordered[0].topk_indices is not None else None,
-            topk_logprobs=[result.topk_logprobs for result in ordered]
-            if ordered and ordered[0].topk_logprobs is not None else None,
+            topk_indices=[result.topk_indices
+                          for result in ordered] if ordered and ordered[0].topk_indices is not None else None,
+            topk_logprobs=[result.topk_logprobs
+                           for result in ordered] if ordered and ordered[0].topk_logprobs is not None else None,
             logps=[result.logps for result in ordered] if logps_only else None,
             metrics=metrics,
         )
 
-    @remote_function(dispatch='all', collect='first', lazy_collect=False,
-                    stash=('logits', 'topk_indices', 'topk_logprobs', 'logps'))
+    @remote_function(
+        dispatch='all', collect='first', lazy_collect=False, stash=('logits', 'topk_indices', 'topk_logprobs', 'logps'))
     def score_gkd(self, inputs: list[dict[str, Any]], *, topk: int | None = None) -> TeacherScores:
         return self._score(inputs, topk=topk, logps_only=False)
 
-    @remote_function(dispatch='all', collect='first', lazy_collect=False,
-                    stash=('logits', 'topk_indices', 'topk_logprobs', 'logps'))
+    @remote_function(
+        dispatch='all', collect='first', lazy_collect=False, stash=('logits', 'topk_indices', 'topk_logprobs', 'logps'))
     def score_logps(self, inputs: list[dict[str, Any]]) -> TeacherScores:
         return self._score(inputs, topk=None, logps_only=True)
 

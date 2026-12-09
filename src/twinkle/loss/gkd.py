@@ -72,9 +72,8 @@ def _get_chunked_jsd_func():
             total_loss = student_logits.new_zeros(())
             for start in range(0, n, chunk_size):
                 end = min(start + chunk_size, n)
-                total_loss = total_loss + _chunk_jsd_sum(
-                    student_logits[start:end], teacher_logits[start:end], beta, beta_t, log_beta,
-                    log_1_minus_beta)
+                total_loss = total_loss + _chunk_jsd_sum(student_logits[start:end], teacher_logits[start:end], beta,
+                                                         beta_t, log_beta, log_1_minus_beta)
             # Divide by the ORIGINAL num_valid object: tensor/tensor division casts the divisor to
             # the logits dtype while tensor/scalar keeps it exact; switching forms shifts bf16 by 1 ulp.
             return total_loss / num_valid
@@ -220,11 +219,8 @@ class GKDLoss(Loss):
         # Align seq dimension: some MLLMs return extra prefix logits
         if student_logits.shape[1] != labels.shape[1]:
             student_logits = student_logits[:, -labels.shape[1]:]
-        if (
-            teacher_logits is not None
-            and not isinstance(teacher_logits, (list, tuple))
-            and teacher_logits.shape[1] > student_logits.shape[1]
-        ):
+        if (teacher_logits is not None and not isinstance(teacher_logits, (list, tuple))
+                and teacher_logits.shape[1] > student_logits.shape[1]):
             teacher_logits = teacher_logits[:, :student_logits.shape[1]]
         if teacher_topk_logprobs is not None and not isinstance(teacher_topk_logprobs, (list, tuple)):
             if teacher_topk_logprobs.shape[1] > student_logits.shape[1]:
@@ -251,14 +247,12 @@ class GKDLoss(Loss):
     def _supervised_ce(self, labels, logits):
         """Mean cross-entropy on the labelled rows, the auxiliary SFT term scaled by ``sft_alpha``."""
         import torch.nn.functional as F
+
         # Align the seq dimension the same way the JSD path does: some MLLMs return extra prefix logits.
         if logits.shape[1] != labels.shape[1]:
             logits = logits[:, -labels.shape[1]:]
         return F.cross_entropy(
-            logits.reshape(-1, logits.shape[-1]),
-            labels.reshape(-1),
-            ignore_index=self.ignore_index,
-            reduction='mean')
+            logits.reshape(-1, logits.shape[-1]), labels.reshape(-1), ignore_index=self.ignore_index, reduction='mean')
 
     @staticmethod
     def _generalized_jsd_loss(
@@ -427,10 +421,8 @@ class GKDLoss(Loss):
             teacher.div_(temperature)
             temperature = 1.0
         if student.shape[-1] != teacher.shape[-1]:
-            raise ValueError(
-                f'student/teacher selected-support mismatch: student={student.shape[-1]}, '
-                f'teacher={teacher.shape[-1]}.'
-            )
+            raise ValueError(f'student/teacher selected-support mismatch: student={student.shape[-1]}, '
+                             f'teacher={teacher.shape[-1]}.')
         student.div_(temperature)
         teacher.div_(temperature)
         func = _get_chunked_jsd_func()

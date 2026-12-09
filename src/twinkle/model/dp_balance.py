@@ -8,6 +8,7 @@ Cost is estimated with the same micro-batch planner the model runs (packed: per-
 """
 
 from __future__ import annotations
+
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from itertools import accumulate
@@ -57,8 +58,7 @@ def _estimate_ranks(
         while True:
             plans = [
                 plan_micro_batches_for_lengths(
-                    lengths, config, padding_free=padding_free, min_micro_batches=min_micro_batches
-                )
+                    lengths, config, padding_free=padding_free, min_micro_batches=min_micro_batches)
                 for lengths in rank_lengths
             ]
             counts = [len(plan) for plan in plans]
@@ -70,8 +70,7 @@ def _estimate_ranks(
     for lengths, plan in zip(rank_lengths, plans, strict=True):
         batches = [[lengths[index] for index in indices] for indices in plan]
         workloads.append(
-            sum(micro_batch_workload(batch, padding_free=padding_free, workload_fn=workload_fn) for batch in batches)
-        )
+            sum(micro_batch_workload(batch, padding_free=padding_free, workload_fn=workload_fn) for batch in batches))
         computed_tokens.append(sum(_batch_cost(indices, lengths, padding_free) for indices in plan))
     return _RankEstimate(
         workloads=workloads,
@@ -99,7 +98,7 @@ def _snake(group_keys: list[tuple[int, int]], dp_size: int) -> list[list[int]]:
     ordered = sorted(range(len(group_keys)), key=lambda group: (group_keys[group], -group), reverse=True)
     ranks: list[list[int]] = [[] for _ in range(dp_size)]
     for start in range(0, len(ordered), dp_size):
-        chunk = ordered[start : start + dp_size]
+        chunk = ordered[start:start + dp_size]
         targets = range(dp_size) if (start // dp_size) % 2 == 0 else range(dp_size - 1, -1, -1)
         for rank, group in zip(targets, chunk, strict=True):
             ranks[rank].append(group)
@@ -117,20 +116,20 @@ class DPBalancePlan:
     """A batch permutation for ``slice_dp`` dispatch plus before/after balance metrics."""
 
     order: list[int]
-    strategy: str = "identity"
+    strategy: str = 'identity'
     metrics: dict[str, float] = field(default_factory=dict)
 
     def apply(self, values: Any) -> Any:
         """Reorder one per-sample field (list, tuple, tensor or array) with the plan."""
         if len(values) != len(self.order):
-            raise ValueError(f"cannot reorder {len(values)} values with a plan for {len(self.order)} samples")
+            raise ValueError(f'cannot reorder {len(values)} values with a plan for {len(self.order)} samples')
         if isinstance(values, list):
             return [values[index] for index in self.order]
         if isinstance(values, tuple):
             return tuple(values[index] for index in self.order)
-        if hasattr(values, "shape"):
+        if hasattr(values, 'shape'):
             return values[self.order]
-        raise TypeError(f"cannot reorder a field of type {type(values).__name__}")
+        raise TypeError(f'cannot reorder a field of type {type(values).__name__}')
 
 
 def _block_rows(group_rows: Sequence[int] | None, total: int, group_size: int) -> list[int]:
@@ -142,13 +141,13 @@ def _block_rows(group_rows: Sequence[int] | None, total: int, group_size: int) -
     """
     if group_rows is None:
         if group_size <= 0 or total % group_size:
-            raise ValueError(f"batch size {total} must be a positive multiple of group_size={group_size}")
+            raise ValueError(f'batch size {total} must be a positive multiple of group_size={group_size}')
         return [group_size] * (total // group_size)
     rows = [int(count) for count in group_rows]
     if not rows or min(rows) <= 0:
-        raise ValueError(f"group_rows must be positive row counts, got {rows}")
+        raise ValueError(f'group_rows must be positive row counts, got {rows}')
     if sum(rows) != total:
-        raise ValueError(f"group_rows covers {sum(rows)} rows for a batch of {total}")
+        raise ValueError(f'group_rows covers {sum(rows)} rows for a batch of {total}')
     return rows
 
 
@@ -172,9 +171,8 @@ def _boundary_aligned(rows: Sequence[int], dp_size: int, rank_rows: int) -> bool
     return all(rank * rank_rows in prefixes for rank in range(1, dp_size))
 
 
-def _fill_boundaries(
-    group_workloads: Sequence[int], group_rows: Sequence[int], dp_size: int, *, anchor: bool
-) -> list[list[int]] | None:
+def _fill_boundaries(group_workloads: Sequence[int], group_rows: Sequence[int], dp_size: int, *,
+                     anchor: bool) -> list[list[int]] | None:
     """Assign whole blocks to ranks of equal row count, tightest fit first (heaviest among equal fits).
 
     ``anchor`` starts every rank with its heaviest fitting block instead, which spreads the heavy
@@ -217,7 +215,7 @@ def plan_dp_balance_for_lengths(
     lengths = [int(length) for length in lengths]
     total = len(lengths)
     if dp_size <= 0:
-        raise ValueError(f"dp_size must be positive, got {dp_size}")
+        raise ValueError(f'dp_size must be positive, got {dp_size}')
     rows = _block_rows(group_rows, total, group_size)
     identity = list(range(total))
     if dp_size == 1 or len(rows) < dp_size:
@@ -227,7 +225,7 @@ def plan_dp_balance_for_lengths(
         return DPBalancePlan(order=identity)
     sample_workloads = [workload_fn(length) for length in lengths]
     if min(sample_workloads) < 0:
-        raise ValueError(f"workload_fn must return non-negative values, got {min(sample_workloads)}")
+        raise ValueError(f'workload_fn must return non-negative values, got {min(sample_workloads)}')
 
     starts = list(accumulate(rows, initial=0))
 
@@ -241,23 +239,21 @@ def plan_dp_balance_for_lengths(
         # Equal blocks: any whole-block-per-rank split is boundary-aligned, so the workload decides.
         if block_count % dp_size:
             if group_rows is None:
-                raise ValueError(
-                    f"keeping groups of {group_size} together needs the group count ({block_count}) "
-                    f"to be divisible by dp_size={dp_size}"
-                )
+                raise ValueError(f'keeping groups of {group_size} together needs the group count ({block_count}) '
+                                 f'to be divisible by dp_size={dp_size}')
             return DPBalancePlan(order=identity)
         candidates = {
-            "identity": _contiguous(block_count, dp_size),
-            "karmarkar_karp": _karmarkar_karp(block_workloads, dp_size),
-            "snake": _snake(list(zip(block_longest, block_workloads, strict=True)), dp_size),
+            'identity': _contiguous(block_count, dp_size),
+            'karmarkar_karp': _karmarkar_karp(block_workloads, dp_size),
+            'snake': _snake(list(zip(block_longest, block_workloads, strict=True)), dp_size),
         }
     else:
         # Variable blocks: a rank boundary has to fall between blocks, which constrains the block order
         # as much as the workload does, so only orders built block-boundary-aware are candidates.
         candidates = {}
         if _boundary_aligned(rows, dp_size, total // dp_size):
-            candidates["identity"] = _delivery_ranks(rows, dp_size, total // dp_size)
-        for name, anchor in (("boundary_fill", True), ("boundary_pack", False)):
+            candidates['identity'] = _delivery_ranks(rows, dp_size, total // dp_size)
+        for name, anchor in (('boundary_fill', True), ('boundary_pack', False)):
             filled = _fill_boundaries(block_workloads, rows, dp_size, anchor=anchor)
             if filled is not None and filled not in candidates.values():
                 candidates[name] = filled
@@ -266,9 +262,8 @@ def plan_dp_balance_for_lengths(
     for name, rank_groups in candidates.items():
         order = [index for groups in rank_groups for group in groups for index in members(group)]
         rank_size = total // dp_size
-        rank_lengths = [
-            [lengths[index] for index in order[rank * rank_size : (rank + 1) * rank_size]] for rank in range(dp_size)
-        ]
+        rank_lengths = [[lengths[index] for index in order[rank * rank_size:(rank + 1) * rank_size]]
+                        for rank in range(dp_size)]
         try:
             estimates[name] = order, _estimate_ranks(rank_lengths, micro_batch_config, padding_free, workload_fn)
         except ValueError:
@@ -280,17 +275,17 @@ def plan_dp_balance_for_lengths(
     # Ties keep the earlier candidate, so the batch is only permuted when the slowest rank gets lighter.
     strategy = min(estimates, key=lambda name: (max(estimates[name][1].workloads), estimates[name][1].micro_batches))
     order, after = estimates[strategy]
-    metrics = {"dp_balance/rank_tokens_mean": sum(lengths) / dp_size}
-    phases = [("after", after)]
-    if "identity" in estimates:
-        phases.insert(0, ("before", estimates["identity"][1]))
+    metrics = {'dp_balance/rank_tokens_mean': sum(lengths) / dp_size}
+    phases = [('after', after)]
+    if 'identity' in estimates:
+        phases.insert(0, ('before', estimates['identity'][1]))
     for phase, estimate in phases:
-        metrics[f"dp_balance/rank_tokens_max_{phase}"] = max(estimate.tokens)
-        metrics[f"dp_balance/rank_tokens_min_{phase}"] = min(estimate.tokens)
-        metrics[f"dp_balance/workload_imbalance_{phase}"] = _imbalance(estimate.workloads)
-        metrics[f"dp_balance/micro_batches_{phase}"] = estimate.micro_batches
+        metrics[f'dp_balance/rank_tokens_max_{phase}'] = max(estimate.tokens)
+        metrics[f'dp_balance/rank_tokens_min_{phase}'] = min(estimate.tokens)
+        metrics[f'dp_balance/workload_imbalance_{phase}'] = _imbalance(estimate.workloads)
+        metrics[f'dp_balance/micro_batches_{phase}'] = estimate.micro_batches
         if not padding_free:
-            metrics[f"dp_balance/padding_ratio_{phase}"] = 1 - sum(estimate.tokens) / sum(estimate.computed_tokens)
+            metrics[f'dp_balance/padding_ratio_{phase}'] = 1 - sum(estimate.tokens) / sum(estimate.computed_tokens)
     return DPBalancePlan(order=order, strategy=strategy, metrics=metrics)
 
 

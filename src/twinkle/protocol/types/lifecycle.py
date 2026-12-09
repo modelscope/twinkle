@@ -5,9 +5,8 @@ intentionally carries no underscore prefix (see the naming rulings in ``base.py`
 from __future__ import annotations
 
 from enum import StrEnum
-from typing import Any, Literal
-
 from pydantic import Field
+from typing import Any, Literal
 
 from .base import ResponseModel, StrictRequest
 from .errors import ErrorPayload, QueueState

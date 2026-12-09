@@ -251,8 +251,8 @@ class XCCLCheckpointEngine(CheckpointEngine):
             rendezvous = Rendezvous(master_metadata.dist_ip, master_metadata.dist_port, group_name=self.group_name)
             # An indexed device rather than a bare 'cuda': a worker spanning several cards has
             # an ambiguous ambient device, and the buffers were allocated on this one.
-            self._comm = create_communicator(rendezvous, rank, world_size, torch.device(self._buffer_device),
-                                             backend='xccl', timeout=_GROUP_TIMEOUT)
+            self._comm = create_communicator(
+                rendezvous, rank, world_size, torch.device(self._buffer_device), backend='xccl', timeout=_GROUP_TIMEOUT)
         else:
             assert self.rank == rank, f'rank {rank} != self.rank {self.rank}'
             assert self.world_size == world_size, (f'world_size {world_size} != self.world_size {self.world_size}')
@@ -312,8 +312,7 @@ class XCCLCheckpointEngine(CheckpointEngine):
         """Ask the master for this bucket's manifest; REQ/REP makes the delivery reliable."""
         assert self.rank is not None and self.rank > 0
 
-        self._send_pyobj({'type': 'NEXT', 'rank': self.rank, 'bucket_id': bucket_id},
-                         f'NEXT send bucket={bucket_id}')
+        self._send_pyobj({'type': 'NEXT', 'rank': self.rank, 'bucket_id': bucket_id}, f'NEXT send bucket={bucket_id}')
         resp = self._recv_pyobj(f'NEXT recv bucket={bucket_id}')
 
         if not isinstance(resp, dict):

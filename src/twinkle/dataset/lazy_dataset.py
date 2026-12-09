@@ -207,8 +207,9 @@ class LazyDataset(Dataset):
 
         # Lazy encode
         if self.do_encode:
-            encoded = self.template.batch_encode([item], add_generation_prompt=self.add_generation_prompt,
-                                                  **self.encode_kwargs)
+            encoded = self.template.batch_encode([item],
+                                                 add_generation_prompt=self.add_generation_prompt,
+                                                 **self.encode_kwargs)
             if not encoded:
                 return None
             item = encoded[0]

@@ -1,5 +1,7 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Single declaration point for the retrieve long-poll window and poll interval; both retrieve endpoints must read timing from here."""
+"""Single declaration point for the retrieve long-poll window and poll interval; both retrieve endpoints must read
+timing from here.
+"""
 from __future__ import annotations
 
 import os

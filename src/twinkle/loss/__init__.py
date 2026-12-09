@@ -12,8 +12,8 @@ from .geo_mean import GeoMeanLoss
 from .gkd import GKDLoss
 from .gpg_loss import GPGLoss
 from .grpo import BNPOLoss, CISPOLoss, DISLoss, DRGRPOLoss, GRPOLoss, GSPOLoss, PPOLoss, REALLoss, SAPOLoss
-from .kl_cov import KLCovLoss
 from .infonce import ContrastiveLoss, CosineSimilarityLoss, EmbeddingLoss, InfonceLoss, OnlineContrastiveLoss
+from .kl_cov import KLCovLoss
 from .liger_fused_linear_cross_entropy import LigerFusedLinearCrossEntropyLoss
 from .liger_fused_linear_grpo import LigerFusedLinearGRPOLoss
 from .mse import MSELoss

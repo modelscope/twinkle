@@ -1,17 +1,17 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 from __future__ import annotations
-import logging
-from contextlib import asynccontextmanager
-from typing import Any, NotRequired, TypedDict
 
 import httpx
+import logging
+from contextlib import asynccontextmanager
 from fastapi import Request, Response
 from fastapi.responses import JSONResponse
+from twinkle_server.config.task_queue import TaskQueueConfig
+from twinkle_server.telemetry.tracing import inject_context, record_http_status, trace_http_client
+from typing import Any, NotRequired, TypedDict
 
 from twinkle.protocol.headers import H_REQUEST_ID
 from twinkle.protocol.types.errors import ErrorCategory, ErrorPayload
-from twinkle_server.config.task_queue import TaskQueueConfig
-from twinkle_server.telemetry.tracing import inject_context, record_http_status, trace_http_client
 
 logger = logging.getLogger(__name__.replace('twinkle_server', 'twinkle.server', 1))
 
@@ -34,7 +34,8 @@ class ForwardedReply(TypedDict):
 
 
 class ServiceProxy:
-    def __init__(self, http_options: dict[str, Any] | None = None, route_prefix: str = "/api/v1"):
+
+    def __init__(self, http_options: dict[str, Any] | None = None, route_prefix: str = '/api/v1'):
         self.http_options = http_options or {}
         self.route_prefix = route_prefix
         queue = TaskQueueConfig()
@@ -42,24 +43,24 @@ class ServiceProxy:
         self.client = httpx.AsyncClient(
             timeout=httpx.Timeout(budget, connect=10, pool=10),
             trust_env=False,
-            verify=not self.http_options.get("ssl_certfile"),
+            verify=not self.http_options.get('ssl_certfile'),
         )
 
     async def close(self) -> None:
         await self.client.aclose()
 
     def _build_target_url(self, service_type: str, base_model: str, endpoint: str) -> str:
-        host = self.http_options.get("host", "localhost")
-        port = self.http_options.get("port", 8000)
-        if host == "0.0.0.0":
-            host = "localhost"
-        scheme = "https" if self.http_options.get("ssl_certfile") else "http"
+        host = self.http_options.get('host', 'localhost')
+        port = self.http_options.get('port', 8000)
+        if host == '0.0.0.0':
+            host = 'localhost'
+        scheme = 'https' if self.http_options.get('ssl_certfile') else 'http'
         return f"{scheme}://{host}:{port}{self.route_prefix.rstrip('/')}/{service_type}/{base_model}/{endpoint}"
 
     def _prepare_headers(self, request_headers, extra_headers: dict[str, str] | None = None) -> dict[str, str]:
         headers = dict(request_headers)
-        headers.pop("host", None)
-        headers.pop("content-length", None)
+        headers.pop('host', None)
+        headers.pop('content-length', None)
         if extra_headers:
             headers.update((name.lower(), value) for name, value in extra_headers.items())
         return headers
@@ -74,7 +75,7 @@ class ServiceProxy:
         body_override: bytes | None = None,
         extra_headers: dict[str, str] | None = None,
     ) -> Response:
-        if service_type in ("model", "sampler"):
+        if service_type in ('model', 'sampler'):
             request.state.base_model = base_model
         body_bytes = body_override if body_override is not None else await request.body()
         target_url = self._build_target_url(service_type, base_model, endpoint)
@@ -95,15 +96,14 @@ class ServiceProxy:
                 content=response.content,
                 status_code=response.status_code,
                 headers=dict(response.headers),
-                media_type=response.headers.get("content-type"),
+                media_type=response.headers.get('content-type'),
             )
         except Exception as exc:
-            logger.error("Proxy request failed (%s)", type(exc).__name__)
-            request_id = headers.get(H_REQUEST_ID, "")
+            logger.error('Proxy request failed (%s)', type(exc).__name__)
+            request_id = headers.get(H_REQUEST_ID, '')
             payload = ErrorPayload(
-                error=f"Proxy Error: {exc}", category=ErrorCategory.Server, error_code=502, request_id=request_id
-            )
-            return JSONResponse(status_code=502, content=payload.model_dump(mode="json", exclude_none=True))
+                error=f'Proxy Error: {exc}', category=ErrorCategory.Server, error_code=502, request_id=request_id)
+            return JSONResponse(status_code=502, content=payload.model_dump(mode='json', exclude_none=True))
 
     @asynccontextmanager
     async def proxy_request_stream(
@@ -116,24 +116,24 @@ class ServiceProxy:
         body_override: bytes | None = None,
         extra_headers: dict[str, str] | None = None,
     ):
-        if service_type in ("model", "sampler"):
+        if service_type in ('model', 'sampler'):
             request.state.base_model = base_model
         body_bytes = body_override if body_override is not None else await request.body()
         target_url = self._build_target_url(service_type, base_model, endpoint)
         headers = self._prepare_headers(request.headers, extra_headers)
-        with trace_http_client("POST", service_type) as span:
+        with trace_http_client('POST', service_type) as span:
             inject_context(headers)
             async with self.client.stream(
-                method="POST",
-                url=target_url,
-                content=body_bytes,
-                headers=headers,
+                    method='POST',
+                    url=target_url,
+                    content=body_bytes,
+                    headers=headers,
             ) as response:
                 record_http_status(span, response.status_code, client=True)
                 yield response
 
     async def proxy_to_model(self, request: Request, endpoint: str, base_model: str) -> Response:
-        return await self.proxy_request(request, f"tinker/{endpoint}", base_model, "model")
+        return await self.proxy_request(request, f'tinker/{endpoint}', base_model, 'model')
 
     async def proxy_to_sampler(self, request: Request, endpoint: str, base_model: str) -> Response:
-        return await self.proxy_request(request, f"tinker/{endpoint}", base_model, "sampler")
+        return await self.proxy_request(request, f'tinker/{endpoint}', base_model, 'sampler')

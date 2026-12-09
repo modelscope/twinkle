@@ -33,8 +33,7 @@ class IPCCheckpointEngine(CheckpointEngine):
 
     backend_name = 'ipc'
 
-    def __init__(self, bucket_size: int | None = None, channel: str = 'default', auth_key: str = '',
-                 **kwargs) -> None:
+    def __init__(self, bucket_size: int | None = None, channel: str = 'default', auth_key: str = '', **kwargs) -> None:
         # Small default: the buffer competes with the sampler for the same GPU and a bigger bucket
         # buys nothing for a mapping; an explicit bucket_size wins.
         self.bucket_size = bucket_size if bucket_size is not None else 512 << 20
@@ -243,7 +242,11 @@ class IPCCheckpointEngine(CheckpointEngine):
         Torch.synchronize()
         send_auth_pyobj(
             self.socket,
-            {'handle': self._handle, 'bucket_meta': bucket_meta, 'is_last': is_last},
+            {
+                'handle': self._handle,
+                'bucket_meta': bucket_meta,
+                'is_last': is_last
+            },
             self.auth_key,
             where='IPC checkpoint sender publishing a bucket',
             timeout_s=_ZMQ_TIMEOUT_MS / 1000,

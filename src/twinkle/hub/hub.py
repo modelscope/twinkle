@@ -214,9 +214,8 @@ class HubOperation:
         if os.path.isabs(model_id_or_path) or model_id_or_path.startswith(('./', '../')):
             # A local path shape that does not exist is never a hub repo id; falling through
             # would send the whole path to the hub and mask the real diagnosis with a 404.
-            raise FileNotFoundError(
-                f'Local model path does not exist: {model_id_or_path}. The path is misspelled, or '
-                'the artifact is not written yet (an adapter snapshot still being saved).')
+            raise FileNotFoundError(f'Local model path does not exist: {model_id_or_path}. The path is misspelled, or '
+                                    'the artifact is not written yet (an adapter snapshot still being saved).')
         hub = cls._get_hub_class(model_id_or_path)
         # Serialize concurrent ranks pulling the same repo; the key covers the patterns too, and
         # uses md5 because hash() is salted per process and would give every rank a different key.
@@ -231,9 +230,8 @@ class HubOperation:
                 **kwargs)
 
 
-
 class MSHub(HubOperation):
-    
+
     @classmethod
     def user_name(cls, token: Optional[str] = None) -> str:
         requires('modelscope-hub')
@@ -278,8 +276,11 @@ class MSHub(HubOperation):
                 uploaded = max(uploaded, event.get('uploaded_bytes', 0))
                 committed = max(committed, event['committed_bytes'])
                 inline += event.get('batch_inline_bytes', 0)
-                report(stage=stages[event['event']], uploaded_bytes=uploaded + inline,
-                       total_bytes=event['total_bytes'], committed_bytes=committed)
+                report(
+                    stage=stages[event['event']],
+                    uploaded_bytes=uploaded + inline,
+                    total_bytes=event['total_bytes'],
+                    committed_bytes=committed)
 
         # A fresh upload lets the Hub deduplicate bytes and still return its exact commit ID.
         result = api.upload_folder(
@@ -507,6 +508,7 @@ class HFHub(HubOperation):
     def create_model_repo(cls, repo_id: str, token: Optional[str] = None, private: bool = False) -> str:
         requires('huggingface_hub')
         from huggingface_hub.hf_api import api
+
         # exist_ok: a re-run export pushes onto a repo it created the first time; the MS path
         # tolerates the same through its HTTPError branch below.
         return api.create_repo(repo_id, token=token, private=private, exist_ok=True)

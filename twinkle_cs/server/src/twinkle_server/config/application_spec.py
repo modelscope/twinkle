@@ -1,10 +1,10 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 """Per-deployment specs; args schemas use ``extra='forbid'`` so unknown keys fail at load time."""
 from __future__ import annotations
-import os
-from typing import Any, Literal
 
+import os
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+from typing import Any, Literal
 
 from .task_queue import TaskQueueConfig
 from .training import ModelArgs
@@ -194,10 +194,8 @@ def validate_processor_replicas(options: dict[str, Any]) -> None:
     if autoscaling is not None:
         if isinstance(autoscaling, BaseModel):
             autoscaling = autoscaling.model_dump()
-        if (replicas is not None or not isinstance(autoscaling, dict)
-                or autoscaling.get('min_replicas', 1) != 1
-                or autoscaling.get('max_replicas', 1) != 1
-                or autoscaling.get('initial_replicas') not in (None, 1)):
+        if (replicas is not None or not isinstance(autoscaling, dict) or autoscaling.get('min_replicas', 1) != 1
+                or autoscaling.get('max_replicas', 1) != 1 or autoscaling.get('initial_replicas') not in (None, 1)):
             raise ValueError('Processor autoscaling_config must keep exactly one replica and omit num_replicas')
 
 

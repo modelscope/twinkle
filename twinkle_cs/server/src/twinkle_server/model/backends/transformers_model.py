@@ -1,14 +1,14 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 from tinker import types
+from twinkle_server.model.backends.common import (TwinkleCompatModelBase, clean_metrics,
+                                                  collect_forward_backward_results, decision_forward_output,
+                                                  to_cpu_safe_output)
+from twinkle_server.model.tinker_datum import datum_to_input_feature, extract_rl_features_for_loss
 
 from twinkle import DeviceMesh, remote_class, remote_function
 from twinkle.data_format import InputFeature, Trajectory
 from twinkle.model import MultiLoraTransformersModel, SpectralHybridTransformersModel
 from twinkle.model.transformers import TransformersModel
-from twinkle_server.model.backends.common import (TwinkleCompatModelBase, clean_metrics,
-                                                  collect_forward_backward_results, decision_forward_output,
-                                                  to_cpu_safe_output)
-from twinkle_server.model.tinker_datum import datum_to_input_feature, extract_rl_features_for_loss
 
 
 class _TransformersTinkerCompatMixin(TwinkleCompatModelBase):
@@ -68,8 +68,11 @@ class _TransformersTinkerCompatMixin(TwinkleCompatModelBase):
     # Twinkle-native methods (InputFeature/Trajectory-based I/O).
 
     @remote_function(dispatch='slice_dp', collect='tensor_dict')
-    def forward_only(self, *, inputs: InputFeature | list[InputFeature] | Trajectory | list[Trajectory],
-                     distillation_topk: int | None = None, **kwargs):
+    def forward_only(self,
+                     *,
+                     inputs: InputFeature | list[InputFeature] | Trajectory | list[Trajectory],
+                     distillation_topk: int | None = None,
+                     **kwargs):
         """Forward-only for native clients, with optional compact distillation output."""
         if distillation_topk is None:
             output = super().forward_only(inputs=inputs, **kwargs)
@@ -83,15 +86,15 @@ class _TransformersTinkerCompatMixin(TwinkleCompatModelBase):
             adapter_name = self._get_default_group()
         if self.optimizer_group[adapter_name].processor.padding_side != 'right':
             raise ValueError('Top-K sequence scoring requires right padding.')
-        if (kwargs.get('task', 'causal_lm') != 'causal_lm' or kwargs.get('return_logits')
-                or kwargs.get('output_fields') or kwargs.get('output_frame', 'sequence') != 'sequence'):
+        if (kwargs.get('task', 'causal_lm') != 'causal_lm' or kwargs.get('return_logits') or kwargs.get('output_fields')
+                or kwargs.get('output_frame', 'sequence') != 'sequence'):
             raise ValueError('distillation_topk requests its own output for causal LM sequences.')
         if isinstance(inputs, dict):
             inputs = [inputs]
         if not inputs or any(not row.get('input_ids') or not isinstance(row['input_ids'][0], int) for row in inputs):
             raise ValueError('distillation_topk requires encoded token sequences.')
         lengths = [len(feature['input_ids']) for feature in inputs]
-        kwargs['output_fields'] = ('logits',)
+        kwargs['output_fields'] = ('logits', )
         logits = super().forward_only(inputs=inputs, **kwargs)['logits']
         if logits.ndim != 3 or not 2 <= distillation_topk <= logits.shape[-1] or logits.shape[1] < max(lengths):
             raise ValueError('Cannot select Top-K candidates from the teacher logits for this batch.')
@@ -132,8 +135,13 @@ class TwinkleCompatFullTransformersModel(_TransformersTinkerCompatMixin, Transfo
     operations target the empty-string default optimizer group.
     """
 
-    def __init__(self, *args, device_mesh: DeviceMesh = None, task=None, num_labels=None,
-                 task_head_loader=None, **kwargs):
+    def __init__(self,
+                 *args,
+                 device_mesh: DeviceMesh = None,
+                 task=None,
+                 num_labels=None,
+                 task_head_loader=None,
+                 **kwargs):
         super().__init__(*args, device_mesh=device_mesh, **kwargs)
         if task is not None or task_head_loader is not None:
             self._add_task_head('', task or 'decision', task_head_loader, num_labels)

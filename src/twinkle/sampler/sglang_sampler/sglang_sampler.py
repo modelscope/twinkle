@@ -2,30 +2,28 @@
 import asyncio
 import atexit
 import json
+import numpy as np
 import os
 import tempfile
 import uuid
 from copy import copy
 from typing import Any, Dict, List, Optional, Type, Union
 
-import numpy as np
-
 from twinkle import DeviceMesh, get_logger, remote_class, remote_function, requires
 from twinkle.checkpoint_engine import CheckpointEngineMixin
 from twinkle.checkpoint_engine.delta.rollout.sglang_mixin import SGLangDeltaSamplerMixin
-from twinkle.data_format import (InputFeature, PoolingParams, PoolingResponse, SampleResponse,
-                                 SamplingParams, Trajectory)
+from twinkle.data_format import (InputFeature, PoolingParams, PoolingResponse, SampleResponse, SamplingParams,
+                                 Trajectory, copy_trajectory)
 from twinkle.hub import HubOperation
 from twinkle.patch import Patch, apply_patch
 from twinkle.perf import timed
-from .decision import DECISION_META_MISSING, decision_layout, option_counts
+from twinkle.sampler import generation
 from twinkle.sampler.base import Sampler
+from twinkle.sampler.generation import attach_features
 from twinkle.sampler.vllm_sampler.vllm_sampler import SAMPLER_MAX_CONCURRENCY
 from twinkle.template.contract import MediaBundle, engine_input_ids
-from twinkle.sampler import generation
-from twinkle.sampler.generation import attach_features
-from twinkle.data_format import copy_trajectory
 from twinkle.utils import Platform
+from .decision import DECISION_META_MISSING, decision_layout, option_counts
 
 logger = get_logger()
 
@@ -38,7 +36,6 @@ class SGLangSampler(Sampler, CheckpointEngineMixin, SGLangDeltaSamplerMixin):
     sync is not supported (sglang registers adapters from a path, not tensors): use the default
     ``sync_weights(merge_and_sync=True)``, which sends merged base weights.
     """
-
 
     def __init__(self,
                  model_id: str,
@@ -315,8 +312,10 @@ class SGLangSampler(Sampler, CheckpointEngineMixin, SGLangDeltaSamplerMixin):
         if is_trajectory:
             if self.template is None:
                 raise ValueError('Pass template= to the sampler to input an unencoded Trajectory')
-            encoded_inputs = [self.template.encode_prompt(
-                traj, backend='sglang', add_generation_prompt=not logprobs_only) for traj in inputs_list]
+            encoded_inputs = [
+                self.template.encode_prompt(traj, backend='sglang', add_generation_prompt=not logprobs_only)
+                for traj in inputs_list
+            ]
         else:
             encoded_inputs = inputs_list
         image_data_list = [self._extract_image_data(feat) for feat in encoded_inputs]
@@ -342,8 +341,9 @@ class SGLangSampler(Sampler, CheckpointEngineMixin, SGLangDeltaSamplerMixin):
                 logprobs_only=logprobs_only,
                 token_only=token_only,
                 request_id=request_id,
-            ) for feat, image_data, lora_name, request_id in zip(encoded_inputs, image_data_list,
-                                                                        lora_names, request_ids))
+            )
+            for feat, image_data, lora_name, request_id in zip(encoded_inputs, image_data_list, lora_names, request_ids)
+        )
 
     async def _encode_single(
         self,
@@ -406,8 +406,10 @@ class SGLangSampler(Sampler, CheckpointEngineMixin, SGLangDeltaSamplerMixin):
             if is_trajectory:
                 if self.template is None:
                     raise ValueError('Pass template= to the sampler to input an unencoded Trajectory')
-                encoded_inputs = [self.template.encode_prompt(
-                    traj, backend='sglang', add_generation_prompt=False) for traj in inputs_list]
+                encoded_inputs = [
+                    self.template.encode_prompt(traj, backend='sglang', add_generation_prompt=False)
+                    for traj in inputs_list
+                ]
             else:
                 encoded_inputs = inputs_list
             image_data_list = [self._extract_image_data(feat) for feat in encoded_inputs]
@@ -439,12 +441,11 @@ class SGLangSampler(Sampler, CheckpointEngineMixin, SGLangDeltaSamplerMixin):
                     responses: List[PoolingResponse] = []
                     for values, (ids, _, counts) in zip(logits, records):
                         if len(values) != sum(counts):
-                            raise RuntimeError(
-                                f'the decision head scored {len(values)} options, but the record has '
-                                f'{sum(counts)} ({counts}); the backend dropped part of the layout.')
+                            raise RuntimeError(f'the decision head scored {len(values)} options, but the record has '
+                                               f'{sum(counts)} ({counts}); the backend dropped part of the layout.')
                         responses.append(
-                            PoolingResponse(data=values, task='decision', prompt_token_ids=ids,
-                                            meta={'n_options': counts}))
+                            PoolingResponse(
+                                data=values, task='decision', prompt_token_ids=ids, meta={'n_options': counts}))
                     return responses
                 tasks = [
                     self._encode_single(
@@ -452,13 +453,13 @@ class SGLangSampler(Sampler, CheckpointEngineMixin, SGLangDeltaSamplerMixin):
                         pooling_params,
                         image_data=image_data,
                         lora_name=lora_name,
-                        ) for feat, image_data, lora_name in zip(encoded_inputs, image_data_list, lora_names)]
+                    ) for feat, image_data, lora_name in zip(encoded_inputs, image_data_list, lora_names)
+                ]
                 return await asyncio.gather(*tasks)
 
             return self._run_in_loop(_encode_all())
 
-    async def _aregister_lora(self, adapter_path: Optional[str],
-                              adapter_name: Optional[str] = None) -> Optional[str]:
+    async def _aregister_lora(self, adapter_path: Optional[str], adapter_name: Optional[str] = None) -> Optional[str]:
         """Async :meth:`_register_lora`: register an adapter on the event loop, return its ``lora_path``.
 
         Must be awaited directly inside the loop (the blocking wrapper would deadlock). Cached by path:
@@ -488,6 +489,7 @@ class SGLangSampler(Sampler, CheckpointEngineMixin, SGLangDeltaSamplerMixin):
         """Return a path sglang can load: a normalized copy in a twinkle-owned cache dir when the adapter
         has a regex target_modules or a GDN split; the user's checkpoint is never touched."""
         from safetensors import safe_open
+
         from . import sglang_lora
 
         config_path = os.path.join(local_path, 'adapter_config.json')
@@ -501,8 +503,8 @@ class SGLangSampler(Sampler, CheckpointEngineMixin, SGLangDeltaSamplerMixin):
         if not sglang_lora.needs_normalization(adapter_config, keys):
             return local_path
         os.makedirs(self._sglang_lora_cache_root, exist_ok=True)
-        normalized = sglang_lora.materialize_normalized_adapter(
-            local_path, self._load_base_model_config(), self._sglang_lora_cache_root)
+        normalized = sglang_lora.materialize_normalized_adapter(local_path, self._load_base_model_config(),
+                                                                self._sglang_lora_cache_root)
         logger.info(f'sglang LoRA: normalized adapter {local_path} -> {normalized}')
         return normalized
 

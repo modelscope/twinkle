@@ -3,12 +3,12 @@ from __future__ import annotations
 
 import asyncio
 from fastapi import FastAPI, HTTPException
-from typing import Any
-
-import twinkle.protocol.types as types
 from twinkle_server.deployment import LazyCleanupMixin, bind_deployment, build_deployment_app
 from twinkle_server.lifecycle.proxy import ServiceProxy
 from twinkle_server.state import get_server_state
+from typing import Any
+
+import twinkle.protocol.types as types
 from twinkle.utils.logger import get_logger
 from .openai_handlers import _register_api_key_gate, _register_openai_routes
 from .tinker_handlers import _register_gateway_tinker_routes

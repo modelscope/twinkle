@@ -11,11 +11,10 @@ from __future__ import annotations
 import ipaddress
 import os
 import re
+import requests
 import socket
 from typing import Optional
 from urllib.parse import urljoin, urlparse
-
-import requests
 
 #: Allowlist variable, shared with legacy swift's ``SafeMediaPath`` for one ops contract.
 MEDIA_ALLOWED_DIRS_ENV = 'SWIFT_MEDIA_ALLOWED_DIRS'
@@ -74,7 +73,7 @@ def _read_capped(response: requests.Response) -> None:
     response._content = b''.join(chunks)
 
 
-def safe_http_get(url: str, *, timeout: float = 30.0, session: Optional[requests.Session] = None) -> requests.Response:
+def safe_http_get(url: str, *, timeout: float = 30.0, session: requests.Session | None = None) -> requests.Response:
     """GET a public http(s) URL, validating the target address at every redirect hop.
 
     A caller-supplied ``session`` keeps its retry policy and pool; redirects are followed here

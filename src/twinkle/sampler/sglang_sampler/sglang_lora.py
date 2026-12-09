@@ -29,7 +29,7 @@ _SUFFIX_TO_SGLANG = {
 _LORA_KEY_RE = re.compile(r'\.([A-Za-z_]+)\.lora_([AB])\.')
 
 
-def trained_suffixes(state_dict_keys) -> List[str]:
+def trained_suffixes(state_dict_keys) -> list[str]:
     """The module suffixes that actually carry LoRA factors, read from the weight keys."""
     modules = set()
     for key in state_dict_keys:
@@ -39,13 +39,13 @@ def trained_suffixes(state_dict_keys) -> List[str]:
     return sorted(modules)
 
 
-def normalize_target_modules(suffixes) -> List[str]:
+def normalize_target_modules(suffixes) -> list[str]:
     """Map peft module suffixes into sglang's fused target-module vocabulary (sorted, deduped)."""
     fused = {_SUFFIX_TO_SGLANG.get(name, name) for name in suffixes}
     return sorted(fused)
 
 
-def needs_normalization(adapter_config: Dict[str, Any], state_dict_keys) -> bool:
+def needs_normalization(adapter_config: dict[str, Any], state_dict_keys) -> bool:
     """True when target_modules is a non-shorthand (regex) string, or the weights carry a GDN split
     sglang does not stack natively (in_proj_qkv / in_proj_b / in_proj_a)."""
     target = adapter_config.get('target_modules')
@@ -55,18 +55,18 @@ def needs_normalization(adapter_config: Dict[str, Any], state_dict_keys) -> bool
     return bool(suffixes & {'in_proj_qkv', 'in_proj_b', 'in_proj_a'})
 
 
-def _text_config(config: Dict[str, Any]) -> Dict[str, Any]:
+def _text_config(config: dict[str, Any]) -> dict[str, Any]:
     return config.get('text_config', config)
 
 
-def transform_state_dict(state_dict: Dict[str, Any], model_config: Dict[str, Any]) -> Dict[str, Any]:
+def transform_state_dict(state_dict: dict[str, Any], model_config: dict[str, Any]) -> dict[str, Any]:
     """Re-layout GDN split LoRA factors into the forms sglang stacks natively. Pure tensor re-layout.
 
     Non-GDN keys pass through unchanged. ``model_config`` is the base model's config.json (text dims).
     """
     import torch
 
-    out: Dict[str, Any] = {}
+    out: dict[str, Any] = {}
     # group keys by (prefix, module, factor) so we can find the qkv/z and b/a partners
     for name, tensor in state_dict.items():
         match = _LORA_KEY_RE.search(name)
@@ -122,14 +122,14 @@ def transform_state_dict(state_dict: Dict[str, Any], model_config: Dict[str, Any
     return out
 
 
-def normalized_config(adapter_config: Dict[str, Any], state_dict_keys) -> Dict[str, Any]:
+def normalized_config(adapter_config: dict[str, Any], state_dict_keys) -> dict[str, Any]:
     """A copy of adapter_config.json with target_modules set to the fused trained suffix list."""
     cfg = dict(adapter_config)
     cfg['target_modules'] = normalize_target_modules(trained_suffixes(state_dict_keys))
     return cfg
 
 
-def materialize_normalized_adapter(src_dir: str, model_config: Dict[str, Any], cache_root: str) -> str:
+def materialize_normalized_adapter(src_dir: str, model_config: dict[str, Any], cache_root: str) -> str:
     """Write a normalized copy of ``src_dir`` under ``cache_root`` and return its path.
 
     The source is never modified; the copy is content-hash keyed, and files other than
@@ -156,8 +156,12 @@ def materialize_normalized_adapter(src_dir: str, model_config: Dict[str, Any], c
     if os.path.isfile(os.path.join(dst, 'adapter_model.safetensors')):
         return dst
     os.makedirs(dst, exist_ok=True)
-    save_file({k: v.contiguous() for k, v in new_state.items()},
-              os.path.join(dst, 'adapter_model.safetensors'), metadata={'format': 'pt'})
+    save_file({
+        k: v.contiguous()
+        for k, v in new_state.items()
+    },
+              os.path.join(dst, 'adapter_model.safetensors'),
+              metadata={'format': 'pt'})
     with open(os.path.join(dst, 'adapter_config.json'), 'w', encoding='utf-8') as f:
         json.dump(new_config, f, indent=2, ensure_ascii=False)
     for entry in os.listdir(src_dir):

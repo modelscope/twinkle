@@ -5,7 +5,6 @@ import hmac
 import os
 import re
 from pathlib import Path
-
 from twinkle_server.identity import CHECKPOINT_SALT_DEFAULT, fingerprint
 
 TWINKLE_DEFAULT_SAVE_DIR = os.environ.get('TWINKLE_DEFAULT_SAVE_DIR', './outputs')

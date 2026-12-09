@@ -170,8 +170,13 @@ class NCCLCheckpointEngine(CheckpointEngine):
             try:
                 if self.rank == 0:
                     self.socket.send_string(probe_topic, flags=zmq.SNDMORE)
-                    send_auth_pyobj(self.socket, {'wire_probe': True, 'round': probes_sent}, self.auth_key,
-                                    where='rendezvous.send_probe')
+                    send_auth_pyobj(
+                        self.socket, {
+                            'wire_probe': True,
+                            'round': probes_sent
+                        },
+                        self.auth_key,
+                        where='rendezvous.send_probe')
                     probes_sent += 1
                     time.sleep(0.02)
                 else:
@@ -362,8 +367,8 @@ class NCCLCheckpointEngine(CheckpointEngine):
         if self._comm is None:
             self.rank = rank
             self.world_size = world_size
-            rendezvous = Rendezvous(master_metadata.nccl_store_host, master_metadata.nccl_store_port,
-                                    group_name=self.group_name)
+            rendezvous = Rendezvous(
+                master_metadata.nccl_store_host, master_metadata.nccl_store_port, group_name=self.group_name)
             self._comm = create_communicator(rendezvous, rank, world_size, torch.device('cuda'), backend='nccl')
         else:
             assert self.rank == rank, f'rank {rank} != self.rank {self.rank}'

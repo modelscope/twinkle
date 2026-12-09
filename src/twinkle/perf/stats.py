@@ -6,9 +6,8 @@ affordable because the profiler only collects on gated steps.
 from __future__ import annotations
 
 import dataclasses
-from typing import Any, Dict, Iterator, Optional
-
 import torch
+from typing import Any, Dict, Iterator, Optional
 
 __all__ = ['iter_tensors', 'primary_tensor', 'tensor_moments', 'tensor_numel', 'describe_shape', 'memory_stats']
 
@@ -30,14 +29,14 @@ def iter_tensors(obj: Any) -> Iterator[torch.Tensor]:
             yield from iter_tensors(getattr(obj, field.name, None))
 
 
-def primary_tensor(obj: Any) -> Optional[torch.Tensor]:
+def primary_tensor(obj: Any) -> torch.Tensor | None:
     """The first tensor in ``obj``, or None if it carries none."""
     for tensor in iter_tensors(obj):
         return tensor
     return None
 
 
-def tensor_moments(tensor: torch.Tensor) -> Dict[str, float]:
+def tensor_moments(tensor: torch.Tensor) -> dict[str, float]:
     """mean / absmax / l2 / std of a tensor, computed in float32; empty tensors return all-zero stats."""
     detached = tensor.detach()
     if detached.numel() == 0:
@@ -68,7 +67,7 @@ def describe_shape(obj: Any) -> str:
     return '(' + ', '.join('x'.join(str(dim) for dim in t.shape) for t in tensors) + ')'
 
 
-def memory_stats(*, synchronize: bool = False, device_prefix: str = "cuda") -> dict[str, int]:
+def memory_stats(*, synchronize: bool = False, device_prefix: str = 'cuda') -> dict[str, int]:
     """Raw per-process allocator peaks and host-wide used RAM, in bytes.
 
     Counters are lifetime peaks (reading never resets); host usage is not process RSS; unsupported
@@ -77,13 +76,13 @@ def memory_stats(*, synchronize: bool = False, device_prefix: str = "cuda") -> d
     """
     import psutil
 
-    result = {"cpu_memory_used_bytes": psutil.virtual_memory().used}
+    result = {'cpu_memory_used_bytes': psutil.virtual_memory().used}
     device = getattr(torch, device_prefix, None)
-    if device is not None and getattr(device, "is_available", lambda: False)():
+    if device is not None and getattr(device, 'is_available', lambda: False)():
         if synchronize:
             device.synchronize()
-        for name in ("max_memory_allocated", "max_memory_reserved"):
+        for name in ('max_memory_allocated', 'max_memory_reserved'):
             counter = getattr(device, name, None)
             if counter is not None:
-                result[name + "_bytes"] = counter()
+                result[name + '_bytes'] = counter()
     return result

@@ -23,6 +23,8 @@ _LEFT_TO_RIGHT = Field(union_mode='left_to_right')
 
 Ints1to2 = Annotated[Union[list[StrictInt], list[list[StrictInt]]], _LEFT_TO_RIGHT]
 Ints1to3 = Annotated[Union[list[StrictInt], list[list[StrictInt]], list[list[list[StrictInt]]]], _LEFT_TO_RIGHT]
+
+
 class RoutedExpertsPayload(DataModel):
     """``{dtype, shape, data}`` envelope for ``[seq_len, num_layers, topk]`` routing rows;
     ``twinkle.protocol.routed_experts`` owns the encoding."""

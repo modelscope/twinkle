@@ -5,7 +5,6 @@ import os
 import threading
 import weakref
 
-
 _PARENT_WRITERS = set()
 _OWNER = contextvars.ContextVar('twinkle_engine_core_owner', default=None)
 _INSTALL_LOCK = threading.Lock()
@@ -61,8 +60,7 @@ class _OwnedProcessContext:
         reader, writer = self.context.Pipe(duplex=False)
         _PARENT_WRITERS.add(writer)
         self.pipes.append((reader, writer))
-        return self.context.Process(
-            target=_run_with_parent_watch, args=(reader, target, args, kwargs or {}), **options)
+        return self.context.Process(target=_run_with_parent_watch, args=(reader, target, args, kwargs or {}), **options)
 
 
 def install_engine_core_parent_watch():
@@ -93,8 +91,8 @@ def install_engine_core_parent_watch():
                 _close_writers([writer for _, writer in pipes])
                 raise
             else:
-                self._twinkle_parent_pipe_finalizer = weakref.finalize(
-                    self, _close_writers, [writer for _, writer in pipes])
+                self._twinkle_parent_pipe_finalizer = weakref.finalize(self, _close_writers,
+                                                                       [writer for _, writer in pipes])
             finally:
                 _OWNER.reset(token)
                 for reader, _ in pipes:

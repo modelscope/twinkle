@@ -2,9 +2,9 @@
 from __future__ import annotations
 
 from fastapi import FastAPI
+from twinkle_server.deployment import bind_deployment, build_deployment_app
 from typing import Any
 
-from twinkle_server.deployment import bind_deployment, build_deployment_app
 from .store import TQDataRefStore
 
 

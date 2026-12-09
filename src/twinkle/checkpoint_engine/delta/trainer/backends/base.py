@@ -3,17 +3,15 @@
 ``_hf_delta_entry`` when local coordinates are not already HF coordinates."""
 from __future__ import annotations
 
-from collections.abc import Iterator
-
 import torch
+from collections.abc import Iterator
 
 from ..export import _hf_entry_identity, hf_delta_export, prime_delta_snapshots
 from ..spec import ShardSpec
 
 TensorWeights = Iterator[tuple[str, torch.Tensor]]
 TensorShards = Iterator[tuple[str, torch.Tensor, ShardSpec]]
-HFDeltaEntry = tuple[list[tuple[str, tuple[int, ...]]], str, torch.Tensor,
-                     torch.Tensor, torch.Tensor, object]
+HFDeltaEntry = tuple[list[tuple[str, tuple[int, ...]]], str, torch.Tensor, torch.Tensor, torch.Tensor, object]
 
 
 class DeltaTrainerBackend:

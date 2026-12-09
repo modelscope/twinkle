@@ -14,12 +14,12 @@ deliberately not changed here.
 
 import logging
 import os
-from multiprocessing import shared_memory
-from typing import Callable, TypedDict
-
 import torch
 import zmq
+from multiprocessing import shared_memory
 from torch.multiprocessing.reductions import reduce_tensor
+from typing import Callable, TypedDict
+
 
 def get_device_id():
     return torch.cuda.current_device()
@@ -36,8 +36,9 @@ def get_torch_device():
 def is_support_ipc():
     return True
 
+
 logger = logging.getLogger(__file__)
-logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
+logger.setLevel(os.getenv('VERL_LOGGING_LEVEL', 'INFO'))
 
 
 class TensorMetadata(TypedDict):
@@ -126,43 +127,41 @@ class BucketedWeightSender:
                 # fill the tensor bucket
                 if offset + weight.nbytes > self.bucket_size and len(bucket_meta) > 0:
                     get_torch_device().synchronize()
-                    self.socket.send_pyobj({"bucket_meta": bucket_meta, "is_last": False})
+                    self.socket.send_pyobj({'bucket_meta': bucket_meta, 'is_last': False})
                     self.socket.recv()
                     bucket_meta = {}
                     offset = 0
 
                 if offset + weight.nbytes > self.bucket_size:
                     assert not self.use_shm, (
-                        f"Weight {name}({weight.shape}, {weight.dtype}) is too large to fit in the bucket."
-                        f"Please increase rollout.update_weights_bucket_megabytes({self.bucket_size_mb} MB)."
-                    )
+                        f'Weight {name}({weight.shape}, {weight.dtype}) is too large to fit in the bucket.'
+                        f'Please increase rollout.update_weights_bucket_megabytes({self.bucket_size_mb} MB).')
                     self._direct_send_large_weight(name, weight)
                     continue
 
                 bucket_meta[name] = {
-                    "name": name,
-                    "shape": weight.shape,
-                    "dtype": weight.dtype,
-                    "offset": offset,
-                    "handle": None,
+                    'name': name,
+                    'shape': weight.shape,
+                    'dtype': weight.dtype,
+                    'offset': offset,
+                    'handle': None,
                 }
-                self.buffer[offset : offset + weight.nbytes].view(dtype=weight.dtype).view(weight.shape).copy_(
-                    weight, non_blocking=True
-                )
+                self.buffer[offset:offset + weight.nbytes].view(dtype=weight.dtype).view(weight.shape).copy_(
+                    weight, non_blocking=True)
                 offset += weight.nbytes
 
             # send the last bucket
             name = weight = None
             get_torch_device().synchronize()
-            self.socket.send_pyobj({"bucket_meta": bucket_meta, "is_last": True})
+            self.socket.send_pyobj({'bucket_meta': bucket_meta, 'is_last': True})
             self.socket.recv()
         finally:
             self._cleanup()
 
     def _init_socket(self):
         """Initialize ZMQ REQ socket and bind."""
-        if self.zmq_handle.startswith("ipc://"):
-            ipc_path = self.zmq_handle[len("ipc://") :]
+        if self.zmq_handle.startswith('ipc://'):
+            ipc_path = self.zmq_handle[len('ipc://'):]
             try:
                 os.remove(ipc_path)
             except OSError:
@@ -174,18 +173,18 @@ class BucketedWeightSender:
         """build communication buffer"""
         buffer, shm = None, None
         if not self.use_shm:
-            buffer = torch.empty(self.bucket_size, dtype=torch.uint8, device=f"{get_device_name()}:{get_device_id()}")
+            buffer = torch.empty(self.bucket_size, dtype=torch.uint8, device=f'{get_device_name()}:{get_device_id()}')
             handle = reduce_tensor(buffer)
             self.socket.send_pyobj(handle)
         else:
             import uuid
 
             # Create unique name for shared memory
-            shm_name = f"verl_weights_{uuid.uuid4().hex}"
+            shm_name = f'verl_weights_{uuid.uuid4().hex}'
             shm = create_shared_memory(self.bucket_size, shm_name)
             buffer = torch.frombuffer(shm.buf, dtype=torch.uint8)
 
-            comm_metadata = {"name": shm_name, "size": self.bucket_size}
+            comm_metadata = {'name': shm_name, 'size': self.bucket_size}
             self.socket.send_pyobj(comm_metadata)
 
         self.socket.recv()
@@ -197,8 +196,8 @@ class BucketedWeightSender:
         if self.socket is not None:
             self.socket.close()
             self.socket = None
-        if self.zmq_handle.startswith("ipc://"):
-            ipc_path = self.zmq_handle[len("ipc://") :]
+        if self.zmq_handle.startswith('ipc://'):
+            ipc_path = self.zmq_handle[len('ipc://'):]
             try:
                 os.remove(ipc_path)
             except OSError:
@@ -216,18 +215,18 @@ class BucketedWeightSender:
 
     def _direct_send_large_weight(self, name: str, weight: torch.Tensor):
         """Send a weight larger than the bucket size via cuda ipc or share memory."""
-        logger.debug(f"Direct sending large weight {name}({weight.shape}, {weight.dtype})")
+        logger.debug(f'Direct sending large weight {name}({weight.shape}, {weight.dtype})')
         # TODO: support fallback to shared memory
         handle = reduce_tensor(weight)
         bucket_meta: dict[str, TensorMetadata] = {}
         bucket_meta[name] = {
-            "name": name,
-            "shape": weight.shape,
-            "dtype": weight.dtype,
-            "offset": 0,
-            "handle": handle,
+            'name': name,
+            'shape': weight.shape,
+            'dtype': weight.dtype,
+            'offset': 0,
+            'handle': handle,
         }
-        self.socket.send_pyobj({"bucket_meta": bucket_meta, "is_last": False})
+        self.socket.send_pyobj({'bucket_meta': bucket_meta, 'is_last': False})
         self.socket.recv()
 
 
@@ -273,23 +272,23 @@ class BucketedWeightReceiver:
             while True:
                 metadata = self.socket.recv_pyobj()
                 weights, tensor = [], None
-                for name, meta in metadata["bucket_meta"].items():
-                    shape, dtype, offset, handle = meta["shape"], meta["dtype"], meta["offset"], meta["handle"]
+                for name, meta in metadata['bucket_meta'].items():
+                    shape, dtype, offset, handle = meta['shape'], meta['dtype'], meta['offset'], meta['handle']
                     if handle is not None:
                         tensor = rebuild_ipc(handle, self.device.index)
                         weights.append((name, tensor))
                         continue
                     size = dtype.itemsize * shape.numel()
-                    tensor = self.buffer[offset : offset + size].view(dtype=dtype).view(shape)
+                    tensor = self.buffer[offset:offset + size].view(dtype=dtype).view(shape)
                     if self.use_shm:
                         tensor = tensor.to(self.device)
                     weights.append((name, tensor))
-                is_last = metadata["is_last"]
+                is_last = metadata['is_last']
                 on_bucket_received(weights, is_last)
                 get_torch_device().synchronize()
                 del weights, tensor
                 if not is_last:
-                    self.socket.send(b"")
+                    self.socket.send(b'')
                 else:
                     self._ack_pending = True
                     break
@@ -310,10 +309,10 @@ class BucketedWeightReceiver:
             buffer = rebuild_ipc(handle, self.device.index)
             assert buffer.dtype == torch.uint8
         else:
-            shm_name = comm_metadata["name"]
-            shm_size = comm_metadata["size"]
+            shm_name = comm_metadata['name']
+            shm_size = comm_metadata['size']
             buffer, shm = rebuild_shared_memory(shm_name, shm_size, dtype=torch.uint8)
-        self.socket.send(b"")
+        self.socket.send(b'')
         self.buffer = buffer
         self.shm = shm
 
@@ -335,7 +334,7 @@ class BucketedWeightReceiver:
         # frees the sender's block only at zero refs. The guard keeps REP recv/send alternation valid.
         if self.socket is not None:
             if self._ack_pending:
-                self.socket.send(b"")
+                self.socket.send(b'')
             self.socket.close()
             self.socket = None
 

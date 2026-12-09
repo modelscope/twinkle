@@ -13,24 +13,23 @@ from collections.abc import Awaitable, Callable, Iterator
 from contextlib import AsyncExitStack, ExitStack, asynccontextmanager, contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime
-from pathlib import Path
-from typing import Any, Protocol
-
 from filelock import FileLock
+from pathlib import Path
+from twinkle_server.config.env_propagation import CHECKPOINT_STORAGE_LIMIT_ENV
+from twinkle_server.exceptions import RequestRejectedError, ResourceQuotaExceededError
+from twinkle_server.telemetry.tracing import traced_operation
+from typing import Any, Protocol
 
 from twinkle import get_logger
 from twinkle.hub import HubOperation
 from twinkle.protocol.types.training import Checkpoint, CheckpointsListResponse, ParsedCheckpointTwinklePath
 from twinkle.utils.parallel import acquire_lock, release_lock
 from twinkle.utils.storage import is_remote_url
-from twinkle_server.config.env_propagation import CHECKPOINT_STORAGE_LIMIT_ENV
-from twinkle_server.exceptions import RequestRejectedError, ResourceQuotaExceededError
-from twinkle_server.telemetry.tracing import traced_operation
 from .paths import (CHECKPOINT_INFO_FILENAME, SAVE_DIR_POINTER_KEY, TRAIN_RUN_INFO_FILENAME, ensure_inside,
                     validate_user_path)
 from .scratch import finish_scratch_write, reserve_checkpoint_scratch, save_reservation_bytes
-from .versions import CheckpointPin, reclaim_retired_versions, retire_version
 from .training_run_manager import TrainingRunManager
+from .versions import CheckpointPin, reclaim_retired_versions, retire_version
 
 logger = get_logger()
 
@@ -265,8 +264,8 @@ class CheckpointManager:
                 if record.get(SAVE_DIR_POINTER_KEY):
                     directory = self.training_run_manager.get_model_dir(run.name, save_dir=record['save_dir'])
             for kind in ('weights', 'sampler_weights'):
-                total += sum(_persistent_size(record)
-                             for record in self._checkpoint_records(directory / kind, strict=True))
+                total += sum(
+                    _persistent_size(record) for record in self._checkpoint_records(directory / kind, strict=True))
         return total
 
     def _quota_lock(self):
@@ -283,10 +282,7 @@ class CheckpointManager:
                 f'Checkpoint storage limit exceeded: {used} bytes used, {delta} bytes added, '
                 f'{limit} bytes allowed. Delete an existing checkpoint to make room.')
 
-    def _build_checkpoint_metadata(self,
-                                   model_id: str,
-                                   name: str,
-                                   checkpoint_path: Path,
+    def _build_checkpoint_metadata(self, model_id: str, name: str, checkpoint_path: Path,
                                    is_sampler: bool) -> dict[str, Any]:
         if not validate_user_path(self.token, name):
             raise ValueError(f'Invalid checkpoint name: {name}')
@@ -309,8 +305,11 @@ class CheckpointManager:
             train_attn=run_info.get('train_attn'),
             user_metadata=run_info.get('user_metadata')).model_dump(mode='json')
 
-    async def save_training(self, model_id: str, name: str | None,
-                            save_weights: _CheckpointWeightSaver, *,
+    async def save_training(self,
+                            model_id: str,
+                            name: str | None,
+                            save_weights: _CheckpointWeightSaver,
+                            *,
                             allow_peer_compute: Callable[[], None] | None = None) -> tuple[str, str | None]:
         name = self.get_ckpt_name(name)
         if allow_peer_compute is None:
@@ -344,8 +343,8 @@ class CheckpointManager:
             raise RequestRejectedError(f'Checkpoint name "{explicit_name}" is reserved for unnamed sampler saves.')
         return await self._save_transaction(model_id, explicit_name, save_weights, is_sampler=True)
 
-    async def _save_transaction(self, model_id: str, name: str | None, save_weights: _CheckpointWeightSaver,
-                                *, is_sampler: bool) -> tuple[str, str | None]:
+    async def _save_transaction(self, model_id: str, name: str | None, save_weights: _CheckpointWeightSaver, *,
+                                is_sampler: bool) -> tuple[str, str | None]:
         version_id = uuid.uuid4().hex
         ephemeral = name is None
         name = name or f'live_{version_id}'
@@ -458,8 +457,7 @@ class CheckpointManager:
         if not run_dir.is_dir():
             return None
         checkpoints = [
-            Checkpoint.model_validate(data)
-            for kind in ('weights', 'sampler_weights')
+            Checkpoint.model_validate(data) for kind in ('weights', 'sampler_weights')
             for data in self._checkpoint_records(run_dir / kind)
         ]
         checkpoints.sort(key=lambda ckpt: ckpt.time)
@@ -472,7 +470,8 @@ class CheckpointManager:
         not a real checkpoint all return False.
         """
         kind, _, name = checkpoint_id.partition('/')
-        if kind not in ('weights', 'sampler_weights') or not name or name.startswith('.') or '/' in name or '..' in name:
+        if kind not in ('weights',
+                        'sampler_weights') or not name or name.startswith('.') or '/' in name or '..' in name:
             return False
         try:
             ckpt_dir = self.get_ckpt_dir(model_id, checkpoint_id)
@@ -590,10 +589,9 @@ class CheckpointManager:
         """
         if not adapter_uri.startswith(self.path_prefix):
             if is_remote_url(adapter_uri):
-                raise ValueError(
-                    f'object-store checkpoint paths are not supported server-side: '
-                    f'{adapter_uri}. The server stores checkpoints on local disk and hands out '
-                    'twinkle:// URIs; write to oss:// / s3:// from a local/ray run instead.')
+                raise ValueError(f'object-store checkpoint paths are not supported server-side: '
+                                 f'{adapter_uri}. The server stores checkpoints on local disk and hands out '
+                                 'twinkle:// URIs; write to oss:// / s3:// from a local/ray run instead.')
             return 'default', adapter_uri
 
         parsed = self.parse_path(adapter_uri)
@@ -623,10 +621,9 @@ class CheckpointManager:
         """Resolve a managed URI to its verified directory or pass an external model name through."""
         if not path.startswith(self.path_prefix):
             if is_remote_url(path):
-                raise ValueError(
-                    f'object-store checkpoint paths are not supported server-side: {path}. '
-                    'The server stores checkpoints on local disk and hands out twinkle:// URIs; '
-                    'load from oss:// / s3:// in a local/ray run instead.')
+                raise ValueError(f'object-store checkpoint paths are not supported server-side: {path}. '
+                                 'The server stores checkpoints on local disk and hands out twinkle:// URIs; '
+                                 'load from oss:// / s3:// in a local/ray run instead.')
             return _ResolvedLoadPath(path)
 
         parsed = self.parse_path(path)

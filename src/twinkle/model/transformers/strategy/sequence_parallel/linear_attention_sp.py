@@ -1,22 +1,18 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 
+import torch
+import torch.distributed as dist
+import torch.nn.functional as F
 import warnings
 from functools import wraps
 from importlib import import_module
 from inspect import signature, unwrap
-from typing import Any, Optional, Tuple
-
-import torch
-import torch.distributed as dist
-import torch.nn.functional as F
 from transformers.utils.import_utils import is_causal_conv1d_available, is_flash_linear_attention_available
+from typing import Any, Optional, Tuple
 
 from twinkle.kernel.ops.fla import npu
 from twinkle.model.transformers.strategy.sequence_parallel.utils import (
-    get_packed_cu_seqlens_from_sequence_parallel_context,
-    head_to_seq_shard,
-    seq_to_head_shard,
-)
+    get_packed_cu_seqlens_from_sequence_parallel_context, head_to_seq_shard, seq_to_head_shard)
 from twinkle.patch import Patch
 from twinkle.utils.transformers_utils import iter_gated_delta_net_classes
 
@@ -125,7 +121,7 @@ def _linear_attention_kernels(mod: torch.nn.Module, hidden_states: torch.Tensor)
     torch_chunk_gated_delta_rule = getattr(modeling_module, 'torch_chunk_gated_delta_rule')
     if on_npu:
         torch_chunk_gated_delta_rule = getattr(torch_chunk_gated_delta_rule, '__wrapped__',
-                                              torch_chunk_gated_delta_rule)
+                                               torch_chunk_gated_delta_rule)
     warnings.warn(_SP_LINEAR_KERNEL_FALLBACK_WARNING, stacklevel=2)
     return _torch_causal_conv1d_fn, torch_chunk_gated_delta_rule, True
 

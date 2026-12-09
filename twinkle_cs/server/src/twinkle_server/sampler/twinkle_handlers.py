@@ -7,24 +7,14 @@ import logging
 import os
 import uuid
 from collections.abc import Callable, Mapping
-from typing import TYPE_CHECKING, Any, List, Optional
-
 from fastapi import Depends, FastAPI, Request, Response
 from fastapi.responses import StreamingResponse
+from typing import TYPE_CHECKING, Any, List, Optional
 
 if TYPE_CHECKING:
     from .app import SamplerManagement
 
 import numpy as np
-
-import twinkle.protocol.types as types
-from twinkle.data_format import PoolingParams, SamplingParams, last_assistant_text
-from twinkle.protocol.headers import H_SAMPLE_IDEMPOTENCY_KEY, H_SAMPLE_IDEMPOTENCY_SUPPORTED
-from twinkle.protocol.routed_experts import encode_routed_experts
-from twinkle.data_format.sampling import sampled_token_logprobs
-from twinkle.protocol.json_utils import json_safe, wire_trajectory
-from twinkle.protocol.serialize import deserialize_object
-from twinkle.protocol.types import sampler as sampler_types
 from twinkle_server.checkpoint import create_checkpoint_manager
 from twinkle_server.exceptions import EndpointUnavailableError, RequestRejectedError, ResourceNotFoundError
 from twinkle_server.lifecycle.envelope import envelope_from_record
@@ -34,6 +24,15 @@ from twinkle_server.sampler.weights import is_full_checkpoint, sample_with_check
 from twinkle_server.task_errors import task_error_payload
 from twinkle_server.telemetry.correlation import MODEL_ID
 from twinkle_server.telemetry.tracing import traced_operation
+
+import twinkle.protocol.types as types
+from twinkle.data_format import PoolingParams, SamplingParams, last_assistant_text
+from twinkle.data_format.sampling import sampled_token_logprobs
+from twinkle.protocol.headers import H_SAMPLE_IDEMPOTENCY_KEY, H_SAMPLE_IDEMPOTENCY_SUPPORTED
+from twinkle.protocol.json_utils import json_safe, wire_trajectory
+from twinkle.protocol.routed_experts import encode_routed_experts
+from twinkle.protocol.serialize import deserialize_object
+from twinkle.protocol.types import sampler as sampler_types
 from .runtime import request_execution_scope, text_prompt_lengths, validate_prompt_lengths
 
 logger = logging.getLogger(__name__.replace('twinkle_server', 'twinkle.server', 1))
@@ -86,8 +85,10 @@ def _serialize_input_feature(feature: dict) -> dict:
     """Return the trajectory without media and ``user_data``; the client restores them
     from its own copy, so the heavy payload never travels back."""
     return _json_safe_value(
-        json_safe({key: value for key, value in feature.items() if key not in ('images', 'videos', 'audios', 'user_data')})
-    )
+        json_safe({
+            key: value
+            for key, value in feature.items() if key not in ('images', 'videos', 'audios', 'user_data')
+        }))
 
 
 def _build_rollout_rows_and_tags(
@@ -131,9 +132,10 @@ def _build_rollout_rows_and_tags(
     return rows, tags
 
 
-def _to_sample_response_models(
-    responses, *, prompt_token_ids_echoed: bool = False, return_routed_experts: bool = False
-) -> List[types.SampleResponseModel]:
+def _to_sample_response_models(responses,
+                               *,
+                               prompt_token_ids_echoed: bool = False,
+                               return_routed_experts: bool = False) -> list[types.SampleResponseModel]:
     """Convert internal sampler responses to the HTTP response schema."""
     sample_models = []
     for response in responses:
@@ -146,17 +148,14 @@ def _to_sample_response_models(
                                 if getattr(sequence, 'logprob_tokens', None) is not None else None),
                 decoded=sequence.decoded,
                 text=last_assistant_text(sequence.new_input_feature)
-                if sequence.new_input_feature is not None
-                else None,
-                new_input_feature=(
-                    _serialize_input_feature(sequence.new_input_feature)
-                    if sequence.new_input_feature is not None
-                    else None
-                ),
+                if sequence.new_input_feature is not None else None,
+                new_input_feature=(_serialize_input_feature(sequence.new_input_feature)
+                                   if sequence.new_input_feature is not None else None),
                 routed_experts=(encode_routed_experts(sequence.routed_experts) if return_routed_experts else None),
-                sampling_masks=({'token_ids': json_safe(sequence.sampling_masks.token_ids),
-                                 'offsets': json_safe(sequence.sampling_masks.offsets)}
-                                if sequence.sampling_masks is not None else None),
+                sampling_masks=({
+                    'token_ids': json_safe(sequence.sampling_masks.token_ids),
+                    'offsets': json_safe(sequence.sampling_masks.offsets)
+                } if sequence.sampling_masks is not None else None),
             ) for sequence in response.sequences
         ]
         sample_models.append(
@@ -206,7 +205,7 @@ async def _stream_queue(q, sentinel, request_id: str, total_timeout: float, sing
             pass
 
 
-async def _await_futures(service: SamplerManagement, futures: List[Any], request_ids: List[str]):
+async def _await_futures(service: SamplerManagement, futures: list[Any], request_ids: list[str]):
     """Collect submit futures off the event loop (``result()`` blocks); the first failure is raised.
 
     Waiting is a local operation on the handle (no per-status RPC). On failure the group's
@@ -227,6 +226,7 @@ async def _await_futures(service: SamplerManagement, futures: List[Any], request
 
 async def _abort_group(service, waiters, request_ids):
     """Keep the sampling guard until accepted submissions settle or the backend is invalidated."""
+
     async def settle():
         try:
             async with asyncio.timeout(service.task_queue_config.effective_execution_timeout):
@@ -253,10 +253,14 @@ async def _finish_cleanup(task):
     return task.result()
 
 
-def _submit_group(service: SamplerManagement, inputs: List[Any], params: Any, *,
-                  adapter_name: str, adapter_path: Optional[str],
-                  futures: Optional[List[Any]] = None,
-                  request_ids: Optional[List[str]] = None) -> tuple[List[Any], List[str]]:
+def _submit_group(service: SamplerManagement,
+                  inputs: list[Any],
+                  params: Any,
+                  *,
+                  adapter_name: str,
+                  adapter_path: str | None,
+                  futures: list[Any] | None = None,
+                  request_ids: list[str] | None = None) -> tuple[list[Any], list[str]]:
     """Submit one generation per input; returns (futures, request_ids) in input order.
 
     Synchronous on purpose: the caller wraps it in ``call_backend``. The request_ids double
@@ -268,8 +272,7 @@ def _submit_group(service: SamplerManagement, inputs: List[Any], params: Any, *,
         trajectory = dict(entry)
         trajectory.setdefault('request_id', uuid.uuid4().hex)
         request_ids.append(trajectory['request_id'])
-        futures.append(service.sampler.submit(trajectory, params, adapter_name=adapter_name,
-                                              adapter_path=adapter_path))
+        futures.append(service.sampler.submit(trajectory, params, adapter_name=adapter_name, adapter_path=adapter_path))
     return futures, request_ids
 
 
@@ -388,13 +391,20 @@ def _register_twinkle_sampler_routes(app: FastAPI, self_fn: Callable[[], Sampler
             # future; one submit per input, each future awaited locally (no per-status RPC).
             async def generate(lora_path):
                 futures, request_ids = [], []
-                submission = asyncio.create_task(self.call_backend(
-                    _submit_group, self, inputs, params,
-                    adapter_name=full_adapter_name, adapter_path=lora_path,
-                    futures=futures, request_ids=request_ids))
+                submission = asyncio.create_task(
+                    self.call_backend(
+                        _submit_group,
+                        self,
+                        inputs,
+                        params,
+                        adapter_name=full_adapter_name,
+                        adapter_path=lora_path,
+                        futures=futures,
+                        request_ids=request_ids))
                 try:
                     await asyncio.shield(submission)
                 except BaseException:
+
                     async def settle_submission():
                         try:
                             async with asyncio.timeout(self.task_queue_config.effective_execution_timeout):
@@ -448,9 +458,8 @@ def _register_twinkle_sampler_routes(app: FastAPI, self_fn: Callable[[], Sampler
             pooling_params = PoolingParams.from_dict(body.pooling_params) if body.pooling_params else None
             adapter_name = resolve_twinkle_adapter_name(request, body.adapter_name) or ''
             adapter_kwargs = {'adapter_path': adapter_path} if adapter_path else {}
-            responses = await self.sampling_guard.run(
-                lambda: self.call_backend(
-                    self.sampler.encode, inputs, pooling_params, adapter_name=adapter_name, **adapter_kwargs))
+            responses = await self.sampling_guard.run(lambda: self.call_backend(
+                self.sampler.encode, inputs, pooling_params, adapter_name=adapter_name, **adapter_kwargs))
             return {'data': [list(response.data) for response in responses]}
 
         return await self.submit_concurrent_and_peek(
@@ -495,7 +504,8 @@ def _register_twinkle_sampler_routes(app: FastAPI, self_fn: Callable[[], Sampler
             if body.template_cls == template_cls and not body.adapter_name and all(
                     key in pinned and pinned[key] == value for key, value in requested.items()):
                 return sampler_types.SamplerSetTemplateResponse()
-            raise RequestRejectedError('sampler template is pinned; a different template configuration cannot be applied')
+            raise RequestRejectedError(
+                'sampler template is pinned; a different template configuration cannot be applied')
         # Shared replica: set_template mutates one self.template for all clients, so this path
         # is only reachable (and safe) when the deployment deliberately did not pin a template.
         with traced_operation('sampler.set_template'):
@@ -556,8 +566,8 @@ def _register_twinkle_sampler_routes(app: FastAPI, self_fn: Callable[[], Sampler
         adapter_name = body.adapter_name or ''
         full_adapter_name = resolve_twinkle_adapter_name(request, adapter_name) or ''
 
-        deployed_uri = None if body.adapter_uri else _deployed_adapter_uri(
-            self, adapter_name, body.require_deployed_adapter)
+        deployed_uri = None if body.adapter_uri else _deployed_adapter_uri(self, adapter_name,
+                                                                           body.require_deployed_adapter)
 
         # Streaming accepts exactly one input; the shared seam enforces that and its
         # ValueError maps to this endpoint's 400.

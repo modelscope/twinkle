@@ -80,8 +80,7 @@ class MuonClip(Optimizer):
         # the argument); one warning per optimizer for a QK-Clip with nothing to clip against.
         self._warned_no_measurement = False
         self._qk_groups_present = any(
-            group.get('qk_clip_enabled', qk_clip_enabled) and group.get('is_qk', False)
-            for group in self.param_groups)
+            group.get('qk_clip_enabled', qk_clip_enabled) and group.get('is_qk', False) for group in self.param_groups)
         if self._qk_groups_present:
             MaxLogitsTracker.install()
 
@@ -125,10 +124,9 @@ class MuonClip(Optimizer):
         if max_logits is None and self._qk_groups_present and not self._warned_no_measurement:
             # Enabled on every rank, so the warning fires once per process and not once per rank.
             self._warned_no_measurement = True
-            logger.warning(
-                'QK-Clip is enabled but no attention logit was recorded this step, so it cannot '
-                'trigger: the attention implementation in use is not one MaxLogitsTracker wraps '
-                '(or nothing ran a forward). Pass max_logits= to step() to clip on a measured value.')
+            logger.warning('QK-Clip is enabled but no attention logit was recorded this step, so it cannot '
+                           'trigger: the attention implementation in use is not one MaxLogitsTracker wraps '
+                           '(or nothing ran a forward). Pass max_logits= to step() to clip on a measured value.')
 
         for group in self.param_groups:
             lr = float(group['lr'])

@@ -3,9 +3,8 @@ from __future__ import annotations
 
 import asyncio
 import os
-from collections.abc import Iterator
-
 import torch
+from collections.abc import Iterator
 
 from twinkle import remote_class, remote_function
 from ..config import DeltaReceiverPlacement, DeltaSyncConfig, DeltaTransportEndpoint
@@ -22,15 +21,16 @@ class CudaDeltaReceiver:
                  placement: DeltaReceiverPlacement) -> None:
         visible_device = placement.get('cuda_visible_device', placement['device_uuid'])
         os.environ['CUDA_VISIBLE_DEVICES'] = visible_device
-        print(f'[delta receiver rank={placement["rank"]}] '
-              f'CUDA_VISIBLE_DEVICES={visible_device!r}, expected_uuid={placement["device_uuid"]}', flush=True)
+        print(
+            f'[delta receiver rank={placement["rank"]}] '
+            f'CUDA_VISIBLE_DEVICES={visible_device!r}, expected_uuid={placement["device_uuid"]}',
+            flush=True)
         try:
             torch.cuda.set_device(0)
         except RuntimeError as error:
-            raise RuntimeError(
-                f'CUDA delta receiver initialization failed: CUDA_VISIBLE_DEVICES={visible_device!r}, '
-                f'expected_uuid={placement["device_uuid"]}, '
-                f'LD_PRELOAD={os.environ.get("LD_PRELOAD", "")!r}') from error
+            raise RuntimeError(f'CUDA delta receiver initialization failed: CUDA_VISIBLE_DEVICES={visible_device!r}, '
+                               f'expected_uuid={placement["device_uuid"]}, '
+                               f'LD_PRELOAD={os.environ.get("LD_PRELOAD", "")!r}') from error
         actual_uuid = str(torch.cuda.get_device_properties(0).uuid)
         if actual_uuid != placement['device_uuid']:
             raise ValueError(f'CUDA delta receiver GPU mismatch: expected {placement["device_uuid"]}, '
@@ -48,8 +48,7 @@ class CudaDeltaReceiver:
     @remote_function(dispatch='all', collect='first', lazy_collect=False)
     def ready(self) -> int:
         if not self._ready:
-            self.engine.init_process_group(self._rank, self._endpoint['world_size'],
-                                           self._endpoint['master_metadata'])
+            self.engine.init_process_group(self._rank, self._endpoint['world_size'], self._endpoint['master_metadata'])
             self._ready = True
         return self.engine.rank
 
@@ -69,8 +68,7 @@ class CudaDeltaReceiver:
 
         tensors, _ = self._current
         sender = BucketedWeightSender(
-            zmq_handle=self.zmq_handle,
-            bucket_size_mb=max(1, self.config.bucket_bytes >> 20), use_shm=False)
+            zmq_handle=self.zmq_handle, bucket_size_mb=max(1, self.config.bucket_bytes >> 20), use_shm=False)
         try:
             asyncio.run(sender.async_send_weights(iter(tensors)))
         finally:

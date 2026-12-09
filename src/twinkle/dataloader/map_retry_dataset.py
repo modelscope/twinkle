@@ -1,7 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-from typing import Any
-
 import numpy as np
+from typing import Any
 
 from twinkle.utils import get_logger
 from .random_state import derive_seed, isolated_random_state, split_sample_index

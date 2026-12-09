@@ -70,7 +70,8 @@ class Sampler(ABC):
         if shutdown is not None:
             shutdown()
 
-    def _init_template(self, template: Optional[Union[Template, Type[Template], str]],
+    def _init_template(self,
+                       template: Optional[Union[Template, Type[Template], str]],
                        template_kwargs: Optional[dict] = None) -> None:
         """Build the constructor's ``template`` (a template instance, class or registered name)."""
         if template is not None:
@@ -185,8 +186,7 @@ class Sampler(ABC):
         loop (Ray workers run uvloop, which forbids asyncio.run); only engine samplers call this."""
         self._async_loop = asyncio.new_event_loop()
         self._async_thread = threading.Thread(
-            target=self._run_event_loop, daemon=True, name=f'{type(self).__name__}-EventLoop'
-        )
+            target=self._run_event_loop, daemon=True, name=f'{type(self).__name__}-EventLoop')
         self._async_thread.start()
 
     def _run_event_loop(self) -> None:
@@ -246,7 +246,9 @@ class Sampler(ABC):
 
     @staticmethod
     async def _gather_generation_tasks(coroutines):
-        """After one input fails or is cancelled, wait for the whole batch's generation coroutines to end before releasing the submission."""
+        """After one input fails or is cancelled, wait for the whole batch's generation coroutines to end before
+        releasing the submission.
+        """
         tasks = []
         try:
             for coroutine in coroutines:
@@ -286,8 +288,12 @@ class Sampler(ABC):
                                       '_generate_inputs engine coroutine; use the vLLM/SGLang samplers.')
         with self._gate().read():
             return self._submit_in_loop(
-                self._generate_inputs([trajectory], sampling_params, adapter_name, adapter_path,
-                                      use_base_model=use_base_model, token_only=token_only)).result()
+                self._generate_inputs([trajectory],
+                                      sampling_params,
+                                      adapter_name,
+                                      adapter_path,
+                                      use_base_model=use_base_model,
+                                      token_only=token_only)).result()
 
     # Pause / resume around a weight sync
     def _gate(self) -> _GenerationGate:
@@ -336,8 +342,8 @@ class Sampler(ABC):
                 try:
                     await self.engine.abort_request(request_id)
                 except BaseException as error:
-                    logger.warning('Failed to abort engine request %s; waiting for it to end naturally: %s',
-                                   request_id, error)
+                    logger.warning('Failed to abort engine request %s; waiting for it to end naturally: %s', request_id,
+                                   error)
                 await asyncio.gather(task, return_exceptions=True)
 
             cleanup_task = asyncio.create_task(cleanup())
@@ -379,8 +385,9 @@ class Sampler(ABC):
         """
         if not hasattr(self, '_async_loop'):
             return {'aborted': 0}
-        return {'aborted': asyncio.run_coroutine_threadsafe(self._abort_requests(request_ids),
-                                                            self._async_loop).result()}
+        return {
+            'aborted': asyncio.run_coroutine_threadsafe(self._abort_requests(request_ids), self._async_loop).result()
+        }
 
     def _drain(self) -> None:
         """Replica removal: abort what is running so those requests are resubmitted elsewhere."""

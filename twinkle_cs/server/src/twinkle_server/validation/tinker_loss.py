@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from tinker import types
-
 from twinkle_server.exceptions import BatchSizeError, RequestRejectedError
 
 

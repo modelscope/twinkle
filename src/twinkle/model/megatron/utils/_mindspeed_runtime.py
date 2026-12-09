@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-
 """MindSpeed runtime bootstrap for Twinkle's Megatron NPU path.
 
 Two phases stay separate: import-time patching via ``mindspeed.megatron_adaptor`` BEFORE
@@ -37,6 +36,7 @@ def ensure_mindspeed_adaptor_patched() -> None:
         return
     if importlib.util.find_spec('megatron_adaptor') is not None:
         import megatron_adaptor  # noqa: F401
+
         from twinkle.patch.megatron_moe_npu import patch_megatron_moe
         from twinkle.patch.megatron_norm_npu import patch_megatron_norm
         from twinkle.patch.megatron_optimizer_npu import patch_megatron_optimizer

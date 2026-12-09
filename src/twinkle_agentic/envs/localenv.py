@@ -93,8 +93,12 @@ class LocalEnv(Env):
     def _workspace(self, state: _LocalSession) -> str:
         return state.workspace
 
-    def _run_script(self, state: _LocalSession, source: str, interpreter: str = 'python',
-                    timeout: Optional[float] = None, cap_memory: bool = True) -> Tuple[int, str]:
+    def _run_script(self,
+                    state: _LocalSession,
+                    source: str,
+                    interpreter: str = 'python',
+                    timeout: Optional[float] = None,
+                    cap_memory: bool = True) -> Tuple[int, str]:
         timeout = self._command_timeout if timeout is None else timeout
         # Keep the script file out of the workspace: snapshots and directory-listing checks would
         # read a stray _script.py as something the episode created.
@@ -178,8 +182,7 @@ class LocalEnv(Env):
             raise ValueError(f'path {path!r} escapes the workspace')
         return target
 
-    def _spawn(self, state: _LocalSession, argv: List[str], timeout: float,
-               cap_memory: bool = True) -> Tuple[int, str]:
+    def _spawn(self, state: _LocalSession, argv: List[str], timeout: float, cap_memory: bool = True) -> Tuple[int, str]:
         env = dict(os.environ, **_SCRIPT_ENVS, **self._envs)
         # Inherited from the trainer, and a check that imports torch would
         # otherwise take a share of a GPU that is mid-generation.

@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import base64
-from io import BytesIO
 from collections.abc import Mapping
 from dataclasses import fields, is_dataclass
+from io import BytesIO
 from numbers import Number
 from pydantic import BaseModel
 from typing import Any
@@ -71,8 +71,9 @@ def wire_trajectory(value: Any) -> Any:
                         for key in (kind, 'url', 'path'):
                             item = block.get(key)
                             if item is not None:
-                                block[key] = ({**item, 'url': media_ref(item['url'])}
-                                              if isinstance(item, Mapping) and 'url' in item else media_ref(item))
+                                block[key] = ({
+                                    **item, 'url': media_ref(item['url'])
+                                } if isinstance(item, Mapping) and 'url' in item else media_ref(item))
                                 break
                 blocks.append(json_safe(block))
             result['content'] = blocks

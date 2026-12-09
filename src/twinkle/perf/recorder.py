@@ -35,7 +35,7 @@ class _Span:
 
     __slots__ = ('name', 'parent', 'sid', 'tid', 'start_ns', 'child_ns')
 
-    def __init__(self, name: str, parent: Optional['_Span'], start_ns: int, tid: int) -> None:
+    def __init__(self, name: str, parent: _Span | None, start_ns: int, tid: int) -> None:
         self.name = name
         self.parent = parent
         self.sid = next(_SPAN_IDS)
@@ -59,16 +59,16 @@ class TimeRecorder:
         self._clock_ns = clock_ns or time.perf_counter_ns
         self._lock = threading.Lock()
         # name -> [count, total_ns, self_ns]
-        self._stats: Dict[str, list] = {}
+        self._stats: dict[str, list] = {}
         # (parent_name_or_None, name) -> [count, total_ns]
-        self._edges: Dict[Tuple[Optional[str], str], list] = {}
+        self._edges: dict[tuple[str | None, str], list] = {}
         # The open-span chain for the CURRENT context; None when no span is active.
-        self._current: ContextVar[Optional[_Span]] = ContextVar('twinkle_perf_span', default=None)
-        self._first_start_ns: Optional[int] = None
-        self._last_end_ns: Optional[int] = None
+        self._current: ContextVar[_Span | None] = ContextVar('twinkle_perf_span', default=None)
+        self._first_start_ns: int | None = None
+        self._last_end_ns: int | None = None
         # Append-only event stream: one 8-tuple per CLOSED span, in close order. Cleared by
         # reset() unless keep_events; snapshotted (not consumed) by trace_events().
-        self._events: List[Tuple[Optional[int], Optional[int], str, int, int, int, int, int]] = []
+        self._events: list[tuple[int | None, int | None, str, int, int, int, int, int]] = []
 
     # ------------------------------------------------------------------ control
 
@@ -127,7 +127,7 @@ class TimeRecorder:
         return self._span(name)
 
     @contextmanager
-    def _span(self, name: str) -> Generator[None, None, None]:
+    def _span(self, name: str) -> Generator[None]:
         """The recording span: nests under the active span in this context.
 
         Recorded on exit even if the body raised (the ``finally`` runs, capturing the
@@ -177,7 +177,7 @@ class TimeRecorder:
             if self._last_end_ns is None or end_ns > self._last_end_ns:
                 self._last_end_ns = end_ns
 
-    def timed(self, name: Optional[str] = None) -> Callable:
+    def timed(self, name: str | None = None) -> Callable:
         """Decorator recording one span per call; bare or named, sync or async.
 
         A coroutine function stays a coroutine function, so timing brackets the full await lifecycle.
@@ -191,7 +191,7 @@ class TimeRecorder:
 
         return decorator
 
-    def _wrap(self, func: Callable, name: Optional[str]) -> Callable:
+    def _wrap(self, func: Callable, name: str | None) -> Callable:
         span_name = name or getattr(func, '__qualname__', repr(func))
         if inspect.iscoroutinefunction(func):
 
@@ -215,7 +215,7 @@ class TimeRecorder:
 
     # ------------------------------------------------------------------ output
 
-    def trace_events(self) -> List[Tuple[Optional[int], Optional[int], str, int, int, int, int, int]]:
+    def trace_events(self) -> list[tuple[int | None, int | None, str, int, int, int, int, int]]:
         """Snapshot (copy, not consume) the raw event stream: one tuple per CLOSED span, in close order.
 
         Each event is ``(sid, parent_sid, name, tid, start_ns, end_ns, self_ns, total_ns)`` -- what
@@ -239,7 +239,7 @@ class TimeRecorder:
             root_busy_ns = sum(total for (parent, _name), (_count, total) in self._edges.items() if parent is None)
         return max(0, wall_ns - root_busy_ns) / _NS_PER_SEC
 
-    def summary(self) -> Dict[str, Any]:
+    def summary(self) -> dict[str, Any]:
         """Structured aggregate: per-span timings plus the nesting tree.
 
         Snapshot under the lock so a concurrent span closing mid-read cannot tear
@@ -255,7 +255,7 @@ class TimeRecorder:
                 }
                 for name, (count, total, self_ns) in self._stats.items()
             }
-            children: Dict[Optional[str], list] = {}
+            children: dict[str | None, list] = {}
             for (parent_name, child_name), (count, total) in self._edges.items():
                 children.setdefault(parent_name, []).append({
                     'name': child_name,
@@ -264,7 +264,7 @@ class TimeRecorder:
                 })
             wall_s = self._wall_ns() / _NS_PER_SEC
 
-        def build(parent_name: Optional[str]) -> list:
+        def build(parent_name: str | None) -> list:
             nodes = []
             for edge in sorted(children.get(parent_name, []), key=lambda e: -e['total_s']):
                 node = dict(edge)
@@ -274,9 +274,9 @@ class TimeRecorder:
 
         return {'enabled': self._enabled, 'wall_s': wall_s, 'spans': spans, 'tree': build(None)}
 
-    def flat_summary(self, prefix: str = 'perf/') -> Dict[str, float]:
+    def flat_summary(self, prefix: str = 'perf/') -> dict[str, float]:
         """Flatten to ``dict[str, float]`` with namespaced keys (``{prefix}{span}/{field}``) for metric merge."""
-        out: Dict[str, float] = {}
+        out: dict[str, float] = {}
         with self._lock:
             stats = dict(self._stats)
             wall_ns = self._wall_ns()
@@ -288,7 +288,7 @@ class TimeRecorder:
             out[f'{prefix}{name}/self_s'] = self_ns / _NS_PER_SEC
         return out
 
-    def phase_totals(self, *, exclude: Tuple[str, ...] = (), window: Optional[Tuple[int, int]] = None) -> Dict[str, float]:
+    def phase_totals(self, *, exclude: tuple[str, ...] = (), window: tuple[int, int] | None = None) -> dict[str, float]:
         """Per-name union-of-intervals totals in seconds, minus the excluded spans' union.
 
         Unlike ``_stats`` (sums durations, double-counting nesting), each name's total is the union
@@ -304,8 +304,8 @@ class TimeRecorder:
             return {}
         lo_ns, hi_ns = window
 
-        def _merge(intervals: List[Tuple[int, int]]) -> List[Tuple[int, int]]:
-            merged: List[Tuple[int, int]] = []
+        def _merge(intervals: list[tuple[int, int]]) -> list[tuple[int, int]]:
+            merged: list[tuple[int, int]] = []
             for start, end in sorted(intervals):
                 if merged and start <= merged[-1][1]:
                     merged[-1] = (merged[-1][0], max(end, merged[-1][1]))
@@ -313,20 +313,17 @@ class TimeRecorder:
                     merged.append((start, end))
             return merged
 
-        def _clamp(intervals: List[Tuple[int, int]]) -> List[Tuple[int, int]]:
+        def _clamp(intervals: list[tuple[int, int]]) -> list[tuple[int, int]]:
             """Clip intervals to the window, dropping empty ones."""
             return [(max(lo, lo_ns), min(hi, hi_ns)) for lo, hi in intervals if max(lo, lo_ns) < min(hi, hi_ns)]
 
-        def _ns(intervals: List[Tuple[int, int]]) -> int:
+        def _ns(intervals: list[tuple[int, int]]) -> int:
             return sum(hi - lo for lo, hi in intervals)
 
-        def _overlap_ns(a: List[Tuple[int, int]], b: List[Tuple[int, int]]) -> int:
-            return sum(
-                max(0, min(hi_a, hi_b) - max(lo_a, lo_b))
-                for lo_a, hi_a in a
-                for lo_b, hi_b in b)
+        def _overlap_ns(a: list[tuple[int, int]], b: list[tuple[int, int]]) -> int:
+            return sum(max(0, min(hi_a, hi_b) - max(lo_a, lo_b)) for lo_a, hi_a in a for lo_b, hi_b in b)
 
-        by_name: Dict[str, List[Tuple[int, int]]] = {}
+        by_name: dict[str, list[tuple[int, int]]] = {}
         for event in events:
             by_name.setdefault(event[2], []).append((event[4], event[5]))
         # Clamp to the window FIRST so a span straddling the boundary contributes only
@@ -334,7 +331,7 @@ class TimeRecorder:
         by_name = {name: _clamp(_merge(intervals)) for name, intervals in by_name.items()}
         excluded = _merge([iv for name in exclude for iv in by_name.get(name, ())])
         excl_ns = _ns(excluded)
-        totals: Dict[str, float] = {}
+        totals: dict[str, float] = {}
         for name, intervals in by_name.items():
             if name in exclude:
                 continue
@@ -342,7 +339,7 @@ class TimeRecorder:
         totals['window'] = max(0.0, (hi_ns - lo_ns - excl_ns) / _NS_PER_SEC)
         return totals
 
-    def print_summary(self, *, sort: str = 'total', top: Optional[int] = None) -> None:
+    def print_summary(self, *, sort: str = 'total', top: int | None = None) -> None:
         """Print a human-readable table plus the nesting tree."""
         data = self.summary()
         print(f'twinkle perf summary (enabled={data["enabled"]}, wall {data["wall_s"]:.3f}s)')
@@ -374,12 +371,13 @@ def _get_default_recorder() -> TimeRecorder:
     """Unpickling entry point for :meth:`TimeRecorder.__reduce__`."""
     return default_recorder
 
+
 #: Decorator bound to :data:`default_recorder`; ``@timed`` or ``@timed('name')``.
 timed = default_recorder.timed
 
 
 @contextmanager
-def span(name: str) -> Generator[None, None, None]:
+def span(name: str) -> Generator[None]:
     """Module-level ``with span('data'):`` bound to :data:`default_recorder` (no-op when off)."""
     with default_recorder.span(name):
         yield

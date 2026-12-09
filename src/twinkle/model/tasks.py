@@ -8,7 +8,8 @@ model); this module adds the per-backend forward context and the readout-head li
 import contextlib
 from typing import ClassVar, Optional
 
-from twinkle.processor.tasks import TASKS, TaskSpec as TaskRow
+from twinkle.processor.tasks import TASKS
+from twinkle.processor.tasks import TaskSpec as TaskRow
 
 __all__ = ['TaskSpec', 'get_task_spec_obj', 'TASK_SPECS', 'HEAD_MODULE_NAMES', 'head_state_prefixes']
 
@@ -66,11 +67,10 @@ class TaskSpec:
         on a model that carries no head."""
         head = getattr(model, 'task_head', None)
         if head is None:
-            raise ValueError(
-                f"task {self.task_name!r} declares readout kinds {list(self.row().readout)} but the "
-                'model carries no task_head: attach one (the task loader at build time, '
-                'task_head_loader, or a multi-LoRA head slot); the transformers-only '
-                'task_forward families are rejected by their loader at build time.')
+            raise ValueError(f'task {self.task_name!r} declares readout kinds {list(self.row().readout)} but the '
+                             'model carries no task_head: attach one (the task loader at build time, '
+                             'task_head_loader, or a multi-LoRA head slot); the transformers-only '
+                             'task_forward families are rejected by their loader at build time.')
         return head
 
     def head_for(self, model, adapter_name=None):
@@ -80,10 +80,9 @@ class TaskSpec:
         heads = getattr(model, 'task_heads', None)
         if heads is not None:
             if adapter_name not in heads:
-                raise ValueError(
-                    f'adapter {adapter_name!r} carries no {self.task_name} task_head; bind one when '
-                    'the adapter is added (task= on add_adapter_to_model, or task_head_loader) or '
-                    'train it as an adapter of another task.')
+                raise ValueError(f'adapter {adapter_name!r} carries no {self.task_name} task_head; bind one when '
+                                 'the adapter is added (task= on add_adapter_to_model, or task_head_loader) or '
+                                 'train it as an adapter of another task.')
             return heads[adapter_name]
         return self.head_of(model)
 
@@ -93,8 +92,7 @@ class TaskSpec:
         fallback, so its readout must resolve through it and fail loudly."""
         if isinstance(model, (list, tuple)):  # megatron chunks
             return any(self.carries_task_head(chunk) for chunk in model)
-        return (getattr(model, 'task_heads', None) is not None
-                or getattr(model, 'task_head', None) is not None)
+        return (getattr(model, 'task_heads', None) is not None or getattr(model, 'task_head', None) is not None)
 
     @staticmethod
     def align_head(model, head):
@@ -200,9 +198,8 @@ class SeqCls(TaskSpec):
         if num_labels is None:
             num_labels = self.default_num_labels
         if num_labels is None:
-            raise ValueError(
-                f'task {self.task_name!r} needs num_labels= to build its head (the config carries '
-                'no label count).')
+            raise ValueError(f'task {self.task_name!r} needs num_labels= to build its head (the config carries '
+                             'no label count).')
         hidden_size = getattr(config, 'hidden_size', None)
         if hidden_size is None:
             # Composite checkpoints (Qwen3.5 and other hybrid / VL families) keep the language
@@ -311,8 +308,10 @@ def _resolve_generative_reranker_token_ids(template):
     return tokenizer.convert_tokens_to_ids(pos_token), tokenizer.convert_tokens_to_ids(neg_token)
 
 
-TASK_SPECS = {cls.task_name: cls() for cls in (
-    CausalLM, SeqCls, Reranker, Embedding, GenerativeReranker, Value, Decision)}
+TASK_SPECS = {
+    cls.task_name: cls()
+    for cls in (CausalLM, SeqCls, Reranker, Embedding, GenerativeReranker, Value, Decision)
+}
 
 
 def get_task_spec_obj(task: Optional[str]) -> TaskSpec:
@@ -323,7 +322,6 @@ def get_task_spec_obj(task: Optional[str]) -> TaskSpec:
     if set(TASK_SPECS) != set(TASKS):
         # The behaviour and data registries must cover the SAME task set, else a task with a
         # data row but no behaviour class would silently run down the caller's default.
-        raise RuntimeError(
-            f'model.tasks.TASK_SPECS ({sorted(TASK_SPECS)}) and processor.tasks.TASKS ({sorted(TASKS)}) '
-            'cover different task sets; add the missing TaskSpec subclass.')
+        raise RuntimeError(f'model.tasks.TASK_SPECS ({sorted(TASK_SPECS)}) and processor.tasks.TASKS ({sorted(TASKS)}) '
+                           'cover different task sets; add the missing TaskSpec subclass.')
     return spec

@@ -51,8 +51,7 @@ def load_model_alias_map(raw: str | Mapping[str, str] | None = None) -> dict[str
         data = json.loads(raw)
     except Exception as error:
         # A silently empty map would send the alias to the hub for a 404 far from the cause.
-        logger.warning(
-            '%s holds invalid JSON; every model id alias is ignored (%s).', MODEL_ID_ALIASES_ENV, error)
+        logger.warning('%s holds invalid JSON; every model id alias is ignored (%s).', MODEL_ID_ALIASES_ENV, error)
         return {}
     if not isinstance(data, dict):
         return {}

@@ -1,5 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Reranker (cross-encoder) losses: one relevance score per (query, document) pair in ``outputs['logits']`` (``[B]`` or ``[B, 1]``), binary ``labels``; all classes return ``num_tokens=0``.
+"""Reranker (cross-encoder) losses: one relevance score per (query, document) pair in ``outputs['logits']`` (``[B]`` or
+``[B, 1]``), binary ``labels``; all classes return ``num_tokens=0``.
 """
 import torch
 from torch import nn

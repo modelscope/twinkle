@@ -4,10 +4,10 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Callable
+from twinkle_server.exceptions import StateBackendError
 from typing import Any
 
 from twinkle.protocol.types.errors import ErrorCategory
-from twinkle_server.exceptions import StateBackendError
 
 
 class ConcurrencyError(StateBackendError):

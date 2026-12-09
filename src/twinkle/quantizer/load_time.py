@@ -92,9 +92,8 @@ class HqqQuantizer(ConfigQuantizer):
         if self.skip_modules:
             # transformers 5.x matches skip_modules against per-layer linear tags, not module paths:
             # an entry naming a whole tower ('visual') matches nothing and stays quantized.
-            logger.warning(
-                "hqq skip_modules are matched against per-layer linear tags; entries naming whole "
-                "submodules (e.g. 'visual') will not match and their linears stay quantized.")
+            logger.warning('hqq skip_modules are matched against per-layer linear tags; entries naming whole '
+                           "submodules (e.g. 'visual') will not match and their linears stay quantized.")
         kwargs = {}
         if self.skip_modules is not None:
             kwargs['skip_modules'] = self.skip_modules

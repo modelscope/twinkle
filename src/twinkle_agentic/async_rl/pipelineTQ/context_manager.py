@@ -226,8 +226,7 @@ class RLContextManager:
     def on_partition_trained(self, admission: PartitionAdmission, *, adapter_path: str | None) -> RolloutPolicy:
         state = self._state(admission.context_key)
         self._require_live(state, admission)
-        next_policy = RolloutPolicy(state.context.adapter_name, state.policy.version + 1,
-                                    adapter_path)
+        next_policy = RolloutPolicy(state.context.adapter_name, state.policy.version + 1, adapter_path)
         state.policy = next_policy
         state.policy_history.append(next_policy)
         return next_policy

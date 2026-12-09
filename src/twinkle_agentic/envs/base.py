@@ -27,8 +27,10 @@ def _record_tool_exec(episode_id: str, n: int) -> None:
     if not root:
         return
     rank = int(os.environ.get('RANK') or os.environ.get('LOCAL_RANK') or 0)
-    append_probe('TWINKLE_ROLLOUT_TRAJ_DUMP', f'tool_counts.rank{rank}.jsonl',
-                 {'episode_id': episode_id, 'executed': int(n)})
+    append_probe('TWINKLE_ROLLOUT_TRAJ_DUMP', f'tool_counts.rank{rank}.jsonl', {
+        'episode_id': episode_id,
+        'executed': int(n)
+    })
 
 
 # What run_script returns when it had to kill the script; 124 matches GNU ``timeout``.
@@ -186,7 +188,7 @@ class Env(ABC):
     """
     # ``close(episode_id)`` is a per-episode business call, not teardown; only ``shutdown``
     # releases the owned workers.
-    _lifecycle = ('shutdown',)
+    _lifecycle = ('shutdown', )
 
     #: Snapshot truncation budget (files, per-file bytes, total bytes, skipped dirs); class
     #: attributes so a subclass overrides them once instead of at every construction site.
@@ -220,7 +222,11 @@ class Env(ABC):
     def _step(self, state: Any, tool_name: str, arguments: Dict[str, Any]) -> StepResult:
         """Run one tool call in the episode."""
 
-    def _run_script(self, state: Any, source: str, interpreter: str, timeout: Optional[float],
+    def _run_script(self,
+                    state: Any,
+                    source: str,
+                    interpreter: str,
+                    timeout: Optional[float],
                     cap_memory: bool = True) -> Tuple[int, str]:
         raise NotImplementedError(f'{type(self).__name__} cannot run scripts; act through its tools instead.')
 
@@ -243,8 +249,10 @@ class Env(ABC):
     def _close_idle_sessions(self) -> None:
         now = time.monotonic()
         with self._sessions_lock:
-            idle = [eid for eid, session in self._sessions.items()
-                    if not session.script_inflight and now - session.touched > self.session_idle_timeout]
+            idle = [
+                eid for eid, session in self._sessions.items()
+                if not session.script_inflight and now - session.touched > self.session_idle_timeout
+            ]
         for eid in idle:
             logger.warning(f'{type(self).__name__}: closing session {eid!r}, idle for over '
                            f'{self.session_idle_timeout:.0f}s.')
@@ -278,12 +286,11 @@ class Env(ABC):
                 now = time.monotonic()
                 holders = sorted((eid, now - session.touched) for eid, session in self._sessions.items())
             detail = ', '.join(f'{eid} idle {age:.0f}s' for eid, age in holders[:8])
-            raise TimeoutError(
-                f'{type(self).__name__}: no free session within {effective:.0f}s '
-                f'({self._max_sessions} permits, {len(holders)} sessions registered). '
-                f'Holders: {detail or "none"}. '
-                'Fewer registered sessions than permits means the missing permits are held by resets '
-                'still inside _open, or were stranded by an earlier overwrite.')
+            raise TimeoutError(f'{type(self).__name__}: no free session within {effective:.0f}s '
+                               f'({self._max_sessions} permits, {len(holders)} sessions registered). '
+                               f'Holders: {detail or "none"}. '
+                               'Fewer registered sessions than permits means the missing permits are held by resets '
+                               'still inside _open, or were stranded by an earlier overwrite.')
         try:
             state, result = self._open(traj)
         except BaseException:
@@ -298,8 +305,10 @@ class Env(ABC):
             try:
                 self._close(displaced.state)
             except Exception:  # noqa
-                logger.warning(f'{type(self).__name__}: closing the session displaced by a concurrent '
-                               f'reset of episode {episode_id!r} failed.', exc_info=True)
+                logger.warning(
+                    f'{type(self).__name__}: closing the session displaced by a concurrent '
+                    f'reset of episode {episode_id!r} failed.',
+                    exc_info=True)
             finally:
                 self._session_slots.release()
         return result
@@ -358,8 +367,8 @@ class Env(ABC):
         session = self._session(episode_id)
         session.script_inflight = True
         try:
-            return self._run_script(session.state, _exported(source, interpreter, session.env), interpreter,
-                                   timeout, cap_memory)
+            return self._run_script(session.state, _exported(source, interpreter, session.env), interpreter, timeout,
+                                    cap_memory)
         finally:
             session.script_inflight = False
 

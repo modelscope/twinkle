@@ -15,7 +15,6 @@ def patch_megatron_fsdp_checkpoint() -> None:
     if _PATCHED:
         return
     import sys
-
     import torch.distributed as dist
     from megatron.core import utils as mc_utils
     from torch.distributed.tensor import DTensor
@@ -54,8 +53,7 @@ def patch_megatron_fsdp_checkpoint() -> None:
         kwargs.pop('dp_cp_group', None)
         full = uneven_dtensor_to_full_tensor(tensor)
         return ShardedTensor.from_rank_offsets(
-            key, full, *prepend_offsets, replica_id=replica_id,
-            prepend_axis_num=len(prepend_offsets), **kwargs)
+            key, full, *prepend_offsets, replica_id=replica_id, prepend_axis_num=len(prepend_offsets), **kwargs)
 
     def _ranks(kwargs):
         from megatron.core import parallel_state
@@ -90,7 +88,8 @@ def patch_megatron_fsdp_checkpoint() -> None:
         id(orig_tp): corrected_tp,
         id(orig_plain): corrected_plain,
     }
-    names = ('get_full_tensor_if_necessary', 'make_tp_sharded_tensor_for_checkpoint', 'make_sharded_tensor_for_checkpoint')
+    names = ('get_full_tensor_if_necessary', 'make_tp_sharded_tensor_for_checkpoint',
+             'make_sharded_tensor_for_checkpoint')
     for mod in list(sys.modules.values()):
         if mod is None or not getattr(mod, '__name__', '').startswith(('megatron.', 'mcore_bridge.')):
             continue

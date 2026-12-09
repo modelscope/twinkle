@@ -1,11 +1,11 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 from __future__ import annotations
+
 import asyncio
 import time
 from collections.abc import Callable
-from typing import Any
-
 from twinkle_server.telemetry.metrics import METERED_TASK_TYPES, MetricsRegistry
+from typing import Any
 
 _OPERATIONS = METERED_TASK_TYPES | {'asample', 'session_heartbeat', 'retrieve_future'}
 
@@ -39,9 +39,8 @@ def create_metrics_middleware(deployment: str) -> Callable:
                 m = MetricsRegistry.get()
                 request_tags = {**tags, 'status': str(status)}
                 if status == 429:
-                    request_tags['response_origin'] = (
-                        'forwarded' if getattr(request.state, 'forwarded_429', False) else 'local'
-                    )
+                    request_tags['response_origin'] = ('forwarded'
+                                                       if getattr(request.state, 'forwarded_429', False) else 'local')
                 m.requests_total.add(1, attributes=request_tags)
                 m.request_duration_seconds.record(elapsed, attributes=tags)
 

@@ -23,6 +23,7 @@ def __getattr__(name: str):
         return FileLock
     raise AttributeError(f'module {__name__!r} has no attribute {name!r}')
 
+
 # One writable runtime directory for all workers' locks (not created at import);
 # TWINKLE_HOME overrides the default per-user temporary directory.
 _LOCK_DIR = os.path.abspath(
@@ -199,6 +200,7 @@ def _get_store():
     rank, _ = _coord_ranks()
     try:
         from torch.distributed import TCPStore
+
         # world_size=None: nobody blocks waiting for peers; a client retries until rank 0's
         # server is up, bounded by _COORD_CONNECT_TIMEOUT, then degrades to the file lock.
         _store = TCPStore(

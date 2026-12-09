@@ -1,13 +1,14 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 
 from __future__ import annotations
+
 import logging
 import uuid
 from copy import copy
+from twinkle_server.config.telemetry import TelemetryConfig
 from typing import Any
 
 from twinkle.utils import get_logger
-from twinkle_server.config.telemetry import TelemetryConfig
 from .correlation import telemetry_node
 
 logger = get_logger()
@@ -77,7 +78,9 @@ except Exception:  # pragma: no cover - defensive fallback
     _OTLP_AVAILABLE = False
 
 if _OTEL_AVAILABLE:
+
     class _TelemetryLoggingHandler(LoggingHandler):
+
         def emit(self, record: logging.LogRecord) -> None:
             if exc_type := record.exc_info and record.exc_info[0]:
                 # Preserve local traceback formatting. Export only structured exception types.
@@ -92,14 +95,10 @@ if _OTEL_AVAILABLE:
 
 # All buckets and observations use seconds.
 _LATENCY_BUCKETS = {
-    'twinkle.http.request.duration_seconds': (
-        .001, .005, .01, .025, .05, .1, .25, .5, 1, 2, 5, 10, 30, 60, 120),
-    'twinkle.task.wait_seconds': (
-        .001, .005, .01, .025, .05, .1, .25, .5, 1, 2, 5, 10, 30, 60, 120, 300),
-    'twinkle.task.execution_seconds': (
-        .005, .01, .025, .05, .1, .25, .5, 1, 2, 5, 10, 30, 60, 120, 300, 600, 1800),
+    'twinkle.http.request.duration_seconds': (.001, .005, .01, .025, .05, .1, .25, .5, 1, 2, 5, 10, 30, 60, 120),
+    'twinkle.task.wait_seconds': (.001, .005, .01, .025, .05, .1, .25, .5, 1, 2, 5, 10, 30, 60, 120, 300),
+    'twinkle.task.execution_seconds': (.005, .01, .025, .05, .1, .25, .5, 1, 2, 5, 10, 30, 60, 120, 300, 600, 1800),
 }
-
 
 # ---------------------------------------------------------------------------
 # Module-level state for shutdown.
@@ -147,7 +146,7 @@ def init_telemetry(config: TelemetryConfig) -> bool:
         return False
 
     if _shutdown:
-        logger.warning("Telemetry has shut down in this process; start a new process to enable it again")
+        logger.warning('Telemetry has shut down in this process; start a new process to enable it again')
         return False
 
     if _logging_handler is not None:
@@ -192,8 +191,10 @@ def init_telemetry(config: TelemetryConfig) -> bool:
     meter_provider = MeterProvider(
         resource=resource,
         metric_readers=[metric_reader],
-        views=[View(instrument_name=name, aggregation=ExplicitBucketHistogramAggregation(bounds))
-               for name, bounds in _LATENCY_BUCKETS.items()],
+        views=[
+            View(instrument_name=name, aggregation=ExplicitBucketHistogramAggregation(bounds))
+            for name, bounds in _LATENCY_BUCKETS.items()
+        ],
     )
     meter_provider.get_meter('twinkle-server').create_observable_gauge(
         'twinkle.telemetry.heartbeat',

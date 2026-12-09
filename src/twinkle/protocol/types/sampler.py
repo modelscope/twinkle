@@ -32,10 +32,10 @@ class SampleRequest(StrictRequest):
     require_deployed_adapter: bool | None = Field(
         None, description='Require adapter_name to be deployed on this sampler')
     token_only: bool = Field(
-        False, description='Return sampled tokens/logprobs only; encoded inputs are engine ids, media alongside'
-    )
+        False, description='Return sampled tokens/logprobs only; encoded inputs are engine ids, media alongside')
     return_routed_experts: bool = Field(
-        False, description='Return the per-token MoE routing the engine captured (router replay R3); '
+        False,
+        description='Return the per-token MoE routing the engine captured (router replay R3); '
         'the engine only captures it when launched with enable_return_routed_experts')
 
     @model_validator(mode='after')
@@ -77,7 +77,8 @@ class SampledSequenceModel(ResponseModel):
     text: str | None = Field(None, description='Assistant content parsed by the serving template')
     new_input_feature: dict[str, Any] | None = Field(
         None, description='Complete trajectory after sampling; request media and user_data may be omitted on the wire')
-    routed_experts: RoutedExpertsPayload | None = Field(None, description='Expert routing exported by token-only sampling')
+    routed_experts: RoutedExpertsPayload | None = Field(
+        None, description='Expert routing exported by token-only sampling')
     sampling_masks: SamplingMaskModel | None = Field(None, description='Support sets for sampled tokens')
 
 
@@ -100,8 +101,7 @@ class EncodeRequest(StrictRequest):
     """Request body for the ``/encode`` pooling endpoint (SampleRequest's pooling counterpart)."""
 
     inputs: WireInputBatch = Field(..., description='Trajectory or InputFeature entries to run the pooling forward on')
-    pooling_params: dict[str, JsonValue] | None = Field(
-        None, description='Pooling parameters (task, dimensions, etc.)')
+    pooling_params: dict[str, JsonValue] | None = Field(None, description='Pooling parameters (task, dimensions, etc.)')
     adapter_name: str = Field('', description='Adapter name for LoRA inference')
     require_deployed_adapter: bool | None = Field(
         None, description='Require adapter_name to be deployed on this sampler')
@@ -112,7 +112,6 @@ class SamplerSetTemplateRequest(StrictRequest):
     template_cls: str = Field(..., description="Template class name (e.g. 'Template')")
     adapter_name: str = Field('', description='Adapter name to associate the template with')
     init_kwargs: dict[str, JsonValue] = passthrough()
-
 
     @field_validator('template_cls')
     @classmethod

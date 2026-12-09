@@ -1,13 +1,14 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Host-contract protocols: queued deployments satisfy ``QueuedDeployment``, only ``ModelManagement`` is data-parallel, and ``DataPlaneManagement`` satisfies neither."""
+"""Host-contract protocols: queued deployments satisfy ``QueuedDeployment``, only ``ModelManagement`` is data-parallel,
+and ``DataPlaneManagement`` satisfies neither.
+"""
 from __future__ import annotations
 
 from fastapi import Request
-from typing import Any, Literal, Protocol, runtime_checkable
-
 from twinkle_server.config.task_queue import TaskQueueConfig
 from twinkle_server.lifecycle.envelope import TaskEnvelope
 from twinkle_server.state import ServerState
+from typing import Any, Literal, Protocol, runtime_checkable
 
 CheckpointKind = Literal['save', 'restore']
 
@@ -35,8 +36,13 @@ class QueuedDeployment(Protocol):
     async def submit_and_peek(self, *args: Any, **kwargs: Any) -> TaskEnvelope:
         ...
 
-    async def call_backend(self, fn: Any, /, *args: Any, admit: bool = True,
-                           wait_on_cancel: bool = False, **kwargs: Any) -> Any:
+    async def call_backend(self,
+                           fn: Any,
+                           /,
+                           *args: Any,
+                           admit: bool = True,
+                           wait_on_cancel: bool = False,
+                           **kwargs: Any) -> Any:
         ...
 
 

@@ -44,8 +44,8 @@ class TransformersEngine(BaseSamplerEngine):
         *,
         dtype: Any = None,
         device_map: Any = None,
-        max_model_len: Optional[int] = None,
-        attn_implementation: Optional[str] = None,
+        max_model_len: int | None = None,
+        attn_implementation: str | None = None,
         trust_remote_code: bool = False,
         model_cls: Any = None,
         model_loader: Any = None,
@@ -80,11 +80,11 @@ class TransformersEngine(BaseSamplerEngine):
         # Serializes generate() calls: a single nn.Module cannot run two generate loops at once, and
         # the lock is what turns concurrent callers into a queue instead of a corrupted forward.
         self._generate_lock = asyncio.Lock()
-        self._adapters: Dict[str, str] = {}
+        self._adapters: dict[str, str] = {}
         # Serializes adapter loading across caller threads: concurrent PeftModel.from_pretrained on the
         # SAME nn.Module corrupts it. threading.Lock because load_lora runs on sync dispatch threads.
         self._lora_lock = threading.Lock()
-        self._active_adapter: Optional[str] = None
+        self._active_adapter: str | None = None
 
         if model_loader is not None and model_cls is not None:
             raise ValueError('Pass model_loader or model_cls, not both.')
@@ -123,8 +123,9 @@ class TransformersEngine(BaseSamplerEngine):
             self.tokenizer.pad_token_id = self.tokenizer.eos_token_id
 
         if model is None:
-            model_cls_resolved = loader.resolve_model_cls(config) if loader is not None else _resolve_model_cls(model_cls)
-            load_kwargs: Dict[str, Any] = {
+            model_cls_resolved = loader.resolve_model_cls(config) if loader is not None else _resolve_model_cls(
+                model_cls)
+            load_kwargs: dict[str, Any] = {
                 'dtype': dtype if dtype is not None else 'auto',
                 'trust_remote_code': trust_remote_code,
                 **model_kwargs,
@@ -171,17 +172,17 @@ class TransformersEngine(BaseSamplerEngine):
 
     async def sample(
         self,
-        prompt_token_ids: List[int],
-        sampling_params: Optional[SamplingParams] = None,
+        prompt_token_ids: list[int],
+        sampling_params: SamplingParams | None = None,
         *,
         num_samples: int = 1,
         logprobs: bool = True,
         include_prompt_logprobs: bool = False,
         topk_prompt_logprobs: int = 0,
-        adapter_uri: Optional[str] = None,
-        request_id: Optional[str] = None,
-        images: Optional[List[Any]] = None,
-        videos: Optional[List[Any]] = None,
+        adapter_uri: str | None = None,
+        request_id: str | None = None,
+        images: list[Any] | None = None,
+        videos: list[Any] | None = None,
         **kwargs,
     ) -> SampleResponse:
         """Single-prompt sampling. Prefer :meth:`batch_sample` -- see the class docstring on why."""
@@ -199,18 +200,18 @@ class TransformersEngine(BaseSamplerEngine):
 
     def generate_batch(
         self,
-        prompt_token_ids: Sequence[List[int]],
-        sampling_params: Optional[SamplingParams] = None,
+        prompt_token_ids: Sequence[list[int]],
+        sampling_params: SamplingParams | None = None,
         *,
         num_samples: int = 1,
         logprobs: bool = True,
         include_prompt_logprobs: bool = False,
         topk_prompt_logprobs: int = 0,
-        adapter_uri: Optional[str] = None,
-        extra_model_inputs: Optional[Dict[str, Any]] = None,
+        adapter_uri: str | None = None,
+        extra_model_inputs: dict[str, Any] | None = None,
         use_base_model: bool = False,
         **kwargs,
-    ) -> List[SampleResponse]:
+    ) -> list[SampleResponse]:
         """Generate for several prompts in one padded forward, synchronously; the blocking core behind
         :meth:`batch_sample`, also driven inline by training workers.
 
@@ -237,18 +238,18 @@ class TransformersEngine(BaseSamplerEngine):
 
     async def batch_sample(
         self,
-        prompt_token_ids: Sequence[List[int]],
-        sampling_params: Optional[SamplingParams] = None,
+        prompt_token_ids: Sequence[list[int]],
+        sampling_params: SamplingParams | None = None,
         *,
         num_samples: int = 1,
         logprobs: bool = True,
         include_prompt_logprobs: bool = False,
         topk_prompt_logprobs: int = 0,
-        adapter_uri: Optional[str] = None,
-        extra_model_inputs: Optional[Dict[str, Any]] = None,
+        adapter_uri: str | None = None,
+        extra_model_inputs: dict[str, Any] | None = None,
         use_base_model: bool = False,
         **kwargs,
-    ) -> List[SampleResponse]:
+    ) -> list[SampleResponse]:
         """Async :meth:`generate_batch`: serialized behind a lock (one nn.Module cannot run two generate
         loops at once) and run off the caller's event loop to keep it responsive."""
         async with self._generate_lock:
@@ -268,10 +269,10 @@ class TransformersEngine(BaseSamplerEngine):
 
     async def generate_stream(
         self,
-        prompt: List[int],
-        sampling_params: Optional[SamplingParams] = None,
-        lora_request: Optional[str] = None,
-        extra_model_inputs: Optional[Dict[str, Any]] = None,
+        prompt: list[int],
+        sampling_params: SamplingParams | None = None,
+        lora_request: str | None = None,
+        extra_model_inputs: dict[str, Any] | None = None,
         use_base_model: bool = False,
         **kwargs,
     ):
@@ -306,8 +307,11 @@ class TransformersEngine(BaseSamplerEngine):
                     # manual_seed reseeds EVERY visible device, so the snapshot/restore must
                     # cover all of them (the per-device helper is checkpoint-only semantics).
                     device_rng_states = Platform.get_device_rng_state_all()
-                streamer = TextIteratorStreamer(self.tokenizer, skip_prompt=True, skip_special_tokens=True,
-                                                clean_up_tokenization_spaces=False if params.stop else None)
+                streamer = TextIteratorStreamer(
+                    self.tokenizer,
+                    skip_prompt=True,
+                    skip_special_tokens=True,
+                    clean_up_tokenization_spaces=False if params.stop else None)
                 gen_kwargs = self._build_gen_kwargs(params, num_samples=1, logprobs=False)
                 gen_kwargs['streamer'] = streamer
                 # Cooperative stop for an early-closed stream: the criteria ends generate at the next
@@ -315,13 +319,13 @@ class TransformersEngine(BaseSamplerEngine):
                 aborted = threading.Event()
                 # A generate() failure in the thread is parked here and re-raised to the consumer once
                 # the stream has drained, instead of ending the stream as if generation had completed.
-                failure: List[BaseException] = []
+                failure: list[BaseException] = []
                 criteria = gen_kwargs.get('stopping_criteria')
                 if criteria is None:
                     criteria = gen_kwargs['stopping_criteria'] = StoppingCriteriaList()
                 criteria.append(_AbortOnEvent(aborted))
                 inputs = self._to_model_inputs([prompt], extra_model_inputs)
-                produced: List[int] = []
+                produced: list[int] = []
                 eos_ids = gen_kwargs.get('eos_token_id')
                 eos_ids = set(eos_ids if isinstance(eos_ids, (list, tuple)) else [eos_ids]) - {None}
 
@@ -373,19 +377,13 @@ class TransformersEngine(BaseSamplerEngine):
                 max_new = gen_kwargs.get('max_new_tokens')
                 yield (
                     '',
-                    'stop' if matched else (
-                        'length'
-                        if max_new and len(produced) >= max_new and (not produced or produced[-1] not in eos_ids)
-                        else 'stop'
-                    ),
+                    'stop' if matched else ('length' if max_new and len(produced) >= max_new and
+                                            (not produced or produced[-1] not in eos_ids) else 'stop'),
                 )
 
     # ------------------------------------------------------------------ weights / memory
 
-    async def update_weights(self,
-                             weights: Dict[str, torch.Tensor],
-                             adapter_name: Optional[str] = None,
-                             **kwargs) -> None:
+    async def update_weights(self, weights: dict[str, torch.Tensor], adapter_name: str | None = None, **kwargs) -> None:
         """In-place weight refresh for colocated training. Loads non-strictly: callers stream shards."""
         if adapter_name is not None:
             raise NotImplementedError('TransformersEngine cannot hot-swap adapter weights; pass adapter_uri '
@@ -419,7 +417,7 @@ class TransformersEngine(BaseSamplerEngine):
                 raise ValueError('Checkpoint contained no tensors')
             return loaded
 
-    async def get_state_keys(self) -> List[str]:
+    async def get_state_keys(self) -> list[str]:
         return list(self.model.state_dict().keys())
 
     async def sleep(self, **kwargs) -> None:
@@ -439,7 +437,7 @@ class TransformersEngine(BaseSamplerEngine):
 
     # ------------------------------------------------------------------ LoRA
 
-    def load_lora(self, adapter_path: str, adapter_name: Optional[str] = None) -> str:
+    def load_lora(self, adapter_path: str, adapter_name: str | None = None) -> str:
         """Load a peft adapter and return the name to pass as ``adapter_uri``; cached by path.
 
         peft activates one adapter at a time, so callers must group requests by adapter.
@@ -448,7 +446,7 @@ class TransformersEngine(BaseSamplerEngine):
             if adapter_path in self._adapters:
                 return self._adapters[adapter_path]
             requires('peft')
-            from peft import PeftModel, PeftConfig
+            from peft import PeftConfig, PeftModel
 
             name = adapter_name or f'adapter_{len(self._adapters)}'
             # Normalize lora_dropout to 0 for this frozen inference load: peft's ParamWrapper rejects
@@ -469,7 +467,7 @@ class TransformersEngine(BaseSamplerEngine):
             logger.info(f'TransformersEngine loaded LoRA {adapter_path} as {name!r}')
             return name
 
-    def _activate_adapter(self, adapter_uri: Optional[str]) -> None:
+    def _activate_adapter(self, adapter_uri: str | None) -> None:
         """Switch the active peft adapter, or disable adapters entirely when None."""
         from peft import PeftModel
 
@@ -496,7 +494,7 @@ class TransformersEngine(BaseSamplerEngine):
 
     # ------------------------------------------------------------------ internals
 
-    def _check_lengths(self, prompts: Sequence[List[int]], params: SamplingParams) -> None:
+    def _check_lengths(self, prompts: Sequence[list[int]], params: SamplingParams) -> None:
         if self.max_model_len is None:
             return
         budget = self.max_model_len - (params.max_tokens or 0)
@@ -507,7 +505,7 @@ class TransformersEngine(BaseSamplerEngine):
                              'max_tokens, or raise max_model_len -- this engine will not truncate, because a '
                              'truncated prompt yields a fluent but meaningless completion.')
 
-    def _build_gen_kwargs(self, params: SamplingParams, *, num_samples: int, logprobs: bool) -> Dict[str, Any]:
+    def _build_gen_kwargs(self, params: SamplingParams, *, num_samples: int, logprobs: bool) -> dict[str, Any]:
         gen_kwargs = params.to_transformers(self.tokenizer)
         gen_kwargs['num_return_sequences'] = num_samples
         if logprobs:
@@ -520,7 +518,7 @@ class TransformersEngine(BaseSamplerEngine):
             gen_kwargs['generation_config'] = generation_config
         return gen_kwargs
 
-    def _to_model_inputs(self, prompts: Sequence[List[int]], extra: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    def _to_model_inputs(self, prompts: Sequence[list[int]], extra: dict[str, Any] | None = None) -> dict[str, Any]:
         """Left-pad the prompts into one batch on the model's device."""
         device = next(self.model.parameters()).device
         width = max(len(p) for p in prompts)
@@ -537,15 +535,15 @@ class TransformersEngine(BaseSamplerEngine):
 
     def _generate_batch(
         self,
-        prompts: List[List[int]],
+        prompts: list[list[int]],
         params: SamplingParams,
         num_samples: int,
         want_logprobs: bool,
         include_prompt_logprobs: bool,
         topk_prompt_logprobs: int,
-        extra_model_inputs: Dict[str, Any],
-        passthrough: Dict[str, Any],
-    ) -> List[SampleResponse]:
+        extra_model_inputs: dict[str, Any],
+        passthrough: dict[str, Any],
+    ) -> list[SampleResponse]:
         inputs = self._to_model_inputs(prompts, extra_model_inputs)
         # A seeded request reseeds the process-global torch RNG; snapshot and restore around the
         # seeded section so later consumers (dropout, data order) are not clobbered.
@@ -578,7 +576,7 @@ class TransformersEngine(BaseSamplerEngine):
         eos_ids = gen_kwargs.get('eos_token_id')
         eos_ids = set(eos_ids if isinstance(eos_ids, (list, tuple)) else [eos_ids]) - {None}
         max_new = gen_kwargs.get('max_new_tokens')
-        responses: List[SampleResponse] = []
+        responses: list[SampleResponse] = []
         for index, prompt in enumerate(prompts):
             seqs = []
             for offset in range(num_samples):
@@ -587,12 +585,8 @@ class TransformersEngine(BaseSamplerEngine):
                 decoded = self.tokenizer.decode(
                     tokens, skip_special_tokens=True, clean_up_tokenization_spaces=False if params.stop else None)
                 decoded, matched = self._trim_stop_text(decoded, params)
-                stop_reason = (
-                    'length'
-                    if max_new and len(tokens) >= max_new and not matched
-                    and (not tokens or tokens[-1] not in eos_ids)
-                    else 'stop'
-                )
+                stop_reason = ('length' if max_new and len(tokens) >= max_new and not matched and
+                               (not tokens or tokens[-1] not in eos_ids) else 'stop')
                 if matched and not params.include_stop_str_in_output:
                     tokens = self._trim_stop_tokens(tokens, decoded)
                 seqs.append(
@@ -608,12 +602,11 @@ class TransformersEngine(BaseSamplerEngine):
                     prompt_token_ids=list(prompt),
                     prompt_logprobs=None if prompt_logprobs is None else prompt_logprobs[index],
                     topk_prompt_logprobs=None if topk_logprobs is None else topk_logprobs[index],
-                )
-            )
+                ))
         return responses
 
     @staticmethod
-    def _trim_stop_text(text: str, params: SamplingParams) -> Tuple[str, bool]:
+    def _trim_stop_text(text: str, params: SamplingParams) -> tuple[str, bool]:
         """Trim text, not sampled tokens: a stop can start or end inside a token."""
         stops = [params.stop] if isinstance(params.stop, str) else list(params.stop or ())
         if not stops or isinstance(stops[0], int):
@@ -625,9 +618,10 @@ class TransformersEngine(BaseSamplerEngine):
         end = start + len(stop) if params.include_stop_str_in_output else start
         return text[:end], True
 
-    def _trim_stop_tokens(self, tokens: List[int], text: str) -> List[int]:
+    def _trim_stop_tokens(self, tokens: list[int], text: str) -> list[int]:
         """The token prefix that stays inside a trimmed stop ``text``; sampled tokens never carry an
         excluded stop string. The decoded prefix grows monotonically, hence the binary search."""
+
         def decoded(count: int) -> str:
             return self.tokenizer.decode(tokens[:count], skip_special_tokens=True, clean_up_tokenization_spaces=False)
 
@@ -640,7 +634,7 @@ class TransformersEngine(BaseSamplerEngine):
                 high = mid - 1
         return tokens[:low]
 
-    def _prompt_logprobs(self, inputs: Dict[str, Any], topk: int):
+    def _prompt_logprobs(self, inputs: dict[str, Any], topk: int):
         """Score the prompt itself -- ``generate()`` never does, so this is a second forward pass.
 
         Each row is scored on its OWN real tokens, unpadded and unbatched: batched bf16 kernels pick
@@ -665,12 +659,13 @@ class TransformersEngine(BaseSamplerEngine):
             out.append([None] + picked.tolist())
             if topk:
                 values, indices = logprobs.topk(topk, dim=-1)
-                alternatives.append(
-                    [None] + [list(zip(ids, scores, strict=False))
-                              for ids, scores in zip(indices.tolist(), values.tolist(), strict=False)])
+                alternatives.append([None] + [
+                    list(zip(ids, scores, strict=False))
+                    for ids, scores in zip(indices.tolist(), values.tolist(), strict=False)
+                ])
         return out, alternatives
 
-    def _score_row_inputs(self, inputs: Dict[str, Any], row: int, keep: torch.Tensor) -> Dict[str, Any]:
+    def _score_row_inputs(self, inputs: dict[str, Any], row: int, keep: torch.Tensor) -> dict[str, Any]:
         """One row's real (unpadded) model inputs, sliced out of the collated batch.
 
         Per-token companions keep their row and lose padding; vision payloads are split by walking the
@@ -698,8 +693,10 @@ class TransformersEngine(BaseSamplerEngine):
                 raise ValueError(f'{grid_key} present but {payload_key}/{token_attr} missing; '
                                  'cannot score this batch per row')
             patches = [int(g.prod()) for g in grids]
-            holders = [int((ids[inputs['attention_mask'][r].bool()] == token_id).sum())
-                       for r, ids in enumerate(inputs['input_ids'])]
+            holders = [
+                int((ids[inputs['attention_mask'][r].bool()] == token_id).sum())
+                for r, ids in enumerate(inputs['input_ids'])
+            ]
             total_holders = sum(holders)
             if total_holders == 0:
                 raise ValueError(f'{grid_key} present but no {token_attr} placeholders in any prompt')
@@ -749,8 +746,10 @@ class TransformersEngine(BaseSamplerEngine):
             if token_id is None:
                 raise ValueError('input_features present but audio_token_id missing; '
                                  'cannot score this batch per row')
-            holders = [int((ids[inputs['attention_mask'][r].bool()] == token_id).sum())
-                       for r, ids in enumerate(inputs['input_ids'])]
+            holders = [
+                int((ids[inputs['attention_mask'][r].bool()] == token_id).sum())
+                for r, ids in enumerate(inputs['input_ids'])
+            ]
             total_holders = sum(holders)
             n_audios = audio.shape[0]
             if total_holders == 0:
@@ -784,8 +783,7 @@ class TransformersEngine(BaseSamplerEngine):
         for key, value in inputs.items():
             if key in ('input_ids', 'attention_mask') or key in handled or not isinstance(value, torch.Tensor):
                 continue
-            if (key == 'position_ids' and value.dim() == 3 and value.shape[1] == batch
-                    and value.shape[-1] == width):
+            if (key == 'position_ids' and value.dim() == 3 and value.shape[1] == batch and value.shape[-1] == width):
                 # M-RoPE layout [sections, batch, seq] (the template collator stacks on dim 1)
                 row_inputs[key] = value[:, row, :][:, keep].unsqueeze(1)
             elif value.dim() >= 2 and value.shape[0] == batch and value.shape[-1] == width:
@@ -811,7 +809,7 @@ class TransformersEngine(BaseSamplerEngine):
         return None
 
 
-def _step_logprobs(output: Any, params: SamplingParams) -> List[List[List[Tuple[int, float]]]]:
+def _step_logprobs(output: Any, params: SamplingParams) -> list[list[list[tuple[int, float]]]]:
     """``generate()`` scores -> per-row, per-step ``[(token_id, logprob), ...]``.
 
     ``params.logprobs`` follows vLLM's meaning: 0/None = sampled token only, k > 0 adds the k most
@@ -820,7 +818,7 @@ def _step_logprobs(output: Any, params: SamplingParams) -> List[List[List[Tuple[
     topk = params.logprobs or 0
     rows = output.sequences.shape[0]
     prompt_width = output.sequences.shape[-1] - len(output.scores)
-    result: List[List[List[Tuple[int, float]]]] = [[] for _ in range(rows)]
+    result: list[list[list[tuple[int, float]]]] = [[] for _ in range(rows)]
     for step, scores in enumerate(output.scores):
         logprobs = torch.log_softmax(scores.float(), dim=-1)
         chosen = output.sequences[:, prompt_width + step]
@@ -834,10 +832,10 @@ def _step_logprobs(output: Any, params: SamplingParams) -> List[List[List[Tuple[
     return result
 
 
-def _strip_padding(tokens: torch.Tensor, eos_ids: set[int]) -> List[int]:
+def _strip_padding(tokens: torch.Tensor, eos_ids: set[int]) -> list[int]:
     """Keep the sampled EOS; discard only the padding produced after termination."""
     ids = tokens.tolist()
     for index, token in enumerate(ids):
         if token in eos_ids:
-            return ids[: index + 1]
+            return ids[:index + 1]
     return ids

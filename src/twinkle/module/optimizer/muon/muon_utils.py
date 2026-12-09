@@ -1,8 +1,7 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
+import torch.nn as nn
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Tuple
-
-import torch.nn as nn
 
 from twinkle.utils import get_logger
 
@@ -69,8 +68,8 @@ class MuonConfig:
 
 
 def create_muon_param_groups(param_groups: List[Dict[str, Any]],
-                              config: MuonConfig,
-                              model: Optional[nn.Module] = None) -> List[Dict[str, Any]]:
+                             config: MuonConfig,
+                             model: Optional[nn.Module] = None) -> List[Dict[str, Any]]:
     """Split the given param groups by how :class:`MuonClip` should treat each parameter.
 
     Each incoming group can yield up to three: Q/K weights (`apply_muon=True, is_qk=True`), other
@@ -109,8 +108,7 @@ def create_muon_param_groups(param_groups: List[Dict[str, Any]],
             param = group['params'][index]
             # The same test the step applies (``p.ndim == 2`` in MuonClip.step): a conv kernel is not
             # a matrix, so it is an AdamW parameter here and not a muon count that never gets Muon.
-            if (param.ndim != 2 or id(param) in embedding_param_ids
-                    or any(key in name for key in config.exclude_keys)):
+            if (param.ndim != 2 or id(param) in embedding_param_ids or any(key in name for key in config.exclude_keys)):
                 kind = 'rest'
                 if id(param) in embedding_param_ids and len(embedding_examples) < 3:
                     embedding_examples.append(name)

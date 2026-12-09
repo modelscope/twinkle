@@ -332,7 +332,8 @@ class AgentEnv(Env):
             elif self._include_default_tools and tool_name == 'run_command':
                 observation = state.run_command(arguments)
             elif self._include_default_tools and tool_name == 'write_file':
-                state.sandbox.files.write(state.resolve(arguments['path']), _as_file_content(arguments.get('content', '')))
+                state.sandbox.files.write(
+                    state.resolve(arguments['path']), _as_file_content(arguments.get('content', '')))
                 observation = f"File written: {arguments['path']}"
             elif self._include_default_tools and tool_name == 'read_file':
                 observation = truncate_observation(str(state.sandbox.files.read(state.resolve(arguments['path']))))
@@ -347,8 +348,12 @@ class AgentEnv(Env):
             logger.warning(f'AgentEnv step error (sandbox={state.sandbox_id}): {e}')
             return StepResult(observation=f'Error: {e}', info={'error': str(e)})
 
-    def _run_script(self, state: AgentSandbox, source: str, interpreter: str = 'python',
-                    timeout: Optional[float] = None, cap_memory: bool = True) -> Tuple[int, str]:
+    def _run_script(self,
+                    state: AgentSandbox,
+                    source: str,
+                    interpreter: str = 'python',
+                    timeout: Optional[float] = None,
+                    cap_memory: bool = True) -> Tuple[int, str]:
         """Run a whole script in the workspace; returns ``(exit_code, output)``.
 
         Python scripts are uploaded and run by path (real traceback line numbers, no shell
@@ -405,8 +410,8 @@ class AgentEnv(Env):
         state = AgentSandbox(sandbox, self._workspace_dir, self._command_timeout)
         # Before the setup commands: they are written against the workspace, and
         # commands.run(cwd=...) fails outright on a missing directory.
-        exit_code, output = state.execute(
-            f'mkdir -p {shlex.quote(self._workspace_dir)} {shlex.quote(_SCRIPT_DIR)}', '/', self._command_timeout)
+        exit_code, output = state.execute(f'mkdir -p {shlex.quote(self._workspace_dir)} {shlex.quote(_SCRIPT_DIR)}',
+                                          '/', self._command_timeout)
         if exit_code != 0:
             self._kill(state)
             raise RuntimeError(f'could not initialize sandbox {state.sandbox_id}: {output}')

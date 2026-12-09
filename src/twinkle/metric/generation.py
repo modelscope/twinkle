@@ -25,13 +25,14 @@ class TextMetric(Metric):
         self.predictions = []
         self.references = []
 
-    def accumulate(self,
-                   inputs=None,  # ignore
-                   outputs=None,  # ignore
-                   *,
-                   predictions: Optional[Sequence[str]] = None,
-                   references: Optional[Sequence[str]] = None,
-                   **kwargs):
+    def accumulate(
+            self,
+            inputs=None,  # ignore
+            outputs=None,  # ignore
+            *,
+            predictions: Optional[Sequence[str]] = None,
+            references: Optional[Sequence[str]] = None,
+            **kwargs):
         if predictions is None or references is None:
             return
         assert len(predictions) == len(references), (
@@ -90,6 +91,5 @@ class RougeBleu(TextMetric):
                 continue
             for key, value in rouge.get_scores(' '.join(hypothesis), ' '.join(target))[0].items():
                 scores[key].append(value['f'])
-            scores['bleu-4'].append(
-                sentence_bleu([target], hypothesis, smoothing_function=SmoothingFunction().method3))
+            scores['bleu-4'].append(sentence_bleu([target], hypothesis, smoothing_function=SmoothingFunction().method3))
         return {key: round(self._mean(values) * 100, 6) for key, values in scores.items()}

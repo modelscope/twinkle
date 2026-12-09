@@ -31,20 +31,18 @@ def construct_template(template_cls, *, _default_model_id=None, **kwargs):
         elif template_spec is not None:
             module, separator, name = template_cls.rpartition('.')
             if not separator:
-                raise ValueError(
-                    f'Template {template_cls!r} is not registered in this worker: worker processes only '
-                    'know templates their setup hook registered. If it comes from an external package '
-                    '(e.g. swift.dev), set the model application env_vars '
-                    'TWINKLE_WORKER_SETUP_HOOK=<module>:<register-fn> and make that package importable '
-                    'on workers (PYTHONPATH is inherited through raylet).')
+                raise ValueError(f'Template {template_cls!r} is not registered in this worker: worker processes only '
+                                 'know templates their setup hook registered. If it comes from an external package '
+                                 '(e.g. swift.dev), set the model application env_vars '
+                                 'TWINKLE_WORKER_SETUP_HOOK=<module>:<register-fn> and make that package importable '
+                                 'on workers (PYTHONPATH is inherited through raylet).')
             template_cls = getattr(importlib.import_module(module), name)
         elif template_cls.isidentifier():
-            raise ValueError(
-                f'Template {template_cls!r} is not registered in this worker: worker processes only know '
-                'templates their setup hook registered. If it comes from an external package (e.g. '
-                'swift.dev), set the model application env_vars '
-                'TWINKLE_WORKER_SETUP_HOOK=<module>:<register-fn> and make that package importable on '
-                'workers (PYTHONPATH is inherited through raylet).')
+            raise ValueError(f'Template {template_cls!r} is not registered in this worker: worker processes only know '
+                             'templates their setup hook registered. If it comes from an external package (e.g. '
+                             'swift.dev), set the model application env_vars '
+                             'TWINKLE_WORKER_SETUP_HOOK=<module>:<register-fn> and make that package importable on '
+                             'workers (PYTHONPATH is inherited through raylet).')
         else:
             template_cls = Plugin.load_plugin(template_cls, Template)
     if not isinstance(template_cls, type) or not issubclass(template_cls, Template):
@@ -101,6 +99,7 @@ def _load_image(img: Any) -> Optional[Any]:
     """Load images to PIL format."""
     import io
     from PIL import Image
+
     from twinkle.utils.safe_media import checked_media_path, safe_http_get
 
     if img is None:
@@ -263,6 +262,7 @@ def _compile_assistant_template(chat_template):
     environment = original.environment
 
     class TrackAssistant(NodeTransformer):
+
         def __init__(self):
             self.targets = []
 
@@ -301,15 +301,15 @@ def jinja_assistant_ranges(tokenizer, messages, selected, expected_text, **kwarg
     template = tokenizer.get_chat_template(kwargs.pop('chat_template', None), tools=kwargs.get('tools'))
     original, compiled = _compile_assistant_template(template)
     for key in (
-        'tokenize',
-        'return_dict',
-        'return_tensors',
-        'return_assistant_tokens_mask',
-        'padding',
-        'truncation',
-        'max_length',
-        'continue_final_message',
-        'tokenizer_kwargs',
+            'tokenize',
+            'return_dict',
+            'return_tensors',
+            'return_assistant_tokens_mask',
+            'padding',
+            'truncation',
+            'max_length',
+            'continue_final_message',
+            'tokenizer_kwargs',
     ):
         kwargs.pop(key, None)
     message_indices = {id(messages[index]): index for index in selected}
@@ -343,19 +343,17 @@ def jinja_assistant_ranges(tokenizer, messages, selected, expected_text, **kwarg
         'add_generation_prompt': False,
         **kwargs,
     }
-    rendered = compiled.render(
-        **{
-            **render_kwargs,
-            'messages': messages,
-            '_assistant_is_selected': is_selected,
-            '_assistant_boundary': boundary,
-        }
-    )
+    rendered = compiled.render(**{
+        **render_kwargs,
+        'messages': messages,
+        '_assistant_is_selected': is_selected,
+        '_assistant_boundary': boundary,
+    })
     parts, stack, spans = [], [], []
     productive = set()
     cursor, length = 0, 0
     for match in re.finditer(re.escape(prefix) + r'([SE])(\d+)>>', rendered):
-        part = rendered[cursor : match.start()]
+        part = rendered[cursor:match.start()]
         parts.append(part)
         length += len(part)
         kind, index = match.group(1), int(match.group(2))
@@ -370,13 +368,8 @@ def jinja_assistant_ranges(tokenizer, messages, selected, expected_text, **kwarg
                 productive.add(owners[index])
         cursor = match.end()
     parts.append(rendered[cursor:])
-    if (
-        stack
-        or len(spans) != block_count
-        or seen != selected_ids
-        or productive != selected_ids
-        or ''.join(parts) != expected_text
-    ):
+    if (stack or len(spans) != block_count or seen != selected_ids or productive != selected_ids
+            or ''.join(parts) != expected_text):
         raise ValueError('Jinja template cannot preserve assistant ownership without changing its rendering')
     openers = {}
     result = []
@@ -384,12 +377,12 @@ def jinja_assistant_ranges(tokenizer, messages, selected, expected_text, **kwarg
         if start == end:
             continue
         if owner not in openers:
-            options = {**render_kwargs, 'messages': messages[: message_indices[owner]], 'add_generation_prompt': False}
+            options = {**render_kwargs, 'messages': messages[:message_indices[owner]], 'add_generation_prompt': False}
             before = original.render(**options)
             after = original.render(**{**options, 'add_generation_prompt': True})
             if not after.startswith(before):
                 raise ValueError('Jinja generation opener cannot be isolated without changing its prefix rendering')
-            openers[owner] = after[len(before) :], before, options
+            openers[owner] = after[len(before):], before, options
         opener, before, options = openers[owner]
         content = expected_text[start:end]
         if content.startswith(opener):
@@ -398,8 +391,8 @@ def jinja_assistant_ranges(tokenizer, messages, selected, expected_text, **kwarg
             chat_options = {**options, 'enable_thinking': False, 'thinking': False}
             chat_before = original.render(**chat_options)
             chat_after = original.render(**{**chat_options, 'add_generation_prompt': True})
-            chat_opener = (chat_after[len(before):]
-                           if chat_before == before and chat_after.startswith(before) else None)
+            chat_opener = (
+                chat_after[len(before):] if chat_before == before and chat_after.startswith(before) else None)
             if chat_opener is not None and content.startswith(chat_opener):
                 cut = len(chat_opener)
             else:
@@ -460,9 +453,7 @@ class TokenizeByRound:
     """
 
     @staticmethod
-    def tokenize_with_assistant_labels(tokenizer: 'PreTrainedTokenizer',
-                                       encode_func: Callable,
-                                       trajectory: Trajectory,
+    def tokenize_with_assistant_labels(tokenizer: 'PreTrainedTokenizer', encode_func: Callable, trajectory: Trajectory,
                                        **kwargs) -> Tuple[List[int], List[int], Dict[str, Any]]:
         """Tokenize trajectory and generate labels for assistant turns.
 
@@ -493,9 +484,14 @@ class TokenizeByRound:
         if getattr(tokenizer, 'is_fast', False) and getattr(tokenizer, 'chat_template', None):
             # Empty tools must be None exactly as in ``_apply_chat_template``: a []/None mismatch
             # makes this marker render differ from the real one and abandons the fast path.
-            options = {**kwargs, 'tools': list(trajectory.get('tools') or []) or None,
-                       'tokenize': False, 'return_dict': False, 'return_tensors': None,
-                       'return_assistant_tokens_mask': False, 'add_generation_prompt': False}
+            options = {
+                **kwargs, 'tools': list(trajectory.get('tools') or []) or None,
+                'tokenize': False,
+                'return_dict': False,
+                'return_tensors': None,
+                'return_assistant_tokens_mask': False,
+                'add_generation_prompt': False
+            }
             from jinja2 import TemplateError
 
             # Any template the marker pass cannot handle falls through to the round-by-round
@@ -517,8 +513,8 @@ class TokenizeByRound:
         def render_length(prefix, add_generation_prompt=False):
             partial_trajectory = copy(trajectory)
             partial_trajectory['messages'] = list(prefix)
-            partial_ids = _coerce_ids_to_list(encode_func(
-                partial_trajectory, add_generation_prompt=add_generation_prompt, **kwargs)['input_ids'])
+            partial_ids = _coerce_ids_to_list(
+                encode_func(partial_trajectory, add_generation_prompt=add_generation_prompt, **kwargs)['input_ids'])
             if full_ids[:len(partial_ids)] != partial_ids:
                 raise ValueError('Chat template is not prefix-stable and cannot provide safe assistant boundaries')
             return len(partial_ids)

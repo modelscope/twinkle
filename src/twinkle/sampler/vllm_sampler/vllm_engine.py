@@ -349,8 +349,9 @@ class VLLMEngine(BaseSamplerEngine):
 
         engine_config.update(self.engine_kwargs)
         weight_transfer = engine_config.get('weight_transfer_config')
-        backend = (weight_transfer.get('backend') if isinstance(weight_transfer, dict)
-                   else getattr(weight_transfer, 'backend', None))
+        backend = (
+            weight_transfer.get('backend') if isinstance(weight_transfer, dict) else getattr(
+                weight_transfer, 'backend', None))
         if backend == 'twinkle_delta_ipc':
             engine_config.setdefault('enable_sleep_mode', True)
             self.enable_sleep_mode = engine_config['enable_sleep_mode']
@@ -537,10 +538,8 @@ class VLLMEngine(BaseSamplerEngine):
                 for i, lp in enumerate(output.logprobs):
                     if i < len(token_ids):
                         tid = token_ids[i]
-                        assert tid in lp, (
-                            f'Sampled token {tid} not found in logprobs at position {i}. '
-                            f'Available tokens: {list(lp.keys())}'
-                        )
+                        assert tid in lp, (f'Sampled token {tid} not found in logprobs at position {i}. '
+                                           f'Available tokens: {list(lp.keys())}')
                         entries = [(tid, lp[tid].logprob)]
                         texts = [_logprob_text(lp[tid], tid)]
                         if logprobs != 1:
@@ -645,10 +644,10 @@ class VLLMEngine(BaseSamplerEngine):
         # Some reward architectures build a token_classify pooler and reject task='classify': map
         # onto token_classify for those and read the reward off the last prompt token's row below.
         backend_task = None
-        if pooling_params.task == "classify":
+        if pooling_params.task == 'classify':
             supported = await self._supported_pooling_tasks()
-            if supported is not None and "classify" not in supported and "token_classify" in supported:
-                backend_task = "token_classify"
+            if supported is not None and 'classify' not in supported and 'token_classify' in supported:
+                backend_task = 'token_classify'
         vllm_pooling = pooling_params.to_vllm(task=backend_task, **kwargs)
 
         if request_id is None:
@@ -686,7 +685,7 @@ class VLLMEngine(BaseSamplerEngine):
             raise RuntimeError('Pooling encode did not produce a result')
 
         raw = result.outputs.data
-        if backend_task == "token_classify":
+        if backend_task == 'token_classify':
             # token_classify returns one row per prompt token ([T, C]); the classify/reward readout
             # is the LAST prompt token's row -- the position a sequence-classification head scores.
             raw = raw[-1]

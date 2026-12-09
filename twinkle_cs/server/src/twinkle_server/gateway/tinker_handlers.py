@@ -1,21 +1,22 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 from __future__ import annotations
+
 import asyncio
 import logging
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Any
-
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from tinker import types
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from .app import GatewayServer
 
-from twinkle.hub import HubOperation
 from twinkle_server.checkpoint import TrainingRunManager, create_checkpoint_manager
 from twinkle_server.lifecycle.envelope import error_payload_from_failure
 from twinkle_server.lifecycle.sampling_target import resolve_tinker_sampling_target
 from twinkle_server.middleware.auth import get_token_from_request
+
+from twinkle.hub import HubOperation
 from .use_cases import delete_checkpoint, poll_future
 
 logger = logging.getLogger(__name__.replace('twinkle_server', 'twinkle.server', 1))
@@ -70,8 +71,8 @@ def _register_gateway_tinker_routes(app: FastAPI, self_fn: Callable[[], GatewayS
 
     @app.post('/session_heartbeat')
     async def session_heartbeat(
-        request: Request, body: types.SessionHeartbeatRequest, self: GatewayServer = Depends(self_fn)
-    ) -> types.SessionHeartbeatResponse:
+        request: Request, body: types.SessionHeartbeatRequest,
+        self: GatewayServer = Depends(self_fn)) -> types.SessionHeartbeatResponse:
         alive = await self.state.touch_session(body.session_id)
         if not alive:
             raise HTTPException(status_code=404, detail='Unknown session')
@@ -190,6 +191,7 @@ def _register_gateway_tinker_routes(app: FastAPI, self_fn: Callable[[], GatewayS
 
         checkpoint_name = checkpoint_id.split('/')[-1]
         hub_model_id = f'{username}/{run_id}_{checkpoint_name}'
+
         def publish():
             with checkpoint_manager.hold_upload_dir(checkpoint.twinkle_path) as folder:
                 HubOperation.push_to_hub(repo_id=hub_model_id, folder_path=folder, token=token, private=True)

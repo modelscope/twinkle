@@ -50,8 +50,8 @@ def gather_slot_entries_to_rank0(
             for lo, hi in zip(cuts[:-1], cuts[1:], strict=False):
                 sub_counts = torch.tensor(counts_cpu[rank][lo:hi], dtype=torch.int64, device=dev)
                 sub = gather_slot_entries_to_rank0(
-                    idx_concat[my_off[lo] : my_off[hi]],
-                    val_concat[my_off[lo] : my_off[hi]],
+                    idx_concat[my_off[lo]:my_off[hi]],
+                    val_concat[my_off[lo]:my_off[hi]],
                     sub_counts,
                     group=group,
                 )
@@ -88,12 +88,11 @@ def gather_slot_entries_to_rank0(
             offs[r][i + 1] = offs[r][i] + counts_cpu[r][i]
     out = []
     for i in range(k):
-        idx_pieces = [idx_list[r][offs[r][i] : offs[r][i + 1]] for r in range(world) if counts_cpu[r][i]]
-        val_pieces = [val_list[r][offs[r][i] : offs[r][i + 1]] for r in range(world) if counts_cpu[r][i]]
+        idx_pieces = [idx_list[r][offs[r][i]:offs[r][i + 1]] for r in range(world) if counts_cpu[r][i]]
+        val_pieces = [val_list[r][offs[r][i]:offs[r][i + 1]] for r in range(world) if counts_cpu[r][i]]
         if idx_pieces:
             out.append((torch.cat(idx_pieces), torch.cat(val_pieces)))
         else:
-            out.append(
-                (torch.empty(0, dtype=idx_concat.dtype, device=dev), torch.empty(0, dtype=val_concat.dtype, device=dev))
-            )
+            out.append((torch.empty(0, dtype=idx_concat.dtype,
+                                    device=dev), torch.empty(0, dtype=val_concat.dtype, device=dev)))
     return out

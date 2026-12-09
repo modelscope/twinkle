@@ -41,7 +41,9 @@ class EndpointRequest:
 
 
 def _tool_calls_for_wire(parsed: List[Dict[str, Any]], turn_id: str) -> List[Dict[str, Any]]:
-    """Make parsed calls satisfy the wire contract: ``arguments`` must be a JSON string (clients json.loads it) and every call needs an ``id``."""
+    """Make parsed calls satisfy the wire contract: ``arguments`` must be a JSON string (clients json.loads it) and
+    every call needs an ``id``.
+    """
     calls = []
     for index, call in enumerate(parsed):
         function = dict(call.get('function') or {})
@@ -90,7 +92,10 @@ class PolicyEndpoint(ABC):
     #: The route this protocol serves.
     path: str = ''
 
-    def __init__(self, *, host: Optional[str] = None, port: int = 0,
+    def __init__(self,
+                 *,
+                 host: Optional[str] = None,
+                 port: int = 0,
                  routes: Optional[Dict[str, Callable[[str, Dict[str, str], Dict[str, Any]], Any]]] = None) -> None:
         self.host = host or find_node_ip()
         self.port = port
@@ -199,7 +204,8 @@ class PolicyEndpoint(ABC):
         # Async: the handler only waits for the step that answers it, so a
         # thousand agents waiting on their episodes cost no threads.
         @app.post(self.path)
-        async def serve(payload: Dict[str, Any] = Body(...), authorization: Optional[str] = Header(default=None)) -> Any:
+        async def serve(payload: Dict[str, Any] = Body(...),
+                        authorization: Optional[str] = Header(default=None)) -> Any:
             key = _bearer(authorization)
             with self._lock:
                 pending = self._queues.get(key)
@@ -215,7 +221,9 @@ class PolicyEndpoint(ABC):
                 # landing after its drain would orphan the request forever.
                 if self._queues.get(key) is not pending:
                     return JSONResponse(
-                        {'error': {'message': f'episode {key!r} ended before this request was answered'}},
+                        {'error': {
+                            'message': f'episode {key!r} ended before this request was answered'
+                        }},
                         status_code=401)
                 pending.put(request)
             try:
@@ -228,10 +236,15 @@ class PolicyEndpoint(ABC):
             return body
 
         for path, handler in self.routes.items():
+
             def extra(handler: Callable = handler):
                 """One ``routes`` entry: the handler is sync, so it runs off the event loop."""
-                async def serve(request: Request, payload: Dict[str, Any] = Body(...),
-                                authorization: Optional[str] = Header(default=None)) -> Any:
+
+                async def serve(
+                    request: Request,
+                    payload: Dict[str, Any] = Body(...),
+                    authorization: Optional[str] = Header(default=None)
+                ) -> Any:
                     key = _bearer(authorization)
                     with self._lock:
                         known = key in self._queues
@@ -243,7 +256,9 @@ class PolicyEndpoint(ABC):
                         return JSONResponse({'error': {'message': f'unknown {e}'}}, status_code=404)
                     except Exception as e:  # noqa
                         return JSONResponse({'error': {'message': f'{type(e).__name__}: {e}'}}, status_code=500)
+
                 return serve
+
             app.post(path)(extra())
 
         return app
@@ -262,7 +277,9 @@ class PolicyEndpoint(ABC):
 
     @abstractmethod
     def stream(self, body: Dict[str, Any]) -> Iterator[str]:
-        """The rendered body re-served as one complete event stream; a step returns a generation whole, so nothing streams incrementally."""
+        """The rendered body re-served as one complete event stream; a step returns a generation whole, so nothing
+        streams incrementally.
+        """
 
 
 def _decoding_params(payload: Dict[str, Any], max_tokens_keys: Tuple[str, ...]) -> Dict[str, Any]:
@@ -370,8 +387,10 @@ class ResponsesEndpoint(PolicyEndpoint):
             kind = item.get('type', 'message')
             if kind == 'message':
                 role = item.get('role', 'user')
-                messages.append({'role': 'system' if role == 'developer' else role,
-                                 'content': _content_text(item.get('content'))})
+                messages.append({
+                    'role': 'system' if role == 'developer' else role,
+                    'content': _content_text(item.get('content'))
+                })
             elif kind == 'function_call':
                 call = {
                     'id': item.get('call_id') or item.get('id') or f'call_{uuid.uuid4().hex[:12]}',
@@ -473,20 +492,40 @@ class ResponsesEndpoint(PolicyEndpoint):
             if item['type'] == 'message':
                 yield event('response.output_item.added', output_index=index, item={**item, 'content': []})
                 part = item['content'][0]
-                yield event('response.content_part.added', item_id=item['id'], output_index=index, content_index=0,
-                            part={**part, 'text': ''})
-                yield event('response.output_text.delta', item_id=item['id'], output_index=index, content_index=0,
-                            delta=part['text'])
-                yield event('response.output_text.done', item_id=item['id'], output_index=index, content_index=0,
-                            text=part['text'])
-                yield event('response.content_part.done', item_id=item['id'], output_index=index, content_index=0,
-                            part=part)
+                yield event(
+                    'response.content_part.added',
+                    item_id=item['id'],
+                    output_index=index,
+                    content_index=0,
+                    part={
+                        **part, 'text': ''
+                    })
+                yield event(
+                    'response.output_text.delta',
+                    item_id=item['id'],
+                    output_index=index,
+                    content_index=0,
+                    delta=part['text'])
+                yield event(
+                    'response.output_text.done',
+                    item_id=item['id'],
+                    output_index=index,
+                    content_index=0,
+                    text=part['text'])
+                yield event(
+                    'response.content_part.done', item_id=item['id'], output_index=index, content_index=0, part=part)
             else:
                 yield event('response.output_item.added', output_index=index, item={**item, 'arguments': ''})
-                yield event('response.function_call_arguments.delta', item_id=item['id'], output_index=index,
-                            delta=item['arguments'])
-                yield event('response.function_call_arguments.done', item_id=item['id'], output_index=index,
-                            arguments=item['arguments'])
+                yield event(
+                    'response.function_call_arguments.delta',
+                    item_id=item['id'],
+                    output_index=index,
+                    delta=item['arguments'])
+                yield event(
+                    'response.function_call_arguments.done',
+                    item_id=item['id'],
+                    output_index=index,
+                    arguments=item['arguments'])
             yield event('response.output_item.done', output_index=index, item=item)
         yield event('response.incomplete' if body['status'] == 'incomplete' else 'response.completed', response=body)
 

@@ -4,51 +4,40 @@ from __future__ import annotations
 
 import inspect
 import json
+import torch
+import vllm
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-import torch
-import vllm
-
 try:
     from vllm.config.weight_transfer import WeightTransferConfig
-    from vllm.distributed.weight_transfer.base import (
-        WeightTransferEngine,
-        WeightTransferInitInfo,
-        WeightTransferUpdateInfo,
-    )
+    from vllm.distributed.weight_transfer.base import (WeightTransferEngine, WeightTransferInitInfo,
+                                                       WeightTransferUpdateInfo)
 except ImportError as exc:
-    raise RuntimeError(
-        "vLLM delta_sharded support requires the vllm.config.weight_transfer "
-        "and vllm.distributed.weight_transfer modules"
-    ) from exc
+    raise RuntimeError('vLLM delta_sharded support requires the vllm.config.weight_transfer '
+                       'and vllm.distributed.weight_transfer modules') from exc
 
 if TYPE_CHECKING:
-    from vllm.model_executor.model_loader.checkpoint_weight_patch import (
-        CheckpointWeightPatch,
-    )
+    from vllm.model_executor.model_loader.checkpoint_weight_patch import CheckpointWeightPatch
 
-TWINKLE_DELTA_WEIGHT_TRANSFER_BACKEND = "twinkle_delta_ipc"
-TWINKLE_DELTA_HCCL_WEIGHT_TRANSFER_BACKEND = "twinkle_delta_hccl"
+TWINKLE_DELTA_WEIGHT_TRANSFER_BACKEND = 'twinkle_delta_ipc'
+TWINKLE_DELTA_HCCL_WEIGHT_TRANSFER_BACKEND = 'twinkle_delta_hccl'
 _REGISTERED = False
 _HCCL_REGISTERED = False
 
 
 def _checkpoint_patch_api():
     try:
-        from vllm.model_executor.model_loader.checkpoint_weight_patch import (
-            CheckpointWeightPatch,
-            load_checkpoint_weight_patches,
-        )
+        from vllm.model_executor.model_loader.checkpoint_weight_patch import (CheckpointWeightPatch,
+                                                                              load_checkpoint_weight_patches)
     except ImportError as exc:
-        if exc.name != "vllm.model_executor.model_loader.checkpoint_weight_patch":
+        if exc.name != 'vllm.model_executor.model_loader.checkpoint_weight_patch':
             raise
         raise RuntimeError(
             "sync_backend='delta_sharded' with vLLM requires the checkpoint patch API from "
             f"vLLM #50723; installed vLLM {getattr(vllm, '__version__', 'unknown')} does not provide it. "
-            "Install a compatible vLLM build or select a different checkpoint engine backend."
-        ) from exc
+            'Install a compatible vLLM build or select a different checkpoint engine backend.') from exc
     return CheckpointWeightPatch, load_checkpoint_weight_patches
 
 
@@ -56,13 +45,12 @@ def require_vllm_delta_support() -> None:
     """Verify that vLLM provides the required weight transfer and checkpoint patch APIs."""
 
     init_parameters = inspect.signature(WeightTransferEngine.__init__).parameters
-    if not {"config", "vllm_config", "device", "model"}.issubset(init_parameters):
+    if not {'config', 'vllm_config', 'device', 'model'}.issubset(init_parameters):
         raise RuntimeError(
             "sync_backend='delta_sharded' with vLLM requires the engine-owned WeightTransferEngine "
-            "API from vLLM #44353 and the checkpoint patch API from vLLM #50723; installed vLLM "
+            'API from vLLM #44353 and the checkpoint patch API from vLLM #50723; installed vLLM '
             f"{getattr(vllm, '__version__', 'unknown')} does not provide the required WeightTransferEngine API. "
-            "Install a compatible vLLM build or select a different checkpoint engine backend."
-        )
+            'Install a compatible vLLM build or select a different checkpoint engine backend.')
     _checkpoint_patch_api()
 
 
@@ -71,18 +59,15 @@ def is_moe_model(hf_config) -> bool:
     detection (expert counts may live under different attributes or on a nested text config)."""
     try:
         from vllm.transformers_utils.config import get_hf_text_config
-        from vllm.transformers_utils.model_arch_config_convertor import (
-            MODEL_ARCH_CONFIG_CONVERTORS,
-            ModelArchConfigConvertorBase,
-        )
+        from vllm.transformers_utils.model_arch_config_convertor import (MODEL_ARCH_CONFIG_CONVERTORS,
+                                                                         ModelArchConfigConvertorBase)
 
         convertor_cls = MODEL_ARCH_CONFIG_CONVERTORS.get(
-            getattr(hf_config, "model_type", ""), ModelArchConfigConvertorBase
-        )
+            getattr(hf_config, 'model_type', ''), ModelArchConfigConvertorBase)
         return int(convertor_cls(hf_config, get_hf_text_config(hf_config)).get_num_experts()) > 0
     except Exception:
-        text_config = hf_config.get_text_config() if hasattr(hf_config, "get_text_config") else hf_config
-        for name in ("num_experts", "moe_num_experts", "n_routed_experts", "num_local_experts"):
+        text_config = hf_config.get_text_config() if hasattr(hf_config, 'get_text_config') else hf_config
+        for name in ('num_experts', 'moe_num_experts', 'n_routed_experts', 'num_local_experts'):
             num_experts = getattr(text_config, name, 0)
             if isinstance(num_experts, list):
                 num_experts = num_experts[0] if num_experts else 0
@@ -104,12 +89,11 @@ class TwinkleDeltaIPCUpdateInfo(WeightTransferUpdateInfo):
 
     def __post_init__(self) -> None:
         if not isinstance(self.zmq_handle, str) or not self.zmq_handle:
-            raise ValueError("Twinkle delta IPC updates require a worker-local zmq_handle")
+            raise ValueError('Twinkle delta IPC updates require a worker-local zmq_handle')
 
 
 def decode_delta_payload(
-    named_tensors: Iterable[tuple[str, torch.Tensor]],
-) -> tuple[str, list[CheckpointWeightPatch]]:
+    named_tensors: Iterable[tuple[str, torch.Tensor]], ) -> tuple[str, list[CheckpointWeightPatch]]:
     """Validate and decode one DeltaFlush into vLLM checkpoint patches."""
 
     from twinkle.checkpoint_engine.delta.protocol.decode import decode_delta_wire
@@ -123,8 +107,7 @@ def decode_delta_payload(
             dtype=p.dtype,
             values=p.values,
             indices=p.positions,
-        )
-        for p in patches
+        ) for p in patches
     ]
 
 
@@ -134,7 +117,7 @@ class TwinkleDeltaIPCWeightTransferEngine(WeightTransferEngine):
     init_info_cls = TwinkleDeltaIPCInitInfo
     update_info_cls = TwinkleDeltaIPCUpdateInfo
     supports_draft_weight_update = False
-    required_device_type = "cuda"
+    required_device_type = 'cuda'
 
     def __init__(
         self,
@@ -148,22 +131,22 @@ class TwinkleDeltaIPCWeightTransferEngine(WeightTransferEngine):
         self._update_failed = False
 
     def _device_error_message(self) -> str:
-        return "Twinkle delta weight transfer requires CUDA"
+        return 'Twinkle delta weight transfer requires CUDA'
 
     def _validate_configuration(self) -> None:
         require_vllm_delta_support()
         if self.device.type != self.required_device_type:
             raise NotImplementedError(self._device_error_message())
         if self.parallel_config.data_parallel_size != 1:
-            raise NotImplementedError("Twinkle delta weight transfer requires data_parallel_size=1")
+            raise NotImplementedError('Twinkle delta weight transfer requires data_parallel_size=1')
         if self.parallel_config.pipeline_parallel_size != 1:
-            raise NotImplementedError("Twinkle delta weight transfer requires pipeline_parallel_size=1")
+            raise NotImplementedError('Twinkle delta weight transfer requires pipeline_parallel_size=1')
         if self.model_config.dtype != torch.bfloat16:
-            raise NotImplementedError("Twinkle delta weight transfer supports only BF16 vLLM models")
-        if getattr(self.vllm_config, "quant_config", None) is not None:
-            raise NotImplementedError("Twinkle delta weight transfer does not support quantized vLLM models")
-        if getattr(self.vllm_config, "speculative_config", None) is not None:
-            raise NotImplementedError("Twinkle delta weight transfer does not support speculative decoding")
+            raise NotImplementedError('Twinkle delta weight transfer supports only BF16 vLLM models')
+        if getattr(self.vllm_config, 'quant_config', None) is not None:
+            raise NotImplementedError('Twinkle delta weight transfer does not support quantized vLLM models')
+        if getattr(self.vllm_config, 'speculative_config', None) is not None:
+            raise NotImplementedError('Twinkle delta weight transfer does not support speculative decoding')
 
     def init_transfer_engine(self, init_info: TwinkleDeltaIPCInitInfo) -> None:
         self._validate_configuration()
@@ -171,16 +154,13 @@ class TwinkleDeltaIPCWeightTransferEngine(WeightTransferEngine):
     def start_weight_update(self) -> None:
         if self._update_failed:
             raise RuntimeError(
-                "A previous delta update did not complete; restart the full job so every rollout worker receives a "
-                "fresh dense seed. Restarting only the vLLM workers is unsafe because the producer snapshot may "
-                "already have advanced."
-            )
+                'A previous delta update did not complete; restart the full job so every rollout worker receives a '
+                'fresh dense seed. Restarting only the vLLM workers is unsafe because the producer snapshot may '
+                'already have advanced.')
         self._session_encoding = None
 
     def _receive_payload(self, *, zmq_handle: str) -> list[tuple[str, torch.Tensor]]:
-        from twinkle.sampler.vllm_sampler.delta.cuda_ipc import (
-            BucketedWeightReceiver,
-        )
+        from twinkle.sampler.vllm_sampler.delta.cuda_ipc import BucketedWeightReceiver
 
         receiver = BucketedWeightReceiver(
             zmq_handle=zmq_handle,
@@ -209,29 +189,23 @@ class TwinkleDeltaIPCWeightTransferEngine(WeightTransferEngine):
 
     def _decode_and_apply(self, payload: list[tuple[str, torch.Tensor]]) -> None:
         """Decode one flush's named tensors into checkpoint patches and apply them."""
-        from twinkle.sampler.vllm_sampler.delta.weight_update_utils import (
-            drop_tied_alias_patches,
-            prepare_sparse_weight_loaders,
-        )
+        from twinkle.sampler.vllm_sampler.delta.weight_update_utils import (drop_tied_alias_patches,
+                                                                            prepare_sparse_weight_loaders)
 
         encoding, patches = decode_delta_payload(payload)
         patches = drop_tied_alias_patches(self.model, patches)
 
         if self._session_encoding is None:
             self._session_encoding = encoding
-            if encoding == "dense":
-                from vllm.model_executor.model_loader.reload import (
-                    initialize_layerwise_reload,
-                )
+            if encoding == 'dense':
+                from vllm.model_executor.model_loader.reload import initialize_layerwise_reload
 
                 initialize_layerwise_reload(self.model)
         elif encoding != self._session_encoding:
-            raise ValueError(
-                "One weight update cannot mix dense and sparse DeltaFlush payloads "
-                f"({self._session_encoding!r} then {encoding!r})"
-            )
+            raise ValueError('One weight update cannot mix dense and sparse DeltaFlush payloads '
+                             f'({self._session_encoding!r} then {encoding!r})')
 
-        if encoding == "indices":
+        if encoding == 'indices':
             prepare_sparse_weight_loaders(self.model)
         _, load_checkpoint_weight_patches = _checkpoint_patch_api()
         # The trusted producer emits every changed position at most once;
@@ -254,24 +228,20 @@ class TwinkleDeltaIPCWeightTransferEngine(WeightTransferEngine):
             raise
 
     def finish_weight_update(self) -> None:
-        if self._session_encoding == "dense":
+        if self._session_encoding == 'dense':
             # Dense updates use vLLM's layerwise reload lifecycle. Finalize it
             # once after the last flush to run model-specific post-load work.
-            from vllm.model_executor.model_loader.reload import (
-                finalize_layerwise_reload,
-            )
+            from vllm.model_executor.model_loader.reload import finalize_layerwise_reload
 
             try:
                 finalize_layerwise_reload(self.model, self.model_config)
             except BaseException:
                 self._update_failed = True
                 raise
-        elif self._session_encoding == "indices":
+        elif self._session_encoding == 'indices':
             # Sparse patches only write source parameters; re-derive runtime copies that
             # process_weights_after_loading would have rebuilt (e.g. Ascend packed conv1d).
-            from twinkle.sampler.vllm_sampler.delta.weight_update_utils import (
-                refresh_derived_weights,
-            )
+            from twinkle.sampler.vllm_sampler.delta.weight_update_utils import refresh_derived_weights
 
             try:
                 refresh_derived_weights(self.model)
@@ -288,7 +258,7 @@ class TwinkleDeltaIPCWeightTransferEngine(WeightTransferEngine):
         iterator: Iterator[Any],
         trainer_args: dict[str, Any] | Any,
     ) -> None:
-        raise NotImplementedError("Twinkle sends DeltaFlush payloads; this adapter only receives them")
+        raise NotImplementedError('Twinkle sends DeltaFlush payloads; this adapter only receives them')
 
 
 def register_twinkle_delta_weight_transfer_engine() -> None:
@@ -314,12 +284,12 @@ class TwinkleDeltaHCCLInitInfo(WeightTransferInitInfo):
     dist_port: int
     zmq_ip: str
     zmq_port: int
-    topic: str = "bucket_metadata"
+    topic: str = 'bucket_metadata'
     world_size: int = 1
     # Trainer rank 0's HCCL socket env (HCCL_IF_BASE_PORT etc.); applied before joining the group.
     hccl_env: dict[str, str] = field(default_factory=dict)
     # Trainer rank 0's HMAC secret; every manifest's signature is verified against it.
-    auth_key: str = ""
+    auth_key: str = ''
 
 
 @dataclass
@@ -338,7 +308,7 @@ class TwinkleDeltaHCCLWeightTransferEngine(TwinkleDeltaIPCWeightTransferEngine):
 
     init_info_cls = TwinkleDeltaHCCLInitInfo
     update_info_cls = TwinkleDeltaHCCLUpdateInfo
-    required_device_type = "npu"
+    required_device_type = 'npu'
 
     def __init__(self, config, vllm_config, device, model) -> None:
         super().__init__(config, vllm_config, device, model)
@@ -364,23 +334,20 @@ class TwinkleDeltaHCCLWeightTransferEngine(TwinkleDeltaIPCWeightTransferEngine):
 
         if self._comm is None:
             if self._rendezvous is None:
-                raise RuntimeError("init_transfer_engine must run before receive_weights")
+                raise RuntimeError('init_transfer_engine must run before receive_weights')
             rv = self._rendezvous
             if not rv.auth_key:
                 raise ValueError("Twinkle delta HCCL updates require the trainer's manifest auth_key")
             self._manifest_sub = connect_subscriber(rv.zmq_ip, rv.zmq_port, rv.topic)
             try:
                 self._comm = build_delta_hccl_communicator(
-                    rv.dist_ip, rv.dist_port, group_rank, rv.world_size, self.device, hccl_env=rv.hccl_env
-                )
+                    rv.dist_ip, rv.dist_port, group_rank, rv.world_size, self.device, hccl_env=rv.hccl_env)
             except BaseException:
                 self._close_sub()
                 raise
             self._group_rank = group_rank
         elif group_rank != self._group_rank:
-            raise RuntimeError(
-                f"HCCL delta group_rank changed between sessions ({self._group_rank} -> {group_rank})"
-            )
+            raise RuntimeError(f'HCCL delta group_rank changed between sessions ({self._group_rank} -> {group_rank})')
         return self._manifest_sub, self._comm
 
     def receive_weights(self, update_info: TwinkleDeltaHCCLUpdateInfo) -> None:
@@ -388,8 +355,8 @@ class TwinkleDeltaHCCLWeightTransferEngine(TwinkleDeltaIPCWeightTransferEngine):
 
         try:
             sub, comm = self._ensure_channel(update_info.group_rank)
-            pump_hccl_delta_session(sub, comm, self.device, on_flush=self._decode_and_apply,
-                                    auth_key=self._rendezvous.auth_key)
+            pump_hccl_delta_session(
+                sub, comm, self.device, on_flush=self._decode_and_apply, auth_key=self._rendezvous.auth_key)
         except BaseException:
             self._update_failed = True
             raise
@@ -398,7 +365,7 @@ class TwinkleDeltaHCCLWeightTransferEngine(TwinkleDeltaIPCWeightTransferEngine):
         sub, self._manifest_sub = self._manifest_sub, None
         if sub is None:
             return
-        context = getattr(sub, "context", None)
+        context = getattr(sub, 'context', None)
         try:
             sub.close(linger=0)
         except Exception:

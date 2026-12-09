@@ -32,8 +32,8 @@ def tensor_dict(outputs: List[Dict[str, Any]], device_mesh: DeviceMesh) -> Dict[
         frames = single.get('field_frames') or {}
         return {
             key: (value if frames.get(key) == 'response' else
-                  (pad_and_stack_tensors(value) if isinstance(value, list) and value
-                   and isinstance(value[0], torch.Tensor) else value))
+                  (pad_and_stack_tensors(value)
+                   if isinstance(value, list) and value and isinstance(value[0], torch.Tensor) else value))
             for key, value in single.items()
         }
 

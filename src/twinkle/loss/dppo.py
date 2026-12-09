@@ -96,8 +96,8 @@ class DPPOKLLoss(GRPOLoss):
         # Binary KL divergence mask
         prob = torch.exp(logps)
         old_prob = torch.exp(old_logps)
-        binary_kl = old_prob * (old_logps - logps) + (1 - old_prob) * torch.log(
-            (1.0 - old_prob + 1e-8) / (1.0 - prob + 1e-8))
+        binary_kl = old_prob * (old_logps - logps) + (1 - old_prob) * torch.log((1.0 - old_prob + 1e-8) /
+                                                                                (1.0 - prob + 1e-8))
         valid_positive_mask = (binary_kl <= self.epsilon_high) | (prob <= old_prob)
         valid_negative_mask = (binary_kl <= self.epsilon) | (prob >= old_prob)
         valid_mask = torch.where(advantages > 0, valid_positive_mask, valid_negative_mask)

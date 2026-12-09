@@ -1,14 +1,12 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 import os
-from typing import TYPE_CHECKING, Any, Dict, List
-
 import torch
+from typing import TYPE_CHECKING, Any, Dict, List
 
 from twinkle.utils.probe import ProbeFile
 
 if TYPE_CHECKING:
     from twinkle.data_format import Trajectory
-
     from .base import Advantage
 
 #: The summary probe: one line per row in ``<root>/advantage.<pid>.jsonl``.
@@ -26,16 +24,22 @@ def _summarize(value: Any) -> Any:
     ``absmax`` is needed because cancelling entries can make a non-zero row sum to 0.
     """
     if isinstance(value, torch.Tensor):
-        return {'len': value.numel(), 'sum': float(value.sum()),
-                'absmax': float(value.abs().max()) if value.numel() else 0.0}
+        return {
+            'len': value.numel(),
+            'sum': float(value.sum()),
+            'absmax': float(value.abs().max()) if value.numel() else 0.0
+        }
     if isinstance(value, (list, tuple)):
-        return {'len': len(value), 'sum': float(sum(value)),
-                'absmax': max((abs(element) for element in value), default=0.0)}
+        return {
+            'len': len(value),
+            'sum': float(sum(value)),
+            'absmax': max((abs(element) for element in value), default=0.0)
+        }
     return value
 
 
-def record_probe(estimator: 'Advantage', global_step: int, trajs: List['Trajectory'],
-                 scores: List[Dict[str, Any]], new_trajs: List['Trajectory']) -> None:
+def record_probe(estimator: 'Advantage', global_step: int, trajs: List['Trajectory'], scores: List[Dict[str, Any]],
+                 new_trajs: List['Trajectory']) -> None:
     """Append one line per trajectory: its score row, estimator inputs, and the targets it got.
 
     A no-op unless ``TWINKLE_ADVANTAGE_PROBE`` names a directory. Only columns the estimator ADDED
@@ -62,12 +66,16 @@ def record_probe(estimator: 'Advantage', global_step: int, trajs: List['Trajecto
                     'orm': rewards.get('orm') or {},
                     **estimator._probe_inputs(before, scores[index]),
                     # Only what the estimator wrote: a column the row already carried is not a target.
-                    'targets': {field: _summarize(value) for field, value in after.items() if field not in before},
+                    'targets': {
+                        field: _summarize(value)
+                        for field, value in after.items() if field not in before
+                    },
                 })
                 raw = {key: list(after[key]) for key in _TOKEN_TARGETS if isinstance(after.get(key), (list, tuple))}
                 if raw:
                     tokens.write({
-                        'global_step': global_step, 'row': index,
+                        'global_step': global_step,
+                        'row': index,
                         'episode_id': before.get('episode_id'),
                         'orm': rewards.get('orm') or {},
                         'response_length': len(before.get('response_token_ids') or []),

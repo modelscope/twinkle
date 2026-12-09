@@ -1,17 +1,17 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 
 from __future__ import annotations
-from typing import Any, Literal
 
 from pydantic import BaseModel, Field
+from typing import Any, Literal
 from typing_extensions import TypedDict
 
 from .models import ModelRecord, RuntimeContext
 
-TrainingState = Literal["PENDING", "ACTIVE", "CLOSING", "RELEASED", "EXPIRED", "FAILED", "CANCELLED"]
-InstanceState = Literal["ALLOCATING", "STARTING", "READY", "RESETTING", "DRAINING", "STOPPED", "QUARANTINED"]
-TERMINAL_TRAINING = frozenset({"RELEASED", "EXPIRED", "FAILED", "CANCELLED"})
-LIVE_INSTANCES = frozenset({"ALLOCATING", "STARTING", "READY", "RESETTING"})
+TrainingState = Literal['PENDING', 'ACTIVE', 'CLOSING', 'RELEASED', 'EXPIRED', 'FAILED', 'CANCELLED']
+InstanceState = Literal['ALLOCATING', 'STARTING', 'READY', 'RESETTING', 'DRAINING', 'STOPPED', 'QUARANTINED']
+TERMINAL_TRAINING = frozenset({'RELEASED', 'EXPIRED', 'FAILED', 'CANCELLED'})
+LIVE_INSTANCES = frozenset({'ALLOCATING', 'STARTING', 'READY', 'RESETTING'})
 
 
 class TrainingOperation(TypedDict):
@@ -34,9 +34,9 @@ class TrainingRecord(ModelRecord):
     training_id: str
     controller_epoch: str
     instance_id: str
-    mode: Literal["lora", "full"]
+    mode: Literal['lora', 'full']
     adapter_label: str | None = None
-    state: TrainingState = "PENDING"
+    state: TrainingState = 'PENDING'
     create_request_id: str
     creation_deadline: float
     last_activity_at: float
@@ -49,9 +49,9 @@ class InstanceRecord(BaseModel):
     instance_id: str
     controller_epoch: str
     base_model: str
-    mode: Literal["lora", "full"]
+    mode: Literal['lora', 'full']
     resident: bool = False
-    state: InstanceState = "ALLOCATING"
+    state: InstanceState = 'ALLOCATING'
     training_ids: list[str] = Field(default_factory=list)
     startup_deadline: float
     application_name: str | None = None
@@ -67,11 +67,11 @@ class InstanceRecord(BaseModel):
 
 class CreateTraining(BaseModel):
     base_model: str
-    mode: Literal["lora", "full"]
+    mode: Literal['lora', 'full']
     token: str
     session_id: str
     create_key: str
-    client_type: Literal["twinkle", "tinker"]
+    client_type: Literal['twinkle', 'tinker']
     payload: dict[str, Any]
     adapter_label: str | None = None
 

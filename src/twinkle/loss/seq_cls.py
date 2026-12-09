@@ -1,5 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Sequence-classification loss; ``problem_type`` is REQUIRED and inputs/outputs are per-sample (one row per sequence), returning ``num_tokens=0``.
+"""Sequence-classification loss; ``problem_type`` is REQUIRED and inputs/outputs are per-sample (one row per sequence),
+returning ``num_tokens=0``.
 """
 from torch import nn
 

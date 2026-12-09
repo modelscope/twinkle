@@ -20,21 +20,19 @@ class RoutingReplay:
         """
         missing = [traj.get('episode_id') for traj in trajs if traj.get('routed_experts') is None]
         if missing:
-            raise RuntimeError(
-                f'router_replay_mode="R3" replays the sampler-reported MoE routing, but '
-                f'{len(missing)} of {len(trajs)} rollout trajectories carry none (first: '
-                f'{missing[0]!r}): the sampling engine did not export routed_experts. Use '
-                'router_replay_mode="R2" to RECORD the routing on the training model instead, '
-                'or "disabled" to recompute it.')
+            raise RuntimeError(f'router_replay_mode="R3" replays the sampler-reported MoE routing, but '
+                               f'{len(missing)} of {len(trajs)} rollout trajectories carry none (first: '
+                               f'{missing[0]!r}): the sampling engine did not export routed_experts. Use '
+                               'router_replay_mode="R2" to RECORD the routing on the training model instead, '
+                               'or "disabled" to recompute it.')
 
-    @remote_function(dispatch='all', collect='first', lazy_collect=True, stash=(0,))
+    @remote_function(dispatch='all', collect='first', lazy_collect=True, stash=(0, ))
     def __call__(self, trajs: Sequence[Dict[str, Any]], recorded: Any, **kwargs) -> Tuple[List[Dict[str, Any]]]:
         routed_rows = recorded.get('routed_experts') if isinstance(recorded, dict) else None
         if routed_rows is None:
-            raise RuntimeError(
-                'router_replay_mode="R2" asked the training model to RECORD its MoE routing, but the '
-                'forward returned none. The policy must be an MoE model built with routing replay '
-                'enabled; a dense policy has no expert routing to record (use "disabled").')
+            raise RuntimeError('router_replay_mode="R2" asked the training model to RECORD its MoE routing, but the '
+                               'forward returned none. The policy must be an MoE model built with routing replay '
+                               'enabled; a dense policy has no expert routing to record (use "disabled").')
         tensors = routed_rows if isinstance(routed_rows, (list, tuple)) else [routed_rows]
         rows = [tensor[index] for tensor in tensors for index in range(tensor.shape[0])]
         if len(rows) != len(trajs):

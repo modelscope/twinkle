@@ -1,7 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-from typing import Any, Dict, List, Optional, Sequence, Union
-
 import torch
+from typing import Any, Dict, List, Optional, Sequence, Union
 
 from .base import Advantage
 from .gpg import GPGAdvantage

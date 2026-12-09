@@ -30,22 +30,27 @@ class TaskSpec:
 
 
 TASKS = {
-    'causal_lm': TaskSpec(),
+    'causal_lm':
+    TaskSpec(),
     # value/seq_cls/reranker are dual-path: legacy self-built head vs attached-head readout,
     # decided at forward time by whether the model carries the head (TaskSpec.carries_task_head).
-    'value': TaskSpec(requires_logps=False, readout=('task_head',)),
-    'embedding': TaskSpec(
+    'value':
+    TaskSpec(requires_logps=False, readout=('task_head', )),
+    'embedding':
+    TaskSpec(
         requires_logps=False, token_level_labels=False, postprocess='_postprocess_embedding', micro_batchable=False),
-    'seq_cls': TaskSpec(
-        requires_logps=False, token_level_labels=False, postprocess='_postprocess_seq_cls', readout=('task_head',)),
-    'reranker': TaskSpec(
-        requires_logps=False, token_level_labels=False, postprocess='_postprocess_seq_cls', readout=('task_head',)),
-    'generative_reranker': TaskSpec(
-        requires_logps=False, token_level_labels=False, postprocess='_postprocess_generative_reranker'
-    ),
+    'seq_cls':
+    TaskSpec(
+        requires_logps=False, token_level_labels=False, postprocess='_postprocess_seq_cls', readout=('task_head', )),
+    'reranker':
+    TaskSpec(
+        requires_logps=False, token_level_labels=False, postprocess='_postprocess_seq_cls', readout=('task_head', )),
+    'generative_reranker':
+    TaskSpec(requires_logps=False, token_level_labels=False, postprocess='_postprocess_generative_reranker'),
     # Decision loaders attach a plain head ('task_head') or a load-time custom forward
     # ('task_forward'); backends dispatch by these readout kinds, never by task name.
-    'decision': TaskSpec(
+    'decision':
+    TaskSpec(
         requires_logps=False, token_level_labels=False, readout=('task_head', 'task_forward'), micro_batchable=False),
 }
 

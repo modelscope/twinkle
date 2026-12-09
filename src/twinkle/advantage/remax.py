@@ -2,9 +2,8 @@
 from typing import TYPE_CHECKING, List, Literal, Union
 
 from twinkle import remote_class, remote_function
-
-from .base import Advantage
 from ._utils import apply_kl_in_reward, reduce_rewards
+from .base import Advantage
 
 if TYPE_CHECKING:
     import torch
@@ -22,14 +21,16 @@ class ReMaxAdvantage(Advantage):
     shape ``[N]`` with one baseline value per sample.
     """
 
-    @remote_function(execute='first', collect='first', lazy_collect=False, stash=(0,))
+    @remote_function(execute='first', collect='first', lazy_collect=False, stash=(0, ))
     def __call__(self, trajs, **kwargs):
         """Trajectories and forward lanes in, training-target columns out -- see :class:`Advantage`."""
         return self._call(trajs, **kwargs)
 
     def _probe_inputs(self, traj, score) -> dict:
         """ReMax subtracts a per-sample greedy baseline: record the raw one beside the score row."""
-        return {**super()._probe_inputs(traj, score), 'baseline_raw': (score.get('rewards') or {}).get('baseline') or {}}
+        return {
+            **super()._probe_inputs(traj, score), 'baseline_raw': (score.get('rewards') or {}).get('baseline') or {}
+        }
 
     def _per_sequence(self,
                       rewards: Union['torch.Tensor', List[float]],

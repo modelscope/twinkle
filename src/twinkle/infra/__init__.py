@@ -5,13 +5,12 @@ Submodules read the globals through this module object at call time, so a later 
 is honoured.
 """
 import json
+import numpy as np
 import os
 from typing import Any, Dict, List, Literal, Optional
 
-import numpy as np
 from twinkle.notifier import Notifier
 from twinkle.utils import DeviceGroup, DeviceMesh, Platform, get_logger, requires
-
 from . import _torch_setup
 from .dispatch import _collect_func, _dispatch_args, _get_device_mesh_param_name, remote_class, remote_function
 
@@ -95,10 +94,9 @@ def initialize(mode: Literal['local', 'ray'] = 'local',
     if mode == 'ray' and os.environ.get('TORCHELASTIC_USE_AGENT_STORE', '').lower() == 'true':
         # torchrun's TORCHELASTIC_USE_AGENT_STORE is inherited by Ray workers and hangs their
         # process-group rendezvous; a ray driver must be one plain process (torchrun => mode='local').
-        raise ValueError(
-            "mode='ray' cannot be started by torchrun: the launcher's TORCHELASTIC_USE_AGENT_STORE=True "
-            "is inherited by every Ray worker and hangs their process-group initialisation. Start the "
-            "driver as a plain process, or run with mode='local' (--mode local) under torchrun.")
+        raise ValueError("mode='ray' cannot be started by torchrun: the launcher's TORCHELASTIC_USE_AGENT_STORE=True "
+                         'is inherited by every Ray worker and hangs their process-group initialisation. Start the '
+                         "driver as a plain process, or run with mode='local' (--mode local) under torchrun.")
     _mode = mode
     _name = name
     _lazy_collect = lazy_collect
@@ -283,8 +281,8 @@ def get_device_placement(device_group=None) -> str:
                     lines.append(box_line(f"  │  Parallelism: {', '.join(parallelism)}"))
 
                 # Mesh layout
-                lines.append(box_line(f'  │'))
-                lines.append(box_line(f'  └─ Mesh Layout:'))
+                lines.append(box_line('  │'))
+                lines.append(box_line('  └─ Mesh Layout:'))
                 lines.extend(render_mesh_grid(mesh.mesh, mesh.mesh_dim_names or []))
 
         lines.append(box_line(''))

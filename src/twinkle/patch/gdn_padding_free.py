@@ -1,11 +1,10 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 
+import torch
 from functools import wraps
 from inspect import unwrap
-from typing import Optional
-
-import torch
 from transformers.utils.import_utils import is_flash_linear_attention_available
+from typing import Optional
 
 from twinkle import Platform
 from twinkle.patch import Patch
@@ -70,10 +69,10 @@ def _patch_gdn_kernels_for_cu_seqlens(
 
     native_globals = any(
         instruction.opname == 'LOAD_GLOBAL' and instruction.argval in {'causal_conv1d_fn', 'causal_conv1d_forward'}
-        for instruction in get_instructions(unwrap(origin_forward))
-    )
+        for instruction in get_instructions(unwrap(origin_forward)))
     conv_namespace = mod.__dict__ if 'causal_conv1d_fn' in mod.__dict__ and not native_globals else modeling_globals
-    chunk_namespace = mod.__dict__ if 'chunk_gated_delta_rule' in mod.__dict__ and not native_globals else modeling_globals
+    chunk_namespace = (
+        mod.__dict__ if 'chunk_gated_delta_rule' in mod.__dict__ and not native_globals else modeling_globals)
     chunk_name = 'chunk_gated_delta_rule' if chunk_namespace is mod.__dict__ else 'torch_chunk_gated_delta_rule'
     old_conv_fn = conv_namespace['causal_conv1d_fn']
     old_chunk_rule = chunk_namespace[chunk_name]
@@ -86,7 +85,11 @@ def _patch_gdn_kernels_for_cu_seqlens(
             kwargs.pop('seq_idx', None)
             kwargs.pop('backend', None)
             return causal_conv1d_channel_first(
-                causal_conv1d, hidden_states, weight, bias, activation,
+                causal_conv1d,
+                hidden_states,
+                weight,
+                bias,
+                activation,
                 cu_seqlens=cu_seqlens.to(dtype=torch.int32, device=hidden_states.device),
             )
     else:
@@ -116,8 +119,11 @@ def _patch_gdn_kernels_for_cu_seqlens(
     chunk_namespace[chunk_name] = chunk_gated_delta_rule_wrapper
     try:
         # Bound kernel wrappers own sequence boundaries; native forwards must not leak FA metadata to FLA.
-        forward_kwargs = {key: value for key, value in forward_kwargs.items()
-                          if key not in {'cu_seq_lens_q', 'cu_seq_lens_k', 'max_length_q', 'max_length_k'}}
+        forward_kwargs = {
+            key: value
+            for key, value in forward_kwargs.items()
+            if key not in {'cu_seq_lens_q', 'cu_seq_lens_k', 'max_length_q', 'max_length_k'}
+        }
         return call_with_supported_kwargs(origin_forward, mod, *forward_args, **forward_kwargs)
     finally:
         conv_namespace['causal_conv1d_fn'] = old_conv_fn
@@ -146,8 +152,8 @@ class GatedDeltaNetPaddingFreePatch(Patch):
             if not on_npu and getattr(gated_delta_net_cls, '_twinkle_sp_linear_patched', False):
                 continue
 
-            if decoder_layer_cls is not None and not getattr(
-                    decoder_layer_cls, '_twinkle_padding_free_cu_seqlens_patched', False):
+            if decoder_layer_cls is not None and not getattr(decoder_layer_cls,
+                                                             '_twinkle_padding_free_cu_seqlens_patched', False):
                 origin_decoder_forward = decoder_layer_cls.forward
 
                 def decoder_forward(
@@ -220,12 +226,12 @@ class GatedDeltaNetPaddingFreePatch(Patch):
                 ):
                     if cu_seq_lens_q is not None and getattr(type(mod), '_twinkle_sp_linear_patched', False):
                         from twinkle.model.transformers.strategy.sequence_parallel import _attention_context
-                        from twinkle.model.transformers.strategy.sequence_parallel.linear_attention_sp import (
-                            _sp_is_enabled,
-                        )
+                        from twinkle.model.transformers.strategy.sequence_parallel.linear_attention_sp import \
+                            _sp_is_enabled
 
-                        context = (extra_kwargs['sequence_parallel_context']
-                                   if 'sequence_parallel_context' in extra_kwargs else _attention_context(mod))
+                        context = (
+                            extra_kwargs['sequence_parallel_context']
+                            if 'sequence_parallel_context' in extra_kwargs else _attention_context(mod))
                         if _sp_is_enabled(context):
                             cu_seq_lens_q = None  # SP owns packed metadata.
                     if cu_seq_lens_q is None:

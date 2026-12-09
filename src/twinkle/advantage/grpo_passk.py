@@ -2,9 +2,8 @@
 from typing import TYPE_CHECKING, List, Literal, Union
 
 from twinkle import remote_class, remote_function
-
-from .base import Advantage
 from ._utils import apply_kl_in_reward, nanstd, reduce_rewards
+from .base import Advantage
 
 if TYPE_CHECKING:
     import torch
@@ -23,7 +22,7 @@ class GRPOPassKAdvantage(Advantage):
     Requires at least 2 samples per group (num_generations >= 2).
     """
 
-    @remote_function(execute='first', collect='first', lazy_collect=False, stash=(0,))
+    @remote_function(execute='first', collect='first', lazy_collect=False, stash=(0, ))
     def __call__(self, trajs, **kwargs):
         """Trajectories and forward lanes in, training-target columns out -- see :class:`Advantage`."""
         return self._call(trajs, **kwargs)
@@ -66,7 +65,8 @@ class GRPOPassKAdvantage(Advantage):
         if num_generations < 2:
             raise ValueError('GRPO-Pass@k requires num_generations >= 2')
         if rewards.numel() % num_generations != 0:
-            raise ValueError(f'rewards numel ({rewards.numel()}) must be divisible by num_generations ({num_generations})')
+            raise ValueError(
+                f'rewards numel ({rewards.numel()}) must be divisible by num_generations ({num_generations})')
 
         K = num_generations
         grouped = rewards.view(-1, K)

@@ -287,8 +287,11 @@ class GRPOMetric(Metric):
             except TypeError:
                 lens.append(1)
         self.n_sampler_given += sum(lens)
-        cov = align_logps_to_mask([[1.0] * n for n in lens], mask, logps_raw.dtype,
-                                  strict=False, broadcast_scalar=False)
+        cov = align_logps_to_mask([[1.0] * n for n in lens],
+                                  mask,
+                                  logps_raw.dtype,
+                                  strict=False,
+                                  broadcast_scalar=False)
         if cov is None:
             return
         valid = cov * mask_f

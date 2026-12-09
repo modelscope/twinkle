@@ -247,8 +247,13 @@ class HCCLCheckpointEngine(CheckpointEngine):
             rendezvous = Rendezvous(master_metadata.dist_ip, master_metadata.dist_port, group_name=self.group_name)
             # An indexed device rather than a bare 'npu': a worker spanning several NPUs has an
             # ambiguous ambient device, and the buffers were allocated on this one.
-            self._comm = create_communicator(rendezvous, rank, world_size, torch.device(self._buffer_device),
-                                             backend='hccl', socket_env=master_metadata.hccl_env or None)
+            self._comm = create_communicator(
+                rendezvous,
+                rank,
+                world_size,
+                torch.device(self._buffer_device),
+                backend='hccl',
+                socket_env=master_metadata.hccl_env or None)
         else:
             assert self.rank == rank
             assert self.world_size == world_size
@@ -425,8 +430,8 @@ class HCCLCheckpointEngine(CheckpointEngine):
         elapsed = time.time() - start_time
         bandwidth = total_bytes / elapsed / (1024 * 1024 * 1024) if elapsed > 0 else 0.0
         logger.info(f'full-sync send_weights done: rank={self.rank}, params={total_params}, chunks={total_chunks}, '
-                       f'payload={total_bytes / (1 << 20):.1f}MB ({total_bytes / (1 << 30):.2f}GB), '
-                       f'time={elapsed:.2f}s, bandwidth={bandwidth:.2f} GB/s')
+                    f'payload={total_bytes / (1 << 20):.1f}MB ({total_bytes / (1 << 30):.2f}GB), '
+                    f'time={elapsed:.2f}s, bandwidth={bandwidth:.2f} GB/s')
 
     @torch.no_grad()
     async def receive_weights(self) -> AsyncGenerator[tuple[str, torch.Tensor]]:
@@ -513,5 +518,5 @@ class HCCLCheckpointEngine(CheckpointEngine):
         elapsed = time.time() - start_time
         bandwidth = total_bytes / elapsed / (1024 * 1024 * 1024) if elapsed > 0 else 0.0
         logger.info(f'full-sync receive_weights done: rank={self.rank}, params={total_params}, chunks={total_chunks}, '
-                       f'payload={total_bytes / (1 << 20):.1f}MB ({total_bytes / (1 << 30):.2f}GB), '
-                       f'time={elapsed:.2f}s, bandwidth={bandwidth:.2f} GB/s')
+                    f'payload={total_bytes / (1 << 20):.1f}MB ({total_bytes / (1 << 30):.2f}GB), '
+                    f'time={elapsed:.2f}s, bandwidth={bandwidth:.2f} GB/s')

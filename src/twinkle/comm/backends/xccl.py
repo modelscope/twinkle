@@ -7,17 +7,17 @@ lowest-rank member over direct TCP sockets (relay mode). Only ``broadcast`` is a
 collective; ``barrier`` runs through the rendezvous store, valid right after ``create``.
 """
 from __future__ import annotations
+
 import os
 import pickle
 import socket
 import struct
 import time
+import torch
+import torch.distributed as dist
 from collections.abc import Sequence
 from datetime import timedelta
 from typing import Any
-
-import torch
-import torch.distributed as dist
 
 from ..base import Communicator, Rendezvous, Work
 
@@ -63,9 +63,9 @@ def _sock_send_tensor(sock, tensor: torch.Tensor) -> None:
 
 def _sock_recv_tensor(sock, device: torch.device) -> torch.Tensor:
     """Receive a tensor sent by ``_sock_send_tensor`` onto ``device``."""
-    (mlen,) = struct.unpack('!Q', _recv_exact(sock, 8))
+    (mlen, ) = struct.unpack('!Q', _recv_exact(sock, 8))
     dtype, shape = pickle.loads(bytes(_recv_exact(sock, mlen)))
-    (nbytes,) = struct.unpack('!Q', _recv_exact(sock, 8))
+    (nbytes, ) = struct.unpack('!Q', _recv_exact(sock, 8))
     buf = _recv_exact(sock, nbytes)
     flat = torch.frombuffer(buf, dtype=torch.uint8)
     return flat.view(dtype).reshape(shape).to(device)
@@ -146,8 +146,7 @@ class _RelayPG:
     device-to-device XCCL path.
     """
 
-    def __init__(self, rank: int, world_size: int, members: list[int],
-                 excluded: list[int], pg, device: torch.device):
+    def __init__(self, rank: int, world_size: int, members: list[int], excluded: list[int], pg, device: torch.device):
         self.rank = rank
         self.world_size = world_size
         self.members = members
@@ -181,7 +180,7 @@ class _RelayPG:
                     continue
                 conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                 conn.settimeout(_RELAY_IO_TIMEOUT)
-                (peer,) = struct.unpack('!I', bytes(_recv_exact(conn, 4)))
+                (peer, ) = struct.unpack('!I', bytes(_recv_exact(conn, 4)))
                 conns[peer] = conn
             self._listen = srv
             self._conns = conns
@@ -262,8 +261,8 @@ class XCCLCommunicator(Communicator):
 
     backend_name = 'xccl'
 
-    def __init__(self, rank: int, world_size: int, device: torch.device, store: dist.Store,
-                 group_name: str, timeout: timedelta) -> None:
+    def __init__(self, rank: int, world_size: int, device: torch.device, store: dist.Store, group_name: str,
+                 timeout: timedelta) -> None:
         super().__init__(rank, world_size, device)
         self._store = store
         self._group_name = group_name
@@ -341,8 +340,14 @@ class XCCLCommunicator(Communicator):
 
     def _xccl_pg(self, name: str, ranks: Sequence[int]):
         """One XCCL group over ``ranks``, with a group id unique per live group."""
-        return _build_xccl_pg(self._store, name, ranks, self.rank, self.device,
-                              group_id=f'{self._group_id}/{name}', timeout=self._timeout)
+        return _build_xccl_pg(
+            self._store,
+            name,
+            ranks,
+            self.rank,
+            self.device,
+            group_id=f'{self._group_id}/{name}',
+            timeout=self._timeout)
 
     def _broadcast(self, tensor: torch.Tensor, src: int, async_op: bool) -> Work | None:
         self._pg.broadcast(tensor, src)
@@ -354,8 +359,7 @@ class XCCLCommunicator(Communicator):
         gen = self._barrier_gen
         self._barrier_gen += 1
         self._store.set(f'{self._group_name}_bar{gen}_{self.rank}', b'1')
-        _store_wait(self._store, [f'{self._group_name}_bar{gen}_{r}' for r in range(self.world_size)],
-                    self._timeout)
+        _store_wait(self._store, [f'{self._group_name}_bar{gen}_{r}' for r in range(self.world_size)], self._timeout)
 
     def _destroy(self) -> None:
         if self._relay is not None:

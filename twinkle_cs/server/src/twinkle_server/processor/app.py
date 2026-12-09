@@ -4,14 +4,14 @@ from __future__ import annotations
 import asyncio
 import os
 from fastapi import FastAPI
-from typing import Any
-
-from twinkle import DeviceGroup, get_logger
 from twinkle_server.config.application_spec import validate_processor_replicas
 from twinkle_server.deployment import LazyCleanupMixin, bind_deployment, build_deployment_app
 from twinkle_server.runtime import init_twinkle_runtime
 from twinkle_server.session_resource import ProcessorManagerMixin
 from twinkle_server.state import ServerState, get_server_state
+from typing import Any
+
+from twinkle import DeviceGroup, get_logger
 from .twinkle_handlers import _register_processor_routes
 
 logger = get_logger()

@@ -31,9 +31,8 @@ match -- exclusivity reproduces first-match-wins on megatron.
 from __future__ import annotations
 
 import fnmatch
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
-
 from torch import nn
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from twinkle.utils import deep_getattr, get_logger
 
@@ -66,7 +65,7 @@ def _match_name(logical: str, name_spec: Any) -> bool:
     return any(fnmatch.fnmatch(logical, pattern) for pattern in patterns)
 
 
-def _match_tower(logical: str, role: str, tower_prefixes: Dict[str, List[str]]) -> bool:
+def _match_tower(logical: str, role: str, tower_prefixes: dict[str, list[str]]) -> bool:
     return any(logical.startswith(prefix) for prefix in tower_prefixes[role])
 
 
@@ -81,9 +80,8 @@ def _transformers_module_type_resolver(model) -> Callable[[Any, str, str], bool]
     def resolve(param: Any, raw_name: str, module_type: str) -> bool:
         module_cls = getattr(nn, module_type, None)
         if not isinstance(module_cls, type):
-            raise ValueError(
-                f"param_groups module_type {module_type!r} is not a torch.nn class; the transformers "
-                f"backend resolves module_type by isinstance against torch.nn.<module_type>.")
+            raise ValueError(f'param_groups module_type {module_type!r} is not a torch.nn class; the transformers '
+                             f'backend resolves module_type by isinstance against torch.nn.<module_type>.')
         drop = 2 if 'lora' in raw_name else 1
         parent_path = '.'.join(raw_name.split('.')[:-drop])
         parent = deep_getattr(model, parent_path) if parent_path else None
@@ -103,16 +101,14 @@ def _megatron_module_type_resolver() -> Callable[[Any, str, str], bool]:
     def resolve(param: Any, raw_name: str, module_type: str) -> bool:
         if module_type == 'Embedding':
             return bool(getattr(param, 'is_embedding_or_output_parameter', False))
-        raise ValueError(
-            f"param_groups module_type {module_type!r} cannot be resolved on the megatron backend; "
-            f"only 'Embedding' is supported there (via is_embedding_or_output_parameter).")
+        raise ValueError(f'param_groups module_type {module_type!r} cannot be resolved on the megatron backend; '
+                         f"only 'Embedding' is supported there (via is_embedding_or_output_parameter).")
 
     return resolve
 
 
-def _rule_matches(rule: Dict[str, Any], *, logical: str, param: Any, raw_name: str,
-                  tower_prefixes: Dict[str, List[str]],
-                  resolve_module_type: Callable[[Any, str, str], bool]) -> bool:
+def _rule_matches(rule: dict[str, Any], *, logical: str, param: Any, raw_name: str,
+                  tower_prefixes: dict[str, list[str]], resolve_module_type: Callable[[Any, str, str], bool]) -> bool:
     match = rule['match']
     if 'tower' in match and not _match_tower(logical, match['tower'], tower_prefixes):
         return False
@@ -125,21 +121,22 @@ def _rule_matches(rule: Dict[str, Any], *, logical: str, param: Any, raw_name: s
     return True
 
 
-def _first_match(spec: Sequence[Dict[str, Any]], *, logical: str, param: Any, raw_name: str,
-                 tower_prefixes: Dict[str, List[str]],
-                 resolve_module_type: Callable[[Any, str, str], bool]) -> Optional[int]:
+def _first_match(spec: Sequence[dict[str, Any]], *, logical: str, param: Any, raw_name: str,
+                 tower_prefixes: dict[str, list[str]], resolve_module_type: Callable[[Any, str, str],
+                                                                                     bool]) -> int | None:
     for index, rule in enumerate(spec):
-        if _rule_matches(rule,
-                         logical=logical,
-                         param=param,
-                         raw_name=raw_name,
-                         tower_prefixes=tower_prefixes,
-                         resolve_module_type=resolve_module_type):
+        if _rule_matches(
+                rule,
+                logical=logical,
+                param=param,
+                raw_name=raw_name,
+                tower_prefixes=tower_prefixes,
+                resolve_module_type=resolve_module_type):
             return index
     return None
 
 
-def _rule_lr(rule: Dict[str, Any], base_lr: Optional[float]) -> Optional[float]:
+def _rule_lr(rule: dict[str, Any], base_lr: float | None) -> float | None:
     if 'lr' in rule:
         return float(rule['lr'])
     if 'lr_mult' in rule:
@@ -169,16 +166,15 @@ def validate_param_groups_spec(spec: Any) -> None:
             raise ValueError(f'param_groups rule {index} changes neither lr nor weight_decay; nothing to apply')
 
 
-def _check_tower_roles(spec: Sequence[Dict[str, Any]], tower_prefixes: Dict[str, List[str]]) -> None:
+def _check_tower_roles(spec: Sequence[dict[str, Any]], tower_prefixes: dict[str, list[str]]) -> None:
     for index, rule in enumerate(spec):
         role = rule['match'].get('tower')
         if role is not None and role not in tower_prefixes:
-            raise ValueError(
-                f'param_groups rule {index} references tower role {role!r}, which this backend does not '
-                f'resolve (known roles: {sorted(tower_prefixes)}).')
+            raise ValueError(f'param_groups rule {index} references tower role {role!r}, which this backend does not '
+                             f'resolve (known roles: {sorted(tower_prefixes)}).')
 
 
-def _rule_is_noop(rule: Dict[str, Any], base_lr: Optional[float]) -> bool:
+def _rule_is_noop(rule: dict[str, Any], base_lr: float | None) -> bool:
     """True when a rule re-assigns the base lr and inherits weight decay, so it changes nothing.
 
     Such a rule only *claims* parameters for ordering under first-match-wins; matching zero of
@@ -193,8 +189,10 @@ def _rule_is_noop(rule: Dict[str, Any], base_lr: Optional[float]) -> bool:
     return True
 
 
-def _warn_unmatched(spec: Sequence[Dict[str, Any]], matched: Sequence[int],
-                    tower_prefixes: Dict[str, List[str]], base_lr: Optional[float] = None) -> None:
+def _warn_unmatched(spec: Sequence[dict[str, Any]],
+                    matched: Sequence[int],
+                    tower_prefixes: dict[str, list[str]],
+                    base_lr: float | None = None) -> None:
     """Surface a per-tower learning rate that caught nothing.
 
     Only ``tower`` rules are checked (each maps onto a user knob like ``vit_lr`` / ``aligner_lr``);
@@ -208,16 +206,15 @@ def _warn_unmatched(spec: Sequence[Dict[str, Any]], matched: Sequence[int],
         if role is None or _rule_is_noop(rule, base_lr):
             continue
         if tower_prefixes.get(role):
-            logger.warning(
-                f'param_groups rule {index} sets a {role} learning rate but matched 0 trainable '
-                f'parameters, so it has no effect. That tower is frozen -- check freeze_vit / '
-                f'freeze_aligner / freeze_llm and target_modules.')
+            logger.warning(f'param_groups rule {index} sets a {role} learning rate but matched 0 trainable '
+                           f'parameters, so it has no effect. That tower is frozen -- check freeze_vit / '
+                           f'freeze_aligner / freeze_llm and target_modules.')
         else:
             logger.warning(f'param_groups rule {index} sets a {role} learning rate but this model has no '
                            f'{role} part, so it has no effect.')
 
 
-def resolve_tower_prefixes(model_arch: Optional[Dict[str, Any]]) -> Dict[str, List[str]]:
+def resolve_tower_prefixes(model_arch: dict[str, Any] | None) -> dict[str, list[str]]:
     """Resolve the tower roles from a serializable ModelArch mapping (transformers backend).
 
     HF module-name prefixes, the space a transformers ``named_parameters()`` (after
@@ -228,7 +225,7 @@ def resolve_tower_prefixes(model_arch: Optional[Dict[str, Any]]) -> Dict[str, Li
     return {role: list(model_arch.get(role) or []) for role in TOWER_ROLES}
 
 
-def resolve_megatron_tower_prefixes(model_chunks: Sequence[Any]) -> Dict[str, List[str]]:
+def resolve_megatron_tower_prefixes(model_chunks: Sequence[Any]) -> dict[str, list[str]]:
     """Resolve the tower roles from a live megatron model (mcore module-name space).
 
     mcore-bridge declares the partition on the model: a ``MultimodalGPTModel``'s LLM sits under
@@ -236,7 +233,7 @@ def resolve_megatron_tower_prefixes(model_chunks: Sequence[Any]) -> Dict[str, Li
     (relative to ``visual``) as class attributes, so they resolve on every pipeline rank. A plain
     ``GPTModel`` has no ``visual_cls``: every prefix stays empty and no tower rule matches.
     """
-    prefixes: Dict[str, List[str]] = {role: [] for role in TOWER_ROLES}
+    prefixes: dict[str, list[str]] = {role: [] for role in TOWER_ROLES}
     for chunk in model_chunks:
         core = chunk
         while hasattr(core, 'module'):  # unwrap DDP / Float16Module down to the mcore model
@@ -251,11 +248,8 @@ def resolve_megatron_tower_prefixes(model_chunks: Sequence[Any]) -> Dict[str, Li
     return prefixes
 
 
-def apply_param_groups_spec(groups: List[dict],
-                            spec: Sequence[Dict[str, Any]],
-                            *,
-                            model,
-                            tower_prefixes: Dict[str, List[str]]) -> List[dict]:
+def apply_param_groups_spec(groups: list[dict], spec: Sequence[dict[str, Any]], *, model,
+                            tower_prefixes: dict[str, list[str]]) -> list[dict]:
     """Split transformers param groups by the spec, preserving each group's decay class.
 
     Runs after ``_create_param_group`` (so the decay / no-decay split and ``param_names`` exist) and
@@ -267,25 +261,25 @@ def apply_param_groups_spec(groups: List[dict],
     resolve_module_type = _transformers_module_type_resolver(model)
     # Each group's own lr is the base its rules' absolute lr is compared against; the last one
     # survives to _warn_unmatched (all groups carry the same optimizer lr in practice).
-    base_lr: Optional[float] = None
+    base_lr: float | None = None
     matched = [0] * len(spec)
-    new_groups: List[dict] = []
+    new_groups: list[dict] = []
     for group in groups:
         if 'param_names' not in group:
-            raise ValueError(
-                'param_groups_spec needs param groups carrying "param_names" (as built by '
-                'TransformersModel._create_param_group); a group without names cannot be split by '
-                'name / tower / module_type.')
+            raise ValueError('param_groups_spec needs param groups carrying "param_names" (as built by '
+                             'TransformersModel._create_param_group); a group without names cannot be split by '
+                             'name / tower / module_type.')
         base_lr = group.get('lr')
         base_wd = group.get('weight_decay', 0.0)
-        buckets: Dict[int, Tuple[List[Any], List[str]]] = {}
+        buckets: dict[int, tuple[list[Any], list[str]]] = {}
         for raw_name, param in zip(group['param_names'], group['params']):
-            rule_index = _first_match(spec,
-                                      logical=_logical_name(raw_name),
-                                      param=param,
-                                      raw_name=raw_name,
-                                      tower_prefixes=tower_prefixes,
-                                      resolve_module_type=resolve_module_type)
+            rule_index = _first_match(
+                spec,
+                logical=_logical_name(raw_name),
+                param=param,
+                raw_name=raw_name,
+                tower_prefixes=tower_prefixes,
+                resolve_module_type=resolve_module_type)
             key = -1 if rule_index is None else rule_index
             if rule_index is not None:
                 matched[rule_index] += 1
@@ -317,12 +311,12 @@ def apply_param_groups_spec(groups: List[dict],
     return new_groups
 
 
-def build_param_group_overrides(spec: Sequence[Dict[str, Any]],
+def build_param_group_overrides(spec: Sequence[dict[str, Any]],
                                 *,
                                 model_chunks: Sequence[Any],
-                                tower_prefixes: Dict[str, List[str]],
+                                tower_prefixes: dict[str, list[str]],
                                 base_lr: float,
-                                base_min_lr: float = 0.0) -> Dict[Any, Dict[str, Any]]:
+                                base_min_lr: float = 0.0) -> dict[Any, dict[str, Any]]:
     """Translate the spec into mcore ``{ParamKey: ParamGroupOverride}`` for the megatron backend.
 
     Layered on top of ``get_standard_config_overrides(config)`` so mcore's default bias / length-1
@@ -343,34 +337,36 @@ def build_param_group_overrides(spec: Sequence[Dict[str, Any]],
         for raw_name, param in chunk.named_parameters():
             if not param.requires_grad:
                 continue
-            rule_index = _first_match(spec,
-                                      logical=_logical_name(raw_name),
-                                      param=param,
-                                      raw_name=raw_name,
-                                      tower_prefixes=tower_prefixes,
-                                      resolve_module_type=resolve_module_type)
+            rule_index = _first_match(
+                spec,
+                logical=_logical_name(raw_name),
+                param=param,
+                raw_name=raw_name,
+                tower_prefixes=tower_prefixes,
+                resolve_module_type=resolve_module_type)
             if rule_index is not None:
                 matched[rule_index] += 1
     _warn_unmatched(spec, matched, tower_prefixes, base_lr)
 
-    overrides: Dict[Any, Dict[str, Any]] = {}
+    overrides: dict[Any, dict[str, Any]] = {}
     for index, rule in enumerate(spec):
 
         def make_predicate(rule_index: int) -> Callable[[Any, str], bool]:
 
             def predicate(param: Any, name: str) -> bool:
-                first = _first_match(spec,
-                                     logical=_logical_name(name),
-                                     param=param,
-                                     raw_name=name,
-                                     tower_prefixes=tower_prefixes,
-                                     resolve_module_type=resolve_module_type)
+                first = _first_match(
+                    spec,
+                    logical=_logical_name(name),
+                    param=param,
+                    raw_name=name,
+                    tower_prefixes=tower_prefixes,
+                    resolve_module_type=resolve_module_type)
                 return first == rule_index
 
             return predicate
 
         group_lr = _rule_lr(rule, base_lr)
-        override: Dict[str, Any] = {'max_lr': group_lr}
+        override: dict[str, Any] = {'max_lr': group_lr}
         if base_lr:
             override['min_lr'] = base_min_lr * (group_lr / base_lr)
         weight_decay = rule.get('weight_decay')
@@ -379,7 +375,7 @@ def build_param_group_overrides(spec: Sequence[Dict[str, Any]],
             # cannot zero out an explicitly requested decay.
             override['start_wd'] = override['end_wd'] = weight_decay
             override['wd_mult'] = 1.0
-        key = ParamKey(with_name_predicate=ParamWithNamePredicate(
-            name=f'param_groups_rule_{index}', fn=make_predicate(index)))
+        key = ParamKey(
+            with_name_predicate=ParamWithNamePredicate(name=f'param_groups_rule_{index}', fn=make_predicate(index)))
         overrides[key] = override
     return overrides

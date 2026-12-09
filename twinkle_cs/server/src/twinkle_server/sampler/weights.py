@@ -5,11 +5,11 @@ import asyncio
 import glob
 import os
 from contextlib import asynccontextmanager
-
-from twinkle.hub import HubOperation
 from twinkle_server.checkpoint import create_checkpoint_manager
 from twinkle_server.checkpoint.checkpoint_manager import await_checkpoint_io
 from twinkle_server.exceptions import RequestRejectedError
+
+from twinkle.hub import HubOperation
 
 
 def is_full_checkpoint(resolved_uri: str | None) -> bool:
@@ -49,7 +49,9 @@ async def sample_with_checkpoint(service, request, token, uri, generate, *, clie
     if not uri:
         return await sample_with_weights(service, None, generate)
     async with hold_sampling_checkpoint(
-        token, uri, physical_path=request.scope.get('state', {}).get('checkpoint_path'),
+            token,
+            uri,
+            physical_path=request.scope.get('state', {}).get('checkpoint_path'),
     ) as (path, _):
         if client_type == 'tinker' and path and not await asyncio.to_thread(os.path.exists, path):
             raise RequestRejectedError(f'Adapter URI {uri} does not exist. Please check the model path.')

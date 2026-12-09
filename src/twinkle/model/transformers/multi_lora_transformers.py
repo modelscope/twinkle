@@ -20,8 +20,7 @@ from twinkle.utils import get_logger
 from ..base import ModelLoaderProtocol
 from ..multi_lora import MultiLora, MultiLoraTaskHeadSlots
 from ..tasks import get_task_spec_obj
-from .transformers import CHECKPOINT_ADAPTER_NAME, OptimizerGroup, TransformersModel, \
-    _default_adapter_name
+from .transformers import CHECKPOINT_ADAPTER_NAME, OptimizerGroup, TransformersModel, _default_adapter_name
 
 logger = get_logger()
 
@@ -140,8 +139,10 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
             from twinkle.kernel import kernelize, select_kernel_ops
             kernelize(self.model, select_kernel_ops(kernels))
         if gradient_checkpointing:
-            self.model.gradient_checkpointing_enable(
-                gradient_checkpointing_kwargs={'use_reentrant': False, **(gradient_checkpointing_kwargs or {})})
+            self.model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={
+                'use_reentrant': False,
+                **(gradient_checkpointing_kwargs or {})
+            })
         self.model = self.multi_adapter.patch(self.model, target_modules=target_modules, lora_config=self.lora_config)
         # PEFT creates LoRA parameters in FP32; align the preallocated slots before FSDP2
         # records their parameter and gradient dtypes.
@@ -189,8 +190,7 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
         # PEFT freezes inactive slots. DDP must nevertheless register all slots,
         # since a later tenant may activate any of them on this resident model.
         head_slots = self.task_head_slots
-        head_ctx = (head_slots.trainable_slots(self._task_head_host())
-                    if head_slots is not None else nullcontext())
+        head_ctx = (head_slots.trainable_slots(self._task_head_host()) if head_slots is not None else nullcontext())
         with self.multi_adapter.trainable_slots(), head_ctx:
             super()._lazy_wrap_model()
             # Reset must restore the synchronized (and possibly sharded) basis,
@@ -204,27 +204,28 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
         only the transformers device/dtype placement is backend-specific and stays here."""
         standard = get_task_spec_obj(MultiLoraTaskHeadSlots.STANDARD_HEAD)
         loader = self.task_head_slots.decision_loader
-        builders = {MultiLoraTaskHeadSlots.STANDARD_HEAD: lambda: standard.align_head(
-            self._task_head_host(), standard.build_head(self.hf_config, self.max_num_labels))}
+        builders = {
+            MultiLoraTaskHeadSlots.STANDARD_HEAD:
+            lambda: standard.align_head(self._task_head_host(), standard.build_head(self.hf_config, self.max_num_labels)
+                                        )
+        }
         if loader is not None:
             decision = get_task_spec_obj(MultiLoraTaskHeadSlots.DECISION_HEAD)
             builders[MultiLoraTaskHeadSlots.DECISION_HEAD] = lambda: decision.align_head(
-                self._task_head_host(),
-                self._build_task_head('decision', loader, None))
+                self._task_head_host(), self._build_task_head('decision', loader, None))
         self.task_head_slots.build(self._task_head_host(), builders)
 
     def _bind_task_head_slot(self, adapter_name: str, task: str, num_labels: Optional[int],
                              task_head_loader: Optional[tuple]) -> None:
         """Bind the lowest free head slot to a tenant of ``task`` (see ``MultiLoraTaskHeadSlots.bind``)."""
-        self.task_head_slots.bind(adapter_name, self._task_head_host(), task, num_labels=num_labels,
-                                  task_head_loader=task_head_loader)
+        self.task_head_slots.bind(
+            adapter_name, self._task_head_host(), task, num_labels=num_labels, task_head_loader=task_head_loader)
 
     def _release_task_head_slot(self, adapter_name: str) -> None:
         """Unbind a tenant's head slot and restore its build-time weights in place; a host
         without a slot pool releases nothing."""
         if self.task_head_slots is not None:
-            self.task_head_slots.release(adapter_name, self._task_head_host(),
-                                         self.multi_adapter._write_param_tensor)
+            self.task_head_slots.release(adapter_name, self._task_head_host(), self.multi_adapter._write_param_tensor)
 
     def _maybe_apply_expert_parallel(self):
         if self._memory_efficient_init:
@@ -413,8 +414,10 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
     def _get_adapter_state_dict_for_save(self, adapter_name: str) -> dict:
         adapter_state = self.multi_adapter.get_state_dict(adapter_name)
         # CPU weights may still share storage with the live slot while an async save is pending.
-        return {key: torch_util.to_local_tensor(value).detach().to('cpu', copy=True)
-                for key, value in adapter_state.items()}
+        return {
+            key: torch_util.to_local_tensor(value).detach().to('cpu', copy=True)
+            for key, value in adapter_state.items()
+        }
 
     def _optimizer_param_name_mapping(self, adapter_name: str, optimizer: Optimizer) -> Dict[str, str]:
         """Map the tenant's physical names to checkpoint-stable ones: its LoRA slot to the PEFT
@@ -453,8 +456,8 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
         if self.task_head_slots is None:
             super()._restore_task_head_state(adapter_name, state)
             return
-        self.task_head_slots.import_state(
-            adapter_name, self._task_head_host(), state, self.multi_adapter._write_param_tensor)
+        self.task_head_slots.import_state(adapter_name, self._task_head_host(), state,
+                                          self.multi_adapter._write_param_tensor)
 
     # lazy_collect=False: see TransformersModel.save -- a checkpoint write the caller acts on immediately
     # must block until it lands, or the run's final save is torn down with the actor before writing.

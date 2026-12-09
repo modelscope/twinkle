@@ -1,5 +1,7 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""OpenEnv adapters: embedded (:class:`OpenEnv`) and server mode (:class:`OpenEnvClient`); neither supports run_script — act through the tools."""
+"""OpenEnv adapters: embedded (:class:`OpenEnv`) and server mode (:class:`OpenEnvClient`); neither supports run_script —
+act through the tools.
+"""
 import importlib
 import importlib.util
 import inspect
@@ -87,7 +89,8 @@ def _normalize_result(result) -> Dict[str, Any]:
 
 
 def _is_env_class_name(name: str) -> bool:
-    """Whether a name names a concrete env class; bare base names (Environment/Env/MCPEnvironment) must never be picked."""
+    """Whether a name names a concrete env class; bare base names (Environment/Env/MCPEnvironment) must never be picked.
+    """
     return name not in ('Environment', 'Env', 'MCPEnvironment') and name.endswith(('Environment', 'Env'))
 
 
@@ -105,14 +108,12 @@ def _tool_from_action(action_cls: type) -> ToolInfo:
         if fields:
             inherited.update(fields)
     schema = action_cls.model_json_schema()
-    properties = {key: value for key, value in schema.get('properties', {}).items()
-                  if key not in inherited}
+    properties = {key: value for key, value in schema.get('properties', {}).items() if key not in inherited}
     # pydantic echoes the field names as 'title'; the parameter key already says it.
     for prop in properties.values():
         prop.pop('title', None)
     required = [key for key in schema.get('required', []) if key in properties]
-    name = re.sub(r'([a-z0-9])([A-Z])', r'\1_\2',
-                  re.sub(r'(.)([A-Z][a-z]+)', r'\1_\2', action_cls.__name__)).lower()
+    name = re.sub(r'([a-z0-9])([A-Z])', r'\1_\2', re.sub(r'(.)([A-Z][a-z]+)', r'\1_\2', action_cls.__name__)).lower()
     description = ' '.join((inspect.getdoc(action_cls) or '').split()) \
         or f'Invoke a {name} action on the environment.'
     return {
@@ -305,7 +306,9 @@ def _discover_openenv_client_classes(env_name: str):
 
 
 def _format_client_observation(obs) -> str:
-    """Render a server observation as text: flat stdout/stderr/exit_code or a nested ``result`` block; else the generic formatter."""
+    """Render a server observation as text: flat stdout/stderr/exit_code or a nested ``result`` block; else the generic
+    formatter.
+    """
     if obs is None:
         return ''
     inner = getattr(obs, 'result', None)
@@ -446,7 +449,9 @@ class OpenEnvClient(Env):
 
     @remote_function(enable_continous_work=True, sticky_key='episode_id')
     def execute(self, episode_id: str, action) -> Any:
-        """Send an action in the episode's session; returns the server's raw ``StepResult`` so checks can inspect typed fields."""
+        """Send an action in the episode's session; returns the server's raw ``StepResult`` so checks can inspect typed
+        fields.
+        """
         return self._session(episode_id).state.execute(action)
 
     def _open(self, trajectory) -> Tuple[ClientSession, StepResult]:

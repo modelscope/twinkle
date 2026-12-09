@@ -9,9 +9,8 @@ missing liger_kernel, or any kernel exception (one warning, then the fused path 
 """
 from __future__ import annotations
 
-from typing import List, Optional, Union
-
 import numpy as np
+from typing import List, Optional, Union
 
 from twinkle import get_logger
 from twinkle.data_format import LossOutput
@@ -63,10 +62,10 @@ class LigerFusedLinearGRPOLoss(GRPOLoss):
     def __init__(self,
                  beta: float = 0.0,
                  epsilon: float = 0.2,
-                 epsilon_high: Optional[float] = None,
+                 epsilon_high: float | None = None,
                  temperature: float = 1.0,
                  loss_type: str = 'grpo',
-                 max_completion_length: Optional[int] = None,
+                 max_completion_length: int | None = None,
                  importance_sampling_level: str = 'token',
                  sapo_temperature_pos: float = 1.0,
                  sapo_temperature_neg: float = 1.05,
@@ -181,10 +180,10 @@ class LigerFusedLinearGRPOLoss(GRPOLoss):
         inputs,
         outputs,
         *,
-        old_logps: Optional[Union['np.ndarray', List]] = None,
+        old_logps: np.ndarray | list | None = None,
         ref_logps=None,
         advantages=None,
-        truncated: Optional[List[bool]] = None,
+        truncated: list[bool] | None = None,
         **kwargs,
     ):
         lm_head = outputs.get('lm_head')
@@ -216,5 +215,10 @@ class LigerFusedLinearGRPOLoss(GRPOLoss):
         if have_head:
             outputs = self._materialise_logits(outputs, lm_head)
         return super().__call__(
-            inputs, outputs, old_logps=old_logps, ref_logps=ref_logps, advantages=advantages, truncated=truncated,
+            inputs,
+            outputs,
+            old_logps=old_logps,
+            ref_logps=ref_logps,
+            advantages=advantages,
+            truncated=truncated,
             **kwargs)

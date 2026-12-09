@@ -46,8 +46,8 @@ sys.stdout.write('\\n'.join(lines).strip())
 '''
 
 
-def list_workspace(root: Optional[str], run_python: Callable[[str], Tuple[int, str]], *, max_files: int,
-                   per_file: int, budget: int, skip: Sequence[str]) -> Tuple[str, str]:
+def list_workspace(root: Optional[str], run_python: Callable[[str], Tuple[int, str]], *, max_files: int, per_file: int,
+                   budget: int, skip: Sequence[str]) -> Tuple[str, str]:
     """The workspace ``root`` as ``(listing, error)``; both empty when there is none.
 
     Args:

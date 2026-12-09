@@ -15,7 +15,7 @@ class CounterRegistry:
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._values: Dict[str, float] = {}
+        self._values: dict[str, float] = {}
 
     def add(self, name: str, value: float) -> None:
         """Accumulate ``value`` into ``name`` -- the one mutation primitive."""
@@ -27,7 +27,7 @@ class CounterRegistry:
         with self._lock:
             return self._values.get(name, 0.0)
 
-    def snapshot(self) -> Dict[str, float]:
+    def snapshot(self) -> dict[str, float]:
         """A copy of all current totals, for window-delta reads."""
         with self._lock:
             return dict(self._values)

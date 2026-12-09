@@ -1,8 +1,7 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 
-from typing import Dict, Optional, Sequence
-
 import torch
+from typing import Dict, Optional, Sequence
 
 
 class RolloutCorrection:
@@ -15,8 +14,7 @@ class RolloutCorrection:
     token- and sequence-level chi-square divergences. Returns ``{}`` when no pair is comparable.
     """
 
-    def __call__(self,
-                 training_logps: Sequence[Optional[Sequence[float]]],
+    def __call__(self, training_logps: Sequence[Optional[Sequence[float]]],
                  rollout_logps: Sequence[Optional[Sequence[float]]]) -> Dict[str, float]:
         train_rows, rollout_rows = [], []
         for train, rollout in zip(training_logps, rollout_logps):

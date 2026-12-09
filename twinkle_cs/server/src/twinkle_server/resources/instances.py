@@ -1,5 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 from __future__ import annotations
+
 import asyncio
 import logging
 import time
@@ -29,8 +30,7 @@ class InstanceLifecycle:
                 error = completed.exception()
                 if error is not None:
                     logger.error(
-                        "%s background job failed", self.label, exc_info=(type(error), error, error.__traceback__)
-                    )
+                        '%s background job failed', self.label, exc_info=(type(error), error, error.__traceback__))
 
         task.add_done_callback(done)
         return task
@@ -63,7 +63,7 @@ class InstanceLifecycle:
                     await asyncio.wait_for(stop(), timeout)
                 except Exception as error:
                     logger.warning(
-                        "%s instance %s shutdown is unconfirmed",
+                        '%s instance %s shutdown is unconfirmed',
                         self.label,
                         identity,
                         exc_info=(type(error), error, error.__traceback__),
@@ -92,21 +92,21 @@ class InstanceLifecycle:
             since = self.unreachable_since.setdefault(identity, self.clock())
             return False if self.clock() - since >= unreachable_timeout else None
         self.unreachable_since.pop(identity, None)
-        return not result["unhealthy"]
+        return not result['unhealthy']
 
     @staticmethod
     def owned_count(instances):
-        return sum(instance.state != "STOPPED" for instance in instances)
+        return sum(instance.state != 'STOPPED' for instance in instances)
 
     def require_released(self, instances):
         """A shutdown ACK must certify release before its owner can be removed."""
         owned = self.owned_count(instances)
         if owned:
-            raise RuntimeError(f"{self.label} shutdown is unconfirmed: {owned} instances remain owned")
+            raise RuntimeError(f'{self.label} shutdown is unconfirmed: {owned} instances remain owned')
 
     @classmethod
     def headroom(cls, instances, maximum):
-        return float("inf") if maximum is None else max(0, maximum - cls.owned_count(instances))
+        return float('inf') if maximum is None else max(0, maximum - cls.owned_count(instances))
 
     @classmethod
     def missing(cls, instances, minimum, maximum, eligible):

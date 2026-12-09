@@ -1,17 +1,14 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-
 """Advantage estimation base; each concrete subclass must carry ``@remote_class`` itself."""
 import logging
 import math
-from typing import Any, Dict, List, Optional, Sequence, Tuple
-
 import torch
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from twinkle.data_format import ModelOutput, Trajectory, turn_token_spans, validate_trajectory
 from twinkle.metric import RolloutCorrection
 from twinkle.reward import RewardShape
 from twinkle.utils import KLEstimator
-
 from .probe import record_probe
 from .teacher_signal import TeacherReweight
 
@@ -94,7 +91,8 @@ def _blend(terms: List[Tuple[float, float]], mode: str) -> float:
 _MODES = ('weighted_sum', 'probability_mixture')
 
 
-def _combine_lanes(signals: Sequence[Any], weights: Optional[Sequence[float]] = None,
+def _combine_lanes(signals: Sequence[Any],
+                   weights: Optional[Sequence[float]] = None,
                    mode: str = 'weighted_sum') -> List[Any]:
     """Blend aligned lanes row by row: a weighted mean, or a probability mixture.
 
@@ -156,7 +154,8 @@ class Advantage:
     # The token-level (critic) half of the family; scalar estimators leave it False.
     _token_level = False
 
-    def __init__(self, *,
+    def __init__(self,
+                 *,
                  num_generations: int = 1,
                  reward_weights: Optional[Sequence[float]] = None,
                  env_reward_weight: float = 1.0,
@@ -207,28 +206,34 @@ class Advantage:
         # Every knob must have a reader for this configuration: a set-but-unread knob is a wiring
         # mistake that would otherwise silently degrade the run.
         if self._token_level:
-            unused = [('num_generations', num_generations != 1), ('scale_rewards', scale_rewards is not None),
-                      ('beta', beta != 0.0), ('kl_in_reward', kl_in_reward), ('f_norm', f_norm != 1.0),
-                      ('teacher_reweight', teacher_reweight is not None),
-                      ('teacher_kl_coef', teacher_kl_coef != 0.0), ('sdar_loss_coef', sdar_loss_coef != 0.0),
-                      ('rlsd_lambda', rlsd_lambda != 0.0),
-                      ('rlsd_lambda_warmup_steps', rlsd_lambda_warmup_steps != 0),
-                      ('rlsd_lambda_decay_steps', rlsd_lambda_decay_steps != 0),
-                      ('rlsd_reweight_clip_range', rlsd_reweight_clip_range != 5.0),
-                      ('rlsd_negative_only', rlsd_negative_only),
-                      ('rollout_importance_sampling_mode', rollout_importance_sampling_mode),
-                      ('log_rollout_offpolicy_metrics', log_rollout_offpolicy_metrics),
-                      # the group-relative half this base runs is scalar-only; a token-level
-                      # estimator has no episode fold to discount.
-                      ('segment_discount', segment_discount != 1.0)]
+            unused = [
+                ('num_generations', num_generations != 1),
+                ('scale_rewards', scale_rewards is not None),
+                ('beta', beta != 0.0),
+                ('kl_in_reward', kl_in_reward),
+                ('f_norm', f_norm != 1.0),
+                ('teacher_reweight', teacher_reweight is not None),
+                ('teacher_kl_coef', teacher_kl_coef != 0.0),
+                ('sdar_loss_coef', sdar_loss_coef != 0.0),
+                ('rlsd_lambda', rlsd_lambda != 0.0),
+                ('rlsd_lambda_warmup_steps', rlsd_lambda_warmup_steps != 0),
+                ('rlsd_lambda_decay_steps', rlsd_lambda_decay_steps != 0),
+                ('rlsd_reweight_clip_range', rlsd_reweight_clip_range != 5.0),
+                ('rlsd_negative_only', rlsd_negative_only),
+                ('rollout_importance_sampling_mode', rollout_importance_sampling_mode),
+                ('log_rollout_offpolicy_metrics', log_rollout_offpolicy_metrics),
+                # the group-relative half this base runs is scalar-only; a token-level
+                # estimator has no episode fold to discount.
+                ('segment_discount', segment_discount != 1.0)
+            ]
             if kl_coef == 0.0:
                 # kl_kind is unread when kl_coef=0; 'k3' (the default) and 'k1' (PPO's pairing
                 # with kl_coef=beta) stay legal, any other kind was set on purpose.
                 unused.append(('kl_kind', kl_kind not in ('k1', 'k3')))
         else:
             unused = [('gamma', gamma != 1.0), ('gae_lambda', gae_lambda != 0.95),
-                      ('gae_lambda_alpha', gae_lambda_alpha is not None),
-                      ('normalize', not normalize), ('kl_coef', kl_coef != 0.0)]
+                      ('gae_lambda_alpha', gae_lambda_alpha is not None), ('normalize', not normalize),
+                      ('kl_coef', kl_coef != 0.0)]
             if not kl_in_reward:
                 # kl_kind is read only by the kl_in_reward fold in __call__, and 'k3' is this
                 # family's own constructor default, so it is what "not set" means here.
@@ -292,9 +297,13 @@ class Advantage:
         self._teacher = TeacherReweight()
         self._correction = RolloutCorrection()
 
-    def _call(self, trajs: List[Trajectory], *, scores: Optional[List[Dict[str, Any]]] = None,
+    def _call(self,
+              trajs: List[Trajectory],
+              *,
+              scores: Optional[List[Dict[str, Any]]] = None,
               ref_out: Optional[ModelOutput] = None,
-              teacher_out: Optional[ModelOutput] = None, old_out: Optional[ModelOutput] = None,
+              teacher_out: Optional[ModelOutput] = None,
+              old_out: Optional[ModelOutput] = None,
               value_out: Optional[ModelOutput] = None,
               global_step: int = 0) -> Tuple[List[Trajectory], Dict[str, Any]]:
         """Guards plus the family dispatch: estimate once for the whole batch.
@@ -326,8 +335,15 @@ class Advantage:
                 raise ValueError(f'trajectory {traj.get("episode_id")!r} has no rollout_logps; the '
                                  'importance-ratio math needs the sampler log-probs lane.')
             rollout_logps.append(lane)
-        result = self._estimate(trajs, rollout_logps, scores, ref_out=ref_out, teacher_out=teacher_out,
-                                old_out=old_out, value_out=value_out, global_step=global_step)
+        result = self._estimate(
+            trajs,
+            rollout_logps,
+            scores,
+            ref_out=ref_out,
+            teacher_out=teacher_out,
+            old_out=old_out,
+            value_out=value_out,
+            global_step=global_step)
         record_probe(self, global_step, trajs, scores, result[0])
         return result
 
@@ -353,18 +369,15 @@ class Advantage:
             inputs['turn_spans'] = [list(span) for span in turn_token_spans(traj)]
         return inputs
 
-    def _estimate(self, trajs: List[Trajectory], rollout_logps: List[List[float]],
-                  scores: List[Dict[str, Any]], *,
-                  ref_out: Optional[ModelOutput], teacher_out: Optional[ModelOutput],
-                  old_out: Optional[ModelOutput], value_out: Optional[ModelOutput],
-                  global_step: int) -> Tuple[List[Trajectory], Dict[str, Any]]:
+    def _estimate(self, trajs: List[Trajectory], rollout_logps: List[List[float]], scores: List[Dict[str, Any]], *,
+                  ref_out: Optional[ModelOutput], teacher_out: Optional[ModelOutput], old_out: Optional[ModelOutput],
+                  value_out: Optional[ModelOutput], global_step: int) -> Tuple[List[Trajectory], Dict[str, Any]]:
         # The scalar family has no critic; the token-level subclass overrides this whole step.
         if value_out is not None:
             raise ValueError(f'{type(self).__name__} has no critic; value_out is the token-level lane.')
         return self._estimate_group(trajs, rollout_logps, scores, ref_out, teacher_out, old_out, global_step)
 
-    def _per_sequence(self, rewards: Any, num_generations: int = 1, scale: str = 'group',
-                      **kwargs) -> Any:
+    def _per_sequence(self, rewards: Any, num_generations: int = 1, scale: str = 'group', **kwargs) -> Any:
         """The per-sequence scalar math -- one advantage per sample, the subclass's own formula.
 
         Called with the folded reward matrix and estimator-specific inputs (``reward_weights``,
@@ -375,17 +388,15 @@ class Advantage:
 
     # ------------------------------------------------------------------ GRPO family
 
-    def _estimate_group(self, trajs: List[Trajectory], rollout_logps: List[List[float]],
-                        scores: List[Dict[str, Any]],
+    def _estimate_group(self, trajs: List[Trajectory], rollout_logps: List[List[float]], scores: List[Dict[str, Any]],
                         ref_out: Optional[ModelOutput], teacher_out: Optional[ModelOutput],
-                        old_out: Optional[ModelOutput], global_step: int
-                        ) -> Tuple[List[Trajectory], Dict[str, Any]]:
+                        old_out: Optional[ModelOutput], global_step: int) -> Tuple[List[Trajectory], Dict[str, Any]]:
         # Inert DP pad rows must not enter the group statistics: estimate the real rows only and
         # re-append the pads with advantage=0.
         pad_mask = [bool(traj.get('_dp_pad')) for traj in trajs]
         if any(pad_mask):
-            return self._estimate_group_padded(
-                trajs, rollout_logps, scores, ref_out, teacher_out, old_out, global_step, pad_mask)
+            return self._estimate_group_padded(trajs, rollout_logps, scores, ref_out, teacher_out, old_out, global_step,
+                                               pad_mask)
         from .estimate import compute_advantages
 
         # The pre-update policy lane replaces the sampler's logps when importance sampling or the
@@ -410,8 +421,8 @@ class Advantage:
         orm_rows = [self._orm_row(score) for score in scores]
         env_keys, env_rows = self._env_family_rows(trajs)
         reward_rows = [list(orm) + list(env) for orm, env in zip(orm_rows, env_rows)]
-        matrix_rows = [[float('nan') if value is None or value != value else float(value) for value in row]
-                       or [float('nan')] for row in reward_rows]
+        matrix_rows = [[float('nan') if value is None or value != value else float(value)
+                        for value in row] or [float('nan')] for row in reward_rows]
         widths = {len(row) for row in matrix_rows}
         if len(widths) != 1:
             raise ValueError(f'the trajectories carry different reward column counts {sorted(widths)}; every '
@@ -436,8 +447,8 @@ class Advantage:
             response_lengths = [episode_response[episode] for episode in range(len(folded))]
         self._check_groups(trajs)
         baseline_rows = [list(((score.get('rewards') or {}).get('baseline') or {}).values()) for score in scores]
-        baselines = ([weighted_score(row, self.reward_weights) for row in baseline_rows]
-                     if any(baseline_rows) else None)
+        baselines = ([weighted_score(row, self.reward_weights)
+                      for row in baseline_rows] if any(baseline_rows) else None)
         if folded is not None:
             # Fold the per-row KL and baselines to per-episode along the owner map: KL as the
             # response-token weighted mean; a baseline is identical on every row, take the first.
@@ -487,45 +498,48 @@ class Advantage:
             process = [[0.0 if value != value else value for value in row] for row in process]
             advantages = _combine_lanes([process, advantages], weights=[mix, 1.0 - mix])
             if mix != 0.0:
-                advantages = [[0.0] * len(row) if prm_unscored[index] else row
-                              for index, row in enumerate(advantages)]
+                advantages = [[0.0] * len(row) if prm_unscored[index] else row for index, row in enumerate(advantages)]
         elif self.teacher_reweight is not None:
             if self.teacher_reweight == 'rlsd':
                 advantages = self._teacher(
-                    advantages, old_logps, teacher_logps, mode='rlsd',
-                    lam=_rlsd_lambda(self.rlsd_lambda, self.rlsd_lambda_warmup_steps,
-                                     self.rlsd_lambda_decay_steps, global_step),
-                    clip_range=self.rlsd_reweight_clip_range, negative_only=self.rlsd_negative_only)
+                    advantages,
+                    old_logps,
+                    teacher_logps,
+                    mode='rlsd',
+                    lam=_rlsd_lambda(self.rlsd_lambda, self.rlsd_lambda_warmup_steps, self.rlsd_lambda_decay_steps,
+                                     global_step),
+                    clip_range=self.rlsd_reweight_clip_range,
+                    negative_only=self.rlsd_negative_only)
             else:
                 # sdar keeps the scalar advantage (the loss reads teacher_logps itself); expand
                 # broadcasts it and adds the per-token teacher log-ratio.
-                advantages = self._teacher(advantages, old_logps, teacher_logps, mode='expand',
-                                           teacher_kl_coef=self.teacher_kl_coef)
+                advantages = self._teacher(
+                    advantages, old_logps, teacher_logps, mode='expand', teacher_kl_coef=self.teacher_kl_coef)
         else:
             # The per-sequence scalar is broadcast onto each trajectory's response frame by its
             # producer, so the column is always response-framed downstream.
-            advantages = [[float(value)] * len(traj['response_token_ids'])
-                          for traj, value in zip(trajs, advantages)]
+            advantages = [[float(value)] * len(traj['response_token_ids']) for traj, value in zip(trajs, advantages)]
         columns = {'advantages': advantages, 'old_logps': old_logps}
         if ref_logps is not None:
             columns['ref_logps'] = ref_logps
         if teacher_logps is not None:
             columns['teacher_logps'] = teacher_logps
         new_trajs = self._write_back(trajs, columns)
-        summary: Dict[str, Any] = {'estimator': type(self).__name__, 'num_rows': len(trajs),
-                                   'mean_advantage': _mean(advantages),
-                                   'absmean_advantage': _absmean(advantages),
-                                   'zero_advantage_rows': _zero_row_fraction(advantages)}
+        summary: Dict[str, Any] = {
+            'estimator': type(self).__name__,
+            'num_rows': len(trajs),
+            'mean_advantage': _mean(advantages),
+            'absmean_advantage': _absmean(advantages),
+            'zero_advantage_rows': _zero_row_fraction(advantages)
+        }
         # Count never-scored rows per lane: zero advantage alone cannot distinguish "never scored"
         # from "scored and average".
-        summary['unscored_orm_rows'] = sum(all(value is None or value != value for value in row)
-                                          for row in orm_rows)
+        summary['unscored_orm_rows'] = sum(all(value is None or value != value for value in row) for row in orm_rows)
         for key_index, key in enumerate(env_keys):
             values = [row[key_index] for row in env_rows]
             valid = [float(value) for value in values if value is not None and value == value]
             summary[f'mean_{key}_reward'] = sum(valid) / len(valid) if valid else 0.0
-            summary[f'unscored_{key}_rows'] = sum(1 for value in values
-                                                 if value is None or value != value)
+            summary[f'unscored_{key}_rows'] = sum(1 for value in values if value is None or value != value)
         if baselines is not None:
             summary['unscored_baseline_rows'] = sum(value != value for value in baselines)
         if self.use_prm:
@@ -536,9 +550,8 @@ class Advantage:
 
     def _estimate_group_padded(self, trajs: List[Trajectory], rollout_logps: List[List[float]],
                                scores: List[Dict[str, Any]], ref_out: Optional[ModelOutput],
-                               teacher_out: Optional[ModelOutput], old_out: Optional[ModelOutput],
-                               global_step: int, pad_mask: List[bool]
-                               ) -> Tuple[List[Trajectory], Dict[str, Any]]:
+                               teacher_out: Optional[ModelOutput], old_out: Optional[ModelOutput], global_step: int,
+                               pad_mask: List[bool]) -> Tuple[List[Trajectory], Dict[str, Any]]:
         """Estimate a batch carrying inert DP pad rows.
 
         Pads ride the forward lanes but must NOT enter the group statistics: estimate the real
@@ -561,9 +574,8 @@ class Advantage:
                     sliced[field] = [rows[i] for i in real_idx]
             return sliced
 
-        real_new, summary = self._estimate_group(
-            real_trajs, real_rollout, real_scores,
-            slice_lane(ref_out), slice_lane(teacher_out), slice_lane(old_out), global_step)
+        real_new, summary = self._estimate_group(real_trajs, real_rollout, real_scores, slice_lane(ref_out),
+                                                 slice_lane(teacher_out), slice_lane(old_out), global_step)
         old_rows = old_out.get('logps') if old_out is not None else None
         ref_rows = ref_out.get('logps') if ref_out is not None else None
         teacher_rows = teacher_out.get('logps') if teacher_out is not None else None
@@ -630,7 +642,7 @@ class Advantage:
             episode = owner[index]
             after[index] = tail.get(episode, 0.0)
             tail[episode] = after[index] + len(trajs[index].get('response_token_ids') or [])
-        return [self.segment_discount ** tokens for tokens in after]
+        return [self.segment_discount**tokens for tokens in after]
 
     def _write_back(self, trajs: List[Trajectory], columns: Dict[str, List[Any]]) -> List[Trajectory]:
         """Write whole-batch columns onto copies of the trajectories; the caller replaces references."""
@@ -653,10 +665,10 @@ class Advantage:
                              f'output_fields={(field,)!r} and output_frame="response".')
         frames = (out.get('field_frames') or {}).get(field)
         if frames is not None and frames != 'response':
-            raise ValueError(f"the {field!r} lane of {param} is {frames!r}-framed; this component consumes "
+            raise ValueError(f'the {field!r} lane of {param} is {frames!r}-framed; this component consumes '
                              'response-framed forwards.')
         if len(rows) != len(trajs):
-            raise ValueError(f"the {field!r} lane of {param} carries {len(rows)} rows for {len(trajs)} "
+            raise ValueError(f'the {field!r} lane of {param} carries {len(rows)} rows for {len(trajs)} '
                              'trajectories.')
         return rows
 
@@ -672,14 +684,16 @@ class Advantage:
         A key present on any row becomes one column for every row (missing entries stay None)
         and folds at ``env_reward_weight``.
         """
-        keys = [key for key in ('env', 'check')
-                if any((traj.get('rewards') or {}).get(key) is not None for traj in trajs)]
+        keys = [
+            key for key in ('env', 'check') if any((traj.get('rewards') or {}).get(key) is not None for traj in trajs)
+        ]
         if not keys and self.env_reward_weight not in (1.0, 0.0):
             # Content-dependent (an env batch whose rows carried no env/check score): warn, do not
             # raise; the config-level form is already refused at startup.
             logger.warning(
                 '%s reads env_reward_weight only when a trajectory carries rewards.env or '
-                'rewards.check; no row of this batch does, so the weight went unread.', type(self).__name__)
+                'rewards.check; no row of this batch does, so the weight went unread.',
+                type(self).__name__)
         rows = [[(traj.get('rewards') or {}).get(key) for key in keys] for traj in trajs]
         return keys, rows
 

@@ -20,8 +20,7 @@ class RLContext:
 
     def __post_init__(self) -> None:
         if self.adapter_name is not None and not (isinstance(self.adapter_name, str) and self.adapter_name):
-            raise ValueError(
-                f'adapter_name must be None (full-param) or a non-empty string, got {self.adapter_name!r}')
+            raise ValueError(f'adapter_name must be None (full-param) or a non-empty string, got {self.adapter_name!r}')
 
     @property
     def policy_slot(self) -> str:

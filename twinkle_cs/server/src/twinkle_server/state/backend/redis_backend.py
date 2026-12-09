@@ -6,9 +6,9 @@ import asyncio
 import json
 import random
 from collections.abc import Callable
+from twinkle_server.telemetry.metrics import MetricsRegistry
 from typing import Any
 
-from twinkle_server.telemetry.metrics import MetricsRegistry
 from .base import AtomicUpdateUnconfirmedError, ConcurrencyError, StateBackend
 
 try:
@@ -154,10 +154,9 @@ class RedisBackend(StateBackend):
                 except (WatchError, RedisConnectionError, RedisTimeoutError) as exc:
                     # redis-py can wrap a lost watched connection as WatchError.
                     conflict = (
-                        isinstance(exc, WatchError)
-                        and not isinstance(exc.__context__, (RedisConnectionError, RedisTimeoutError))
-                        and not str(exc).startswith(('A ConnectionError occurred', 'A TimeoutError occurred'))
-                    )
+                        isinstance(exc, WatchError) and not isinstance(exc.__context__,
+                                                                       (RedisConnectionError, RedisTimeoutError))
+                        and not str(exc).startswith(('A ConnectionError occurred', 'A TimeoutError occurred')))
                     if conflict:
                         self._metrics.redis_update_atomic_conflicts.add(1)
                         delay = random.random() * min(

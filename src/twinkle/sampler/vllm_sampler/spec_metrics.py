@@ -3,6 +3,7 @@
 engine-wide (upstream keeps no per-request stats), so ``accept_length`` is ``1 + accepted / verify_steps``."""
 
 from __future__ import annotations
+
 import threading
 from typing import Any
 

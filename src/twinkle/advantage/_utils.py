@@ -1,8 +1,7 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 """Shared reward-shaping helpers; callers must fold rewards identically to the estimators."""
-from typing import Optional, Sequence, Union
-
 import torch
+from typing import Optional, Sequence, Union
 
 
 def nanstd(tensor: torch.Tensor, dim: Optional[int] = None, keepdim: bool = False) -> torch.Tensor:

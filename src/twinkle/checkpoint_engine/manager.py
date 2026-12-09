@@ -108,9 +108,10 @@ class CheckpointEngineManager:
         self.mode = self._resolve_mode(mode, model_capabilities, sampler_capabilities)
         if platform is None and self.mode != 'naive':
             endpoints = (model_capabilities, sampler_capabilities)
-            capabilities = [_wait(item)
-                            for endpoint in endpoints
-                            for item in (endpoint if isinstance(endpoint, list) else [endpoint])]
+            capabilities = [
+                _wait(item) for endpoint in endpoints
+                for item in (endpoint if isinstance(endpoint, list) else [endpoint])
+            ]
             devices = {item['device_type'] for item in capabilities}
             if len(devices) != 1:
                 raise ValueError(f'Checkpoint endpoints require one compatible device platform, got {sorted(devices)}.')
@@ -128,8 +129,8 @@ class CheckpointEngineManager:
         if self.rpc_timeout is None:
             # Every backend gets a bound: an unbounded full sync turns a peer stuck in a collective
             # into a driver that never returns from the sync entry.
-            self.rpc_timeout = (self.delta_config.timeout_seconds
-                                if sync_backend == 'delta_sharded' else FULL_SYNC_RPC_TIMEOUT)
+            self.rpc_timeout = (
+                self.delta_config.timeout_seconds if sync_backend == 'delta_sharded' else FULL_SYNC_RPC_TIMEOUT)
         self.delta_engine_cls = None
         self._delta_platform = None
         if sync_backend == 'delta_sharded':
@@ -171,8 +172,10 @@ class CheckpointEngineManager:
                 try:
                     self._close_checkpoint_channel()
                 except Exception:
-                    logger.warning('Failed to fully close checkpoint channel %s after initialization failure.',
-                                   channel, exc_info=True)
+                    logger.warning(
+                        'Failed to fully close checkpoint channel %s after initialization failure.',
+                        channel,
+                        exc_info=True)
                 raise
 
         # LoRA sync state: tracks whether the first full sync has been done.
@@ -200,9 +203,9 @@ class CheckpointEngineManager:
             raise ValueError('Checkpoint synchronization requires at least one sender and receiver.')
         # A plain dict means the capability call ran in THIS process; a remote endpoint answers
         # with a pending handle. Direct streaming needs both roles local, each declaring direct_stream.
-        direct = (len(senders) == len(receivers) == 1
-                  and isinstance(senders[0], dict) and isinstance(receivers[0], dict)
-                  and bool(senders[0].get('direct_stream')) and bool(receivers[0].get('direct_stream')))
+        direct = (
+            len(senders) == len(receivers) == 1 and isinstance(senders[0], dict) and isinstance(receivers[0], dict)
+            and bool(senders[0].get('direct_stream')) and bool(receivers[0].get('direct_stream')))
         if mode == 'auto':
             return 'naive' if direct else 'standalone'
         if mode == 'naive' and not direct:
@@ -241,9 +244,8 @@ class CheckpointEngineManager:
         channel = channel or self.channel
         # NCCL comm teardown is a rendezvous: resetting the model first deadlocks waiting for
         # peers never told to reset, so dispatch both sides side by side.
-        _together(
-            lambda: self.model.reset_checkpoint_engine(channel, self.backend),
-            lambda: receiver.reset_checkpoint_engine(channel, self.backend))
+        _together(lambda: self.model.reset_checkpoint_engine(channel, self.backend),
+                  lambda: receiver.reset_checkpoint_engine(channel, self.backend))
 
     @remote_function(collect='first', lazy_collect=False)
     def close(self) -> None:
@@ -347,8 +349,8 @@ class CheckpointEngineManager:
             try:
                 self._close_checkpoint_channel()
             except Exception:
-                logger.warning('Failed to reset checkpoint channel %s after a sync failure.', self.channel,
-                               exc_info=True)
+                logger.warning(
+                    'Failed to reset checkpoint channel %s after a sync failure.', self.channel, exc_info=True)
 
         threading.Thread(target=reset, name='checkpoint-channel-reset', daemon=True).start()
 
@@ -425,12 +427,14 @@ class CheckpointEngineManager:
         self._ensure_model_keys()
         _together(
             lambda: self.model.send_weights_to_vllm(
-                targets, channel=self.channel, auth_key=self._auth_key,
-                base_sync_done=self.base_sync_done, merge_and_sync=merge_and_sync,
-                peft_config=peft_config, model_keys=self._model_keys),
-            lambda: self.sampler.receive_weights_direct(
-                targets, auth_key=self._auth_key, base_sync_done=self.base_sync_done,
-                peft_config=peft_config))
+                targets,
+                channel=self.channel,
+                auth_key=self._auth_key,
+                base_sync_done=self.base_sync_done,
+                merge_and_sync=merge_and_sync,
+                peft_config=peft_config,
+                model_keys=self._model_keys), lambda: self.sampler.receive_weights_direct(
+                    targets, auth_key=self._auth_key, base_sync_done=self.base_sync_done, peft_config=peft_config))
         if not self.base_sync_done:
             self.base_sync_done = True
             if not merge_and_sync:
@@ -470,8 +474,9 @@ class CheckpointEngineManager:
         if not self._is_colocated(replicas, devices):
             # A partly colocated replica set cannot go through NCCL either ("Duplicate GPU
             # detected"); refuse here with the reason instead of letting the actor die there.
-            targets = [t for r in (replicas if isinstance(replicas, list) else [])
-                       for t in (r if isinstance(r, list) else [r])]
+            targets = [
+                t for r in (replicas if isinstance(replicas, list) else []) for t in (r if isinstance(r, list) else [r])
+            ]
             shared = sorted({t['device_uuid'] for t in targets if t is not None and t['device_uuid'] in devices})
             if shared:
                 raise ValueError(
@@ -486,14 +491,18 @@ class CheckpointEngineManager:
             steps = (False, True)
         else:
             # A merged publication after training must include the learned adapters.
-            steps = (self.base_sync_done and self._merge_and_sync,)
+            steps = (self.base_sync_done and self._merge_and_sync, )
         for base_sync_done in steps:
             peft_config = self._adapter_config(base_sync_done, self._merge_and_sync)
             _together(
                 lambda b=base_sync_done, p=peft_config: self.model.send_weights_to_vllm(
-                    targets, channel=channel, auth_key=self._auth_key,
-                    base_sync_done=b, merge_and_sync=self._merge_and_sync,
-                    peft_config=p, model_keys=self._model_keys),
+                    targets,
+                    channel=channel,
+                    auth_key=self._auth_key,
+                    base_sync_done=b,
+                    merge_and_sync=self._merge_and_sync,
+                    peft_config=p,
+                    model_keys=self._model_keys),
                 lambda b=base_sync_done, p=peft_config: sub.receive_weights_direct(
                     targets, auth_key=self._auth_key, base_sync_done=b, peft_config=p))
         logger.info('Warm via direct colocated IPC: %s new vLLM workers (defect118).', len(targets))
@@ -604,8 +613,7 @@ class CheckpointEngineManager:
                 if seed:
                     self._delta_replica_count = replica_count
                 sends = _wait(self.model.send_delta_weights())
-                sends = [send for send in (sends if isinstance(sends, list) else [sends])
-                         if isinstance(send, dict)]
+                sends = [send for send in (sends if isinstance(sends, list) else [sends]) if isinstance(send, dict)]
                 # Rank 0's engine is the only collector, but every rank's result carries the
                 # key (an empty stream is a legitimate zero-change round, not a failure).
                 flushes = next((send['flushes'] for send in sends if 'flushes' in send), None)
@@ -621,14 +629,18 @@ class CheckpointEngineManager:
                     self._delta_replica_count = replica_count
                 metrics, worker_metrics = _together(self.model.send_delta_weights, self.sampler.receive_delta_weights)
             results = worker_metrics if isinstance(worker_metrics, list) else [worker_metrics]
-            if len(results) != self._delta_replica_count or any(
-                    result['changed'] != results[0]['changed'] for result in results):
+            if len(results) != self._delta_replica_count or any(result['changed'] != results[0]['changed']
+                                                                for result in results):
                 raise ValueError('delta rollout replicas disagree about update completion')
             self.sampler.publish_delta_sampler()
             self._delta_round += 1
             self.base_sync_done = True
-            self.last_delta_metrics = {'trainers': metrics, 'workers': worker_metrics,
-                                       'total_seconds': perf_counter() - started, 'seed': seed}
+            self.last_delta_metrics = {
+                'trainers': metrics,
+                'workers': worker_metrics,
+                'total_seconds': perf_counter() - started,
+                'seed': seed
+            }
         except Exception:
             self._delta_failed = True
             try:
@@ -656,7 +668,8 @@ class CheckpointEngineManager:
             yield
             return
         missing = object()
-        previous = [(actor, getattr(actor, '_ray_get_timeout', missing)) for actor in (self.model, self.sampler, *others)]
+        previous = [(actor, getattr(actor, '_ray_get_timeout', missing))
+                    for actor in (self.model, self.sampler, *others)]
         try:
             for actor, _ in previous:
                 actor._ray_get_timeout = self.rpc_timeout
@@ -779,9 +792,8 @@ class CheckpointEngineManager:
             world_size = self.model.device_mesh.world_size
             ref_world_size = self.sampler.device_mesh.world_size
             if world_size != ref_world_size:
-                raise ValueError(
-                    f'Paired EMA requires policy and reference to have the same world_size '
-                    f'(policy={world_size}, reference={ref_world_size}); use the same parallel_spec.')
+                raise ValueError(f'Paired EMA requires policy and reference to have the same world_size '
+                                 f'(policy={world_size}, reference={ref_world_size}); use the same parallel_spec.')
 
             # Phase 1: all policy ranks prepare as master (each gets a unique TCPStore port).
             all_metadata = self.model.prepare_ema_sender()

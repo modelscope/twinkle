@@ -1,17 +1,16 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 
 import inspect
+import numpy as np
 import os
 import tempfile
+import torch
 from collections.abc import Callable
 from contextlib import contextmanager
 from copy import copy
 from io import BytesIO
-from typing import Any, Optional, Union
-
-import numpy as np
-import torch
 from PIL import Image
+from typing import Any, Optional, Union
 
 from twinkle import remote_class, requires
 from twinkle.data_format import InputFeature
@@ -35,13 +34,13 @@ def _as_local_video_path(video: str):
     ``fetch_video`` dispatches on ``isinstance(ele['video'], str)`` and treats any non-str as a list
     of frames.
     """
-    if not (isinstance(video, str) and video.strip().startswith("data:")):
+    if not (isinstance(video, str) and video.strip().startswith('data:')):
         yield video
         return
     data = load_mm_file(video)
     payload = data.getvalue() if isinstance(data, BytesIO) else data
     # Suffix-less is fine: all three backends sniff the container rather than trust the extension.
-    tmp = tempfile.NamedTemporaryFile(prefix="twinkle_video_", delete=False)
+    tmp = tempfile.NamedTemporaryFile(prefix='twinkle_video_', delete=False)
     try:
         tmp.write(payload)
         tmp.close()
@@ -60,21 +59,21 @@ def _build_rope_index_func(config) -> Callable:
         return fn
     import transformers
 
-    with torch.device("meta"):
+    with torch.device('meta'):
         model_cls = getattr(transformers, arch)
         dummy_model = model_cls(config)
     for _, sub_module in dummy_model.named_modules():
-        if hasattr(sub_module, "get_rope_index"):
+        if hasattr(sub_module, 'get_rope_index'):
             _ROPE_INDEX_CACHE[arch] = sub_module.get_rope_index
             return sub_module.get_rope_index
-    raise NotImplementedError(f"Module {dummy_model.__class__.__name__} has no get_rope_index method!")
+    raise NotImplementedError(f'Module {dummy_model.__class__.__name__} has no get_rope_index method!')
 
 
 @remote_class()
 class Qwen3_5Template(Template):
     """Processor for Qwen VL series."""
 
-    media_types = frozenset({"image", "video"})
+    media_types = frozenset({'image', 'video'})
 
     def __init__(
         self,
@@ -106,29 +105,27 @@ class Qwen3_5Template(Template):
             video_min_frames / video_max_frames: clamp the frame count ``fps`` produces.
             nframes: exact frame count to sample. Mutually exclusive with ``fps``.
         """
-        assert fps is None or nframes is None, "Pass either `fps` or `nframes`, not both."
+        assert fps is None or nframes is None, 'Pass either `fps` or `nframes`, not both.'
         super().__init__(*args, **kwargs)
         # Only non-None entries, so absent keys fall through to the qwen_vl_utils defaults.
         self._image_kwargs = {
             k: v
             for k, v in {
-                "min_pixels": image_min_pixels,
-                "max_pixels": image_max_pixels,
-            }.items()
-            if v is not None
+                'min_pixels': image_min_pixels,
+                'max_pixels': image_max_pixels,
+            }.items() if v is not None
         }
         self._video_kwargs = {
             k: v
             for k, v in {
-                "min_pixels": video_min_pixels,
-                "max_pixels": video_max_pixels,
-                "total_pixels": video_total_pixels,
-                "fps": fps,
-                "min_frames": video_min_frames,
-                "max_frames": video_max_frames,
-                "nframes": nframes,
-            }.items()
-            if v is not None
+                'min_pixels': video_min_pixels,
+                'max_pixels': video_max_pixels,
+                'total_pixels': video_total_pixels,
+                'fps': fps,
+                'min_frames': video_min_frames,
+                'max_frames': video_max_frames,
+                'nframes': nframes,
+            }.items() if v is not None
         }
         # Fix upstream Qwen3 chat_template parse bugs (orphan </think> handling).
         # Deferred import to avoid cycles; idempotent across Ray actor re-init.
@@ -152,10 +149,12 @@ class Qwen3_5Template(Template):
 
     @property
     def placeholder_tokens(self):
-        media = tuple(value for kind in ('image', 'video', 'audio')
-                      if (value := getattr(self.processor, f'{kind}_token_id', None)) is not None)
-        boundaries = tuple(value for name in ('vision_start_token_id', 'vision_end_token_id')
-                           if (value := getattr(self.config, name, None)) is not None)
+        media = tuple(
+            value for kind in ('image', 'video', 'audio')
+            if (value := getattr(self.processor, f'{kind}_token_id', None)) is not None)
+        boundaries = tuple(
+            value for name in ('vision_start_token_id', 'vision_end_token_id')
+            if (value := getattr(self.config, name, None)) is not None)
         return media + boundaries
 
     @property
@@ -176,10 +175,10 @@ class Qwen3_5Template(Template):
 
     def _init_vision_config(self):
         """Initialize vision config from processor."""
-        if hasattr(self.processor, "image_processor"):
+        if hasattr(self.processor, 'image_processor'):
             ip = self.processor.image_processor
-            self._patch_size = getattr(ip, "patch_size", 16)
-            self._merge_size = getattr(ip, "merge_size", 2)
+            self._patch_size = getattr(ip, 'patch_size', 16)
+            self._merge_size = getattr(ip, 'merge_size', 2)
 
     @property
     def patch_size(self) -> int:
@@ -192,14 +191,14 @@ class Qwen3_5Template(Template):
         return self._merge_size or 2
 
     def preprocess_image(self, image: ImageInput) -> Image.Image:
-        requires("qwen_vl_utils")
+        requires('qwen_vl_utils')
         from qwen_vl_utils.vision_process import fetch_image
 
         image = super().preprocess_image(image)
         if isinstance(image, str):
-            image_input = {"image": image}
+            image_input = {'image': image}
         elif isinstance(image, Image.Image):
-            image_input = {"image": image}
+            image_input = {'image': image}
         else:
             # Fallback to base class for tensor inputs
             return super().preprocess_image(image)
@@ -209,13 +208,13 @@ class Qwen3_5Template(Template):
         return fetch_image(image_input, image_patch_size=self.patch_size)
 
     def preprocess_video(self, video: VideoInput) -> list[Image.Image] | torch.Tensor:
-        requires("qwen_vl_utils")
+        requires('qwen_vl_utils')
         from qwen_vl_utils.vision_process import fetch_video
 
         if isinstance(video, str):
             # Base64 has to become a real file first: the reader backends only take paths/URLs.
             with _as_local_video_path(video) as video_path:
-                video_input = {"video": video_path, **self._video_kwargs}
+                video_input = {'video': video_path, **self._video_kwargs}
                 result = fetch_video(video_input, image_patch_size=self.patch_size, return_video_sample_fps=False)
             return result
         elif isinstance(video, list):
@@ -224,21 +223,20 @@ class Qwen3_5Template(Template):
             return super().preprocess_video(video)
 
     def _post_encode(self, model, inputs: dict[str, Any]) -> dict[str, Any]:
-        input_ids = inputs["input_ids"]
+        input_ids = inputs['input_ids']
         from peft import PeftModel
 
         if isinstance(model, PeftModel):
             base_model = model.model
         else:
             base_model = model
-        if hasattr(base_model.model, "embed_tokens"):
+        if hasattr(base_model.model, 'embed_tokens'):
             inputs_embeds = base_model.model.embed_tokens(input_ids)
         else:
             inputs_embeds = base_model.model.language_model.embed_tokens(input_ids)
-        inputs_embeds = get_inputs_embeds_hf(
-            inputs_embeds, inputs, base_model.model.visual, self.processor, model.config
-        )
-        return {"inputs_embeds": inputs_embeds}
+        inputs_embeds = get_inputs_embeds_hf(inputs_embeds, inputs, base_model.model.visual, self.processor,
+                                             model.config)
+        return {'inputs_embeds': inputs_embeds}
 
     @staticmethod
     def to_tensor(_input):
@@ -257,19 +255,19 @@ class Qwen3_5Template(Template):
         kwargs = {}
         input_feature = copy(input_feature)
         input_feature = self.to_tensor(input_feature)
-        attention_mask = input_feature.get("attention_mask").unsqueeze(0)
-        input_ids = input_feature["input_ids"].unsqueeze(0)
-        image_grid_thw = input_feature.get("image_grid_thw")
-        video_grid_thw = input_feature.get("video_grid_thw")
+        attention_mask = input_feature.get('attention_mask').unsqueeze(0)
+        input_ids = input_feature['input_ids'].unsqueeze(0)
+        image_grid_thw = input_feature.get('image_grid_thw')
+        video_grid_thw = input_feature.get('video_grid_thw')
         has_image_grid = image_grid_thw is not None and (torch.is_tensor(image_grid_thw) and image_grid_thw.numel() > 0)
         has_video_grid = video_grid_thw is not None and (torch.is_tensor(video_grid_thw) and video_grid_thw.numel() > 0)
-        if "mm_token_type_ids" in inspect.signature(self.rope_index_func).parameters:
+        if 'mm_token_type_ids' in inspect.signature(self.rope_index_func).parameters:
             mm_token_type_ids = torch.zeros_like(input_ids)
             if has_image_grid:
                 mm_token_type_ids[input_ids == self.processor.image_token_id] = 1
             if has_video_grid:
                 mm_token_type_ids[input_ids == self.processor.video_token_id] = 2
-            kwargs["mm_token_type_ids"] = mm_token_type_ids
+            kwargs['mm_token_type_ids'] = mm_token_type_ids
         position_ids, _ = self.rope_index_func(
             input_ids,
             image_grid_thw=image_grid_thw if has_image_grid else None,

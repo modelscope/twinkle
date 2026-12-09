@@ -267,8 +267,7 @@ class GatherLoss(torch.autograd.Function):
         if sp.rp_world_size > 1:
             _grad = sp.split(_grad, dim=ctx.gather_idx, position_ids=ctx.position_ids).contiguous()
         else:
-            _grad = _grad.split(
-                ctx.scatter_shape, dim=ctx.gather_idx)[dist.get_rank(group=sp._sp_group)].contiguous()
+            _grad = _grad.split(ctx.scatter_shape, dim=ctx.gather_idx)[dist.get_rank(group=sp._sp_group)].contiguous()
         return None, _grad, None, None, None
 
 

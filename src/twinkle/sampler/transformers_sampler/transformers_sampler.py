@@ -4,19 +4,19 @@ no colocated weight sync. Passing ``model=<TransformersModel>`` makes it a facad
 that model's workers (one set of weights, nothing loaded or synced)."""
 
 from __future__ import annotations
+
 import atexit
 import os
 from copy import copy
 from typing import Any, Optional, Union
 
 from twinkle import DeviceMesh, get_logger, remote_class, remote_function, requires
-from twinkle.data_format import InputFeature, SampleResponse, SamplingParams, Trajectory
+from twinkle.data_format import InputFeature, SampleResponse, SamplingParams, Trajectory, copy_trajectory
 from twinkle.hub import HubOperation
 from twinkle.patch import Patch, apply_patch
 from twinkle.perf import timed
 from twinkle.sampler import generation
 from twinkle.sampler.base import Sampler
-from twinkle.data_format import copy_trajectory
 from twinkle.utils import FullWeightLoadError
 from twinkle.utils.device_mesh import data_parallel_width
 
@@ -27,14 +27,13 @@ logger = get_logger()
 class TransformersSampler(Sampler):
     """Sample with ``AutoModelForCausalLM.generate()``."""
 
-
     def __init__(
         self,
         model_id: str = None,
         engine_args: dict[str, Any] = None,
         device_mesh: DeviceMesh = None,
-        template: Optional[Any] = None,
-        template_kwargs: Optional[dict[str, Any]] = None,
+        template: Any | None = None,
+        template_kwargs: dict[str, Any] | None = None,
         *,
         model: Any = None,
         **kwargs,
@@ -56,20 +55,18 @@ class TransformersSampler(Sampler):
             **kwargs: Accepted and ignored, for signature parity with the other samplers.
         """
         super().__init__()
-        requires("transformers")
+        requires('transformers')
 
         if (model_id is None) == (model is None):
-            raise ValueError(
-                "Pass either model_id, to load a model to sample from, or model, to sample "
-                "from one that already exists -- not both and not neither."
-            )
+            raise ValueError('Pass either model_id, to load a model to sample from, or model, to sample '
+                             'from one that already exists -- not both and not neither.')
         self.model = model
         self.model_id = model_id
         self.device_mesh = device_mesh
         engine_kwargs = dict(engine_args or {})
         # How many prompts go into one padded generate(). Larger is faster until the padding waste
         # from mixed prompt lengths outweighs it, and until activations stop fitting.
-        self.max_batch_size = engine_kwargs.pop("max_batch_size", 8)
+        self.max_batch_size = engine_kwargs.pop('max_batch_size', 8)
 
         # Mirror the other samplers: a private loop on a background thread, so the public methods stay
         # synchronous and blocking even when the caller already runs inside an event loop.
@@ -91,7 +88,7 @@ class TransformersSampler(Sampler):
     def apply_patch(self, patch_cls: Patch | type[Patch] | str, **kwargs) -> None:
         apply_patch(self, patch_cls, **kwargs)
 
-    @remote_function(dispatch="all", collect="first", lazy_collect=False)
+    @remote_function(dispatch='all', collect='first', lazy_collect=False)
     def set_template(self, template_cls, **kwargs):
         """Set the template that turns messages into token ids; handed to the model in facade mode,
         where encoding happens (a facade has no ``model_id`` for the base implementation)."""
@@ -103,13 +100,13 @@ class TransformersSampler(Sampler):
 
     # Same declaration as vLLM/sglang: each request goes to one replica (least loaded, or the one its
     # session_id is pinned to).
-    @remote_function(enable_continous_work=True, sticky_key="session_id")
+    @remote_function(enable_continous_work=True, sticky_key='session_id')
     @timed
     def sample(
         self,
         inputs: InputFeature | list[InputFeature] | Trajectory | list[Trajectory],
         sampling_params: SamplingParams | dict[str, Any] | None = None,
-        adapter_name: str = "",
+        adapter_name: str = '',
         adapter_path: str | None = None,
         *,
         return_encoded: bool = False,
@@ -175,8 +172,7 @@ class TransformersSampler(Sampler):
                 params.max_tokens = 1
 
             encoded, failures = generation.encode_all(
-                self.template, inputs_list, logprobs_only=logprobs_only, strict=strict
-            )
+                self.template, inputs_list, logprobs_only=logprobs_only, strict=strict)
 
             results: list[SampleResponse | None] = [None] * len(inputs_list)
             for index, response in failures.items():
@@ -188,18 +184,20 @@ class TransformersSampler(Sampler):
                 adapter_uri = self._resolve_adapter(path, adapter_name, use_base_model)
                 for chunk in generation.chunks(indices, self.max_batch_size):
                     for index, response in zip(
-                        chunk, self._run_chunk(chunk, encoded, params, adapter_uri, strict), strict=False
-                    ):  # noqa: E501
+                            chunk, self._run_chunk(chunk, encoded, params, adapter_uri, strict),
+                            strict=False):  # noqa: E501
                         results[index] = response
 
             generation.attach_features(self.template, results, encoded, logprobs_only=logprobs_only)
-            return [r if r is not None else generation.error_response(encoded.get(i, {})) for i, r in enumerate(results)]
+            return [
+                r if r is not None else generation.error_response(encoded.get(i, {})) for i, r in enumerate(results)
+            ]
 
     def sample_stream(
         self,
         inputs: InputFeature | Trajectory | dict[str, Any],
         sampling_params: SamplingParams | dict[str, Any] | None = None,
-        adapter_name: str = "",
+        adapter_name: str = '',
         adapter_path: str | None = None,
     ):
         """Yield ``(delta_text, finish_reason)`` tuples for a single input."""
@@ -207,8 +205,7 @@ class TransformersSampler(Sampler):
         with self._gate().read():
             if self.model is not None:
                 yield from self.model.generate_stream(
-                    inputs, sampling_params=sampling_params, adapter_name=adapter_name, adapter_path=adapter_path
-                )
+                    inputs, sampling_params=sampling_params, adapter_name=adapter_name, adapter_path=adapter_path)
                 return
             params = self._coerce_params(sampling_params)
             feat = copy_trajectory(inputs)
@@ -220,32 +217,33 @@ class TransformersSampler(Sampler):
             prompt = generation.prompt_ids(feat)
             extra = generation.collate_extra_model_inputs([0], {0: feat}, self.template)
             yield from self._iter_in_loop(
-                self.engine.generate_stream(prompt=prompt, sampling_params=params, lora_request=adapter_uri,
-                                            extra_model_inputs=extra, use_base_model=adapter_uri is None)
-            )
+                self.engine.generate_stream(
+                    prompt=prompt,
+                    sampling_params=params,
+                    lora_request=adapter_uri,
+                    extra_model_inputs=extra,
+                    use_base_model=adapter_uri is None))
 
     # ------------------------------------------------------------------ engine passthrough
 
     def _own_engine(self):
         """The engine this sampler loaded; raises for a facade, which has no memory of its own to control."""
         if self.engine is None:
-            raise RuntimeError(
-                "This sampler generates through the model it was given, which owns those "
-                "weights and that memory; there is no engine here to control. Call the "
-                "corresponding method on the model instead."
-            )
+            raise RuntimeError('This sampler generates through the model it was given, which owns those '
+                               'weights and that memory; there is no engine here to control. Call the '
+                               'corresponding method on the model instead.')
         return self.engine
 
-    @remote_function(dispatch="all", collect="first", lazy_collect=False)
+    @remote_function(dispatch='all', collect='first', lazy_collect=False)
     def get_state_keys(self):
         return self._run_in_loop(self._own_engine().get_state_keys())
 
-    @remote_function(dispatch="all", collect="first", lazy_collect=False)
+    @remote_function(dispatch='all', collect='first', lazy_collect=False)
     @timed
     def sleep(self, level: int = 1) -> None:
         self._run_in_loop(self._own_engine().sleep(level=level))
 
-    @remote_function(dispatch="all", collect="first", lazy_collect=False)
+    @remote_function(dispatch='all', collect='first', lazy_collect=False)
     @timed
     def wake_up(self, tags: list[str] = None) -> None:
         self._run_in_loop(self._own_engine().wake_up(tags=tags))
@@ -255,9 +253,9 @@ class TransformersSampler(Sampler):
         from twinkle.utils.streaming import stream_to_queue
         stream_to_queue(self, queue, inputs, sampling_params, adapter_name, adapter_path)
 
-    @remote_function(dispatch="all", collect="first", lazy_collect=False, timeout=3600)
+    @remote_function(dispatch='all', collect='first', lazy_collect=False, timeout=3600)
     @timed
-    def load_full_weights_from_path(self, path: Optional[str] = None) -> int:
+    def load_full_weights_from_path(self, path: str | None = None) -> int:
         """Load a full (non-LoRA) HF checkpoint into the engine's base model.
 
         Weights stream from disk one tensor at a time under the engine's generate lock; every key must
@@ -293,28 +291,28 @@ class TransformersSampler(Sampler):
         logger.info(f'Reloaded base weights from {resolved} ({len(shards)} shard(s))')
         return 1
 
-    @remote_function(dispatch="all", collect="first", lazy_collect=False)
+    @remote_function(dispatch='all', collect='first', lazy_collect=False)
     def add_adapter_to_sampler(self, adapter_name: str, config: Any) -> None:
-        raise NotImplementedError("TransformersSampler loads adapters from disk; pass adapter_path to sample().")
+        raise NotImplementedError('TransformersSampler loads adapters from disk; pass adapter_path to sample().')
 
-    @remote_function(dispatch="all", collect="first", lazy_collect=False)
+    @remote_function(dispatch='all', collect='first', lazy_collect=False)
     def shutdown(self):
         """Release the model and stop the background loop. Idempotent; also runs via ``atexit``."""
         if self._shutdown_called:
             return
         self._shutdown_called = True
         try:
-            if getattr(self, "engine", None) is not None:
+            if getattr(self, 'engine', None) is not None:
                 self._run_in_loop(self.engine.shutdown())
         except Exception as e:
-            logger.warning(f"TransformersSampler engine shutdown error: {e}")
+            logger.warning(f'TransformersSampler engine shutdown error: {e}')
         try:
             if self._async_loop.is_running():
                 self._async_loop.call_soon_threadsafe(self._async_loop.stop)
             if self._async_thread.is_alive():
                 self._async_thread.join(timeout=5)
         except Exception as e:
-            logger.warning(f"TransformersSampler event loop shutdown error: {e}")
+            logger.warning(f'TransformersSampler event loop shutdown error: {e}')
 
     # ------------------------------------------------------------------ internals
 
@@ -354,7 +352,6 @@ class TransformersSampler(Sampler):
                     adapter_uri=adapter_uri,
                     extra_model_inputs=extra or None,
                     use_base_model=adapter_uri is None,
-                )
-            )
+                ))
 
         return generation.run_chunk(chunk, encoded, call_batch, template=self.template, strict=strict)

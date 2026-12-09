@@ -1,9 +1,9 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 from __future__ import annotations
-from collections.abc import Sequence
-from typing import Any
 
 import torch
+from collections.abc import Sequence
+from typing import Any
 
 from twinkle.data_format import SamplingParams
 from twinkle.utils import collect
@@ -14,18 +14,17 @@ from .types import TeacherScores
 class TeacherScorer:
     """One frozen teacher's backend-specific scoring implementation."""
 
-    def score_gkd(
-        self, inputs: Sequence[dict[str, Any]], student_features: Sequence[dict[str, Any]], *, topk: int | None
-    ) -> TeacherScores:
+    def score_gkd(self, inputs: Sequence[dict[str, Any]], student_features: Sequence[dict[str, Any]], *,
+                  topk: int | None) -> TeacherScores:
         raise NotImplementedError
 
-    def score_logps(
-        self, inputs: Sequence[dict[str, Any]], student_features: Sequence[dict[str, Any]], *, temperature: float
-    ) -> TeacherScores:
+    def score_logps(self, inputs: Sequence[dict[str, Any]], student_features: Sequence[dict[str, Any]], *,
+                    temperature: float) -> TeacherScores:
         raise NotImplementedError
 
 
 class ModelTeacherScorer(TeacherScorer):
+
     def __init__(
         self,
         model: Any,
@@ -91,10 +90,9 @@ class ModelTeacherScorer(TeacherScorer):
             logprobs.append(row_logps)
         return indices, logprobs
 
-    def score_gkd(
-        self, inputs: Sequence[dict[str, Any]], student_features: Sequence[dict[str, Any]], *, topk: int | None
-    ) -> TeacherScores:
-        outputs = self._forward(inputs, output_fields=('logits',), return_logits=True)
+    def score_gkd(self, inputs: Sequence[dict[str, Any]], student_features: Sequence[dict[str, Any]], *,
+                  topk: int | None) -> TeacherScores:
+        outputs = self._forward(inputs, output_fields=('logits', ), return_logits=True)
         logits = model_scores(outputs, student_features, inputs)
         if topk is None:
             return TeacherScores(logits=logits)
@@ -105,16 +103,14 @@ class ModelTeacherScorer(TeacherScorer):
             for row in indices:
                 if bool((row < 0).any() or (row >= self.vocab_size).any()):
                     raise ValueError(
-                        f'model teacher returned token ids outside the student vocab [0, {self.vocab_size}).'
-                    )
+                        f'model teacher returned token ids outside the student vocab [0, {self.vocab_size}).')
         return TeacherScores(topk_indices=indices, topk_logprobs=logprobs)
 
-    def score_logps(
-        self, inputs: Sequence[dict[str, Any]], student_features: Sequence[dict[str, Any]], *, temperature: float
-    ) -> TeacherScores:
+    def score_logps(self, inputs: Sequence[dict[str, Any]], student_features: Sequence[dict[str, Any]], *,
+                    temperature: float) -> TeacherScores:
         if temperature <= 0:
             raise ValueError('teacher temperature must be positive.')
-        outputs = self._forward(inputs, output_fields=('logps',), temperature=temperature)
+        outputs = self._forward(inputs, output_fields=('logps', ), temperature=temperature)
         verify_response_alignment(student_features, inputs)
         verify_tokenizer(outputs, student_features)
         frames = outputs.get('field_frames') or {}
@@ -126,6 +122,7 @@ class ModelTeacherScorer(TeacherScorer):
 
 
 class SamplerTeacherScorer(TeacherScorer):
+
     def __init__(
         self,
         sampler: Any,
@@ -158,8 +155,7 @@ class SamplerTeacherScorer(TeacherScorer):
                 if len(input_ids) + 1 > self.max_model_len:
                     raise ValueError(
                         f'row {index} needs {len(input_ids) + 1} teacher tokens including the scoring token, '
-                        f'exceeding max_model_len={self.max_model_len}.'
-                    )
+                        f'exceeding max_model_len={self.max_model_len}.')
         # Prompt logprobs are requested at T=1; the shared cluster applies the objective temperature.
         params = SamplingParams(max_tokens=0, prompt_logprobs=topk, temperature=1.0)
         kwargs: dict[str, Any] = {'token_only': True}
@@ -172,29 +168,23 @@ class SamplerTeacherScorer(TeacherScorer):
             raise ValueError('teacher sampler returned a different row count than its request.')
         return list(responses)
 
-    def score_gkd(
-        self, inputs: Sequence[dict[str, Any]], student_features: Sequence[dict[str, Any]], *, topk: int | None
-    ) -> TeacherScores:
+    def score_gkd(self, inputs: Sequence[dict[str, Any]], student_features: Sequence[dict[str, Any]], *,
+                  topk: int | None) -> TeacherScores:
         if topk is None:
             raise ValueError("sampler teacher cannot provide full-vocab logits; use teacher_backend='model'.")
         if self.vocab_size is not None and topk > self.vocab_size:
             raise ValueError(f'gkd_logits_topk={topk} exceeds the student vocab size {self.vocab_size}.')
         responses = self._sample(inputs, topk=topk)
-        _, indices, values = sampler_scores(
-            responses, student_features, inputs, topk=topk, vocab_size=self.vocab_size
-        )
+        _, indices, values = sampler_scores(responses, student_features, inputs, topk=topk, vocab_size=self.vocab_size)
         return TeacherScores(topk_indices=indices, topk_logprobs=values)
 
-    def score_logps(
-        self, inputs: Sequence[dict[str, Any]], student_features: Sequence[dict[str, Any]], *, temperature: float
-    ) -> TeacherScores:
+    def score_logps(self, inputs: Sequence[dict[str, Any]], student_features: Sequence[dict[str, Any]], *,
+                    temperature: float) -> TeacherScores:
         if temperature <= 0:
             raise ValueError('teacher temperature must be positive.')
         if temperature != 1.0:
-            raise ValueError(
-                'sampler prompt logprobs are computed before sampling temperature; sampled-token '
-                'teacher logps at a non-unit temperature require teacher_backend=model.'
-            )
+            raise ValueError('sampler prompt logprobs are computed before sampling temperature; sampled-token '
+                             'teacher logps at a non-unit temperature require teacher_backend=model.')
         responses = self._sample(inputs, topk=0)
         logps, _, _ = sampler_scores(responses, student_features, inputs, topk=0)
         return TeacherScores(logps=logps)

@@ -101,8 +101,9 @@ class CheckpointEngineMixin:
                 # Colocated: weights are mapped, not broadcast (NCCL refuses two ranks per device).
                 # Pass the bucket only when overridden: the IPC default (512 MB) is deliberately smaller.
                 from twinkle.checkpoint_engine import IPCCheckpointEngine
-                overridden = (type(self)._bucket_size != CheckpointEngineMixin._bucket_size
-                              or bool(os.environ.get('TWINKLE_CHECKPOINT_BUCKET_MB')))
+                overridden = (
+                    type(self)._bucket_size != CheckpointEngineMixin._bucket_size
+                    or bool(os.environ.get('TWINKLE_CHECKPOINT_BUCKET_MB')))
                 bucket = bucket_size if overridden else None
                 auth_keys = self._checkpoint_engine_auth_keys or {}
                 engine = IPCCheckpointEngine(bucket, channel=key[1], auth_key=auth_keys.get(key, ''))
@@ -174,8 +175,12 @@ class CheckpointEngineMixin:
         if backend in (None, 'ipc'):
             (getattr(self, '_direct_vllm_senders', None) or {}).pop(channel, None)
 
-    def _get_weight_generator(self, adapter_name=None, base_sync_done=False, merge_and_sync=False,
-                              model_keys=None, **kwargs):
+    def _get_weight_generator(self,
+                              adapter_name=None,
+                              base_sync_done=False,
+                              merge_and_sync=False,
+                              model_keys=None,
+                              **kwargs):
         """Yield (name, tensor) of the weights to broadcast to a receiver.
 
         Implemented by weight SENDERS (the training models). Declared here so a host
@@ -223,9 +228,15 @@ class CheckpointEngineMixin:
 
     @remote_function(dispatch='all', lazy_collect=True)
     @timed
-    def send_weights_to_vllm(self, targets, *, channel='default', auth_key='',
-                             base_sync_done=False, merge_and_sync=True,
-                             peft_config=None, model_keys=None):
+    def send_weights_to_vllm(self,
+                             targets,
+                             *,
+                             channel='default',
+                             auth_key='',
+                             base_sync_done=False,
+                             merge_and_sync=True,
+                             peft_config=None,
+                             model_keys=None):
         """Stream weights straight to vLLM, bypassing the sampler's data plane.
 
         Full transfers send merged weights; a LoRA-only sync (``base_sync_done`` with
@@ -259,10 +270,15 @@ class CheckpointEngineMixin:
             try:
                 # Accelerator device selection is thread-local, including on Ascend.
                 Torch.set_device(transfer_device)
-                asyncio.run(sender.update_weights(
-                    weights, peft_config=peft_config, base_sync_done=base_sync_done,
-                    zmq_handle=target['endpoint'], auth_key=auth_key, device=transfer_device,
-                    direct_large_tensors=True))
+                asyncio.run(
+                    sender.update_weights(
+                        weights,
+                        peft_config=peft_config,
+                        base_sync_done=base_sync_done,
+                        zmq_handle=target['endpoint'],
+                        auth_key=auth_key,
+                        device=transfer_device,
+                        direct_large_tensors=True))
             except BaseException as error:
                 errors.append(error)
 
@@ -356,8 +372,8 @@ class CheckpointEngineMixin:
             else:
                 from torch.distributed.tensor import DTensor, Replicate
                 recv = tensor.to(target.to_local().device)
-                recv_dt = DTensor.from_local(recv, target.device_mesh, [Replicate()] * len(target.placements),
-                                             run_check=False)
+                recv_dt = DTensor.from_local(
+                    recv, target.device_mesh, [Replicate()] * len(target.placements), run_check=False)
                 recv_local = recv_dt.redistribute(target.device_mesh, target.placements).to_local()
             target.to_local().mul_(alpha).add_(recv_local, alpha=1.0 - alpha)
         else:

@@ -2,14 +2,13 @@
 
 import hashlib
 import hmac
-from typing import NamedTuple
-
 import json
+from twinkle_server.exceptions import RequestRejectedError
+from twinkle_server.middleware.auth import get_session_id_from_request, get_token_from_request
+from typing import NamedTuple
 
 from twinkle.protocol.headers import H_SAMPLE_IDEMPOTENCY_KEY
 from twinkle.protocol.types.sampler import SampleRequest
-from twinkle_server.exceptions import RequestRejectedError
-from twinkle_server.middleware.auth import get_session_id_from_request, get_token_from_request
 
 
 class SampleSubmission(NamedTuple):

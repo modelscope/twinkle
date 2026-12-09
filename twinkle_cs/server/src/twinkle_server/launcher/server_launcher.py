@@ -1,5 +1,7 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 from __future__ import annotations
+
+import json
 import os
 import signal
 import threading
@@ -7,16 +9,14 @@ import time
 from collections.abc import Callable
 from copy import deepcopy
 from pathlib import Path
-from typing import Any
-
-import json
-
-from twinkle import get_logger
-from twinkle.hub.model_alias import MODEL_ID_ALIASES_ENV, build_model_alias_map, extract_model_alias
 from twinkle_server.config import ServerConfig
 from twinkle_server.config.application_spec import ApplicationSpec
 from twinkle_server.config.env_propagation import (CHECKPOINT_SCRATCH_SAVE_RESERVE_ENV, CHECKPOINT_STORAGE_LIMIT_ENV,
-                                                  build_propagated_env_vars, build_worker_env_vars)
+                                                   build_propagated_env_vars, build_worker_env_vars)
+from typing import Any
+
+from twinkle import get_logger
+from twinkle.hub.model_alias import MODEL_ID_ALIASES_ENV, build_model_alias_map, extract_model_alias
 from twinkle.utils.loader import WORKER_SETUP_HOOK
 from .builder_registry import get_builders, resolve_builder
 
@@ -52,7 +52,6 @@ def ensure_ray_cluster(*, namespace: str, address: str | None = None, persistent
         import socket
         import subprocess
         import sys
-
         from ray._private.services import find_bootstrap_address
 
         # Attach by the head's concrete recorded address: 'auto' can spawn a driver-owned
@@ -93,8 +92,12 @@ def ensure_ray_cluster(*, namespace: str, address: str | None = None, persistent
 class ServerLauncher:
     """Own startup and cleanup; business scheduling stays in the controllers."""
 
-    def __init__(self, config: ServerConfig, ray_namespace: str | None = None, *,
-                 ray_address: str | None = 'auto', persistent_cluster: bool = False):
+    def __init__(self,
+                 config: ServerConfig,
+                 ray_namespace: str | None = None,
+                 *,
+                 ray_address: str | None = 'auto',
+                 persistent_cluster: bool = False):
         if not isinstance(config, ServerConfig):
             raise TypeError('ServerLauncher requires a typed ServerConfig instance; '
                             f'got {type(config).__name__}. Build one with '
@@ -141,8 +144,11 @@ class ServerLauncher:
         return info, route, config, current
 
     @staticmethod
-    def _update_gateway_models(gateway_name: str, *, add: list | None = None,
-                               remove: list[str] | None = None, replace: list | None = None,
+    def _update_gateway_models(gateway_name: str,
+                               *,
+                               add: list | None = None,
+                               remove: list[str] | None = None,
+                               replace: list | None = None,
                                aliases: dict[str, str] | None = None) -> list[str]:
         """Persist discovery via Serve reconfiguration, preserving existing settings.
 
@@ -173,8 +179,10 @@ class ServerLauncher:
                 models[name] = item
             published.append(name)
         registry = list(models.values())
-        updated_aliases = ({name: base for name, base in current_aliases.items() if base not in removed}
-                           if replace is None else {})
+        updated_aliases = ({
+            name: base
+            for name, base in current_aliases.items() if base not in removed
+        } if replace is None else {})
         for name, base in (aliases or {}).items():
             if updated_aliases.setdefault(name, base) != base:
                 raise ValueError(f'OpenAI alias {name!r} is already registered to a different model.')
@@ -184,8 +192,9 @@ class ServerLauncher:
             return published
         config['supported_models'] = registry
         config['openai_model_aliases'] = updated_aliases
-        deployment = Deployment('GatewayServer', info.deployment_config, info.replica_config,
-                                version=info.version, _internal=True).options(user_config=config)
+        deployment = Deployment(
+            'GatewayServer', info.deployment_config, info.replica_config, version=info.version,
+            _internal=True).options(user_config=config)
         serve.run(Application(deployment), name=gateway_name, route_prefix=route)
         return published
 
@@ -201,9 +210,10 @@ class ServerLauncher:
             registry = app.args.supported_models or []
             entries = []
             for base in base_names:
-                matched = [item for item in registry
-                           if item == base or (isinstance(item, dict) and
-                                               (item.get('base_model') or item['model_name']) == base)]
+                matched = [
+                    item for item in registry if item == base or (
+                        isinstance(item, dict) and (item.get('base_model') or item['model_name']) == base)
+                ]
                 entries.extend(matched or [base])
             if entries:
                 aliases = {name: base for name, base in app.args.openai_model_aliases.items() if base in base_names}
@@ -221,14 +231,16 @@ class ServerLauncher:
                 registry = list(app.args.supported_models or [])
                 registry.extend(name for name in sorted(names) if name not in registry)
                 app.args.supported_models = registry
-        self.config.applications = [app for app in self.config.applications
-                                    if not (app.import_path == 'data_plane' and app.name in applications)]
+        self.config.applications = [
+            app for app in self.config.applications
+            if not (app.import_path == 'data_plane' and app.name in applications)
+        ]
 
     @staticmethod
     def _wait_for_application(name: str, timeout: float = 600.0) -> None:
         """Wait for readiness and propagate terminal startup failures."""
-        from time import monotonic, sleep
         from ray import serve
+        from time import monotonic, sleep
 
         deadline = monotonic() + timeout
         while monotonic() < deadline:
@@ -274,8 +286,10 @@ class ServerLauncher:
                 # Remove adapter aliases routing to this sampler (derived from the LIVE
                 # registry) so the gateway does not advertise a model whose engine is gone.
                 _, _, _, current = ServerLauncher._gateway_state(gateway.name)
-                aliases = [item['model_name'] for item in current
-                           if isinstance(item, dict) and item.get('base_model') == model_name]
+                aliases = [
+                    item['model_name'] for item in current
+                    if isinstance(item, dict) and item.get('base_model') == model_name
+                ]
                 self._update_gateway_models(gateway.name, remove=[model_name] + aliases)
             except BaseException as error:
                 failures.append(error)
@@ -348,7 +362,6 @@ class ServerLauncher:
         if self._serve_started:
             return
         from ray import serve
-
         from ray.serve.context import _get_global_client
         client = _get_global_client(raise_if_no_controller_running=False)
         self._existing_applications = set(self._application_details())
@@ -381,8 +394,10 @@ class ServerLauncher:
 
     def _gateway_arguments(self) -> dict[str, Any]:
         args = {
-            'http_options': self.config.http_options.model_dump(),
-            'supported_models': list(
+            'http_options':
+            self.config.http_options.model_dump(),
+            'supported_models':
+            list(
                 dict.fromkeys(
                     alias for app in self.config.applications
                     if app.import_path == 'sampler' and (alias := extract_model_alias(app.route_prefix, 'sampler')))),
@@ -398,11 +413,9 @@ class ServerLauncher:
 
         import ray
         from ray import serve
-
         from twinkle_server.sampler.pool.actor import create_sampler_controller
         from twinkle_server.sampler.pool.router import build_sampler_router
-        gateway_key = next(
-            (app.args.api_key for app in self.config.applications if app.import_path == 'server'), None)
+        gateway_key = next((app.args.api_key for app in self.config.applications if app.import_path == 'server'), None)
         pending = []
         routers = []
         for app in applications:
@@ -411,7 +424,10 @@ class ServerLauncher:
             if app.args.api_key is None:
                 app.args.api_key = gateway_key
             controller, options, pool_id = create_sampler_controller(
-                app, self.ray_namespace, self.config.resources.model_dump(), build_worker_env_vars(),
+                app,
+                self.ray_namespace,
+                self.config.resources.model_dump(),
+                build_worker_env_vars(),
                 base_model=base_model,
             )
             self._sampler_controllers.append(controller)
@@ -441,8 +457,8 @@ class ServerLauncher:
             logger.info('Reusing gateway %s with its existing listener, authentication and session settings.',
                         app_spec.name)
             if len(self.config.applications) == 1 and app_spec.args.supported_models is not None:
-                self._update_gateway_models(app_spec.name, replace=app_spec.args.supported_models,
-                                            aliases=app_spec.args.openai_model_aliases)
+                self._update_gateway_models(
+                    app_spec.name, replace=app_spec.args.supported_models, aliases=app_spec.args.openai_model_aliases)
             return
         if app_spec.name not in self._existing_applications:
             self._owned_applications.add(app_spec.name)
@@ -469,7 +485,6 @@ class ServerLauncher:
     def _deploy_training(self) -> None:
         import ray
         from ray import serve
-
         from twinkle_server.model.pool.actor import TrainingControllerActor, controller_name
         from twinkle_server.model.pool.router import build_training_router
         config = self.config.training_config
@@ -534,8 +549,7 @@ class ServerLauncher:
         applications = self._application_details()
         actions = [(f'{app.name} discovery cleanup',
                     lambda app=app: self._update_gateway_models(app.name, remove=list(self._published_models)))
-                   for app in self.config.applications
-                   if app.import_path == 'server' and app.name in applications]
+                   for app in self.config.applications if app.import_path == 'server' and app.name in applications]
         self._run_cleanup(actions, raise_errors=True)
         self._published_models.clear()
 
@@ -574,8 +588,7 @@ class ServerLauncher:
             details = self._application_details()
             keys = set(details)
             deleting = any(
-                getattr(app.get('status'), 'value', app.get('status')) == 'DELETING'
-                for app in details.values())
+                getattr(app.get('status'), 'value', app.get('status')) == 'DELETING' for app in details.values())
             if not deleting and keys == previous:
                 break
             previous = keys
@@ -590,7 +603,6 @@ class ServerLauncher:
 
     def _shutdown(self, *, raise_errors: bool = True) -> None:
         from functools import partial
-
         from twinkle_server.telemetry import shutdown_telemetry_safely
         actions = [('training controller shutdown', self._stop_training_controller)]
         actions.extend(('sampler controller shutdown', partial(self._stop_sampler_controller, controller))
@@ -642,9 +654,10 @@ class ServerLauncher:
             else:
                 # A reused gateway never sees this config's args, so publish its samplers
                 # here too -- otherwise they run but no request can route to them.
-                self._publish_models([alias for app in self.config.applications
-                                      if app.import_path == 'sampler'
-                                      and (alias := extract_model_alias(app.route_prefix, 'sampler'))])
+                self._publish_models([
+                    alias for app in self.config.applications
+                    if app.import_path == 'sampler' and (alias := extract_model_alias(app.route_prefix, 'sampler'))
+                ])
             logger.info('All applications started')
             if not blocking:
                 return
@@ -660,12 +673,12 @@ def _warn_public_unauthenticated(config: ServerConfig) -> None:
     reachable unauthenticated by any network peer."""
     if config.http_options.host != '0.0.0.0':
         return
-    if any(app.import_path == 'server' and getattr(app.args, 'api_key', None)
-           for app in config.applications):
+    if any(app.import_path == 'server' and getattr(app.args, 'api_key', None) for app in config.applications):
         return
-    logger.warning('server binds 0.0.0.0:%s with no api_key configured on any gateway application: '
-                   'every route is reachable unauthenticated by any network peer. Set ServerArgs.api_key '
-                   '(--api_key) or bind a non-public host.', config.http_options.port)
+    logger.warning(
+        'server binds 0.0.0.0:%s with no api_key configured on any gateway application: '
+        'every route is reachable unauthenticated by any network peer. Set ServerArgs.api_key '
+        '(--api_key) or bind a non-public host.', config.http_options.port)
 
 
 def launch_server(

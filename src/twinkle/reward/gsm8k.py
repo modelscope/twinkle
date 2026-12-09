@@ -96,8 +96,12 @@ class _HardTimeoutMathScorer:
         self._conn = None
 
     def __getstate__(self):
-        return {'timeout': self._timeout, 'precision': self._precision,
-                'try_extract': self._try_extract, 'tail_chars': self._tail_chars}
+        return {
+            'timeout': self._timeout,
+            'precision': self._precision,
+            'try_extract': self._try_extract,
+            'tail_chars': self._tail_chars
+        }
 
     def __setstate__(self, state):
         self.__init__(state['timeout'], state['precision'], state['try_extract'], state['tail_chars'])
@@ -198,8 +202,12 @@ class MathVerifyAccuracyReward(Reward):
     signal, counted under ``unscored_orm_rows`` and left out of the group's reward statistics).
     """
 
-    def __init__(self, *, precision: int = 6, try_extract_without_anchor: bool = True,
-                 ground_truth_key: str = 'ground_truth', tail_chars: int = 600,
+    def __init__(self,
+                 *,
+                 precision: int = 6,
+                 try_extract_without_anchor: bool = True,
+                 ground_truth_key: str = 'ground_truth',
+                 tail_chars: int = 600,
                  timeout: float = 10.0):
         self.precision = precision
         self.try_extract_without_anchor = try_extract_without_anchor

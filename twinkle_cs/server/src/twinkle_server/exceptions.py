@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-
 """Server exceptions and signals from backend workers.
 
 ``TwinkleServerError`` carries an HTTP status and category for structured responses.

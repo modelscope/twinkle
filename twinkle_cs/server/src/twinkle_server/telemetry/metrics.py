@@ -1,16 +1,22 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-
 """Process-local OTel instruments; the proxy meter binds instruments created before provider startup."""
 
 from __future__ import annotations
+
 from dataclasses import dataclass
+from twinkle_server.exceptions import ResourceReleaseError
 from typing import Any
 
-from twinkle_server.exceptions import ResourceReleaseError
 from .provider import get_meter
 
 METERED_TASK_TYPES = frozenset({
-    'forward', 'forward_only', 'forward_backward', 'step', 'clip_grad_and_step', 'optim_step', 'sample',
+    'forward',
+    'forward_only',
+    'forward_backward',
+    'step',
+    'clip_grad_and_step',
+    'optim_step',
+    'sample',
 })
 
 try:
@@ -24,6 +30,7 @@ _RESOURCE_GAUGES: tuple[tuple[str, str, str], ...] = (
     ('active_sampling_sessions', 'twinkle.sampling_sessions.active', 'Number of active sampling sessions'),
     ('active_futures', 'twinkle.futures.active', 'Number of retained task results, including pending futures'),
 )
+
 
 class _AbsoluteUpDownCounter:
     """Record changes to an absolute value for each attribute set."""
@@ -70,10 +77,11 @@ class MetricsRegistry:
         )
 
         # === Task Queue ===
-        self.queue_depth = _AbsoluteUpDownCounter(meter.create_up_down_counter(
-            'twinkle.queue.depth',
-            description='Current task queue depth',
-        ))
+        self.queue_depth = _AbsoluteUpDownCounter(
+            meter.create_up_down_counter(
+                'twinkle.queue.depth',
+                description='Current task queue depth',
+            ))
         self.task_execution_seconds = meter.create_histogram(
             'twinkle.task.execution_seconds',
             description='Task execution duration in seconds',
@@ -96,10 +104,11 @@ class MetricsRegistry:
             'twinkle.tasks.total',
             description='Total task completions, partitioned by status',
         )
-        self.rate_limiter_active_tokens = _AbsoluteUpDownCounter(meter.create_up_down_counter(
-            'twinkle.rate_limiter.active_tokens',
-            description='Number of tokens currently tracked by the rate limiter',
-        ))
+        self.rate_limiter_active_tokens = _AbsoluteUpDownCounter(
+            meter.create_up_down_counter(
+                'twinkle.rate_limiter.active_tokens',
+                description='Number of tokens currently tracked by the rate limiter',
+            ))
 
         self.usage_requests = meter.create_counter(
             'twinkle.usage.requests.total', description='Admitted training compute and sampling requests')
@@ -107,8 +116,10 @@ class MetricsRegistry:
             'twinkle.usage.input_tokens.total', description='Input tokens of admitted compute requests')
 
         # === Managed training ===
-        self.training_instances_active = _AbsoluteUpDownCounter(meter.create_up_down_counter(
-            'twinkle.training.instances.active', description='Active managed training instances by lifecycle state'))
+        self.training_instances_active = _AbsoluteUpDownCounter(
+            meter.create_up_down_counter(
+                'twinkle.training.instances.active',
+                description='Active managed training instances by lifecycle state'))
         self.training_startup_seconds = meter.create_histogram(
             'twinkle.training.instance.startup.duration_seconds',
             description='Training runtime startup duration',
@@ -132,15 +143,19 @@ class MetricsRegistry:
             'twinkle.training.sweep.total', description='Training lifecycle sweep runs by status')
         self.training_sweep_seconds = meter.create_histogram(
             'twinkle.training.sweep.duration_seconds', description='Training lifecycle sweep duration', unit='s')
-        self.training_devices_allocated = _AbsoluteUpDownCounter(meter.create_up_down_counter(
-            'twinkle.training.devices.allocated', description='Logical devices owned by managed training instances'))
-        self.training_placement_groups_active = _AbsoluteUpDownCounter(meter.create_up_down_counter(
-            'twinkle.training.placement_groups.active',
-            description='Placement groups owned by managed training instances'))
+        self.training_devices_allocated = _AbsoluteUpDownCounter(
+            meter.create_up_down_counter(
+                'twinkle.training.devices.allocated',
+                description='Logical devices owned by managed training instances'))
+        self.training_placement_groups_active = _AbsoluteUpDownCounter(
+            meter.create_up_down_counter(
+                'twinkle.training.placement_groups.active',
+                description='Placement groups owned by managed training instances'))
 
         # === Redis state backend ===
-        self.redis_health = _AbsoluteUpDownCounter(meter.create_up_down_counter(
-            'twinkle.state.redis.health', description='Last observed Redis health (1 healthy, 0 unhealthy)'))
+        self.redis_health = _AbsoluteUpDownCounter(
+            meter.create_up_down_counter(
+                'twinkle.state.redis.health', description='Last observed Redis health (1 healthy, 0 unhealthy)'))
         self.redis_update_atomic_conflicts = meter.create_counter(
             'twinkle.state.redis.update_atomic.conflicts.total', description='Redis WATCH conflicts')
         self.redis_update_atomic_retries = meter.create_histogram(
@@ -183,6 +198,7 @@ class MetricsRegistry:
         if cls._instance is None:
             cls._instance = cls()
         return cls._instance
+
 
 @dataclass(frozen=True)
 class TrainingInstanceSnapshot:

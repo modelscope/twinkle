@@ -41,7 +41,8 @@ def tied_embedding_aliases(model: torch.nn.Module) -> set[str]:
 
 
 def drop_tied_alias_patches(
-    model: torch.nn.Module, patches: list[CheckpointWeightPatch],
+    model: torch.nn.Module,
+    patches: list[CheckpointWeightPatch],
 ) -> list[CheckpointWeightPatch]:
     """Drop redundant tied embedding names before each checkpoint patch batch.
 

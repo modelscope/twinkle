@@ -1,11 +1,11 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 from __future__ import annotations
-import random
-from contextlib import contextmanager
-from typing import Any, Iterator, NamedTuple, Tuple
 
 import numpy as np
+import random
 import torch
+from contextlib import contextmanager
+from typing import Any, Iterator, NamedTuple, Tuple
 
 _MASK_64 = (1 << 64) - 1
 _MASK_63 = (1 << 63) - 1
@@ -18,7 +18,7 @@ class SampleIndex(NamedTuple):
     epoch: int
 
 
-def split_sample_index(index: Any) -> Tuple[Any, int]:
+def split_sample_index(index: Any) -> tuple[Any, int]:
     if isinstance(index, SampleIndex):
         return index.index, index.epoch
     return index, 0

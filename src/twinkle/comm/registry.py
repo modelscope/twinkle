@@ -3,11 +3,11 @@
 on first use, so this module imports on any host regardless of the accelerator stack installed.
 """
 from __future__ import annotations
+
 import importlib
+import torch
 from datetime import timedelta
 from typing import Any
-
-import torch
 
 from .base import DEFAULT_TIMEOUT, Communicator, Rendezvous
 

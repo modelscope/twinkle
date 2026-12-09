@@ -1,18 +1,17 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Optional
-
 import torch
+from dataclasses import dataclass
 from torch.distributed.tensor import DTensor
 from torch.distributed.tensor._utils import compute_local_shape_and_global_offset
+from typing import TYPE_CHECKING, Optional
 
 if TYPE_CHECKING:
     from torch.distributed import ProcessGroup
     from torch.distributed.device_mesh import DeviceMesh
 
-__all__ = ["BlockPlacement", "ShardSpec", "derive_dtensor_placement", "translate_flat_indices"]
+__all__ = ['BlockPlacement', 'ShardSpec', 'derive_dtensor_placement', 'translate_flat_indices']
 
 
 @dataclass
@@ -22,13 +21,14 @@ class ShardSpec:
     # Logical (full) tensor shape; the distribution facts below refer to it.
     full_shape: tuple
     # Distribution: torch DeviceMesh + per-mesh-dim Placement. None = unsharded.
-    mesh: Optional[DeviceMesh] = None
-    placements: Optional[tuple] = None
+    mesh: DeviceMesh | None = None
+    placements: tuple | None = None
     # Explicit override for sharding DTensor placements cannot capture: ``place`` is a flat offset
     # or BlockPlacement, ``gather_group`` a real group (None = unsharded); contributes=False = replica.
-    place: Optional[int | BlockPlacement] = None
-    gather_group: Optional[ProcessGroup] = None
+    place: int | BlockPlacement | None = None
+    gather_group: ProcessGroup | None = None
     contributes: bool = True
+
     @classmethod
     def from_param(cls, param: torch.Tensor) -> ShardSpec:
         if isinstance(param, DTensor):
@@ -81,16 +81,16 @@ class BlockPlacement:
         return int(self.global_offset[0]) * _prod(self.full_shape[1:]) if self.full_shape else 0
 
 
-def _shard_dim(p) -> Optional[int]:
+def _shard_dim(p) -> int | None:
     """Which tensor dim this placement cuts, or None. ``is_shard()`` misses ``_StridedShard`` on torch 2.13."""
     if p.is_shard():
         return int(p.dim)
-    return int(p.dim) if type(p).__name__ == "_StridedShard" else None
+    return int(p.dim) if type(p).__name__ == '_StridedShard' else None
 
 
 def _assert_even_strided(spec: ShardSpec, placements: tuple) -> None:
     """Strided offsets assume equal shards, and switch every tensor dim to that rule -- so check them all."""
-    if not any(type(p).__name__ == "_StridedShard" for p in placements):
+    if not any(type(p).__name__ == '_StridedShard' for p in placements):
         return
     cuts: dict[int, int] = {}
     for mesh_dim, p in enumerate(placements):
@@ -99,11 +99,9 @@ def _assert_even_strided(spec: ShardSpec, placements: tuple) -> None:
             cuts[tdim] = cuts.get(tdim, 1) * spec.mesh.size(mesh_dim)
     for tdim, total in cuts.items():
         if spec.full_shape[tdim] % total:
-            raise NotImplementedError(
-                f"sharded delta does not support uneven strided sharding: tensor dim {tdim} "
-                f"has size {spec.full_shape[tdim]}, which {total} shards do not divide evenly "
-                f"(placements={placements})"
-            )
+            raise NotImplementedError(f'sharded delta does not support uneven strided sharding: tensor dim {tdim} '
+                                      f'has size {spec.full_shape[tdim]}, which {total} shards do not divide evenly '
+                                      f'(placements={placements})')
 
 
 def translate_flat_indices(lidx: torch.Tensor, place: int | BlockPlacement) -> torch.Tensor:
@@ -121,13 +119,13 @@ def translate_flat_indices(lidx: torch.Tensor, place: int | BlockPlacement) -> t
     out = torch.zeros_like(lidx)
     rem = lidx
     for lstride, off, fstride in zip(place.local_strides, place.global_offset, place.full_strides, strict=False):
-        coord = torch.div(rem, lstride, rounding_mode="floor")
+        coord = torch.div(rem, lstride, rounding_mode='floor')
         rem = rem - coord * lstride
         out = out + (coord + int(off)) * fstride
     return out
 
 
-def derive_dtensor_placement(spec: ShardSpec) -> tuple[int | BlockPlacement, bool, Optional[ProcessGroup]]:
+def derive_dtensor_placement(spec: ShardSpec) -> tuple[int | BlockPlacement, bool, ProcessGroup | None]:
     """Derive ``(place, contributes, gather_group)`` for THIS rank from ``mesh`` + ``placements``.
 
     Specs with an explicit ``spec.place`` never reach this function (the caller dispatches on
@@ -137,7 +135,7 @@ def derive_dtensor_placement(spec: ShardSpec) -> tuple[int | BlockPlacement, boo
     """
     import torch.distributed as dist
 
-    assert spec.place is None, "explicit-place specs are dispatched by the caller, not derived"
+    assert spec.place is None, 'explicit-place specs are dispatched by the caller, not derived'
 
     if spec.mesh is None:
         return 0, (dist.get_rank() == 0 if dist.is_initialized() else True), None
@@ -172,11 +170,10 @@ _GATHER_GROUPS: dict[tuple, ProcessGroup] = {}
 def _shard_dims_group(mesh: DeviceMesh, shard_dims: list[int]) -> ProcessGroup:
     """The ranks reached by varying the Shard mesh dims, with this rank's coordinate fixed on the others."""
     import itertools
-
     import torch.distributed as dist
 
     coord = mesh.get_coordinate()
-    assert coord is not None, "cannot derive a gather group for a rank outside the mesh it exports from"
+    assert coord is not None, 'cannot derive a gather group for a rank outside the mesh it exports from'
     other = [d for d in range(mesh.ndim) if d not in shard_dims]
     mine = None
     for combo in itertools.product(*[range(mesh.size(d)) for d in other]):
@@ -190,5 +187,5 @@ def _shard_dims_group(mesh: DeviceMesh, shard_dims: list[int]) -> ProcessGroup:
             _GATHER_GROUPS[ranks] = got
         if all(coord[d] == c for d, c in zip(other, combo, strict=True)):
             mine = got
-    assert mine is not None, f"no gather group covers coordinate {coord} of mesh {tuple(mesh.mesh.shape)}"
+    assert mine is not None, f'no gather group covers coordinate {coord} of mesh {tuple(mesh.mesh.shape)}'
     return mine

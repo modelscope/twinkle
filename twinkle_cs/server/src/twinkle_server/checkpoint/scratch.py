@@ -1,21 +1,19 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 from __future__ import annotations
+
 import os
 import shutil
 import stat
 import tempfile
 from contextlib import ExitStack, contextmanager
-from pathlib import Path
-
 from filelock import FileLock
+from pathlib import Path
+from twinkle_server.config.env_propagation import (CHECKPOINT_SCRATCH_DIR_ENV,
+                                                   CHECKPOINT_SCRATCH_SAVE_RESERVE_DEFAULT_GB,
+                                                   CHECKPOINT_SCRATCH_SAVE_RESERVE_ENV)
+from twinkle_server.exceptions import CheckpointScratchUnavailableError
 
 from twinkle import get_logger
-from twinkle_server.config.env_propagation import (
-    CHECKPOINT_SCRATCH_DIR_ENV,
-    CHECKPOINT_SCRATCH_SAVE_RESERVE_DEFAULT_GB,
-    CHECKPOINT_SCRATCH_SAVE_RESERVE_ENV,
-)
-from twinkle_server.exceptions import CheckpointScratchUnavailableError
 
 logger = get_logger()
 GB = 10**9

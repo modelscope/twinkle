@@ -190,7 +190,9 @@ class CheckContext:
 
 
 def _run_local(workspace: str, source: str, interpreter: str, timeout: int) -> Tuple[int, str]:
-    """Run a check in ``workspace`` on this machine via LocalEnv's executor; no session is opened (the directory is the episode's)."""
+    """Run a check in ``workspace`` on this machine via LocalEnv's executor; no session is opened (the directory is the
+    episode's).
+    """
     # Imported lazily: the env package pulls in remote-class machinery, and file_*-only
     # tasks should not pay its import time.
     from ..envs.localenv import LocalEnv, _LocalSession

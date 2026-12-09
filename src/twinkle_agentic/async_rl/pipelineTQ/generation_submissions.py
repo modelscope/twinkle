@@ -11,8 +11,8 @@ from __future__ import annotations
 import asyncio
 import time
 import zlib
-from dataclasses import dataclass
 from concurrent.futures import CancelledError, Future
+from dataclasses import dataclass
 from typing import Any
 
 from twinkle import remote_function
@@ -116,21 +116,35 @@ class GenerationSubmissionMixin:
                 if collection is not None:
                     if hasattr(collection, 'ready') and not collection.ready():
                         continue
-                    status = self._get_generation_status(submission_id, _worker_ids=(owner.worker_id,))
+                    status = self._get_generation_status(submission_id, _worker_ids=(owner.worker_id, ))
                     if status['status'] == 'missing':
                         self._release_generation_owner(submission_id, owner)
                 elif owner.cancelling:
-                    status = self._cancel_generation(submission_id, _worker_ids=(owner.worker_id,))
+                    status = self._cancel_generation(submission_id, _worker_ids=(owner.worker_id, ))
                     if status['status'] in ('missing', 'cancelled', 'completed'):
                         self._release_generation_owner(submission_id, owner)
 
-    def submit_generation(self, submission_id: str, inputs: Any, sampling_params=None, adapter_name='', adapter_path=None,
-                          *, use_base_model=False, allow_partial_rollout=False, target_worker=None):
+    def submit_generation(self,
+                          submission_id: str,
+                          inputs: Any,
+                          sampling_params=None,
+                          adapter_name='',
+                          adapter_path=None,
+                          *,
+                          use_base_model=False,
+                          allow_partial_rollout=False,
+                          target_worker=None):
         self._check_generation_control()
         kwargs = dict(use_base_model=use_base_model, allow_partial_rollout=allow_partial_rollout)
         if not hasattr(self, '_sampler_workers'):
-            return self._submit_generation(submission_id, inputs, sampling_params, adapter_name, adapter_path,
-                                           target_worker=target_worker, **kwargs)
+            return self._submit_generation(
+                submission_id,
+                inputs,
+                sampling_params,
+                adapter_name,
+                adapter_path,
+                target_worker=target_worker,
+                **kwargs)
         self._reap_generation_owners()
         with self._worker_lock:
             if submission_id in self._generation_owners:
@@ -152,8 +166,15 @@ class GenerationSubmissionMixin:
             self._sampler_workers[worker_id].inflight += 1
             owner.submitting = True
         try:
-            return self._submit_generation(submission_id, inputs, sampling_params, adapter_name, adapter_path,
-                                           target_worker=0, _worker_ids=(worker_id,), **kwargs)
+            return self._submit_generation(
+                submission_id,
+                inputs,
+                sampling_params,
+                adapter_name,
+                adapter_path,
+                target_worker=0,
+                _worker_ids=(worker_id, ),
+                **kwargs)
         except BaseException:
             with self._worker_lock:
                 if self._generation_owners.get(submission_id) is owner:
@@ -177,9 +198,11 @@ class GenerationSubmissionMixin:
         with self._worker_lock:
             owner = self._generation_owner(submission_id)
             if owner.submitting:
-                return {'submission_id': submission_id,
-                        'status': 'cancellation_requested' if owner.cancelling else 'running'}
-            return self._get_generation_status(submission_id, _worker_ids=(owner.worker_id,))
+                return {
+                    'submission_id': submission_id,
+                    'status': 'cancellation_requested' if owner.cancelling else 'running'
+                }
+            return self._get_generation_status(submission_id, _worker_ids=(owner.worker_id, ))
 
     def collect_generation(self, submission_id: str):
         self._check_generation_control()
@@ -189,12 +212,12 @@ class GenerationSubmissionMixin:
             owner = self._generation_owner(submission_id)
             if owner.submitting or owner.collection is not None or owner.cancelling:
                 raise RuntimeError(f'generation submission is already being submitted or consumed: {submission_id}')
-            status = self._get_generation_status(submission_id, _worker_ids=(owner.worker_id,))
+            status = self._get_generation_status(submission_id, _worker_ids=(owner.worker_id, ))
             if status['status'] not in ('completed', 'failed', 'cancelled'):
                 raise RuntimeError(f'generation submission is still running: {submission_id}')
             owner.collection = 'submitting'
         try:
-            result = self._collect_generation(submission_id, _worker_ids=(owner.worker_id,))
+            result = self._collect_generation(submission_id, _worker_ids=(owner.worker_id, ))
         except BaseException:
             with self._worker_lock:
                 owner.collection = None
@@ -220,7 +243,7 @@ class GenerationSubmissionMixin:
             owner.cancelling = True
             if owner.submitting:
                 return {'submission_id': submission_id, 'status': 'cancellation_requested'}
-            result = self._cancel_generation(submission_id, _worker_ids=(owner.worker_id,))
+            result = self._cancel_generation(submission_id, _worker_ids=(owner.worker_id, ))
             if result['status'] in ('missing', 'cancelled', 'completed'):
                 self._release_generation_owner(submission_id, owner)
             return result
@@ -246,8 +269,7 @@ class GenerationSubmissionMixin:
         for submission_id, future in tuple(self._generation_submissions.items()):
             if future.cancelled() and submission_id not in running:
                 self._generation_submissions.pop(submission_id, None)
-        return (len(self._generation_submissions) + len(running)
-                + len(getattr(self, '_inflight_request_ids', ()))
+        return (len(self._generation_submissions) + len(running) + len(getattr(self, '_inflight_request_ids', ()))
                 + getattr(self, '_active_partial_rollouts', 0))
 
     async def _generate_inputs(
@@ -291,8 +313,12 @@ class GenerationSubmissionMixin:
 
         future = self._submit_in_loop(
             self._generate_inputs(
-                inputs, sampling_params, adapter_name=adapter_name, adapter_path=adapter_path,
-                use_base_model=use_base_model, allow_partial_rollout=allow_partial_rollout),
+                inputs,
+                sampling_params,
+                adapter_name=adapter_name,
+                adapter_path=adapter_path,
+                use_base_model=use_base_model,
+                allow_partial_rollout=allow_partial_rollout),
             submission_id=submission_id)
         self._generation_submissions[submission_id] = future
         return {'submission_id': submission_id, 'status': 'running'}

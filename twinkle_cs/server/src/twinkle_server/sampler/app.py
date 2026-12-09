@@ -1,12 +1,9 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 from __future__ import annotations
-import asyncio
-from typing import Any
 
+import asyncio
 from fastapi import FastAPI, Request
 from ray import serve
-
-from twinkle import DeviceGroup
 from twinkle_server.config.backend_dispatch import BackendSelector
 from twinkle_server.config.task_queue import TaskQueueConfig
 from twinkle_server.deployment import LazyCleanupMixin, bind_deployment, build_deployment_app
@@ -17,6 +14,9 @@ from twinkle_server.state import ServerState, get_server_state
 from twinkle_server.state.models import RuntimeContext
 from twinkle_server.task_queue.mixin import TaskQueueMixin
 from twinkle_server.utils import get_template_for_model, wrap_builder_with_device_group_env
+from typing import Any
+
+from twinkle import DeviceGroup
 from twinkle.utils.logger import get_logger
 from .concurrency import SamplerConcurrency
 from .runtime import SamplerRuntime
@@ -100,18 +100,18 @@ class SamplerManagement(LazyCleanupMixin, TaskQueueMixin):
     """
 
     def __init__(self,
-                       model_id: str,
-                       nproc_per_node: int,
-                       device_group: dict[str, Any],
-                       device_mesh: dict[str, Any],
-                       sampler_type: str,
-                       engine_args: dict[str, Any] | None = None,
-                       enable_router_replay: bool = False,
-                       queue_config: TaskQueueConfig | None = None,
-                       data_plane_url: str | None = None,
-                       template: dict[str, Any] | None = None,
-                       adapters: dict[str, Any] | None = None,
-                       **kwargs):
+                 model_id: str,
+                 nproc_per_node: int,
+                 device_group: dict[str, Any],
+                 device_mesh: dict[str, Any],
+                 sampler_type: str,
+                 engine_args: dict[str, Any] | None = None,
+                 enable_router_replay: bool = False,
+                 queue_config: TaskQueueConfig | None = None,
+                 data_plane_url: str | None = None,
+                 template: dict[str, Any] | None = None,
+                 adapters: dict[str, Any] | None = None,
+                 **kwargs):
         self.request_runtime = SamplerRuntime(self)
         self.device_group = DeviceGroup(**device_group)
         context = kwargs.pop('sampling_context', None)
@@ -208,14 +208,13 @@ class SamplerManagement(LazyCleanupMixin, TaskQueueMixin):
             template_kwargs = dict(template)
             template_cls = template_kwargs.pop('template_cls', None)
             if template_cls is None:
-                raise ValueError(
-                    "template must carry a 'template_cls' key naming the template class; got keys: "
-                    f'{sorted(template_kwargs) or "none"}')
+                raise ValueError("template must carry a 'template_cls' key naming the template class; got keys: "
+                                 f'{sorted(template_kwargs) or "none"}')
             await self.call_backend(self.sampler.set_template, template_cls, **template_kwargs)
             self._template_pinned = True
         if self.sampler_type != 'mock' and not self._template_pinned:
-            await self.call_backend(self.sampler.set_template, get_template_for_model(self.model_id),
-                                    model_id=self.model_id)
+            await self.call_backend(
+                self.sampler.set_template, get_template_for_model(self.model_id), model_id=self.model_id)
 
     async def shutdown(self) -> None:
         self.sampling_guard.close()
@@ -339,7 +338,10 @@ def build_sampler_app(model_id: str,
                    data_plane_url),
         # ``template`` / ``adapters`` are named parameters, not in ``kwargs``; forward them
         # explicitly or the pinned-template / deployed-adapter branches never run.
-        bind_kwargs={**kwargs, 'template': template, 'adapters': adapters},
+        bind_kwargs={
+            **kwargs, 'template': template,
+            'adapters': adapters
+        },
     )
 
 

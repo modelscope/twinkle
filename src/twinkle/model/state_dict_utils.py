@@ -4,10 +4,9 @@ from __future__ import annotations
 import copy
 import json
 import os
-from typing import Any, Callable, Dict, Mapping
-
 import torch
 from safetensors import safe_open
+from typing import Any, Callable, Dict, Mapping
 
 LORA_STATE_KEY_MARKERS = ('lora_A', 'lora_B', 'lora_embedding')
 #: PEFT wraps a fully-trained module copy as ``<parent>.modules_to_save.<adapter>.<module>``.
@@ -34,8 +33,7 @@ def is_trainable_tokens_key(name: str) -> bool:
 
 def is_saveable_adapter_key(name: str) -> bool:
     """LoRA deltas, the full trainable copies under ``modules_to_save``, and trainable_tokens deltas."""
-    return (is_lora_state_key(name) or MODULES_TO_SAVE_SEGMENT in name
-            or TRAINABLE_TOKENS_SEGMENT in name)
+    return (is_lora_state_key(name) or MODULES_TO_SAVE_SEGMENT in name or TRAINABLE_TOKENS_SEGMENT in name)
 
 
 def key_belongs_to_adapter(name: str, adapter_name: str) -> bool:
@@ -51,12 +49,12 @@ def key_belongs_to_adapter(name: str, adapter_name: str) -> bool:
     return f'{adapter_segment}.' in name or name.endswith(adapter_segment)
 
 
-def collect_local_state(module: torch.nn.Module, *, include_buffers: bool = False) -> Dict[str, torch.Tensor]:
+def collect_local_state(module: torch.nn.Module, *, include_buffers: bool = False) -> dict[str, torch.Tensor]:
     """Return the module's parameters (and optionally persistent buffers) by qualified name.
 
     Values are the live tensors; converting to a gathered/cpu copy stays with the caller.
     """
-    state: Dict[str, torch.Tensor] = {}
+    state: dict[str, torch.Tensor] = {}
     for name, param in module.named_parameters():
         state[name] = param
     if include_buffers:
@@ -74,7 +72,7 @@ def collect_local_state(module: torch.nn.Module, *, include_buffers: bool = Fals
     return state
 
 
-def normalize_adapter_keys(state: Dict[str, Any], adapter_name: str) -> Dict[str, Any]:
+def normalize_adapter_keys(state: dict[str, Any], adapter_name: str) -> dict[str, Any]:
     """Strip the PEFT wrapper segments adapter checkpoints store their keys without.
 
     ``...modules_to_save.<adapter>.x`` collapses to ``...x``; other ``...<adapter>.x`` keys
@@ -119,8 +117,7 @@ def remap_optimizer_state_names(state_dict: dict[str, Any], name_mapping: Mappin
                 group[field] = _remap_names(values, name_mapping)
 
 
-def transform_optimizer_state_tensors(state_dict: dict[str, Any],
-                                      transform: Callable[[str, Any], Any]) -> None:
+def transform_optimizer_state_tensors(state_dict: dict[str, Any], transform: Callable[[str, Any], Any]) -> None:
     """Reshape every per-parameter state entry of ``state_dict`` through ``transform(name, tensor)``.
 
     Entries are addressed by checkpoint name (torch keys ``state`` by position with names in
@@ -185,12 +182,7 @@ def convert_checkpoint_keys_to_runtime(model, state_dict: dict) -> dict:
     if getattr(model, 'config', None) is None:
         return state_dict
     try:
-        from transformers.core_model_loading import (
-            WeightConverter,
-            WeightRenaming,
-            dot_natural_key,
-            rename_source_key,
-        )
+        from transformers.core_model_loading import WeightConverter, WeightRenaming, dot_natural_key, rename_source_key
     except ImportError:
         return state_dict
     conversions = getattr(model, '_weight_conversions', None)

@@ -130,13 +130,12 @@ class DeviceMesh:
             if size != -1:
                 known_prod *= size
         residual = -1 in mesh_dim_sizes
-        if (residual and (known_prod <= 0 or world_size % known_prod != 0)) or (
-                not residual and known_prod != world_size):
+        if ((residual and (known_prod <= 0 or world_size % known_prod != 0))
+                or (not residual and known_prod != world_size)):
             layout = dict(zip(mesh_dim_names, mesh_dim_sizes))
-            raise ValueError(
-                f'parallel layout {layout} does not tile world_size={world_size} '
-                f'(declared axes imply {known_prod} ranks{" with a residual axis" if residual else ""}); '
-                'size the ranks (nproc_per_node / world_size) or the layout so they agree.')
+            raise ValueError(f'parallel layout {layout} does not tile world_size={world_size} '
+                             f'(declared axes imply {known_prod} ranks{" with a residual axis" if residual else ""}); '
+                             'size the ranks (nproc_per_node / world_size) or the layout so they agree.')
         return DeviceMesh(
             device_type=device_type,
             mesh=np.arange(world_size).reshape(mesh_dim_sizes),
@@ -201,8 +200,7 @@ class DeviceMesh:
         return kwargs
 
     @staticmethod
-    def from_spec(spec: str, *, world_size: Optional[int] = None,
-                  device_type: Optional[str] = None) -> 'DeviceMesh':
+    def from_spec(spec: str, *, world_size: Optional[int] = None, device_type: Optional[str] = None) -> 'DeviceMesh':
         """Build a DeviceMesh from a parallel-layout string -- sugar over :meth:`from_sizes`;
         ``world_size`` is inferred from the mesh dimensions when omitted. See :meth:`parse_spec`."""
         kwargs = DeviceMesh.parse_spec(spec)
@@ -648,7 +646,7 @@ def data_parallel_width(mesh) -> int:
     A batch must hold at least this many elements (an empty shard leaves its worker out of the
     collective); callers that cannot guarantee it repeat the last element and trim the results.
     """
-    value = getattr(mesh, "data_world_size", None)
+    value = getattr(mesh, 'data_world_size', None)
     return value if isinstance(value, int) and value > 0 else 1
 
 

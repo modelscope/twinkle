@@ -1,6 +1,7 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 import functools
 import inspect
+import numpy as np
 import os
 import sys
 import threading
@@ -9,12 +10,11 @@ import uuid
 from concurrent.futures import Future
 from typing import Any, Callable, Dict, List, Literal, Optional, Sequence, TypeVar, Union
 
-import numpy as np
 from twinkle.notifier import notify_exception
 from twinkle.utils import DeviceGroup, DeviceMesh, Platform, check_unsafe, get_logger
-
-from .continuous_work import _WORKER_ASYNC_PREFIX, WorkerDraining, _ContinuousCall, _cw_batch_len, _get_workers, \
-    _local_executor, _make_worker_async_companion, _pool_view, _resolve_sticky_key, worker_id_of
+from .continuous_work import (_WORKER_ASYNC_PREFIX, WorkerDraining, _ContinuousCall, _cw_batch_len, _get_workers,
+                              _local_executor, _make_worker_async_companion, _pool_view, _resolve_sticky_key,
+                              worker_id_of)
 from .worker_mixin import mount_worker_mixin
 
 logger = get_logger()
@@ -56,8 +56,8 @@ def _tag_exc(exc: BaseException, caller: Optional[str]) -> None:
         pass
 
 
-def _collect_func(method: Union[Literal['none', 'flatten', 'mean', 'first', 'last_pp_first',
-                                        'tensor_dict', 'dp_flatten'], Callable],
+def _collect_func(method: Union[Literal['none', 'flatten', 'mean', 'first', 'last_pp_first', 'tensor_dict',
+                                        'dp_flatten'], Callable],
                   result: List[Any],
                   device_mesh: DeviceMesh = None):
     """Collect results
@@ -158,17 +158,23 @@ def _dispatch_args(workers, dispatch, execute, device_mesh: Optional[DeviceMesh]
 
     def slices(size):
         if dispatch == 'slice_dp':
-            return [device_mesh.get_slice(size, device_mesh.get_data_rank_from_global_rank(index * stride))
-                    for index in range(length)]
+            return [
+                device_mesh.get_slice(size, device_mesh.get_data_rank_from_global_rank(index * stride))
+                for index in range(length)
+            ]
         count, remainder = divmod(size, length)
-        return [slice(index * count + min(index, remainder),
-                      (index + 1) * count + min(index + 1, remainder)) for index in range(length)]
+        return [
+            slice(index * count + min(index, remainder), (index + 1) * count + min(index + 1, remainder))
+            for index in range(length)
+        ]
 
     def checked(parts, what):
         """Refuse a plan that hands some worker no element: a collective on the workers would hang."""
-        empty = [index for index, part in enumerate(parts)
-                 if isinstance(part, slice) and part.stop is not None and part.start is not None
-                 and part.stop - part.start <= 0]
+        empty = [
+            index for index, part in enumerate(parts)
+            if isinstance(part, slice) and part.stop is not None and part.start is not None and part.stop
+            - part.start <= 0
+        ]
         if empty:
             raise ValueError(f'{dispatch} dispatch over {length} workers leaves worker(s) {empty} with no '
                              f'{what}: the batch has fewer elements than workers. Use fewer workers, or a '
@@ -178,8 +184,8 @@ def _dispatch_args(workers, dispatch, execute, device_mesh: Optional[DeviceMesh]
     def split(value):
         import torch
         if RayHelper._is_handle(value):
-            value = (value if isinstance(value, LazyCollect)
-                     else LazyCollect([value], 'none', _collect_func, device_mesh))
+            value = (
+                value if isinstance(value, LazyCollect) else LazyCollect([value], 'none', _collect_func, device_mesh))
             kind, structure = value._project('structure').result()
             if kind == 'sequence' or (dispatch == 'slice_dp' and kind == 'tensor'):
                 return value.split(checked(slices(structure), 'element'))
@@ -196,9 +202,10 @@ def _dispatch_args(workers, dispatch, execute, device_mesh: Optional[DeviceMesh]
 
     arg_parts = [split(value) for value in args]
     kwarg_parts = {key: split(value) for key, value in kwargs.items()}
-    return [(worker, tuple(parts[index] for parts in arg_parts),
-             {key: parts[index] for key, parts in kwarg_parts.items()})
-            for index, worker in enumerate(workers)]
+    return [(worker, tuple(parts[index] for parts in arg_parts), {
+        key: parts[index]
+        for key, parts in kwarg_parts.items()
+    }) for index, worker in enumerate(workers)]
 
 
 def _get_device_mesh_param_name(init_method) -> str:
@@ -267,8 +274,8 @@ def _remote_iterator(cls):
     def driver(method, **contract):
         return remote_function(dispatch=origin._dispatch, execute=origin._execute, **contract)(method)
 
-    pair = (__iter__, ray.method(num_returns=2)(__next__),
-            driver(__iter__, collect='none'), driver(__next__, collect=origin._collect, lazy_collect=origin._lazy_collect))
+    pair = (__iter__, ray.method(num_returns=2)(__next__), driver(__iter__, collect='none'),
+            driver(__next__, collect=origin._collect, lazy_collect=origin._lazy_collect))
     cls.__iter_remote__ = pair
     return pair
 
@@ -327,7 +334,7 @@ def remote_class(execute: Literal['first', 'peer', 'all'] = 'all', max_concurren
         # Lifecycle entries are DECLARED by the class-level ``_lifecycle`` (default ('close',));
         # re-decorating composes: an already-wrapped method unwraps to its component body first.
         lifecycle_methods = {}
-        for name in getattr(cls, '_lifecycle', ('close',)):
+        for name in getattr(cls, '_lifecycle', ('close', )):
             method = getattr(cls, name, None)
             if getattr(method, '_twinkle_owned_close', False):
                 method = method._component_close
@@ -518,10 +525,12 @@ def remote_class(execute: Literal['first', 'peer', 'all'] = 'all', max_concurren
             finally:
                 for field, owner_field in (('_actors', '_actor_owner'), ('_owned_pool_actors', '_pool_actor_owner')):
                     if self.__dict__.get(owner_field) == _owner_identity():
-                        self.__dict__[field][:] = [actor for actor in self.__dict__[field]
-                                                  if actor in RayHelper._created_actors]
+                        self.__dict__[field][:] = [
+                            actor for actor in self.__dict__[field] if actor in RayHelper._created_actors
+                        ]
 
         def owned_lifecycle(method):
+
             def close(self, *args, **kwargs):
                 """Run component teardown and release only replicas owned by this process."""
                 if '_actors' not in self.__dict__:
@@ -555,16 +564,17 @@ def remote_class(execute: Literal['first', 'peer', 'all'] = 'all', max_concurren
             return close
 
         if not hasattr(cls, 'perf_on'):
-            cls.perf_on = remote_function(dispatch='all', execute=execute, collect='none',
-                                          lazy_collect=False)(perf_on)
+            cls.perf_on = remote_function(dispatch='all', execute=execute, collect='none', lazy_collect=False)(perf_on)
         if not hasattr(cls, 'perf_step'):
             cls.perf_step = remote_function(dispatch='all', execute=execute, collect='none')(perf_step)
         if not hasattr(cls, 'perf_dump'):
-            cls.perf_dump = remote_function(dispatch='all', execute=execute, collect='none',
-                                            lazy_collect=False)(perf_dump)
+            cls.perf_dump = remote_function(
+                dispatch='all', execute=execute, collect='none', lazy_collect=False)(
+                    perf_dump)
         if not hasattr(cls, 'perf_off'):
-            cls.perf_off = remote_function(dispatch='all', execute=execute, collect='none',
-                                           lazy_collect=False)(perf_off)
+            cls.perf_off = remote_function(
+                dispatch='all', execute=execute, collect='none', lazy_collect=False)(
+                    perf_off)
         for name, method in lifecycle_methods.items():
             if method is None and name != 'close':
                 continue
@@ -593,11 +603,17 @@ def _register_pool(handle, cls, group, execute, instance_id, args, kwargs, torch
         slots = slots[:1]
     elif execute == 'peer':
         slots = slots[Platform.get_peer_index(len(slots))]
-    RayHelper.pool_put(handle._pool_key, {
-        worker_id_of(actor): {'actor': actor, 'state': 'ACTIVE', 'group': group, 'slot': slot,
-                              'ranks': tuple(placements[slot].get('ranks', ()))}
-        for actor, slot in zip(handle._actors, slots)
-    })
+    RayHelper.pool_put(
+        handle._pool_key, {
+            worker_id_of(actor): {
+                'actor': actor,
+                'state': 'ACTIVE',
+                'group': group,
+                'slot': slot,
+                'ranks': tuple(placements[slot].get('ranks', ()))
+            }
+            for actor, slot in zip(handle._actors, slots)
+        })
 
 
 def _install_handle_pickle(cls) -> None:
@@ -769,15 +785,20 @@ def _record_return_probe(func_name: str, call_id=None) -> None:
     os.makedirs(root, exist_ok=True)
     path = os.path.join(root, f'dispatch.{os.getpid()}.jsonl')
     with open(path, 'a', encoding='utf-8') as handle:
-        handle.write(json.dumps({'t': time.monotonic(), 'event': 'worker_returned',
-                                 'func': func_name, 'call_id': call_id or uuid.uuid4().hex,
-                                 'instance': os.environ.get('WORKER_NAME')}) + '\n')
+        handle.write(
+            json.dumps({
+                't': time.monotonic(),
+                'event': 'worker_returned',
+                'func': func_name,
+                'call_id': call_id or uuid.uuid4().hex,
+                'instance': os.environ.get('WORKER_NAME')
+            }) + '\n')
 
 
 def remote_function(dispatch: Union[Literal['slice', 'all', 'slice_dp'], Callable] = 'slice',
                     execute: Literal['first', 'peer', 'all'] = 'all',
-                    collect: Union[Literal['none', 'flatten', 'mean', 'first', 'last_pp_first',
-                                           'tensor_dict', 'dp_flatten'], Callable] = 'none',
+                    collect: Union[Literal['none', 'flatten', 'mean', 'first', 'last_pp_first', 'tensor_dict',
+                                           'dp_flatten'], Callable] = 'none',
                     sync: bool = False,
                     lazy_collect: Optional[bool] = None,
                     timeout: Optional[float] = None,
@@ -894,8 +915,9 @@ def remote_function(dispatch: Union[Literal['slice', 'all', 'slice_dp'], Callabl
             if enable_continous_work:
                 assert not sync, (f'{func.__name__}: enable_continous_work cannot be used with sync=True, '
                                   'which exists for collectives that must run in lock step.')
-                call = _ContinuousCall(_pool_view(self), func.__name__, args, kwargs, _cw_batch_len(args, kwargs),
-                                       _resolve_sticky_key(sticky_key, func, args, kwargs))
+                call = _ContinuousCall(
+                    _pool_view(self), func.__name__, args, kwargs, _cw_batch_len(args, kwargs),
+                    _resolve_sticky_key(sticky_key, func, args, kwargs))
                 future = call.start()
                 if lazy_collect is True:
                     return future
@@ -907,8 +929,7 @@ def remote_function(dispatch: Union[Literal['slice', 'all', 'slice_dp'], Callabl
                     if future.done():
                         raise
                     import ray
-                    raise ray.exceptions.GetTimeoutError(
-                        f'{func.__name__}: no result within {_rgt}s') from exc
+                    raise ray.exceptions.GetTimeoutError(f'{func.__name__}: no result within {_rgt}s') from exc
 
             execute_method = RayHelper.execute_all_async if not sync else functools.partial(
                 RayHelper.execute_all_sync, timeout=_rgt)
@@ -925,7 +946,8 @@ def remote_function(dispatch: Union[Literal['slice', 'all', 'slice_dp'], Callabl
             call_id = uuid.uuid4().hex
             _workers_and_args = [
                 (worker, shard_args, dict(shard_kwargs, _dispatch_context=call_id))
-                for worker, shard_args, shard_kwargs in _dispatch_args(workers, _dispatch, execute, _mesh, args, kwargs)]
+                for worker, shard_args, shard_kwargs in _dispatch_args(workers, _dispatch, execute, _mesh, args, kwargs)
+            ]
             # offload_blocking: call the awaitable companion so the blocking body runs in a
             # worker thread instead of monopolizing the actor's default event loop.
             _method_name = (_WORKER_ASYNC_PREFIX + func.__name__) if offload_blocking else func.__name__
@@ -1009,8 +1031,7 @@ def remote_function(dispatch: Union[Literal['slice', 'all', 'slice_dp'], Callabl
         if not any(_p.name == '_dispatch_context' for _p in _params):
             _context = inspect.Parameter('_dispatch_context', inspect.Parameter.KEYWORD_ONLY, default=None)
             # A keyword-only parameter may not follow ``**kwargs``, so it goes just before one.
-            _at = next((_i for _i, _p in enumerate(_params)
-                        if _p.kind is inspect.Parameter.VAR_KEYWORD), len(_params))
+            _at = next((_i for _i, _p in enumerate(_params) if _p.kind is inspect.Parameter.VAR_KEYWORD), len(_params))
             _params.insert(_at, _context)
             _link = wrapper
             while getattr(_link, '__wrapped__', None) is not _body:

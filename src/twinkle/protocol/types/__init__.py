@@ -22,8 +22,7 @@ from .processor import (ProcessorCallRequest, ProcessorCallResponse, ProcessorCr
                         ProcessorHeartbeatRequest, ProcessorHeartbeatResponse)
 from .sampler import (EncodeRequest, SampledSequenceModel, SamplerAddAdapterRequest, SamplerAddAdapterResponse,
                       SamplerApplyPatchRequest, SamplerCreateResponse, SampleRequest, SampleResponseModel,
-                      SampleResponseModelList,
-                      SamplerSetTemplateRequest, SamplerSetTemplateResponse, SamplingMaskModel)
+                      SampleResponseModelList, SamplerSetTemplateRequest, SamplerSetTemplateResponse, SamplingMaskModel)
 from .server import (CapacityInfoResponse, CheckpointPathResponse, ClientFeatures, DeleteCheckpointResponse,
                      GetServerCapabilitiesResponse, HealthResponse, ProtocolLimits, SupportedModel, WeightsInfoRequest)
 from .session import CreateSessionRequest, CreateSessionResponse, SessionHeartbeatRequest, SessionHeartbeatResponse

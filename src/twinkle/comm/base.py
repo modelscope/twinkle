@@ -21,15 +21,15 @@ Extending: public methods validate and then call a private hook (``_create``, ``
 ``_destroy`` are mandatory; ``_all_reduce`` / ``_barrier`` are optional).
 """
 from __future__ import annotations
+
 import enum
 import inspect
 import logging
+import torch
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any, ClassVar, Protocol
-
-import torch
 
 logger = logging.getLogger(__name__)
 
@@ -166,8 +166,8 @@ class Communicator(ABC):
 
     @classmethod
     @abstractmethod
-    def _create(cls, rendezvous: Rendezvous, rank: int, world_size: int, device: torch.device, *,
-                timeout: timedelta, **options) -> Communicator:
+    def _create(cls, rendezvous: Rendezvous, rank: int, world_size: int, device: torch.device, *, timeout: timedelta,
+                **options) -> Communicator:
         """Backend construction; arguments are already validated and the device normalized."""
 
     @abstractmethod
@@ -202,7 +202,9 @@ class Communicator(ABC):
             return _CompletedWork() if async_op else None
         return self._broadcast(tensor, src, async_op)
 
-    def all_reduce(self, tensor: torch.Tensor, op: ReduceOp | str = ReduceOp.SUM,
+    def all_reduce(self,
+                   tensor: torch.Tensor,
+                   op: ReduceOp | str = ReduceOp.SUM,
                    async_op: bool = False) -> Work | None:
         """Reduce ``tensor`` across all ranks in place with ``op``."""
         op = ReduceOp(op)

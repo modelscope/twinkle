@@ -36,9 +36,7 @@ def _targets_routed_experts(target_modules: Any) -> bool:
     return any(str(name).rsplit('.', 1)[-1] in _EXPERT_TARGET_NAMES for name in target_modules)
 
 
-def check_quantized_weight_sync(hf_config: Any,
-                                model_type: Optional[str],
-                                tuner_config: Any,
+def check_quantized_weight_sync(hf_config: Any, model_type: Optional[str], tuner_config: Any,
                                 rollout_config: Any) -> None:
     """Refuse the engine/training combinations the quantized refit cannot serve.
 

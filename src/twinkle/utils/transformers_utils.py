@@ -85,9 +85,8 @@ def align_logps_to_mask(
         if t.dim() == 2 and t.shape[0] != batch_size:
             # Extra rows would be silently dropped and missing rows would raise a bare
             # IndexError below -- both are caller contract errors.
-            raise ValueError(
-                f'2D alignment input has {t.shape[0]} rows but the mask batch is '
-                f'{batch_size}: {tuple(t.shape)} vs mask {tuple(mask.shape)}')
+            raise ValueError(f'2D alignment input has {t.shape[0]} rows but the mask batch is '
+                             f'{batch_size}: {tuple(t.shape)} vs mask {tuple(mask.shape)}')
         # Fall through to the list path (row-wise scatter).
         ragged = [t[i] for i in range(min(batch_size, t.shape[0]))]
 
@@ -126,11 +125,10 @@ def align_logps_to_mask(
             if strict:
                 # Fail loud exactly like GRPOLoss._raise_alignment_mismatch -- silent zeros
                 # would compute ratios on tokens the loss never optimises.
-                raise AssertionError(
-                    f'data/mask length mismatch at sample {i}: '
-                    f'n_pos={n_pos}, n_sample={n}, seq_len={seq_len} '
-                    '(expected n_sample == n_pos for response-only form, or all masked positions '
-                    'to exist in the per-sample full-sequence form)')
+                raise AssertionError(f'data/mask length mismatch at sample {i}: '
+                                     f'n_pos={n_pos}, n_sample={n}, seq_len={seq_len} '
+                                     '(expected n_sample == n_pos for response-only form, or all masked positions '
+                                     'to exist in the per-sample full-sequence form)')
             # Reconciliation lane: leave zeros so the coverage mask reports the gap.
     return result
 

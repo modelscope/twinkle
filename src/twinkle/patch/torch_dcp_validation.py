@@ -1,5 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 import inspect
+
 from twinkle.patch import Patch
 from twinkle.utils import get_logger
 

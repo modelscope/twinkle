@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import os
-
 from twinkle_server.config.persistence import PersistenceConfig
+
 from twinkle.utils import get_logger
 from .base import StateBackend
 

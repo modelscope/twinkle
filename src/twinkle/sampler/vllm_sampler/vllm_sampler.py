@@ -10,18 +10,16 @@ from typing import Any, Dict, List, Optional, Type, Union
 from twinkle import DeviceMesh, get_logger, remote_class, remote_function, requires
 from twinkle.checkpoint_engine import CheckpointEngineMixin
 from twinkle.checkpoint_engine.delta.rollout.mixin import VLLMDeltaSamplerMixin
-from twinkle.data_format import (InputFeature, PoolingParams, PoolingResponse, SampleResponse,
-                                 SamplingParams, Trajectory)
-from twinkle.utils import FullWeightLoadError
+from twinkle.data_format import (InputFeature, PoolingParams, PoolingResponse, SampleResponse, SamplingParams,
+                                 Trajectory, copy_trajectory)
 from twinkle.hub import HubOperation
 from twinkle.patch import Patch, apply_patch
 from twinkle.perf import timed
-from twinkle.sampler.base import Sampler
-from twinkle.template.contract import MediaBundle, engine_input_ids
 from twinkle.sampler import generation
+from twinkle.sampler.base import Sampler
 from twinkle.sampler.generation import attach_features
-from twinkle.data_format import copy_trajectory
-from twinkle.utils import Platform
+from twinkle.template.contract import MediaBundle, engine_input_ids
+from twinkle.utils import FullWeightLoadError, Platform
 
 logger = get_logger()
 
@@ -55,7 +53,6 @@ SAMPLER_MAX_CONCURRENCY = max(1, int(_ENV_SAMPLER_CONCURRENCY)) if _ENV_SAMPLER_
 class vLLMSampler(Sampler, CheckpointEngineMixin, VLLMDeltaSamplerMixin):
     """A vLLM-based sampler using VLLMEngine (AsyncLLM); tensor parallelism follows the visible GPUs
     unless set explicitly."""
-
 
     def __init__(self,
                  model_id: str,
@@ -94,10 +91,10 @@ class vLLMSampler(Sampler, CheckpointEngineMixin, VLLMDeltaSamplerMixin):
         # Only touched from ``self._async_loop``.
         self._inflight_request_ids: set = set()
 
-        from .vllm_engine import VLLMEngine
         # vLLM-only modules stay lazy so ``import twinkle.sampler`` (and the quant_sync subpackage) works
         # on hosts without vLLM.
         from twinkle.patch.vllm_lora_weights import VLLMLoraWeights
+        from .vllm_engine import VLLMEngine
         engine_kwargs = engine_args.copy() if engine_args else {}
 
         # Auto-detect tensor_parallel_size from CUDA_VISIBLE_DEVICES
@@ -328,8 +325,10 @@ class vLLMSampler(Sampler, CheckpointEngineMixin, VLLMDeltaSamplerMixin):
         if is_trajectory:
             if self.template is None:
                 raise ValueError('Pass template= to the sampler to input an unencoded Trajectory')
-            encoded_inputs = [self.template.encode_prompt(
-                traj, backend='vllm', add_generation_prompt=not logprobs_only) for traj in inputs_list]
+            encoded_inputs = [
+                self.template.encode_prompt(traj, backend='vllm', add_generation_prompt=not logprobs_only)
+                for traj in inputs_list
+            ]
         else:
             encoded_inputs = inputs_list
         multi_modal_data_list = [self._extract_multi_modal_data(feat) for feat in encoded_inputs]
@@ -353,8 +352,8 @@ class vLLMSampler(Sampler, CheckpointEngineMixin, VLLMDeltaSamplerMixin):
                 disable_lora=use_base_model,
                 token_only=token_only,
                 request_id=request_id,
-            ) for feat, multi_modal_data, lora_request, request_id in zip(
-                encoded_inputs, multi_modal_data_list, lora_requests, request_ids))
+            ) for feat, multi_modal_data, lora_request, request_id in zip(encoded_inputs, multi_modal_data_list,
+                                                                          lora_requests, request_ids))
 
     async def _encode_single(
         self,
@@ -422,8 +421,10 @@ class vLLMSampler(Sampler, CheckpointEngineMixin, VLLMDeltaSamplerMixin):
             if is_trajectory:
                 if self.template is None:
                     raise ValueError('Pass template= to the sampler to input an unencoded Trajectory')
-                encoded_inputs = [self.template.encode_prompt(
-                    traj, backend='vllm', add_generation_prompt=False) for traj in inputs_list]
+                encoded_inputs = [
+                    self.template.encode_prompt(traj, backend='vllm', add_generation_prompt=False)
+                    for traj in inputs_list
+                ]
             else:
                 encoded_inputs = inputs_list
             multi_modal_data_list = [self._extract_multi_modal_data(feat) for feat in encoded_inputs]
@@ -440,8 +441,8 @@ class vLLMSampler(Sampler, CheckpointEngineMixin, VLLMDeltaSamplerMixin):
                         pooling_params,
                         lora_request=lora_request,
                         multi_modal_data=multi_modal_data,
-                        ) for feat, multi_modal_data, lora_request in zip(encoded_inputs, multi_modal_data_list,
-                                                                             lora_requests)
+                    ) for feat, multi_modal_data, lora_request in zip(encoded_inputs, multi_modal_data_list,
+                                                                      lora_requests)
                 ]
                 return await self._gather_samples(tasks)
 
@@ -574,18 +575,22 @@ class vLLMSampler(Sampler, CheckpointEngineMixin, VLLMDeltaSamplerMixin):
         if device is None:
             return None
         if getattr(self, '_direct_weight_targets', None) is None:
-            self._direct_weight_targets = self._run_in_loop(
-                self.engine.engine.collective_rpc('weight_sync_metadata'))
+            self._direct_weight_targets = self._run_in_loop(self.engine.engine.collective_rpc('weight_sync_metadata'))
         return self._direct_weight_targets
 
     @remote_function(dispatch='all', lazy_collect=True, offload_blocking=True)
     @timed
     def receive_weights_direct(self, targets, *, auth_key='', base_sync_done=False, peft_config=None):
+
         async def receive():
             await self.engine.engine.collective_rpc(
                 'update_weights_direct',
-                kwargs={'targets': targets, 'auth_key': auth_key, 'base_sync_done': base_sync_done,
-                        'peft_config': peft_config})
+                kwargs={
+                    'targets': targets,
+                    'auth_key': auth_key,
+                    'base_sync_done': base_sync_done,
+                    'peft_config': peft_config
+                })
             if not base_sync_done:
                 self.engine.invalidate_synced_lora()
 

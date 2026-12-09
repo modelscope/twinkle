@@ -2,33 +2,28 @@
 """Shared deployment construction. Middleware ordering is load-bearing: FastAPI runs
 ``http`` middleware LIFO, so the LAST registered is the OUTERMOST."""
 from __future__ import annotations
+
 import logging
 import traceback
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
-from typing import Any
-
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from ray import serve
-
-from twinkle.protocol.types.errors import ErrorCategory
-from twinkle_server.exceptions import (
-    RateLimitExceededError,
-    ResourceExhaustedError,
-    ResourceQuotaExceededError,
-    TwinkleServerError,
-)
+from twinkle_server.exceptions import (RateLimitExceededError, ResourceExhaustedError, ResourceQuotaExceededError,
+                                       TwinkleServerError)
 from twinkle_server.middleware.auth import verify_request_token
 from twinkle_server.resources.allocation import CapacityUnavailableError
 from twinkle_server.task_errors import build_error_payload
 from twinkle_server.telemetry.admission import record_admission_rejection
 from twinkle_server.telemetry.http_middleware import create_metrics_middleware
 from twinkle_server.telemetry.tracing import create_tracing_middleware
+from typing import Any
+
+from twinkle.protocol.types.errors import ErrorCategory
 
 logger = logging.getLogger(__name__.replace('twinkle_server', 'twinkle.server', 1))
-
 
 # Type aliases for the per-builder customization points.
 RegisterRoutes = Callable[[FastAPI, Callable[[], Any]], None]
@@ -161,7 +156,6 @@ def build_deployment_app(
                 pass
         # Flush buffered OTLP batches on graceful replica termination.
         import asyncio
-
         from twinkle_server.telemetry import shutdown_telemetry_safely
         await asyncio.to_thread(shutdown_telemetry_safely)
 
@@ -189,7 +183,7 @@ def build_deployment_app(
             return await call_next(request)
         except Exception as exc:
             tb = traceback.format_exc()
-            logger.error("Unhandled HTTP error (%s)", type(exc).__name__)
+            logger.error('Unhandled HTTP error (%s)', type(exc).__name__)
             # Last-resort 500 uses the same ErrorPayload wire shape
             # (Server category keeps the traceback).
             request_id = getattr(request.state, 'request_id', None) or ''

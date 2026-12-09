@@ -21,8 +21,7 @@ class DeltaPatch:
     positions: torch.Tensor | None = None
 
 
-def decode_delta_wire(
-    named_tensors: Iterable[tuple[str, torch.Tensor]], ) -> tuple[str, list[DeltaPatch]]:
+def decode_delta_wire(named_tensors: Iterable[tuple[str, torch.Tensor]], ) -> tuple[str, list[DeltaPatch]]:
     """Validate one DeltaFlush and slice it into per-parameter patches."""
     tensors = dict(named_tensors)
     try:

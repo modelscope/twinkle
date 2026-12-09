@@ -1,14 +1,11 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 from __future__ import annotations
+
 import asyncio
 import logging
 import time
 import uuid
 from collections.abc import Callable, Coroutine, Sequence
-from typing import TYPE_CHECKING, Any
-
-from twinkle.protocol.types.errors import QueueState
-from twinkle.protocol.types.lifecycle import TERMINAL_STATUSES, TaskEnvelope, TaskStatus
 from twinkle_server.config.task_queue import TaskQueueConfig
 from twinkle_server.exceptions import BatchSizeError, ConfigError, InputTokensExceededError, RateLimitExceededError
 from twinkle_server.identity import current_tenant_fingerprint
@@ -18,6 +15,10 @@ from twinkle_server.lifecycle.protocols import CheckpointKind
 from twinkle_server.state.models import FutureFailureRecord
 from twinkle_server.telemetry.metrics import MetricsRegistry
 from twinkle_server.telemetry.tracing import get_trace_context
+from typing import TYPE_CHECKING, Any
+
+from twinkle.protocol.types.errors import QueueState
+from twinkle.protocol.types.lifecycle import TERMINAL_STATUSES, TaskEnvelope, TaskStatus
 from .backend_gate import BackendGate
 from .rate_limiter import RateLimiter
 from .types import ExecutionScope, QueuedTask
@@ -47,17 +48,17 @@ class TaskQueueMixin:
     _telemetry_base_model: str | None = None
 
     def _init_task_queue(
-        self,
-        config: TaskQueueConfig | None = None,
-        deployment_name: str = '',
-        *,
-        enable_admission_gate: bool = False,
-        on_backend_timeout: Callable[[], Coroutine[Any, Any, None]] | None = None,
-        on_distributed_failure: Callable[[], None] | None = None,
-        collect_width: int = 1,
-        telemetry_base_model: str | None = None,
-        compute_node: str | None = None,
-        gpu_devices: Sequence[str] = (),
+            self,
+            config: TaskQueueConfig | None = None,
+            deployment_name: str = '',
+            *,
+            enable_admission_gate: bool = False,
+            on_backend_timeout: Callable[[], Coroutine[Any, Any, None]] | None = None,
+            on_distributed_failure: Callable[[], None] | None = None,
+            collect_width: int = 1,
+            telemetry_base_model: str | None = None,
+            compute_node: str | None = None,
+            gpu_devices: Sequence[str] = (),
     ) -> None:
         """Initialise the task queue, rate limiter, and compute worker.
 
@@ -126,8 +127,13 @@ class TaskQueueMixin:
     def sequence_retention_s(self) -> float:
         return self.state.expiration_timeout + self._future_absolute_ttl
 
-    async def call_backend(self, fn: Callable[..., Any], /, *args: Any, admit: bool = True,
-                           wait_on_cancel: bool = False, **kwargs: Any) -> Any:
+    async def call_backend(self,
+                           fn: Callable[..., Any],
+                           /,
+                           *args: Any,
+                           admit: bool = True,
+                           wait_on_cancel: bool = False,
+                           **kwargs: Any) -> Any:
         """Run one backend call outside the event loop (delegates to BackendGate).
 
         The ``self.call_backend`` name and call shape are load-bearing for the
@@ -269,17 +275,18 @@ class TaskQueueMixin:
                         attribution='server',
                         message='Replica stopped before the task could be enqueued.'))
             finally:
-                logger.warning(f'[TaskQueue] Task {request_id} could not be enqueued',
-                               extra=task.log_fields('failed'))
+                logger.warning(f'[TaskQueue] Task {request_id} could not be enqueued', extra=task.log_fields('failed'))
                 await self._compute_worker.finish_task(task, False)
             raise
         queue_key = self._queue_key(model_id=model_id, token=task.token)
         depth = self._compute_worker.enqueue(queue_key, task)
         try:
             self._compute_worker.record_admission(task)
-            logger.info(f'[TaskQueue] Task {request_id} queued, type={task.task_type or "unknown"}, '
-                        f'model_id={model_id}, tenant_fingerprint={task.tenant_fingerprint}, '
-                        f'queue_depth={depth}, input_tokens={task.input_tokens}', extra=task.log_fields('queued'))
+            logger.info(
+                f'[TaskQueue] Task {request_id} queued, type={task.task_type or "unknown"}, '
+                f'model_id={model_id}, tenant_fingerprint={task.tenant_fingerprint}, '
+                f'queue_depth={depth}, input_tokens={task.input_tokens}',
+                extra=task.log_fields('queued'))
             await self.state.store_future_status(
                 request_id,
                 TaskStatus.QUEUED.value,
@@ -375,8 +382,10 @@ class TaskQueueMixin:
             submission_fingerprint=submission_fingerprint,
             track_execution=track_execution)
         if started:
-            logger.info(f'[TaskQueue] Task {request_id} scheduled concurrently, type={task_type or "unknown"}, '
-                        f'model_id={model_id}, input_tokens={input_tokens}', extra=task.log_fields('started'))
+            logger.info(
+                f'[TaskQueue] Task {request_id} scheduled concurrently, type={task_type or "unknown"}, '
+                f'model_id={model_id}, input_tokens={input_tokens}',
+                extra=task.log_fields('started'))
         return {'request_id': request_id, 'model_id': model_id}
 
     # Poll cadence inside the Inline_Fast_Path window; the window bound
@@ -448,7 +457,11 @@ class TaskQueueMixin:
         background jobs must not create a second unsupervised execution path.
         """
         admission = self.schedule_concurrent_task(
-            coro_factory, model_id=model_id, task_type=task_type, token=token, request_id=request_id,
+            coro_factory,
+            model_id=model_id,
+            task_type=task_type,
+            token=token,
+            request_id=request_id,
             submission_fingerprint=submission_fingerprint)
         if submission_fingerprint is None:
             return await admission

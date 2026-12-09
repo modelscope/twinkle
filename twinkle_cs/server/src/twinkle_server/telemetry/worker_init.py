@@ -1,10 +1,10 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-
 """Start telemetry in Ray workers, which do not inherit the driver's providers."""
 from __future__ import annotations
-from typing import TYPE_CHECKING
 
 from twinkle_server.config.telemetry import TelemetryConfig
+from typing import TYPE_CHECKING
+
 from twinkle.utils import get_logger
 from .provider import init_telemetry, shutdown_telemetry
 

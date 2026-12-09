@@ -11,8 +11,9 @@ class GaLoreOptimizerStateMixin:
         state_dict = super().state_dict()
         # Copy entries before substituting snapshots: Optimizer exposes live state dictionaries.
         state_dict['state'] = {
-            pid: {**state, 'projector': state['projector'].state_dict()}
-            if isinstance(state.get('projector'), GaLoreProjector) else state
+            pid: {
+                **state, 'projector': state['projector'].state_dict()
+            } if isinstance(state.get('projector'), GaLoreProjector) else state
             for pid, state in state_dict['state'].items()
         }
         return state_dict
@@ -35,8 +36,9 @@ class GaLoreOptimizerStateMixin:
             if isinstance(projector, GaLoreProjector) and projector.ortho_matrix is not None:
                 # Keep the optimizer's computation dtype, which may differ from the parameter dtype.
                 matrix = projector.ortho_matrix
-                projector.ortho_matrix = ([tensor.to(device=param.device) for tensor in matrix]
-                                          if isinstance(matrix, (list, tuple)) else matrix.to(device=param.device))
+                projector.ortho_matrix = ([tensor.to(device=param.device)
+                                           for tensor in matrix] if isinstance(matrix, (list, tuple)) else matrix.to(
+                                               device=param.device))
 
 
 class GaLoreProjector:
@@ -51,14 +53,24 @@ class GaLoreProjector:
 
     def state_dict(self):
         """A plain-container snapshot, including the projection's computation dtype."""
-        return {'__galore_projector__': True, 'rank': self.rank, 'verbose': self.verbose,
-                'update_proj_gap': self.update_proj_gap, 'scale': self.scale,
-                'proj_type': self.proj_type, 'ortho_matrix': self.ortho_matrix}
+        return {
+            '__galore_projector__': True,
+            'rank': self.rank,
+            'verbose': self.verbose,
+            'update_proj_gap': self.update_proj_gap,
+            'scale': self.scale,
+            'proj_type': self.proj_type,
+            'ortho_matrix': self.ortho_matrix
+        }
 
     @classmethod
     def from_state_dict(cls, state):
-        projector = cls(state['rank'], verbose=state['verbose'], update_proj_gap=state['update_proj_gap'],
-                        scale=state['scale'], proj_type=state['proj_type'])
+        projector = cls(
+            state['rank'],
+            verbose=state['verbose'],
+            update_proj_gap=state['update_proj_gap'],
+            scale=state['scale'],
+            proj_type=state['proj_type'])
         projector.ortho_matrix = state['ortho_matrix']
         return projector
 

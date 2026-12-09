@@ -34,7 +34,8 @@ class SeqClsHead(nn.Module):
         self.num_labels = num_labels
         self.squeeze_single = squeeze_single
 
-    def forward(self, hidden_states: torch.Tensor,
+    def forward(self,
+                hidden_states: torch.Tensor,
                 lm_logits: Optional[torch.Tensor] = None,
                 meta: Optional[Dict[str, Any]] = None) -> torch.Tensor:
         # The base may surface fp32 hidden states while this non-keep_fp32 head sits in the backbone

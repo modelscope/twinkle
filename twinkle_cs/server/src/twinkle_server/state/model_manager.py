@@ -1,9 +1,10 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 from __future__ import annotations
+
 import functools
 import time
-
 from twinkle_server.exceptions import ResourceQuotaExceededError
+
 from .backend.base import StateBackend
 from .base import BaseManager
 from .models import ModelRecord
@@ -113,11 +114,12 @@ class ModelManager(BaseManager[ModelRecord]):
 
     async def get_training_records(self, namespace: str | None = None, *, model_ids: list[str] | None = None):
         from .training_records import TrainingRecord
-        keys = (await self._backend.keys('model::*') if model_ids is None
-                else [self._make_key(model_id) for model_id in model_ids])
+        keys = (await self._backend.keys('model::*')
+                if model_ids is None else [self._make_key(model_id) for model_id in model_ids])
         return [
-            TrainingRecord.model_validate(value) for value in await self._backend.mget(keys) if isinstance(value, dict)
-            and value.get('controller_epoch') and (namespace is None or value.get('training_namespace') == namespace)
+            TrainingRecord.model_validate(value) for value in await self._backend.mget(keys)
+            if isinstance(value, dict) and value.get('controller_epoch') and (
+                namespace is None or value.get('training_namespace') == namespace)
         ]
 
     async def touch_replica_last_seen(self, replica_id: str) -> None:

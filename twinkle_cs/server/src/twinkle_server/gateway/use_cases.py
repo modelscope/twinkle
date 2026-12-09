@@ -3,11 +3,10 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
-from typing import Any
-
-from twinkle_server.checkpoint import create_checkpoint_manager, TrainingRunManager
+from twinkle_server.checkpoint import TrainingRunManager, create_checkpoint_manager
 from twinkle_server.exceptions import RequestRejectedError, ResourceNotFoundError
 from twinkle_server.lifecycle.poll_config import long_poll_window, retrieve_poll_interval
+from typing import Any
 
 # Deliberately local: this layer works on canonical records and must not import the
 # protocol models (see test_gateway_services_do_not_import_protocol_models).
@@ -21,7 +20,11 @@ class FuturePollResult:
 
 
 async def poll_future(
-    state: Any, request_id: str, *, after_progress: int | None = None, owner_token: str | None = None,
+    state: Any,
+    request_id: str,
+    *,
+    after_progress: int | None = None,
+    owner_token: str | None = None,
 ) -> FuturePollResult:
     """Long-poll one canonical future record without constructing wire responses."""
     deadline = asyncio.get_running_loop().time() + long_poll_window()
@@ -41,8 +44,7 @@ async def poll_future(
         await asyncio.sleep(interval)
 
 
-def delete_checkpoint(token: str, run_id: str, checkpoint_id: str, *,
-                      missing_ok: bool = False) -> bool:
+def delete_checkpoint(token: str, run_id: str, checkpoint_id: str, *, missing_ok: bool = False) -> bool:
     manager = create_checkpoint_manager(token)
     if missing_ok:
         if TrainingRunManager(token).get_with_permission(run_id) is None:

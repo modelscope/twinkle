@@ -92,9 +92,8 @@ class BaseOptimizerGroup:
         if not math.isfinite(loss_weight) or loss_weight < 0:
             raise ValueError(f'loss_weight must be finite and non-negative, got {loss_weight}')
         if self.pending_failed:
-            raise RuntimeError(
-                'The backward transaction was interrupted; its gradients cannot be reused safely. '
-                'Reinitialize the model/optimizer state before continuing.')
+            raise RuntimeError('The backward transaction was interrupted; its gradients cannot be reused safely. '
+                               'Reinitialize the model/optimizer state before continuing.')
         completing_pending = self.pending_backward
         if not finalize_gradients:
             if completing_pending:
@@ -121,22 +120,19 @@ class BaseOptimizerGroup:
 
     def require_finalized(self, operation: str) -> None:
         if self.pending_failed:
-            raise RuntimeError(
-                f'Cannot {operation}: the backward transaction was interrupted and its gradients '
-                'cannot be reused safely. Reinitialize the model/optimizer state before continuing.')
+            raise RuntimeError(f'Cannot {operation}: the backward transaction was interrupted and its gradients '
+                               'cannot be reused safely. Reinitialize the model/optimizer state before continuing.')
         if self.pending_backward:
-            raise RuntimeError(
-                f'Cannot {operation} while a deferred backward is pending; call forward_backward with '
-                'finalize_gradients=True first.')
+            raise RuntimeError(f'Cannot {operation} while a deferred backward is pending; call forward_backward with '
+                               'finalize_gradients=True first.')
 
     def do_grad_sync(self, gradient_accumulation_steps: Optional[int] = None) -> bool:
         if gradient_accumulation_steps is None:
             gradient_accumulation_steps = self.gradient_accumulation_steps
         else:
             self.gradient_accumulation_steps = gradient_accumulation_steps
-        return gradient_accumulation_steps == 1 or (
-            self.cur_step > 0 and self.cur_step % gradient_accumulation_steps == 0
-        )
+        return gradient_accumulation_steps == 1 or (self.cur_step > 0
+                                                    and self.cur_step % gradient_accumulation_steps == 0)
 
     def _get_lr(self):
         """Get learning rates from optimizer. Override in subclass."""

@@ -1,22 +1,18 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 from __future__ import annotations
+
 import functools
 import math
 import time
 import uuid
-from typing import Any
-
 from twinkle_server.config.persistence import PersistenceConfig
 from twinkle_server.exceptions import ResourceNotFoundError, ResourceQuotaExceededError
 from twinkle_server.identity import current_tenant_fingerprint, user_id_key
-from twinkle_server.telemetry.correlation import (
-    BASE_MODEL,
-    REPLICA_ID,
-    SAMPLING_SESSION_ID,
-    SESSION_ID,
-    TENANT_FINGERPRINT,
-)
+from twinkle_server.telemetry.correlation import (BASE_MODEL, REPLICA_ID, SAMPLING_SESSION_ID, SESSION_ID,
+                                                  TENANT_FINGERPRINT)
 from twinkle_server.telemetry.tracing import traced_operation
+from typing import Any
+
 from twinkle.utils.logger import get_logger
 from .backend import StateBackend
 from .backend.factory import create_backend
@@ -136,7 +132,11 @@ class ServerState:
             'futures': self._future_mgr,
         }
         self._snapshot_publisher = ResourceSnapshotPublisher(
-            self._backend, self._session_mgr, self._model_mgr, self._sampling_mgr, self._future_mgr,
+            self._backend,
+            self._session_mgr,
+            self._model_mgr,
+            self._sampling_mgr,
+            self._future_mgr,
             interval=metrics_update_interval,
             expiration_timeout=expiration_timeout,
             publish_details=isinstance(self._backend, RedisBackend) and user_id_key() is not None,
@@ -188,7 +188,10 @@ class ServerState:
         session_id = payload.get('session_id') or f'session_{uuid.uuid4().hex}'
         with traced_operation(
                 'server_state.create_session',
-                attrs={SESSION_ID: session_id, TENANT_FINGERPRINT: current_tenant_fingerprint.get()},
+                attrs={
+                    SESSION_ID: session_id,
+                    TENANT_FINGERPRINT: current_tenant_fingerprint.get()
+                },
         ):
             record = SessionRecord(
                 tags=list(payload.get('tags') or []),

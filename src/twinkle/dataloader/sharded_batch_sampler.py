@@ -1,6 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 from collections import deque
-
 from torch.utils.data import BatchSampler
 
 from twinkle import DeviceMesh

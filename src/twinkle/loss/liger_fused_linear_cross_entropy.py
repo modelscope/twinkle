@@ -8,11 +8,11 @@ last hidden state ``[B, T, H]`` and the lm_head module is stashed under ``output
 must barrier/synchronize before the first fused-CE step — the loss issues no drain itself.
 """
 from __future__ import annotations
-import contextlib
-from typing import Optional
 
+import contextlib
 import torch
 import torch.nn.functional as F
+from typing import Optional
 
 from twinkle import get_logger
 from twinkle.data_format import LossOutput, ModelOutput

@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import re
-
 import torch
 
 from twinkle import Platform
@@ -12,15 +11,15 @@ from .base import DeltaTrainerBackend, TensorShards, TensorWeights
 
 def convert_weight_keys(state_dict: dict[str, torch.Tensor], model):
     # convert state dict keys: https://github.com/huggingface/transformers/pull/38385
-    if not hasattr(model, "_checkpoint_conversion_mapping"):
+    if not hasattr(model, '_checkpoint_conversion_mapping'):
         return state_dict
 
     reverse_key_mapping = {v: k for k, v in model._checkpoint_conversion_mapping.items()}
     original_weights = {}
     for key, value in state_dict.items():
         for pattern, replacement in reverse_key_mapping.items():
-            replacement = replacement.lstrip("^")  # strip off un-needed chars and patterns
-            replacement = re.sub(r"\(.*\)", "", replacement)
+            replacement = replacement.lstrip('^')  # strip off un-needed chars and patterns
+            replacement = re.sub(r'\(.*\)', '', replacement)
             key, n_replace = re.subn(pattern, replacement, key)
             # Early exit of the loop
             if n_replace > 0:
@@ -33,6 +32,7 @@ def convert_weight_keys(state_dict: dict[str, torch.Tensor], model):
 
 def validate_fsdp2(owner) -> None:
     from torch.distributed.tensor import DTensor
+
     from twinkle.model.transformers.strategy.accelerate import AccelerateStrategy
     from twinkle.model.transformers.strategy.native_fsdp import NativeFSDPStrategy
 
@@ -45,11 +45,12 @@ def validate_fsdp2(owner) -> None:
     if getattr(model, 'peft_config', None) or getattr(model.config, 'quantization_config', None):
         raise ValueError('delta_sharded does not support adapters or quantization')
     config = model.config.get_text_config() if hasattr(model.config, 'get_text_config') else model.config
-    if any(getattr(config, name, 0) for name in ('num_experts', 'moe_num_experts',
-                                               'n_routed_experts', 'num_local_experts')):
+    if any(
+            getattr(config, name, 0)
+            for name in ('num_experts', 'moe_num_experts', 'n_routed_experts', 'num_local_experts')):
         raise ValueError('Twinkle FSDP delta export does not yet implement backend-specific MoE HF conversion')
-    if any((getattr(owner.device_mesh, dim, 1) or 1) != 1
-           for dim in ('tp_world_size', 'pp_world_size', 'ep_world_size')):
+    if any(
+        (getattr(owner.device_mesh, dim, 1) or 1) != 1 for dim in ('tp_world_size', 'pp_world_size', 'ep_world_size')):
         raise ValueError('FSDP delta export requires training TP=PP=EP=1')
     state = model.state_dict()
     # FSDP leaves the model unwrapped on a single rank; its plain tensors export as unsharded parameters.
@@ -75,6 +76,7 @@ class FSDP2DeltaBackend(DeltaTrainerBackend):
         return convert_weight_keys(model.state_dict(), model)
 
     def get_per_tensor_param(self) -> tuple[TensorWeights, None]:
+
         def generate():
             from torch.distributed.tensor import DTensor
 
@@ -83,9 +85,11 @@ class FSDP2DeltaBackend(DeltaTrainerBackend):
                 if isinstance(param, DTensor):
                     param = param.full_tensor()
                 yield name, param
+
         return generate(), None
 
     def get_per_tensor_param_shard(self) -> tuple[TensorShards, None]:
+
         def generate():
             from torch.distributed.tensor import DTensor
 
@@ -96,4 +100,5 @@ class FSDP2DeltaBackend(DeltaTrainerBackend):
                     param = param.to(torch.bfloat16, non_blocking=True)
                 local = param.to_local() if isinstance(param, DTensor) else param
                 yield name, local.reshape(-1), spec
+
         return generate(), None
