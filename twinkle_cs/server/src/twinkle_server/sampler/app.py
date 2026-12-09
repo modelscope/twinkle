@@ -106,6 +106,7 @@ class SamplerManagement(LazyCleanupMixin, TaskQueueMixin):
                        device_mesh: dict[str, Any],
                        sampler_type: str,
                        engine_args: dict[str, Any] | None = None,
+                       enable_router_replay: bool = False,
                        queue_config: TaskQueueConfig | None = None,
                        data_plane_url: str | None = None,
                        template: dict[str, Any] | None = None,
@@ -133,6 +134,11 @@ class SamplerManagement(LazyCleanupMixin, TaskQueueMixin):
         )
         self.sampler_type = sampler_type
         self.model_id = model_id
+        if enable_router_replay and sampler_type in ('vllm', 'vllm_async'):
+            # R3 replays the routing the sampler reports, which the engine captures only on request;
+            # an explicit engine_args value still wins so an operator can keep it off.
+            engine_args = dict(engine_args or {})
+            engine_args.setdefault('enable_return_routed_experts', True)
         self.max_model_len = None
         if sampler_type in ('vllm', 'vllm_async'):
             limit = (engine_args or {}).get('max_model_len')
@@ -231,9 +237,6 @@ class SamplerManagement(LazyCleanupMixin, TaskQueueMixin):
 
     async def operation_done(self, ticket):
         return await self.request_runtime.operation_done(ticket)
-
-    async def install_base_weights(self, path):
-        await self.request_runtime.install_base_weights(path)
 
     async def runtime_identity(self):
         return await self.request_runtime.runtime_identity()

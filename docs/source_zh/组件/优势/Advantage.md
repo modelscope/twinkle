@@ -19,7 +19,7 @@ class Advantage:
 - trajs: 同一批的轨迹，每条带 `response_token_ids` 等响应帧字段
 - scores: driver 交付时附带的逐行分数列（`rewards.orm`、`rewards.baseline` 等命名映射，可含 `prm_segments`），与 trajs 行对齐
 - ref_out / teacher_out / old_out / value_out: `forward_only` 的响应帧输出，可以是 lazy 句柄，在 worker 内解析；GRPO 族读前三者，GAE 读 `ref_out` 与 `value_out`
-- 返回值: 写好 advantage 的轨迹副本与汇总指标
+- 返回值：写好 advantage 的轨迹副本与汇总指标
 
 ## 构造参数
 

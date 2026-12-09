@@ -60,7 +60,7 @@ dataset = Dataset(DatasetMeta(dataset_id='my/custom/dataset.jsonl', data_slice=r
 
 1. 如果使用的是本地数据集文件，请传入单个文件路径（最好使用绝对路径以避免相对路径错误），不支持传入列表。
 2. 如果使用的是本地目录，请确保目录中的文件具有相同的数据结构和文件扩展名。
-3. 我们使用 `datasets` 库进行数据加载，支持的扩展名请查看[此处](https://huggingface.co/docs/hub/datasets-libraries)。
+3. 我们使用 `datasets` 库进行数据加载，支持的扩展名请查看 [此处](https://huggingface.co/docs/hub/datasets-libraries)。
 
 2. 设置 template
 

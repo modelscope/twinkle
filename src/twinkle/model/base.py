@@ -7,6 +7,8 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from itertools import chain
 from typing import TYPE_CHECKING, Any, Callable, Dict, Optional, Protocol, Tuple, Type, Union
 
+import torch
+
 from twinkle import Platform, remote_function, torch_util
 from twinkle.utils.framework import Framework
 from twinkle.data_format import InputFeature, ModelOutput
@@ -857,8 +859,41 @@ class TrainableModel(ABC):
                 rows_out.append([float(v) for v in (values.tolist() if hasattr(values, 'tolist') else values)])
             projected[key] = rows_out
             frames[key] = 'response'
-        if outputs.get('logits') is not None:
-            frames['logits'] = 'sequence'
+        logits = outputs.get('logits')
+        if logits is not None:
+            if isinstance(logits, torch.Tensor):
+                if logits.ndim != 3:
+                    raise ValueError(f'response-framed logits must be [batch, seq, vocab], got {tuple(logits.shape)}.')
+                logits_rows = [
+                    logits[i].index_select(0, torch.tensor(positions, device=logits.device, dtype=torch.long))
+                    for i, positions in enumerate(positions_rows)
+                ]
+            elif isinstance(logits, (list, tuple)):
+                if len(logits) == batch and all(isinstance(row, torch.Tensor) and row.ndim == 2 for row in logits):
+                    logits_rows = [
+                        row.index_select(0, torch.tensor(positions, device=row.device, dtype=torch.long))
+                        for row, positions in zip(logits, positions_rows)
+                    ]
+                else:
+                    flat = []
+                    for item in logits:
+                        row = item if isinstance(item, torch.Tensor) else torch.as_tensor(item)
+                        if row.ndim == 2:
+                            flat.append(row)
+                        elif row.ndim == 3:
+                            flat.extend(row.unbind(0))
+                        else:
+                            raise ValueError(f'logits rows must be 2-D or 3-D tensors, got {tuple(row.shape)}.')
+                    if len(flat) != batch:
+                        raise ValueError(f'logits carry {len(flat)} rows for a {batch}-row forward.')
+                    logits_rows = [
+                        row.index_select(0, torch.tensor(positions, device=row.device, dtype=torch.long))
+                        for row, positions in zip(flat, positions_rows)
+                    ]
+            else:
+                raise ValueError(f'unsupported logits container {type(logits).__name__}.')
+            projected['logits'] = logits_rows
+            frames['logits'] = 'response'
         if outputs.get('embeddings') is not None:
             frames['embeddings'] = 'row'
         if outputs.get('routed_experts') is not None:

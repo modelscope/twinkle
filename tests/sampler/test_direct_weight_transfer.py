@@ -218,7 +218,7 @@ def _drive_chunked_receive(monkeypatch, *, oom_assembly):
     worker = object.__new__(Receiver)
     worker.device = dev
     worker.rank = worker.local_rank = 0
-    worker.model_runner = NS(parallel_config=NS(tensor_parallel_size=1))
+    worker.model_runner = NS(model=torch.nn.Module(), parallel_config=NS(tensor_parallel_size=1))
     worker._zmq_ctx = NS(socket=lambda *a: Socket())
     monkeypatch.setattr(extension, '_rebuild_ipc', lambda h, d: bucket)
     monkeypatch.setattr(extension, '_ipc_handle_signature', lambda h: 'sig')

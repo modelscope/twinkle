@@ -1,6 +1,6 @@
 # Qwen3.5 训练最佳实践
 
-本文以 Qwen3.5-4B 为例，演示 Twinkle 框架的核心能力：**一套组件化代码，从单卡训练到Client-Server环境**。
+本文以 Qwen3.5-4B 为例，演示 Twinkle 框架的核心能力：**一套组件化代码，从单卡训练到 Client-Server 环境**。
 
 ---
 
@@ -148,7 +148,7 @@ model.add_adapter_to_model('default', lora_config, gradient_accumulation_steps=2
 
 ### RL 训练：Ray 模式下的强化学习实战
 
-Twinkle 支持多种 RL 算法，包括 GRPO、RLOO、GSPO等。这里以 GRPO（Group Relative Policy Optimization）为例——它是 DeepSeek-R1 中使用的核心 RL 算法——展示如何在 Ray 模式下完成 RL 训练。
+Twinkle 支持多种 RL 算法，包括 GRPO、RLOO、GSPO 等。这里以 GRPO（Group Relative Policy Optimization）为例——它是 DeepSeek-R1 中使用的核心 RL 算法——展示如何在 Ray 模式下完成 RL 训练。
 
 与 PPO 不同，GRPO 不需要单独训练一个价值模型，而是通过组内采样结果的相对奖励来估计优势函数，简化了训练流程并降低了显存开销。Twinkle 的 Ray 模式特别适合这类需要**模型与采样器分离部署**的 RL 算法。在下面的例子中，我们用 4 张卡跑模型训练，另外 4 张卡跑 vLLM 采样，两者通过 Ray 集群协调：
 
@@ -326,7 +326,7 @@ if __name__ == '__main__':
     main()
 ```
 
-由于是Ray集群运行，所以启动只需要：
+由于是 Ray 集群运行，所以启动只需要：
 
 ```shell
 python train.py

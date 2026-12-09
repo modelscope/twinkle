@@ -204,6 +204,11 @@ class TransformerStrategyBase(ABC):
         if not string_resolving:
             probe = _maybe_include_all_linear_layers(probe, model)
         convert_peft_config_for_transformers(probe, model, get_model_conversion_mapping(model))
+        # Pre-expand for peft 0.19, whose get_peft_model converter char-splits the 'all-linear'
+        # sentinel; peft >= 0.22 resolves it itself. Every exit needs this: a probe with no
+        # target_parameters returns early below, and the raw sentinel would still reach peft.
+        if not string_resolving:
+            config = _maybe_include_all_linear_layers(config, model)
         target_params = getattr(probe, 'target_parameters', None) or []
         if not target_params:
             return config
@@ -217,10 +222,6 @@ class TransformerStrategyBase(ABC):
                 f'lora_dropout={config.lora_dropout} is dropped: peft targets the fused expert parameters '
                 f'{sorted(target_params)} through ParamWrapper, which cannot apply dropout.')
             config.lora_dropout = 0.0
-        # Pre-expand the real config only for peft 0.19, whose get_peft_model converter char-splits the
-        # sentinel; peft >= 0.22 resolves the sentinel itself, so leave it intact for that converter.
-        if not string_resolving:
-            config = _maybe_include_all_linear_layers(config, model)
         return config
 
     def pretrained_load_context(self):

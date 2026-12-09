@@ -229,6 +229,11 @@ class LocalDiskStorage(Storage):
             shutil.copy2(source, local_target)
 
 
+def remote_cache_root() -> str:
+    """Root of the persistent object-store cache; a media allowlist needs it to keep ``oss://`` / ``s3://`` media readable."""
+    return os.environ.get('TWINKLE_REMOTE_CACHE_DIR') or os.path.expanduser('~/.cache/twinkle-remote-cache')
+
+
 def to_local(path: str, require: Sequence[str] = ()) -> str:
     """Resolve an ``oss://`` / ``s3://`` path into its persistent local cache directory.
 
@@ -335,7 +340,7 @@ class _FsspecStorage(Storage):
     def _cache_dir(self, path: str, *, leaf: str) -> str:
         # One cache per URL shared by every process on the node: downloads land via temp file +
         # os.replace under a per-URL file lock, so ranks never see torn files.
-        root = os.environ.get('TWINKLE_REMOTE_CACHE_DIR') or os.path.expanduser('~/.cache/twinkle-remote-cache')
+        root = remote_cache_root()
         # The endpoint is part of the key: the same bucket path on two endpoints holds different
         # bytes, and version stamps only compare against what this cache last saw.
         endpoint = self._endpoint()

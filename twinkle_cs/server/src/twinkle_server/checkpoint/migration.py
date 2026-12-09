@@ -9,7 +9,13 @@ from pydantic import ValidationError
 
 from twinkle.protocol.types.training import Checkpoint
 from twinkle.utils.parallel import FileLock
-from .paths import CHECKPOINT_INFO_FILENAME, SAVE_DIR_POINTER_KEY, TRAIN_RUN_INFO_FILENAME, _hash_token
+from .paths import (
+    CHECKPOINT_INFO_FILENAME,
+    MODEL_OWNER_HMAC,
+    MODEL_OWNER_SCHEME,
+    SAVE_DIR_POINTER_KEY,
+    TRAIN_RUN_INFO_FILENAME,
+)
 from .training_run_manager import TrainingRunManager
 
 _PENDING_PREFIX = ".migrating-"
@@ -54,9 +60,6 @@ def _runs(roots: list[Path]) -> dict[Path, dict]:
                         raise ValueError(f"Invalid save_dir pointer in {info}")
                     pointers[info] = Path(save_dir).resolve() / owner.name / run.name
                 else:
-                    token = data.get("model_owner")
-                    if not isinstance(token, str) or _hash_token(token) != owner.name:
-                        raise ValueError(f"Run owner or TWINKLE_TOKEN_SALT does not match {info}")
                     runs[run] = data
     for info, target in pointers.items():
         if target.parent.parent not in roots:
@@ -64,6 +67,20 @@ def _runs(roots: list[Path]) -> dict[Path, dict]:
         if target not in runs:
             raise ValueError(f"Missing run metadata for the pointer in {info}")
     return runs
+
+
+def _normalize_run_record(record: dict, run_id: str, source: Path) -> dict:
+    normalized = record.copy()
+    owner = record.get("model_owner")
+    scheme = record.get(MODEL_OWNER_SCHEME)
+    if scheme != MODEL_OWNER_HMAC or not isinstance(owner, str) or not re.fullmatch(r"[0-9a-f]{64}", owner):
+        raise ValueError(f"Invalid run owner format in {source}")
+    if owner[:16] != source.parent.parent.name:
+        raise ValueError(f"Run owner or TWINKLE_TOKEN_SALT does not match {source}")
+    for field, kind in (("last_checkpoint", "weights"), ("last_sampler_checkpoint", "sampler_weights")):
+        if record.get(field) is not None:
+            normalized[field] = _normalize(record[field], run_id, kind, source)
+    return normalized
 
 
 def _normalize(record: dict, run_id: str, kind: str, source: Path) -> dict:
@@ -218,16 +235,20 @@ def migrate_checkpoints(save_roots: list[Path], *, apply: bool = False) -> tuple
         for run, data in _runs(roots).items():
             for kind in _KINDS:
                 _plan_kind(run / kind, run.name, moves, updates, legacy_live)
-            normalized = data.copy()
             info = run / TRAIN_RUN_INFO_FILENAME
-            for field, kind in (("last_checkpoint", "weights"), ("last_sampler_checkpoint", "sampler_weights")):
-                if data.get(field) is not None:
-                    normalized[field] = _normalize(data[field], run.name, kind, info)
+            normalized = _normalize_run_record(data, run.name, info)
             if normalized != data:
                 updates[info] = normalized
         if apply:
             for path, data in updates.items():
-                TrainingRunManager._write_json_atomic(path, data)
+                if path.name == TRAIN_RUN_INFO_FILENAME:
+                    with FileLock(str(path.parent / '.run.lock')):
+                        current = _read_record(path)
+                        normalized = _normalize_run_record(current, path.parent.name, path)
+                        if normalized != current:
+                            TrainingRunManager._write_json_atomic(path, normalized, preserve_mtime=True)
+                else:
+                    TrainingRunManager._write_json_atomic(path, data)
             for public in moves:
                 _publish_directory(public)
             for latest, alias in legacy_live.items():

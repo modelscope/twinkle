@@ -201,6 +201,70 @@ async def test_topk_teacher_scores_round_trip_and_follow_uneven_rows():
 
 
 @pytest.mark.asyncio
+async def test_response_framed_topk_teacher_s_stay_per_row():
+    import torch
+    from twinkle_client._request_builder import build_request
+
+    from twinkle.infra.dispatch import _dispatch_args
+    from twinkle.loss.gkd import GKDLoss
+    from twinkle.processor.trajectory import response_positions
+    from twinkle.utils.device_mesh import DeviceMesh
+
+    dense = torch.randn(4, 4, 5, generator=torch.Generator().manual_seed(11))
+    features = [{'input_ids': [i] * length, 'labels': [-100] + [i] * (length - 2) + [-100]}
+                for i, length in enumerate([3, 3, 4, 3])]
+    scores, indices = dense.topk(3, dim=-1)
+    logprobs = scores.log_softmax(dim=-1)
+    teacher_indices = [indices[i, response_positions(feature)].tolist() for i, feature in enumerate(features)]
+    teacher_logprobs = [logprobs[i, response_positions(feature)].tolist() for i, feature in enumerate(features)]
+
+    management = _SchedulingManagement()
+    app = FastAPI()
+    _register_model_twinkle_routes(app, lambda: management)
+    route = next(route for route in app.routes if getattr(route, 'path', None) == '/twinkle/forward_backward')
+    request = Request({'type': 'http', 'headers': []})
+    request.state.session_id = 'session'
+    body = build_request(
+        types.ForwardBackwardTaskRequest, training_id='training-a', adapter_name='adapter', inputs=features,
+        teacher_topk_indices=teacher_indices, teacher_topk_logprobs=teacher_logprobs)
+    await route.endpoint(request, body, management)
+    inputs, _, kwargs = management.model_calls[-1]
+    assert isinstance(kwargs['teacher_topk_indices'], list)
+    assert isinstance(kwargs['teacher_topk_logprobs'], list)
+    assert len(kwargs['teacher_topk_indices']) == len(features)
+
+    mesh = DeviceMesh.from_sizes(device_type='cpu', dp_size=2)
+    shards = _dispatch_args([0, 1], 'slice_dp', 'all', mesh, (), dict(kwargs, inputs=inputs))
+    student = torch.randn_like(dense, requires_grad=True)
+    loss = GKDLoss(temperature=0.7)
+    for rank, _, shard in shards:
+        for local_index, row in enumerate(shard['inputs']):
+            i = 2 * rank + local_index
+            length = len(row['input_ids'])
+            micro_batch = loss.micro_batch_kwargs(shard, [local_index], batch_size=2)
+            assert micro_batch.pop('inputs') == [row]
+            loss_inputs = {'labels': row['labels'][None, :]}
+            outputs = {'logits': student[i:i + 1, :length]}
+            sparse = loss(loss_inputs, outputs, **micro_batch)['loss']
+            expected = loss(loss_inputs, outputs, teacher_logits=dense[i:i + 1, :length], topk=3)['loss']
+            torch.testing.assert_close(sparse, expected)
+            sparse.backward()
+    assert student.grad.isfinite().all() and student.grad.abs().sum() > 0
+
+    body.loss_kwargs['teacher_topk_indices'][0].pop()
+    with pytest.raises(ValueError, match='encoded input length or response frame'):
+        await route.endpoint(request, body, management)
+
+    mixed_indices = [row[:] for row in teacher_indices]
+    mixed_indices[1] = indices[1, :len(features[1]['input_ids'])].tolist()
+    body = build_request(
+        types.ForwardBackwardTaskRequest, training_id='training-a', adapter_name='adapter', inputs=features,
+        teacher_topk_indices=mixed_indices, teacher_topk_logprobs=teacher_logprobs)
+    with pytest.raises(ValueError, match='one representation'):
+        await route.endpoint(request, body, management)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('supports_continuations', [True, False])
 async def test_forward_only_encodes_continuations_before_dispatch(supports_continuations):
     management = _SchedulingManagement()

@@ -14,6 +14,7 @@ if TYPE_CHECKING:
 
 import twinkle.protocol.types as types
 from twinkle.hub import HubOperation
+from twinkle.processor.trajectory import response_positions
 from twinkle.protocol.serialize import deserialize_object
 from twinkle_server.checkpoint import create_checkpoint_manager
 from twinkle_server.exceptions import RequestRejectedError
@@ -73,19 +74,31 @@ def _restore_teacher_topk(kwargs, inputs):
 
     token_rows, score_rows = [], []
     k = None
+    row_mode = None
     for feature, token_row, score_row in zip(inputs, indices, logprobs, strict=True):
         tokens = torch.as_tensor(token_row, device='cpu')
         scores = torch.as_tensor(score_row, dtype=torch.float32, device='cpu')
         input_ids = feature.get('input_ids')
+        positions = response_positions(feature)
+        if tokens.shape[0] == len(input_ids):
+            mode = 'dense'
+        elif tokens.shape[0] == len(positions):
+            mode = 'response'
+        else:
+            mode = None
         if (getattr(input_ids, 'ndim', None) != 1 or tokens.ndim != 2 or tokens.shape != scores.shape
-                or tokens.shape[0] != len(input_ids) or tokens.shape[1] < 2
-                or (k is not None and tokens.shape[1] != k)):
-            raise ValueError('Top-K teacher rows must match the encoded input length and share K >= 2.')
+                or mode is None or tokens.shape[1] < 2 or (k is not None and tokens.shape[1] != k)
+                or (row_mode is not None and mode != row_mode)):
+            raise ValueError('Top-K teacher rows must match the encoded input length or response frame '
+                             'and share K >= 2 in one representation.')
         if tokens.dtype != torch.int64 or tokens.min() < 0 or not scores.isfinite().all():
             raise ValueError('Top-K teacher rows require nonnegative integer token IDs and finite logprobs.')
         k = tokens.shape[1]
+        row_mode = mode
         token_rows.append(tokens)
         score_rows.append(scores)
+    if row_mode == 'response':
+        return dict(teacher_topk_indices=token_rows, teacher_topk_logprobs=score_rows)
     return dict(teacher_topk_indices=torch.nn.utils.rnn.pad_sequence(token_rows, batch_first=True),
                 teacher_topk_logprobs=torch.nn.utils.rnn.pad_sequence(score_rows, batch_first=True))
 

@@ -2,11 +2,21 @@
 import importlib
 import sys
 from importlib.machinery import ModuleSpec
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 
 import twinkle.utils.platforms.base as platforms_base
+from twinkle import DeviceGroup
+from twinkle.infra._ray.resource_manager import ResourceManager
 from twinkle.utils.platforms import metax
 from twinkle.utils.platforms.base import Platform
+
+
+def _stub_publish_addresses(self):
+    for placements in self.device_groups.values():
+        for placement in placements:
+            placement['node_ip'] = '127.0.0.1'
+    for placement in self.rank_placements.values():
+        placement['node_ip'] = '127.0.0.1'
 
 
 def _only_mx_smi(name):
@@ -38,6 +48,10 @@ def test_metax_inherits_gpu_behavior():
     assert metax.Metax.visible_device_env() == 'CUDA_VISIBLE_DEVICES'
     assert metax.Metax.device_prefix() == 'cuda'
     assert metax.Metax.device_backend() == 'nccl'
+
+
+def test_metax_reports_gpu_ray_resource():
+    assert metax.Metax.ray_device_type() == 'GPU'
 
 
 def test_ensure_vllm_metax_patch_noop_without_package():
@@ -87,3 +101,80 @@ def test_ensure_vllm_metax_patch_applies_once(monkeypatch):
     metax.ensure_vllm_metax_patch()
     assert len(calls) == 1
     assert 'vllm_metax.patch' in sys.modules
+
+
+def test_metax_workers_get_disjoint_maca_visibility(monkeypatch):
+    """Two Metax workers must get disjoint, mirrored MACA/CUDA visible devices."""
+    from unittest.mock import Mock
+
+    import ray.util.scheduling_strategies
+
+    from twinkle.infra._ray.ray_helper import RayHelper
+
+    pg = object()
+    devices = ['0', '1', '2', '3']
+    table = {rank: {
+        'gpu_rank': device, 'placement_group': pg, 'node_ip': '127.0.0.1'
+    } for rank, device in enumerate(devices)}
+    monkeypatch.setattr(ray, 'get', lambda value, **kwargs: value)
+    monkeypatch.setattr(RayHelper, 'resource_manager', SimpleNamespace(rank_placements=table))
+    info = {'device_type': 'MXC'}
+    monkeypatch.setattr(RayHelper, 'group_info', lambda group: info)
+    monkeypatch.setattr(RayHelper, 'get_master_id_port', lambda placement_group: ('127.0.0.1', 12345))
+    monkeypatch.setattr(RayHelper, '_created_actors', [])
+    monkeypatch.setattr(Platform, 'get_platform', lambda platform: metax.Metax)
+    monkeypatch.setattr(ray.util.scheduling_strategies, 'PlacementGroupSchedulingStrategy',
+                        lambda **kwargs: SimpleNamespace(**kwargs))
+    remote = Mock()
+    remote.options.return_value = remote
+    monkeypatch.setattr(RayHelper, '_get_remote_component', lambda worker_cls: remote)
+
+    class Worker:
+        pass
+
+    placements = RayHelper.rank_placements([0, 1, 2, 3], width=2)
+    info['placements'] = placements
+    RayHelper.create_workers(Worker, 'sampler', 'all', instance_id='metax-visibility', placements=placements)
+
+    environments = [call.kwargs['runtime_env']['env_vars'] for call in remote.options.call_args_list]
+    pinned = [env['CUDA_VISIBLE_DEVICES'] for env in environments]
+    assert pinned == ['0,1', '2,3']
+    assert [env['MACA_VISIBLE_DEVICES'] for env in environments] == pinned
+    assert not set(pinned[0].split(',')) & set(pinned[1].split(','))
+
+
+def test_metax_trainer_and_sampler_allocate_against_gpu_resource(monkeypatch):
+    """Metax groups must request Ray's GPU resource key for trainer and sampler alike."""
+    import ray
+
+    class Remote:
+
+        def __init__(self, func):
+            self.func = func
+
+        def options(self, **kwargs):
+            return self
+
+        def remote(self):
+            return '0,1,2,3' if self.func.__name__ == 'get_visible_devices' else 0
+
+    monkeypatch.setattr(ray, 'remote', Remote)
+    monkeypatch.setattr(ray, 'get', lambda value: value)
+    monkeypatch.setattr(ray, 'get_runtime_context', lambda: SimpleNamespace(gcs_address='test-gcs'))
+    monkeypatch.setattr(ray, 'nodes', lambda: [
+        {'NodeID': 'test-node', 'Alive': True, 'Resources': {'GPU': 4, 'CPU': 64}},
+    ])
+    monkeypatch.setattr(ray.util, 'placement_group', lambda bundles: SimpleNamespace(ready=lambda: True))
+    monkeypatch.setattr(Platform, 'get_platform', lambda platform=None: metax.Metax)
+    monkeypatch.setattr(ResourceManager, '_publish_addresses', _stub_publish_addresses)
+
+    manager = ResourceManager(
+        nproc_per_node=None, ncpu_proc_per_node=2,
+        groups=[
+            DeviceGroup(name='trainer', ranks=2, device_type='MXC'),
+            DeviceGroup(name='sampler', ranks=2, device_type='MXC'),
+        ],
+    )
+
+    assert [placement['gpu_rank'] for placement in manager.get_group('trainer')] == [[0], [1]]
+    assert [placement['gpu_rank'] for placement in manager.get_group('sampler')] == [[2], [3]]

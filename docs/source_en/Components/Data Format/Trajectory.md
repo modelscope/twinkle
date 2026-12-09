@@ -34,9 +34,7 @@ class Trajectory(InputFeature, total=False):
     ref_logps: List[float]
     old_values: List[float]
     teacher_logps: List[float]
-    multi_teacher_logps: List[List[float]]
     teacher_ids: List[str]
-    teacher_weights: List[float]
     # Facts
     truncated: bool
     stop_reason: Any
@@ -50,6 +48,8 @@ class Trajectory(InputFeature, total=False):
 - **Response frame fields** (`RESPONSE_FRAME_FIELDS`): `response_token_ids`, `rollout_logps`, `rollout_topk_ids`, `rollout_topk_logps`, `ref_logps`, `old_logps`, `teacher_logps`, `advantages`, `returns`, `old_values`, `sampling_masks`. Their lengths all equal the response width `len(response_token_ids)`; `assert_response_frame(traj, field)` checks this. GRPO's scalar advantage is broadcast to per-token by the producer. `response_positions` is likewise aligned to the response frame (it is not in the checked set); it indexes the shifted-left `labels`, so `labels[positions]` gives the response tokens.
 
 Row-level facts (`rewards`, `episode_id`, `group_key`, `policy_version`, `role`, `truncated`, `stop_reason`, `turns`) are not token frames. `rewards` holds only the named entries written by the rollout itself (such as `env`, `check`); scorer columns (`orm` / `baseline`) and PRM segment information are put by `StreamingDriver` in the delivered `facts` and are not written back to the trajectory.
+
+Teacher routing and privileged-view columns (`teacher_prompt`, `teacher_images`, `teacher_ids`) are row-level metadata. `teacher_logps` is a response-frame field: one value per trainable response token, aligned with `response_token_ids`.
 
 ## user_data
 

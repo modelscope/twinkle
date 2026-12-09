@@ -20,6 +20,7 @@ import numpy as np
 import twinkle.protocol.types as types
 from twinkle.data_format import PoolingParams, SamplingParams, last_assistant_text
 from twinkle.protocol.headers import H_SAMPLE_IDEMPOTENCY_KEY, H_SAMPLE_IDEMPOTENCY_SUPPORTED
+from twinkle.protocol.routed_experts import encode_routed_experts
 from twinkle.data_format.sampling import sampled_token_logprobs
 from twinkle.protocol.json_utils import json_safe, wire_trajectory
 from twinkle.protocol.serialize import deserialize_object
@@ -29,9 +30,7 @@ from twinkle_server.exceptions import EndpointUnavailableError, RequestRejectedE
 from twinkle_server.lifecycle.envelope import envelope_from_record
 from twinkle_server.lifecycle.submit import backend_kwargs, resolve_twinkle_adapter_name, to_backend_inputs
 from twinkle_server.sampler.submission import existing_sample, sample_submission
-from twinkle_server.sampler.weights import (
-    is_full_checkpoint, resolve_sampler_weights, sample_with_checkpoint, sample_with_weights,
-)
+from twinkle_server.sampler.weights import is_full_checkpoint, sample_with_checkpoint, sample_with_weights
 from twinkle_server.task_errors import task_error_payload
 from twinkle_server.telemetry.correlation import MODEL_ID
 from twinkle_server.telemetry.tracing import traced_operation
@@ -97,6 +96,7 @@ def _build_rollout_rows_and_tags(
     group_ids: list[str] | None,
     policy_version: int | None,
     adapter_uri: str | None,
+    return_routed_experts: bool = False,
 ) -> tuple[list[dict], list[dict]]:
     """Flatten sampler output to one TQ row per generated sequence."""
     resolved_group_ids = group_ids or [uuid.uuid4().hex for _ in sample_models]
@@ -114,7 +114,7 @@ def _build_rollout_rows_and_tags(
                 'tokens': sequence.tokens,
                 'decoded': sequence.decoded,
                 'stop_reason': sequence.stop_reason,
-                'routed_experts': json_safe(sequence.routed_experts),
+                'routed_experts': encode_routed_experts(sequence.routed_experts) if return_routed_experts else None,
                 'sampling_masks': json_safe(sequence.sampling_masks),
                 'prompt_logprobs': response.prompt_logprobs,
                 'topk_prompt_logprobs': response.topk_prompt_logprobs,
@@ -132,7 +132,7 @@ def _build_rollout_rows_and_tags(
 
 
 def _to_sample_response_models(
-    responses, *, prompt_token_ids_echoed: bool = False
+    responses, *, prompt_token_ids_echoed: bool = False, return_routed_experts: bool = False
 ) -> List[types.SampleResponseModel]:
     """Convert internal sampler responses to the HTTP response schema."""
     sample_models = []
@@ -153,7 +153,7 @@ def _to_sample_response_models(
                     if sequence.new_input_feature is not None
                     else None
                 ),
-                routed_experts=json_safe(sequence.routed_experts),
+                routed_experts=(encode_routed_experts(sequence.routed_experts) if return_routed_experts else None),
                 sampling_masks=({'token_ids': json_safe(sequence.sampling_masks.token_ids),
                                  'offsets': json_safe(sequence.sampling_masks.offsets)}
                                 if sequence.sampling_masks is not None else None),
@@ -340,9 +340,11 @@ def _register_twinkle_sampler_routes(app: FastAPI, self_fn: Callable[[], Sampler
             if body.adapter_uri:
                 responses = await sample_with_checkpoint(self, request, token, body.adapter_uri, generate)
             else:
-                responses = await sample_with_weights(self, deployed_uri, generate, full_checkpoint=False)
+                responses = await sample_with_weights(self, deployed_uri, generate)
             samples = _to_sample_response_models(
-                responses, prompt_token_ids_echoed=getattr(self, 'sampler_type', None) in ('sglang', 'sglang_async'))
+                responses,
+                prompt_token_ids_echoed=getattr(self, 'sampler_type', None) in ('sglang', 'sglang_async'),
+                return_routed_experts=body.return_routed_experts)
             return types.SampleResponseModelList(samples=samples).model_dump()
 
         return await self.submit_concurrent_and_peek(
@@ -416,6 +418,7 @@ def _register_twinkle_sampler_routes(app: FastAPI, self_fn: Callable[[], Sampler
                 group_ids=body.group_ids,
                 policy_version=body.policy_version,
                 adapter_uri=body.adapter_uri,
+                return_routed_experts=body.return_routed_experts,
             )
             ref = await self.data_plane.put(wire_trajectory(rows), kind='rollout', tags=tags)
             return ref.model_dump()
@@ -602,7 +605,7 @@ def _register_twinkle_sampler_routes(app: FastAPI, self_fn: Callable[[], Sampler
                 if body.adapter_uri:
                     await sample_with_checkpoint(self, request, token, body.adapter_uri, _stream_generation)
                 else:
-                    await sample_with_weights(self, deployed_uri, _stream_generation, full_checkpoint=False)
+                    await sample_with_weights(self, deployed_uri, _stream_generation)
             except Exception as error:
                 try:
                     await q.put_async(error)

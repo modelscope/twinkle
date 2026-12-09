@@ -188,13 +188,18 @@ def _chunked_selective_log_softmax_function():
     return _CHUNKED_SELECTIVE_LOG_SOFTMAX
 
 
-def bits_fingerprint(tensor: 'torch.Tensor', block: int = 1 << 24) -> List[int]:
-    """Two order-independent exact integers that change if any element's bits change.
+def bits_fingerprint(tensor: 'torch.Tensor', block: int = 1 << 24, *, order_sensitive: bool = False) -> List[int]:
+    """Two exact integers that change if any element's bits change.
 
-    Raw float bits are reinterpreted as integers and summed (plus squared) modulo 2**64,
-    which is order-independent unlike float reductions; blocks bound memory. Non-float32
-    inputs are widened to float32 first (lossless for fp16/bf16; float64 may collapse
-    distinct values).
+    Raw float bits are reinterpreted as integers and summed (plus squared) modulo 2**64, which is
+    order-independent unlike float reductions; blocks bound memory. Non-float32 inputs are widened to
+    float32 first (lossless for fp16/bf16; float64 may collapse distinct values).
+
+    ``order_sensitive`` weights every element by its position, so a permutation -- a layout-only
+    change whose values are intact -- also changes the fingerprint. The default stays
+    order-independent because partition digests compare reordered views; a weight-sync self-check
+    must pass ``order_sensitive=True`` or it reports identity for exactly the corruption it exists to
+    catch.
     """
     import torch
 
@@ -206,10 +211,16 @@ def bits_fingerprint(tensor: 'torch.Tensor', block: int = 1 << 24) -> List[int]:
         source = source.to(torch.float32)
     total = 0
     squared = 0
+    flat = source.reshape(-1)
     for start in range(0, numel, block):
-        bits = source[start:start + block].reshape(-1).view(torch.int32).to(torch.int64)
-        total += int(bits.sum())
-        squared += int((bits * bits).sum())
+        bits = flat[start:start + block].view(torch.int32).to(torch.int64)
+        if order_sensitive:
+            weight = torch.arange(start + 1, start + 1 + bits.numel(), device=bits.device, dtype=torch.int64)
+            total += int((bits * weight).sum())
+            squared += int((bits * bits * weight * weight).sum())
+        else:
+            total += int(bits.sum())
+            squared += int((bits * bits).sum())
     mask = (1 << 64) - 1
     return [total & mask, squared & mask]
 

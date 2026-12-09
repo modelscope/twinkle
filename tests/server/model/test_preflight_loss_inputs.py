@@ -4,6 +4,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import pytest
+import torch
 
 from twinkle.loss.grpo import GRPOLoss
 from twinkle_server.model.backends import common
@@ -74,6 +75,37 @@ def test_preflight_accepts_a_response_only_row():
         adapter_name='adapter',
         old_logps=[[0.1, 0.2]],
     )
+
+
+@pytest.mark.parametrize('indices', [
+    torch.tensor([[[1, 2], [3, 4]], [[5, 6], [7, 0]]]),
+    [torch.tensor([[1, 2]]), torch.tensor([[3, 4], [5, 6]])],
+], ids=['dense', 'response-framed'])
+def test_preflight_accepts_dense_and_response_framed_topk(indices):
+    backend = _FakeBackend()
+    backend.device_mesh = None
+    backend.hf_config = SimpleNamespace(get_text_config=lambda: SimpleNamespace(vocab_size=8))
+    backend.optimizer_group['adapter'].processor = SimpleNamespace(padding_side='right')
+    TwinkleCompatModelBase.preflight_loss_inputs(
+        backend,
+        inputs=[_BAD_SAMPLE, _BAD_SAMPLE],
+        adapter_name='adapter',
+        teacher_topk_indices=indices,
+    )
+
+
+def test_preflight_rejects_response_framed_topk_outside_student_vocab():
+    backend = _FakeBackend()
+    backend.device_mesh = None
+    backend.hf_config = SimpleNamespace(get_text_config=lambda: SimpleNamespace(vocab_size=8))
+    backend.optimizer_group['adapter'].processor = SimpleNamespace(padding_side='right')
+    with pytest.raises(ValueError, match='exceed the student vocabulary'):
+        TwinkleCompatModelBase.preflight_loss_inputs(
+            backend,
+            inputs=[_BAD_SAMPLE],
+            adapter_name='adapter',
+            teacher_topk_indices=[torch.tensor([[1, 8]])],
+        )
 
 
 def test_preflight_tinker_route_sets_up_the_loss_before_validating(monkeypatch):

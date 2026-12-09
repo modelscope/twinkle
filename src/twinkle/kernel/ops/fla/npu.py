@@ -45,7 +45,10 @@ def is_npu_tensor(tensor) -> bool:
 
 def load_npu_fla_ops():
     try:
-        from fla.modules.convolution import causal_conv1d
+        try:
+            from fla.modules.causal_conv1d import causal_conv1d
+        except ImportError:
+            from fla.modules.convolution import causal_conv1d
         from fla.ops.gated_delta_rule import chunk_gated_delta_rule
     except (ImportError, RuntimeError, OSError) as exc:
         logger.warning("[NPU] [FLA] fla native operators unavailable: %s", exc)

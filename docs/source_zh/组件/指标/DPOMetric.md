@@ -17,7 +17,7 @@ model.forward_backward(inputs=dpo_batch, ref_outputs=ref_outputs.result)   # 或
 |---|---|
 | `beta` | DPO 的 β，隐式奖励 = β × (策略 logp − 参考 logp)，默认 0.1 |
 | `ignore_index` | 不计分的 label，默认 -100 |
-| `device_mesh` / `process_group` | 跨 DP 组聚合用，见[构建指标](Building-Metrics.md) |
+| `device_mesh` / `process_group` | 跨 DP 组聚合用，见 [构建指标](Building-Metrics.md) |
 
 ## accumulate 读的关键字
 

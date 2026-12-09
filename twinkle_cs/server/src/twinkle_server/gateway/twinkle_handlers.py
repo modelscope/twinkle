@@ -207,7 +207,7 @@ def _register_gateway_twinkle_routes(app: FastAPI, self_fn: Callable[[], Gateway
         training_run_manager = TrainingRunManager(token)
         checkpoint_manager = create_checkpoint_manager(token)
 
-        run = training_run_manager.get(run_id)
+        run = training_run_manager.get_with_permission(run_id)
         if not run:
             raise ResourceNotFoundError(f'Training run {run_id} not found or access denied')
 

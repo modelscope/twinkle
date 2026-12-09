@@ -82,3 +82,70 @@ class TestCheckedMediaPath:
         second.mkdir()
         monkeypatch.setenv(MEDIA_ALLOWED_DIRS_ENV, f'{first}{__import__("os").pathsep}{second}')
         assert checked_media_path(str(second / 'img.png')) == str(second / 'img.png')
+
+    @pytest.mark.parametrize('separator', [',', ':', ',:'])
+    def test_comma_and_colon_separators_both_honour_every_root(self, monkeypatch, tmp_path, separator):
+        # The variable is shared with legacy swift's SafeMediaPath, which read it comma-separated.
+        first = tmp_path / 'first'
+        second = tmp_path / 'second'
+        first.mkdir()
+        second.mkdir()
+        monkeypatch.setenv(MEDIA_ALLOWED_DIRS_ENV, f'{first}{separator}{second}')
+        assert checked_media_path(str(first / 'a.png')) == str(first / 'a.png')
+        assert checked_media_path(str(second / 'b.png')) == str(second / 'b.png')
+        with pytest.raises(ValueError, match='outside'):
+            checked_media_path(str(tmp_path / 'secret.png'))
+
+
+class TestSafeHttpGet:
+
+    @pytest.mark.parametrize('url', [
+        'http://8.8.8.8\\@169.254.169.254/latest/meta-data/',
+        'http://8.8.8.8/\x00',
+        'http://8.8.8.8/\r\nX-Injected: 1',
+    ])
+    def test_ambiguous_url_characters_are_refused_before_any_request(self, url):
+        # urllib.parse and requests disagree about the authority when a backslash precedes '@';
+        # control characters likewise make the connected target ambiguous. Refusal precedes connect.
+        from twinkle.utils.safe_media import safe_http_get
+        with pytest.raises(ValueError, match='ambiguous URL characters'):
+            safe_http_get(url)
+
+    @pytest.fixture
+    def local_server(self, monkeypatch):
+        import http.server
+        import threading
+
+        body = b'media-bytes-0123456789' * 4096
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        httpd = http.server.HTTPServer(('127.0.0.1', 0), Handler)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        # The address guard has its own tests above; isolate the download-cap mechanism here.
+        monkeypatch.setattr('twinkle.utils.safe_media._assert_public_host', lambda host: None)
+        yield httpd, body
+        httpd.shutdown()
+
+    def test_download_cap_refuses_oversize_body(self, local_server, monkeypatch):
+        from twinkle.utils.safe_media import MAX_DOWNLOAD_SIZE_MB_ENV, safe_http_get
+        httpd, body = local_server
+        monkeypatch.setenv(MAX_DOWNLOAD_SIZE_MB_ENV, '0.01')
+        with pytest.raises(ValueError, match='exceeds'):
+            safe_http_get(f'http://127.0.0.1:{httpd.server_port}/media')
+
+    def test_download_cap_zero_disables_the_cap(self, local_server, monkeypatch):
+        from twinkle.utils.safe_media import MAX_DOWNLOAD_SIZE_MB_ENV, safe_http_get
+        httpd, body = local_server
+        monkeypatch.setenv(MAX_DOWNLOAD_SIZE_MB_ENV, '0')
+        response = safe_http_get(f'http://127.0.0.1:{httpd.server_port}/media')
+        assert response.content == body

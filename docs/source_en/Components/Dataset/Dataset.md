@@ -60,7 +60,7 @@ If you use a local path or local file, follow these notes:
 
 1. If you use a local dataset file, pass a single file path (an absolute path is best, to avoid relative path errors); passing a list is not supported.
 2. If you use a local directory, make sure the files in the directory have the same data structure and file extension.
-3. We use the `datasets` library to load data; for the supported extensions see [here](https://huggingface.co/docs/hub/datasets-libraries).
+3. We use the `datasets` library to load data; for the supported extensions see [the Hugging Face datasets libraries reference](https://huggingface.co/docs/hub/datasets-libraries).
 
 2. Setting the template
 

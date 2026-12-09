@@ -23,8 +23,16 @@ def response_positions(feature: Dict[str, Any]) -> List[int]:
     if labels is None:
         return []
     if isinstance(labels, torch.Tensor):
-        return torch.nonzero(labels.reshape(-1) != -100, as_tuple=True)[0].tolist()
-    return np.flatnonzero(np.asarray(labels) != -100).tolist()
+        mask = labels != -100
+        completion_mask = feature.get('completion_mask')
+        if completion_mask is not None:
+            mask = mask & (completion_mask != 0)
+        return torch.nonzero(mask.reshape(-1), as_tuple=True)[0].tolist()
+    mask = np.asarray(labels) != -100
+    completion_mask = feature.get('completion_mask')
+    if completion_mask is not None:
+        mask = mask & (np.asarray(completion_mask) != 0)
+    return np.flatnonzero(mask).tolist()
 
 
 def batch_summary(trajs: Sequence[Trajectory]) -> Dict[str, Any]:
@@ -278,7 +286,7 @@ _MULTIMODAL_KEYS = ('images', 'videos', 'audios', 'tools', 'objects', 'chat_temp
 # What a privileged row inherits from its student trajectory: identity and the original response
 # ids (the encode-and-check tail guarantees the re-encoded tokens are exactly those ids).
 _PRIVILEGED_KEYS = ('episode_id', 'group_key', 'policy_version', 'role',
-                    'response_token_ids', 'tokenizer_fingerprint')
+                    'response_token_ids', 'tokenizer_fingerprint', 'teacher_prompt', 'teacher_images')
 
 
 def encode_privileged_view(
@@ -327,7 +335,8 @@ def encode_privileged_feature(template: Any, prompt_messages: List[dict], teache
         messages = messages[:-1]
     for message in messages:
         if message.get('role') == 'user':
-            message['content'] = teacher_prompt
+            if teacher_prompt is not None:
+                message['content'] = teacher_prompt
             break
     else:
         raise ValueError('teacher_prompt requires a user turn in the prompt to carry the privileged context.')
@@ -381,19 +390,20 @@ class PrivilegedView:
         features = []
         for traj in trajs:
             teacher_prompt = ground_truth(traj, 'teacher_prompt') or traj.get('teacher_prompt')
-            if not teacher_prompt:
+            teacher_images = ground_truth(traj, 'teacher_images')
+            if teacher_images is None:
+                teacher_images = traj.get('teacher_images')
+            if not teacher_prompt and teacher_images is None:
                 if require_teacher_prompt:
                     raise ValueError('OPSD requires a per-sample `teacher_prompt` carrying the privileged '
                                      'context; a row in this batch has none.')
                 features.append(traj)
                 continue
-            # An on-policy rollout row declares its sampled ids; an off-policy encoded dataset row
-            # carries them only in its labels, at the trainable positions.
-            # TODO: this reads the response as ``labels != -100`` alone, while the MOPD teacher
-            # projection (``model/base.py::project_response_frame``) intersects the same mask with
-            # ``completion_mask``. The two agree on every current distill path (labels are set on
-            # response positions only); they would diverge on a row whose labels also cover prompt
-            # tokens. Unify on one definition before such a row exists.
+            extra = dict(traj)
+            if teacher_images is not None:
+                extra['images'] = teacher_images
+            # On-policy rows declare their sampled ids; off-policy rows carry them in labels at
+            # the same response positions used by model output projection.
             response_ids = traj.get('response_token_ids')
             if response_ids is None:
                 labels = traj.get('labels')
@@ -406,18 +416,19 @@ class PrivilegedView:
             assistant = [i for i, message in enumerate(messages) if message.get('role') == 'assistant']
             if len(assistant) == 1:
                 feature = encode_privileged_feature(
-                    self.template, messages[:assistant[0]], teacher_prompt, response_ids, traj)
+                    self.template, messages[:assistant[0]], teacher_prompt, response_ids, extra)
             else:
                 pinned = [dict(message) for message in messages]
                 for message in pinned:
                     if message.get('role') == 'user':
-                        message['content'] = teacher_prompt
+                        if teacher_prompt is not None:
+                            message['content'] = teacher_prompt
                         break
                 else:
                     raise ValueError('teacher_prompt requires a user turn in the prompt to carry the '
                                      'privileged context.')
                 feature = encode_privileged_view(
-                    self.template, _messages_with_token_ids(pinned, response_ids, traj), response_ids, traj)
+                    self.template, _messages_with_token_ids(pinned, response_ids, traj), response_ids, extra)
             for key in _PRIVILEGED_KEYS:
                 if key in traj:
                     feature[key] = traj[key]

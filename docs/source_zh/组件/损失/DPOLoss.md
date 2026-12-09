@@ -58,4 +58,4 @@ forward 关键字：`label`（每条样本的布尔标签）、`ref_outputs` / `
 
 SFT 与偏好对齐合一：chosen 上的 NLL 加 `lambda_orpo`（默认 0.1）加权的对数赔率比项。不需要参考模型。
 
-> 配套的统计指标是 `DPOMetric`，见[DPOMetric](../指标/DPOMetric.md)；它读同样的 `ref_outputs` / `ref_logps`。
+> 配套的统计指标是 `DPOMetric`，见 [DPOMetric](../指标/DPOMetric.md)；它读同样的 `ref_outputs` / `ref_logps`。

@@ -18,7 +18,7 @@ _metric = metric.calculate()
 | `step` | microbatch 级的步数，迭代数 = `step // gradient_accumulation_steps` |
 | `gradient_accumulation_steps` | 梯度累积步数，默认 1 |
 
-这些都由训练循环透传（见[构建指标](Building-Metrics.md)），recipe 不需要自己传。
+这些都由训练循环透传（见 [构建指标](Building-Metrics.md)），recipe 不需要自己传。
 
 ## 输出
 

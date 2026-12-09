@@ -49,11 +49,9 @@ class Trajectory(InputFeature, total=False):
     old_logps: List[float]
     ref_logps: List[float]
     old_values: List[float]
-    # Teacher signals: single-teacher logps response-framed; multi-teacher is K x T_i per trajectory.
+    # Teacher signals: single-teacher logps response-framed.
     teacher_logps: List[float]
-    multi_teacher_logps: List[List[float]]
     teacher_ids: List[str]
-    teacher_weights: List[float]
     # Episode facts.
     truncated: bool
     stop_reason: Any

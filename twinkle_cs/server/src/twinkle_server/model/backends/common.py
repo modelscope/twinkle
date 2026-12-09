@@ -253,7 +253,11 @@ class TwinkleCompatModelBase(CheckpointIOMixin):
                 raise ValueError('Top-K GKD requires unsharded vocabulary and sequence logits (TP=CP=1).')
             if optimizer_config.processor.padding_side != 'right':
                 raise ValueError('Top-K GKD requires right padding.')
-            if indices.max().item() >= self.hf_config.get_text_config().vocab_size:
+            index_rows = indices if isinstance(indices, (list, tuple)) else (indices,)
+            if not index_rows or any(row.numel() == 0 for row in index_rows):
+                raise ValueError('Top-K teacher token IDs must be non-empty.')
+            vocab_size = self.hf_config.get_text_config().vocab_size
+            if any(row.max().item() >= vocab_size for row in index_rows):
                 raise ValueError('Top-K teacher token IDs exceed the student vocabulary.')
         loss = getattr(optimizer_config, 'loss_instance', None)
         if loss is not None:

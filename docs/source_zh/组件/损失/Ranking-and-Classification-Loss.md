@@ -1,6 +1,6 @@
 # 排序与分类损失
 
-打分头（reranker、序列分类、奖励模型、PPO critic）的损失。模型侧由 `task_type` 决定 forward 产出什么（见[任务处理器](../任务处理器/InputProcessor.md)），损失读对应的输出键。
+打分头（reranker、序列分类、奖励模型、PPO critic）的损失。模型侧由 `task_type` 决定 forward 产出什么（见 [任务处理器](../任务处理器/InputProcessor.md)），损失读对应的输出键。
 
 ## PointwiseRerankerLoss
 

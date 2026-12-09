@@ -13,6 +13,7 @@ import torch.nn.functional as F
 from twinkle import DeviceMesh, Platform, remote_class, remote_function, torch_util
 from twinkle.data_format import InputFeature, Trajectory
 from twinkle.perf import timed
+from twinkle.protocol.routed_experts import decode_routed_experts
 from twinkle.utils.transformers_utils import is_flash_attention_implementation
 
 from .tasks import get_task_spec
@@ -202,6 +203,9 @@ class InputProcessor:
             _input = {key: value for key, value in _input.items() if key not in metadata and not key.startswith('_')}
             for key in list(_input.keys()):
                 value = _input[key]
+                if key == 'routed_experts' and not isinstance(value, (np.ndarray, torch.Tensor, list)):
+                    # A sampler on the wire hands the compact envelope; widen it here.
+                    value = decode_routed_experts(value)
                 # Ray/pyarrow/datasets.map can yield numpy or list scalars; normalize to tensors
                 # so tensor ops like labels != ignore_index or .to(device) work.
                 if isinstance(value, np.ndarray):
