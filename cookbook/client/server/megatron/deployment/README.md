@@ -34,7 +34,7 @@ bash "$build_script" observability 20261125-1
 
 [三机配置](../server_config_h20_3x8.yaml) 为每个通用 trainer 配置三个共享 LoRA 槽位。训练客户端在创建 adapter 时传 `task`，分类额外传 `num_labels`，调用 `forward_backward` 时使用对应任务。两个 0.6B 专用权重保留各自的加载方式，Embedding 使用 SentenceTransformer 池化，Reranker 对 yes/no 答案 token 做语言模型训练。
 
-GPU C 的动态池包含 Gemma 4 E2B、E4B 和 12B Unified 的 BF16 LoRA 训练路由。每个模型用 Transformers 单卡按需启动，单条样本上限为 4096 token，空闲 900 秒后释放资源。C 上的 4B sampler 常驻占一张卡，其余七张由所有动态 trainer 共享。
+GPU C 的动态池为 9B 和 Gemma 4 E2B、E4B、12B Unified 配置了训练和采样路由。9B 用 Megatron 双卡训练，三个 Gemma 用 Transformers 单卡训练。四个模型的训练配置为单条样本 8192 token、单次请求合计 32768 token，采样上下文为 8192 token。四个 sampler 均使用纯文本 BF16 vLLM 并启用 LoRA，每个按需使用一张卡，空闲 900 秒后释放。C 上的 4B sampler 常驻占一张卡，其余七张由动态 trainer 和 sampler 共享。
 
 该配置的训练句柄最长可用 10 小时。长训练按步数保存 checkpoint，在句柄到期前完成保存，之后创建新句柄从已保存的 checkpoint 续跑。
 
@@ -65,7 +65,7 @@ Qwen4 训练进程使用 Transformers 5.26、固定版本的 mcore-bridge 和 FL
 1. GPU 镜像构建一次。为三实例成组部署创建一个 GPU Runtime，三个实例使用同一个已验收镜像 digest。每台都有 Qwen4 的 Megatron 训练环境和官方 vLLM 包。运行命令填 `exec /usr/local/bin/twinkle-runtime spectrum-group`，平台端口填 `9000`，探针填 `/healthz`。只将此探针交给平台。把 Serve `8000`、Ray 和 OTLP 留在授权的内网。
 2. 创建一个成组部署，基数选 3，组数填 1。扩展配置开启 `{"cache_volume":{"enabled":true,"scope":"application"}}`。[GPU 私有配置模板](gpu-group.runtime.env.example) 中的变量可以填到部署环境变量，也可以放在应用卷的 `runtime-config/twinkle-gpu.env`。Redis URL 和 Grafana 必须指向同一个 Redis 和 key prefix，Grafana 使用独立的快照只读账户。验双机时同时把基数和 `TWINKLE_EXPECTED_RAY_NODES` 改为 2。
 3. 先核对平台给的 Rank、Ray 的 24 张卡和三个节点的任务落点，再通过 Head 的 `/readyz` 检查业务路由。默认 [4B 验收配置](../server_config_h20_smoke.yaml) 把 Megatron 放 A，在 B 预热一个 vLLM 实例，C 参与 Ray 组网。使用 [3×8 正式模型配置](../server_config_h20_3x8.yaml) 时显式设置 `TWINKLE_SERVER_CONFIG`，单独验收各模型。
-4. 运行客户端训练并对账。训练活跃时查 Grafana 的 **Current trainings**，打开对应 trace 的 `task_queue.execute`，通过 **Allocated GPU utilization** 或 **Allocated GPU memory** 查实际分配的卡。在同一次训练中保存训练和采样 checkpoint，让 B 从共享卷读取采样权重。上传 ModelScope 时只使用获准的私有仓库。
+4. 运行客户端训练并对账。训练活跃时查 Grafana 的 **Current trainings**，打开对应 trace 的 `task_queue.execute`，通过 **Allocated GPU utilization** 或 **Allocated GPU memory** 查实际分配的卡。在同一次训练中保存训练和采样 checkpoint，用对应模型的 sampler 从共享卷加载采样权重。验收 9B 和三个 Gemma 时，分别验证首次请求触发启动、基础模型生成、加载训练导出的 LoRA 后生成，以及空闲释放。上传 ModelScope 时只使用获准的私有仓库。
 
 ### Ray Serve 入口指标
 
