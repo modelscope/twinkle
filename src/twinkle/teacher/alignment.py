@@ -81,20 +81,24 @@ def sampler_scores(
     topk_ids: list[torch.Tensor] = []
     topk_logps: list[torch.Tensor] = []
     for response, teacher in zip(responses, teacher_features, strict=True):
-        positions = response_positions(teacher)
         prompt_logps = response.prompt_logprobs
         if prompt_logps is None or len(prompt_logps) != len(teacher.get("input_ids") or []):
             raise ValueError("teacher sampler returned an incomplete prompt_logprobs lane.")
+        # The encoded frame is shifted (``encoding.shift``: labels[p] is the token at input
+        # position p + 1), so a frame slot's teacher distribution is the engine entry that scores
+        # that token, at p + 1; entry p scores the already-consumed token at p.
+        slots = [position + 1 for position in response_positions(teacher)]
+        if any(slot >= len(prompt_logps) for slot in slots):
+            raise ValueError("teacher sampler returned no prompt logprob for the token the response frame predicts.")
         if topk == 0:
-            row = prompt_logps
-            if any(row[position] is None for position in positions):
+            if any(prompt_logps[slot] is None for slot in slots):
                 raise ValueError("teacher sampler returned a missing sampled-token logp.")
-            logps.append([float(row[position]) for position in positions])
+            logps.append([float(prompt_logps[slot]) for slot in slots])
             continue
         prompt_topk = response.topk_prompt_logprobs
         if prompt_topk is None or len(prompt_topk) != len(prompt_logps):
             raise ValueError("teacher sampler returned an incomplete top-k prompt_logprobs lane.")
-        ids, values = _topk_rows([prompt_topk[position] for position in positions], topk)
+        ids, values = _topk_rows([prompt_topk[slot] for slot in slots], topk)
         if vocab_size is not None and bool((ids < 0).any() or (ids >= vocab_size).any()):
             raise ValueError(f"teacher sampler returned token ids outside the student vocab [0, {vocab_size}).")
         topk_ids.append(ids)

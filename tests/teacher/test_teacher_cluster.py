@@ -4,21 +4,34 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from twinkle.processor.trajectory import PrivilegedView, encode_privileged_feature
+from twinkle.loss.gkd import GKDLoss
+from twinkle.processor.trajectory import PrivilegedView, encode_privileged_feature, response_positions
 from twinkle.teacher import ModelTeacherScorer, SamplerTeacherScorer, TeacherCluster, TeacherScores
 from twinkle.teacher.alignment import sampler_scores
 
 
 def _row(token=7):
+    """One encoded row in the SHIFTED frame ``Template.encode`` stores: labels[p] is the token
+    at input position p + 1, so the response at input [2, 3] is trained at slots [1, 2]."""
     response_ids = [token - 1, token]
     return {
-        'input_ids': [1, 2, 3, 4, 5],
-        'labels': [-100, -100, response_ids[0], response_ids[1], -100],
-        'completion_mask': [0, 0, 1, 1, 0],
+        'input_ids': [1, 2, response_ids[0], response_ids[1], 5],
+        'labels': [-100, response_ids[0], response_ids[1], -100, -100],
+        'completion_mask': [0, 1, 1, 0, 0],
         'response_token_ids': response_ids,
         'teacher_prompt': 'privileged',
         'teacher_images': ['image'],
     }
+
+
+def _engine_lane(logits, input_ids, width):
+    """vLLM/SGLang lane over the same causal logits: entry i scores input_ids[i] from logits[i-1]."""
+    logp = torch.log_softmax(logits, dim=-1)
+    prompt_logps = [None] + [float(logp[i - 1, input_ids[i]]) for i in range(1, len(input_ids))]
+    values, indices = logp.topk(width, dim=-1)
+    prompt_topk = [None] + [{int(t): float(v) for t, v in zip(indices[i - 1], values[i - 1], strict=True)}
+                            for i in range(1, len(input_ids))]
+    return prompt_logps, prompt_topk
 
 
 def test_teacher_scores_omits_none_channels_for_ray_stash():
@@ -26,6 +39,65 @@ def test_teacher_scores_omits_none_channels_for_ray_stash():
     assert 'logits' not in scores and 'logps' not in scores
     assert scores.get('field_frames') is None
     assert TeacherScores(logps=[[-0.2]]).get('field_frames') == {'logps': 'response'}
+
+
+@pytest.mark.parametrize('privileged', [False, True])
+def test_sampler_and_model_gkd_scores_match_causal_label_frame(privileged):
+    """Both backends read the distribution that predicts each frame slot's label.
+
+    The engine lane is derived from the SAME causal logits the model teacher returns, so the
+    assertion fails if the sampler indexes the slot itself (p) instead of the token it predicts
+    (p + 1) -- a payload hand-written at p cannot tell the two conventions apart.
+    """
+    torch.manual_seed(0)
+    student = _row()
+    teacher = student if not privileged else {
+        'input_ids': [8, 9, 10, 11, 6, 7],
+        # Same shift as the student row: in-order [-100, -100, -100, -100, 6, 7].
+        'labels': [-100, -100, -100, 6, 7, -100],
+        'completion_mask': [0, 0, 0, 1, 1, 0],
+        'response_token_ids': [6, 7],
+    }
+    positions = response_positions(teacher)
+    logits = torch.randn(len(teacher['input_ids']), 12)
+    prompt_logps, prompt_topk = _engine_lane(logits, teacher['input_ids'], 2)
+    response = SimpleNamespace(prompt_logprobs=prompt_logps, topk_prompt_logprobs=prompt_topk)
+    sampler = SamplerTeacherScorer(SimpleNamespace(sample=lambda **kwargs: [response]), vocab_size=12)
+    model = _ModelStub({'logits': [logits[positions]], 'field_frames': {'logits': 'response'}})
+    model_scorer = ModelTeacherScorer(model, micro_batch_size=1, vocab_size=12)
+    sampler_scores = sampler.score_gkd([teacher], [student], topk=2)
+    model_scores = model_scorer.score_gkd([teacher], [student], topk=2)
+    torch.testing.assert_close(sampler_scores.topk_indices[0], model_scores.topk_indices[0])
+    torch.testing.assert_close(sampler_scores.topk_logprobs[0], model_scores.topk_logprobs[0])
+    assert model.calls[-1]['output_frame'] == 'response'
+    # Reverse control: reading the engine lane at the slot itself (the pre-shift convention)
+    # yields the distribution for the already-consumed token, which differs from the teacher's.
+    stale = torch.log_softmax(logits, dim=-1).topk(2, dim=-1).indices[[p - 1 for p in positions]]
+    assert not torch.equal(stale, model_scores.topk_indices[0])
+    # The sampled-token lane reads the same predicted token: logp(input_ids[p + 1]), not p.
+    assert sampler.score_logps([teacher], [student], temperature=1.0).logps[0] == [
+        prompt_logps[p + 1] for p in positions]
+    student_logits = torch.randn(1, 2, 12, requires_grad=True)
+    labels = torch.tensor([[6, 7]])
+    loss = GKDLoss(beta=0.5)
+    sampler_loss = loss({'labels': labels}, {'logits': student_logits},
+                        **sampler_scores.gkd_kwargs(topk=2, apply_sft_loss=False))['loss']
+    model_loss = loss({'labels': labels}, {'logits': student_logits},
+                      **model_scores.gkd_kwargs(topk=2, apply_sft_loss=False))['loss']
+    torch.testing.assert_close(sampler_loss, model_loss)
+
+
+@pytest.mark.parametrize('mode, expected_keys', [
+    ('full', {'teacher_logits', 'topk', 'apply_sft_loss'}),
+    ('topk', {'teacher_topk_indices', 'teacher_topk_logprobs', 'topk', 'apply_sft_loss'}),
+])
+def test_teacher_scores_gkd_kwargs_preserve_distribution_and_sft_gate(mode, expected_keys):
+    scores = TeacherScores(logits=[[1.0]]) if mode == 'full' else TeacherScores(
+        topk_indices=[[1]], topk_logprobs=[[-0.2]])
+    kwargs = scores.gkd_kwargs(topk=None if mode == 'full' else 1, apply_sft_loss=True)
+    assert set(kwargs) == expected_keys
+    assert kwargs['apply_sft_loss'] is True
+    assert kwargs['topk'] == (None if mode == 'full' else 1)
 
 
 def test_sampler_alignment_ignores_sglang_none_outside_response():
@@ -47,7 +119,7 @@ def test_sampler_alignment_refuses_missing_response_logp_and_changed_response_id
     response = SimpleNamespace(prompt_logprobs=[None, -0.1, None, -0.3, -0.4], topk_prompt_logprobs=None)
     with pytest.raises(ValueError, match='missing sampled-token logp'):
         sampler_scores([response], [teacher], [teacher], topk=0)
-    changed = dict(teacher, labels=[-100, -100, 6, 8, -100], response_token_ids=[6, 8])
+    changed = dict(teacher, labels=[-100, 6, 8, -100, -100], response_token_ids=[6, 8])
     with pytest.raises(ValueError, match='response token ids differ'):
         sampler_scores([response], [teacher], [changed], topk=0)
 
@@ -63,9 +135,10 @@ class _RecordingSampler:
         positions = [i for i, value in enumerate(row['labels']) if value != -100]
         prompt = [None] * len(row['input_ids'])
         topk = [None] * len(row['input_ids'])
+        # The shifted frame reads the entry that scores the label token: position + 1.
         for position in positions:
-            prompt[position] = -0.25
-            topk[position] = {row['labels'][position]: -0.25, 99: -2.0}
+            prompt[position + 1] = -0.25
+            topk[position + 1] = {row['labels'][position]: -0.25, 99: -2.0}
         return [SimpleNamespace(prompt_logprobs=prompt, topk_prompt_logprobs=topk)]
 
 
