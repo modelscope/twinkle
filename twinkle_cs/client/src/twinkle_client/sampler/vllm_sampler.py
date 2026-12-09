@@ -87,6 +87,7 @@ class vLLMSampler:
         session_id: Optional[str] = None,
         num_samples: int = 1,
         token_only: bool = False,
+        return_routed_experts: bool = False,
         *,
         idempotency_key: str | None = None,
         on_outcome_unknown=None,
@@ -126,6 +127,7 @@ class vLLMSampler:
             adapter_name=adapter_name,
             adapter_uri=adapter_uri,
             token_only=token_only,
+            return_routed_experts=return_routed_experts,
             client_sample_id=uuid.uuid4() if on_outcome_unknown is not None else None)
         url = f'{self.server_url}/sample'
         if on_outcome_unknown is not None:
