@@ -50,6 +50,7 @@ git archive "$revision" -- .dockerignore Dockerfile pyproject.toml VERSION READM
     --label "org.opencontainers.image.revision=$revision" -t "$candidate" -
 
 sudo docker run --rm -i --platform linux/amd64 \
+    -e TWINKLE_WORKER_SETUP_HOOK=swift.dev.builder.server_plugin:register \
     --entrypoint python "$candidate" - <<'PYTHON'
 import json
 from importlib import metadata
@@ -76,7 +77,7 @@ for name in (*expected, 'mcore-bridge', 'ray', 'transformer-engine', 'twinkle-ki
         raise SystemExit(f'Expected {name}=={expected[name]}, got {version}')
 
 for name, commit in (
-    ('ms-swift', 'e1ac89d24f47cb8fd73a7245dd79df0959aec284'),
+    ('ms-swift', '126dcd3e644169ef28c70d71de2d3965f97df05e'),
     ('mcore-bridge', 'a5597f095ec0e4bb6ebb6ac2cbf61241fdfaee96'),
 ):
     origin = json.loads(metadata.distribution(name).read_text('direct_url.json') or '{}')
@@ -88,10 +89,13 @@ from twinkle_server.launcher import launch_server  # noqa: F401
 from twinkle_server.telemetry import provider
 from twinkle_client import init_tinker_client  # noqa: F401
 from sentence_transformers import SentenceTransformer  # noqa: F401
-from swift.dev import template_contract  # noqa: F401
+from twinkle.utils.loader import run_worker_setup_hook
 from swift.dev.model.multi_lora_sentence_transformer_model import MultiLoraSentenceTransformerModel  # noqa: F401
 from transformers import Gemma4ForConditionalGeneration, Gemma4UnifiedForConditionalGeneration  # noqa: F401
 from opentelemetry.instrumentation.logging.handler import LoggingHandler
+run_worker_setup_hook()
+from twinkle.processor import DevInputProcessor  # noqa: E402,F401
+from twinkle.template import SwiftTemplate  # noqa: E402,F401
 if not provider._OTEL_AVAILABLE or provider.LoggingHandler is not LoggingHandler:
     raise RuntimeError('Twinkle OTLP logging instrumentation failed to initialize.') from provider._OTEL_IMPORT_ERROR
 check = subprocess.run([sys.executable, '-m', 'pip', 'check'], check=False)

@@ -150,7 +150,6 @@ applications:
     route_prefix: /api/v1/sampler/Qwen/Qwen4-35B-A3B
     args:
       model_id: *qwen4_weights
-      template: {template_cls: Template, trust_remote_code: true}
       node_selector: {twinkle-node: b}
       sampler_type: vllm
       min_replicas: 1

@@ -140,10 +140,12 @@ class SamplerManagement(LazyCleanupMixin, TaskQueueMixin):
             engine_args = dict(engine_args or {})
             engine_args.setdefault('enable_return_routed_experts', True)
         self.max_model_len = None
+        self._startup_template_trust = None
         if sampler_type in ('vllm', 'vllm_async'):
             limit = (engine_args or {}).get('max_model_len')
             if isinstance(limit, int) and limit > 0:
                 self.max_model_len = limit
+            self._startup_template_trust = (engine_args or {}).get('trust_remote_code')
         # Deployed LoRA name->path mapping: /twinkle/sample* fall back to it when the request has
         # no adapter_uri (OpenAI-gateway shape: clients pass the adapter's public name as ``model``).
         self.deploy_adapters: dict[str, Any] = adapters or {}
@@ -214,8 +216,11 @@ class SamplerManagement(LazyCleanupMixin, TaskQueueMixin):
             await self.call_backend(self.sampler.set_template, template_cls, **template_kwargs)
             self._template_pinned = True
         if self.sampler_type != 'mock' and not self._template_pinned:
-            await self.call_backend(self.sampler.set_template, get_template_for_model(self.model_id),
-                                    model_id=self.model_id)
+            # The startup template loads the same snapshot as the configured vLLM engine.
+            default_kwargs: dict[str, Any] = {'model_id': self.model_id}
+            if self._startup_template_trust is not None:
+                default_kwargs['trust_remote_code'] = self._startup_template_trust
+            await self.call_backend(self.sampler.set_template, get_template_for_model(self.model_id), **default_kwargs)
 
     async def shutdown(self) -> None:
         self.sampling_guard.close()

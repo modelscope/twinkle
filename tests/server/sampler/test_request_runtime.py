@@ -248,6 +248,32 @@ async def test_managed_compute_http_cannot_bypass_pool_admission(monkeypatch):
         assert (await client.post('/twinkle/create', json={})).status_code == 200
 
 
+def test_shared_sampler_template_requests_do_not_reach_a_worker(monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from twinkle_server.config.application_spec import SamplerArgs
+    from twinkle_server.sampler.pool import router
+
+    monkeypatch.setattr(router, 'bind_deployment', lambda app, *args, **kwargs: app)
+    model_id = 'Qwen/Qwen4-35B-A3B'
+    args = SamplerArgs(model_id=f'/models/{model_id}', device_group={'ranks': 1}, device_mesh={'dp_size': 1},
+                       sampler_type='vllm', engine_args={'trust_remote_code': True})
+    client = TestClient(router.build_sampler_router('test', 'sampler', {}, model_id=model_id, args=args))
+    endpoint = '/twinkle/set_template'
+    headers = {'authorization': 'Bearer test', 'x-request-id': 'sampler-template-test'}
+
+    native = {'template_cls': 'Template', 'init_kwargs': {'model_id': model_id}}
+    swift = {'template_cls': 'SwiftTemplate',
+             'init_kwargs': {'template_spec': {'model': {'model_id_or_dir': model_id}}}}
+    assert client.post(endpoint, json=native, headers=headers).json() == {'status': 'ok'}
+    assert client.post(endpoint, json=swift, headers=headers).json() == {'status': 'ok'}
+    assert client.post(endpoint, json={**native, 'init_kwargs': {'model_id': 'another-model'}},
+                       headers=headers).status_code == 400
+    assert client.post(endpoint, json={**swift, 'init_kwargs': {'template_spec': {
+        'model': {'model_id_or_dir': 'another-model'}
+    }}}, headers=headers).status_code == 400
+
+
 @pytest.mark.asyncio
 async def test_scope_waits_for_jobs_registered_by_an_earlier_job():
     scope = ExecutionScope()

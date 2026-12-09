@@ -23,7 +23,7 @@ RUN --mount=type=cache,id=twinkle-cu130-py312-pip,target=/var/cache/twinkle-pip 
     "torch==2.14.0" "vllm==0.33.0" "megatron-core==0.20.0" \
     "datasets==4.8.4" "sentence-transformers==6.3.0" "flash-linear-attention==0.5.2" \
     "mcore-bridge @ https://codeload.github.com/modelscope/mcore-bridge/tar.gz/a5597f095ec0e4bb6ebb6ac2cbf61241fdfaee96" \
-    "ms-swift[megatron] @ https://codeload.github.com/modelscope/ms-swift/tar.gz/e1ac89d24f47cb8fd73a7245dd79df0959aec284" \
+    "ms-swift[megatron] @ https://codeload.github.com/modelscope/ms-swift/tar.gz/126dcd3e644169ef28c70d71de2d3965f97df05e" \
     -e . -e ./twinkle_cs/server -e ./twinkle_cs/client
 
 # Train and sample in the image's Python environment. Install Transformers last

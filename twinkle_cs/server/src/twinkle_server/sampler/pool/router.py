@@ -8,6 +8,8 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import ValidationError
 
 from twinkle_server.deployment import bind_deployment, build_deployment_app
+from twinkle.protocol.types.sampler import SamplerSetTemplateRequest, SamplerSetTemplateResponse
+from twinkle_server.config.application_spec import SamplerArgs
 from twinkle_server.exceptions import RequestRejectedError
 from twinkle_server.lifecycle.envelope import envelope_from_record
 from twinkle_server.lifecycle.proxy import ForwardedRequest
@@ -16,6 +18,7 @@ from twinkle_server.middleware.auth import get_token_from_request, install_api_k
 from twinkle_server.sampler.submission import existing_sample, sample_submission
 from twinkle_server.state import get_server_state
 from twinkle_server.telemetry.tracing import inject_context, record_http_status, traced_operation
+from twinkle_server.utils import get_template_for_model
 from .controller import sampler_controller_name
 
 
@@ -121,12 +124,47 @@ class SamplerRouter:
         return StreamingResponse(generate(), status_code=reply["status"], headers=headers)
 
 
-def build_sampler_router(namespace, pool_id, deploy_options, *, model_id, api_key=None):
+def _check_template_request(body: SamplerSetTemplateRequest, args: SamplerArgs, model_id: str) -> None:
+    if body.adapter_name:
+        raise RequestRejectedError("Shared sampler templates cannot be changed per adapter")
+
+    if body.template_cls == "SwiftTemplate" and args.sampler_type in ("vllm", "vllm_async"):
+        # Modern Swift HTTPSampler sends token IDs encoded by its local SwiftTemplate.
+        # Acknowledge its setup call without constructing a template from its spec.
+        spec = body.init_kwargs.get("template_spec")
+        model = spec.get("model") if isinstance(spec, dict) else None
+        if (set(body.init_kwargs) == {"template_spec"} and isinstance(model, dict)
+                and model.get("model_id_or_dir") in (model_id, args.model_id)):
+            return
+        raise RequestRejectedError("Swift sampling requires a template spec for the deployed model")
+
+    configured = dict(args.template or {"template_cls": get_template_for_model(args.model_id)})
+    template_cls = configured.pop("template_cls")
+    configured.setdefault("model_id", args.model_id)
+    if not args.template and args.sampler_type in ("vllm", "vllm_async"):
+        trust = (args.engine_args or {}).get("trust_remote_code")
+        if trust is not None:
+            configured["trust_remote_code"] = trust
+    requested = dict(body.init_kwargs)
+    if requested.get("model_id") == model_id:
+        requested["model_id"] = args.model_id
+    if body.template_cls == template_cls and all(
+            key in configured and value == configured[key] for key, value in requested.items()):
+        return
+    raise RequestRejectedError("Shared sampler uses its deployment template")
+
+
+def build_sampler_router(namespace, pool_id, deploy_options, *, model_id, args: SamplerArgs):
     def routes(app, get_self):
         @app.get("/healthz")
         async def health(self=Depends(get_self)):
             diagnostic = await self.controller.diagnostics.remote()
             return {"healthy": diagnostic["ready"], **diagnostic}
+
+        @app.post("/twinkle/set_template", response_model=SamplerSetTemplateResponse)
+        async def set_template(body: SamplerSetTemplateRequest):
+            _check_template_request(body, args, model_id)
+            return SamplerSetTemplateResponse()
 
         @app.post("/twinkle/{endpoint}")
         async def native(request: Request, endpoint: str, self=Depends(get_self)):
@@ -139,7 +177,7 @@ def build_sampler_router(namespace, pool_id, deploy_options, *, model_id, api_ke
     app = build_deployment_app("SamplerRouter", routes)
     # Public ingress on the gateway's proxy port: without this gate callers could bypass
     # the gateway api_key check; the gateway forwards the caller's Bearer key unchanged.
-    install_api_key_gate(app, api_key)
+    install_api_key_gate(app, args.api_key)
     return bind_deployment(
         app, SamplerRouter, deploy_options, deployment_name="SamplerRouter", bind_args=(namespace, pool_id, model_id)
     )
