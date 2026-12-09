@@ -74,7 +74,7 @@ class DevicePool:
 
         if type(num_devices) is not int or num_devices <= 0:
             raise ValueError("num_devices must be a positive integer")
-        resource = "CPU" if device_type == "cpu" else Platform.get_platform(device_type).__name__
+        resource = "CPU" if device_type == "cpu" else Platform.get_platform(device_type).ray_device_type()
         count = num_devices
         name = self.name(epoch, instance_id)
         creating = asyncio.create_task(asyncio.to_thread(self._create_group, resource, count, name, node_selector))
