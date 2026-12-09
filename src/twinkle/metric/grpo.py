@@ -314,7 +314,7 @@ class GRPOMetric(Metric):
         **kwargs,
     ):
         import torch
-        if outputs is None:
+        if outputs is None or ('logps' not in outputs and outputs.get('lm_head') is not None):
             return
         assert 'logps' in outputs
         logps_val = outputs.get('logps')
