@@ -148,48 +148,33 @@ def _dispatch_args(workers, dispatch, execute, device_mesh: Optional[DeviceMesh]
     if dispatch not in ('slice', 'slice_dp'):
         raise ValueError(f'Unsupported dispatch method: {dispatch}')
 
-    from ._ray.ray_helper import LazyCollect, RayHelper
-    if dispatch == 'slice_dp':
-        if device_mesh is None:
-            raise ValueError('slice_dp dispatch requires a device_mesh.')
-        stride = max(1, device_mesh.world_size // length)
-        if stride * length != device_mesh.world_size:
-            raise ValueError(f'{length} workers cannot tile mesh world_size={device_mesh.world_size}.')
+    from ._ray.ray_helper import LazyCollect, RayHelper, check_slice_plan, plan_slices, slice_dp_stride
+    slice_dp = dispatch == 'slice_dp'
+    if slice_dp:
+        slice_dp_stride(length, device_mesh)
 
     def slices(size):
-        if dispatch == 'slice_dp':
-            return [device_mesh.get_slice(size, device_mesh.get_data_rank_from_global_rank(index * stride))
-                    for index in range(length)]
-        count, remainder = divmod(size, length)
-        return [slice(index * count + min(index, remainder),
-                      (index + 1) * count + min(index + 1, remainder)) for index in range(length)]
+        return plan_slices(size, length, slice_dp, device_mesh)
 
     def checked(parts, what):
-        """Refuse a plan that hands some worker no element: a collective on the workers would hang."""
-        empty = [index for index, part in enumerate(parts)
-                 if isinstance(part, slice) and part.stop is not None and part.start is not None
-                 and part.stop - part.start <= 0]
-        if empty:
-            raise ValueError(f'{dispatch} dispatch over {length} workers leaves worker(s) {empty} with no '
-                             f'{what}: the batch has fewer elements than workers. Use fewer workers, or a '
-                             'dispatch that replicates the input.')
-        return parts
+        return check_slice_plan(parts, dispatch, length, what)
 
     def split(value):
         import torch
         if RayHelper._is_handle(value):
             value = (value if isinstance(value, LazyCollect)
                      else LazyCollect([value], 'none', _collect_func, device_mesh))
-            kind, structure = value._project('structure').result()
-            if kind == 'sequence' or (dispatch == 'slice_dp' and kind == 'tensor'):
-                return value.split(checked(slices(structure), 'element'))
-            if kind == 'mapping' and dispatch == 'slice_dp':
+            kind, structure, part_refs = value._slice(length, slice_dp, dispatch)
+            if part_refs is not None:
+                return [LazyCollect([ref], 'none', _collect_func, device_mesh, timeout=value._timeout)
+                        for ref in part_refs]
+            if kind == 'mapping' and slice_dp:
                 value = {key: value[key] for key in structure}
             else:
                 return [value] * length
-        if isinstance(value, list) or (dispatch == 'slice_dp' and isinstance(value, torch.Tensor) and value.dim() > 0):
+        if isinstance(value, list) or (slice_dp and isinstance(value, torch.Tensor) and value.dim() > 0):
             return [value[part] for part in checked(slices(len(value)), 'element')]
-        if dispatch == 'slice_dp' and isinstance(value, dict):
+        if slice_dp and isinstance(value, dict):
             columns = {key: split(item) for key, item in value.items()}
             return [{key: column[index] for key, column in columns.items()} for index in range(length)]
         return [value] * length
