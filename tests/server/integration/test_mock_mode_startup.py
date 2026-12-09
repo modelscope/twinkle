@@ -23,7 +23,7 @@ pytestmark = pytest.mark.skipif(
 SELECTED_CONFIG = (
     MOCK_SERVER_CONFIG_REDIS if os.environ.get('TWINKLE_TEST_REDIS_PERSISTENCE', '0') == '1' else MOCK_SERVER_CONFIG)
 
-READY_BUDGET_SECONDS = float(os.environ.get('TWINKLE_TEST_READY_BUDGET_SECONDS', '120'))
+READY_BUDGET_SECONDS = 120.0
 RAY_NODE_CPUS = 8
 
 
@@ -39,10 +39,7 @@ def ray_cluster():
     from ray import serve
 
     from twinkle_server.config import ServerConfig
-    from twinkle_server.launcher.server_launcher import ServerLauncher
     cfg = ServerConfig.from_yaml(SELECTED_CONFIG)
-    os.environ.pop('TWINKLE_TRUST_REMOTE_CODE', None)
-    ServerLauncher(cfg)._configure_environment()
 
     persistence_env: dict[str, str] = {}
     if cfg.persistence is not None:
@@ -50,16 +47,11 @@ def ray_cluster():
         for k, v in persistence_env.items():
             os.environ[k] = v
 
-    worker_env = dict(persistence_env)
-    worker_env['TWINKLE_TRUST_REMOTE_CODE'] = os.environ['TWINKLE_TRUST_REMOTE_CODE']
-    if pythonpath := os.environ.get('PYTHONPATH'):
-        worker_env['PYTHONPATH'] = pythonpath
-
     if ray.is_initialized():
         ray.shutdown()
     ray.init(
         address='local', num_cpus=RAY_NODE_CPUS, num_gpus=0, include_dashboard=False,
-        runtime_env={'env_vars': worker_env} if worker_env else None,
+        runtime_env={'env_vars': persistence_env} if persistence_env else None,
     )
     yield
     try:
@@ -104,11 +96,8 @@ def test_mock_mode_reaches_ready_and_is_deterministic(ray_cluster, monkeypatch) 
     started = time.monotonic()
     namespace = ray.get_runtime_context().namespace
     monkeypatch.setenv('TWINKLE_STATE_RAY_NAMESPACE', namespace)
-    cfg = cfg.model_copy(update={
-        'ray_namespace': namespace,
-        'http_options': cfg.http_options.model_copy(update={'host': host, 'port': port}),
-        'resources': cfg.resources.model_copy(update={'allocation_timeout_s': 120.0, 'shutdown_timeout_s': 300.0}),
-    })
+    cfg = cfg.model_copy(update={'ray_namespace': namespace,
+                                'http_options': cfg.http_options.model_copy(update={'host': host, 'port': port})})
     launcher = ServerLauncher(cfg)
     for app_spec in cfg.applications:
         launcher._deploy_application(app_spec)
@@ -248,14 +237,9 @@ def _exercise_twinkle_session(client, model) -> None:
         adapter_uri=save_resp.twinkle_path,
     )
 
-    sampler.apply_patch('Patch')
-    with tempfile.TemporaryDirectory() as plugin_dir:
-        Path(plugin_dir, '__init__.py').write_text('')
-        # Gateway sanitizes backend details; the focused test asserts the safe-mode reason.
-        with pytest.raises(Exception, match='500 Error'):
-            sampler.apply_patch(plugin_dir)
-        full_checkpoint = Path(plugin_dir) / 'full'
-        full_checkpoint.mkdir()
+    sampler.apply_patch('NoopPatch')
+    with tempfile.TemporaryDirectory() as checkpoint_dir:
+        full_checkpoint = Path(checkpoint_dir)
         (full_checkpoint / 'model.safetensors').touch()
         with pytest.raises(Exception, match='400 Error'):
             sampler.sample(

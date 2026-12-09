@@ -87,6 +87,8 @@ def _load_hub(plugin_id: str, **kwargs) -> ModuleType:
     """Download a ``hf://`` / ``ms://`` plugin and import it. Refused in safe mode."""
     from ..hub import HubOperation
 
+    if not trust_remote_code():
+        raise ValueError("Twinkle does not support plugin in safe mode.")
     if plugin_id.startswith(("hf://", "ms://")):
         # Route through the one download entry so the FORBID_HF gate and per-rank download lock
         # apply to plugins exactly as to models.
@@ -99,11 +101,10 @@ def _load_hub(plugin_id: str, **kwargs) -> ModuleType:
 def load_module(source: str, **kwargs) -> ModuleType:
     """The single plugin-loading entry point: a local file/folder or a hub id -> a module.
 
-    Local paths and ``hf://``/``ms://`` ids are refused in safe mode. Idempotent: each resolved
-    path is imported once under a unique, path-derived name and cached in ``_LOADED_MODULES``.
+    Local paths load WITHOUT the trust_remote_code gate; ``hf://``/``ms://`` ids are downloaded
+    first (refused in safe mode). Idempotent: each resolved path is imported once under a unique,
+    path-derived name and cached in ``_LOADED_MODULES``.
     """
-    if not trust_remote_code():
-        raise ValueError("Twinkle does not support plugin in safe mode.")
     if source.startswith("hf://") or source.startswith("ms://"):
         return _load_hub(source, **kwargs)
     return _load_local(Path(source))

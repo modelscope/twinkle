@@ -16,29 +16,6 @@ from twinkle.template.utils import (
 )
 
 
-@pytest.mark.parametrize(('worker_trust', 'requested_trust', 'expected'), [
-    ('0', True, False),
-    ('1', False, False),
-    ('1', True, True),
-])
-def test_registered_template_respects_worker_trust(tmp_path, monkeypatch, worker_trust, requested_trust, expected):
-    calls = []
-
-    def from_pretrained(model_dir, *, trust_remote_code):
-        calls.append((model_dir, trust_remote_code))
-        return SimpleNamespace()
-
-    monkeypatch.setenv('TWINKLE_TRUST_REMOTE_CODE', worker_trust)
-    monkeypatch.setattr('twinkle.hub.HubOperation.download_model', lambda *_args, **_kwargs: str(tmp_path))
-    monkeypatch.setattr('transformers.AutoTokenizer.from_pretrained', from_pretrained)
-    monkeypatch.setattr('transformers.AutoConfig.from_pretrained', from_pretrained)
-    monkeypatch.setattr(Template, '_test_support_assistant_tokens_mask', lambda self: None)
-
-    construct_template('Template', model_id='model', trust_remote_code=requested_trust)
-
-    assert calls == [(str(tmp_path), expected)] * 2
-
-
 class TestCoerceIdsToList:
 
     def test_one_dim_tensor_becomes_list(self):

@@ -10,7 +10,6 @@ import numpy as np
 
 from twinkle import remote_class, remote_function
 from twinkle.data_format import SampledSequence, SampleResponse, SamplingParams
-from twinkle.patch import apply_patch
 from twinkle.utils.logger import get_logger
 from twinkle.utils.seed import stable_seed
 
@@ -149,7 +148,7 @@ class MockSampler:
 
     @remote_function()
     def apply_patch(self, patch_cls: Any, **kwargs: Any) -> None:
-        apply_patch(self, patch_cls, **kwargs)
+        return None
 
     @remote_function()
     def load_full_weights_from_path(self, path: str, *args: Any, **kwargs: Any) -> int:

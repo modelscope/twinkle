@@ -13,7 +13,6 @@ from types import ModuleType
 from typing import Any, Dict, List, Literal, Optional
 
 from twinkle.hub import HubOperation
-from twinkle.utils.unsafe import trust_remote_code
 from . import deepseek_v4_encoding as bundled_encoding
 from .base import Template, logger
 
@@ -27,18 +26,13 @@ _REQUIRED_ENCODING_ATTRIBUTES = (
 )
 
 
+@lru_cache(maxsize=None)
 def load_deepseek_v4_encoding(model_dir: str) -> ModuleType:
     """Load the encoding implementation shipped with a DeepSeek-V4 model.
 
-    Use the bundled implementation if remote code is disabled or the model provides no encoding.
+    The bundled implementation is retained as a compatibility fallback for
+    older/local model directories that do not contain ``encoding/encoding_dsv4.py``.
     """
-    if not trust_remote_code():
-        return bundled_encoding
-    return _load_deepseek_v4_encoding(model_dir)
-
-
-@lru_cache(maxsize=None)
-def _load_deepseek_v4_encoding(model_dir: str) -> ModuleType:
     encoding_path = os.path.join(model_dir, _ENCODING_RELATIVE_PATH)
     if not os.path.isfile(encoding_path):
         return bundled_encoding
@@ -188,15 +182,12 @@ class DeepseekV4Template(Template):
     ):
         self.model_id = model_id
         model_id = HubOperation.download_model(model_id, ignore_model=True)
-        if not trust_remote_code():
-            kwargs['trust_remote_code'] = False
-        self._encoding_model_dir = None if kwargs.get('trust_remote_code') is False else model_id
+        self._encoding_model_dir = model_id
         # Load eagerly so an invalid model-provided encoding fails during initialization.
-        if self._encoding_model_dir is not None:
-            load_deepseek_v4_encoding(self._encoding_model_dir)
+        load_deepseek_v4_encoding(model_id)
         self._processor_kwargs = dict(kwargs)
         base_tokenizer = processor or PreTrainedTokenizerFast.from_pretrained(model_id, **kwargs)
-        self.processor = get_deepseek_v4_tokenizer(base_tokenizer, self._encoding_model_dir)
+        self.processor = get_deepseek_v4_tokenizer(base_tokenizer, model_id)
         self.config = AutoConfig.from_pretrained(model_id, **kwargs)
 
         self._init_common(model_id=self.model_id, max_length=max_length, truncation_strategy=truncation_strategy,

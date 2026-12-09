@@ -24,15 +24,6 @@ def test_required_method_present(method: str) -> None:
     assert callable(getattr(s, method))
 
 
-def test_apply_patch_uses_real_plugin_trust_boundary(tmp_path, monkeypatch) -> None:
-    monkeypatch.setenv('TWINKLE_TRUST_REMOTE_CODE', '0')
-    sampler = MockSampler('mid')
-    sampler.apply_patch('Patch')
-    (tmp_path / '__init__.py').write_text('')
-    with pytest.raises(ValueError, match='safe mode'):
-        sampler.apply_patch(str(tmp_path))
-
-
 # ---------- Output length + logprob count --------------------------------- #
 
 

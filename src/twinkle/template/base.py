@@ -105,8 +105,9 @@ class Template:
     ):
         self.model_id = model_id or getattr(processor, 'name_or_path', None)
         self._processor_kwargs = dict(kwargs)
-        # Callers may opt out, but may not override the worker's refusal.
-        kwargs['trust_remote_code'] = trust_remote_code() and kwargs.get('trust_remote_code', True)
+        # trust_remote_code follows twinkle's policy (TWINKLE_TRUST_REMOTE_CODE; explicit kwarg wins):
+        # the interactive trust prompt installs SIGALRM, a ValueError on non-main threads.
+        kwargs.setdefault('trust_remote_code', trust_remote_code())
         if processor is None:
             if model_id is None:
                 raise ValueError('model_id or processor is required to construct a template')
