@@ -51,6 +51,16 @@ def test_fingerprint_is_order_independent(monkeypatch):
     assert out['averaged_gradients[0][0]']['bits'] == out['averaged_gradients[0][1]']['bits']
 
 
+def test_order_sensitive_fingerprint_catches_permutations():
+    grad = torch.tensor([1.0, 2.0, 3.0, 4.0])
+    permuted = grad[torch.tensor([3, 1, 0, 2])]
+    assert bits_fingerprint(grad, order_sensitive=True) != bits_fingerprint(permuted, order_sensitive=True)
+    # The default stays order-independent: partition digests compare reordered views.
+    assert bits_fingerprint(grad) == bits_fingerprint(permuted)
+    changed = torch.tensor([1.0, 2.0, 3.5, 4.0])
+    assert bits_fingerprint(grad, order_sensitive=True) != bits_fingerprint(changed, order_sensitive=True)
+
+
 def test_sources_registers_every_averaged_name(monkeypatch):
     grad = torch.ones(4)
     strategy = make_strategy(monkeypatch, {0: [grad], 1: [grad.clone()]})
