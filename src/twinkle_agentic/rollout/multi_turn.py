@@ -321,6 +321,8 @@ class _Episode:
         #: Set by ``_discard``; ``_open`` may block in ``env.reset`` while the episode is
         #: discarded, so the returning call must know nobody owns its session any more.
         self.discarded = False
+        #: Sum of the scores the sandbox asked for (``scorers`` over the endpoint); None when it asked none.
+        self.sandbox_reward: Optional[float] = None
         self.touched = time.monotonic()
         self.busy = False
         # The tool loop: see ``MultiTurnRollout._tool_step``.
@@ -383,6 +385,12 @@ class MultiTurnRollout:
         followup_fn: ``(trajectory, n_followups) -> text | (text, SamplingParams) | None``.
         on_episode_end: ``(trajectory, env, episode_id) -> value``, run before the env session
             closes (a check that reads the workspace); a dict lands in ``RolloutStatus.extra``.
+        scorers: outcome scorers by name, the same workers a driver scores with
+            (``scorer([row]) -> [score]``), served to the sandbox over the rollout endpoint:
+            ``POST {base_url}/rewards/<name>`` with one row scores it and adds the score
+            to the episode's env reward. Every script run in the session (``Env.run_script``:
+            the terminal checks, ``on_episode_end``) sees ``TWINKLE_BASE_URL``, ``TWINKLE_API_KEY``
+            (the episode id) and ``TWINKLE_REWARDS`` (the names, space-separated) in its environment.
         stop_after_stuck_turns: stuck tool turns in a row that end the episode; 0 never.
         max_malformed_retries: replies with unparsable tool markup told so and retried.
         adapter_path / use_base_model: which weights every generation uses.
@@ -406,6 +414,7 @@ class MultiTurnRollout:
         response_callback: ResponseCallback | None = None,
         followup_fn: Callable[[Trajectory, int], Any] | None = None,
         on_episode_end: Callable[[Trajectory, Any, str], Any] | None = None,
+        scorers: Optional[dict[str, Callable[[list[Trajectory]], list]]] = None,
         stop_after_stuck_turns: int = 0,
         max_malformed_retries: int = 2,
         adapter_path: str | None = None,
@@ -442,6 +451,8 @@ class MultiTurnRollout:
                                  'apply to the tool loop only.')
             if harness.protocol not in ENDPOINTS:
                 raise ValueError(f'harness protocol {harness.protocol!r} is not one of {sorted(ENDPOINTS)}')
+        if scorers and env is None:
+            raise ValueError('scorers answer requests from the sandbox: pass env= (LocalEnv for this machine).')
         # Stuck turns in a row that end the episode; 0 runs to max_turns. A turn is stuck when
         # every call errored or every call was byte-identical to one already made.
         if stop_after_stuck_turns < 0:
@@ -470,6 +481,7 @@ class MultiTurnRollout:
         # a user message and the episode goes on (tools withdrawn); None ends it.
         self.followup_fn = followup_fn
         self.on_episode_end = on_episode_end
+        self.scorers = dict(scorers or {})
         self.stop_after_stuck_turns = stop_after_stuck_turns
         self.max_malformed_retries = max_malformed_retries
         # Left out entirely when unset, so a sampler without LoRA sees the call it always did.
@@ -625,8 +637,19 @@ class MultiTurnRollout:
         """Open the episode's env session and first turn. Returns True only on a no-slot sentinel."""
         if self.env is not None:
             _record_dispatch_probe('reset_start', ep.episode_id)
+            session_env = None
+            if self.scorers:
+                # The sandbox learns where to score from; without a harness nothing else opens the key.
+                endpoint = self._endpoint()
+                if self.harness is None:
+                    ep.requests = endpoint.open(ep.episode_id)
+                session_env = {
+                    'TWINKLE_BASE_URL': endpoint.base_url,
+                    'TWINKLE_API_KEY': ep.episode_id,
+                    'TWINKLE_REWARDS': ' '.join(self.scorers),
+                }
             try:
-                result = self.env.reset(ep.episode_id, ep.trajectory, wait=session_wait)
+                result = self.env.reset(ep.episode_id, ep.trajectory, wait=session_wait, env=session_env)
             except Exception as exc:
                 # Wrap reset failures as EpisodeError so one bad episode records a generation_error
                 # row instead of crashing the whole batch; the real cause is preserved.
@@ -702,6 +725,9 @@ class MultiTurnRollout:
         if self.env is not None and ep.env_open:
             env_reward = self.env.close(ep.episode_id)
             ep.env_open = False
+        if ep.sandbox_reward is not None:
+            # Scores the sandbox asked for are env rewards too, folded the same way.
+            env_reward = float(env_reward or 0.0) + ep.sandbox_reward
         self._discard(ep.episode_id)
         # rewards.env / rewards.check are the rollout's own keys; rewards.env lands only when
         # close actually scored (None means "no reward", not a zero score).
@@ -1050,10 +1076,28 @@ class MultiTurnRollout:
         # Under a lock: two episodes finding the endpoint down at once would race to bind it.
         with self._endpoint_lock:
             if self._policy_endpoint is None:
-                endpoint = ENDPOINTS[self.harness.protocol]()
+                protocol = self.harness.protocol if self.harness is not None else 'chat'
+                endpoint = ENDPOINTS[protocol](
+                    # ``path``: a name may hold ``/`` (a model id).
+                    routes={'/v1/rewards/{name:path}': self._score} if self.scorers else None)
                 endpoint.start()
                 self._policy_endpoint = endpoint
             return self._policy_endpoint
+
+    def _score(self, episode_id: str, path: dict[str, str], payload: dict) -> dict:
+        """One sandbox scoring request: the named scorer over the row it sent; the score joins the episode's reward."""
+        name = path['name']
+        if name not in self.scorers:
+            raise KeyError(f'reward {name!r}')
+        score = self.scorers[name]([payload]).result()[0]
+        if score is None:
+            raise ValueError(f'reward {name!r} returned no score for this request.')
+        with self._lock:
+            episode = self._episodes.get(episode_id)
+            if episode is None:
+                raise KeyError(f'episode {episode_id!r}')
+            episode.sandbox_reward = (episode.sandbox_reward or 0.0) + score
+        return {'score': score}
 
     def _start_agent(self, ep: _Episode) -> None:
         """Start the program in the episode's session; its requests arrive on ``ep.requests``."""

@@ -14,7 +14,7 @@ import uuid
 from abc import ABC, abstractmethod
 from concurrent.futures import Future
 from dataclasses import dataclass, field
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 from twinkle.utils import find_node_ip, get_logger
 
@@ -83,14 +83,18 @@ class PolicyEndpoint(ABC):
     Args:
         host: where to bind; defaults to this node's address.
         port: 0 picks a free one, which lets many endpoints coexist.
+        routes: other POST routes beside the policy's own, ``path -> handler(episode_key,
+            path_params, body)``; the episode key admits them as it admits a policy request.
     """
 
     #: The route this protocol serves.
     path: str = ''
 
-    def __init__(self, *, host: Optional[str] = None, port: int = 0) -> None:
+    def __init__(self, *, host: Optional[str] = None, port: int = 0,
+                 routes: Optional[Dict[str, Callable[[str, Dict[str, str], Dict[str, Any]], Any]]] = None) -> None:
         self.host = host or find_node_ip()
         self.port = port
+        self.routes = dict(routes or {})
         self._queues: Dict[str, 'queue.Queue[EndpointRequest]'] = {}
         self._lock = threading.Lock()
         self._socket: Optional[socket.socket] = None
@@ -186,8 +190,9 @@ class PolicyEndpoint(ABC):
     # ----------------------------------------------------------------- serving
 
     def _build_app(self) -> Any:
-        from fastapi import Body, FastAPI, Header
+        from fastapi import Body, FastAPI, Header, Request
         from fastapi.responses import JSONResponse, StreamingResponse
+        from starlette.concurrency import run_in_threadpool
 
         app = FastAPI()
 
@@ -221,6 +226,25 @@ class PolicyEndpoint(ABC):
             if payload.get('stream'):
                 return StreamingResponse(self.stream(body), media_type='text/event-stream')
             return body
+
+        for path, handler in self.routes.items():
+            def extra(handler: Callable = handler):
+                """One ``routes`` entry: the handler is sync, so it runs off the event loop."""
+                async def serve(request: Request, payload: Dict[str, Any] = Body(...),
+                                authorization: Optional[str] = Header(default=None)) -> Any:
+                    key = _bearer(authorization)
+                    with self._lock:
+                        known = key in self._queues
+                    if not known:
+                        return JSONResponse({'error': {'message': f'unknown api key {key!r}'}}, status_code=401)
+                    try:
+                        return await run_in_threadpool(handler, key, request.path_params, payload)
+                    except KeyError as e:
+                        return JSONResponse({'error': {'message': f'unknown {e}'}}, status_code=404)
+                    except Exception as e:  # noqa
+                        return JSONResponse({'error': {'message': f'{type(e).__name__}: {e}'}}, status_code=500)
+                return serve
+            app.post(path)(extra())
 
         return app
 
