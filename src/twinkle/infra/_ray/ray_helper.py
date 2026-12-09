@@ -887,7 +887,7 @@ class RayHelper:
             env_vars.update({
                 'WORLD_SIZE': str(world_size),
                 'RANK': str(index),
-                'LOCAL_RANK': str(0),
+                'LOCAL_RANK': '0',
                 'CLUSTER_NAME': group_name,
                 'TWINKLE_NODE_IP': placement['node_ip'],
                 'WORKER_NAME': worker_name,
@@ -900,13 +900,15 @@ class RayHelper:
                     # Ascend requires ascending visible IDs. Normalize each worker's assigned devices
                     # here for both initial and dynamically added workers, preserving allocation metadata.
                     gpu_ranks = sorted(gpu_ranks, key=int)
-                env_vars[Platform.get_platform(device_type_upper).visible_device_env()] = ','.join(
-                    str(r) for r in gpu_ranks)
+                platform = Platform.get_platform(device_type_upper)
+                env_vars[platform.visible_device_env()] = ','.join(str(r) for r in gpu_ranks)
                 env_vars['MASTER_ADDR'] = ip
                 env_vars['MASTER_PORT'] = str(port)
+                # Let the platform append its own worker env (e.g. XPU's uniform layout for
+                # multi-card workers, Metax's MACA_VISIBLE_DEVICES).
+                platform.set_extra_envs(env_vars, placement)
                 # Prevent Ray from overriding CUDA_VISIBLE_DEVICES set in runtime_env
                 # This is critical for multi-GPU workers (gpus_per_worker > 1)
-                Platform.get_platform(device_type_upper).set_extra_envs(env_vars)
                 env_vars.update(ResourceManager.noset_env())
             if max_concurrency is not None:
                 # Read back in the worker to size the thread pool that runs
