@@ -1,5 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Ascend expert runtime tensors have a different layout from checkpoint tensors."""
+"""Fused MoE expert runtime tensors can have a different layout from checkpoint tensors."""
 import sys
 from contextlib import nullcontext
 from types import ModuleType, SimpleNamespace as NS
@@ -168,14 +168,12 @@ def test_streamed_reload_retains_weights_across_reused_buckets(reload_api, monke
     assert api.initialize_layerwise_reload.call_count == api.finalize_layerwise_reload.call_count == 1
 
 
-@pytest.mark.parametrize('mode', ['cuda', 'cpu', 'adapter', 'quantized', 'dense'])
+@pytest.mark.parametrize('mode', ['adapter', 'quantized', 'dense'])
 def test_reload_leaves_existing_non_moe_and_adapter_paths_unchanged(reload_api, mode):
     extension, api = reload_api
     worker = worker_for(extension)
     worker._load_weights = Mock()
-    if mode in ('cuda', 'cpu'):
-        worker.device.type = mode
-    elif mode == 'quantized':
+    if mode == 'quantized':
         worker._quant_reload_state = object()
     elif mode == 'dense':
         worker.model_runner.model = torch.nn.Linear(2, 2)
@@ -183,6 +181,17 @@ def test_reload_leaves_existing_non_moe_and_adapter_paths_unchanged(reload_api, 
     worker.load_synced_weights({}, **kwargs)
     api.initialize_layerwise_reload.assert_not_called()
     api.finalize_layerwise_reload.assert_not_called()
+
+
+@pytest.mark.parametrize('device_type', ['cuda', 'cpu', 'npu'])
+def test_fused_moe_experts_reload_on_every_device(reload_api, device_type):
+    extension, api = reload_api
+    worker = worker_for(extension)
+    worker.device.type = device_type
+    worker._load_weights = Mock()
+    worker.load_synced_weights({})
+    assert api.initialize_layerwise_reload.call_count == 1
+    assert api.finalize_layerwise_reload.call_count == 1
 
 
 def test_failed_receive_preserves_original_error(reload_api):

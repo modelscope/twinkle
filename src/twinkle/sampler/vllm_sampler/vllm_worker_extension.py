@@ -583,16 +583,14 @@ class TwinkleWorkerExtension:
 
     @contextmanager
     def _reload_moe_weights(self, peft_config, base_sync_done):
-        """Reload Ascend experts in checkpoint layout, then restore their live kernel storage."""
-        device = getattr(self, 'device', None)
-        device_type = device.type if device is not None else Platform.device_prefix()
-        if (device_type != 'npu' or (peft_config and base_sync_done)
-                or getattr(self, '_quant_reload_state', None) is not None):
+        """Reload fused MoE experts in checkpoint layout, then restore their live kernel storage."""
+        if (peft_config and base_sync_done) or getattr(self, '_quant_reload_state', None) is not None:
             yield
             return
 
-        # Ascend transposes even unquantized experts after the initial load. Feeding HF
-        # tensors directly to those parameters makes the TP loader slice the wrong axes.
+        # process_weights_after_loading rewrites the expert layout after the initial load (Ascend
+        # transposes, FlashInfer permutes into its block layout in place), so feeding HF tensors
+        # directly to those parameters writes them into the wrong layout.
         experts = [module for module in self.model_runner.model.modules()
                    if 'w13_weight' in module._parameters and 'w2_weight' in module._parameters]
         if not experts:
