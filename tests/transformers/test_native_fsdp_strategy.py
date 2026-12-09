@@ -56,6 +56,7 @@ def test_pre_ep_capture_only_keeps_the_loading_sources_real_weights(rank):
     if rank == 0:
         assert strategy._rank0_pre_ep_full_state_dict.keys() == model.state_dict().keys()
         for name, tensor in model.state_dict().items():
+            assert strategy._rank0_pre_ep_full_state_dict[name].data_ptr() == tensor.data_ptr()
             torch.testing.assert_close(strategy._rank0_pre_ep_full_state_dict[name], tensor)
     else:
         assert strategy._rank0_pre_ep_full_state_dict == {}

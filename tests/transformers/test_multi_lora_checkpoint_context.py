@@ -29,7 +29,10 @@ def test_checkpoint_activates_target_tenant_before_optimizer_state_initializatio
         params = [param for name, param in model.named_parameters() if '.lora_0.' in name]
     optimizer = torch.optim.Adam(params)
     wrapper.optimizer_group = {'first': SimpleNamespace(optimizer=optimizer), 'second': SimpleNamespace()}
-    manager.activate_adapter('second')
+    # Reproduce PEFT's single-active-slot mask before Twinkle enters the
+    # checkpoint context. A Twinkle tenant switch already re-enables all slots.
+    model.set_adapter('lora_1')
+    assert all(not param.requires_grad for param in params)
     assert model.base_model.active_adapter == 'lora_1'
 
     def checkpoint_optimizer(*args, **kwargs):

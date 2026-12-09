@@ -11,7 +11,6 @@ from typing import TYPE_CHECKING, Any, Dict, List, Literal, Mapping, Optional, S
 from twinkle.model.state_dict_utils import collect_local_state, is_lora_state_key, key_belongs_to_adapter
 from twinkle.utils import DeviceMesh, Platform, get_logger, torch_util
 from twinkle.utils.framework import Torch
-from twinkle.utils.torch_utils import clone_state_dict_to_cpu
 from .base import TransformerStrategyBase
 from .base import fsdp_pretrained_load_context
 from .mixed_precision import parse_mp_overrides
@@ -79,8 +78,17 @@ class NativeFSDPStrategy(TransformerStrategyBase):
         if not (enable_ep and self.use_rank0_pretrained_broadcast()):
             return
         is_source_rank = self.is_pretrained_loading_source()
-        self.set_rank0_pre_ep_full_state_dict(clone_state_dict_to_cpu(model.state_dict()) if is_source_rank else {})
+        # Parameters are replaced during EP slicing and the move to meta. A detached
+        # reference keeps their CPU storage alive until the local shards are materialized.
+        snapshot = {}
+        if is_source_rank:
+            snapshot = {name: value.detach().cpu() if isinstance(value, torch.Tensor) else value
+                        for name, value in model.state_dict().items()}
+        self.set_rank0_pre_ep_full_state_dict(snapshot)
         self._pre_ep_state_captured = True
+
+    def can_reuse_pre_ep_tensor_storage(self) -> bool:
+        return self._rank0_pre_ep_full_state_dict is not None and self.use_rank0_pretrained_broadcast()
 
     def set_rank0_pre_ep_full_state_dict(self, state_dict: Dict[str, torch.Tensor]) -> None:
         self._rank0_pre_ep_full_state_dict = state_dict
@@ -142,9 +150,12 @@ class NativeFSDPStrategy(TransformerStrategyBase):
                     original_sd = self._rank0_pre_ep_full_state_dict if is_source_rank else {}
                 else:
                     original_sd = model.state_dict() if is_source_rank else {}
-                adapter_source_sd = _collect_adapter_source_state(model.state_dict())
-                adapter_full_sd = (
-                    self._adapter_full_state_dict if is_source_rank and self._adapter_full_state_dict else {})
+                if is_source_rank:
+                    adapter_source_sd = _collect_adapter_source_state(model.state_dict())
+                    # Multi-LoRA expert slots existed before EP and have already been
+                    # sliced in model.state_dict(). Scatter from their full expert axis.
+                    adapter_full_sd = _collect_adapter_source_state(original_sd)
+                    adapter_full_sd.update(self._adapter_full_state_dict or {})
                 saved_buffers = _get_non_persistent_buffers(model) if is_source_rank else {}
                 if is_source_rank:
                     model = model.to(torch.device('meta'))
@@ -204,6 +215,10 @@ class NativeFSDPStrategy(TransformerStrategyBase):
                     )
                     if hasattr(experts_mod, 'set_gradient_divide_factor'):
                         experts_mod.set_gradient_divide_factor(world_size)
+                        # Gloo cannot fuse this non-group-size divisor into PREMUL_SUM.
+                        if self.device_mesh.device_type == 'cpu' and hasattr(
+                                experts_mod, 'set_force_sum_reduction_for_comms'):
+                            experts_mod.set_force_sum_reduction_for_comms(True)
                     layer_mod._fsdp_modules.append(experts_mod)
 
                 fully_shard(
@@ -227,16 +242,22 @@ class NativeFSDPStrategy(TransformerStrategyBase):
                 device_type = self.device_mesh.device_type or 'cuda'
                 expert_shard_specs = _collect_ep_expert_shard_specs(model) if ep_enabled else {}
                 rank_to_ep_rank = _build_rank_to_ep_rank(self.ep_fsdp_device_mesh) if ep_enabled else {}
-                _broadcast_sharded_state_dict(
-                    model,
-                    original_sd or {},
-                    device_type=device_type,
-                    expert_shard_specs=expert_shard_specs,
-                    rank_to_ep_rank=rank_to_ep_rank,
-                    adapter_source_sd=adapter_source_sd,
-                    adapter_full_sd=adapter_full_sd,
-                )
-                self._adapter_full_state_dict = None
+                try:
+                    _broadcast_sharded_state_dict(
+                        model,
+                        original_sd or {},
+                        device_type=device_type,
+                        expert_shard_specs=expert_shard_specs,
+                        rank_to_ep_rank=rank_to_ep_rank,
+                        adapter_source_sd=adapter_source_sd,
+                        adapter_full_sd=adapter_full_sd,
+                    )
+                finally:
+                    self._rank0_pre_ep_full_state_dict = None
+                    self._adapter_full_state_dict = None
+                    original_sd = None
+                    adapter_source_sd.clear()
+                    adapter_full_sd.clear()
                 target_device = torch.device(device_type)
                 _broadcast_non_persistent_buffers(model, saved_buffers or {}, device=target_device)
                 if hasattr(model, 'tie_weights'):
@@ -448,7 +469,7 @@ class NativeFSDPStrategy(TransformerStrategyBase):
         tensor = tensor.contiguous().to(Platform.get_local_device())
         gathered = [torch.empty_like(tensor) for _ in range(ep_world_size)]
         dist.all_gather(gathered, tensor, group=ep_group)
-        return torch.cat(gathered, dim=_ep_expert_state_dict_gather_dim(name)).cpu()
+        return torch.cat(gathered, dim=_ep_expert_state_dict_gather_dim(name, tensor.shape)).cpu()
 
     def get_full_state_dict(self, model) -> dict:
         """Collect full state dict (with persistent buffers), EP-aware for expert parameters.
@@ -530,10 +551,10 @@ def _detect_ep_expert_names(model: nn.Module) -> Set[str]:
     return candidate_names & actual_param_names
 
 
-def _ep_expert_state_dict_gather_dim(name: str) -> int:
+def _ep_expert_state_dict_gather_dim(name: str, shape=None) -> int:
     # PEFT ParamWrapper flattens expert LoRA tensors (A: [r*num_experts, in], B: [out, r*num_experts]),
     # so EP owns a contiguous expert block on dim 0 for A / dim 1 for B; no EP all-reduce in forward.
-    if '_twinkle_lora_' in name:
+    if (shape is not None and len(shape) == 3) or '_twinkle_lora_' in name:
         return 0
     if 'lora_B' in name:
         return 1
@@ -922,7 +943,7 @@ def _collect_adapter_source_state(state_dict: Mapping[str, Any]) -> Dict[str, An
             continue
         if getattr(tensor, 'is_meta', False):
             continue
-        adapter_state[name] = tensor.detach().cpu().clone()
+        adapter_state[name] = tensor.detach().cpu()
     return adapter_state
 
 
@@ -963,7 +984,7 @@ def _split_for_ep_pre_distribute(model, model_key: str, value: torch.Tensor, ep_
 
     if not matched:
         return value
-    shard_dim = _ep_expert_state_dict_gather_dim(model_key)
+    shard_dim = _ep_expert_state_dict_gather_dim(model_key, value.shape)
     chunk = value.size(shard_dim) // ep_world_size
     return value.narrow(shard_dim, ep_rank * chunk, chunk).contiguous()
 
@@ -1036,7 +1057,7 @@ def _broadcast_sharded_state_dict(
     is_rank0 = (rank == 0)
     is_source_rank = rank == local_source_rank
     use_local_broadcast = Platform.device_backend() != 'hccl'
-    local_group = dist.new_group(ranks=local_ranks) if use_local_broadcast else None
+    local_group = dist.new_group(ranks=local_ranks, use_local_synchronization=True) if use_local_broadcast else None
     expert_shard_specs = expert_shard_specs or {}
     rank_to_ep_rank = rank_to_ep_rank or {}
     adapter_source_sd = adapter_source_sd or {}
@@ -1114,7 +1135,7 @@ def _broadcast_sharded_state_dict(
         local_shape = tuple(sharded_param.size())
         _, source_dtype = adapter_metadata[param_name]
         local_tensor = torch.empty(local_shape, device=device_type, dtype=source_dtype)
-        shard_dim = _ep_expert_state_dict_gather_dim(param_name)
+        shard_dim = _ep_expert_state_dict_gather_dim(param_name, local_shape)
         local_dim = local_shape[shard_dim]
         local_tensor = _scatter_ep_tensor_from_source(
             full_tensor,
@@ -1198,7 +1219,8 @@ def _broadcast_sharded_state_dict(
                 if not is_ep_adapter_param:
                     full_tensor = full_tensor.to(device_type)
             else:
-                full_tensor = torch.empty(source_shape, device=device_type, dtype=source_dtype)
+                full_tensor = None if is_ep_adapter_param else torch.empty(
+                    source_shape, device=device_type, dtype=source_dtype)
             if not is_ep_adapter_param:
                 full_tensor = _broadcast_adapter_source_tensor(full_tensor, sharded_param)
         elif is_source_rank:

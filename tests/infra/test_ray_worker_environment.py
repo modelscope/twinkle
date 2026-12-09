@@ -18,7 +18,7 @@ def test_worker_uses_destination_raylet_pid(monkeypatch):
     placements = [{'placement_group': None, 'node_ip': '127.0.0.1'}]
     monkeypatch.setattr(ray, 'get', lambda value, **kwargs: value)
     monkeypatch.setattr(RayHelper, 'group_info', lambda group: {'device_type': 'CPU', 'placements': placements})
-    monkeypatch.setattr(RayHelper, 'get_master_id_port', lambda group: ('127.0.0.1', 1234))
+    monkeypatch.setattr(RayHelper, 'get_master_id_port', lambda group, bundle_index: ('127.0.0.1', 1234))
     monkeypatch.setattr(RayHelper, '_created_actors', [])
     worker = Mock()
     monkeypatch.setattr(RayHelper, '_get_remote_component', lambda worker_cls: worker)

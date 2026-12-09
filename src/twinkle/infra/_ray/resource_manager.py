@@ -33,7 +33,7 @@ def _gpu_placement_group_cpus(node_cpu: int, nproc_per_node: int) -> int:
 class ResourceManager:
 
     @classmethod
-    def from_allocation(cls, group: DeviceGroup, placement_group, devices: list[str]):
+    def from_allocation(cls, group: DeviceGroup, placement_group, devices: list[str], *, bundle_node_ips=()):
         """Use an allocation owned by a lifecycle controller, without reserving again.
 
         Ranks are local to this allocation; devices are the actual Ray-selected IDs.
@@ -64,7 +64,17 @@ class ResourceManager:
                 'placement_group': placement_group,
                 'ray_address': str(ray.get_runtime_context().gcs_address)
             } for _ in devices]
-        manager._publish_addresses()
+        if bundle_node_ips:
+            # Devices are in bundle order. Device IDs may repeat on different nodes.
+            placements = manager.device_groups[group.name]
+            workers_per_node, remainder = divmod(len(placements), len(bundle_node_ips))
+            if remainder or not workers_per_node:
+                raise ValueError('Each bundle must contain the same number of whole workers')
+            for rank, placement in enumerate(placements):
+                bundle_index = rank // workers_per_node
+                placement.update(bundle_index=bundle_index, node_ip=bundle_node_ips[bundle_index])
+        else:
+            manager._publish_addresses()
         return manager
 
     @staticmethod

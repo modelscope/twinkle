@@ -338,8 +338,12 @@ def test_multilora_transformers_installs_target_parameters_once():
     ]
 
     cfg = _make_target_cfg(r=2)
+    with pytest.raises(ValueError, match='missing_proj'):
+        instance.multi_adapter.patch_target_parameters(model, ['mlp.experts.gate_up_proj', 'mlp.experts.missing_proj'])
+    assert not instance.multi_adapter.target_parameter_manager.wrappers
     instance._ensure_target_parameter_lora_installed(cfg)
     instance.multi_adapter.acquire_lora("adapter_a", cfg)
+    instance._model_wrapped = True  # A second client can arrive after the first starts training.
     instance._ensure_target_parameter_lora_installed(cfg)
     instance.multi_adapter.acquire_lora("adapter_b", cfg)
 
@@ -385,3 +389,109 @@ def test_target_parameter_only_adapter_does_not_require_linear_targets():
     manager.module = FakeModel()
 
     manager.validate_tenant_target_modules([], target_parameters=_make_target_cfg().target_parameters)
+
+
+def test_alternating_expert_lora_updates_are_isolated():
+    torch.manual_seed(0)
+    model = FakeModel()
+    manager = _make_multilora_for_target_parameters(model)
+    names = ("tenant_a", "tenant_b")
+    slots = {}
+    for name in names:
+        manager.acquire_lora(name, _make_target_cfg(r=2))
+        slots[name] = dict(manager.target_parameter_manager.named_slot_parameters(name))
+
+    inputs = torch.randn(3, 4)
+    for active, inactive in (names, names[::-1]):
+        before = {name: param.detach().clone() for name, param in model.named_parameters()}
+        optimizer = torch.optim.SGD(slots[active].values(), lr=0.1)
+        with manager.adapter(active):
+            model(inputs, expert_idx=0).square().mean().backward()
+            optimizer.step()
+        changed = {id(param) for name, param in model.named_parameters() if not torch.equal(param, before[name])}
+        assert changed
+        assert changed <= {id(param) for param in slots[active].values()}
+        assert changed.isdisjoint(id(param) for param in slots[inactive].values())
+
+
+def test_ep_partition_preserves_each_tenants_weights_and_freeze_mask():
+    from twinkle.model.transformers.moe.expert_parallel import _shard_tensor_experts
+
+    model = FakeModel()
+    manager = _make_multilora_for_target_parameters(model)
+    experts = model.mlp.experts
+    with torch.no_grad():
+        for index, (name, param) in enumerate(experts.named_parameters()):
+            param.copy_(torch.arange(param.numel()).reshape_as(param) + index)
+            param.requires_grad_('lora_0' in name)
+    before = {name: (param.detach().clone(), param.requires_grad) for name, param in experts.named_parameters()}
+    assert len(manager.target_parameter_manager.wrappers) == 2
+    _shard_tensor_experts(experts, 1, 2)
+    for name, param in experts.named_parameters():
+        full, trainable = before[name]
+        assert torch.equal(param, full[1:2])
+        assert param.requires_grad == trainable
+
+
+def _roundtrip_ep_tenant(rank, root):
+    from datetime import timedelta
+    import torch.distributed as dist
+    from torch.distributed.device_mesh import init_device_mesh
+    from unittest.mock import patch
+
+    from twinkle.model.transformers.moe.expert_parallel import _shard_tensor_experts
+    from twinkle.model.transformers.multi_lora_transformers import MultiLoraTransformersModel
+    from twinkle.model.transformers.strategy.native_fsdp import NativeFSDPStrategy, Platform
+
+    dist.init_process_group('gloo', init_method=(root / 'rendezvous').as_uri(), rank=rank, world_size=2,
+                            timeout=timedelta(seconds=60))
+    try:
+        mesh = init_device_mesh('cpu', (2, 1), mesh_dim_names=('ep', 'ep_fsdp'))
+        model = FakeModel()
+        manager = _make_multilora_for_target_parameters(model)
+        manager.acquire_lora('a', _make_target_cfg())
+        manager.acquire_lora('b', _make_target_cfg())
+        experts = model.mlp.experts
+        _shard_tensor_experts(experts, rank, rank + 1)
+        model.mlp._ep_patched = True
+        experts._ep_local_start, experts._ep_local_end, experts._ep_num_experts = rank, rank + 1, 2
+        wrapper = object.__new__(MultiLoraTransformersModel)
+        nn.Module.__init__(wrapper)
+        wrapper.multi_adapter = manager
+        wrapper.strategy = NativeFSDPStrategy(device_mesh=mesh, enable_ep=False)
+        wrapper.strategy.ep_fsdp_device_mesh = mesh
+        params = manager.target_parameter_manager.parameters_for_tenant('a')
+        for w in manager.target_parameter_manager.wrappers:
+            w.save_initial_weights()
+        initial_a = params[0].detach().clone()
+        with torch.no_grad():
+            for param in params:
+                param.fill_(rank + 1)
+        other = manager.get_state_dict('b')
+        with patch.object(Platform, 'get_local_device', return_value='cpu'), \
+                patch.object(Platform, 'is_master', return_value=rank == 0), manager.adapter('a'):
+            state = wrapper._get_adapter_state_dict_for_save('a')
+            for value in state.values():
+                assert value.shape[0] == 2 and torch.all(value[0] < value[1])
+            manager.target_parameter_manager.validate_checkpoint('a', state)
+            with pytest.raises(ValueError, match='all 2 experts'):
+                manager.target_parameter_manager.validate_checkpoint('a', {k: v[:1] for k, v in state.items()})
+            reference = [param.detach().clone() for param in params]
+            with torch.no_grad():
+                for param in params:
+                    param.zero_()
+            manager.set_state_dict('a', state)
+            # A stores the active rank on axis 1, B on axis 2.
+            axes = [1, 2] * len(manager.target_parameter_manager.wrappers)
+            for param, expected, axis in zip(params, reference, axes):
+                torch.testing.assert_close(param.narrow(axis, 0, 2), expected.narrow(axis, 0, 2))
+        for key, value in manager.get_state_dict('b').items():
+            torch.testing.assert_close(value, other[key])
+        manager.release_lora('a')
+        torch.testing.assert_close(params[0], initial_a)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_two_rank_expert_lora_weights_roundtrip(tmp_path):
+    torch.multiprocessing.spawn(_roundtrip_ep_tenant, args=(tmp_path,), nprocs=2)

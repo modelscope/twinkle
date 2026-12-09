@@ -4,7 +4,7 @@ import math
 import torch
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
-from peft import LoraConfig
+from peft import LoraConfig, PeftModel
 from torch import nn
 from typing import Iterable, Iterator
 
@@ -37,7 +37,8 @@ class TargetParameterRecord:
 
 class TargetParameterLoraWrapper(nn.Module):
 
-    def __init__(self, record: TargetParameterRecord, max_loras: int, max_r: int):
+    def __init__(self, record: TargetParameterRecord, max_loras: int, max_r: int, *,
+                 defer_initial_weights: bool = False):
         super().__init__()
         self.record = record
         # Unsharded original target parameter (pre-sharding snapshot)
@@ -60,8 +61,9 @@ class TargetParameterLoraWrapper(nn.Module):
         self.scaling: dict[str, float] = {}
         self.r: dict[str, int] = {}
         self._initial_lora_A: dict[str, torch.Tensor] = {}
+        self._initial_weights_are_local = False
         self.peft_key_prefix = ''
-        self._init_slots()
+        self._init_slots(defer_initial_weights)
 
     @property
     def base_parameter(self) -> nn.Parameter:
@@ -84,16 +86,13 @@ class TargetParameterLoraWrapper(nn.Module):
         parameter = self.base_parameter
         return parameter.shape[0] if parameter.ndim == 3 else 1
 
-    def _init_slots(self) -> None:
+    def _init_slots(self, defer_initial_weights: bool) -> None:
         parameter = self.base_parameter
         if parameter.ndim not in (2, 3):
             raise ValueError(
                 f'target parameter {self.record.key} has {parameter.ndim} dimensions; only 2D and 3D are supported')
 
-        # Note: reset_slot requires the tensor to be created on a physical device, not on a meta device.
         device = parameter.device
-        if device.type == 'meta':
-            device = 'cpu'
         for index in range(self.max_loras):
             slot_name = f'lora_{index}'
             self.lora_A[slot_name] = nn.Parameter(
@@ -114,24 +113,34 @@ class TargetParameterLoraWrapper(nn.Module):
                 ))
             self.r[slot_name] = self.max_r
             self.scaling[slot_name] = 1.0
-            self.reset_slot(slot_name)
+            if not parameter.is_meta:
+                nn.init.kaiming_uniform_(self.lora_A[slot_name], a=math.sqrt(5))
+                nn.init.zeros_(self.lora_B[slot_name])
+                if not defer_initial_weights:
+                    self._initial_lora_A[slot_name] = self.lora_A[slot_name].detach().to('cpu', copy=True)
 
     def reset_slot(self, slot_name: str) -> None:
         if slot_name not in self._initial_lora_A:
-            nn.init.kaiming_uniform_(self.lora_A[slot_name], a=math.sqrt(5))
-            self._initial_lora_A[slot_name] = self.lora_A[slot_name].detach().clone().cpu()
+            raise RuntimeError(f'Cannot reset {self.record.key}.{slot_name} '
+                               'before its initial weights are materialized')
+        initial = self._initial_lora_A[slot_name]
+        param = self.lora_A[slot_name]
+        if self._initial_weights_are_local:
+            with torch.no_grad():
+                local = param.to_local() if hasattr(param, 'to_local') else param
+                local.copy_(initial)
         else:
-            initial = self._initial_lora_A[slot_name]
-            if hasattr(self.record.module, '_ep_local_start') and hasattr(self.record.module, '_ep_local_end'):
-                start = self.record.module._ep_local_start
-                end = self.record.module._ep_local_end
-                initial = initial[start:end]
-            initial = initial.to(
-                device=self.lora_A[slot_name].device,
-                dtype=self.lora_A[slot_name].dtype,
-            )
-            self.lora_A[slot_name].data.copy_(initial)
+            from twinkle import torch_util
+            if hasattr(self.record.module, '_ep_local_start'):
+                initial = initial[self.record.module._ep_local_start:self.record.module._ep_local_end]
+            torch_util.copy_tensor_(param, initial)
         nn.init.zeros_(self.lora_B[slot_name])
+
+    def save_initial_weights(self) -> None:
+        for slot, param in self.lora_A.items():
+            local = param.to_local() if hasattr(param, 'to_local') else param
+            self._initial_lora_A[slot] = local.detach().to('cpu', copy=True)
+        self._initial_weights_are_local = True
 
     def configure_slot(self, slot_name: str, config: LoraConfig) -> None:
         if slot_name not in self.lora_A:
@@ -180,7 +189,20 @@ class TargetParameterLoraWrapper(nn.Module):
 
     @contextmanager
     def activate(self, slot_name: str | None, disable_lora: bool = False):
-        if disable_lora or slot_name is None or slot_name not in self.lora_A:
+        if getattr(self.record.module, '_ep_forward_installed', False):
+            previous = self.active_adapter
+            self.active_adapter = None if disable_lora else slot_name
+            try:
+                yield
+            finally:
+                self.active_adapter = previous
+            return
+        with self.parametrize_slot(None if disable_lora else slot_name):
+            yield
+
+    @contextmanager
+    def parametrize_slot(self, slot_name: str | None):
+        if slot_name is None or slot_name not in self.lora_A:
             yield
             return
 
@@ -195,6 +217,8 @@ class TargetParameterLoraWrapper(nn.Module):
                 self.record.module,
                 self.record.parameter_name,
                 LoraParameterProxy(self, slot_name),
+                # Defer B @ A until the expert's forward, after FSDP unshards its parameters.
+                unsafe=True,
             )
             module.parametrizations[param_name].original.requires_grad_(requires_grad_before)
         try:
@@ -229,9 +253,18 @@ class TargetParameterLoraWrapper(nn.Module):
             f'{self.peft_key_prefix}.lora_B.weight': lora_B,
         }
 
+    def checkpoint_keys(self, state_dict: dict[str, torch.Tensor]) -> tuple[str, str]:
+        prefix = self.peft_key_prefix
+        keys = (f'{prefix}.lora_A.weight', f'{prefix}.lora_B.weight')
+        if not any(key in state_dict for key in keys):
+            # Older multi-LoRA hosts prefixed the already wrapped PEFT module name again.
+            legacy = (f'base_model.model.{keys[0]}', f'base_model.model.{keys[1]}')
+            if any(key in state_dict for key in legacy):
+                return legacy
+        return keys
+
     def set_state_dict(self, slot_name: str, state_dict: dict[str, torch.Tensor]) -> set[str]:
-        key_a = f'{self.peft_key_prefix}.lora_A.weight'
-        key_b = f'{self.peft_key_prefix}.lora_B.weight'
+        key_a, key_b = self.checkpoint_keys(state_dict)
         if key_a not in state_dict and key_b not in state_dict:
             return set()
         if key_a not in state_dict or key_b not in state_dict:
@@ -240,49 +273,38 @@ class TargetParameterLoraWrapper(nn.Module):
         r = self.r[slot_name]
         num_experts = self.num_experts
 
-        with torch.no_grad():
-            self.lora_A[slot_name].zero_()
-            self.lora_B[slot_name].zero_()
-            # Directly use 3D tensor: [num_experts, r, in_features]
-            lora_A_3d = state_dict[key_a].to(
-                device=self.lora_A[slot_name].device,
-                dtype=self.lora_A[slot_name].dtype,
-            )
-            if hasattr(self.record.module, '_ep_local_start') and hasattr(self.record.module, '_ep_local_end'):
-                start = self.record.module._ep_local_start
-                end = self.record.module._ep_local_end
-                if lora_A_3d.shape[0] > num_experts:
-                    lora_A_3d = lora_A_3d[start:end]
-            # Validate shape
-            expected_shape_a = (num_experts, r, self.lora_A[slot_name].shape[-1])
-            if lora_A_3d.shape != expected_shape_a:
-                raise ValueError(f'Expected lora_A shape {expected_shape_a}, got {lora_A_3d.shape}')
-            self.lora_A[slot_name][:num_experts, :r, :].copy_(lora_A_3d)
+        from twinkle import torch_util
 
-            # Directly use 3D tensor: [num_experts, out_features, r]
-            lora_B_3d = state_dict[key_b].to(
-                device=self.lora_B[slot_name].device,
-                dtype=self.lora_B[slot_name].dtype,
-            )
-            if hasattr(self.record.module, '_ep_local_start') and hasattr(self.record.module, '_ep_local_end'):
-                start = self.record.module._ep_local_start
-                end = self.record.module._ep_local_end
-                if lora_B_3d.shape[0] > num_experts:
-                    lora_B_3d = lora_B_3d[start:end]
-            # Validate shape
-            expected_shape_b = (num_experts, self.lora_B[slot_name].shape[1], r)
-            if lora_B_3d.shape != expected_shape_b:
-                raise ValueError(f'Expected lora_B shape {expected_shape_b}, got {lora_B_3d.shape}')
-            self.lora_B[slot_name][:num_experts, :, :r].copy_(lora_B_3d)
+        # Check both factors before overwriting either one. Slice on the checkpoint
+        # device first: every EP worker only needs its own range of experts.
+        updates = []
+        for key, param, rank_axis in ((key_a, self.lora_A[slot_name], 1), (key_b, self.lora_B[slot_name], 2)):
+            value = state_dict[key]
+            if hasattr(self.record.module, '_ep_local_start') and value.ndim == 3 and value.shape[0] != num_experts:
+                total = self.record.module._ep_num_experts
+                if value.shape[0] != total:
+                    raise ValueError(f'{key} has {value.shape[0]} experts; expected {num_experts} or {total}')
+                value = value[self.record.module._ep_local_start:self.record.module._ep_local_end]
+            expected = list(param.shape)
+            expected[rank_axis] = r
+            if tuple(value.shape) != tuple(expected):
+                raise ValueError(f'Expected {key} shape {tuple(expected)}, got {value.shape}')
+            updates.append((param, value, rank_axis))
+
+        for param, value, rank_axis in updates:
+            padded = value.new_zeros(param.shape)
+            padded.narrow(rank_axis, 0, r).copy_(value)
+            torch_util.copy_tensor_(param, padded)
 
         return {key_a, key_b}
 
 
 class TargetParameterLoraManager:
 
-    def __init__(self, max_loras: int, max_r: int):
+    def __init__(self, max_loras: int, max_r: int, *, defer_initial_weights: bool = False):
         self.max_loras = max_loras
         self.max_r = max_r
+        self.defer_initial_weights = defer_initial_weights
         self.wrappers: list[TargetParameterLoraWrapper] = []
         self.tenant_to_slot: dict[str, str] = {}
         self.tenant_configs: dict[str, LoraConfig] = {}
@@ -293,16 +315,19 @@ class TargetParameterLoraManager:
         if not target_parameters:
             return
         if self._target_parameters is not None:
-            if self._target_parameters != target_parameters:
+            if set(self._target_parameters) != set(target_parameters):
                 raise ValueError(
                     f'target_parameters already patched as {self._target_parameters}, got {target_parameters}')
             return
 
         records = []
+        matched_targets = set()
         for module_name, module in model.named_modules():
             for param_name, parameter in module.named_parameters(recurse=False):
                 key = f'{module_name}.{param_name}' if module_name else param_name
-                if key in target_parameters or any(key.endswith(f'.{target}') for target in target_parameters):
+                matches = [target for target in target_parameters if key == target or key.endswith(f'.{target}')]
+                if matches:
+                    matched_targets.update(matches)
                     if parameter.ndim not in (2, 3):
                         raise ValueError(
                             f'target parameter {key} has {parameter.ndim} dimensions; only 2D and 3D are supported')
@@ -310,21 +335,27 @@ class TargetParameterLoraManager:
 
         if not records:
             raise ValueError(f'target_parameters={target_parameters} were set but no parameter was matched')
+        missing = set(target_parameters) - matched_targets
+        if missing:
+            raise ValueError(f'No parameter matched target_parameters entries: {sorted(missing)}')
 
         for record in records:
-            wrapper = TargetParameterLoraWrapper(record, max_loras=self.max_loras, max_r=self.max_r)
+            wrapper = TargetParameterLoraWrapper(record, max_loras=self.max_loras, max_r=self.max_r,
+                                                 defer_initial_weights=self.defer_initial_weights)
             record.module.add_module(f'_twinkle_lora_{record.parameter_name}', wrapper)
             self.wrappers.append(wrapper)
-        self._assign_peft_key_prefixes()
+        self._assign_peft_key_prefixes(model)
         self._target_parameters = target_parameters
 
-    def _assign_peft_key_prefixes(self) -> None:
+    def _assign_peft_key_prefixes(self, model: nn.Module) -> None:
         wrappers_by_module: dict[str, list[TargetParameterLoraWrapper]] = {}
         for wrapper in self.wrappers:
             wrappers_by_module.setdefault(wrapper.record.module_name, []).append(wrapper)
 
         for module_name, wrappers in wrappers_by_module.items():
-            module_prefix = f'base_model.model.{module_name}' if module_name else 'base_model.model'
+            module_prefix = module_name
+            if not isinstance(model, PeftModel):
+                module_prefix = f'base_model.model.{module_name}'.rstrip('.')
             for index, wrapper in enumerate(wrappers):
                 nested_prefix = '.'.join(['base_layer'] * (len(wrappers) - index - 1))
                 wrapper.peft_key_prefix = f'{module_prefix}.{nested_prefix}' if nested_prefix else module_prefix
@@ -335,18 +366,19 @@ class TargetParameterLoraManager:
         if getattr(config, 'target_parameters', None) and not self.wrappers:
             raise ValueError('target_parameters LoRA slots must be patched before acquire')
 
-        self.tenant_to_slot[tenant_adapter_name] = slot_name
-        self.tenant_configs[tenant_adapter_name] = config
         for wrapper in self.wrappers:
             wrapper.configure_slot(slot_name, config)
+        self.tenant_to_slot[tenant_adapter_name] = slot_name
+        self.tenant_configs[tenant_adapter_name] = config
 
     def release(self, tenant_adapter_name: str) -> None:
-        slot_name = self.tenant_to_slot.pop(tenant_adapter_name, None)
-        self.tenant_configs.pop(tenant_adapter_name, None)
+        slot_name = self.tenant_to_slot.get(tenant_adapter_name)
         if slot_name is None:
             return
         for wrapper in self.wrappers:
             wrapper.reset_slot(slot_name)
+        del self.tenant_to_slot[tenant_adapter_name]
+        del self.tenant_configs[tenant_adapter_name]
 
     @contextmanager
     def adapter(self, tenant_adapter_name: str, disable_lora: bool = False):
@@ -378,6 +410,18 @@ class TargetParameterLoraManager:
         for wrapper in self.wrappers:
             state_dict.update(wrapper.get_state_dict(slot_name))
         return state_dict
+
+    def validate_checkpoint(self, tenant_adapter_name: str, state_dict: dict[str, torch.Tensor]) -> None:
+        if tenant_adapter_name not in self.tenant_to_slot:
+            return
+        for wrapper in self.wrappers:
+            total = getattr(wrapper.record.module, '_ep_num_experts', wrapper.num_experts)
+            for key in wrapper.checkpoint_keys(state_dict):
+                if key not in state_dict:
+                    raise KeyError(f'Missing expert LoRA weight in checkpoint: {key}')
+                value = state_dict[key]
+                if value.ndim != 3 or value.size(0) != total:
+                    raise ValueError(f'{key} must contain all {total} experts, got shape {tuple(value.shape)}')
 
     def set_state_dict(self, tenant_adapter_name: str, state_dict: dict[str, torch.Tensor]) -> set[str]:
         # Same tolerance as get_state_dict for plain-LoRA load paths.

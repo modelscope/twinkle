@@ -73,13 +73,15 @@ class MultiLoraTaskHeadSlots:
     #: The plain python attributes a bind narrows, restored on release with the weights.
     _LEAF_ATTRS = ('num_labels', 'squeeze_single')
 
-    def build(self, host: torch.nn.Module, builders: Dict[str, Callable[[], torch.nn.Module]]) -> None:
+    def build(self, host: torch.nn.Module, builders: Dict[str, Callable[[], torch.nn.Module]], *,
+              defer_initial_weights: bool = False) -> None:
         """Pre-allocate every slot as a ``ModuleDict`` of the requested head kinds on ``host``;
         call BEFORE the wrap. Each builder returns one aligned, on-device head per call."""
         for slot in range(self.n_slots):
             heads = nn.ModuleDict({kind: build_head() for kind, build_head in builders.items()})
             setattr(host, f'task_head_slot_{slot}', heads)
-            self._initial_weights[slot] = self._snapshot(heads)
+            if not defer_initial_weights:
+                self._initial_weights[slot] = self._snapshot(heads)
         self._leaf_defaults = {
             kind: {name: getattr(head, name) for name in self._LEAF_ATTRS if hasattr(head, name)}
             for kind, head in heads.items()}
@@ -323,14 +325,16 @@ class MultiLoraTaskHeadSlots:
 
 class MultiLora:
 
-    def __init__(self, max_loras=5, max_r=32, max_length: int = 8192):
+    def __init__(self, max_loras=5, max_r=32, max_length: int = 8192, defer_initial_weights: bool = False):
         self.max_loras = max_loras
         self.max_r = max_r
         self.loras: List[LoraTenant] = []
         self.module: PeftModel
         self._active_adapters = []
         self.max_length = max_length
-        self.target_parameter_manager = TargetParameterLoraManager(max_loras=max_loras, max_r=max_r)
+        self.defer_initial_weights = defer_initial_weights
+        self.target_parameter_manager = TargetParameterLoraManager(max_loras=max_loras, max_r=max_r,
+                                                                  defer_initial_weights=defer_initial_weights)
         self.lora_layer_names: List[str] = []
 
     def _get_available_lora(self) -> Optional[LoraTenant]:
@@ -597,27 +601,27 @@ class MultiLora:
             raise RuntimeError(f'No lora available for tenant {tenant_adapter_name}. Max loras: {self.max_loras}')
         if config.r > self.max_r:
             raise RuntimeError(f'Too big rank for lora: {config.r}')
-        _available_lora.tenant_config = config
-        _available_lora.tenant_adapter_name = tenant_adapter_name
         if getattr(config, 'target_parameters', None):
             self.target_parameter_manager.acquire(
                 tenant_adapter_name=tenant_adapter_name,
                 slot_name=_available_lora.adapter_name,
                 config=config,
             )
+        _available_lora.tenant_config = config
+        _available_lora.tenant_adapter_name = tenant_adapter_name
         logger.info(f'Lora count: {len(self.loras)}, available lora: {self._count_available_loras()}')
         return _available_lora.adapter_name
 
-    def release_lora(self, tenant_adapter_name: str) -> Optional[str]:
+    def release_lora(self, tenant_adapter_name: str) -> None:
         try:
             _lora = self.find_lora_by_tenant(tenant_adapter_name)
-            _lora.tenant_config = None
-            _lora.tenant_adapter_name = None
-            self._load_initial_weights(_lora.adapter_name)
-            self.target_parameter_manager.release(tenant_adapter_name)
-            logger.info(f'Lora count: {len(self.loras)}, available lora: {self._count_available_loras()}')
         except ValueError:
             return
+        self._load_initial_weights(_lora.adapter_name)
+        self.target_parameter_manager.release(tenant_adapter_name)
+        _lora.tenant_config = None
+        _lora.tenant_adapter_name = None
+        logger.info(f'Lora count: {len(self.loras)}, available lora: {self._count_available_loras()}')
 
     def has_lora(self, adapter_name: str) -> bool:
         return len([_lora for _lora in self.loras if _lora.tenant_adapter_name == adapter_name]) > 0
@@ -928,6 +932,10 @@ class MultiLora:
             self.lora_layer_names = [name for name, layer in module.named_modules() if isinstance(layer, Linear)]
         return module
 
+    def _reset_parameter(self, parameter):
+        # A deferred snapshot and its restore both use the same physical FSDP shard.
+        return parameter.to_local() if self.defer_initial_weights and hasattr(parameter, 'to_local') else parameter
+
     def save_initial_weights(self):
         for i in range(self.max_loras):
             lora_tenant = self.loras[i]
@@ -938,7 +946,8 @@ class MultiLora:
                     if self._is_target_parameter_lora_name(name):
                         continue
                     if pattern.search(name):
-                        lora_tenant.lora_A_weights[name] = self._read_param_tensor(parameter).clone().to('cpu')
+                        weight = self._read_param_tensor(self._reset_parameter(parameter))
+                        lora_tenant.lora_A_weights[name] = weight.detach().to('cpu', copy=True)
 
             if isinstance(self.module, list):
                 for _module in self.module:
@@ -1105,11 +1114,13 @@ class MultiLora:
                 if self._is_target_parameter_lora_name(name):
                     continue
                 if pattern_A.search(name):
+                    parameter = self._reset_parameter(parameter)
                     local_param = self._read_param_tensor(parameter)
                     if local_param is not None:
                         value = _lora.lora_A_weights[name].to(dtype=parameter.dtype, device=local_param.device)
                         self._write_param_tensor(parameter, value)
                 if pattern_B.search(name):
+                    parameter = self._reset_parameter(parameter)
                     local_param = self._read_param_tensor(parameter)
                     if local_param is not None:
                         self._write_param_tensor(parameter, torch.zeros_like(local_param))

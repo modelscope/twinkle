@@ -62,22 +62,38 @@ def npu_grouped_mm(input: torch.Tensor, weight_ekn: torch.Tensor, offs: torch.Te
 def _normalize_packed_expert_weights(module, input_dtype, hidden_dim):
     gate_up_proj = module.gate_up_proj.to(input_dtype)
     down_proj = module.down_proj.to(input_dtype)
-    if gate_up_proj.shape[1] == hidden_dim:
-        gate_up_weight = gate_up_proj
-    elif gate_up_proj.shape[2] == hidden_dim:
+    if gate_up_proj.ndim != 3 or down_proj.ndim != 3:
+        raise RuntimeError('Packed expert weights must be 3D: '
+                           f'gate_up_proj={tuple(gate_up_proj.shape)}, down_proj={tuple(down_proj.shape)}.')
+
+    # torch.nn.functional.linear stores weights as [out_features, in_features],
+    # while torch_npu.npu_grouped_matmul consumes [in_features, out_features].
+    # Infer one layout from *both* tensors instead of inspecting gate_up_proj in
+    # isolation.  DeepSeek-V4 has hidden_size == 2 * intermediate_size, so its
+    # gate_up_proj is square and either of its last two dimensions can look like
+    # the input dimension.  down_proj remains non-square and disambiguates it.
+    linear_layout = gate_up_proj.shape[2] == hidden_dim and down_proj.shape[1] == hidden_dim
+    grouped_mm_layout = gate_up_proj.shape[1] == hidden_dim and down_proj.shape[2] == hidden_dim
+    if linear_layout == grouped_mm_layout:
+        raise RuntimeError('Unable to determine packed expert weight layout: '
+                           f'gate_up_proj={tuple(gate_up_proj.shape)}, down_proj={tuple(down_proj.shape)}, '
+                           f'hidden_dim={hidden_dim}. Expected either Transformers/F.linear '
+                           '[E, out, in] tensors or grouped-matmul [E, in, out] tensors.')
+
+    if linear_layout:
         gate_up_weight = gate_up_proj.transpose(1, 2)
-    else:
-        raise RuntimeError(f'Unsupported gate_up_proj shape: {tuple(gate_up_proj.shape)}.')
-    if down_proj.shape[2] == hidden_dim:
-        down_weight = down_proj
-    elif down_proj.shape[1] == hidden_dim:
         down_weight = down_proj.transpose(1, 2)
     else:
-        raise RuntimeError(f'Unsupported down_proj shape: {tuple(down_proj.shape)}.')
+        gate_up_weight = gate_up_proj
+        down_weight = down_proj
     return gate_up_weight, down_weight
 
 
 def _get_cached_expert_weights(self, target_dtype, hidden_dim):
+    # A parametrization can produce a new merged LoRA weight with the same
+    # version counter on every call, especially during no-grad evaluation.
+    if torch.nn.utils.parametrize.is_parametrized(self):
+        return _normalize_packed_expert_weights(self, target_dtype, hidden_dim)
     requires_grad = (
         getattr(self.gate_up_proj, 'requires_grad', False) or getattr(self.down_proj, 'requires_grad', False))
     cache_attr = '_npu_expert_cache'
@@ -118,7 +134,11 @@ def npu_packed_moe_experts_forward(self, hidden_states, a, b):
     gate_up_weight, down_weight = _get_cached_expert_weights(self, hidden_states.dtype, hidden_dim)
 
     intermediate = GmmFunction.apply(permuted, tokens_per_expert, gate_up_weight)
-    activated = torch_npu.npu_swiglu(intermediate, dim=-1)
+    apply_gate = getattr(self, '_apply_gate', None)
+    if apply_gate is not None and getattr(apply_gate, '__name__', '') != '_default_apply_gate':
+        activated = apply_gate(intermediate)
+    else:
+        activated = torch_npu.npu_swiglu(intermediate, dim=-1)
     output = GmmFunction.apply(activated, tokens_per_expert, down_weight)
     next_states = torch_npu.npu_moe_token_unpermute(output, row_ids_map, probs=routing_weights)
     return next_states.view(*output_shape)

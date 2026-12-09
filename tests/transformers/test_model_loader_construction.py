@@ -60,3 +60,9 @@ def test_loader_builds_architecture_outside_transformers(tmp_path, monkeypatch, 
     empty = wrapper._init_empty_model_from_config(None, model_loader=loader, processor=tokenizer)
     assert all(p.device.type == 'meta' for p in empty.parameters())
     assert calls[-1] == 'meta'
+    if multi:
+        monkeypatch.setattr(cls, '_should_init_empty_pretrained_model_on_this_rank', lambda self: True)
+        peer = cls(model_id=str(tmp_path), model_loader=loader, mixed_precision='no', memory_efficient_init=True,
+                   max_loras=2, max_r=4, target_modules=['q_proj'], gradient_checkpointing=False)
+        assert calls[-2:] == ['processor', 'meta']
+        assert all(p.is_meta for p in peer.model.parameters())

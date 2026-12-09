@@ -52,10 +52,13 @@ class TrainingArguments(BaseModel):
     strategy: Literal["accelerate", "native_fsdp"] | None = None
     queue_config: TaskQueueConfig = Field(default_factory=TaskQueueConfig)
     node_selector: dict[str, str] = Field(default_factory=dict)
+    num_nodes: int = Field(default=1, gt=0, strict=True)
     max_length: int | None = Field(default=None, gt=0, strict=True)
     template: dict[str, Any] | None = None
     model_cls: str | None = None
     model_loader: str | None = None
+    fsdp_config: dict[str, Any] | None = None
+    memory_efficient_init: bool | None = Field(default=None, strict=True)
     gradient_checkpointing: bool | None = Field(default=None, strict=True)
     mixed_precision: Literal["no", "fp8", "fp16", "bf16"] | None = None
     # The readout family names the head task this deployment serves (see
@@ -102,6 +105,12 @@ class TrainingArguments(BaseModel):
     def validate_backend(self, backend: str, *, mode: str, hybrid=None) -> None:
         if self.strategy is not None and backend != "transformers":
             raise ValueError("strategy requires the transformers backend")
+        if self.fsdp_config is not None and backend != "transformers":
+            raise ValueError("fsdp_config requires the transformers backend")
+        if self.memory_efficient_init is not None and backend != "transformers":
+            raise ValueError("memory_efficient_init requires the transformers backend")
+        if getattr(self, "target_parameters", None) and (backend != "transformers" or mode != "lora" or hybrid):
+            raise ValueError("target_parameters requires a transformers multi-LoRA deployment")
         if self.gradient_checkpointing is not None and backend != "transformers":
             raise ValueError("gradient_checkpointing requires the transformers backend")
         if self.mixed_precision is not None and backend == "mock":
@@ -130,6 +139,7 @@ class LoraArguments(BaseModel):
     max_loras: int = Field(default=5, gt=0, strict=True)
     max_r: int = Field(default=32, gt=0, strict=True)
     target_modules: str | list[str] = "all-linear"
+    target_parameters: list[str] | None = None
     # Label capacity of the pre-allocated head on each multi-LoRA slot; tenants with more
     # labels are refused at bind time (raise the capacity and redeploy to serve them).
     max_num_labels: int = Field(default=100, gt=0, strict=True)
@@ -189,6 +199,8 @@ class TrainingModeConfig(TrainingArguments):
 
     @model_validator(mode="after")
     def _validate_resources(self):
+        if self.num_devices % self.num_nodes:
+            raise ValueError("num_devices must be divisible by num_nodes")
         if self.device_mesh.world_size() != self.num_devices:
             raise ValueError("device_mesh world_size must equal num_devices")
         return self
@@ -264,8 +276,11 @@ class TrainingModelConfig(BaseModel):
         if mode == "lora":
             fields.update(LoraArguments.model_fields)
         config = {key: getattr(args, key) for key in fields}
+        num_devices = args.device_group.get("ranks", args.nproc_per_node * args.num_nodes)
+        if args.num_nodes > 1 and num_devices != args.nproc_per_node * args.num_nodes:
+            raise ValueError("device_group.ranks must equal num_nodes * nproc_per_node for multi-node training")
         config.update(
-            num_devices=args.device_group.get("ranks", args.nproc_per_node),
+            num_devices=num_devices,
             device_mesh={**args.device_mesh, "device_type": device_type},
         )
         env_vars = {

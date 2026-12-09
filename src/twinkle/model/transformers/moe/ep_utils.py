@@ -162,7 +162,7 @@ def preprocess(
         dtype=num_local_tokens_per_expert.dtype,
         device=num_local_tokens_per_expert.device,
     )
-    dist.all_gather_into_tensor(num_global_tokens_per_expert, num_local_tokens_per_expert, group=ep_group)
+    dist.all_gather_into_tensor(num_global_tokens_per_expert.view(-1), num_local_tokens_per_expert, group=ep_group)
 
     # The collective may run on a separate stream (e.g. HCCL on NPU) unordered with host
     # reads; force a device sync before reading gathered results back on the host.
