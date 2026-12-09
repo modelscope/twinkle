@@ -49,9 +49,6 @@ class Driver:
     async def wait_operation(self, instance, ticket):
         await self.finish.wait()
 
-    async def load_weights(self, instance, path):
-        self.calls.append((instance.identity, {'base_path': path}))
-
     async def shutdown(self, instance):
         if self.fail_close:
             raise RuntimeError('death unconfirmed')
@@ -657,24 +654,21 @@ def full_checkpoint_path(root, name):
     return str(directory)
 
 
-
 @pytest.mark.asyncio
 async def test_public_full_checkpoint_does_not_mutate_pool(tmp_path):
     pool, driver, _ = setup(minimum=1, maximum=1)
     driver.finish.set()
     try:
-        with pytest.raises(RequestRejectedError, match='sampler management'):
+        with pytest.raises(RequestRejectedError, match='Full checkpoints are not supported'):
             await pool.request(request(), checkpoint=('owner', full_checkpoint_path(tmp_path, 'checkpoint')))
-        assert pool._base_path is None
         assert not pool._actions
-        assert not [payload for _, payload in driver.calls if 'base_path' in payload]
+        assert not driver.calls
     finally:
         await pool.shutdown()
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('kind', ['control', 'weights'])
-async def test_mutation_reserves_every_replica_against_idle_sweep(kind, tmp_path):
+async def test_mutation_reserves_every_replica_against_idle_sweep():
     pool, driver, clock = setup(minimum=1, maximum=2)
     driver.finish.set()
     await pool.initialize()
@@ -682,20 +676,16 @@ async def test_mutation_reserves_every_replica_against_idle_sweep(kind, tmp_path
     await settle_starts(pool)
     clock.now = 20
     entered, resume = asyncio.Event(), asyncio.Event()
-    invoke, load = driver.invoke, driver.load_weights
+    invoke = driver.invoke
 
     async def update(instance, *args):
         entered.set()
         await resume.wait()
         assert instance.state == 'READY'
-        return await (invoke(instance, *args) if kind == 'control' else load(instance, *args))
+        return await invoke(instance, *args)
 
-    if kind == 'control':
-        driver.invoke = update
-        task = asyncio.create_task(pool.request(request('twinkle/set_template')))
-    else:
-        driver.load_weights = update
-        task = asyncio.create_task(pool._mutate(full_path=full_checkpoint_path(tmp_path, 'B')))
+    driver.invoke = update
+    task = asyncio.create_task(pool.request(request('twinkle/set_template')))
     try:
         await asyncio.wait_for(entered.wait(), 1)
         await pool.sweep()
@@ -710,8 +700,8 @@ async def test_mutation_reserves_every_replica_against_idle_sweep(kind, tmp_path
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('stage', ['invoke', 'wait_operation', 'load_weights'])
-async def test_control_deadline_fences_all_participants(stage, tmp_path):
+@pytest.mark.parametrize('stage', ['invoke', 'wait_operation'])
+async def test_control_deadline_fences_all_participants(stage):
     pool, driver, _ = setup()
     driver.finish.set()
     pool.args.queue_config.execution_timeout = 0.03
@@ -722,11 +712,7 @@ async def test_control_deadline_fences_all_participants(stage, tmp_path):
         await resume.wait()
 
     setattr(driver, stage, blocked)
-    if stage == 'load_weights':
-        await pool.initialize()
-        task = asyncio.create_task(pool._mutate(full_path=full_checkpoint_path(tmp_path, 'B')))
-    else:
-        task = asyncio.create_task(pool.request(request('twinkle/set_template')))
+    task = asyncio.create_task(pool.request(request('twinkle/set_template')))
     try:
         await asyncio.wait_for(entered.wait(), 1)
         with pytest.raises(TimeoutError):
@@ -739,55 +725,6 @@ async def test_control_deadline_fences_all_participants(stage, tmp_path):
     finally:
         resume.set()
         await asyncio.gather(task, return_exceptions=True)
-        await pool.shutdown()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize('endpoint', ['twinkle/sample', 'twinkle/sample_stream', 'twinkle/encode', 'tinker/asample'])
-async def test_original_weights_restored_before_ordinary_request(endpoint, tmp_path):
-    pool, driver, _ = setup(minimum=1, maximum=1)
-    try:
-        checkpoint = full_checkpoint_path(tmp_path, 'checkpoint')
-        await pool.initialize()
-        await pool._mutate(full_path=checkpoint)
-        assert [payload['base_path'] for _, payload in driver.calls if 'base_path' in payload] == [checkpoint]
-
-        driver.finish.set()
-        assert (await pool.request(request(endpoint)))['status'] == 200
-        await settle_jobs(pool)
-        assert driver.calls[-2][1] == {'base_path': None}
-        assert driver.calls[-1][1]['endpoint'] == endpoint
-        assert not pool._actions
-    finally:
-        driver.finish.set()
-        await pool.shutdown()
-
-
-@pytest.mark.asyncio
-async def test_superseded_checkpoint_is_not_needed_to_start_new_replica(tmp_path):
-    pool, driver, _ = setup(minimum=1)
-    driver.finish.set()
-    first, second = (full_checkpoint_path(tmp_path, name) for name in ('A', 'B'))
-    valid = {first, second}
-    original = driver.load_weights
-
-    async def load(instance, path):
-        if path not in valid:
-            raise FileNotFoundError(path)
-        await original(instance, path)
-
-    driver.load_weights = load
-    try:
-        await pool.initialize()
-        for path in (first, second):
-            await pool._mutate(full_path=path)
-        valid.remove(first)
-        instance = pool._new_instance()
-        await pool.lifecycle.startups[instance.identity]
-        assert instance.state == 'READY'
-        assert [payload['base_path'] for identity, payload in driver.calls
-                if identity == instance.identity and 'base_path' in payload] == [second]
-    finally:
         await pool.shutdown()
 
 

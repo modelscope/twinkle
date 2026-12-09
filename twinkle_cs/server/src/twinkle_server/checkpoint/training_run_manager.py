@@ -139,13 +139,7 @@ class TrainingRunManager:
         data = self._read_info(model_id)
         if not data or not validate_ownership(self.token, data.get('model_owner', ''), data.get(MODEL_OWNER_SCHEME)):
             return None
-        self._fingerprint_legacy_owner(data)
         return TrainingRun.model_validate(data)
-
-    def _fingerprint_legacy_owner(self, data: dict[str, Any]) -> None:
-        if data.get(MODEL_OWNER_SCHEME) is None and validate_ownership(self.token, data.get('model_owner', '')):
-            data['model_owner'] = _token_fingerprint(self.token)
-            data[MODEL_OWNER_SCHEME] = MODEL_OWNER_HMAC
 
     def set_last_checkpoint(self, model_id: str, checkpoint: dict | None, *, is_sampler: bool) -> None:
         """Commit one checkpoint pointer without rewriting the run's storage location."""
@@ -158,7 +152,6 @@ class TrainingRunManager:
             if info:
                 field = 'last_sampler_checkpoint' if is_sampler else 'last_checkpoint'
                 info[field] = checkpoint
-                self._fingerprint_legacy_owner(info)
                 self._write_json_atomic(path, info)
         finally:
             release_lock(lock)
@@ -173,7 +166,6 @@ class TrainingRunManager:
             info = self._read_json_file(path)
             if info:
                 info['user_metadata'] = {**(info.get('user_metadata') or {}), **metadata}
-                self._fingerprint_legacy_owner(info)
                 self._write_json_atomic(path, info)
         finally:
             release_lock(lock)

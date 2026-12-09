@@ -232,9 +232,6 @@ class SamplerManagement(LazyCleanupMixin, TaskQueueMixin):
     async def operation_done(self, ticket):
         return await self.request_runtime.operation_done(ticket)
 
-    async def install_base_weights(self, path):
-        await self.request_runtime.install_base_weights(path)
-
     async def runtime_identity(self):
         return await self.request_runtime.runtime_identity()
 

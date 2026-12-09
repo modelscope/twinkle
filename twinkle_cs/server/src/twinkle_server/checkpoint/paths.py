@@ -83,14 +83,8 @@ def ensure_inside(base: Path, candidate: Path) -> Path:
     return candidate
 
 
-def validate_ownership(token: str, model_owner: str, scheme: str | None = None) -> bool:
+def validate_ownership(token: str, model_owner: str, scheme: str | None) -> bool:
     """True if the token matches the resource owner."""
-    if not token or not isinstance(model_owner, str) or not model_owner:
+    if scheme != MODEL_OWNER_HMAC or not token or not isinstance(model_owner, str) or not model_owner:
         return False
-    if scheme is None:
-        expected = token
-    elif scheme == MODEL_OWNER_HMAC:
-        expected = _token_fingerprint(token)
-    else:
-        return False
-    return hmac.compare_digest(expected.encode(), model_owner.encode())
+    return hmac.compare_digest(_token_fingerprint(token).encode(), model_owner.encode())

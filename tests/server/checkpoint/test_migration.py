@@ -6,6 +6,7 @@ import pytest
 from typer.testing import CliRunner
 
 from twinkle_server.checkpoint import create_checkpoint_manager
+from twinkle_server.checkpoint.paths import MODEL_OWNER_HMAC, MODEL_OWNER_SCHEME, _token_fingerprint
 from twinkle_server.cli.app import app
 
 
@@ -29,7 +30,8 @@ def _legacy_checkpoint(manager, save_dir, kind="weights", name="step", *, live=F
     field = "last_sampler_checkpoint" if kind == "sampler_weights" else "last_checkpoint"
     run._write_info("run", {
         "training_run_id": "run",
-        "model_owner": manager.token,
+        "model_owner": _token_fingerprint(manager.token),
+        MODEL_OWNER_SCHEME: MODEL_OWNER_HMAC,
         "base_model": "test-model",
         "save_dir": str(save_dir) if save_dir else None,
         field: record,
@@ -60,7 +62,8 @@ async def test_migration_dry_run_resume_and_checkpoint_lifecycle(tmp_path, monke
     assert not public.is_symlink()
     assert not (public.parent / ".versions").exists()
     assert json.loads((public / "checkpoint_metadata.json").read_text()) == record
-    assert native.training_run_manager._read_info("run")["model_owner"] == native.token
+    fingerprint = _token_fingerprint(native.token)
+    assert native.training_run_manager._read_info("run")["model_owner"] == fingerprint
 
     replace = Path.replace
 
@@ -82,7 +85,7 @@ async def test_migration_dry_run_resume_and_checkpoint_lifecycle(tmp_path, monke
     assert result.exit_code == 0, result.output
     migrated_run = native.training_run_manager.get_with_permission("run")
     assert migrated_run is not None
-    assert native.training_run_manager._read_info("run")["model_owner"] == migrated_run.model_owner != native.token
+    assert migrated_run.model_owner == fingerprint
     assert Path(native.resolve_checkpoint_dir(uri)).resolve(strict=True) == original
     if live:
         assert not public.is_symlink()
@@ -118,20 +121,23 @@ async def test_migration_dry_run_resume_and_checkpoint_lifecycle(tmp_path, monke
     assert not original.exists()
 
 
-def test_migration_accepts_fingerprinted_run_owner(tmp_path, monkeypatch):
+def test_migration_rejects_plaintext_run_owner(tmp_path, monkeypatch):
     root = tmp_path / "save"
     root.mkdir()
     monkeypatch.setattr("twinkle_server.checkpoint.training_run_manager.TWINKLE_DEFAULT_SAVE_DIR", str(root))
     manager = create_checkpoint_manager("owner")
-    _legacy_checkpoint(manager, None)
-    manager.training_run_manager.update_user_metadata("run", {})
-    run = manager.training_run_manager.get_with_permission("run")
-    assert run.model_owner != manager.token
-    result = CliRunner().invoke(app, ["migrate-checkpoints", "--save-root", str(root)])
-    assert result.exit_code == 0, result.output
+    public, _ = _legacy_checkpoint(manager, None)
+    runs = manager.training_run_manager
+    data = runs._read_info("run")
+    data.pop(MODEL_OWNER_SCHEME)
+    runs._write_info("run", {**data, "model_owner": manager.token})
+    result = CliRunner().invoke(app, ["migrate-checkpoints", "--save-root", str(root), "--apply"])
+    assert result.exit_code != 0
+    assert "Invalid run owner format" in result.output
+    assert not public.is_symlink()
 
 
-def test_migration_preserves_current_fingerprinted_owner(tmp_path, monkeypatch):
+def test_migration_preserves_current_user_metadata(tmp_path, monkeypatch):
     root = tmp_path / "save"
     root.mkdir()
     monkeypatch.setattr("twinkle_server.checkpoint.training_run_manager.TWINKLE_DEFAULT_SAVE_DIR", str(root))
@@ -141,8 +147,6 @@ def test_migration_preserves_current_fingerprinted_owner(tmp_path, monkeypatch):
     info = run_dir / "twinkle_metadata.json"
     stale = json.loads(info.read_text())
     manager.training_run_manager.update_user_metadata("run", {"label": "keep me"})
-    migrated = manager.training_run_manager.get_with_permission("run")
-    assert migrated.model_owner != manager.token
 
     import twinkle_server.checkpoint.migration as migration
 
@@ -150,7 +154,7 @@ def test_migration_preserves_current_fingerprinted_owner(tmp_path, monkeypatch):
     result = migration.migrate_checkpoints([root], apply=True)
     assert result[1] == 2
     updated = json.loads(info.read_text())
-    assert updated["model_owner"] == migrated.model_owner
+    assert updated["model_owner"] == stale["model_owner"]
     assert updated["user_metadata"] == {"label": "keep me"}
 
 

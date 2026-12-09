@@ -23,7 +23,6 @@ from twinkle_server.sampler.app import SamplerManagement
 from twinkle_server.sampler.concurrency import SamplerConcurrency
 from twinkle_server.sampler.tinker_handlers import _register_tinker_sampler_routes
 from twinkle_server.sampler.twinkle_handlers import _register_twinkle_sampler_routes
-from twinkle.utils import FullWeightLoadError
 from twinkle_server.task_queue.backend_gate import BackendGate
 from twinkle_server.config.task_queue import TaskQueueConfig
 from twinkle_server.exceptions import BackendBusyError, RequestRejectedError, ResourceNotFoundError
@@ -180,28 +179,6 @@ async def make_service():
 
 
 @pytest.mark.asyncio
-async def test_standalone_checkpoint_load_waits_for_ordinary_sampling(make_service, tmp_path):
-    from twinkle_server.sampler.weights import resolve_sampler_weights
-    checkpoint = tmp_path / '2'
-    checkpoint.mkdir()
-    (checkpoint / 'model.safetensors').touch()
-    service = make_service()
-    service.sampler.release.clear()
-    ref = await service.submit('twinkle')
-    await _until(service.sampler.entered.is_set)
-    loading = asyncio.create_task(resolve_sampler_weights(service, str(checkpoint), allow_full_checkpoint=True))
-    try:
-        await asyncio.sleep(.02)
-        assert service.sampler.loads == []
-        service.sampler.release.set()
-        assert _tokens(await service.result(ref), 'twinkle') == [7]
-        await loading
-        assert service.sampler.loads == [2]
-    finally:
-        service.sampler.release.set()
-        await asyncio.gather(loading, return_exceptions=True)
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize('dialects', [('tinker', 'tinker'), ('twinkle', 'twinkle'), ('tinker', 'twinkle')])
 @pytest.mark.parametrize('count', [1, 8, 32])
 async def test_real_routes_overlap_and_keep_request_results(make_service, dialects, count):
@@ -290,38 +267,6 @@ async def test_mutation_waits_for_both_dialects_generation(make_service):
         service.sampler.release.set()
         if mutation is not None:
             await asyncio.gather(mutation, return_exceptions=True)
-
-
-@pytest.mark.asyncio
-async def test_internal_full_loads_stay_exclusive(make_service, tmp_path):
-    from twinkle_server.sampler.weights import resolve_sampler_weights
-    for number in ['1', '2']:
-        (tmp_path / number).mkdir()
-        (tmp_path / number / 'model.safetensors').touch()
-    service = make_service()
-    entered = threading.Event()
-    release = threading.Event()
-    original = service.sampler.load_full_weights_from_path
-
-    def slow_load(path):
-        entered.set()
-        assert release.wait(3)
-        original(path)
-
-    service.sampler.load_full_weights_from_path = slow_load
-    try:
-        first = asyncio.create_task(resolve_sampler_weights(service, str(tmp_path / '1'), allow_full_checkpoint=True))
-        await _until(entered.is_set)
-        second = asyncio.create_task(resolve_sampler_weights(service, str(tmp_path / '2'), allow_full_checkpoint=True))
-        await _until(lambda: service.sampling_guard._waiting_writers == 1)
-        assert service.sampler.loads == []
-        release.set()
-        await asyncio.gather(first, second)
-        assert service.sampler.loads == [1, 2]
-    finally:
-        release.set()
-
-
 
 
 @pytest.mark.asyncio
@@ -424,29 +369,6 @@ async def test_data_plane_generation_blocks_mutations_through_collection(make_se
     finally:
         completed.set()
         await asyncio.gather(generation, *([mutation] if mutation is not None else []), return_exceptions=True)
-
-
-@pytest.mark.asyncio
-async def test_partial_checkpoint_failure_quarantines_changed_weights(make_service, tmp_path):
-    from twinkle_server.sampler.weights import resolve_sampler_weights
-    service = make_service()
-    (tmp_path / 'model.safetensors').touch()
-
-    def partial_load(path):
-        service.sampler.weight = 99
-        raise FullWeightLoadError('load failed after a weight was changed')
-
-    service.sampler.load_full_weights_from_path = partial_load
-    with pytest.raises(FullWeightLoadError):
-        await resolve_sampler_weights(service, str(tmp_path), allow_full_checkpoint=True)
-    ref = await service.submit('twinkle')
-    record = await service.result(ref)
-    assert record['failure'].reason_code == 'backend_gate_unavailable'
-    assert service.sampler.active == 0
-    with pytest.raises(BackendBusyError, match='checkpoint write failed'):
-        await service.check_health()
-
-
 
 
 @pytest.mark.asyncio

@@ -15,7 +15,6 @@ from .paths import (
     MODEL_OWNER_SCHEME,
     SAVE_DIR_POINTER_KEY,
     TRAIN_RUN_INFO_FILENAME,
-    _token_fingerprint,
 )
 from .training_run_manager import TrainingRunManager
 
@@ -74,18 +73,10 @@ def _normalize_run_record(record: dict, run_id: str, source: Path) -> dict:
     normalized = record.copy()
     owner = record.get("model_owner")
     scheme = record.get(MODEL_OWNER_SCHEME)
-    if not isinstance(owner, str):
-        raise ValueError(f"Expected a run owner in {source}")
-    if scheme is None:
-        fingerprint = _token_fingerprint(owner)
-    elif scheme == MODEL_OWNER_HMAC and re.fullmatch(r"[0-9a-f]{64}", owner):
-        fingerprint = owner
-    else:
+    if scheme != MODEL_OWNER_HMAC or not isinstance(owner, str) or not re.fullmatch(r"[0-9a-f]{64}", owner):
         raise ValueError(f"Invalid run owner format in {source}")
-    if fingerprint[:16] != source.parent.parent.name:
+    if owner[:16] != source.parent.parent.name:
         raise ValueError(f"Run owner or TWINKLE_TOKEN_SALT does not match {source}")
-    normalized["model_owner"] = fingerprint
-    normalized[MODEL_OWNER_SCHEME] = MODEL_OWNER_HMAC
     for field, kind in (("last_checkpoint", "weights"), ("last_sampler_checkpoint", "sampler_weights")):
         if record.get(field) is not None:
             normalized[field] = _normalize(record[field], run_id, kind, source)

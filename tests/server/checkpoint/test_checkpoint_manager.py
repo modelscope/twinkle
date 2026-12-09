@@ -6,14 +6,15 @@ import os
 import threading
 from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
-from twinkle_server.checkpoint.paths import (MODEL_OWNER_HMAC, MODEL_OWNER_SCHEME, TRAIN_RUN_INFO_FILENAME,
-                                             _token_fingerprint, validate_ownership)
 
-from twinkle_server.checkpoint import create_checkpoint_manager
+from twinkle_server.checkpoint import CheckpointManager, TrainingRunManager, create_checkpoint_manager
 from twinkle_server.checkpoint.checkpoint_manager import hold_checkpoint_for_read
-from twinkle_server.checkpoint import CheckpointManager, TrainingRunManager
+from twinkle_server.checkpoint.paths import (
+    MODEL_OWNER_HMAC, MODEL_OWNER_SCHEME, TRAIN_RUN_INFO_FILENAME, _token_fingerprint, validate_ownership,
+)
 from twinkle_server.exceptions import ResourceQuotaExceededError
 
 
@@ -22,56 +23,51 @@ def manager(monkeypatch, tmp_path):
     monkeypatch.setattr('twinkle_server.checkpoint.training_run_manager.TWINKLE_DEFAULT_SAVE_DIR', str(tmp_path))
     manager = create_checkpoint_manager('test-token')
     manager.training_run_manager._write_info('run', {
-        'training_run_id': 'run', 'model_owner': 'test-token', 'base_model': 'test-model', 'is_lora': True})
+        'training_run_id': 'run',
+        'model_owner': _token_fingerprint(manager.token),
+        MODEL_OWNER_SCHEME: MODEL_OWNER_HMAC,
+        'base_model': 'test-model',
+        'is_lora': True,
+    })
     return manager
 
 
 def test_new_run_metadata_never_writes_raw_token(monkeypatch, tmp_path):
-    from types import SimpleNamespace
-    from twinkle_server.checkpoint.training_run_manager import TrainingRunManager
     monkeypatch.setattr('twinkle_server.checkpoint.training_run_manager.TWINKLE_DEFAULT_SAVE_DIR', str(tmp_path))
     runs = TrainingRunManager('new-secret-token')
     config = SimpleNamespace(lora_config=None, base_model='model', user_metadata={}, save_dir=None)
     runs.save('run', config)
     metadata = (runs.get_model_dir('run') / TRAIN_RUN_INFO_FILENAME).read_text()
     assert 'new-secret-token' not in metadata
-    assert runs.get_with_permission('run').model_owner == _token_fingerprint('new-secret-token')
+    owner = runs.get_with_permission('run').model_owner
+    assert owner == _token_fingerprint('new-secret-token')
+    assert not validate_ownership('wrong-token', owner, MODEL_OWNER_HMAC)
     assert runs._read_info('run')[MODEL_OWNER_SCHEME] == MODEL_OWNER_HMAC
 
 
-def test_legacy_owner_reads_redact_without_dirtying_metadata(manager):
+def test_plaintext_owner_is_not_authorized(manager):
     runs = manager.training_run_manager
-    path = runs.get_model_dir('run') / TRAIN_RUN_INFO_FILENAME
-    original = path.read_bytes()
-    fingerprint = _token_fingerprint(manager.token)
-    assert runs.get_with_permission('run').model_owner == fingerprint
-    assert runs.list_runs().training_runs[0].model_owner == fingerprint
-    assert path.read_bytes() == original
+    data = runs._read_info('run')
+    data.pop(MODEL_OWNER_SCHEME)
+    runs._write_info('run', {**data, 'model_owner': manager.token})
+    assert runs.get_with_permission('run') is None
+    assert not runs.list_runs().training_runs
 
 
-def test_legacy_owner_reads_keep_pagination_order(manager):
+def test_run_listing_keeps_pagination_order(manager):
     runs = manager.training_run_manager
-    older = runs.get('run').model_dump(mode='json')
+    older = runs._read_info('run')
     runs._write_info('older', {**older, 'training_run_id': 'older'})
     for name, mtime in [('older', 1), ('run', 2)]:
         path = runs.get_model_dir(name) / TRAIN_RUN_INFO_FILENAME
         os.utime(path, (mtime, mtime))
 
-    first = runs.list_runs(limit=1, offset=0).training_runs[0]
+    page = runs.list_runs(limit=1, offset=0)
+    assert page.cursor.total_count == 2
+    first = page.training_runs[0]
     second = runs.list_runs(limit=1, offset=1).training_runs[0]
     assert (first.training_run_id, second.training_run_id) == ('run', 'older')
     assert first.model_owner == second.model_owner == _token_fingerprint(manager.token)
-
-
-def test_existing_metadata_write_fingerprints_legacy_owner(manager):
-    runs = manager.training_run_manager
-    runs.update_user_metadata('run', {'label': 'example'})
-    migrated = runs._read_info('run')
-    assert migrated[MODEL_OWNER_SCHEME] == MODEL_OWNER_HMAC
-    assert migrated['model_owner'] == _token_fingerprint(manager.token)
-    assert migrated['user_metadata'] == {'label': 'example'}
-    assert runs.get_with_permission('run').model_owner == migrated['model_owner']
-    assert not validate_ownership('wrong-token', migrated['model_owner'], MODEL_OWNER_HMAC)
 
 
 def _writer(value, fail=False):
