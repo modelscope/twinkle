@@ -32,7 +32,7 @@ These instructions help AI agents work productively in this repo. Focus on concr
 
 ## Developer Workflows
 - **Install:** Python 3.11–3.13. Install from the repository root with pip (editable):
-  - `pip install -e '.[test]' -e ./twinkle_cs/client -e ./twinkle_cs/server` (the `test` extra includes pytest and the CI-pinned ruff)
+  - `pip install -e '.[test]' -e ./twinkle_cs/client -e ./twinkle_cs/server` (the `test` extra includes pytest)
 - **Run tests:**
   - `pytest tests/infra/test_infra_graph.py`; CI runs `pytest -m "not slow"` on PRs and the full suite (including `slow`) on the schedule
 - **Local single-process dev:**
