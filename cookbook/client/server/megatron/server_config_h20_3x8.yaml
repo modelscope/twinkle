@@ -116,6 +116,7 @@ applications:
 
   # Each resident sampler has one pool instance containing two TP2 engines.
   # DP here is across Twinkle workers. Each vLLM engine sees just its two GPUs.
+  # The vLLM routed-expert connector requires prefix caching, which this profile leaves off.
   - name: sample-qwen38-27b
     import_path: sampler
     route_prefix: /api/v1/sampler/Qwen/Qwen3.8-27B
@@ -123,6 +124,7 @@ applications:
       model_id: *qwen27_weights
       node_selector: {twinkle-node: a}
       sampler_type: vllm
+      enable_router_replay: false
       min_replicas: 1
       max_replicas: 1
       nproc_per_node: 4
@@ -152,6 +154,7 @@ applications:
       model_id: *qwen4_weights
       node_selector: {twinkle-node: b}
       sampler_type: vllm
+      enable_router_replay: false
       min_replicas: 1
       max_replicas: 1
       nproc_per_node: 4
@@ -317,6 +320,7 @@ applications:
       model_id: *qwen4b_weights
       node_selector: {twinkle-node: c}
       sampler_type: vllm
+      enable_router_replay: false
       min_replicas: 1
       max_replicas: 1
       target_ongoing_requests: 8
