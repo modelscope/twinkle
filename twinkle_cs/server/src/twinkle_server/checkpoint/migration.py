@@ -9,8 +9,14 @@ from pydantic import ValidationError
 
 from twinkle.protocol.types.training import Checkpoint
 from twinkle.utils.parallel import FileLock
-from .paths import (CHECKPOINT_INFO_FILENAME, MODEL_OWNER_HMAC, MODEL_OWNER_SCHEME, SAVE_DIR_POINTER_KEY,
-                    TRAIN_RUN_INFO_FILENAME, _token_fingerprint)
+from .paths import (
+    CHECKPOINT_INFO_FILENAME,
+    MODEL_OWNER_HMAC,
+    MODEL_OWNER_SCHEME,
+    SAVE_DIR_POINTER_KEY,
+    TRAIN_RUN_INFO_FILENAME,
+    _token_fingerprint,
+)
 from .training_run_manager import TrainingRunManager
 
 _PENDING_PREFIX = ".migrating-"
