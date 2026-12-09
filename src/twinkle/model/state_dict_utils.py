@@ -2,9 +2,12 @@
 from __future__ import annotations
 
 import copy
+import json
+import os
 from typing import Any, Callable, Dict, Mapping
 
 import torch
+from safetensors import safe_open
 
 LORA_STATE_KEY_MARKERS = ('lora_A', 'lora_B', 'lora_embedding')
 #: PEFT wraps a fully-trained module copy as ``<parent>.modules_to_save.<adapter>.<module>``.
@@ -231,3 +234,35 @@ def convert_checkpoint_keys_to_runtime(model, state_dict: dict) -> dict:
         for target, param in realized.items():
             expanded[target] = param[0] if isinstance(param, list) else param
     return expanded
+
+
+def checkpoint_weight_keys(output_dir: str) -> set[str] | None:
+    """Weight keys written under ``output_dir``; ``None`` when no safetensors file exists."""
+    index_path = os.path.join(output_dir, 'model.safetensors.index.json')
+    if os.path.isfile(index_path):
+        with open(index_path) as f:
+            return set(json.load(f)['weight_map'])
+    weights_path = os.path.join(output_dir, 'model.safetensors')
+    if not os.path.isfile(weights_path):
+        return None
+    with safe_open(weights_path, framework='pt') as f:
+        return set(f.keys())
+
+
+def _is_prefixed_of(key: str, expected: set[str]) -> bool:
+    parts = key.split('.')
+    return any('.'.join(parts[i:]) in expected for i in range(1, len(parts)))
+
+
+def verify_saved_checkpoint_keys(output_dir: str, expected_keys: set[str]) -> set[str] | None:
+    """Return saved keys that are an expected key plus an extra prefix.
+
+    ``save_pretrained`` may re-apply the model's load-time renaming, so weights can land on disk
+    prefixed while ``config.json`` declares the unwrapped architecture; such a checkpoint is not
+    loadable outside twinkle. Keys the collector adds on purpose (e.g. ``HostEmbedding`` tables)
+    are part of ``expected_keys`` and are never reported.
+    """
+    saved = checkpoint_weight_keys(output_dir)
+    if saved is None:
+        return None
+    return {key for key in saved - expected_keys if _is_prefixed_of(key, expected_keys)} or None

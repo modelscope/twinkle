@@ -38,7 +38,7 @@ from twinkle.metric import Accuracy, LossMetric, Metric, TrainMetric
 from twinkle.model.base import (ModelLoaderProtocol, TrainableModel, rotate_checkpoints, stage_checkpoint_args,
                                 write_task_head_checkpoint)
 from twinkle.model.state_dict_utils import (convert_checkpoint_keys_to_runtime, is_trainable_tokens_key,
-                                            normalize_adapter_keys)
+                                            normalize_adapter_keys, verify_saved_checkpoint_keys)
 from twinkle.model.micro_batch import (
     MicroBatchConfig,
     agree_micro_batch_count,
@@ -2727,6 +2727,12 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                 model.save_pretrained(
                     checkpoint_dir, state_dict=processed_state_dict, is_main_process=True,
                     **save_kwargs)
+                # save_pretrained may re-apply the model's load-time renaming, so compare with what
+                # was handed in rather than with the model: prefixed keys are not loadable elsewhere.
+                prefixed = verify_saved_checkpoint_keys(checkpoint_dir, set(processed_state_dict))
+                if prefixed:
+                    logger.warning(f'{checkpoint_dir} has {len(prefixed)} prefixed key(s) '
+                                   f'(e.g. {sorted(prefixed)[:3]}); native transformers / vLLM may fail to load it.')
             tokenizer.save_pretrained(checkpoint_dir)
             write_task_head_checkpoint(checkpoint_dir, head_state)
             stage_checkpoint_args(output_dir, lease)
