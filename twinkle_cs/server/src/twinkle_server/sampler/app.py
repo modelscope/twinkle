@@ -340,11 +340,15 @@ def build_sampler_app(model_id: str,
         SamplerManagement,
         deploy_options,
         deployment_name='SamplerManagement',
-        bind_args=(model_id, nproc_per_node, device_group, device_mesh, sampler_type, engine_args, queue_config,
-                   data_plane_url),
-        # ``template`` / ``adapters`` are named parameters, not in ``kwargs``; forward them
-        # explicitly or the pinned-template / deployed-adapter branches never run.
-        bind_kwargs={**kwargs, 'template': template, 'adapters': adapters},
+        bind_args=(model_id, nproc_per_node, device_group, device_mesh, sampler_type),
+        bind_kwargs={
+            **kwargs,
+            'engine_args': engine_args,
+            'queue_config': queue_config,
+            'data_plane_url': data_plane_url,
+            'template': template,
+            'adapters': adapters,
+        },
     )
 
 
