@@ -925,6 +925,8 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
                 outputs = ModelOutput(embeddings=embeddings)
             else:
                 logits = unpacked_logits if unpacked_logits is not None else output_tensor
+                if compute_loss and unpacked_logits is None and getattr(loss_instance, 'requires_full_vocab_logits', False):
+                    logits = _gather_vocab_parallel(logits)
                 if getattr(loss_instance, 'require_values', False):
                     # The value task: per-token V(s_t) rides the logits channel internally, but its
                     # loss reads it as 'values' (same key mapping as the transformers backend).
@@ -1163,7 +1165,8 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
                         _outputs['logits'] = unpacked_logits
                     elif getattr(_loss_instance, 'require_logits', False) or 'logits' in output_fields:
                         # Logit readers (score centering, SDAR) need the full sequence, like logps above.
-                        _outputs['logits'] = processor.postprocess_tensor_cp(output_tensor, cu_seqlens=cu_seqlens_q)
+                        _outputs['logits'] = _gather_vocab_parallel(
+                            processor.postprocess_tensor_cp(output_tensor, cu_seqlens=cu_seqlens_q))
                     batch, _outputs = processor.unpack_packed_sequences(batch, _outputs, task=task)
                     logps = _outputs['logps']
                     entropies = _outputs.get('entropies')

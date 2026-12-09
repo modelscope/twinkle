@@ -1,7 +1,9 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 import json
 import os
+import sys
 import tempfile
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -28,6 +30,7 @@ from twinkle.utils.torch_utils import (
 from twinkle.utils.network import find_free_port
 from twinkle.utils.utils import (
     call_with_supported_kwargs,
+    collect,
     copy_files_by_pattern,
     has_signature_parameter,
     signature_info,
@@ -680,6 +683,26 @@ class TestFilterFromConfigKwargs:
         assert 'trust_remote_code' not in result
         assert result['num_layers'] == 12
         assert result['hidden_size'] == 768
+
+
+class TestCollect:
+
+    def test_stashed_refs_inside_a_lazy_result_are_materialized(self, monkeypatch):
+        class ObjectRef:
+            __module__ = 'ray'
+
+            def __init__(self, value):
+                self.value = value
+
+        monkeypatch.setitem(sys.modules, 'ray', SimpleNamespace(ObjectRef=ObjectRef, get=lambda ref: ref.value))
+        ref = ObjectRef({'labels': [1, 2]})
+
+        class LazyResult:
+
+            def result(self):
+                return [ref, {'teacher': ref}]
+
+        assert collect(LazyResult()) == [{'labels': [1, 2]}, {'teacher': {'labels': [1, 2]}}]
 
 
 # --- safetensors (StreamingSaver without real GPU) ---

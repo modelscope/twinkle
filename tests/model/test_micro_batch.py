@@ -851,6 +851,21 @@ class TestSelectBatch:
         value = ['a', 'b', 'c']
         assert select_batch(value, [2, 0], 3) == ['c', 'a']
 
+    def test_per_sample_2d_tensors_are_not_flattened_into_token_rows(self):
+        import torch
+        value = [torch.full((2, 3), 1.0), torch.full((1, 3), 2.0)]
+        selected = select_batch(value, [1], 2)
+        assert len(selected) == 1
+        torch.testing.assert_close(selected[0], value[1])
+
+    def test_grouped_token_rows_with_foreign_length_are_flattened(self):
+        import torch
+        value = [torch.full((2, 3), 1.0), torch.full((1, 3), 2.0)]
+        selected = select_batch(value, [2, 0], 3)
+        assert len(selected) == 2
+        torch.testing.assert_close(selected[0], value[1][0])
+        torch.testing.assert_close(selected[1], value[0][0])
+
     def test_list_with_foreign_length_is_returned_untouched(self):
         value = ['a', 'b']
         result = select_batch(value, [0], 3)

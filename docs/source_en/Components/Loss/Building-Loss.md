@@ -65,6 +65,8 @@ The call with `finalize_gradients=False` only accumulates gradients, without syn
 | Supervised training | `CrossEntropyLoss`, `ChannelLoss`, `ChunkedCrossEntropyLoss`, `LigerFusedLinearCrossEntropyLoss`, `MSELoss` | [Cross-Entropy](CrossEntropy.md), [Chunked Cross-Entropy](ChunkedCrossEntropy.md), [MSE Loss](MSELoss.md), [Fused and Grouped Loss](Fused-and-Grouped-Loss.md) |
 | Policy gradient | `GRPOLoss`, `PPOLoss`, `GSPOLoss`, `CISPOLoss`, `DISLoss`, `BNPOLoss`, `DRGRPOLoss`, `SAPOLoss`, `REALLoss`, `GPGLoss`, `DROLoss`, `GeoMeanLoss`, `DPPOTVLoss`, `DPPOKLLoss`, `ClipCovLoss`, `KLCovLoss`, `LigerFusedLinearGRPOLoss` | [GRPO Loss](GRPOLoss.md), [Policy Gradient Variants](Policy-Gradient-Variants.md), [Fused and Grouped Loss](Fused-and-Grouped-Loss.md) |
 | Preference optimization | `DPOLoss`, `KTOLoss`, `SimPOLoss`, `CPOLoss`, `ORPOLoss` | [DPO Loss](DPOLoss.md) |
-| Distillation | `GKDLoss`, `OPSDLoss`, `MOPDLoss` | [GKD Loss](GKDLoss.md), [Distillation Loss](Distillation-Loss.md) |
+| Distillation | `GKDLoss`, `OPSDLoss` | [GKD Loss](GKDLoss.md), [Distillation Loss](Distillation-Loss.md) |
 | Embedding | `InfonceLoss`, `CosineSimilarityLoss`, `ContrastiveLoss`, `OnlineContrastiveLoss` | [InfoNCE Loss](InfoNCELoss.md), [Embedding Loss Variants](Embedding-Loss-Variants.md) |
 | Ranking / classification / scoring | `PointwiseRerankerLoss`, `ListwiseRerankerLoss`, `SeqClsLoss`, `RewardLoss`, `PPOValueLoss` | [Ranking and Classification Losses](Ranking-and-Classification-Loss.md) |
+
+Teacher scoring is shared by GKD and GRPO objectives through `twinkle.teacher`; see [Teacher scoring components](Distillation-Loss.md).

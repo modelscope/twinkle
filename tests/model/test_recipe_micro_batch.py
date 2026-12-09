@@ -10,7 +10,6 @@ from twinkle.loss.cross_entropy import CrossEntropyLoss
 from twinkle.loss.chunked_cross_entropy import ChunkedCrossEntropyLoss
 from twinkle.loss.gkd import GKDLoss
 from twinkle.loss.liger_fused_linear_cross_entropy import LigerFusedLinearCrossEntropyLoss
-from twinkle.loss.mopd import MOPDLoss
 from twinkle.loss.reward import RewardLoss
 from twinkle.loss.seq_cls import SeqClsLoss
 from .test_grpo_micro_batch import TrainingHarness, data
@@ -69,40 +68,6 @@ def test_token_losses_match_explicit_fixed_micro_batches(factory):
         teacher_logits=torch.zeros(len(rows), max(len(row["labels"]) for row in rows), 2),
     )
     torch.testing.assert_close(internal.normalized_gradient(), baseline.normalized_gradient())
-
-
-def test_multi_teacher_slicing_preserves_teacher_axis_and_global_weights():
-    # Teacher count deliberately equals batch size: the outer teacher axis must never be sliced.
-    kwargs = {
-        "teacher_logps": [[[1.0], [2.0]], [[3.0], [4.0]]],
-        "teacher_weights": [0.25, 0.75],
-        "advantages": [5.0, 6.0],
-    }
-    micro = MOPDLoss().micro_batch_kwargs(kwargs, [1], 2)
-    assert micro["teacher_logps"] == [[[2.0]], [[4.0]]]
-    assert micro["teacher_weights"] == [0.25, 0.75]
-    assert micro["advantages"] == [6.0]
-
-
-def test_multi_teacher_signals_are_sliced_by_samples_across_dp_then_micro_batches():
-    from twinkle.infra.dispatch import _dispatch_args
-
-    mesh = SimpleNamespace(
-        world_size=2,
-        get_data_rank_from_global_rank=lambda rank: rank,
-        get_slice=lambda length, rank: slice(rank * length // 2, (rank + 1) * length // 2),
-    )
-    kwargs = {
-        "inputs": list(range(8)),
-        "teacher_logps": {0: [[i] for i in range(8)], 1: [[i + 10] for i in range(8)]},
-        "teacher_weights": (0.25, 0.75),
-    }
-    dispatched = _dispatch_args([None, None], "slice_dp", "all", mesh, (), kwargs)
-    rank_one = dispatched[1][2]
-    assert rank_one["inputs"] == [4, 5, 6, 7]
-    assert rank_one["teacher_weights"] == (0.25, 0.75)
-    micro = MOPDLoss().micro_batch_kwargs(rank_one, [2, 3], 4)
-    assert micro["teacher_logps"] == {0: [[6], [7]], 1: [[16], [17]]}
 
 
 @pytest.mark.parametrize("factory", [

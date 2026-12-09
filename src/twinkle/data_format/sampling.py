@@ -65,7 +65,7 @@ class SamplingParams:
             if not isinstance(self.max_tokens, int):
                 raise ValueError(f"max_tokens must be an int or None, got {type(self.max_tokens)}")
             if self.max_tokens < 0:
-                raise ValueError(f"max_tokens must be >= 1, got {self.max_tokens}")
+                raise ValueError(f"max_tokens must be >= 0, got {self.max_tokens}")
 
         if not isinstance(self.repetition_penalty, (int, float)):
             raise ValueError(f"repetition_penalty must be a number, got {type(self.repetition_penalty)}")

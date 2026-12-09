@@ -1,6 +1,6 @@
 # 蒸馏损失
 
-`OPSDLoss` 与 `MOPDLoss` 是 on-policy 蒸馏：在学生自己生成的 token 上，把学生的逐 token 概率拉向教师。它们不需要整词表 logits，只比较采样 token 的 log 概率，因此教师可以是任何能对同一批 token 打分的模型或 API。全词表散度的蒸馏用 [GKD 损失](GKDLoss.md)。
+`OPSDLoss` 是 on-policy 蒸馏：在学生自己生成的 token 上，把学生的逐 token 概率拉向教师。它不需要整词表 logits，只比较采样 token 的 log 概率，因此教师可以是任何能对同一批 token 打分的模型或 API。全词表散度的蒸馏用 [GKD 损失](GKDLoss.md)。
 
 ## OPSDLoss
 
@@ -16,18 +16,25 @@ On-Policy Self-Distillation（arxiv 2601.18734）：同一个模型分别扮演�
 
 forward 关键字：`teacher_logps`，或走参考通道的 `ref_logps`。必须是 **response-only** 形式（每个可训练 token 一个 logp，与学生的计分 mask 对齐），教师与学生的 prompt 长度不同，不能传整条右 padding 的序列。
 
-## MOPDLoss
+## Teacher 打分组件
 
-Multi-Teacher On-Policy Distillation（arxiv 2606.30406）：把 OPSD 推广到 K 个领域教师。K 路 `teacher_logps` 先融合成一个目标分布——按权重对教师概率做加权平均（log 空间用 `logsumexp` 稳定计算）：
+`twinkle.teacher` 提供 GKD 与 GRPO teacher 目标共用的后端无关 teacher 层：
 
-`teacher_logp_mix = log Σ_k w_k · p_k`
-
-再用 OPSD 的同一 k3 代理把学生拉向这个混合分布。用概率混合而不是逐教师损失求和或几何平均：目标仍是单个分布，损失尺度不随 K 增长；教师意见不一致时混合比"专家乘积"更宽容。
-
-forward 关键字：
-
-| 键 | 含义 |
+| 组件 | 职责 |
 |---|---|
-| `teacher_logps` | K 路教师通道的列表，每路都是 response-only 形式且描述同一批 token；传单路（tensor 或列表）时直接退化为 `OPSDLoss` |
-| `teacher_weights` | 长度 K 的非负权重，归一化到和为 1；`None` 时均匀 `1/K` |
-| `ref_logps` | 单教师时的参考通道回退，同 OPSD |
+| `ModelTeacherScorer` | 以 `output_frame='response'` 运行冻结模型，返回 full-vocab logits 或 teacher top-k support。 |
+| `SamplerTeacherScorer` | 使用 `SamplingParams(max_tokens=0, prompt_logprobs=K)`，返回 sampled-token logps 或 top-k prompt logprobs；不能提供 full-vocab logits。 |
+| `TeacherCluster` | 每个样本只路由到一个 scorer，恢复原始行顺序，并在 teacher 编码前应用可选 privileged view。 |
+| `TeacherScores` | 在 response frame 中承载 `logits`、`topk_indices`、`topk_logprobs` 或 `logps`，并转换为 GKD forward 关键字。 |
+
+```python
+from twinkle.teacher import ModelTeacherScorer, TeacherCluster
+
+teacher = TeacherCluster([
+    ModelTeacherScorer(model=teacher_model, micro_batch_size=1, vocab_size=student_vocab_size),
+])
+scores = teacher.score_gkd(features, topk=None)  # None 表示 full vocabulary
+model.forward_backward(inputs=features, **scores.gkd_kwargs(topk=None, apply_sft_loss=False))
+```
+
+Teacher 与 student 的 response token ids 必须完全一致。privileged prompt 或图像只能替换 teacher 输入。多教师使用路由 tag，不做加权混合；缺失或未知 tag 会 fail-fast。sampler teacher 的 `max_model_len` 必须覆盖 prompt + response + 1 个 scoring token，top-k 宽度不得超过引擎 `max_logprobs`。

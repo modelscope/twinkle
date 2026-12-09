@@ -385,6 +385,10 @@ def select_batch(value: Any, indices: list[int], batch_size: int) -> Any:
     if isinstance(value, dict):
         return {key: select_batch(item, indices, batch_size) for key, item in value.items()}
     if isinstance(value, (list, tuple)):
+        # A matching outer length is already sample-aligned; 2-D entries may be per-sample logits.
+        if len(value) == batch_size:
+            return [value[index] for index in indices] if isinstance(value, list) else tuple(
+                value[index] for index in indices)
         # Per-token rows may arrive grouped per micro-batch / DP rank ([rows, tokens] each); index
         # them by sample only once every group is split into its rows.
         from twinkle.utils.rl_tensor_utils import flatten_row_groups

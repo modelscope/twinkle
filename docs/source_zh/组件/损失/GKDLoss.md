@@ -33,3 +33,5 @@ model.forward_backward(inputs, teacher_topk_logprobs=lp, teacher_topk_indices=id
 | `apply_sft_loss` | 本行数据来自标注数据集时置 `True`，附加 `sft_alpha × SFT` 项；学生自生成行保持纯蒸馏 |
 
 教师输入二选一：`teacher_logits`，或 `teacher_topk_logprobs` + `teacher_topk_indices`；都没有时报错。学生 logits 与 labels 长度不一致时按 labels 右对齐（多模态模型的额外前缀 logits 被裁掉），教师输入过长时同样截齐。
+
+教师张量采用 response frame。服务端边界允许两种 top-k 行表示：dense 行 padding 到编码输入长度，或 response-framed 的 list（每个 response position 一行）；同一 batch 不能混用。`TeacherCluster` 会生成 `GKDLoss` 所需的表示。

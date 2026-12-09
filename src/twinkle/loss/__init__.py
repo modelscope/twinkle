@@ -16,7 +16,6 @@ from .kl_cov import KLCovLoss
 from .infonce import ContrastiveLoss, CosineSimilarityLoss, EmbeddingLoss, InfonceLoss, OnlineContrastiveLoss
 from .liger_fused_linear_cross_entropy import LigerFusedLinearCrossEntropyLoss
 from .liger_fused_linear_grpo import LigerFusedLinearGRPOLoss
-from .mopd import MOPDLoss
 from .mse import MSELoss
 from .opsd import OPSDLoss
 from .reranker import ListwiseRerankerLoss, PointwiseRerankerLoss
@@ -54,9 +53,8 @@ torch_loss_mapping = {
     'geo_mean': GeoMeanLoss,
     'clip_cov': ClipCovLoss,
     'kl_cov': KLCovLoss,
-    # Self-distillation losses
+    # Self-distillation loss
     'opsd': OPSDLoss,
-    'mopd': MOPDLoss,
     # DPO family losses
     'dpo': DPOLoss,
     'kto': KTOLoss,
