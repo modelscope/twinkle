@@ -1,5 +1,5 @@
 Patch
-===============
+=====
 .. toctree::
    :maxdepth: 1
 

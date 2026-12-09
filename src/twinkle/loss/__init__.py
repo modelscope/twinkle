@@ -1,39 +1,77 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 from .base import Loss
+from .channel import ChannelLoss
 from .chunked_cross_entropy import ChunkedCrossEntropyLoss
+from .chunked_linear_cross_entropy import ChunkedLinearCrossEntropyLoss
+from .clip_cov import ClipCovLoss
 from .cross_entropy import CrossEntropyLoss
-from .dpo import CPOLoss, DPOLoss, ORPOLoss, SimPOLoss
+from .dpo import CPOLoss, DPOLoss, KTOLoss, ORPOLoss, SimPOLoss
+from .dppo import DPPOKLLoss, DPPOTVLoss
+from .dro import DROLoss
+from .geo_mean import GeoMeanLoss
 from .gkd import GKDLoss
-from .grpo import BNPOLoss, CISPOLoss, DRGRPOLoss, GRPOLoss, GSPOLoss, PPOLoss, SAPOLoss
-from .infonce import InfonceLoss
+from .gpg_loss import GPGLoss
+from .grpo import BNPOLoss, CISPOLoss, DISLoss, DRGRPOLoss, GRPOLoss, GSPOLoss, PPOLoss, REALLoss, SAPOLoss
+from .infonce import ContrastiveLoss, CosineSimilarityLoss, EmbeddingLoss, InfonceLoss, OnlineContrastiveLoss
+from .kl_cov import KLCovLoss
 from .liger_fused_linear_cross_entropy import LigerFusedLinearCrossEntropyLoss
+from .liger_fused_linear_grpo import LigerFusedLinearGRPOLoss
 from .mse import MSELoss
 from .opsd import OPSDLoss
+from .reranker import ListwiseRerankerLoss, PointwiseRerankerLoss
+from .reward import RewardLoss
+from .seq_cls import SeqClsLoss
 from .value import PPOValueLoss
 
 torch_loss_mapping = {
     'mse': MSELoss,
+    'channel': ChannelLoss,
     'chunked_cross_entropy': ChunkedCrossEntropyLoss,
+    'chunked_linear_cross_entropy': ChunkedLinearCrossEntropyLoss,
     'cross_entropy': CrossEntropyLoss,
     'liger_fused_linear_cross_entropy': LigerFusedLinearCrossEntropyLoss,
+    'liger_fused_linear_grpo': LigerFusedLinearGRPOLoss,
     # KD losses
     'gkd': GKDLoss,
     # RL losses
     'grpo': GRPOLoss,
+    # Registered by name for the webui loss component (the PPO preset ships kind='ppo');
+    # dev recipes resolve PPO policy training to GRPOLoss instead -- both intentional.
     'ppo': PPOLoss,
     'ppo_value': PPOValueLoss,
     'gspo': GSPOLoss,
     'sapo': SAPOLoss,
     'cispo': CISPOLoss,
+    'dis': DISLoss,
     'bnpo': BNPOLoss,
     'dr_grpo': DRGRPOLoss,
-    # Self-distillation losses
+    'real': REALLoss,
+    'gpg': GPGLoss,
+    'dro': DROLoss,
+    'dppo_tv': DPPOTVLoss,
+    'dppo_kl': DPPOKLLoss,
+    'geo_mean': GeoMeanLoss,
+    'clip_cov': ClipCovLoss,
+    'kl_cov': KLCovLoss,
+    # Self-distillation loss
     'opsd': OPSDLoss,
     # DPO family losses
     'dpo': DPOLoss,
+    'kto': KTOLoss,
     'simpo': SimPOLoss,
     'cpo': CPOLoss,
     'orpo': ORPOLoss,
+    # Reward model (pairwise Bradley-Terry)
+    'reward': RewardLoss,
+    'rm': RewardLoss,
     # Embedding / contrastive losses
     'infonce': InfonceLoss,
+    'cosine_similarity': CosineSimilarityLoss,
+    'contrastive': ContrastiveLoss,
+    'online_contrastive': OnlineContrastiveLoss,
+    # Reranker (cross-encoder) losses
+    'pointwise_reranker': PointwiseRerankerLoss,
+    'listwise_reranker': ListwiseRerankerLoss,
+    # Sequence classification
+    'seq_cls': SeqClsLoss,
 }

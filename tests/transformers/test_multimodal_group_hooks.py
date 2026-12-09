@@ -1,4 +1,4 @@
-"""Exercise real Qwen3.5 template hooks with multiple optimizer-backed groups."""
+# Copyright (c) ModelScope Contributors. All rights reserved.
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -6,6 +6,7 @@ import pytest
 import torch
 from transformers import ProcessorMixin
 
+from twinkle.model.transformers.strategy.base import TransformerStrategyBase
 from twinkle.model.transformers.transformers import TransformersModel
 from twinkle.processor import InputProcessor
 from twinkle.template.qwen3_5_vl import Qwen3_5Template
@@ -36,7 +37,11 @@ class VisionLanguageModel(torch.nn.Module):
 
 class EncodedProcessor(InputProcessor):
     def __call__(self, inputs, **kwargs):
-        return dict(inputs)
+        # The processor receives a one-row list and must collate the rows back into a single
+        # dict; passing the list through would make dict(inputs) misread the row's keys.
+        rows = inputs if isinstance(inputs, list) else [inputs]
+        assert len(rows) == 1, 'this stand-in collates exactly one row'
+        return dict(rows[0])
 
 
 @pytest.fixture
@@ -44,12 +49,18 @@ def wrapper():
     model = VisionLanguageModel()
     wrapper = object.__new__(TransformersModel)
     torch.nn.Module.__init__(wrapper)
+    # forward() reads mixed_precision via _compute_precision_autocast; a __new__ shell must
+    # carry it. 'no' keeps the fp32 no-autocast behavior.
+    wrapper.mixed_precision = 'no'
     wrapper.model = model
     wrapper.active_group = 'b'
     wrapper.device_mesh = None
     wrapper.hf_config = model.config
     wrapper.sp_strategy = None
     wrapper._model_wrapped = False
+    # ``_lazy_wrap_model`` reads ``model_arch['aligner']`` by subscript. ``__init__`` normalizes
+    # these three roles to lists, so a shell that skips ``__init__`` has to carry the same shape.
+    wrapper.model_arch = {'language_model': [], 'vision_tower': [], 'aligner': []}
     wrapper._enable_expert_parallel = False
     wrapper._gdn_padding_free_enabled = False
     wrapper._maybe_apply_expert_parallel = lambda: None
@@ -59,16 +70,21 @@ def wrapper():
         capture_pre_ep_state_if_needed=lambda *args, **kwargs: None,
         wrap_model=lambda model, *optimizers: (model, *optimizers),
         unwrap_model=lambda model: model,
+        readout_forward=TransformerStrategyBase.readout_forward.__get__(wrapper),
     )
     groups = {}
     for name, parameter in zip(('a', 'b'), model.lm_head.parameters()):
         template = object.__new__(Qwen3_5Template)
         template.processor = object.__new__(ProcessorMixin)
         template.pre_forward_hook = Mock(wraps=template.pre_forward_hook)
+        loss = SimpleNamespace(require_logps=False)
         groups[name] = SimpleNamespace(
             optimizer=torch.optim.Adam([parameter]), template=template, processor=EncodedProcessor(),
-            loss_instance=SimpleNamespace(require_logps=False), train_status=SimpleNamespace(),
+            loss_instance=loss, train_status=SimpleNamespace(),
             eval_status=SimpleNamespace(), accumulate_metrics=lambda training: None, _handler=None,
+            # ``forward_only`` asks the group which loss to use. With one loss registered the real
+            # ``get_loss`` returns it, which is the shape this stand-in has.
+            get_loss=lambda loss_key=None: loss,
         )
     wrapper.optimizer_group = groups
     return wrapper

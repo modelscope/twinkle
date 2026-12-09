@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 from dataclasses import dataclass
 from typing import Any
 
@@ -24,7 +26,9 @@ class RecordingSampler:
 
     def __init__(self, dp_world_size: int = 1):
         self.calls = []
-        self.device_mesh = type('Mesh', (), {'dp_world_size': dp_world_size})()
+        # data_parallel_width reads data_world_size only (116855f6 dropped the dp_world_size
+        # fallback); a DeviceMesh stand-in must expose the attribute the product actually reads.
+        self.device_mesh = type('Mesh', (), {'data_world_size': dp_world_size})()
 
     def sample(self, inputs, sampling_params, **kwargs):
         self.calls.append((list(inputs), sampling_params, kwargs))

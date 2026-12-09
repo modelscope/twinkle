@@ -1,4 +1,4 @@
-"""Tests for state managers using RayActorBackend as integration backend."""
+# Copyright (c) ModelScope Contributors. All rights reserved.
 from __future__ import annotations
 
 import asyncio
@@ -7,19 +7,17 @@ import time
 from datetime import datetime, timezone
 from unittest import mock
 
-from twinkle.server.exceptions import ResourceQuotaExceededError
-from twinkle.server.state import ServerState
-from twinkle.server.state.backend.memory_backend import RayActorBackend
-from twinkle.server.state.future_manager import FutureManager
-from twinkle.server.state.model_manager import ModelManager
-from twinkle.server.state.models import FutureRecord, ModelRecord, SamplingSessionRecord, SessionRecord
-from twinkle.server.state.sampling_manager import SamplingSessionManager
-from twinkle.server.state.session_manager import SessionManager
+from twinkle_server.exceptions import ResourceQuotaExceededError
+from twinkle_server.state import ServerState
+from twinkle_server.state.backend.memory_backend import RayActorBackend
+from twinkle_server.state.future_manager import FutureManager
+from twinkle_server.state.model_manager import ModelManager
+from twinkle_server.state.models import FutureRecord, ModelRecord, SamplingSessionRecord, SessionRecord
+from twinkle_server.state.sampling_manager import SamplingSessionManager
+from twinkle_server.state.session_manager import SessionManager
 from .fake_backend import FakeBackend
 
-# ============================================================
 # SessionManager Tests
-# ============================================================
 
 
 class TestSessionManager:
@@ -116,9 +114,7 @@ class TestSessionManager:
         assert removed_count == 1
 
 
-# ============================================================
 # ModelManager Tests
-# ============================================================
 
 
 class TestModelManager:
@@ -200,9 +196,7 @@ class TestModelManager:
         await manager.register_replica('r1', max_loras=5)
         await manager.register_replica('r2', max_loras=5)
 
-        # Backend-derived availability reflects all persisted records.
-        avail = await manager.get_available_replica_ids(['r1', 'r2'])
-        assert avail == ['r1', 'r2']
+        assert await manager.get_capacity_info() == {'max_loras': 10, 'used_loras': 2, 'free_loras': 8}
 
         # The public add path enforces the per-token quota from persisted counts.
         await manager.add('m3', ModelRecord(token='tok1'))
@@ -228,23 +222,7 @@ class TestModelManager:
         assert removed == 1
         assert await manager.get('m1') is None
 
-    @pytest.mark.asyncio
-    async def test_get_available_replica_ids(self, manager):
-        await manager.register_replica('r1', max_loras=2)
-        await manager.register_replica('r2', max_loras=1)
-        # Fill r2
-        await manager.add('m1', ModelRecord(token='t', replica_id='r2'))
-
-        available = await manager.get_available_replica_ids(['r1', 'r2', 'r3_unknown'])
-        # r1 has capacity, r2 is full, r3 unknown (conservative include)
-        assert 'r1' in available
-        assert 'r2' not in available
-        assert 'r3_unknown' in available
-
-
-# ============================================================
-# Model Limit Race (merged from test_model_limit_race)
-# ============================================================
+# Model Limit Race
 
 
 class TestModelLimitRace:
@@ -260,7 +238,7 @@ class TestModelLimitRace:
 
         async def try_add(i: int) -> None:
             try:
-                await state.register_model({'base_model': 'b'}, token='tok', model_id=f'm{i}')
+                await state._model_mgr.add(f'm{i}', ModelRecord(base_model='b', token='tok'))
                 results.append(True)
             except ResourceQuotaExceededError:
                 results.append(False)
@@ -278,12 +256,12 @@ class TestModelLimitRace:
         backend = RayActorBackend()
         state = ServerState(backend=backend, per_token_model_limit=1)
 
-        await state.register_model({'base_model': 'b'}, token='tok', model_id='m1')
+        await state._model_mgr.add('m1', ModelRecord(base_model='b', token='tok'))
         with pytest.raises(ResourceQuotaExceededError):
-            await state.register_model({'base_model': 'b'}, token='tok', model_id='m2')
+            await state._model_mgr.add('m2', ModelRecord(base_model='b', token='tok'))
 
         assert await state.unload_model('m1') is True
-        await state.register_model({'base_model': 'b'}, token='tok', model_id='m3')
+        await state._model_mgr.add('m3', ModelRecord(base_model='b', token='tok'))
         models = await state._model_mgr.get_all()
         assert {mid for mid in models} == {'m3'}
 
@@ -292,19 +270,18 @@ class TestModelLimitRace:
         backend = RayActorBackend()
         state = ServerState(backend=backend, per_token_model_limit=3)
 
-        await state.register_model({'base_model': 'b'}, token='tok', model_id='m1')
-        await state.register_model({'base_model': 'b'}, token='tok', model_id='m2')
+        await state._model_mgr.add('m1', ModelRecord(base_model='b', token='tok'))
+        await state._model_mgr.add('m2', ModelRecord(base_model='b', token='tok'))
 
+        await backend.delete('token_count::tok')
         await state._model_mgr.rebuild_indexes()
 
-        await state.register_model({'base_model': 'b'}, token='tok', model_id='m3')
+        await state._model_mgr.add('m3', ModelRecord(base_model='b', token='tok'))
         with pytest.raises(ResourceQuotaExceededError):
-            await state.register_model({'base_model': 'b'}, token='tok', model_id='m4')
+            await state._model_mgr.add('m4', ModelRecord(base_model='b', token='tok'))
 
 
-# ============================================================
 # Cluster-wide Processor Quota Tests
-# ============================================================
 
 
 class TestProcessorQuota:
@@ -342,16 +319,14 @@ class TestProcessorQuota:
     @pytest.mark.asyncio
     async def test_expired_worker_lease_is_reclaimed(self):
         state = ServerState(backend=FakeBackend())
-        with mock.patch('twinkle.server.state.server_state.time.time', return_value=100.0):
+        with mock.patch('twinkle_server.state.server_state.time.time', return_value=100.0):
             await state.reserve_processor_quota('token', 'dead', 's1', limit=1, lease_seconds=10.0)
-        with mock.patch('twinkle.server.state.server_state.time.time', return_value=111.0):
+        with mock.patch('twinkle_server.state.server_state.time.time', return_value=111.0):
             assert await state.renew_processor_quota('token', 'dead', lease_seconds=10.0) is False
             await state.reserve_processor_quota('token', 'replacement', 's2', limit=1, lease_seconds=10.0)
 
 
-# ============================================================
 # SamplingSessionManager Tests
-# ============================================================
 
 
 class TestSamplingSessionManager:
@@ -403,9 +378,7 @@ class TestSamplingSessionManager:
         assert await manager.get('samp1') is None
 
 
-# ============================================================
 # FutureManager Tests
-# ============================================================
 
 
 class TestFutureManager:
@@ -489,9 +462,7 @@ class TestFutureManager:
         assert result.queue_state_reason == 'Rate limit hit'
 
 
-# ============================================================
-# Cascade Cleanup Consistency (merged from test_cleanup_cascade_consistency)
-# ============================================================
+# Cascade Cleanup Consistency
 
 
 class TestCascadeCleanup:
@@ -501,7 +472,7 @@ class TestCascadeCleanup:
         backend = RayActorBackend()
         state = ServerState(backend=backend, expiration_timeout=0.0)
         sid = await state.create_session({'session_id': 's-expired'})
-        await state.register_model({'base_model': 'b'}, token='t1', model_id='m1', session_id=sid)
+        await state._model_mgr.add('m1', ModelRecord(base_model='b', token='t1', session_id=sid))
         time.sleep(0.01)
         stats = await state.cleanup_expired_resources()
         assert stats['sessions'] == 1
@@ -514,7 +485,7 @@ class TestCascadeCleanup:
         backend = RayActorBackend()
         state = ServerState(backend=backend, expiration_timeout=0.0)
         sid = await state.create_session({'session_id': 's-race'})
-        await state.register_model({'base_model': 'b'}, token='t1', model_id='m-race', session_id=sid)
+        await state._model_mgr.add('m-race', ModelRecord(base_model='b', token='t1', session_id=sid))
         time.sleep(0.01)
 
         session_mgr = state._session_mgr
@@ -540,9 +511,10 @@ class TestCascadeCleanup:
 def test_state_initializes_without_or_with_a_partial_environment_policy(monkeypatch, environment_limit):
     """A missing optional policy must resolve to defaults before field access."""
     import uuid
+
     from tests.server.state.fake_backend import FakeBackend
-    from twinkle.server.config.application_spec import SERVER_STATE_ENV_KEYS
-    from twinkle.server.state.server_state import get_server_state
+    from twinkle_server.config.env_propagation import SERVER_STATE_ENV_KEYS
+    from twinkle_server.state.server_state import get_server_state
 
     for key in SERVER_STATE_ENV_KEYS:
         monkeypatch.delenv(key, raising=False)

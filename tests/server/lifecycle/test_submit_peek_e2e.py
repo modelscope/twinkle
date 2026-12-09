@@ -1,20 +1,13 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""End-to-end proof of the Inline_Fast_Path + Client_Future_Layer seam.
-
-A minimal harness drives the *real* ``submit_and_peek`` against a real compute
-worker and a real (memory) ServerState -- no HTTP, no GPU. The resulting envelope
-is round-tripped through model_dump/model_validate (simulating the wire) and fed to
-the real client ``resolve``, so this covers the exact submit -> client path.
-"""
 from __future__ import annotations
 
 import pytest
 
 ray = pytest.importorskip('ray')
 
-from twinkle.server.state import ServerState                              # noqa: E402
-from twinkle.server.config.task_queue import TaskQueueConfig        # noqa: E402
-from twinkle.server.task_queue.mixin import TaskQueueMixin          # noqa: E402
+from twinkle_server.state import ServerState                              # noqa: E402
+from twinkle_server.config.task_queue import TaskQueueConfig        # noqa: E402
+from twinkle_server.task_queue.mixin import TaskQueueMixin          # noqa: E402
 from twinkle_client import _future                                        # noqa: E402
 from twinkle_client.exceptions import TaskFailedError                     # noqa: E402
 from twinkle.protocol.types.lifecycle import TaskEnvelope                   # noqa: E402

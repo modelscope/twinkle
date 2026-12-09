@@ -50,51 +50,8 @@ class _AllToAll(torch.autograd.Function):
         )
 
 
-class _AllToAll_Async(torch.autograd.Function):
-
-    @staticmethod
-    def forward(ctx, group, input, output_split_sizes, input_split_sizes):
-        ctx.group = group
-        ctx.output_split_sizes = output_split_sizes
-        ctx.input_split_sizes = input_split_sizes
-
-        world_size = dist.get_world_size(group=group)
-
-        if world_size == 1:
-            return input
-
-        input = input.contiguous()
-
-        if output_split_sizes is None:
-            output = torch.empty_like(input)
-        else:
-            output = torch.empty(size=(sum(output_split_sizes), input.size(1)), dtype=input.dtype, device=input.device)
-        async_handle = dist.all_to_all_single(
-            output,
-            input,
-            output_split_sizes=output_split_sizes,
-            input_split_sizes=input_split_sizes,
-            group=group,
-            async_op=True,
-        )
-        return output, async_handle
-
-    @staticmethod
-    def backward(ctx, grad_output, grad_async_handle):
-        return (
-            None,
-            _AllToAll_Async.apply(ctx.group, grad_output, ctx.input_split_sizes, ctx.output_split_sizes),
-            None,
-            None,
-        )
-
-
 def all_to_all(group, input, output_split_size=None, input_split_size=None):
     return _AllToAll.apply(group, input, output_split_size, input_split_size)
-
-
-def all_to_all_async(group, input, output_split_size, input_split_size):
-    return _AllToAll_Async.apply(group, input, output_split_size, input_split_size)
 
 
 # ========================== moe_utils ==========================
@@ -114,11 +71,8 @@ def permute(tokens: torch.Tensor, expert_mask: torch.Tensor):
     token_indices = torch.arange(num_tokens, device=expert_mask.device).view(1, 1, num_tokens).expand_as(expert_mask)
     sorted_indices = token_indices.masked_select(expert_mask)
 
-    # use the mapping to permute the tokens
-    # NOTE: use advanced indexing instead of index_select — index_select's
-    # backward (index_add) is broken on some torch_npu/CANN versions
-    # (aclnnIndexAdd fails for any dtype), while x[idx] backward (index_put)
-    # works. Mathematically identical.
+    # Permute via advanced indexing, not index_select: index_select's backward (index_add)
+    # is broken on some torch_npu/CANN versions; x[idx] backward (index_put) works.
     permuted_input = tokens[sorted_indices]
 
     return permuted_input, sorted_indices
@@ -138,6 +92,7 @@ def unpermute(
         tokens (torch.Tensor): The input token tensor, [num_tokens, hidden_dim].
         routing_weights (torch.Tensor): The routing weights, [num_tokens, num_experts].
         hidden_states_shape (torch.Size): The shape of the hidden states, [num_tokens, hidden_dim].
+        permutation_mapping (torch.Tensor): Original token index of each permuted row, used as the scatter_add_ index.
         routing_map (torch.Tensor): The sparse token to expert mapping, [num_experts, tokens].
 
     Returns:
@@ -209,10 +164,8 @@ def preprocess(
     )
     dist.all_gather_into_tensor(num_global_tokens_per_expert, num_local_tokens_per_expert, group=ep_group)
 
-    # The collective may run on a separate stream (e.g. HCCL on NPU) whose
-    # completion is not always ordered with the host reads (.tolist()/.item())
-    # below — observed in practice as garbage split sizes. Force a device sync
-    # before reading gathered results back on the host.
+    # The collective may run on a separate stream (e.g. HCCL on NPU) unordered with host
+    # reads; force a device sync before reading gathered results back on the host.
     torch_util.synchronize()
 
     # [ep_size, num_local_experts]
@@ -222,10 +175,8 @@ def preprocess(
     # [ep_size]
     output_splits = num_global_tokens_per_local_expert.sum(dim=1).tolist()
 
-    # [num_local_expert]
-    # NOTE: keep these copies synchronous. With non_blocking=True the CPU
-    # tensors are read (tolist()/item()) before the async D2H copy lands,
-    # producing garbage split sizes (observed on NPU).
+    # [num_local_expert] Keep these D2H copies synchronous: with non_blocking=True the host
+    # reads the CPU tensors before the copy lands, producing garbage split sizes (NPU).
     num_global_sum_tokens_per_local_expert = num_global_tokens_per_local_expert.sum(dim=0).to(torch.device('cpu'))
 
     num_global_tokens_per_local_expert = num_global_tokens_per_local_expert.view(-1, num_local_experts).to(

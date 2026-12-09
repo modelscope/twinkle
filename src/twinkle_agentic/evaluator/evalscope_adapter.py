@@ -1,14 +1,20 @@
-"""EvalScope ``ModelAPI`` adapters and deliberately narrow converters."""
+# Copyright (c) ModelScope Contributors. All rights reserved.
 
 import json
+from base64 import b64decode
+from collections.abc import Callable, Mapping, Sequence
 from copy import deepcopy
-from evalscope.api.messages import ChatMessageAssistant, ContentReasoning, ContentText
+from evalscope.api.messages import (ChatMessageAssistant, ContentAudio, ContentImage, ContentReasoning, ContentText,
+                                    ContentVideo)
 from evalscope.api.model import ChatCompletionChoice, GenerateConfig, ModelAPI, ModelOutput
 from evalscope.api.model.model_output import Logprob, Logprobs, ModelUsage, TopLogprob, as_stop_reason
 from evalscope.api.tool import ToolCall, ToolFunction
+from evalscope.models.utils.openai import openai_chat_completion_part
+from os.path import exists
 from threading import Lock
 from time import monotonic
-from typing import Any, Mapping, Sequence
+from typing import Any
+from urllib.parse import urlsplit
 
 from twinkle.data_format import SamplingParams
 from twinkle_agentic.protocol.openai import OpenAI
@@ -39,24 +45,52 @@ _OPENAI_FIELDS = {
     'extra_query',
     'extra_headers',
 }
+_MEDIA_TYPES = {'image': ContentImage, 'video': ContentVideo, 'audio': ContentAudio}
+_MediaConverter = Callable[[ContentImage | ContentVideo | ContentAudio], dict[str, Any]]
 
 
-def _content_parts(content: Any) -> tuple[str, str | None]:
+def _normalize_audio_source(source: str, mime_type: str) -> str:
+    # EvalScope accepts paths, URLs and data URIs. Wrap raw Base64 after checking for a local path.
+    try:
+        decoded = b64decode(source, validate=True)
+    except ValueError:
+        return source
+    if decoded and not exists(source):
+        return f'data:{mime_type};base64,{source}'
+    return source
+
+
+def _content_parts(
+    content: Any,
+    convert_media: _MediaConverter | None,
+) -> tuple[str | list[dict[str, Any]], str | None]:
     if isinstance(content, str):
         return content, None
     if not isinstance(content, Sequence):
         raise UnsupportedCapabilityError(f'Unsupported message content type {type(content).__name__}')
-    texts: list[str] = []
     reasoning: list[str] = []
+    blocks: list[dict[str, Any]] = []
+    has_media = False
     for part in content:
         kind = read_value(part, 'type')
         if kind == 'text':
-            texts.append(read_value(part, 'text', ''))
+            blocks.append({'type': 'text', 'text': read_value(part, 'text', '')})
         elif kind == 'reasoning':
             reasoning.append(read_value(part, 'reasoning', ''))
+        elif kind in _MEDIA_TYPES and convert_media is not None:
+            media_class = _MEDIA_TYPES[kind]
+            media = part if isinstance(part, media_class) else media_class.model_validate(part)
+            if isinstance(media, ContentVideo) and any(
+                    hint is not None for hint in (media.start, media.end, media.fps)):
+                raise UnsupportedCapabilityError('Twinkle Evaluator supports whole videos without start, end, or fps')
+            blocks.append(convert_media(media))
+            has_media = True
         else:
             raise UnsupportedCapabilityError(f'Multimodal content type {kind!r} is unsupported by Twinkle Evaluator')
-    return '\n'.join(texts), '\n'.join(reasoning) if reasoning else None
+    if has_media and reasoning:
+        raise UnsupportedCapabilityError('Twinkle Evaluator cannot mix reasoning and media in a user message')
+    content = blocks if has_media else '\n'.join(block['text'] for block in blocks)
+    return content, '\n'.join(reasoning) if reasoning else None
 
 
 def _tool_call_to_twinkle(tool_call: Any) -> dict[str, Any]:
@@ -72,13 +106,17 @@ def _tool_call_to_twinkle(tool_call: Any) -> dict[str, Any]:
     }
 
 
-def to_twinkle_trajectory(input: Sequence[Any], tools: Sequence[Any], *, include_tools: bool = True) -> dict[str, Any]:
+def to_twinkle_trajectory(input: Sequence[Any],
+                          tools: Sequence[Any],
+                          *,
+                          include_tools: bool = True,
+                          convert_media: _MediaConverter | None = None) -> dict[str, Any]:
     messages: list[dict[str, Any]] = []
     for source in input:
         role = read_value(source, 'role')
-        content, reasoning = _content_parts(read_value(source, 'content'))
         if role not in {'system', 'user', 'assistant', 'tool'}:
             raise BackendContractError(f'Unsupported EvalScope message role {role!r}')
+        content, reasoning = _content_parts(read_value(source, 'content'), convert_media if role == 'user' else None)
         message: dict[str, Any] = {'role': role, 'content': content}
         if reasoning:
             message['reasoning_content'] = reasoning
@@ -151,21 +189,26 @@ def _assistant_choice(raw: Any,
     )
 
 
-def _sequence_logprobs(sequence: Any, template: Any) -> Logprobs | None:
+def _sequence_logprobs(sequence: Any, template: Any, top_logprobs: int) -> Logprobs | None:
     values = read_value(sequence, 'logprobs')
-    if values is None:
-        return None
     tokens = read_value(sequence, 'tokens')
+    if values is None:
+        if tokens:
+            raise BackendContractError('Sampler returned tokens without requested logprobs')
+        return None
     if not isinstance(tokens, Sequence) or len(values) != len(tokens) or template is None:
         raise UnsupportedCapabilityError(
             'Exact token logprobs require token ids, aligned logprobs, and a template decoder')
     result: list[Logprob] = []
-    for token_id, position in zip(tokens, values):
+    for token_id, position in zip(tokens, values, strict=True):
         if not position:
             raise BackendContractError('Sampler returned an empty logprob position')
+        own = next((score for candidate, score in position if candidate == token_id), None)
+        if own is None:
+            raise BackendContractError(f'Sampled token {token_id} is missing from the returned logprobs')
         token = template.decode([token_id])
-        top = [TopLogprob(token=template.decode([candidate]), logprob=score) for candidate, score in position]
-        own = next((score for candidate, score in position if candidate == token_id), position[0][1])
+        candidates = sorted(position, key=lambda entry: entry[1], reverse=True)[:top_logprobs] if top_logprobs else []
+        top = [TopLogprob(token=template.decode([candidate]), logprob=score) for candidate, score in candidates]
         result.append(Logprob(token=token, logprob=own, top_logprobs=top))
     return Logprobs(content=result)
 
@@ -230,9 +273,30 @@ class ProtocolModelAPI(_BaseModelAPI):
         self.api = api
 
     def validate_generation_config(self, config: GenerateConfig) -> None:
-        supported = _COMMON_FIELDS | (_OPENAI_FIELDS if isinstance(self.api, OpenAI) else set())
+        is_openai = isinstance(self.api, OpenAI)
+        supported = _COMMON_FIELDS | (_OPENAI_FIELDS if is_openai else set())
         self._validate_common(config, supported)
-        self._sampling_params(config, is_openai=isinstance(self.api, OpenAI))
+        self._sampling_params(config, is_openai=is_openai)
+        extra_body = config.extra_body or {}
+        if is_openai and config.top_k is not None and 'top_k' in extra_body and extra_body['top_k'] != config.top_k:
+            raise UnsupportedCapabilityError('top_k conflicts with extra_body.top_k')
+
+    def _convert_media(self, media: ContentImage | ContentVideo | ContentAudio) -> dict[str, Any]:
+        base_url = self.api._base_url
+        if not isinstance(media, ContentAudio):
+            return openai_chat_completion_part(media, base_url=base_url)
+
+        mime_type = 'audio/wav' if media.format == 'wav' else 'audio/mpeg'
+        source = _normalize_audio_source(media.audio, mime_type)
+        part = openai_chat_completion_part(media.model_copy(update={'audio': source}), base_url=base_url)
+        # EvalScope 1.15 recognizes the legacy DashScope host. Workspace hosts use the same audio
+        # format and also need the data URI prefix, even though their names do not contain dashscope.
+        host = urlsplit(base_url).hostname or ''
+        if host.endswith('.maas.aliyuncs.com'):
+            audio = part['input_audio']
+            if not audio['data'].startswith('data:'):
+                audio['data'] = f'data:{mime_type};base64,{audio["data"]}'
+        return part
 
     def _api_overrides(self, config: GenerateConfig, tool_choice: Any) -> dict[str, Any]:
         overrides: dict[str, Any] = {}
@@ -240,11 +304,15 @@ class ProtocolModelAPI(_BaseModelAPI):
             for name in _OPENAI_FIELDS:
                 if name in self._explicit_generation_keys:
                     overrides[name] = getattr(config, name)
+            if config.top_k is not None:
+                overrides['extra_body'] = {**(config.extra_body or {}), 'top_k': config.top_k}
+            if config.logprobs is not None:
+                overrides['logprobs'] = config.logprobs
             if tool_choice == 'any':
                 overrides['tool_choice'] = 'required'
             elif tool_choice == 'none':
                 overrides['tool_choice'] = 'none'
-            elif tool_choice != 'auto':
+            elif tool_choice not in ('auto', None):
                 overrides['tool_choice'] = {'type': 'function', 'function': {'name': tool_choice.name}}
         elif tool_choice not in ('auto', None):
             overrides['tool_choice'] = tool_choice
@@ -255,29 +323,40 @@ class ProtocolModelAPI(_BaseModelAPI):
         if tools and tool_choice != 'none' and config.n not in (None, 1):
             raise UnsupportedCapabilityError('Agent/tool evaluation requires generation_config.n == 1')
         request_id = self._next_request_id()
-        trajectory = to_twinkle_trajectory(input, tools, include_tools=tool_choice != 'none')
+        is_openai = isinstance(self.api, OpenAI)
+        trajectory = to_twinkle_trajectory(
+            input, tools, include_tools=tool_choice != 'none', convert_media=self._convert_media if is_openai else None)
+        params = self._sampling_params(config, is_openai=is_openai)
+        overrides = self._api_overrides(config, tool_choice)
+        include_logprobs = is_openai and config.logprobs
         started = monotonic()
-        response = self.api(
-            trajectory,
-            self._sampling_params(config, is_openai=isinstance(self.api, OpenAI)),
-            **self._api_overrides(config, tool_choice),
-        )
+        if include_logprobs:
+            completion = self.api._create_completion(trajectory, params, overrides)
+            choices_raw = [(self.api._choice_to_message(choice), choice.logprobs)
+                           for choice in completion.choices or ()]
+        else:
+            response = self.api(trajectory, params, **overrides)
+            choices_raw = [(message, None) for message in (response if isinstance(response, list) else [response])]
         elapsed = monotonic() - started
-        choices_raw = response if isinstance(response, list) else [response]
         if not choices_raw:
             raise BackendContractError(f'API {type(self.api).__name__} returned no choices for {self.model_name}')
-        if any(not isinstance(item, Mapping) for item in choices_raw):
-            raise BackendContractError(
-                f'API {type(self.api).__name__} returned a non-message choice for {self.model_name}')
-        choices = [
-            _assistant_choice(
-                item,
-                model=self.model_name,
-                request_id=request_id,
-                choice_index=index,
-                stop_reason=read_value(item, 'finish_reason'),
-            ) for index, item in enumerate(choices_raw)
-        ]
+        choices = []
+        for index, (message, logprobs) in enumerate(choices_raw):
+            if not isinstance(message, Mapping):
+                raise BackendContractError(
+                    f'API {type(self.api).__name__} returned a non-message choice for {self.model_name}')
+            token_logprobs = logprobs.content if logprobs is not None else None
+            if include_logprobs and message.get('content') and not token_logprobs:
+                raise BackendContractError(f'OpenAI choice {index} returned text without requested logprobs')
+            choices.append(
+                _assistant_choice(
+                    message,
+                    model=self.model_name,
+                    request_id=request_id,
+                    choice_index=index,
+                    stop_reason=read_value(message, 'finish_reason'),
+                    logprobs=Logprobs.model_validate(logprobs.model_dump()) if token_logprobs is not None else None,
+                ))
         return ModelOutput(model=self.model_name, choices=choices, time=elapsed)
 
 
@@ -288,12 +367,36 @@ class SamplerModelAPI(_BaseModelAPI):
         super().__init__(model_id, explicit_generation_keys)
         self.sampler = sampler
         self.template = template
-        self.batcher = SamplerBatcher(
+        self.sampler_kwargs = dict(sampler_kwargs)
+        # Continuous-work samplers batch inside their engine, so bypass the serializing batcher for them.
+        # The flag lives on the class-level wrapper: read type(sampler).sample, not the bound method.
+        sample = getattr(type(sampler), 'sample', None)
+        self.continuous = bool(getattr(sample, '_enable_continous_work', False))
+        self.batcher = None if self.continuous else SamplerBatcher(
             sampler, batch_size=batch_size, batch_wait_ms=batch_wait_ms, sampler_kwargs=sampler_kwargs)
+
+    def _convert_media(self, media: ContentImage | ContentVideo | ContentAudio) -> dict[str, Any]:
+        kind = media.type
+        if kind == 'audio':
+            raise UnsupportedCapabilityError('Audio is unsupported by the Twinkle Evaluator sampler')
+        media_types = getattr(self.template, 'media_types', None)
+        if media_types is not None and kind not in media_types:
+            raise UnsupportedCapabilityError(f'The sampler template does not support {kind} input')
+        return {'type': kind, kind: getattr(media, kind)}
 
     def validate_generation_config(self, config: GenerateConfig) -> None:
         self._validate_common(config, _COMMON_FIELDS)
         self._sampling_params(config)
+
+    def _submit(self, trajectory: dict[str, Any], sampling_params: SamplingParams) -> Any:
+        """Sample one trajectory: straight to the engine when it continuous-batches, else via the batcher."""
+        if self.batcher is not None:
+            return self.batcher.submit(trajectory, sampling_params)
+        responses = self.sampler.sample([trajectory], sampling_params=sampling_params, **self.sampler_kwargs)
+        if not isinstance(responses, Sequence) or len(responses) != 1:
+            raise BackendContractError(
+                f'Sampler for {self.model_name} returned {responses!r} for a single-trajectory request')
+        return responses[0]
 
     def generate(self, input: list[Any], tools: list[Any], tool_choice: Any, config: GenerateConfig) -> ModelOutput:
         self.validate_generation_config(config)
@@ -302,9 +405,15 @@ class SamplerModelAPI(_BaseModelAPI):
         if tools and tool_choice != 'none' and config.n not in (None, 1):
             raise UnsupportedCapabilityError('Agent/tool evaluation requires generation_config.n == 1')
         request_id = self._next_request_id()
-        trajectory = to_twinkle_trajectory(input, tools, include_tools=tool_choice != 'none')
+        trajectory = to_twinkle_trajectory(
+            input, tools, include_tools=tool_choice != 'none', convert_media=self._convert_media)
+        params = self._sampling_params(config)
+        top_logprobs = config.top_logprobs or 0
+        if config.logprobs:
+            # Twinkle's vLLM and SGLang samplers reserve 1 for the sampled token alone.
+            params.logprobs = 2 if top_logprobs == 1 else top_logprobs
         started = monotonic()
-        response = self.batcher.submit(trajectory, self._sampling_params(config))
+        response = self._submit(trajectory, params)
         elapsed = monotonic() - started
         sequences = read_value(response, 'sequences')
         if not isinstance(sequences, Sequence) or not sequences:
@@ -341,8 +450,7 @@ class SamplerModelAPI(_BaseModelAPI):
                     choice_index=index,
                     decoded=decoded,
                     stop_reason=stop_reason,
-                    logprobs=_sequence_logprobs(sequence, self.template)
-                    if 'top_logprobs' in self._explicit_generation_keys else None,
+                    logprobs=_sequence_logprobs(sequence, self.template, top_logprobs) if config.logprobs else None,
                 ))
         prompt_ids = read_value(response, 'prompt_token_ids')
         output_tokens = sum(len(read_value(sequence, 'tokens', []) or []) for sequence in sequences)

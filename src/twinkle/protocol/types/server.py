@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Shared Pydantic response models for the twinkle server health/error endpoints."""
 from pydantic import BaseModel, Field
 from typing import List
 
@@ -7,12 +6,11 @@ from .base import ResponseModel, StrictRequest
 
 
 class SupportedModel(BaseModel):
-    """Information about a supported model.
-
-    A nested value inside a response, not a response body of its own, so it keeps the
-    plain base -- the strict/ignore split applies to what crosses the wire as a whole.
-    """
+    """Information about a supported model (a nested value, so it keeps the plain base)."""
     model_name: str
+    #: Non-None marks an adapter entry: requests route to ``base_model``'s sampler (the
+    #: adapter path rides the sampler's ``adapters`` mapping, not the gateway).
+    base_model: str | None = None
 
 
 class ClientFeatures(ResponseModel):

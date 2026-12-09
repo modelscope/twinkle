@@ -40,6 +40,16 @@ All feature development is conducted on GitHub using a Fork-then-PR workflow.
 
 5. Review: We want the merged code to be clean and efficient, so we may raise some questions for discussion. Please note that any questions raised during review are about the code itself, not about you personally. Once all issues have been discussed and resolved, your code will be approved
 
+### Development Environment
+
+Install the three packages in editable mode from the repository root (Python 3.11–3.13):
+
+```shell
+pip install -e '.[test]' -e ./twinkle_cs/client -e ./twinkle_cs/server
+```
+
+All dependency ranges live in `pyproject.toml` (twinkle-client and twinkle-server each have their own under `twinkle_cs/<name>/pyproject.toml`); the `test` extra includes pytest. CI installs the same sources with `pip install --no-deps -e . -e ./twinkle_cs/client -e ./twinkle_cs/server` and runs `pytest`.
+
 ### Code Standards and Development Practices
 
 twinkle has established conventions for variable naming and development practices. Please try to follow these conventions during development.
@@ -47,6 +57,8 @@ twinkle has established conventions for variable naming and development practice
 1. Variable names use underscore separation; class names use PascalCase (capitalize the first letter of each word)
 2. All Python indentation uses four spaces instead of one tab
 3. Use well-known open-source libraries; avoid closed-source or unstable open-source libraries; avoid reinventing the wheel
+
+twinkle uses pre-commit with flake8, isort, yapf and pyupgrade for linting and formatting. The hook list lives in `.pre-commit-config.yaml`; the flake8 / isort / yapf settings live in `setup.cfg`. `cookbook/`, `tests/` and the generated `twinkle_cs/client/src/twinkle_client/` are excluded.
 
 twinkle runs two types of tests after a PR is submitted:
 
@@ -62,6 +74,6 @@ twinkle runs two types of tests after a PR is submitted:
 
 ### Running CI Tests
 
-Before submitting a PR, please ensure your development code is protected by test cases. For example, smoke tests for new features, or unit tests for various edge cases. Reviewers will also pay attention to this during code review. Additionally, a dedicated service will run CI Tests, executing all test cases. Code can only be merged after all test cases pass.
+Before submitting a PR, please ensure your development code is protected by test cases. For example, smoke tests for new features, or unit tests for various edge cases. Reviewers will also pay attention to this during code review. CI runs `pytest -m "not slow"` on PRs; the scheduled run drops the `-m` filter and adds the `slow` cases. Code can only be merged after all test cases pass.
 
 Please ensure these tests pass successfully.

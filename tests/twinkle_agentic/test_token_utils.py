@@ -1,41 +1,20 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Unit tests for :func:`twinkle_agentic.utils.token_utils.extend_with_bridge`.
-
-These tests target the pure, ``self``-free bridge-stitching function directly
-(rather than through ``MultiTurnRollout``). They exercise:
-
-    - normal bridge append: tool messages + next generation prompt are
-      appended as ``-100`` bridge tokens, history is preserved verbatim, and
-      ``messages`` is updated to ``messages_before + tool_messages``.
-    - RuntimeError when the template's ``s_after`` rendering is NOT a
-      prefix-extension of ``s_before`` (non-monotonic template).
-    - RuntimeError when the computed bridge text is empty (template adds no
-      tokens for the tool turn).
-    - RuntimeError when ``labels`` length != ``input_ids`` length in the pif.
-
-The fakes mirror the char-level FakeTokenizer / FakeTemplate infrastructure in
-``test_multi_turn_rollout.py``: ``decode(encode(s)) == s`` for any mix of raw
-chars and registered specials, and ``_invoke_post_pipeline`` replays the
-label-roll / attention-mask semantics the real Template applies.
-"""
 from __future__ import annotations
 
 from typing import Any
 
 import pytest
 
-from twinkle_agentic.utils.token_utils import extend_with_bridge
+from twinkle.template.base import Template
+from twinkle.template.contract import engine_input_ids
+from twinkle_agentic.rollout.ledger import TurnLedger
+from twinkle_agentic.utils.token_utils import append_ids, extend_with_bridge
 
 
-# =============================================================================
 # Fakes (mirrors test_multi_turn_rollout.py)
-# =============================================================================
 class FakeTokenizer:
-    """Char-level tokenizer with atomic special tokens.
-
-    Guarantees ``decode(encode(s)) == s`` for any mix of raw chars and
-    registered specials, which keeps the template-space bridge diff exact.
-    """
+    """Char-level tokenizer with atomic special tokens; ``decode(encode(s)) == s`` keeps
+    the template-space bridge diff exact."""
     SPECIALS = ('<|im_start|>', '<|im_end|>')
 
     def __init__(self) -> None:
@@ -94,13 +73,8 @@ class FakeTokenizer:
 
 
 class NonMonotonicTokenizer(FakeTokenizer):
-    """Renders a length-prefix that changes with message count.
-
-    Because the leading ``[<count>]`` marker differs between ``messages_before``
-    and ``messages_after``, ``s_after`` is NOT a prefix-extension of
-    ``s_before`` — this is the non-monotonic template case that
-    ``extend_with_bridge`` must reject.
-    """
+    """Renders a message-count prefix, so ``s_after`` is not a prefix-extension of ``s_before``
+    (the non-monotonic template case ``extend_with_bridge`` must reject)."""
 
     def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=False, **_):
         s = f'[{len(messages)}]'
@@ -111,11 +85,7 @@ class NonMonotonicTokenizer(FakeTokenizer):
 
 
 class EmptyBridgeTokenizer(FakeTokenizer):
-    """Always renders the same constant string regardless of messages.
-
-    ``s_after == s_before`` ⇒ the computed bridge text is empty, which
-    ``extend_with_bridge`` must reject.
-    """
+    """Constant rendering: ``s_after == s_before`` gives an empty bridge, which must be rejected."""
 
     def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=False, **_):
         s = 'CONSTANT'
@@ -125,9 +95,17 @@ class EmptyBridgeTokenizer(FakeTokenizer):
 
 
 class FakeTemplate:
-    """Minimal Template mirroring the parts ``extend_with_bridge`` touches."""
+    """Minimal Template mirroring the parts ``extend_with_bridge`` touches; the delta is twinkle's own."""
     model_id = 'qwen-fake'
     truncation_strategy = 'right'
+    enable_thinking = False
+    # render_delta gates the enable_thinking kwarg on this flag; mirror it so the borrowed one works.
+    _explicit_enable_thinking = False
+    render_delta = Template.render_delta
+    _collapse_system_messages = staticmethod(Template._collapse_system_messages)
+    decode_tool_calls = staticmethod(Template.decode_tool_calls)
+    _reasoning_started = staticmethod(lambda input_ids: False)
+    _engine_input_ids = staticmethod(lambda input_ids: input_ids)
 
     def __init__(self, tokenizer: FakeTokenizer) -> None:
         self.tokenizer = tokenizer
@@ -140,6 +118,13 @@ class FakeTemplate:
         pif['input_ids'] = input_ids
         pif['labels'] = [-100] * len(input_ids)
         return self._invoke_post_pipeline([pif])[0]
+
+    def encode_prompt(self, trajectory, *, backend='vllm', add_generation_prompt=True):
+        # ledger.open / token-only rollout encode via the public encode_prompt contract.
+        return self.encode(trajectory, add_generation_prompt=add_generation_prompt)
+
+    def finalize_appended_features(self, inputs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return self._invoke_post_pipeline(inputs)
 
     def _invoke_post_pipeline(self, inputs: list[dict[str, Any]]) -> list[dict[str, Any]]:
         out = []
@@ -155,6 +140,7 @@ class FakeTemplate:
                 labels = labels[1:] + labels[:1]
             pif['input_ids'] = input_ids
             pif['labels'] = labels
+            pif['completion_mask'] = [0 if label == -100 else 1 for label in labels]
             pif['attention_mask'] = [1] * len(input_ids)
             pif['position_ids'] = list(range(len(input_ids)))
             pif['length'] = len(input_ids)
@@ -162,9 +148,7 @@ class FakeTemplate:
         return out
 
 
-# =============================================================================
 # Helpers
-# =============================================================================
 def _make_pif(template: FakeTemplate, messages: list[dict[str, Any]]) -> dict[str, Any]:
     """Build a post-pipeline pif for ``messages`` in inference mode."""
     return template.encode({'messages': list(messages)}, add_generation_prompt=True)
@@ -174,16 +158,10 @@ def _count_trainable(labels: list[int]) -> int:
     return sum(1 for label in labels if label != -100)
 
 
-# =============================================================================
 # Tests
-# =============================================================================
 def test_normal_bridge_append():
-    """Tool messages + generation prompt are appended as -100 bridge tokens.
-
-    The pre-existing history is preserved verbatim (prefix of the new
-    ``input_ids``), the appended positions are all masked (-100), and
-    ``messages`` is updated to ``messages_before + tool_messages``.
-    """
+    """Tool messages + generation prompt append as -100 bridge tokens; history stays a verbatim
+    prefix and ``messages`` becomes ``messages_before + tool_messages``."""
     tokenizer = FakeTokenizer()
     template = FakeTemplate(tokenizer)
 
@@ -215,6 +193,25 @@ def test_normal_bridge_append():
     assert new_pif['input_ids'][len(before_ids):] == expected_bridge_ids
 
 
+def test_append_ids_extends_batched_token_type_ids_on_token_axis():
+    """HTTP nested lists must not turn [1, T] into [[...], 0, 0] after a tool turn."""
+    template = FakeTemplate(FakeTokenizer())
+    pif = {
+        'input_ids': [1, 2, 3],
+        'labels': [-100, -100, -100],
+        'completion_mask': [0, 0, 0],
+        'mm_token_type_ids': [[0, 0, 0]],
+    }
+
+    result = append_ids(pif, [4, 5], template, trainable=False)
+
+    assert result is not None
+    assert result['mm_token_type_ids'].tolist() == [[0, 0, 0, 0, 0]]
+    assert len(result['mm_token_type_ids'][0]) == len(result['input_ids'])
+    # The caller's wire-shaped feature remains untouched.
+    assert pif['mm_token_type_ids'] == [[0, 0, 0]]
+
+
 def test_non_prefix_extension_raises():
     """``s_after`` not a prefix-extension of ``s_before`` → RuntimeError."""
     tokenizer = NonMonotonicTokenizer()
@@ -235,7 +232,7 @@ def test_empty_bridge_text_raises():
     messages = [{'role': 'user', 'content': 'hello'}]
     pif = _make_pif(template, messages)
 
-    with pytest.raises(RuntimeError, match='empty string'):
+    with pytest.raises(RuntimeError, match='no tokens'):
         extend_with_bridge(pif, [{'role': 'tool', 'content': 'x'}], template)
 
 
@@ -251,3 +248,33 @@ def test_labels_length_mismatch_raises():
 
     with pytest.raises(RuntimeError, match='labels length'):
         extend_with_bridge(pif, [{'role': 'tool', 'content': 'x'}], template)
+
+
+def test_turn_ledger_advances_feature_and_engine_bridges_independently():
+
+    class DualBridgeTemplate(FakeTemplate):
+
+        def __init__(self, tokenizer):
+            super().__init__(tokenizer)
+            self.calls = []
+
+        def render_delta(self, messages_before, appended, *, engine=False, backend='vllm', **kwargs):
+            self.calls.append((engine, backend))
+            return [41, 42] if engine else [31]
+
+        def _reasoning_started(self, input_ids):
+            return False
+
+    messages = [{'role': 'user', 'content': 'q'}, {'role': 'assistant', 'content': 'a'}]
+    template = DualBridgeTemplate(FakeTokenizer())
+    feature = template.encode({'messages': messages})
+    feature.update(engine_input_ids=[11, 12], reasoning_started=False, tools=[])
+    ledger = TurnLedger(template, backend='sglang')
+    ledger.adopt(feature)
+
+    appended = [{'role': 'user', 'content': 'next'}]
+    assert ledger.observe(appended)
+    assert ledger.input_feature['input_ids'] == feature['input_ids'] + [31]
+    assert engine_input_ids(ledger.input_feature) == [11, 12, 41, 42]
+    assert ledger.messages == messages + appended
+    assert template.calls == [(False, 'vllm'), (True, 'sglang')]

@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Real two-process CPU regression for resident Multi-LoRA slot switching."""
 from datetime import timedelta
 from types import SimpleNamespace
 
@@ -14,8 +13,26 @@ from twinkle.model.multi_lora import MultiLora
 from twinkle.model.transformers.multi_lora_transformers import MultiLoraTransformersModel
 
 
+@pytest.mark.parametrize('enabled', [False, True])
+def test_gradient_checkpointing_option_reaches_the_backbone(enabled, monkeypatch):
+    from transformers import AutoModel, BertConfig
+    from twinkle import DeviceMesh, Platform, initialize
+    monkeypatch.setenv('ACCELERATE_USE_CPU', 'true')
+    monkeypatch.setattr(Platform, 'get_local_device', lambda *args, **kwargs: 'cpu')
+    initialize(mode='local')
+    model = MultiLoraTransformersModel(
+        model_cls=AutoModel, config=BertConfig(vocab_size=16, hidden_size=8, num_hidden_layers=1,
+                                              num_attention_heads=2, intermediate_size=16),
+        device_mesh=DeviceMesh.from_sizes(device_type='cpu', dp_size=1), mixed_precision='no',
+        max_loras=1, max_r=2, target_modules=['query', 'value'], gradient_checkpointing=enabled)
+    assert model.model.base_model.model.is_gradient_checkpointing is enabled
+
+
 def _wrapper(module, manager, wrap_model):
     wrapper = object.__new__(MultiLoraTransformersModel)
+    # ``_lazy_wrap_model`` reads ``model_arch['aligner']`` by subscript. ``__init__`` normalizes
+    # these three roles to lists, so a shell that skips ``__init__`` has to carry the same shape.
+    wrapper.model_arch = {'language_model': [], 'vision_tower': [], 'aligner': []}
     torch.nn.Module.__init__(wrapper)
     wrapper.model = module
     wrapper.multi_adapter = manager

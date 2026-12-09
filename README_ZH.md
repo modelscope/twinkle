@@ -22,6 +22,21 @@ by <a href="https://modelscope.cn/home">ModelScope</a> & <a href="https://www.cm
         <a href="https://modelscope.github.io/twinkle-web/docs/">英文文档</a> &nbsp ｜ &nbsp <a href="https://modelscope.github.io/twinkle-web/zh/docs/">中文文档</a> &nbsp ｜ &nbsp <a href="https://modelscope.github.io/twinkle-web/">Twinkle 站点</a> &nbsp
 </p>
 
+## 📖 目录
+
+- [Twinkle 是什么？](#-twinkle-%E6%98%AF%E4%BB%80%E4%B9%88)
+- [安装](#%E5%AE%89%E8%A3%85)
+- [教程](#%E6%95%99%E7%A8%8B)
+- [更新日志](#%E6%9B%B4%E6%96%B0%E6%97%A5%E5%BF%97)
+- [ModelScope 的训练服务](#modelscope-%E7%9A%84%E8%AE%AD%E7%BB%83%E6%9C%8D%E5%8A%A1)
+- [支持的硬件](#%E6%94%AF%E6%8C%81%E7%9A%84%E7%A1%AC%E4%BB%B6)
+- [支持的模型](#%E6%94%AF%E6%8C%81%E7%9A%84%E6%A8%A1%E5%9E%8B)
+- [示例代码](#%E7%A4%BA%E4%BE%8B%E4%BB%A3%E7%A0%81)
+- [架构设计](#%E6%9E%B6%E6%9E%84%E8%AE%BE%E8%AE%A1)
+- [多租户](#%E5%A4%9A%E7%A7%9F%E6%88%B7)
+- [Twinkle 模块化生态系统](#%EF%B8%8F-twinkle-%E6%A8%A1%E5%9D%97%E5%8C%96%E7%94%9F%E6%80%81%E7%B3%BB%E7%BB%9F)
+- [许可证](#%E8%AE%B8%E5%8F%AF%E8%AF%81)
+
 ## ✨ Twinkle 是什么？
 
 Twinkle✨ 是一个轻量级的客户端-服务端训练框架，采用模块化、高内聚的接口设计。无论你是使用 `torchrun` 在本地执行，还是跨 Ray 集群扩展训练，Twinkle✨ 通过将训练逻辑封装成标准化 API 来消除基础设施层面的摩擦。除了简单的抽象之外，Twinkle✨ 还作为强大的后端和网关，实现无服务器训练即服务（TaaS）。它提供的接口是 [Tinker](https://thinkingmachines.ai/tinker/) API 的_超集_，因此可以通过 Tinker 客户端或原生 Twinkle✨ 客户端（提供更多功能）来访问 Twinkle✨ 训练服务。
@@ -37,24 +52,31 @@ Twinkle✨ 是一个轻量级的客户端-服务端训练框架，采用模块�
 
 ## 安装
 
-### 使用包安装：
-
-```shell
-pip install 'twinkle-kit'
-```
+| 你要做的事 | 安装方式 |
+| --- | --- |
+| 在本地 GPU 上训练、推理 | `pip install twinkle-kit` |
+| 用 Python SDK 连接远程服务 | 见下方源码安装 |
+| 自己部署 HTTP 服务 | 见下方源码安装 |
 
 ### 从源码安装：
 
 ```shell
 git clone https://github.com/modelscope/twinkle.git
 cd twinkle
-pip install -e .
+pip install -e .                                                        # 本地训练和推理
+pip install -e . -e ./twinkle_cs/client                                 # Python SDK，提供 twinkle-auto
+pip install -e . -e ./twinkle_cs/server                                 # HTTP 服务端，提供 twinkle-server
+pip install -e '.[test]' -e ./twinkle_cs/client -e ./twinkle_cs/server  # 同时开发三个包
 ```
+
+使用 Swift 的模板或模型加载器时，另外安装匹配版本的 `ms-swift`。
+
+
 
 ### 使用docker镜像：
 
 ```text
-modelscope-registry.cn-hangzhou.cr.aliyuncs.com/modelscope-repo/modelscope:twinkle-0.3.0
+modelscope-registry.cn-hangzhou.cr.aliyuncs.com/modelscope-repo/modelscope:twinkle-1.0.0.dev
 ```
 
 如果你需要使用Twinkle的Client，可以使用我们的一键安装脚本：
@@ -92,7 +114,7 @@ sh INSTALL_MEGATRON.sh
 | GRPO 数学强化学习训练               | megatron              | [脚本](cookbook/rl/grpo/short_math_grpo.py)                 |
 | DPO 全参数训练                      | transformers          | [脚本](cookbook/rl/dpo/dpo_full.py)                        |
 | DPO LoRA 训练                       | transformers          | [脚本](cookbook/rl/dpo/dpo_lora.py)                        |
-| DPO 多 LoRA 训练                    | transformers          | [脚本](cookbook/rl/dpo/dpo_multi_lora.py)                  |
+| DPO 多 LoRA 训练                    | megatron              | [脚本](cookbook/rl/dpo/dpo_multi_lora.py)                  |
 | GKD 在线蒸馏                        | megatron              | [脚本](cookbook/rl/gkd/gkd_on_policy.py)                   |
 | GKD 离线蒸馏                        | megatron              | [脚本](cookbook/rl/gkd/gkd_off_policy.py)                  |
 | Tinker 客户端微调                   | transformers          | [脚本](cookbook/client/tinker)                         |
@@ -102,6 +124,13 @@ sh INSTALL_MEGATRON.sh
 Twinkle✨支持相同的算法接口运行在单GPU、torchrun多机、Ray、Client等各场景下。其算法过程是外露的，非常便于修改和调试。完整的框架介绍请查看[快速开始](https://modelscope.github.io/twinkle-web/zh/docs/usage-guide/quick-start/)
 
 ## 更新日志
+- 🎉2026-12-12 发布 1.0 版本，主要更新：
+  - **RL 算法**：支持标准 PPO（GAE + value critic）、异步 RL、Challenger 训练与连续采样；新增 `DISLoss` 和长度自适应 GAE lambda。
+  - **Agentic**：Client-Server 模式下的异步多轮 rollout 与流式多轮 GRPO；新增 RSI cookbook（基于知识卡片的沙箱课程学习）。
+  - **训练能力**：DeepSpeed 训练策略、Hybrid LoRA、任务头（分类 / Reranker / Value / Decision）、序列并行支持 FlashAttention-3、增量权重同步。
+  - **训练服务**：独占全参训练、按需训练、SentenceTransformer 训练、多租户可观测性与运维。
+  - **评测**：基于 EvalScope 的 Agentic 评测器，支持多模态评测。
+  - **硬件**：支持昇腾 Ascend NPU、昆仑芯 XPU、沐曦 MACA GPU。
 - 🎉2026-08-12 ModelScope的训练服务部署为[Qwen/Qwen3.8-27B](https://www.modelscope.cn/models/Qwen/Qwen3.8-27B)。
 - 🎉2026-08-04 支持沙箱环境下的多轮RL训练：模型生成的代码可在隔离的 [AgentENV](https://github.com/kvcache-ai/AgentENV) Firecracker microVM 或 OpenEnv 服务中执行，两个后端共用同一份 `train.py`。参考 [cookbook](cookbook/rl/envs) 和[部署文档](docs/source_zh/使用指引/Agentic%20RL部署与训练.md)。
 - 🎉2026-05-20 支持DeepSeek-V4-Flash and DeepSeek-V4-Pro系列模型。
@@ -241,11 +270,11 @@ if __name__ == '__main__':
 import os
 from tqdm import tqdm
 from tinker import types
-from twinkle import init_tinker_client
+from twinkle_client import init_tinker_client
 from twinkle.dataloader import DataLoader
 from twinkle.dataset import Dataset, DatasetMeta
 from twinkle.preprocessor import SelfCognitionProcessor
-from twinkle.server.model.tinker_datum import input_feature_to_datum
+from twinkle_client.utils.tinker_datum import input_feature_to_datum
 
 base_model = 'ms://Qwen/Qwen3.8-27B'
 base_url='your-base-url'
@@ -281,14 +310,13 @@ for epoch in range(3):
 
 ## 架构设计
 
-<img src="assets/framework.jpg" style="max-width: 500px; width: 100%;" />
+<img src="assets/framework.png" style="max-width: 800px; width: 100%;" />
 
-**Twinkle✨** 采用解耦的**客户端-服务端架构**设计，以实现最大的灵活性。客户端提供两种不同的集成路径：
+**客户端与服务端。** Twinkle Client 通过 Gateway 接入兼容 Tinker 的 Twinkle Server。服务端的模型池、采样池和处理器分别负责模型管理、采样和 CPU 侧处理。
 
-* **Twinkle✨ 原生：** 符合服务端接口的 API，实现无缝的端到端集成。
-* **Tinker 兼容：** 完全支持原生 Tinker API，使开发者能够使用 Tinker 客户端来利用 Twinkle✨ 的后端。
+**基础组件。** `twinkle-kit` 提供分布式运行基础设施和多轮交互能力，并提供模型、数据加载、采样、奖励计算等可复用组件。
 
-这种双路径设计确保可以使用 Tinker API 访问 Twinkle✨ 的训练服务，只需简单修改 Tinker 的 base URL。
+**异步强化学习。** Async RL 串联数据加载、采样、多轮轨迹生成、奖励与优势计算、训练和权重同步。采样与训练并行运行，更新后的策略权重通过同步流程传给采样端。
 
 ## 多租户
 
@@ -402,3 +430,7 @@ for epoch in range(3):
 此外，衷心感谢开源社区，特别是为我们提供灵感的项目，包括 [Transformers](https://github.com/huggingface/transformers)、[MS-SWIFT](https://github.com/modelscope/swift)、[veRL](https://github.com/verl-project/verl) 及 [Tinker](https://github.com/thinking-machines-lab/tinker) 等。
 
 我们欢迎通过 [Issues](https://github.com/modelscope/twinkle/issues) 和 [Pull Requests](https://github.com/modelscope/twinkle/pulls) 参与开源贡献。
+
+## 许可证
+
+Twinkle 采用 Apache 2.0 许可证。 [许可证原文](https://github.com/modelscope/twinkle/blob/dev-swift-v5/LICENSE) 模型与数据集请参考其原始资源页面并遵循对应许可证。

@@ -1,21 +1,53 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
+from __future__ import annotations
+
 import getpass
 import hashlib
 import inspect
 import os
 import re
 import tempfile
+from collections import defaultdict
 from contextlib import contextmanager
-from datasets.utils.filelock import FileLock
+from datetime import timedelta
+from typing import TYPE_CHECKING
 
-# Workers may start in read-only or different working directories. Keep their
-# locks in one writable runtime directory, without creating it during import.
+if TYPE_CHECKING:
+    from datasets.utils.filelock import FileLock
+
+
+def __getattr__(name: str):
+    """Re-export ``FileLock`` lazily so importing this module does not require HF datasets."""
+    if name == 'FileLock':
+        from datasets.utils.filelock import FileLock
+        return FileLock
+    raise AttributeError(f'module {__name__!r} has no attribute {name!r}')
+
+
+# One writable runtime directory for all workers' locks (not created at import);
 # TWINKLE_HOME overrides the default per-user temporary directory.
 _LOCK_DIR = os.path.abspath(
     os.path.join(
         os.path.expanduser(
             os.environ.get('TWINKLE_HOME') or os.path.join(tempfile.gettempdir(), 'twinkle', getpass.getuser())),
         '.locks'))
+
+# Coordination store port derived from MASTER_PORT so every rank agrees without talking first;
+# a collision surfaces as a bind error at store creation, not silent misbehaviour.
+_COORD_PORT_OFFSET = int(os.environ.get('TWINKLE_COORD_PORT_OFFSET', 10091))
+_COORD_TIMEOUT = timedelta(seconds=int(os.environ.get('TWINKLE_COORD_TIMEOUT', 21600)))
+# Client connect retry MUST be bounded: if the master's bind failed it falls back to the file
+# lock and no server will exist, so an unbounded retry deadlocks the group.
+_COORD_CONNECT_TIMEOUT = timedelta(seconds=int(os.environ.get('TWINKLE_COORD_CONNECT_TIMEOUT', 120)))
+_store = None
+_store_failed = False
+# One sequence per lock name: each repeated round under the same key needs its own flags,
+# or round 2 would find round 1's flag set and every rank charges in at once.
+_seq = defaultdict(int)
+
+
+class LockPeerError(RuntimeError):
+    """The rank that was supposed to do the work failed, so waiting for it is pointless."""
 
 
 def _sanitize_lock_name(name: str) -> str:
@@ -50,16 +82,9 @@ def _get_session_token() -> str:
 def try_claim_once(key: str, *, payload: str = '', namespace: str = 'claim') -> bool:
     """Atomically claim a one-shot slot identified by ``key`` (single-winner).
 
-    Stale claims left by a prior session (identified by a session token stored
-    inside the sentinel file) are automatically evicted on first access, so
-    no manual cleanup or import-time wipe is needed.
-
-    Session token: ``TWINKLE_SESSION_ID`` env if set, else ``os.getppid()``
-    (all torchrun ranks share the same parent; for ray, set the env in driver
-    and workers inherit via ``RuntimeEnv``).
-
-    Falls back to ``True`` on any filesystem error — callers should treat
-    this as best-effort idempotency, never as a correctness barrier.
+    Stale claims from a prior session are evicted on first access. Session token:
+    ``TWINKLE_SESSION_ID`` env if set, else ``os.getppid()`` (set the env for ray). Falls back
+    to ``True`` on any filesystem error -- best-effort idempotency, never a correctness barrier.
     """
     try:
         session = _get_session_token()
@@ -67,7 +92,7 @@ def try_claim_once(key: str, *, payload: str = '', namespace: str = 'claim') -> 
         os.makedirs(_LOCK_DIR, exist_ok=True)
         path = os.path.join(_LOCK_DIR, f'{namespace}_{digest}.once')
         return _try_create_claim(path, session, payload)
-    except Exception:  # noqa: BLE001
+    except Exception:
         return True
 
 
@@ -90,17 +115,13 @@ def _try_create_claim(path: str, session: str, payload: str) -> bool:
                 os.unlink(path)  # stale from prior run → evict
             except FileNotFoundError:
                 continue  # another process evicted, retry
-            except Exception:  # noqa: BLE001
+            except Exception:
                 return False
     return True
 
 
 class PosixFileLock:
-    """POSIX advisory file lock with persistent fd for repeated acquire/release.
-
-    Fork-safe: reopens its fd lazily when used from a child process so each
-    worker owns its own descriptor.
-    """
+    """POSIX advisory file lock; fork-safe (reopens its fd lazily in a child process)."""
 
     def __init__(self, path: str):
         import fcntl
@@ -144,26 +165,134 @@ class PosixFileLock:
         self._pid = os.getpid()
 
 
+def _coord_ranks():
+    """Rank/world-size of the group sharing one coordination store."""
+    return int(os.environ.get('RANK', 0)), int(os.environ.get('WORLD_SIZE', 1))
+
+
+def _is_local_master() -> bool:
+    """Whether this rank writes for its node.
+
+    Ray sets LOCAL_RANK=0 for every worker, so under ray every rank reports True and the node
+    tier collapses into 'global master first, then everyone'.
+    """
+    return int(os.environ.get('LOCAL_RANK', 0)) == 0
+
+
+def _node_index() -> int:
+    """Index of this rank's node. torchrun exports GROUP_RANK; derive it otherwise."""
+    group_rank = os.environ.get('GROUP_RANK')
+    if group_rank is not None:
+        return int(group_rank)
+    rank, _ = _coord_ranks()
+    return rank // (int(os.environ.get('LOCAL_WORLD_SIZE', 1)) or 1)
+
+
+def _get_store():
+    """Join the coordination store, or return None to fall back to the file lock.
+
+    Rank 0 serves it; avoids torch.distributed's default process group so the store works long
+    before any backend init. Rank 0 must outlive every other user of the store.
+    """
+    global _store, _store_failed
+    if _store is not None or _store_failed:
+        return _store
+    rank, _ = _coord_ranks()
+    try:
+        from torch.distributed import TCPStore
+
+        # world_size=None: nobody blocks waiting for peers; a client retries until rank 0's
+        # server is up, bounded by _COORD_CONNECT_TIMEOUT, then degrades to the file lock.
+        _store = TCPStore(
+            os.environ.get('MASTER_ADDR', '127.0.0.1'),
+            int(os.environ.get('MASTER_PORT', 29500)) + _COORD_PORT_OFFSET,
+            world_size=None,
+            is_master=(rank == 0),
+            # The master only binds (no peer wait); a client bounds its connect retry so a failed
+            # master bind degrades BOTH sides to the file lock instead of deadlocking the group.
+            timeout=_COORD_TIMEOUT if rank == 0 else _COORD_CONNECT_TIMEOUT,
+            wait_for_workers=False)
+    except Exception:
+        # Port taken, torch too old, no network -- degrade to the file lock rather than fail a run
+        # over a coordination detail.
+        _store_failed = True
+    return _store
+
+
+def _use_store() -> bool:
+    """Whether ranks can be ordered through the store instead of the file lock."""
+    _, world_size = _coord_ranks()
+    return world_size > 1 and 'MASTER_ADDR' in os.environ and _get_store() is not None
+
+
+def _wait_for(store, flag):
+    store.wait([flag], _COORD_TIMEOUT)
+    if store.get(flag) != b'1':
+        raise LockPeerError(f'The peer responsible for {flag} failed; refusing to read after it')
+
+
 @contextmanager
-def processing_lock(lock_file: str):
-    """A file lock to prevent parallel operations to one file.
+def _ordered_by_store(key: str, sticky: bool):
+    """Run the body on every rank, but ordered: global master, then node masters, then the rest."""
+    store = _get_store()
+    name = _sanitize_lock_name(key)
+    if sticky:
+        # The key already identifies the result (a repo id), and the work is idempotent, so one
+        # flag serves the whole run: a rank arriving after the flag is set just proceeds.
+        prefix = f'twinkle/lock/{name}'
+    else:
+        prefix = f'twinkle/lock/{name}/{_seq[name]}'
+        _seq[name] += 1
+    global_flag, node_flag = f'{prefix}/global', f'{prefix}/node{_node_index()}'
+    rank, _ = _coord_ranks()
+    is_global_master, is_local_master = rank == 0, _is_local_master()
 
-    This lock is specially designed for the scenario that one writing and multiple reading, for example:
-    1. Download model
-    2. Preprocess a dataset and generate cache files
+    if not is_global_master:
+        try:
+            # Node masters queue behind the global master, the rest behind their own node master.
+            _wait_for(store, global_flag if is_local_master else node_flag)
+        except BaseException:
+            if is_local_master:
+                # Pass the failure down, instead of leaving our own node waiting on a flag that
+                # will never be set.
+                store.set(node_flag, b'0')
+            raise
 
-    Firstly, it will try to acquire the lock, only one process will win and do the writing,
-        other processes fall to `acquire_lock(lock, True)`
+    ok = False
+    try:
+        yield
+        ok = True
+    finally:
+        if is_local_master:
+            # Publish even on failure: a crashed writer must not hang the readers.
+            for flag in ([global_flag, node_flag] if is_global_master else [node_flag]):
+                store.set(flag, b'1' if ok else b'0')
 
-    After the writing process finishes the job, other processes will acquire and
-        release immediately to do parallel reading.
+
+@contextmanager
+def processing_lock(lock_file: str, sticky: bool = False):
+    """Serialize one writer against many readers for the same resource.
+
+    With a shared coordination store, ranks run ordered global master -> node masters -> the
+    rest (no filesystem locking, which breaks on network storage); otherwise a file lock where
+    the winner writes and the rest wait then read. The store path assumes every rank enters
+    this the same number of times with the same key.
 
     Args:
-        lock_file: The lock file.
-    Returns:
-
+        lock_file: Identifies the resource being written.
+        sticky: Treat the key as naming the result rather than the round; late ranks proceed
+            instead of waiting for a fresh flag. For idempotent, content-addressed work (e.g. a
+            download); leave off for work repeating under the same key (e.g. preprocessing).
     """
+    if _use_store():
+        with _ordered_by_store(lock_file, sticky):
+            yield
+        return
+
     lock_name = _sanitize_lock_name(lock_file)
+    # Imported here, not at module scope, so ``import twinkle.loss`` does not require the whole
+    # HF datasets stack when this fallback path never runs.
+    from datasets.utils.filelock import FileLock
     os.makedirs(_LOCK_DIR, exist_ok=True)
     lock: FileLock = FileLock(os.path.join(_LOCK_DIR, f'{lock_name}.lock'))  # noqa
 

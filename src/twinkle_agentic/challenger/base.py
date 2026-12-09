@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Reusable lifecycle for task challengers."""
 import queue
 import threading
 from abc import ABC, abstractmethod
@@ -11,7 +10,7 @@ from typing import Callable, Iterator, List, Optional, Sequence, Tuple
 from twinkle.advantage.group_admission import GroupAdmissionPolicy
 from twinkle.data_format import Trajectory
 from twinkle.utils import get_logger
-from twinkle_agentic.envs import Env, EnvLeases
+from twinkle_agentic.envs import Env
 from twinkle_agentic.utils.message_utils import assistant_text
 
 logger = get_logger()
@@ -23,10 +22,8 @@ __all__ = ['ChallengeBatch', 'Challenger']
 class ChallengeBatch:
     """One batch of trainable episodes, split by which side produced them.
 
-    A side is a list of groups, one group being what a single advantage is taken
-    over: every member carries its own ``rewards``, and the advantage is that reward
-    against the rest of its group. Handed out grouped rather than flat so that the
-    consumer does not have to reconstruct the grouping to score anything.
+    Each side is a list of groups; a group is what one advantage is taken over, with every
+    member carrying its own ``rewards``.
     """
 
     challenger: List[List[Trajectory]] = field(default_factory=list)
@@ -38,38 +35,29 @@ class ChallengeBatch:
 
 
 class Challenger(ABC):
-    """Common batching and environment lifecycle for task challengers.
+    """Common batching and job lifecycle for task challengers.
 
-    Work is a stream of jobs over a pool of environments, not a sequence of
-    rounds. A job leases one environment for its whole life and gives it back the
-    moment it ends, to whichever job is next in line -- so proposing and solving
-    run at the same time, on the same environments, and the sampler and the API
-    are never idle waiting for the slowest member of a round.
-
-    A subclass says what a unit of work is: :meth:`_launch` submits its jobs with
-    :meth:`_submit`, and whatever bookkeeping ties those jobs together calls
-    :meth:`_complete` once, with the groups that unit earned. Nothing here waits
-    on a job, and a job must not wait on another job -- the workers are the
-    environments, so a job that blocks holds one hostage.
-
-    The single barrier is the batch. The caller's next move after taking one is an
-    optimizer step, and a job that straddled that step would have been sampled
-    under weights that no longer exist, so a batch drains before it is handed
-    over. Nothing inside a batch drains.
+    Work is a stream of jobs (one episode each), up to ``max_jobs`` at once. Subclasses submit
+    jobs via :meth:`_submit` from :meth:`_launch` and report finished groups via
+    :meth:`_complete`; a job must never wait on another job. A batch drains before it is handed
+    over so no job straddles an optimizer step.
     """
 
     def __init__(
         self,
         *,
-        envs: Sequence[Env],
+        env: Env,
+        max_jobs: int = 8,
         num_challenger_rollouts: int = 8,
         num_solver_rollouts: int = 8,
         pass_band: Tuple[float, float] = (1.0, 7.0),
         max_empty_rounds: int = 0,
         group_admission_policy: Optional[GroupAdmissionPolicy] = None,
     ):
-        if not envs:
-            raise ValueError('envs is empty: a challenger needs a workspace to act in and grade')
+        if env is None:
+            raise ValueError('env is required: a challenger needs a workspace to act in and grade')
+        if max_jobs < 1:
+            raise ValueError(f'max_jobs must be >= 1, got {max_jobs}')
         if num_challenger_rollouts < 1:
             raise ValueError(f'num_challenger_rollouts must be >= 1, got '
                              f'{num_challenger_rollouts}')
@@ -84,7 +72,8 @@ class Challenger(ABC):
             if not 0 <= low <= high <= num_solver_rollouts:
                 raise ValueError(f'pass_band must satisfy 0 <= low <= high <= num_solver_rollouts, got '
                                  f'{pass_band} against num_solver_rollouts={num_solver_rollouts}')
-        self.envs = EnvLeases(envs)
+        self.env = env
+        self.max_jobs = max_jobs
         self.num_challenger_rollouts = num_challenger_rollouts
         self.num_solver_rollouts = num_solver_rollouts
         self.pass_band = pass_band
@@ -92,10 +81,7 @@ class Challenger(ABC):
         self.group_admission_policy = group_admission_policy
         self.n_proposed = 0
         self.n_kept = 0
-        # One worker per environment, which is what makes a lease never block: a
-        # worker runs one job, a job holds one environment, so a running job
-        # always has one to hold.
-        self._workers = ThreadPoolExecutor(max_workers=len(self.envs), thread_name_prefix='challenger')
+        self._workers = ThreadPoolExecutor(max_workers=max_jobs, thread_name_prefix='challenger')
         self._finished: 'queue.Queue[Tuple[List[List[Trajectory]], List[List[Trajectory]]]]' = queue.Queue()
         self._counter = threading.Lock()
         self._jobs = 0
@@ -104,22 +90,21 @@ class Challenger(ABC):
     def _launch(self) -> bool:
         """Submit the jobs of one more unit of work; False when exhausted.
 
-        Must submit at least one job when it returns True, since the caller reads
-        "nothing running" as "nothing more is coming".
+        Must submit at least one job when returning True ("nothing running" reads as
+        "nothing more is coming").
         """
 
-    def _submit(self, job: Callable[[Env], None]) -> None:
-        """Run ``job`` on an environment of its own, as soon as one is free."""
+    def _submit(self, job: Callable[[], None]) -> None:
+        """Run ``job`` as soon as a worker is free."""
         with self._counter:
             self._jobs += 1
         self._workers.submit(self._run, job)
 
-    def _run(self, job: Callable[[Env], None]) -> None:
-        # The count has to fall however this ends, the lease included: a job still
-        # counted as running is a batch that never finishes waiting for it.
+    def _run(self, job: Callable[[], None]) -> None:
+        # The count has to fall however this ends: a job still counted as running
+        # is a batch that never finishes waiting for it.
         try:
-            with self.envs.lease() as env:
-                job(env)
+            job()
         except Exception as exc:  # noqa: BLE001 -- one bad job must not end a run
             logger.warning(f'[{type(self).__name__}] job failed: {type(exc).__name__}: {exc}')
         finally:
@@ -129,8 +114,7 @@ class Challenger(ABC):
     def _complete(self, challenger: List[List[Trajectory]], solver: List[List[Trajectory]]) -> None:
         """Hand one unit's trainable groups to whoever is filling a batch.
 
-        Called from the job that finished the unit, so it must not block: it drops
-        the groups in a queue and returns to the pool.
+        Called from the job that finished the unit, so it must not block.
         """
         reasons: Counter[str] = Counter()
         proposing = self._admitted_groups(challenger, reasons)
@@ -147,13 +131,18 @@ class Challenger(ABC):
     ) -> List[List[Trajectory]]:
         """Apply admission atomically and return only complete accepted groups.
 
-        Challenger historically drops groups with no reward spread. That remains
-        the default invariant; an optional shared policy can add resolution-aware
-        reward and near-duplicate checks without changing the refill lifecycle.
+        Groups with no reward spread are dropped by default; an optional shared policy adds
+        resolution-aware reward and near-duplicate checks.
         """
         admitted = []
         for group in groups:
-            if not self._has_spread(group):
+            rewards = self._group_rewards(group)
+            if any(value != value for value in rewards):
+                # An unscored member has no usable reward: a fabricated 0 would join the group's
+                # spread, and GroupAdmissionPolicy.evaluate refuses non-finite input.
+                rejection_reasons['unscored'] += 1
+                continue
+            if not self._has_spread(rewards):
                 rejection_reasons['exact_dead'] += 1
                 continue
             if self.group_admission_policy is None:
@@ -163,10 +152,7 @@ class Challenger(ABC):
             completions = None
             if self.group_admission_policy.config.max_mean_pairwise_similarity is not None:
                 completions = [assistant_text(member) for member in group]
-            decision = self.group_admission_policy.evaluate(
-                [float(member.get('rewards') or 0.0) for member in group],
-                completions=completions,
-            )
+            decision = self.group_admission_policy.evaluate(rewards, completions=completions)
             if decision.admitted:
                 admitted.append(group)
             else:
@@ -174,24 +160,30 @@ class Challenger(ABC):
         return admitted
 
     @staticmethod
-    def _has_spread(group: List[Trajectory]) -> bool:
-        """True when a group's rewards differ.
+    def _group_rewards(group: List[Trajectory]) -> List[float]:
+        """One group's rewards, with an unscored member as NaN rather than a fake 0.
 
-        One reward repeated is one reward minus itself: every advantage in the group
-        is zero and the whole group is a forward pass spent on no gradient.
+        NaN is truthy, so an ``x or 0.0`` default does not catch it; the caller tests explicitly.
         """
-        if len(group) < 2:
+        values = []
+        for member in group:
+            reward = member.get('rewards')
+            value = float('nan') if reward is None else float(reward)
+            values.append(value if value == value else float('nan'))
+        return values
+
+    @staticmethod
+    def _has_spread(rewards: List[float]) -> bool:
+        """True when a group's rewards differ (a constant group yields only zero advantages)."""
+        if len(rewards) < 2:
             return False
-        first = float(group[0].get('rewards') or 0.0)
-        return any(abs(float(member.get('rewards') or 0.0) - first) > 1e-9 for member in group[1:])
+        return any(abs(value - rewards[0]) > 1e-9 for value in rewards[1:])
 
     def _quotas(self, batch_size: int, solver_ratio: float) -> Tuple[int, int]:
         """Groups per batch on each side, from a trajectory count and a solver share.
 
-        Rounded to whole groups, and never below one group for a side that is asked
-        for at all -- so the ratio is honoured to the nearest group and a batch can
-        come out larger than ``batch_size``. Both numbers are fixed here, once, so
-        every batch of a run has the same shape.
+        Rounded to whole groups, never below one for a side asked for at all, so a batch can
+        exceed ``batch_size``; fixed once so every batch of a run has the same shape.
         """
         if batch_size <= 0:
             raise ValueError(f'batch_size must be positive, got {batch_size}')
@@ -215,23 +207,16 @@ class Challenger(ABC):
                  solver_ratio: float = 0.5) -> Iterator[ChallengeBatch]:
         """Yield batches of a fixed shape: so many proposing groups, so many solving ones.
 
-        ``batch_size`` counts trajectories and ``solver_ratio`` is the solving side's
-        share of them; both are turned into whole group counts up front.
-
-        Units of work are launched until both quotas are filled. A unit yields one
-        proposing group and at most one solving group, so the proposing side fills
-        first and its surplus is dropped -- nothing is held for the next batch,
-        where it would be scored against weights that have already moved. A run
-        that stops making progress is caught by ``max_empty_rounds``, counted over
-        units that added nothing to the batch.
-
-        ``total`` bounds the trajectories yielded overall, to the nearest batch.
+        ``batch_size`` counts trajectories; ``solver_ratio`` is the solving side's share. Surplus
+        proposing groups are dropped, never held for the next batch (weights would have moved).
+        ``max_empty_rounds`` stops a run that stops making progress; ``total`` bounds the
+        trajectories yielded overall, to the nearest batch.
         """
         want_challenger, want_solver = self._quotas(batch_size, solver_ratio)
         logger.info(f'[{type(self).__name__}] batch shape: '
                     f'{want_challenger} x {self.num_challenger_rollouts} proposing + '
                     f'{want_solver} x {self.num_solver_rollouts} solving trajectories; '
-                    f'{len(self.envs)} environments')
+                    f'{self.max_jobs} concurrent jobs')
         produced = 0
         while total is None or produced < total:
             batch = self._fill(want_challenger, want_solver)
@@ -247,10 +232,9 @@ class Challenger(ABC):
         empty = 0
         exhausted = False
         while len(pending.challenger) < want_challenger or len(pending.solver) < want_solver:
-            # Refill to capacity first: the pool is the throttle, and a unit's own
-            # jobs multiply once it starts, so keeping the workers busy is enough
-            # to keep proposing and solving overlapped without counting either.
-            while not exhausted and self._jobs < len(self.envs):
+            # Refill to capacity first: the pool is the throttle, so keeping workers busy keeps
+            # proposing and solving overlapped.
+            while not exhausted and self._jobs < self.max_jobs:
                 if not self._launch():
                     exhausted = True
             unit = self._next()
@@ -310,5 +294,5 @@ class Challenger(ABC):
             dropped += self._absorb(pending, unit, want_challenger, want_solver)[1]
 
     def close(self) -> None:
+        """Wait the jobs out; ``env`` is the caller's, and every job closed its own session."""
         self._workers.shutdown(wait=True)
-        self.envs.close()

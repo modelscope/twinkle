@@ -15,7 +15,6 @@ import twinkle
 from twinkle import DeviceMesh, DeviceGroup, get_device_placement, get_logger
 from twinkle.advantage import GRPOAdvantage
 from twinkle.checkpoint_engine import CheckpointEngineManager
-from twinkle.cli import CLI
 from twinkle.data_format import SamplingParams
 from twinkle.dataloader import DataLoader
 from twinkle.dataset import Dataset, DatasetMeta
@@ -26,38 +25,36 @@ from twinkle.reward import GSM8KAccuracyReward
 from twinkle.reward.base import Reward
 from twinkle.sampler import vLLMSampler
 from twinkle.preprocessor.llm import GSM8KProcessor
-from twinkle.model.transformers.moe.router_replay import RouterReplayAction
 
 logger = get_logger()
-args = CLI.from_args()
 
 # ========== Configuration ==========
-MODEL_ID = args.model.model_id or 'ms://Qwen/Qwen3.6-35B-A3B'
-USE_MEGATRON = args.model.strategy != 'native_fsdp'
-ROUTER_REPLAY_MODE = args.rl.router_replay_mode or 'R3'
+MODEL_ID = 'ms://Qwen/Qwen3.6-35B-A3B'
+USE_MEGATRON = False
+ROUTER_REPLAY_MODE = 'R3'
 
-MODEL_GPUS = args.infra.model_gpus or 4
-MODEL_FSDP = args.infra.fsdp_size or 4
-MODEL_DP = args.infra.dp_size or 1
-MODEL_EP = args.infra.ep_size or 4
-MODEL_TP = args.infra.tp_size or 1
-MODEL_PP = args.infra.pp_size or 1
+MODEL_GPUS = 4
+MODEL_FSDP = 4
+MODEL_DP = 1
+MODEL_EP = 4
+MODEL_TP = 1
+MODEL_PP = 1
 
-SAMPLER_GPUS = args.infra.sampler_gpus or 2
-SAMPLER_TP = args.sampler.tensor_parallel_size or 2
+SAMPLER_GPUS = 2
+SAMPLER_TP = 2
 NUM_GPUS = MODEL_GPUS + SAMPLER_GPUS
 
-NUM_GENERATIONS = args.rl.num_generations or 8
-MAX_NEW_TOKENS = args.sampling.max_tokens or 4096
-LEARNING_RATE = args.optimizer.learning_rate or 5e-5
-MAX_STEPS = args.training.max_steps or 1000
-BATCH_SIZE = args.training.batch_size or 4
-MINI_BATCH_SIZE = args.training.mini_batch_size or 4
-MICRO_BATCH_SIZE = args.training.micro_batch_size or 1
-GRADIENT_ACCUMULATION_STEPS = args.training.gradient_accumulation_steps or 1
-ADAPTER_NAME = args.lora.adapter_name or 'default'
-SAVE_STEPS = args.training.save_steps or 1000
-LORA_RANK = args.lora.lora_r or 16
+NUM_GENERATIONS = 8
+MAX_NEW_TOKENS = 4096
+LEARNING_RATE = 5e-05
+MAX_STEPS = 1000
+BATCH_SIZE = 4
+MINI_BATCH_SIZE = 4
+MICRO_BATCH_SIZE = 1
+GRADIENT_ACCUMULATION_STEPS = 1
+ADAPTER_NAME = 'default'
+SAVE_STEPS = 1000
+LORA_RANK = 16
 
 SYSTEM_PROMPT = ('You are a helpful math assistant. Solve the problem with minimal but correct reasoning '
                  'and put your final answer within \\boxed{}.')
@@ -178,7 +175,10 @@ def main():
                     'enabled': enable_ep,
                     'router_dtype': 'fp32',
                     'keep_router_logits': False,
-                }
+                },
+                # Optional per-field precision overrides (native FSDP2 only), e.g. BF16 compute
+                # with FP32 gradient reduction; omitted fields follow the `mixed_precision` base.
+                # 'mixed_precision': {'param_dtype': 'bf16', 'reduce_dtype': 'fp32'},
             },
         )
 
@@ -279,7 +279,8 @@ def main():
             mb_inputs = all_input_data[mb_start:mb_end]
             recompute_output = model.forward_only(
                     inputs=copy.deepcopy(mb_inputs),
-                    router_replay_action={'R2': RouterReplayAction.RECORD,'R3': RouterReplayAction.REPLAY_FORWARD}.get(ROUTER_REPLAY_MODE),
+                    # The model layer self-judges: R2 RECORDs on this capture pass, R3 REPLAYs.
+                    router_replay_mode=ROUTER_REPLAY_MODE,
                     micro_batch_size=MICRO_BATCH_SIZE,
                 )
             old_logps = recompute_output.get('logps')
@@ -305,7 +306,7 @@ def main():
                 old_logps=mb_old_logps,
                 advantages=mb_advantages,
                 micro_batch_size=MICRO_BATCH_SIZE,
-                router_replay_action=RouterReplayAction.REPLAY_FORWARD
+                router_replay_mode=ROUTER_REPLAY_MODE
             )
             model.clip_grad_and_step()
             optim_step += 1

@@ -1,22 +1,23 @@
 # Twinkle Training Service on ModelScope
 
-Alongside the open-source release of the Twinkle framework, we also provide a hosted model training service (Training as a Service) powered by ModelScope's backend infrastructure. Developers can use this service to experience Twinkle's training API for free.
+Along with open-sourcing the Twinkle framework, we also provide a hosted model training service (Training as a Service) built on ModelScope's backend services. Through this service,
+developers can try the Twinkle training API for free.
 
-The model currently running on the cluster is [Qwen/Qwen3.8-27B](https://www.modelscope.cn/models/Qwen/Qwen3.8-27B). Below are the detailed usage instructions:
+The model currently running in the cluster is [Qwen/Qwen3.8-27B](https://www.modelscope.cn/models/Qwen/Qwen3.8-27B). Here is how to use it:
 
-## Step 1. Register a ModelScope Account and Obtain Your API Key
+## Step 1. Register a ModelScope account and get an API Key
 
-Developers first need to register as a ModelScope user. You can also use Twinkle✨ by deploying the service locally.
+First, register as a ModelScope user. You can also use Twinkle✨ by deploying the service locally.
 
-Registration link: https://www.modelscope.cn/
+Registration: https://www.modelscope.cn/
 
-After registering, obtain your API-Key (i.e., the ModelScope platform access token) from this page: https://www.modelscope.cn/my/access/token.
+After you register, get the API Key (the access token of the ModelScope platform) on this page: https://www.modelscope.cn/my/access/token .
 
-API endpoint: `base_url="https://www.modelscope.cn/twinkle"`
+Endpoint: `base_url="https://www.modelscope.cn/twinkle"`
 
-## Step 2. Review the Cookbook and Customize Development
+## Step 2. Go through the cookbook and build on it
 
-We strongly recommend that developers check out our [cookbook](https://github.com/modelscope/twinkle/tree/main/cookbook/client/tinker) and build upon the training code provided there for secondary development.
+We strongly recommend that you go through our [cookbook](https://github.com/modelscope/twinkle/tree/main/cookbook/client/tinker) and build on the training code in it.
 
 Sample code:
 
@@ -24,11 +25,11 @@ Sample code:
 import os
 from tqdm import tqdm
 from tinker import types
-from twinkle import init_tinker_client
+from twinkle_client import init_tinker_client
 from twinkle.dataloader import DataLoader
 from twinkle.dataset import Dataset, DatasetMeta
 from twinkle.preprocessor import SelfCognitionProcessor
-from twinkle.server.model.tinker_datum import input_feature_to_datum
+from twinkle_client.utils.tinker_datum import input_feature_to_datum
 
 base_model = 'ms://Qwen/Qwen3.8-27B'
 base_url='https://www.modelscope.cn/twinkle'
@@ -64,7 +65,9 @@ for epoch in range(2):
     print(f'Saved checkpoint for epoch {epoch} to {result.path}')
 ```
 
-With the code above, you can train a self-cognition LoRA based on `Qwen/Qwen3.8-27B`. This LoRA will change the model's name and creator to the names specified during training. To perform inference using this LoRA:
+With the Transformers backend, finish the current gradient accumulation, optimizer update, and gradient cleanup (`zero_grad`) before you call Tinker's `save_state()` or Twinkle's `save(..., save_optimizer=True)` to save the training checkpoint. Exporting the model weights only is not subject to this restriction.
+
+With the code above, you can train a self-cognition LoRA whose base model is `Qwen/Qwen3.8-27B`. This LoRA changes the model's name and maker to the names given during training. To run inference with this LoRA:
 
 ```python
 import os
@@ -72,7 +75,7 @@ from tinker import types
 
 from twinkle.data_format import Message, Trajectory
 from twinkle.template import Template
-from twinkle import init_tinker_client
+from twinkle_client import init_tinker_client
 
 # Step 1: Initialize Tinker client
 init_tinker_client()
@@ -121,7 +124,7 @@ params = types.SamplingParams(
 )
 
 # Step 6: Send the sampling request to the server.
-# num_samples=1 generates 1 independent completion for the same prompt.
+# num_samples=1 generates 1 independent completions for the same prompt.
 print('Sampling...')
 future = sampling_client.sample(prompt=prompt, sampling_params=params, num_samples=1)
 result = future.result()
@@ -132,21 +135,22 @@ for i, seq in enumerate(result.sequences):
     print(f'{i}: {repr(template.decode(seq.tokens))}')
 ```
 
-Developers can also merge this LoRA with the base model and then deploy it using their own service, calling it through the OpenAI-compatible standard API.
+Developers can also merge this LoRA with the base model, deploy it with their own service, and call it through the OpenAI standard interface.
 
-> The ModelScope server is currently Tinker-compatible, so please use the Tinker cookbooks. In a future version, we will support a server that works for both Twinkle and Tinker clients.
+> The current service is compatible with the Tinker Client, so use the Tinker cookbook for training. We will later support both the Twinkle and Tinker clients on a single server at the same time.
 
-Developers can customize datasets, advantage functions, rewards, templates, and more. However, the Loss component is not currently customizable since it needs to be executed on the server side (for security reasons). If you need support for additional Loss functions, you can upload your Loss implementation to [ModelHub](https://modelscope.cn) and contact us via the Q&A group or through an [issue](https://github.com/modelscope/twinkle/issues) to have the corresponding component added to the whitelist.
+Developers can customize the dataset, advantage function, reward, template, and so on. The loss part is not customizable at the moment because it runs on the server (for security reasons).
+If you need support for an additional loss, upload the loss implementation to [ModelHub](https://modelscope.cn) and contact us in the Q&A group or through an [issue](https://github.com/modelscope/twinkle/issues); once the component is allowlisted you can use it.
 
-## Appendix: Supported Training Methods
+## Appendix: supported training methods
 
-This model is a text-only model, so multimodal tasks are not currently supported. For text-only tasks, you can train using:
+This model is a text-only model, so multimodal tasks are not supported yet. For text tasks, you can train with:
 
-1. Standard PT/SFT training methods, including Agentic training
+1. Regular PT/SFT training methods, including Agentic training
 2. Self-sampling RL algorithms such as GRPO/RLOO
-3. Distillation methods like GKD/On-policy. Since the official ModelScope endpoint only supports a single model, the other Teacher/Student model must be prepared by the developer
+3. Distillation methods such as GKD/On-policy; since the ModelScope official endpoint only supports a single model, the other Teacher/Student model must be prepared by the developer
 
-The current official environment only supports LoRA training, with the following requirements:
+The official environment currently supports LoRA training only, with the following LoRA requirements:
 
-1. Maximum rank = 32
-2. modules_to_save is not supported
+1. Maximum rank=32
+2. modules_to_save not supported

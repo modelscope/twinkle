@@ -1,77 +1,99 @@
 # MultiLoraTransformersModel
 
-This model inherits from TransformersModel. In addition to providing the same functions, it also provides the ability to run multiple loras in time-sharing, mainly used for multi-tenant training.
+This model inherits from TransformersModel. Besides providing the same functionality, it can also run multiple LoRAs in a time-shared manner, mainly for multi-tenant training.
 
 ```python
 class MultiLoraTransformersModel:
 
-    def __init__(self,  # noqa
-                 model_cls = AutoModelForCausalLM,
+    def __init__(self,
+                 model_cls: Optional[Union[Type[PreTrainedModel], str, Type[_BaseAutoModelClass]]] = None,
                  model_id: Optional[str] = None,
                  config: Optional[PretrainedConfig] = None,
                  device_mesh: Optional[DeviceMesh] = None,
                  mixed_precision: Literal['no', 'fp8', 'fp16', 'bf16'] = 'bf16',
+                 strategy: Literal['accelerate', 'native_fsdp'] = 'accelerate',
+                 ddp_config: Dict[str, Any] = None,
+                 fsdp_config: Dict[str, Any] = None,
+                 lora_config: Dict[str, Any] = None,
                  grad_scaler_config: Dict[str, Any] = None,
+                 memory_efficient_init: bool = False,
                  max_loras: int = 5,
                  max_r: int = 32,
                  max_length: int = 8192,
+                 target_modules: Union[List[str], str] = 'all-linear',
+                 task: Optional[str] = None,
+                 task_head_loader: Optional[tuple] = None,
+                 num_labels: Optional[int] = None,
+                 model_loader: Optional[ModelLoaderProtocol] = None,
+                 gradient_checkpointing: bool = True,
+                 gradient_checkpointing_kwargs: Optional[Dict[str, Any]] = None,
+                 acc_strategy: str = 'token',
+                 model_arch: Optional[Dict[str, Any]] = None,
+                 kernels: Optional[List[str]] = None,
                  **kwargs):
         ...
 
     ...
 ```
 
-In addition to the same parameters as the base class, this class provides several additional parameters for multi-lora configuration:
-- max_loras: Maximum number of loras
-- max_r: Maximum lora rank
-- max_length: Maximum supported training length
+Besides the arguments shared with the base class, this class provides a few extra arguments for the multi-LoRA configuration:
+- max_loras: the maximum number of LoRAs
+- max_r: the maximum LoRA rank
+- max_length: the maximum supported training length; an `input_ids` input longer than this raises `ValueError`
+- target_modules: the modules LoRA applies to, `'all-linear'` by default
+- lora_config: the LoRA configuration used to pre-allocate slots
+- task / task_head_loader / num_labels: task head configuration; head slots are likewise pre-allocated before the DDP/FSDP wrap, and weights are reset in place on release
 
-The reason for the existence of max_loras and max_r parameters is that Twinkle's multi-lora technical solution is to add loras to `max_loras` before DDP wrap to prevent later added loras from being unable to accept DDP management.
-Because of this, the user's r must be less than or equal to the max_r configuration. During actual training, only part of the lora's rank will be used in the calculation.
+The reason max_loras and max_r exist is that twinkle's multi-LoRA design adds up to `max_loras` LoRAs before the DDP wrap, which prevents LoRAs added later from escaping DDP management.
+For this reason, the user's r must be less than or equal to the max_r setting, and during actual training only part of the LoRA ranks take part in the computation.
 
-MultiLoraTransformersModel supports the `@remote_class` annotation and supports device_mesh, which means it can run in Ray workers.
+MultiLoraTransformersModel supports the `@remote_class` annotation and device_mesh, which means it can run in a Ray worker.
 
-## Tenant Lifecycle
+## Tenant lifecycle
 
-Under the hood, `MultiLoraTransformersModel` uses the `MultiLora` manager to handle tenant LoRA slots. The key APIs:
+Under the hood, the `MultiLora` manager (`twinkle.model.multi_lora`) handles tenant LoRA slots, and the attribute name on the model is `multi_adapter`. Key APIs:
 
 ### acquire_lora
 
-Claim an available LoRA slot for a tenant:
+Acquires an available LoRA slot for a tenant and returns the internal slot name:
 
 ```python
-adapter_name = model.multi_lora.acquire_lora('tenant_a', LoraConfig(r=16, lora_alpha=32))
+adapter_name = model.multi_adapter.acquire_lora('tenant_a', LoraConfig(r=16, lora_alpha=32))
 ```
 
-- Raises `RuntimeError` if all slots are in use or `config.r > max_r`
+- Raises `ValueError` if a tenant with the same name already exists
+- Raises `RuntimeError` if all slots are occupied or `config.r > max_r`
 
 ### release_lora
 
-Release a tenant's LoRA slot, resetting weights to initial state:
+Releases the tenant's LoRA slot and resets its weights to the initial state:
 
 ```python
-model.multi_lora.release_lora('tenant_a')
+model.multi_adapter.release_lora('tenant_a')
 ```
 
-### Context Manager
+If the tenant does not exist, it silently returns `None` without raising an error.
 
-Use `adapter()` for scoped activation:
+### Context manager
+
+Use `adapter()` for scoped activation; the previous state is restored on exit. `disable_lora=True` disables LoRA within that scope (the base model is used):
 
 ```python
-with model.multi_lora.adapter('tenant_a') as name:
+with model.multi_adapter.adapter('tenant_a') as name:
     output = model.forward(inputs)
 ```
 
 ### LoraTenant
 
-Each slot is tracked as a `LoraTenant` dataclass:
+Each slot is tracked by a `LoraTenant` dataclass:
 
 ```python
 @dataclass
 class LoraTenant:
-    index: int                    # Slot index (0..max_loras-1)
-    adapter_name: str             # Internal name (e.g. "lora_0")
-    config: LoraConfig            # Pre-allocated config (max_r)
-    tenant_adapter_name: str      # User-facing tenant name (None if free)
-    tenant_config: LoraConfig     # Tenant's actual config (None if free)
+    index: int                    # slot index (0..max_loras-1)
+    adapter_name: str             # internal name (e.g. "lora_0")
+    config: LoraConfig            # pre-allocated configuration (max_r)
+    tenant_adapter_name: Optional[str] = None   # user-facing tenant name (None when idle)
+    tenant_config: Optional[LoraConfig] = None  # the tenant's actual configuration (None when idle)
+    lora_A_weights: Dict[str, torch.Tensor] = field(default_factory=dict)  # initial A matrices, used to reset the weights on release
 ```

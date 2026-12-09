@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 import json
 from contextlib import contextmanager
 
@@ -326,6 +328,7 @@ def test_accelerate_fsdp_optimizer_save_and_load_ignore_sharded_plugin_options(t
 
 
 def test_native_fsdp_optimizer_remaps_logical_slot_to_current_slot(tmp_path, monkeypatch):
+    from types import SimpleNamespace
     from twinkle.model.transformers.strategy.native_fsdp import NativeFSDPStrategy
     from twinkle.utils.platforms import Platform
     import torch.distributed.checkpoint.state_dict as state_dict_api
@@ -356,8 +359,12 @@ def test_native_fsdp_optimizer_remaps_logical_slot_to_current_slot(tmp_path, mon
     saved_state = torch.load(checkpoint, map_location='cpu', weights_only=True)
     assert list(saved_state['state']) == [logical_name]
 
+    # load_optimizer_checkpoint reads model.named_parameters() to prune explicitly-empty Adam
+    # slots after DCP load; model the current-slot parameter so that contract is exercised.
+    current_param = torch.nn.Parameter(torch.zeros(1))
+    fake_model = SimpleNamespace(named_parameters=lambda: iter([(current_name, current_param)]))
     strategy.load_optimizer_checkpoint(
-        object(), object(), str(checkpoint), param_name_mapping={logical_name: current_name})
+        fake_model, object(), str(checkpoint), param_name_mapping={logical_name: current_name})
     assert list(calls['load']['state']) == [current_name]
     assert calls['load']['param_groups'][0]['params'] == [current_name]
 
@@ -445,7 +452,7 @@ def test_load_fixed_server_allocation_only_requires_fft(tmp_path):
 
 def test_server_hybrid_config_is_strict():
     from pydantic import ValidationError
-    from twinkle.server.config.application_spec import ModelArgs
+    from twinkle_server.config.application_spec import ModelArgs
 
     base = {
         'model_id': 'tiny',
@@ -468,7 +475,7 @@ def test_server_hybrid_config_is_strict():
             'allocation_path': '/shared/allocation.json',
             'default_lr_fft': -1.0,
         })
-    with pytest.raises(ValidationError, match='only supported by the transformers backend'):
+    with pytest.raises(ValidationError, match='hybrid requires the transformers backend'):
         ModelArgs(**{**base, 'backend': 'megatron'}, hybrid={
             'allocation_path': '/shared/allocation.json',
         })
@@ -507,8 +514,8 @@ def test_hybrid_rejects_client_owned_fft_and_target_parameter_config():
 
 
 def test_transformers_server_selects_hybrid_model_only_for_hybrid_train_mode(monkeypatch):
-    from twinkle.server.model import app
-    from twinkle.server.model.backends import transformers_model
+    from twinkle_server.model import app
+    from twinkle_server.model.backends import transformers_model
 
     class Regular:
 
@@ -535,7 +542,7 @@ def test_transformers_server_selects_hybrid_model_only_for_hybrid_train_mode(mon
 
 def test_hybrid_server_model_exposes_device_mesh_to_remote_class():
     from twinkle.infra import _get_device_mesh_param_name
-    from twinkle.server.model.backends.transformers_model import TwinkleCompatSpectralHybridTransformersModel
+    from twinkle_server.model.backends.transformers_model import TwinkleCompatSpectralHybridTransformersModel
 
     assert _get_device_mesh_param_name(TwinkleCompatSpectralHybridTransformersModel.__init__) == 'device_mesh'
 
@@ -757,6 +764,24 @@ def test_hybrid_context_keeps_fft_slot_selected_between_operations(monkeypatch):
     with service._adapter_context('regular'):
         pass
     assert fft_wrapper.active_adapters == []
+
+
+def test_hybrid_restores_lora_gradients_if_fft_restore_fails(monkeypatch):
+    from twinkle.model.transformers.hybrid import SpectralHybridTransformersModel
+
+    _, model, manager, spectral = _make_multi_tenant_hybrid()
+    service = object.__new__(SpectralHybridTransformersModel)
+    service.multi_adapter = manager
+    service.fft_slots = spectral
+
+    def fail_restore(_adapter):
+        raise RuntimeError('FFT restore failed')
+
+    monkeypatch.setattr(spectral, 'activate_fft_slot', fail_restore)
+    with pytest.raises(RuntimeError, match='FFT restore failed'):
+        with service._adapter_context('hybrid', disable_lora=True):
+            pass
+    assert all(parameter.requires_grad for name, parameter in model.named_parameters() if 'lora_' in name)
 
 
 def test_hybrid_context_switches_between_two_fft_tenants():
@@ -1094,15 +1119,26 @@ def test_hybrid_save_writes_deployable_model_and_lossless_training_state(tmp_pat
             return False
 
         @staticmethod
-        def save_optimizer_checkpoint(_model, optimizer, output_path, *, param_name_mapping=None):
-            from twinkle.model.transformers.strategy.optimizer_state import remap_optimizer_state_names
+        def owns_update_step():
+            return False
+
+        @staticmethod
+        def save_optimizer_checkpoint(_model, optimizer, output_path, *, param_name_mapping=None, param_state_transform=None):
+            from twinkle.model.state_dict_utils import remap_optimizer_state_names
             state = optimizer.state_dict()
             remap_optimizer_state_names(state, param_name_mapping or {})
             torch.save(state, output_path)
 
         @staticmethod
-        def load_optimizer_checkpoint(_model, optimizer, input_path, *, param_name_mapping=None):
-            from twinkle.model.transformers.strategy.optimizer_state import remap_optimizer_state_names
+        def optimizer_checkpoint_exists(output_dir):
+            # Mirrors TransformerStrategyBase: this stub torch.saves to the optimizer.pt path.
+            import os
+
+            return os.path.exists(os.path.join(output_dir, 'optimizer.pt'))
+
+        @staticmethod
+        def load_optimizer_checkpoint(_model, optimizer, input_path, *, param_name_mapping=None, param_state_transform=None):
+            from twinkle.model.state_dict_utils import remap_optimizer_state_names
             state = torch.load(input_path, map_location='cpu', weights_only=False)
             remap_optimizer_state_names(state, param_name_mapping or {})
             optimizer.load_state_dict(state)
@@ -1118,7 +1154,7 @@ def test_hybrid_save_writes_deployable_model_and_lossless_training_state(tmp_pat
     }])
 
     group = SimpleNamespace(
-        cur_step=3,
+        cur_step=4,
         gradient_accumulation_steps=2,
         adapter_config=hybrid.tenant_config,
         optimizer=optimizer,
@@ -1126,6 +1162,7 @@ def test_hybrid_save_writes_deployable_model_and_lossless_training_state(tmp_pat
         scaler=None,
         train_status=SimpleNamespace(loss_value=None, num_tokens=0),
         do_grad_sync=lambda: True,
+        require_finalized=lambda operation: None,
     )
     wrapper = object.__new__(SpectralHybridTransformersModel)
     wrapper.multi_adapter = manager
@@ -1137,7 +1174,7 @@ def test_hybrid_save_writes_deployable_model_and_lossless_training_state(tmp_pat
     object.__setattr__(wrapper, '_save_tokenizer', lambda *_args, **_kwargs: None)
 
     checkpoint = wrapper._save_spectral_hybrid(
-        'checkpoint-3',
+        'checkpoint-4',
         str(tmp_path),
         1,
         'hybrid',
@@ -1145,10 +1182,10 @@ def test_hybrid_save_writes_deployable_model_and_lossless_training_state(tmp_pat
         consumed_train_samples=17,
     )
 
-    assert (tmp_path / 'checkpoint-3' / 'config.json').is_file()
-    assert (tmp_path / 'checkpoint-3' / 'model.safetensors').is_file()
-    assert not (tmp_path / 'checkpoint-3' / 'adapter_config.json').exists()
-    training_dir = tmp_path / 'checkpoint-3' / 'twinkle_training_state'
+    assert (tmp_path / 'checkpoint-4' / 'config.json').is_file()
+    assert (tmp_path / 'checkpoint-4' / 'model.safetensors').is_file()
+    assert not (tmp_path / 'checkpoint-4' / 'adapter_config.json').exists()
+    training_dir = tmp_path / 'checkpoint-4' / 'twinkle_training_state'
     assert (training_dir / 'adapter_config.json').is_file()
     assert '"twinkle_adapter_mode": "hybrid"' in (training_dir / 'adapter_config.json').read_text()
     assert (training_dir / 'adapter_model.safetensors').is_file()
@@ -1164,9 +1201,10 @@ def test_hybrid_save_writes_deployable_model_and_lossless_training_state(tmp_pat
     progress = wrapper._resume_spectral_hybrid(checkpoint, 'hybrid', resume_only_model=True)
     assert torch.equal(fft_layer.weight, expected_fft)
     assert progress == {
-        'cur_step': 3,
+        'cur_step': 4,
         'consumed_train_samples': 17,
         'gradient_accumulation_steps': 2,
+        'component_states': {},
     }
 
     hybrid.tenant_config.lora_alpha += 1
@@ -1191,7 +1229,7 @@ def test_hybrid_save_writes_deployable_model_and_lossless_training_state(tmp_pat
     assert not (training_only_dir / 'model.safetensors').exists()
     assert not (training_only_dir / 'config.json').exists()
 
-    wrapper._save_spectral_hybrid('checkpoint-3', str(tmp_path), 1, 'hybrid', save_optimizer=False)
+    wrapper._save_spectral_hybrid('checkpoint-4', str(tmp_path), 1, 'hybrid', save_optimizer=False)
     assert not training_dir.exists()
 
 
@@ -1215,15 +1253,26 @@ def test_hybrid_optimizer_resume_matches_uninterrupted_training(tmp_path):
             return False
 
         @staticmethod
-        def save_optimizer_checkpoint(_model, optimizer, output_path, *, param_name_mapping=None):
-            from twinkle.model.transformers.strategy.optimizer_state import remap_optimizer_state_names
+        def owns_update_step():
+            return False
+
+        @staticmethod
+        def save_optimizer_checkpoint(_model, optimizer, output_path, *, param_name_mapping=None, param_state_transform=None):
+            from twinkle.model.state_dict_utils import remap_optimizer_state_names
             state = optimizer.state_dict()
             remap_optimizer_state_names(state, param_name_mapping or {})
             torch.save(state, output_path)
 
         @staticmethod
-        def load_optimizer_checkpoint(_model, optimizer, input_path, *, param_name_mapping=None):
-            from twinkle.model.transformers.strategy.optimizer_state import remap_optimizer_state_names
+        def optimizer_checkpoint_exists(output_dir):
+            # Mirrors TransformerStrategyBase: this stub torch.saves to the optimizer.pt path.
+            import os
+
+            return os.path.exists(os.path.join(output_dir, 'optimizer.pt'))
+
+        @staticmethod
+        def load_optimizer_checkpoint(_model, optimizer, input_path, *, param_name_mapping=None, param_state_transform=None):
+            from twinkle.model.state_dict_utils import remap_optimizer_state_names
             state = torch.load(input_path, map_location='cpu', weights_only=False)
             remap_optimizer_state_names(state, param_name_mapping or {})
             optimizer.load_state_dict(state)
@@ -1249,6 +1298,7 @@ def test_hybrid_optimizer_resume_matches_uninterrupted_training(tmp_path):
             scaler=None,
             train_status=SimpleNamespace(loss_value=None, num_tokens=0),
             do_grad_sync=lambda: True,
+            require_finalized=lambda operation: None,
         )
         wrapper.optimizer_group = {'hybrid': group}
         wrapper.hf_config = PretrainedConfig()
@@ -1307,7 +1357,7 @@ def test_hybrid_optimizer_resume_matches_uninterrupted_training(tmp_path):
     uninterrupted_optimizer = uninterrupted.optimizer_group['hybrid'].optimizer.state_dict()
     resumed_optimizer = resumed.optimizer_group['hybrid'].optimizer.state_dict()
     # Normalized optimizer groups must match despite different runtime slots.
-    from twinkle.model.transformers.strategy.optimizer_state import remap_optimizer_state_names
+    from twinkle.model.state_dict_utils import remap_optimizer_state_names
     remap_optimizer_state_names(
         uninterrupted_optimizer,
         uninterrupted._optimizer_param_name_mapping(

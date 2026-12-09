@@ -13,8 +13,10 @@ Twinkle DOCUMENTATION
    使用指引/安装.md
    使用指引/服务端和客户端/index.rst
    使用指引/NPU的支持.md
+   使用指引/XPU的支持.md
    使用指引/训练服务.md
    使用指引/Agentic RL部署与训练.md
+   使用指引/多轮工具调用.md
    使用指引/Agentic评测.md
    使用指引/Qwen3.5最佳实践.md
    使用指引/Hybrid LoRA训练.md
@@ -40,13 +42,24 @@ Twinkle DOCUMENTATION
    组件/损失/index.rst
    组件/损失缩放/index.rst
    组件/LRScheduler/index.rst
+   组件/优化器/index.rst
+   组件/性能分析/index.rst
    组件/补丁/index.rst
    组件/组件化/index.rst
    组件/内核/index.rst
    组件/训练中间件/index.rst
-   组件/CLI/index.rst
    组件/通知器/index.rst
-   组件/Agentic/index.rst
+   组件/Agentic预处理器/index.rst
+   组件/协议/index.rst
+   组件/环境/index.rst
+   组件/工具/index.rst
+   组件/Rollout/index.rst
+   组件/Harness/index.rst
+   组件/验证器/index.rst
+   组件/评测器/index.rst
+   组件/Challenger/index.rst
+   组件/Summarizer/index.rst
+   组件/异步RL/index.rst
    组件/Auto/index.rst
 
 Indices and tables

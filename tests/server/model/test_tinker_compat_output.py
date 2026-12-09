@@ -1,11 +1,15 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 import pytest
 import torch
 from tinker import types
+from types import SimpleNamespace
 from unittest.mock import Mock
 
-from twinkle.server.model.tinker_datum import extract_rl_features_for_loss
-from twinkle.server.model.backends.common import TwinkleCompatModelBase
-from twinkle.server.exceptions import RequestRejectedError
+from twinkle_server.model.tinker_datum import extract_rl_features_for_loss
+from twinkle_server.model.backends.common import TwinkleCompatModelBase
+from twinkle_server.model.backends.megatron_model import _MegatronTinkerCompatMixin
+from twinkle_server.exceptions import DistributedTrainingError, RequestRejectedError
 
 
 def _datum(seq_len: int, *, ref_logps=None, old_logps=None, advantages=None):
@@ -23,6 +27,38 @@ def _datum(seq_len: int, *, ref_logps=None, old_logps=None, advantages=None):
         model_input=types.ModelInput.from_ints(list(range(seq_len))),
         loss_fn_inputs=loss_fn_inputs,
     )
+
+
+@pytest.mark.parametrize('tinker', [False, True], ids=['twinkle', 'tinker'])
+@pytest.mark.parametrize('training_started, world_size', [(False, 2), (True, 1), (True, 2)],
+                         ids=['validation', 'single-rank', 'distributed'])
+def test_megatron_entry_points_classify_only_distributed_training_failures(tinker, training_started, world_size):
+    failure = ValueError('rank-local failure')
+
+    class Rank:
+        def forward_backward(self, **kwargs):
+            if not training_started:
+                raise failure
+            with self._distributed_training_scope():
+                raise failure
+
+    class Backend(_MegatronTinkerCompatMixin, Rank):
+        device_mesh = SimpleNamespace(world_size=world_size)
+        _tinker_setup_loss = Mock()
+
+        def get_template(self, adapter_name):
+            return SimpleNamespace(_add_attention_fields=lambda features: [features])
+
+    model = Backend()
+    distributed_failure = training_started and world_size > 1
+    error_type = DistributedTrainingError if distributed_failure else ValueError
+    with pytest.raises(error_type, match='rank-local failure') as error:
+        if tinker:
+            model.tinker_forward_backward(inputs=[_datum(3)], adapter_name='', loss_fn='cross_entropy')
+        else:
+            model.forward_backward(inputs=[{'input_ids': [1]}], adapter_name='')
+
+    assert (error.value.__cause__ if distributed_failure else error.value) is failure
 
 
 @pytest.mark.parametrize('loss_fn', ['ppo', 'cispo', 'dro', 'typo'])
@@ -63,6 +99,22 @@ def test_tinker_build_output_handles_tensor_rows_from_transformers_backend():
 
     assert [item['logprobs'].to_torch().tolist() for item in result] == [[0.0, 1.0, 2.0], [4.0, 5.0]]
     assert [item['elementwise_loss'].to_torch().tolist() for item in result] == [[-0.0, -1.0, -2.0], [-4.0, -5.0]]
+
+
+def test_tinker_build_output_trims_batch_padded_logps_to_datum_lengths():
+    # The transformers backend pads ragged batches to max length; each row must be
+    # trimmed back to its datum length so logprobs aligns with target_tokens/weights.
+    inputs = [_datum(17), _datum(17), _datum(16), _datum(15)]
+    outputs = {'logps': torch.arange(4 * 17, dtype=torch.float32).view(4, 17)}
+
+    result = TwinkleCompatModelBase()._tinker_build_output(inputs, outputs)
+
+    assert [item['logprobs'].to_torch().shape[0] for item in result] == [17, 17, 16, 15]
+    assert [item['elementwise_loss'].to_torch().shape[0] for item in result] == [17, 17, 16, 15]
+    # row i keeps the first seq_len_i entries of the padded row
+    for i, seq_len in enumerate([17, 17, 16, 15]):
+        expected = torch.arange(i * 17, i * 17 + seq_len, dtype=torch.float32)
+        torch.testing.assert_close(result[i]['logprobs'].to_torch(), expected)
 
 
 def test_tinker_build_output_handles_ragged_microbatch_logps_from_megatron_backend():

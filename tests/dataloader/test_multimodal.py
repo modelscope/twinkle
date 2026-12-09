@@ -10,6 +10,16 @@ from twinkle.processor import InputProcessor
 
 twinkle.initialize(mode='local')
 
+
+@pytest.fixture(autouse=True)
+def _pin_cpu_local_device(monkeypatch):
+    # Pin Platform.get_local_device to CPU: on a GPU host it resolves to cuda even under
+    # CUDA_VISIBLE_DEVICES=''; lazy-dataset batching semantics are device-agnostic.
+    import torch
+    from twinkle.utils.platforms import Platform
+    monkeypatch.setattr(Platform, 'get_local_device', lambda *args, **kwargs: torch.device('cpu'))
+
+
 TEST_DATA_DIR = Path(__file__).parent.parent / 'dataset' / 'test_data'
 SKIP_MODEL_DOWNLOAD = os.getenv('SKIP_MODEL_DOWNLOAD', 'false').lower() == 'true'
 

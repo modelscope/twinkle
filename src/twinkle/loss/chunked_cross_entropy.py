@@ -1,6 +1,7 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 from twinkle.data_format import LossOutput
 from .base import Loss
+from .utils import count_loss_tokens
 
 # Lazily-built singleton autograd.Function, so we neither pay the
 # class-construction cost on every forward nor force a top-level torch import.
@@ -26,8 +27,9 @@ def _get_chunked_ce_func():
 
         @staticmethod
         def forward(ctx, logits, labels, chunk_size, ignore_index, reduction, dft):
-            ctx.save_for_backward(labels)
-            ctx._logits = logits
+            # save_for_backward ties the tensors' lifetime to the graph: a retained graph can run
+            # backward again, and the buffers are released exactly when the graph is.
+            ctx.save_for_backward(labels, logits)
             ctx.chunk_size = chunk_size
             ctx.ignore_index = ignore_index
             ctx.reduction = reduction
@@ -60,9 +62,7 @@ def _get_chunked_ce_func():
 
         @staticmethod
         def backward(ctx, grad_output):
-            labels, = ctx.saved_tensors
-            logits = ctx._logits
-            ctx._logits = None
+            labels, logits = ctx.saved_tensors
             chunk_size = ctx.chunk_size
             ignore_index = ctx.ignore_index
             reduction = ctx.reduction
@@ -74,9 +74,8 @@ def _get_chunked_ce_func():
                 scale = grad_output
 
             n = logits.shape[0]
-            # Gradients go to a fresh buffer: ``logits`` is the model output the caller
-            # keeps (train metrics such as Accuracy read it after backward), so it must not
-            # be overwritten. Only one chunk's fp32 log_softmax is ever live.
+            # Gradients go to a fresh buffer: the caller keeps ``logits`` (metrics read it after
+            # backward), so it must not be overwritten; only one chunk's log_softmax is live.
             grad_logits = torch.empty_like(logits)
             for start in range(0, n, chunk_size):
                 end = min(start + chunk_size, n)
@@ -116,10 +115,8 @@ class ChunkedCrossEntropyLoss(Loss):
     """
 
     require_logits = True
-    # We chunk the (B, V) softmax ourselves; tell upstream not to materialise
-    # `logps` (which would already pay the full memory cost we're trying to
-    # avoid). The `_loss_from_logps` fast path is kept only for the rare case
-    # where someone explicitly hands us pre-computed logps.
+    # We chunk the (B, V) softmax ourselves; upstream must not materialise logps (that would
+    # pay the full memory cost). The _loss_from_logps fast path serves pre-computed logps only.
     require_logps = False
 
     def __init__(self, chunk_size: int, ignore_index: int = -100, reduction: str = 'mean', dft: bool = False, **kwargs):
@@ -134,25 +131,23 @@ class ChunkedCrossEntropyLoss(Loss):
     def micro_batch_scale(self, inputs, indices):
         if self.reduction == 'sum':
             return 1.0
-        token_counts = []
-        for model_input in inputs:
-            labels = model_input['labels']
-            if hasattr(labels, 'ne'):
-                token_counts.append(int(labels.ne(self.ignore_index).sum().item()))
-            else:
-                token_counts.append(sum(int(token != self.ignore_index) for token in labels))
+        token_counts = [count_loss_tokens(model_input, self.ignore_index) for model_input in inputs]
         total_tokens = sum(token_counts)
         if total_tokens == 0:
             return 0.0
         return sum(token_counts[index] for index in indices) / total_tokens
 
+    def batch_normalizer(self, inputs):
+        if self.reduction != 'sum':
+            return None
+        return sum(count_loss_tokens(model_input, self.ignore_index) for model_input in inputs)
+
     def __call__(self, inputs, outputs, **kwargs):
         labels = inputs['labels']
         logps = outputs.get('logps')
 
-        # Fast path: if logps is already gathered upstream, chunking the
-        # softmax is moot — fall back to the same scalar formula as
-        # CrossEntropyLoss to keep behaviour identical.
+        # Fast path: logps already gathered upstream, so chunking the softmax is moot; use the
+        # same scalar formula as CrossEntropyLoss to keep behaviour identical.
         if logps is not None:
             return self._loss_from_logps(labels, logps)
 

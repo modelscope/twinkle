@@ -1,17 +1,10 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Directed tests for ``server/runtime.init_twinkle_runtime``.
-
-The processor deployment layer has no test under ``tests/server/`` and reuses this
-function for it, so this pins the parameter trap it introduces: ``ncpu_proc_per_node`` is
-forwarded only when provided (processor), never when unset (model/sampler), and the
-DeviceMesh is built the same way as before (``mesh_dim_names`` -> ``DeviceMesh(**)`` else
-``DeviceMesh.from_sizes(**)``).
-"""
+"""init_twinkle_runtime forwards ncpu_proc_per_node only when provided (processor), never when unset."""
 from __future__ import annotations
 
 from unittest import mock
 
-from twinkle.server.runtime import init_twinkle_runtime
+from twinkle_server.runtime import init_twinkle_runtime
 
 
 def test_model_sampler_path_does_not_forward_ncpu_proc_per_node():

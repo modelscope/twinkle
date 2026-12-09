@@ -13,9 +13,9 @@ engine = HCCLCheckpointEngine(bucket_size=512<<20)
 
 ## 特性
 
-- **NPU 优化**: 专为昇腾 NPU 优化的权重传输
-- **高效通信**: 使用 HCCL 实现 NPU 间高速通信
-- **兼容接口**: 与 NCCLCheckpointEngine 保持一致的接口
+- **NPU 优化**：专为昇腾 NPU 优化的权重传输
+- **高效通信**：使用 HCCL 实现 NPU 间高速通信
+- **兼容接口**：与 NCCLCheckpointEngine 保持一致的接口
 
 ## 适用场景
 
@@ -24,6 +24,10 @@ HCCLCheckpointEngine 专门用于昇腾 NPU 环境:
 - 使用华为昇腾 NPU 进行训练
 - 需要在 NPU 间同步模型权重
 - 大规模 NPU 集群部署
+
+## 构造参数
+
+与 `NCCLCheckpointEngine` 相同：`bucket_size`（默认 3 GiB）、`group_name`、`rebuild_group`（默认 `True`，每次同步后销毁重建）、`rollout_dtype`（默认 bf16）。
 
 ## 环境变量
 

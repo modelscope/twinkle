@@ -7,9 +7,9 @@ import math
 import pytest
 from pydantic import ValidationError
 
-from twinkle.server.config import ServerConfig
-from twinkle.server.config.training import TrainingConfig
-from twinkle.server.exceptions import RequestRejectedError
+from twinkle_server.config import ServerConfig
+from twinkle_server.config.training import TrainingConfig
+from twinkle_server.exceptions import RequestRejectedError
 
 
 def model_config(mode='lora'):
@@ -30,6 +30,59 @@ def model_application():
             }}
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize('mode', ['lora', 'full'])
+async def test_custom_model_specs_survive_catalog_roundtrip_and_worker_construction(monkeypatch, mode):
+    from unittest.mock import AsyncMock, Mock
+    from twinkle_server.config.training import TrainingModelConfig
+    from twinkle_server.model import app as model_app
+    from twinkle_server.model.pool.driver import RayInstanceDriver
+    from twinkle_server.state.training_records import InstanceRecord
+
+    app = model_application()
+    # These modules deliberately do not exist on the gateway. Resolution belongs to workers.
+    app['args'].update(model_cls='worker_only.encoder:Model', model_loader='worker_only.loader:load',
+                       gradient_checkpointing=False, mixed_precision='no', train_mode=mode)
+    catalog = ServerConfig(applications=[app]).training_config
+    spec = TrainingModelConfig.model_validate_json(catalog.models[0].model_dump_json())
+    captured = Mock(return_value=object())
+    monkeypatch.setattr(model_app, 'build_model_app', captured)
+    import importlib
+    monkeypatch.setattr(importlib.import_module('ray.util.placement_group'), 'get_placement_group',
+                        lambda name: object())
+    driver = RayInstanceDriver(catalog, None, 'custom-config-test', 'controller')
+    monkeypatch.setattr(driver.runtime, 'deploy', AsyncMock())
+    await driver.deploy(InstanceRecord(instance_id='instance', controller_epoch='epoch',
+                                      base_model=spec.name, mode=mode, startup_deadline=0), spec)
+    assert captured.call_args.kwargs['model_cls'] == app['args']['model_cls']
+    assert captured.call_args.kwargs['model_loader'] == app['args']['model_loader']
+    assert captured.call_args.kwargs['gradient_checkpointing'] is False
+    assert captured.call_args.kwargs['mixed_precision'] == 'no'
+    driver.runtime.deploy.assert_awaited_once()
+
+
+@pytest.mark.parametrize('mutation,mode', [('hybrid', 'lora'), ('megatron', 'lora'), ('megatron', 'full')])
+def test_custom_model_class_rejects_incompatible_training_modes(mutation, mode):
+    app = model_application()
+    app['args']['model_cls'] = 'worker_only.encoder:Model'
+    app['args']['train_mode'] = mode
+    if mutation == 'hybrid':
+        app['args']['hybrid'] = {'allocation_path': '/tmp/allocation.json'}
+    else:
+        app['args']['backend'] = 'megatron'
+    with pytest.raises(ValidationError, match='model_cls'):
+        ServerConfig(applications=[app])
+
+
+def test_st_example_is_a_cold_on_demand_custom_model():
+    config = ServerConfig.from_yaml('cookbook/client/swift_model/sentence_transformer_config.yaml')
+    model = config.training_config.models[0]
+    assert model.config.model_cls.endswith(':MultiLoraSentenceTransformerModel')
+    assert model.config.gradient_checkpointing is False
+    assert model.config.mixed_precision == 'no'
+    assert (model.config.min_replicas, model.config.max_replicas, model.capacity) == (0, 1, 2)
+
+
 def test_catalog_defaults_and_mode_selection():
     config = TrainingConfig(models=[model_config(), model_config('full')])
     catalog = config
@@ -44,7 +97,16 @@ def test_catalog_defaults_and_mode_selection():
         catalog.get('not-in-catalog', 'lora')
 
 
-def test_existing_yaml_uses_explicit_instance_limits_and_business_idle():
+@pytest.fixture
+def deployment_endpoints(monkeypatch):
+    monkeypatch.setenv('TWINKLE_REDIS_URL', 'redis://127.0.0.1:6380/0')
+    monkeypatch.setenv('TWINKLE_OTLP_ENDPOINT', 'http://127.0.0.1:4317')
+    monkeypatch.setenv('TWINKLE_REDIS_KEY_PREFIX', 'twinkle:test:')
+    monkeypatch.setenv('TWINKLE_GATEWAY_API_KEY', 'test-only-key')
+    monkeypatch.setenv('TWINKLE_MODEL_SNAPSHOT_ROOT', '/tmp/model-snapshots')
+
+
+def test_existing_yaml_uses_explicit_instance_limits_and_business_idle(deployment_endpoints):
     from pathlib import Path
     paths = sorted(Path('cookbook/client/server').glob('**/server_config*.yaml'))
     assert paths
@@ -103,6 +165,16 @@ def test_cross_field_constraints(mutation):
         TrainingConfig(models=models)
 
 
+def test_kernels_are_a_transformers_only_model_field():
+    model = model_config()
+    model['config']['kernels'] = ['fla']
+    assert TrainingConfig(models=[model]).models[0].config.kernels == ['fla']
+    model['backend'] = 'megatron'
+    model['config']['device_mesh'] = {'dp_size': 2}
+    with pytest.raises(ValidationError, match='kernels requires the transformers backend'):
+        TrainingConfig(models=[model])
+
+
 def test_full_only_is_explicit_and_lora_is_unavailable():
     model = model_config('full')
     catalog = TrainingConfig(models=[model])
@@ -122,25 +194,23 @@ def test_training_namespace_conflicts_are_rejected():
         ServerConfig(training={'models': [model_config()]})
 
 
-def test_existing_yaml_examples_keep_their_model_entries(monkeypatch):
+def test_existing_yaml_examples_keep_their_model_entries(monkeypatch, deployment_endpoints):
     from pathlib import Path
     monkeypatch.setenv('TWINKLE_LOCAL_MODEL_PATH', '/tmp/model-cache')
     paths = list(Path('cookbook/client/server').rglob('server_config*.yaml'))
     paths += list(Path('cookbook/client/async_rl').glob('server_config.yaml'))
     paths += list(Path('tests/server/config').glob('server_config*e2e*.yaml'))
     paths += list(Path('tests/server/fixtures').glob('server_config_mock*.yaml'))
-    assert len(paths) == 9
+    assert paths
     for path in paths:
         config = ServerConfig.from_yaml(path)
         models = [app for app in config.applications if app.import_path == 'model']
-        assert len(models) == len(config.training_config.models) == 1
-        model = config.training_config.models[0]
-        assert model.model_id == models[0].args.model_id
-        assert model.route_prefix == models[0].route_prefix
-        mode = model.config
-        original = models[0]
-        expected_min = original.args.min_replicas
-        assert mode.min_replicas == expected_min
+        assert len(models) == len(config.training_config.models) > 0
+        for original, model in zip(models, config.training_config.models, strict=True):
+            assert model.model_id == original.args.model_id
+            assert model.route_prefix == original.route_prefix
+            assert model.config.min_replicas == original.args.min_replicas
+            assert model.config.node_selector == original.args.node_selector
         assert ServerConfig.model_validate(config.to_yaml_dict()).training_config == config.training_config
 
 
@@ -172,15 +242,20 @@ def test_separate_model_applications_select_lora_and_full():
     assert ServerConfig.model_validate(config.to_yaml_dict()).training_config == config.training_config
 
 
-def test_launcher_keeps_training_and_sampling_capabilities_separate(monkeypatch):
+@pytest.mark.parametrize('with_training', [False, True])
+def test_launcher_keeps_training_and_sampling_capabilities_separate(monkeypatch, with_training):
     from ray import serve
-    from twinkle.server.launcher.server_launcher import ServerLauncher
-    config = ServerConfig(applications=[model_application(), {
+    from twinkle_server.launcher.server_launcher import ServerLauncher
+    applications = [{
         'name': 'gateway', 'import_path': 'server', 'route_prefix': '/api/v1',
+        'args': {'openai_model_aliases': {'default': 'teacher'}},
     }, {
         'name': 'sampler', 'import_path': 'sampler', 'route_prefix': '/api/v1/sampler/teacher',
         'args': {'model_id': 'teacher', 'device_group': {}, 'device_mesh': {}, 'sampler_type': 'mock'},
-    }])
+    }]
+    if with_training:
+        applications.append(model_application())
+    config = ServerConfig(applications=applications)
     captured = {}
     def builder(**kwargs):
         captured.update(kwargs)
@@ -188,9 +263,10 @@ def test_launcher_keeps_training_and_sampling_capabilities_separate(monkeypatch)
     launcher = ServerLauncher(config)
     monkeypatch.setattr(launcher, '_resolve_builder', lambda path: builder)
     monkeypatch.setattr(serve, 'run', lambda *args, **kwargs: None)
-    launcher._deploy_application(config.applications[1])
-    assert captured['training_models'] == ['Qwen/small']
+    launcher._deploy_application(config.applications[0])
+    assert captured['training_models'] == (['Qwen/small'] if with_training else [])
     assert captured['supported_models'] == ['teacher']
+    assert captured['openai_model_aliases'] == {'default': 'teacher'}
 
 
 def configured_application():
@@ -245,8 +321,8 @@ def test_invalid_adapter_lifecycle_is_rejected_before_allocation(policy):
 
 def test_configured_options_reach_cpu_router_without_changing_yaml(monkeypatch):
     from types import SimpleNamespace
-    from twinkle.server.launcher.server_launcher import ServerLauncher
-    from twinkle.server.model.pool.actor import TrainingControllerActor
+    from twinkle_server.launcher.server_launcher import ServerLauncher
+    from twinkle_server.model.pool.actor import TrainingControllerActor
     import ray
     from ray import serve
     config = ServerConfig(applications=[configured_application()])
@@ -260,7 +336,7 @@ def test_configured_options_reach_cpu_router_without_changing_yaml(monkeypatch):
         captured.update(args[-1])
         return 'app'
 
-    monkeypatch.setattr('twinkle.server.model.pool.router.build_training_router', router)
+    monkeypatch.setattr('twinkle_server.model.pool.router.build_training_router', router)
     monkeypatch.setattr(serve, 'run', lambda *args, **kwargs: None)
     ServerLauncher(config)._deploy_training()
     assert captured['max_ongoing_requests'] == 17
@@ -275,8 +351,8 @@ def test_configured_options_reach_cpu_router_without_changing_yaml(monkeypatch):
 @pytest.mark.asyncio
 async def test_configured_options_reach_runtime_with_one_controller_owned_replica(monkeypatch):
     import importlib
-    from twinkle.server.state.training_records import InstanceRecord
-    from twinkle.server.model.pool.driver import RayInstanceDriver
+    from twinkle_server.state.training_records import InstanceRecord
+    from twinkle_server.model.pool.driver import RayInstanceDriver
     from ray import serve
     config = ServerConfig(applications=[configured_application()])
     model = config.training_config.models[0]
@@ -289,10 +365,12 @@ async def test_configured_options_reach_runtime_with_one_controller_owned_replic
         captured.update(kwargs)
         return 'app'
 
-    monkeypatch.setattr('twinkle.server.model.app.build_model_app', builder)
+    monkeypatch.setattr('twinkle_server.model.app.build_model_app', builder)
     monkeypatch.setattr(importlib.import_module('ray.util.placement_group'), 'get_placement_group', lambda name: 'pg')
     monkeypatch.setattr(serve, 'run', lambda *args, **kwargs: None)
     await driver.deploy(instance, driver.config.get(model.name, 'lora'))
+    assert captured['model_id'] == model.model_id
+    assert captured['telemetry_base_model'] == model.name
     options = captured['deploy_options']
     assert options['num_replicas'] == 1 and 'autoscaling_config' not in options
     assert options['max_ongoing_requests'] == 17
@@ -361,3 +439,17 @@ def test_transformers_still_accepts_single_device():
     app = model_application()
     app['args'].update(device_group={'ranks': 1, 'device_type': 'cuda'}, device_mesh={'dp_size': 1})
     assert ServerConfig(applications=[app]).training_config.models[0].config.num_devices == 1
+
+
+@pytest.mark.parametrize('backend', ['transformers', 'megatron'])
+@pytest.mark.parametrize('mode', ['lora', 'full'])
+def test_native_backends_preserve_loader_and_precision_configuration(backend, mode):
+    app = model_application()
+    app['args'].update(backend=backend, train_mode=mode, mixed_precision='no',
+                       model_loader='worker_only.loader:load')
+    config = ServerConfig(applications=[app])
+    restored = ServerConfig.model_validate(config.to_yaml_dict())
+    model = restored.training_config.models[0]
+    assert model.backend == backend and model.mode == mode
+    assert model.config.model_loader == 'worker_only.loader:load'
+    assert model.config.mixed_precision == 'no'

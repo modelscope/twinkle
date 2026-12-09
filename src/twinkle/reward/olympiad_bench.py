@@ -1,15 +1,9 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Reward functions for OlympiadBench math/physics problems.
-
-Three core rewards, all normalized to [0, 1]:
-- Accuracy: Answer correctness with partial credit
-- Format: Answer formatting and consistency
-- Quality: Reasoning structure, length, and repetition
-"""
 import math
 import re
 from typing import Any, Dict, List
 
+from twinkle.data_format import ground_truth, last_assistant_text
 from twinkle.reward.base import Reward
 from twinkle.utils import get_logger
 
@@ -17,24 +11,13 @@ logger = get_logger()
 
 
 def _get_completion(trajectory: Dict[str, Any]) -> str:
-    """Extract assistant completion from trajectory."""
-    messages = trajectory.get('messages', [])
-    for msg in reversed(messages):
-        if msg.get('role') == 'assistant':
-            content = msg.get('content', '')
-            if isinstance(content, list):
-                return ''.join(
-                    block.get('text', '') for block in content
-                    if isinstance(block, dict) and block.get('type') == 'text')
-            return content
-    return ''
+    """Extract assistant completion from trajectory (shared helper)."""
+    return last_assistant_text(trajectory)
 
 
 def _extract_boxed_answers(text: str) -> List[str]:
-    """Extract all answers from \\boxed{} in text, handling nested braces.
-
-    Correctly skips LaTeX escaped braces (``\\{`` and ``\\}``) so that
-    expressions like ``\\boxed{\\{1, 2, 3\\}}`` are extracted intact.
+    """Extract all answers from \\boxed{} in text, handling nested braces and skipping escaped
+    ``\\{``/``\\}`` so ``\\boxed{\\{1, 2, 3\\}}`` extracts intact.
     """
     answers = []
     i = 0
@@ -63,15 +46,7 @@ def _extract_boxed_answers(text: str) -> List[str]:
 
 
 def _normalize_answer(answer: str) -> str:
-    """Normalize answer string for comparison.
-
-    Order of operations:
-    1. Handle LaTeX commands (with backslash)
-    2. Remove backslashes
-    3. Post-backslash normalizations
-    4. Unit removal (with word boundaries)
-    5. Cleanup
-    """
+    """Normalize an answer string for comparison: LaTeX commands, backslashes, units, cleanup."""
     # === Phase 1: Handle LaTeX commands BEFORE removing backslash ===
     # Full-width numbers/letters → half-width
     answer = answer.translate(
@@ -146,8 +121,7 @@ def _normalize_answer(answer: str) -> str:
     answer = re.sub(r'\b(?:quad|qquad)\b', '', answer)
 
     # === Phase 4: Unit removal with word boundaries ===
-    # Units: only match standalone units, not parts of words
-    # Covers SI base/derived units and common physics/chemistry units
+    # Standalone SI base/derived and common physics/chemistry units only, not parts of words.
     answer = re.sub(
         r'\b(cm|mm|km|nm|um|kg|mg|Hz|kHz|MHz|GHz|mol|Pa|kPa|MPa|'
         r'eV|keV|MeV|GeV|cal|kcal|cd|lm|lx|Wb|Bq|Gy|Sv)\b', '', answer)
@@ -206,11 +180,7 @@ def _split_answers(gt: str) -> List[str]:
 
 
 def _is_numeric_match(pred: str, gt: str, tolerance: float = 0.01, abs_tolerance: float = 1e-4) -> bool:
-    """Check if two values match numerically.
-
-    Uses both relative and absolute tolerance to handle near-zero values
-    robustly.  A match is declared when *either* criterion is satisfied.
-    """
+    """Numeric match with relative OR absolute tolerance (robust near zero)."""
     try:
         pred_val = float(pred)
         gt_val = float(gt)
@@ -252,14 +222,9 @@ class OlympiadBenchAccuracyReward(Reward):
         for trajectory in trajectories:
             completion = _get_completion(trajectory)
             predicted = _extract_boxed_answers(completion)
-            user_data = trajectory.get('user_data', [])
-            gt = ''
-            is_multiple = False
-            for item in user_data:
-                if item[0] == 'ground_truth':
-                    gt = item[1]
-                elif item[0] == 'is_multiple_answer':
-                    is_multiple = item[1]
+            gt = ground_truth(trajectory)
+            gt = '' if gt is None else str(gt)
+            is_multiple = ground_truth(trajectory, 'is_multiple_answer')
 
             if not predicted or not gt:
                 rewards.append(0.0)
@@ -328,13 +293,7 @@ class OlympiadBenchFormatReward(Reward):
 
 
 class OlympiadBenchQualityReward(Reward):
-    """Quality reward: reasoning, length, and repetition combined.
-
-    Three components (each ~0.33):
-        - Reasoning: equation chains, logical structure (0.4)
-        - Length: smooth curve favoring 300-1500 chars (0.3)
-        - Repetition: penalize repeated content (0.3)
-    """
+    """Quality reward: reasoning (0.4), length (0.3, favoring 300-1500 chars), repetition (0.3)."""
 
     def _reasoning_score(self, completion: str) -> float:
         """Score reasoning quality (0-1)."""

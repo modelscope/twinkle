@@ -3,8 +3,8 @@
 # ============================================
 # Twinkle Megatron 服务启动脚本
 # ============================================
-# 功能：启动 Ray 集群（支持 GPU 节点）、LGTM 观测栈和 Twinkle 服务器。
-# 设置 TWINKLE_DASHSERVING_ADAPTER=1 时，同时启动 ASI Native HTTP Adapter。
+# 功能：在单机上启动专用 Redis、Ray 和 Twinkle。多机部署使用 twinkle-runtime。
+# 遥测由服务器配置中的 telemetry.otlp_endpoint 发送到独立的 Collector。
 #
 # 用法：./run.sh [选项]
 #
@@ -12,15 +12,14 @@
 #   --restart           如果已有 run.sh 实例正在运行，请求其退出并由 entrypoint 重启服务
 #   --head NODE          Head 节点 GPU 设备列表，逗号分隔 (默认: 0,1,2,3)
 #   --gpu-workers LIST   GPU Worker 列表，分号分隔多个节点 (默认: 4,5,6,7)
-#   --temp-dir DIR       Ray 临时目录 (默认: /twinkle/runtime/ray_logs)
-#   --save-dir DIR       Twinkle 模型保存目录 (默认: /twinkle/runtime/save)
-#   --server-config FILE Twinkle 服务器配置文件路径 (默认: /twinkle/cookbook/client/server/megatron/server_config.yaml)
+#   --temp-dir DIR       Ray 临时目录 (默认: runtime/ray_logs)
+#   --save-dir DIR       Twinkle 模型保存目录 (默认: runtime/save)
+#   --server-config FILE Twinkle 服务器配置文件路径 (默认: 本脚本旁的 server_config.yaml)
 #   --help               显示帮助信息
 #
 # 环境变量：
-#   MODELSCOPE_CACHE                         默认 /twinkle/runtime/.cache
-#   TWINKLE_WORK_DIR                         默认 /twinkle/runtime/work
-#   TWINKLE_DASHSERVING_ADAPTER              设为 1 时启动端口 9000 的 Adapter
+#   MODELSCOPE_CACHE                         默认 runtime/.cache
+#   TWINKLE_WORK_DIR                         默认 runtime/work
 #   TWINKLE_RUN_EXISTING_ACTION              已有 run.sh 进程运行时的行为：exit 或 restart（默认 exit）
 #   TWINKLE_RUN_RESTART_TIMEOUT_SECONDS      --restart 等待已有实例接收请求秒数（默认 120）
 #
@@ -44,49 +43,41 @@ set -e  # 遇到错误立即退出
 # Head 节点（必须是第一个启动）
 # 格式："GPU设备列表"，如 "0,1,2,3"
 # 如果不需要 GPU，设为空字符串 ""
-# 可通过命令行参数 $1 传入
+# 通过 --head 指定
 
 # GPU Worker 节点列表（可以有多个）
 # 格式：用分号分隔的 "GPU设备列表"
 # 示例："4,5,6,7" 或 "4,5,6,7;8,9,10,11"
-# 可通过命令行参数 $2 传入
+# 通过 --gpu-workers 指定
 
 # --- 网络配置 ---
-RAY_PORT=6379
+RAY_PORT="${RAY_PORT:-6379}"
 RAY_ADDRESS="127.0.0.1:$RAY_PORT"
 
 # --- 路径配置 ---
-TWINKLE_RUNTIME_DIR="${TWINKLE_RUNTIME_DIR:-/twinkle/runtime}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../../../.." && pwd)"
+TWINKLE_RUNTIME_DIR="${TWINKLE_RUNTIME_DIR:-$REPO_ROOT/runtime}"
 export MODELSCOPE_CACHE="${MODELSCOPE_CACHE:-$TWINKLE_RUNTIME_DIR/.cache}"
 TWINKLE_WORK_DIR="${TWINKLE_WORK_DIR:-$TWINKLE_RUNTIME_DIR/work}"
 DEFAULT_TEMP_DIR="${TWINKLE_TEMP_DIR:-$TWINKLE_RUNTIME_DIR/ray_logs}"
 LOG_FILE="run.log"
-REDIS_LOG_FILE="/twinkle/redis.log"
+REDIS_LOG_FILE="redis.log"
 DEFAULT_SAVE_DIR="${TWINKLE_SAVE_DIR:-$TWINKLE_RUNTIME_DIR/save}"
-DEFAULT_SERVER_CONFIG_FILE="/twinkle/cookbook/client/server/megatron/server_config.yaml"
-
-# --- LGTM 版本配置（与 grafana/otel-lgtm:0.28.0 保持一致） ---
-LGTM_VERSION="${LGTM_VERSION:-0.28.0}"
-GRAFANA_VERSION="${GRAFANA_VERSION:-v13.0.1}"
-PROMETHEUS_VERSION="${PROMETHEUS_VERSION:-v3.11.3}"
-TEMPO_VERSION="${TEMPO_VERSION:-v2.10.5}"
-LOKI_VERSION="${LOKI_VERSION:-v3.7.1}"
-PYROSCOPE_VERSION="${PYROSCOPE_VERSION:-v2.0.2}"
-OPENTELEMETRY_COLLECTOR_VERSION="${OPENTELEMETRY_COLLECTOR_VERSION:-v0.151.0}"
-OBI_VERSION="${OBI_VERSION:-v0.9.0}"
+DEFAULT_SERVER_CONFIG_FILE="$SCRIPT_DIR/server_config.yaml"
 
 # --- 单实例与重启请求配置 ---
-RUN_SCRIPT_PATH="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
+RUN_SCRIPT_PATH="$SCRIPT_DIR/run.sh"
 TWINKLE_RUN_OWNER="${USER:-shared}"
 TWINKLE_RUN_PID_FILE="${TWINKLE_RUN_PID_FILE:-/tmp/twinkle-megatron-run-${TWINKLE_RUN_OWNER}.pid}"
 TWINKLE_RUN_RESTART_REQUEST_FILE="${TWINKLE_RUN_RESTART_REQUEST_FILE:-/tmp/twinkle-megatron-run-${TWINKLE_RUN_OWNER}.restart}"
 TWINKLE_RUN_EXISTING_ACTION="${TWINKLE_RUN_EXISTING_ACTION:-exit}"
 TWINKLE_RUN_RESTART_TIMEOUT_SECONDS="${TWINKLE_RUN_RESTART_TIMEOUT_SECONDS:-120}"
 SERVER_PID=""
-ADAPTER_PID=""
 TAIL_PID=""
+REDIS_PID=""
+RAY_PIDS=()
 RESTART_REQUESTED_BY_SIGNAL=0
-TWINKLE_DASHSERVING_ADAPTER="${TWINKLE_DASHSERVING_ADAPTER:-0}"
 
 # ============================================
 # 参数解析（支持 --key=value 或 --key value 格式）
@@ -110,12 +101,13 @@ print_usage() {
   --temp-dir DIR       Ray 临时目录
   --save-dir DIR       Twinkle 模型保存目录 (默认: $DEFAULT_SAVE_DIR)
   --server-config FILE Twinkle 服务器配置文件路径 (默认: $DEFAULT_SERVER_CONFIG_FILE)
+                       部署时在该配置中设置 telemetry.otlp_endpoint
   --help, -h           显示帮助信息
 
 环境变量:
-  MODELSCOPE_CACHE                         默认: /twinkle/runtime/.cache
-  TWINKLE_WORK_DIR                         默认: /twinkle/runtime/work
-  TWINKLE_DASHSERVING_ADAPTER              设为 1 时启动端口 9000 的 Adapter
+  RAY_PORT                                 Ray Head 端口 (默认: 6379)
+  MODELSCOPE_CACHE                         默认: $MODELSCOPE_CACHE
+  TWINKLE_WORK_DIR                         默认: $TWINKLE_WORK_DIR
   TWINKLE_RUN_EXISTING_ACTION              已有 run.sh 进程运行时的行为：exit 或 restart (默认: exit)
   TWINKLE_RUN_RESTART_TIMEOUT_SECONDS      --restart 等待已有实例接收请求秒数 (默认: 120)
 
@@ -129,7 +121,7 @@ print_usage() {
   ./run.sh                                      # 使用默认配置
   ./run.sh --restart                            # 更新代码后请求已有 run.sh 退出并由 entrypoint 重启
   ./run.sh --head '0,1,2,3' --gpu-workers '4,5,6,7'
-  ./run.sh --head '0,1,2,3,4,5,6,7'             # 单机 8 卡
+  ./run.sh --head '0,1,2,3,4,5,6,7' --gpu-workers ''  # 8 张卡都交给一个 Ray 节点
   ./run.sh --gpu-workers '4,5,6,7;8,9,10,11'    # 多 GPU Worker
 EOF
 }
@@ -193,7 +185,7 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-# 将 SAVE_DIR export 给子进程（python server 通过环境变量读取）
+# 将 SAVE_DIR export 给子进程（Twinkle 服务通过环境变量读取）
 export TWINKLE_DEFAULT_SAVE_DIR="$SAVE_DIR"
 
 # 将分号分隔的字符串转为数组
@@ -375,13 +367,6 @@ validate_runtime_config() {
     esac
 
     require_positive_int "TWINKLE_RUN_RESTART_TIMEOUT_SECONDS" "$TWINKLE_RUN_RESTART_TIMEOUT_SECONDS"
-    case "$TWINKLE_DASHSERVING_ADAPTER" in
-        0|1) ;;
-        *)
-            print_error "TWINKLE_DASHSERVING_ADAPTER 只能是 0 或 1，当前值: $TWINKLE_DASHSERVING_ADAPTER"
-            exit 1
-            ;;
-    esac
 }
 
 require_command() {
@@ -395,54 +380,23 @@ require_command() {
 validate_runtime_dependencies() {
     require_command ps
     require_command tail
-    require_command python
     require_command ray
+    require_command twinkle-server
     require_command redis-server
     require_command redis-cli
-    require_command pkill
-    require_command pgrep
+    require_command python
+    require_command timeout
 }
 
 wait_for_redis_ready() {
     local timeout="${1:-30}"
 
     for ((i=1; i<=timeout; i++)); do
-        if redis-cli -p 6380 ping 2>/dev/null | grep -q '^PONG$'; then
-            return 0
-        fi
-        sleep 1
-    done
-
-    return 1
-}
-
-wait_for_redis_stopped() {
-    local timeout="${1:-30}"
-
-    for ((i=1; i<=timeout; i++)); do
-        if command -v ss &> /dev/null; then
-            if ! ss -lnt 2>/dev/null | grep -q ':6380 '; then
-                return 0
-            fi
-        elif ! redis-cli -p 6380 ping 2>/dev/null | grep -q '^PONG$'; then
-            return 0
-        fi
-        sleep 1
-    done
-
-    return 1
-}
-
-wait_for_lgtm_ready() {
-    local lgtm_pid="$1"
-    local timeout="${2:-90}"
-
-    for ((i=1; i<=timeout; i++)); do
-        if [ -f /tmp/ready ]; then
-            return 0
-        fi
-        if ! kill -0 "$lgtm_pid" 2>/dev/null; then
+        if ! kill -0 "$REDIS_PID" 2>/dev/null; then
             return 1
+        fi
+        if redis-cli -h 127.0.0.1 -p 6380 --raw INFO server 2>/dev/null | tr -d '\r' | grep -qx "process_id:$REDIS_PID"; then
+            return 0
         fi
         sleep 1
     done
@@ -460,12 +414,12 @@ stop_pid() {
     local pid="$1"
     local name="$2"
 
-    if [ -z "$pid" ] || ! kill -0 "$pid" 2>/dev/null; then
+    if [ -z "$pid" ] || ! jobs -p | grep -Fxq "$pid"; then
         return 0
     fi
 
     print_info "停止 $name (PID: $pid)..."
-    kill "$pid" 2>/dev/null || true
+    kill -TERM "$pid" 2>/dev/null || true
     for _ in {1..10}; do
         if ! kill -0 "$pid" 2>/dev/null; then
             return 0
@@ -473,64 +427,20 @@ stop_pid() {
         sleep 1
     done
     print_warning "$name 未正常退出，强制终止..."
-    kill -9 "$pid" 2>/dev/null || true
-}
-
-cleanup_existing_runtime() {
-    stop_pid "$TAIL_PID" "日志 tail"
-    stop_pid "$ADAPTER_PID" "DashServing Adapter"
-    stop_pid "$SERVER_PID" "Twinkle Server"
-    TAIL_PID=""
-    ADAPTER_PID=""
-    SERVER_PID=""
-
-    print_info "停止已有的 Twinkle Server..."
-    pkill -f "twinkle.server" 2>/dev/null || true
-
-    print_info "停止已有的 vLLM 进程..."
-    pkill -if "vLLM" 2>/dev/null || true
-
-    sleep 2
-
-    if pgrep -f "twinkle.server" > /dev/null 2>&1; then
-        print_warning "Twinkle Server 未退出，强制终止..."
-        pkill -9 -f "twinkle.server" 2>/dev/null || true
-    fi
-    if pgrep -if "vLLM" > /dev/null 2>&1; then
-        print_warning "vLLM 进程未退出，强制终止..."
-        pkill -9 -i -f "vLLM" 2>/dev/null || true
-    fi
-
-    print_info "停止已有的 Ray 集群..."
-    ray stop --force >/dev/null 2>&1 || true
-
-    print_info "停止已有的 Redis..."
-    redis-cli -p 6380 shutdown nosave 2>/dev/null || pkill redis-server 2>/dev/null || true
-    if ! wait_for_redis_stopped 30; then
-        print_warning "Redis 未在 30 秒内退出，强制终止..."
-        pkill -9 redis-server 2>/dev/null || true
-        if ! wait_for_redis_stopped 10; then
-            print_error "Redis 端口 6380 未释放"
-            if command -v ss &> /dev/null; then
-                ss -lntp 2>/dev/null | grep ':6380 ' || true
-            fi
-            return 1
-        fi
-    fi
-
-    print_info "停止已有的 LGTM 观测栈..."
-    pkill -f "/otel-lgtm/run-all.sh" 2>/dev/null || true
-    pkill prometheus 2>/dev/null || true
-    pkill grafana 2>/dev/null || true
-    pkill otelcol 2>/dev/null || true
-    pkill loki 2>/dev/null || true
-    pkill tempo 2>/dev/null || true
-    pkill pyroscope 2>/dev/null || true
+    kill -KILL "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
 }
 
 cleanup_script_exit() {
-    trap - EXIT INT TERM
-    cleanup_existing_runtime || true
+    trap - EXIT
+    trap '' INT TERM
+    local index
+    stop_pid "$SERVER_PID" "Twinkle Server"
+    stop_pid "$TAIL_PID" "日志 tail"
+    for ((index=${#RAY_PIDS[@]} - 1; index >= 0; index--)); do
+        stop_pid "${RAY_PIDS[index]}" "Ray"
+    done
+    stop_pid "$REDIS_PID" "Redis"
     cleanup_pid_file
 }
 
@@ -614,89 +524,57 @@ prepare_runtime_dirs() {
 
 start_redis() {
     print_header "启动 Redis"
-
-    if command -v redis-server &> /dev/null && command -v redis-cli &> /dev/null; then
-        print_info "启动 Redis..."
-        redis-server --daemonize yes --port 6380 --save "" --appendonly no --logfile "$REDIS_LOG_FILE"
-        if wait_for_redis_ready 30; then
-            print_success "Redis 已启动 (port 6380)"
-        else
-            print_error "Redis 未能在 30 秒内启动或响应 PING (port 6380)"
-            if [ -f "$REDIS_LOG_FILE" ]; then
-                tail -n 50 "$REDIS_LOG_FILE"
-            fi
-            exit 1
-        fi
-    else
-        print_error "未检测到 redis-server 或 redis-cli，但 server_config.yaml 使用 redis persistence"
+    redis-server --bind 127.0.0.1 --daemonize no --port 6380 --save "" --appendonly no --logfile "$REDIS_LOG_FILE" &
+    REDIS_PID=$!
+    if ! wait_for_redis_ready 30; then
+        print_error "Redis 未能在 30 秒内就绪 (port 6380)，请查看 $REDIS_LOG_FILE"
         exit 1
     fi
 }
 
-start_ray_cluster() {
-    print_header "启动 Ray 集群"
+wait_for_ray_nodes() {
+    timeout 120 python - "$RAY_ADDRESS" "$1" <<'PY'
+import sys
+import time
 
-    parse_node_config "$HEAD_NODE"
-    if [ -n "$_gpu_devices" ]; then
-        print_info "启动 Head 节点 (GPU: $_gpu_devices)..."
-        CUDA_VISIBLE_DEVICES="$_gpu_devices" ray start --head \
-            --port=$RAY_PORT \
-            --num-gpus=$_gpu_count \
-            --disable-usage-stats \
-            --include-dashboard=true \
-            --temp-dir="$TEMP_DIR"
-    else
-        print_info "启动 Head 节点 (CPU only)..."
-        CUDA_VISIBLE_DEVICES="" ray start --head \
-            --port=$RAY_PORT \
-            --num-gpus=0 \
-            --disable-usage-stats \
-            --include-dashboard=true \
-            --temp-dir="$TEMP_DIR"
-    fi
-    print_success "Head 节点启动成功！"
+import ray
 
-    for i in "${!GPU_WORKERS[@]}"; do
-        parse_node_config "${GPU_WORKERS[$i]}"
-        print_info "启动 GPU Worker $((i+1)) (GPU: $_gpu_devices)..."
-        CUDA_VISIBLE_DEVICES="$_gpu_devices" ray start \
-            --address=$RAY_ADDRESS \
-            --num-gpus=$_gpu_count
-        print_success "GPU Worker $((i+1)) 启动成功！"
-    done
-
-    echo ""
-    print_info "集群状态："
-    ray status 2>/dev/null || true
+address, expected = sys.argv[1], int(sys.argv[2])
+while True:
+    try:
+        ray.init(address=address, log_to_driver=False)
+        break
+    except ConnectionError:
+        time.sleep(1)
+try:
+    while sum(node['Alive'] for node in ray.nodes()) < expected:
+        time.sleep(1)
+finally:
+    ray.shutdown()
+PY
 }
 
-start_lgtm() {
-    print_header "启动 LGTM 观测栈（可选）"
+start_ray_cluster() {
+    print_header "启动 Ray 集群"
+    parse_node_config "$HEAD_NODE"
+    # --block keeps the Ray node tied to the child owned by this script.
+    CUDA_VISIBLE_DEVICES="$_gpu_devices" ray start --head --block --port="$RAY_PORT" \
+        --num-gpus="$_gpu_count" --disable-usage-stats --include-dashboard=true --temp-dir="$TEMP_DIR" &
+    RAY_PIDS+=("$!")
+    if ! wait_for_ray_nodes 1; then
+        print_error "Ray Head 未就绪 ($RAY_ADDRESS)"
+        exit 1
+    fi
 
-    if [ -d "/otel-lgtm" ]; then
-        if [ -f /otel-lgtm/prometheus.yaml.orig ]; then
-            cp /otel-lgtm/prometheus.yaml.orig /otel-lgtm/prometheus.yaml
-        fi
-
-        print_info "启动 LGTM 观测栈..."
-        rm -f /tmp/ready
-        export LGTM_VERSION GRAFANA_VERSION PROMETHEUS_VERSION TEMPO_VERSION LOKI_VERSION
-        export PYROSCOPE_VERSION OPENTELEMETRY_COLLECTOR_VERSION OBI_VERSION
-        (cd /otel-lgtm && exec nohup ./run-all.sh > /twinkle/lgtm.log 2>&1) &
-        LGTM_PID=$!
-
-        if wait_for_lgtm_ready "$LGTM_PID" 120; then
-            print_success "LGTM 观测栈已启动"
-            echo "  - Grafana:   http://localhost:3000 (admin/admin)"
-            echo "  - OTLP gRPC: localhost:4317"
-            echo "  - OTLP HTTP: localhost:4318"
-            echo "  - 日志文件:  /twinkle/lgtm.log"
-        else
-            print_warning "LGTM 观测栈未在 120 秒内就绪，Twinkle 将继续启动"
-            echo "  - 日志文件: /twinkle/lgtm.log"
-        fi
-    else
-        print_warning "未检测到 LGTM 观测栈 (/otel-lgtm)，跳过"
+    local worker
+    for worker in "${GPU_WORKERS[@]}"; do
+        parse_node_config "$worker"
+        CUDA_VISIBLE_DEVICES="$_gpu_devices" ray start --address="$RAY_ADDRESS" --block --num-gpus="$_gpu_count" &
+        RAY_PIDS+=("$!")
+    done
+    if [ "${#RAY_PIDS[@]}" -gt 1 ] && ! wait_for_ray_nodes "${#RAY_PIDS[@]}"; then
+        print_error "Ray Worker 未全部就绪"
+        exit 1
     fi
 }
 
@@ -707,44 +585,27 @@ start_twinkle_server() {
     echo ""
 
     touch "$LOG_FILE"
-    nohup python -m twinkle.server launch --config "$SERVER_CONFIG_FILE" > "$LOG_FILE" 2>&1 &
+    RAY_ADDRESS="$RAY_ADDRESS" twinkle-server launch -c "$SERVER_CONFIG_FILE" > "$LOG_FILE" 2>&1 &
     SERVER_PID=$!
     print_success "Twinkle Server 已启动 (PID: $SERVER_PID)"
 
     start_log_tail
 }
 
-start_dashserving_adapter() {
-    if [ "$TWINKLE_DASHSERVING_ADAPTER" != "1" ]; then
-        return
-    fi
-
-    print_header "启动 DashServing Adapter"
-    export PORT="${PORT:-9000}"
-    export TWINKLE_INTERNAL_URL="${TWINKLE_INTERNAL_URL:-http://127.0.0.1:8000}"
-    export TWINKLE_DS_TIMEOUT_SECONDS="${TWINKLE_DS_TIMEOUT_SECONDS:-600}"
-    nohup python -m twinkle.server.dashserving >> "$LOG_FILE" 2>&1 &
-    ADAPTER_PID=$!
-    print_success "DashServing Adapter 已启动 (PID: $ADAPTER_PID, port: $PORT)"
-}
-
 wait_runtime() {
+    local pid
     print_info "Twinkle runtime 已启动，等待 server 进程..."
     while true; do
         if consume_restart_request; then
             return 0
         fi
 
-        if ! kill -0 "$SERVER_PID" 2>/dev/null; then
-            print_error "Twinkle Server 进程已退出 (PID: $SERVER_PID)"
-            return 1
-        fi
-
-        if [ "$TWINKLE_DASHSERVING_ADAPTER" = "1" ] \
-            && ! kill -0 "$ADAPTER_PID" 2>/dev/null; then
-            print_error "DashServing Adapter 进程已退出 (PID: $ADAPTER_PID)"
-            return 1
-        fi
+        for pid in "$SERVER_PID" "$REDIS_PID" "${RAY_PIDS[@]}"; do
+            if ! kill -0 "$pid" 2>/dev/null; then
+                print_error "服务进程已退出 (PID: $pid)"
+                return 1
+            fi
+        done
 
         if ! kill -0 "$TAIL_PID" 2>/dev/null; then
             print_warning "日志 tail 进程已退出，重新启动..."
@@ -758,18 +619,27 @@ wait_runtime() {
 run_service_once() {
     print_runtime_config
     prepare_runtime_dirs
-    print_header "清理环境"
-    cleanup_existing_runtime
+    # Fail before launching children if another stack owns these local ports.
+    python - "$RAY_PORT" <<'PY'
+import socket
+import sys
+
+for label, port in (('Ray', int(sys.argv[1])), ('Redis', 6380)):
+    with socket.socket() as sock:
+        sock.settimeout(1)
+        if sock.connect_ex(('127.0.0.1', port)) == 0:
+            sys.exit(f'{label} port {port} is already in use. This script starts its own Ray and Redis.')
+PY
     start_redis
     start_ray_cluster
-    start_lgtm
     start_twinkle_server
-    start_dashserving_adapter
     wait_runtime
 }
 
 validate_runtime_config
 validate_runtime_dependencies
+SERVER_CONFIG_FILE="$(cd "$(dirname "$SERVER_CONFIG_FILE")" && pwd)/$(basename "$SERVER_CONFIG_FILE")"
+twinkle-server check-config -c "$SERVER_CONFIG_FILE"
 mkdir -p "$TWINKLE_WORK_DIR"
 cd "$TWINKLE_WORK_DIR"
 trap handle_restart_signal USR1

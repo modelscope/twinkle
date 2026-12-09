@@ -1,15 +1,14 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Sampler-shaped adapter for external generation APIs."""
 
-from typing import Any, Dict, List, Literal, Optional
+from typing import Any, Literal, Optional, Union
 
-from twinkle.data_format import Trajectory
-from twinkle.data_format.sampling import SampledSequence, SamplingParams, StopReason
+from twinkle.data_format import Trajectory, copy_trajectory, last_assistant_text
+from twinkle.data_format.sampling import SampledSequence, SampleResponse, SamplingParams, StopReason
 from twinkle.template import Template
-from twinkle_agentic.utils.token_utils import _to_plain, encode_appended_turn
+from twinkle_agentic.utils.token_utils import encode_appended_turn
 from .base import API
 
-_FINISH_TO_STOP: Dict[Optional[str], StopReason] = {
+_FINISH_TO_STOP: dict[str | None, StopReason] = {
     'stop': 'stop',
     'length': 'length',
     'tool_calls': 'stop',
@@ -22,14 +21,13 @@ class APIGenerationError(RuntimeError):
     """The endpoint failed before returning a response to validate."""
 
 
-def _normalise_assistant(reply: Any, turn: int) -> Dict[str, Any]:
+def _normalise_assistant(reply: Any, turn: int) -> dict[str, Any]:
     """Make an API reply safe to render and feed into the next turn."""
     if not isinstance(reply, dict):
         raise TypeError(f'API must return an assistant message dict, got {type(reply).__name__}')
-    message: Dict[str, Any] = {
-        'role': 'assistant',
-        'content': reply.get('content') or '',
-    }
+    message = copy_trajectory(reply)
+    message['role'] = 'assistant'
+    message['content'] = reply.get('content') or ''
     tool_calls = reply.get('tool_calls') or []
     if tool_calls:
         normalised = []
@@ -46,24 +44,25 @@ def _normalise_assistant(reply: Any, turn: int) -> Dict[str, Any]:
 
 
 class APISampler:
-    """Normalize one :class:`API` turn into a :class:`SampledSequence`.
+    """Normalize one :class:`API` turn into a :class:`SampledSequence`; also sampler-shaped (:meth:`sample`).
 
-    Holds the local ``template`` (an API turn's text must be tokenised the way
-    the trainer reads it back, not by the endpoint) and the tool schema the
-    endpoint should see (a rollout's ``pif`` no longer carries it after encode).
+    With a local ``template`` the turn is tokenised locally and carries token ids;
+    without one the turn is adopted on the message list only and carries no tokens.
     """
 
     def __init__(
         self,
         api: API,
-        template: Template,
+        template: Template | None = None,
         *,
-        tools: Optional[List[Dict[str, Any]]] = None,
+        tools: list[dict[str, Any]] | None = None,
         appended_as: Literal['demonstration', 'context'] = 'demonstration',
-        api_kwargs: Optional[Dict[str, Any]] = None,
+        api_kwargs: dict[str, Any] | None = None,
     ):
         """
         Args:
+            template: the local template to tokenise the reply with; ``None`` when the
+                served model has no local copy (the reply then stays text-only).
             appended_as: how the turn enters training -- ``'demonstration'``
                 (scored by SFT, skipped by RL) or ``'context'`` (no loss).
                 ``'completion'`` is refused: it would claim a per-token log-prob
@@ -80,26 +79,26 @@ class APISampler:
         self.api_kwargs = dict(api_kwargs or {})
 
     def __call__(self,
-                 pif: Dict[str, Any],
-                 sampling_params: Optional[SamplingParams] = None,
+                 prefix: Trajectory,
+                 sampling_params: SamplingParams | None = None,
                  **adapter_kwargs) -> SampledSequence:
         """Generate one external turn in the callback's normalized shape.
 
-        ``adapter_kwargs`` (``adapter_path`` / ``use_base_model``) name a weight
-        set the API does not have; they are accepted and ignored so callback code
-        can forward the same values to either backend.
+        ``adapter_kwargs`` (``adapter_path`` / ``use_base_model``) name a weight set
+        the API does not have; they are accepted and ignored.
         """
         if sampling_params is None:
             sampling_params = SamplingParams()
         if sampling_params.num_samples != 1:
-            raise ValueError('APISampler draws one turn per input; got '
-                             f'num_samples={sampling_params.num_samples}.')
-        messages = list(pif.get('messages') or [])
+            raise ValueError(f'APISampler draws one turn per input; got num_samples={sampling_params.num_samples}.')
+        feature = copy_trajectory(prefix)
+        messages = feature.get('messages') or []
         if not messages:
-            raise ValueError('APISampler needs an encoded prefix carrying its messages; '
-                             "the pif has no 'messages' to send to the endpoint.")
-        tools = pif.get('tools') if 'tools' in pif else self.tools
-        request: Trajectory = {'messages': messages}
+            raise ValueError('APISampler needs an encoded prefix carrying its messages.')
+        tools = feature.get('tools', self.tools)
+        if tools is not None:
+            feature['tools'] = copy_trajectory({'tools': tools})['tools']
+        request = copy_trajectory(feature)
         if tools:
             request['tools'] = list(tools)
 
@@ -113,20 +112,32 @@ class APISampler:
         turn = sum(message.get('role') == 'assistant' for message in messages) + 1
         reply = _normalise_assistant(reply, turn)
 
-        new_tokens = encode_appended_turn(messages, reply, self.template, tools)
-        new_input_feature = _to_plain(
-            self.template.concat_input_feature(
-                pif, new_tokens, appended_as=self.appended_as, tool_calls=reply.get('tool_calls')))
-        # concat_input_feature reconstructs content by decoding ``new_tokens``;
-        # those include the template's rendered tool-call block. Keep the API's
-        # original content beside its structured calls instead of duplicating it.
-        assistant_message = {key: reply[key] for key in ('role', 'content', 'tool_calls') if key in reply}
-        new_input_feature['messages'][-1] = assistant_message
+        if self.template is None:
+            # No local template to encode with: adopt the reply as the next assistant message
+            # (its tool calls stay structural) and report no tokens.
+            feature['messages'] = [*messages, reply]
+            new_tokens = []
+            new_input_feature = feature
+        else:
+            if 'input_ids' not in feature:
+                feature = self.template.encode_prompt(feature, backend='transformers')
+            new_tokens = encode_appended_turn(messages, reply, self.template, tools)
+            # Append the decoded reply through the template's single "append one turn" entry,
+            # which owns the messages / engine ids / reasoning_started bookkeeping.
+            new_input_feature = self.template.append_completion(
+                feature, new_tokens, appended_as=self.appended_as, message=reply)
 
         return SampledSequence(
             stop_reason=_FINISH_TO_STOP.get(reply.get('finish_reason'), 'stop'),
             tokens=new_tokens,
             logprobs=None,
-            decoded=self.template.decode(new_tokens),
+            decoded=last_assistant_text(new_input_feature),
             new_input_feature=new_input_feature,
         )
+
+    def sample(self,
+               inputs: list[Any],
+               sampling_params: SamplingParams | None = None,
+               **kwargs) -> list[SampleResponse]:
+        """One API turn per input, in the sampler's return shape; kwargs the API lacks are ignored."""
+        return [SampleResponse(sequences=[self(item, sampling_params)]) for item in inputs]

@@ -1,53 +1,54 @@
-# Basic Dataset Components
+# Basic Dataset Component
 
 ## DatasetMeta
 
-Open-source community datasets can be defined by three fields:
+An open-source community dataset can be defined by three fields:
 
-- Dataset name: Represents the dataset ID, e.g., `swift/self-cognition`.
-- Subset name: A dataset may contain multiple subsets, and each subset may have a different format.
-- Subset split: Common splits include train/test, etc., used for training, validation, etc.
+- Dataset name: the dataset ID, for example `swift/self-cognition`.
+- Subset name: a dataset may contain several subsets, and each subset may have a different format.
+- Subset split: common splits include train/test, used for training, validation, etc.
 
-Using the Hugging Face community's datasets library, you can see an example of loading a dataset:
+Using the datasets library from the Hugging Face community, here is an example of loading a dataset:
 
 ```python
 from datasets import load_dataset
 train_data = load_dataset("glue", "mrpc", split="train")
 ```
 
-In Twinkle's dataset input, the `DatasetMeta` class is used to express the input data format. This class contains:
+In Twinkle's dataset input, the `DatasetMeta` class expresses the input data format. The class contains:
 
 ```python
 @dataclass
 class DatasetMeta:
-    dataset_id: str
+    dataset_id: str = ''      # Dataset ID or local path
     subset_name: str = 'default'
     split: str = 'train'
     data_slice: Iterable = None
+    data: Any = None          # In-process data source
 ```
 
-The first three fields correspond to the dataset name, subset name, and split respectively. The fourth field `data_slice` is the data range to be selected, for example:
+The first three fields correspond to the dataset name, the subset name, and the split. `data_slice` is the range of data to select, for example:
 
 ```python
-dataset_meta = DatasetMeta(..., data_slice=range(100))
+dataset_meta = DatasetMeta(dataset_id='swift/self-cognition', data_slice=range(100))
 ```
 
-When using this class, developers don't need to worry about `data_slice` going out of bounds. Twinkle will perform repeated sampling based on the dataset length.
+When `data_slice` goes out of range, sampling repeats along the dataset length, so you do not need to truncate it yourself; it has no effect on streaming datasets.
 
-> Note: data_slice has no effect on streaming datasets.
+`data` supplies in-process data directly, with no download: `List[Dict]` (by row), `Dict[str, List]` (by column), a callable that returns a generator (arguments bound with `functools.partial`; `streaming` decides between the streaming and non-streaming path), or an already-constructed HF `Dataset` / `IterableDataset`. At least one of `dataset_id` and `data` must be given. `get_id()` joins the three into the key used inside `Dataset` (`<dataset_id>:<subset_name>:<split>`), and this is what gets matched when a subset is later located by `DatasetMeta`.
 
 ## Dataset
 
-Twinkle's Dataset is a lightweight wrapper around the actual dataset, including operations such as downloading, loading, mixing, preprocessing, and encoding.
+Twinkle's Dataset is a thin wrapper over the actual dataset. It covers downloading, loading, mixing, preprocessing, encoding, and other operations.
 
-1. Loading datasets
+1. Loading a dataset
 
 ```python
 from twinkle.dataset import Dataset, DatasetMeta
 
 dataset = Dataset(DatasetMeta(dataset_id='ms://swift/self-cognition', data_slice=range(1500)))
 ```
-The `ms://` prefix of the dataset represents downloading from the ModelScope community. If replaced with `hf://`, it will download from the Hugging Face community. If there is no prefix, it defaults to downloading from the Hugging Face community. You can also pass a local path:
+The `ms://` prefix means the dataset is downloaded from the ModelScope community; replacing it with `hf://` downloads from the Hugging Face community. Without a prefix, the default is the Hugging Face community. You can also pass a local path:
 
 ```python
 from twinkle.dataset import Dataset, DatasetMeta
@@ -55,21 +56,21 @@ from twinkle.dataset import Dataset, DatasetMeta
 dataset = Dataset(DatasetMeta(dataset_id='my/custom/dataset.jsonl', data_slice=range(1500)))
 ```
 
-If using a local path or a local file, please follow these instructions:
+If you use a local path or local file, follow these notes:
 
-1. If you are using a local dataset file, pass a single file path (better to be an absolute path to avoid relative path errors), list is not supported.
-2. If you are using a local dir, please make sure all files in the path have the same data structure and file extension.
-3. We use `datasets` library to do data loading, check the support extensions [here](https://huggingface.co/docs/hub/datasets-libraries).
+1. If you use a local dataset file, pass a single file path (an absolute path is best, to avoid relative path errors); passing a list is not supported.
+2. If you use a local directory, make sure the files in the directory have the same data structure and file extension.
+3. We use the `datasets` library to load data; for the supported extensions see [the Hugging Face datasets libraries reference](https://huggingface.co/docs/hub/datasets-libraries).
 
-2. Setting template
+2. Setting the template
 
-The Template component is responsible for converting string/image multimodal raw data into model input tokens. The dataset can set a Template to complete the `encode` process.
+The Template component converts raw string/image multimodal data into model-input tokens. A dataset can set a Template to do the `encode` step.
 
 ```python
 dataset.set_template('Qwen3_5Template', model_id='ms://Qwen/Qwen3.5-4B', max_length=512)
 ```
 
-The set_template method supports passing `kwargs` (such as `max_length` in the example) to be used as constructor parameters for `Template`.
+set_template accepts `kwargs` (for example `max_length` in the example), which are used as the `Template`'s constructor arguments.
 
 3. Adding datasets
 
@@ -77,11 +78,11 @@ The set_template method supports passing `kwargs` (such as `max_length` in the e
 dataset.add_dataset(DatasetMeta(dataset_id='ms://xxx/xxx', data_slice=range(1000)))
 ```
 
-`add_dataset` can add other datasets on top of existing datasets and subsequently call `mix_dataset` to mix them together.
+`add_dataset` adds other datasets on top of the existing one; call `mix_dataset` afterwards to mix them.
 
-4. Preprocessing data
+4. Preprocessing the data
 
-The data preprocessing (ETL) process is an important workflow for data cleaning and standardization. For example:
+Preprocessing (ETL) is an important step for cleaning and standardizing data. For example, the raw data is:
 
 ```json
 {
@@ -90,90 +91,81 @@ The data preprocessing (ETL) process is an important workflow for data cleaning 
 }
 ```
 
-In this raw data, the response may contain non-standard information. Before starting training, the response needs to be filtered and fixed, and replaced with Twinkle's standard format. So you can write a method to process the corresponding data:
+`response` may contain non-standard content that must be filtered and repaired before training, and converted into Twinkle's standard format:
 
 ```python
-from twinkle.data_format import Trajectory, Message
 from twinkle.dataset import DatasetMeta
-def preprocess_row(row):
-    query = row['query']
-    response = row['response']
-    if not query or not response:
-        return None
-    # Fix response
-    response = _do_some_fix_on_response(response)
-    return Trajectory(
-        messages=[
-            Message(role='user', content=query),
-            Message(role='assistant', content=response)
-        ]
-    )
+
+def preprocess_row(row) -> dict:
+    # row is a dict batched by column: {'query': [...], 'response': [...]}; returns a dict of the same shape
+    queries, responses = [], []
+    for query, response in zip(row['query'], row['response']):
+        if not query or not response:
+            continue                                # Leaving a row out of the result columns filters it out
+        responses.append(_do_some_fix_on_response(response))
+        queries.append(query)
+    return {'messages': [[{'role': 'user', 'content': q}, {'role': 'assistant', 'content': r}]
+                        for q, r in zip(queries, responses)]}
 
 dataset.map(preprocess_row, dataset_meta=DatasetMeta(dataset_id='ms://xxx/xxx'))
 ```
 
-> Tips:
-> 1. Currently, the map interface of Dataset does not support `batched=True` mode
-> 2. If a row has a problem, return None, and dataset.map will automatically filter empty rows
-> 3. Different datasets may have different preprocessing methods, so an additional `dataset_meta` parameter needs to be passed. If the `add_dataset` method has not been called, i.e., there is only one dataset in the Dataset, this parameter can be omitted
+`map` always calls `datasets.map` with `batched=True` (one sample may expand into several). The function receives a dict batched by column and returns a dict of the same shape. `preprocess_func` can also be the class name, an instance, or the plugin name of a `Preprocessor`; `init_args` are its constructor arguments. `**kwargs` are passed as is to `datasets.map` (`remove_columns`, `num_proc`, etc.). `load_from_cache_file` defaults to `False`: using a stale cache after the dataset has changed causes problems that are hard to diagnose. You can set it to `True` explicitly when the data is large and rarely changes; for streaming datasets the argument is removed automatically.
 
-Similarly, Dataset provides a filter method:
-```python
-def filter_row(row):
-    if ...:
-        return False
-    else:
-        return True
+When several datasets have been added and `mix_dataset` has not been called yet, `dataset_meta` must be given to specify which one to process; with only one dataset it can be omitted.
 
-dataset.filter(filter_row, dataset_meta=DatasetMeta(dataset_id='ms://xxx/xxx'))
-```
+`filter(filter_func, dataset_meta=None, init_args=None, **kwargs)` works the same way, called row by row with `batched=False`; rows for which it returns `False` are dropped. `filter_func` can also be the class name or plugin name of a `DataFilter`.
+
+`cast_column(column, decode=True)` converts a column (image bytes, for example) into the value decoded by the HF `Feature`, for the template to use when encoding multimodal input.
 
 5. Mixing datasets
 
-After adding multiple datasets to the Dataset, you need to use `mix_dataset` to mix them.
+After `add_dataset` adds several datasets, mix them with `mix_dataset`:
 
 ```python
-dataset.mix_dataset()
+dataset.mix_dataset()                     # HF interleave_datasets interleaving; stops once any subset is exhausted
+dataset.mix_dataset(interleave=False)    # concatenate_datasets, sequential concatenation
 ```
 
-6. Encoding dataset
+All subsets must be either streaming or non-streaming. When non-streaming, datasets with the same column names but different types are first `cast` to the first dataset's `features`.
 
-Before inputting to the model, the dataset must go through tokenization and encoding to be converted into tokens. This process is usually completed by the `tokenizer` component. However, in current large model training processes, tokenizer is generally not used directly. This is because model training requires preparation of additional fields, and simply performing the tokenizer.encode process is not sufficient.
-In Twinkle, encoding the dataset is completed by the Template component. We have already described how to set up Template above. Now you can directly encode:
+6. Encoding the dataset
+
+Before the data enters the model it must be converted into tokens and the extra fields training needs. `Template` does this step:
 
 ```python
-dataset.encode()
+dataset.encode()                               # Applies to all datasets regardless of DatasetMeta
+dataset.encode(add_generation_prompt=True)   # Append the assistant generation prefix, for sampling / inference
+dataset.encode(num_proc=8)                     # Single process by default; use multiple processes for large data
 ```
 
-> 1. Dataset's `map`, `encode`, `filter`, and other methods all use the `map` method of `datasets`, so you can use the corresponding parameters in the kwargs of the corresponding methods
-> 2. The `load_from_cache_file` parameter defaults to False, because when this parameter is set to True, it can cause headaches when the dataset changes but training still uses the cache. If your dataset is large and updated infrequently, you can directly set it to True
-> 3. encode does not need to specify `DatasetMeta` because after preprocessing, all datasets have the same format
-> 4. `encode` tokenizes with a single process by default. For large datasets, enable multi-process parallelism via `num_proc`, e.g. `dataset.encode(num_proc=8)`
+`encode` calls `template.batch_encode` with `batched=True`, then filters out samples whose `input_ids` are empty. `check()` does the same thing with `template.batch_check` but only filters and does not encode; it is used to validate data before training.
 
-6. Getting data
+7. Saving the dataset
 
-Like ordinary datasets, Twinkle's `Dataset` can use data through indexing.
+```python
+dataset.save_as('out/data.jsonl')                   # jsonl / json / csv / parquet, inferred from the extension
+dataset.save_as('out/data.jsonl', mode='training')  # Write while training; call dataset.flush_save() when training ends
+```
+
+When several datasets are loaded, `mix_dataset` must be called first.
+
+8. Getting the data
+
+Like an ordinary dataset, Twinkle's `Dataset` can be used through indexing.
 
 ```python
 trajectory = dataset[0]
 length = len(dataset)
 ```
 
-7. Remote execution support
+9. Remote execution support
 
-The `Dataset` class is marked with the `@remote_class` decorator, so it can run in Ray:
+`Dataset` is marked `@remote_class(execute='first')` and can run in Ray; data-related methods run and load only on the first worker:
 
 ```python
 dataset = Dataset(..., remote_group='actor_group')
-# The following methods will run on Ray workers
 dataset.map(...)
 ```
 
-The Ray execution of the Dataset component is in `first` mode, meaning only one worker process runs and loads.
-
-> The overall dataset usage workflow is:
-> 1. Construct the dataset, passing in the remote_group parameter if running in a Ray worker
-> 2. Set template
-> 3. Preprocess data
-> 4. If multiple datasets are added, mix the data
-> 5. Encode data
+Overall flow: construct the dataset (pass `remote_group` under Ray) → `set_template` → `map` / `filter` preprocessing → `mix_dataset` when there are several datasets → `encode` → hand over to the `DataLoader`. `LazyDataset` defers `map` / `encode` until read time, and `PackingDataset` packs by length after `encode`; see their respective pages.

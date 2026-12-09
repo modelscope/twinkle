@@ -6,10 +6,11 @@ from types import SimpleNamespace
 
 import pytest
 
-from twinkle.server.resources.allocation import DevicePool
+from twinkle_server.resources.allocation import DevicePool
 
 
-def test_stale_resource_summary_does_not_reject_a_schedulable_group(monkeypatch):
+@pytest.mark.parametrize('node_selector', [None, {'twinkle-node': 'a'}])
+def test_stale_resource_summary_does_not_reject_a_schedulable_group(monkeypatch, node_selector):
     import importlib
     import ray
     placement = importlib.import_module('ray.util.placement_group')
@@ -23,9 +24,13 @@ def test_stale_resource_summary_does_not_reject_a_schedulable_group(monkeypatch)
         return group
 
     monkeypatch.setattr(placement, 'placement_group', create)
-    assert DevicePool._create_group('GPU', 2, 'replacement') is group
+    assert DevicePool._create_group('GPU', 2, 'replacement', node_selector) is group
     assert created[0][0][0]['GPU'] == 2
-    assert created[0][1] == {'strategy': 'STRICT_PACK', 'name': 'replacement'}
+    assert created[0][1] == {
+        'strategy': 'STRICT_PACK',
+        'name': 'replacement',
+        'bundle_label_selector': [node_selector] if node_selector else None,
+    }
 
 
 @pytest.mark.asyncio
@@ -118,3 +123,20 @@ async def test_removal_rpc_cannot_block_quarantine_deadline(monkeypatch, blocked
         resume.set()
         await asyncio.gather(operation, return_exceptions=True)
         await asyncio.to_thread(returned.wait, 3)
+
+
+@pytest.mark.asyncio
+async def test_probe_timeout_after_allocation_is_not_capacity_failure(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    import ray
+
+    pool = DevicePool('test', allocation_timeout=1, shutdown_timeout=.01)
+    pg = SimpleNamespace(ready=AsyncMock())
+    monkeypatch.setattr(pool, '_create_group', lambda *args: pg)
+    monkeypatch.setattr(pool, 'remove', AsyncMock())
+    probe = SimpleNamespace(remote=lambda *args: asyncio.Event().wait())
+    monkeypatch.setattr(ray, 'remote', lambda fn: SimpleNamespace(options=lambda **opts: probe))
+    with pytest.raises(TimeoutError):
+        await pool.allocate(1, 'cpu', 'epoch', 'test')
+    pool.remove.assert_awaited_once_with(pool.name('epoch', 'test'))

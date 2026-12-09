@@ -64,22 +64,17 @@ class SpectralHybridTransformersModel(MultiLoraTransformersModel):
             return
 
         with super()._adapter_context(adapter_name) as slot_name:
-            self.multi_adapter.enable_slot_gradients()
             self.fft_slots.activate_fft_slot(adapter_name)
             yield slot_name
 
     @contextmanager
     def _disabled_adapter_context(self, adapter_name: str):
-        try:
-            with super()._adapter_context(adapter_name, disable_lora=True) as slot_name:
-                self.multi_adapter.enable_slot_gradients()
-                self.fft_slots.deactivate_fft_slots()
-                try:
-                    yield slot_name
-                finally:
-                    self.fft_slots.activate_fft_slot(adapter_name)
-        finally:
-            self.multi_adapter.enable_slot_gradients()
+        with super()._adapter_context(adapter_name, disable_lora=True) as slot_name:
+            self.fft_slots.deactivate_fft_slots()
+            try:
+                yield slot_name
+            finally:
+                self.fft_slots.activate_fft_slot(adapter_name)
 
     @remote_function()
     def add_adapter_to_model(self, adapter_name: str, config_or_dir: Union[PeftConfig, str], **kwargs):
@@ -249,9 +244,10 @@ class SpectralHybridTransformersModel(MultiLoraTransformersModel):
             raise ValueError('Spectral Hybrid checkpoint was not saved at a supported optimizer-step boundary.')
         if optimizer_group.optimizer is None:
             raise ValueError('Spectral Hybrid optimizer must be configured before resuming training.')
-        optimizer_path = os.path.join(training_dir, 'optimizer.pt')
-        if not os.path.isfile(optimizer_path):
-            raise ValueError('Spectral Hybrid training state is missing optimizer.pt.')
+        # The strategy owns the optimizer artifact's layout (DeepSpeed writes its own directory and
+        # no optimizer.pt), so ask it rather than naming the file.
+        if not self.strategy.optimizer_checkpoint_exists(training_dir):
+            raise ValueError(f'Spectral Hybrid training state in {training_dir} has no optimizer checkpoint.')
         saved_scheduler = trainer_state.get('scheduler_class')
         if saved_scheduler != self._class_identity(optimizer_group.lr_scheduler):
             raise ValueError('Spectral Hybrid scheduler configuration does not match the checkpoint.')
@@ -339,15 +335,16 @@ class SpectralHybridTransformersModel(MultiLoraTransformersModel):
                 training_dir,
                 adapter_name=adapter_name,
                 consumed_train_samples=kwargs.get('consumed_train_samples', 0),
+                component_states=kwargs.get('component_states', {}),
             )
             self._write_hybrid_training_manifest(training_dir, adapter_name)
-            rank = dist.get_rank() if dist.is_initialized() else 0
-            torch.save(self._get_training_rng_state(), os.path.join(training_dir, f'rng_state_rank_{rank}.pt'))
             if dist.is_initialized():
                 dist.barrier()
         return checkpoint_dir
 
-    @remote_function(collect='first')
+    # lazy_collect=False: see TransformersModel.save -- a checkpoint write the caller acts on immediately
+    # must block until it lands, or the run's final save is torn down with the actor before writing.
+    @remote_function(collect='first', lazy_collect=False)
     def save(self, name, output_dir: Optional[str] = None, interval=1, **kwargs):
         adapter_name = kwargs.pop('adapter_name', None)
         self._check_adapter_valid(adapter_name)
@@ -382,20 +379,27 @@ class SpectralHybridTransformersModel(MultiLoraTransformersModel):
             if current_config != checkpoint_config:
                 raise ValueError('Spectral Hybrid adapter config does not match checkpoint.')
 
-        rank = dist.get_rank() if dist.is_initialized() else 0
         adapter_state = load_file(adapter_path, device='cpu')
         self.multi_adapter.set_state_dict(adapter_name, adapter_state)
         self.fft_slots.set_fft_state_dict(adapter_name, adapter_state)
         if not resume_only_model:
+            # _restore_training_state already loads this rank's RNG state (with a warned fallback
+            # for pre-per-rank checkpoints); loading it again here would raise on those.
             trainer_state = self._restore_training_state(training_dir, adapter_name=adapter_name)
-            self._load_rng_state(os.path.join(training_dir, f'rng_state_rank_{rank}.pt'))
-        return {
+        result = {
             'cur_step': trainer_state['cur_step'],
             'consumed_train_samples': trainer_state['consumed_train_samples'],
             'gradient_accumulation_steps': trainer_state['gradient_accumulation_steps'],
         }
+        if resume_only_model:
+            result['component_states'] = {}
+        elif 'component_states' in trainer_state:
+            result['component_states'] = trainer_state['component_states']
+        return result
 
-    @remote_function(dispatch='all', collect='first', sync=True)
+    # lazy_collect=False: the driver consumes the returned training-state dict immediately, so this
+    # override must stay non-lazy like TransformersModel.resume_from_checkpoint.
+    @remote_function(dispatch='all', collect='first', sync=True, lazy_collect=False)
     def resume_from_checkpoint(self, checkpoint_dir, *, resume_only_model=False, **kwargs):
         adapter_name = kwargs.get('adapter_name', '')
         self._check_adapter_valid(adapter_name)

@@ -1,62 +1,62 @@
 # Quick Start
 
-## ✨ What is Twinkle?
+## What is Twinkle?
 
-A component library for large model training. Based on PyTorch, it is simpler, more flexible, and production-ready.
+A component library for LLM training. Built on PyTorch: simpler, more flexible, production-ready.
 
-🧩 <b>Loosely Coupled Architecture</b> · Standardized Interfaces<br>
-🚀 <b>Multiple Runtime Modes</b> · torchrun / Ray / HTTP<br>
-🔌 <b>Multi-Framework Compatible</b> · Transformers / Megatron<br>
-👥 <b>Multi-Tenant Support</b> · Single Base Model Deployment<br>
+🧩 <b>Loosely coupled architecture</b> · Standardized interfaces<br>
+🚀 <b>Multiple run modes</b> · torchrun / Ray / HTTP<br>
+🔌 <b>Multi-framework compatibility</b> · Transformers / Megatron<br>
+👥 <b>Multi-tenant support</b> · Single base model deployment
 
-## Twinkle Compatibility
+## Where Twinkle Fits
 
-Twinkle and [ms-swift](https://github.com/modelscope/ms-swift) are both model training frameworks, but they have very different characteristics. Developers can choose based on their needs.
+Twinkle and [ms-swift](https://github.com/modelscope/ms-swift) are both model training frameworks, but their features differ considerably. Choose the one that fits your needs.
 
 ### When to Choose Twinkle
 
-- If you are a beginner in large models and want to better understand model mechanisms and training methods
-- If you are a large model researcher who wants to customize models or training methods
-- If you are good at writing training loops and want to customize the training process
-- If you want to provide enterprise-level or commercial training platforms
+- If you are new to LLMs and want a better understanding of model mechanics and training methods
+- If you are an LLM researcher and want to customize models or training methods
+- If you are comfortable writing training loops and want to customize the training process
+- If you want to provide an enterprise-grade or commercial training platform
 
 ### When to Choose ms-swift
 
-- If you don't care about the training process and just want to provide a dataset to complete training
-- If you need more model support and dataset varieties
-- If you need various types of training such as Embedding, Reranker, Classification
-- If you need other capabilities like inference, deployment, quantization
-- If you are sensitive to new model training support, Swift guarantees day-0 update capability
+- If you do not care about the training process and want to train by only providing a dataset
+- If you need broader model support and more dataset types
+- If you need training for other model types such as Embedding, Reranker, and Classification
+- If you need other capabilities such as inference, deployment, and quantization
+- If you are sensitive to training support for new models, Swift guarantees day-0 update capability
 
 ## Model Training and Twinkle
 
-When you find that general-purpose large models cannot meet your needs, training becomes essential:
+When a general-purpose LLM cannot meet your needs, training becomes a must:
 
-- **Make the model know you**: Through self-cognition training, the model can answer questions like "Who are you?" and "Who is your developer?", becoming an AI assistant exclusively yours.
-- **Make the model understand your business**: By fine-tuning with private data, the model can learn your industry terminology, business processes, and internal knowledge base, becoming a domain expert.
-- **Make the model think your way**: Through reinforcement learning (RL), you can define reward rules to guide the model in generating outputs that match your expected format, reasoning style, or values.
-- **Make the model stronger**: Distill capabilities from large models to smaller ones, or inject new knowledge through continued pre-training, enabling the model's capabilities to continuously evolve.
+- **Make the model know you**: through self-cognition training, the model can answer questions such as "who are you" and "who is your developer", becoming an AI assistant that belongs to you alone.
+- **Make the model understand your business**: fine-tuned on private data, the model learns your industry terminology, business workflows, and internal knowledge base, becoming a domain expert.
+- **Make the model think your way**: with reinforcement learning (RL), you define reward rules that steer the model toward the output format, reasoning style, or values you expect.
+- **Make the model stronger**: distill a large model's capability into a small one, or inject new knowledge through continued pre-training, so the model's capability keeps evolving.
 
-After training is complete, you can deploy the model to your own servers, publish it to ModelScope/Hugging Face to share with the community, or deploy your service using deployment frameworks like vLLM.
+After training, you can deploy the model to your own servers, publish it to ModelScope/Hugging Face to share with the community, or serve it through a deployment stack such as vLLM.
 
-Existing training frameworks can be roughly divided into three categories:
+Existing training frameworks fall roughly into three categories:
 
-- **Low-level frameworks** (e.g., native PyTorch): Highly flexible, but require developers to build infrastructure from scratch including distributed computing, data loading, checkpointing, etc., resulting in high development costs and long cycles.
-- **High-level frameworks** (e.g., ms-swift, transformers Trainer): Ready to use out of the box—just provide the dataset and configuration to complete training—but the training process is a black box, making it difficult to customize algorithm details.
-- **Heavy-duty frameworks** (e.g., Megatron-LM): Designed for ultra-large-scale models with support for complex parallelism strategies, but have a steep learning curve and highly invasive code requirements.
+- **Low-level frameworks** (such as raw PyTorch): extremely flexible, but developers must build distributed training, data loading, checkpointing, and other infrastructure from scratch, which is costly and slow.
+- **High-level frameworks** (such as ms-swift and the transformers Trainer): work out of the box; you only provide a dataset and a config, but the training process is a black box and algorithm details are hard to customize.
+- **Heavyweight frameworks** (such as Megatron-LM): designed for very large-scale models and support complex parallel strategies, but they have a steep learning curve and are highly invasive in the code.
 
-Twinkle's design goal is to find a balance among these three types of frameworks:
+Twinkle is designed to find a balance between these three categories:
 
-1. **Retain control over the training loop**: Developers can clearly see and control every step of forward, backward, and step, making it easy to debug and customize algorithms.
-2. **Provide highly cohesive component abstractions**: Components like Dataset, Model, Sampler, and Loss each have their own responsibilities and can be used independently or in combination, without requiring full integration.
-3. **Hide distributed complexity**: Whether using a single GPU, torchrun, or a Ray cluster, the training code remains almost identical—only the initialization parameters need to be modified.
-4. **Support production-grade deployment**: Built-in capabilities for multi-tenancy, HTTP services, weight synchronization, and more, ready for building enterprise-level training platforms.
+1. **Keep control of the training loop**: developers can clearly see and control every step of forward, backward, and step, which makes debugging and custom algorithms easier.
+2. **Provide highly cohesive component abstractions**: Dataset, Model, Sampler, Loss, and other components each have a single responsibility. They can be used independently or combined, without adopting the whole.
+3. **Hide distributed complexity**: whether on a single GPU, torchrun, or a Ray cluster, the training code is nearly identical; only the initialization arguments change.
+4. **Support production-grade deployment**: built-in multi-tenancy, HTTP serving, weight sync, and other capabilities, ready to use for building enterprise-grade training platforms.
 
-## Usage Patterns
+## Usage Modes
 
-### Using Only Partial Components
+### Using Only Some Components
 
-Developers can use only a portion of Twinkle's components, combining them with their own existing code to complete training work. For example, using only Dataset & DataLoader:
+Developers can use only part of Twinkle's components together with their existing code to do the training. For example, using only Dataset & DataLoader:
 
 ```python
 from twinkle.dataset import PackingDataset, DatasetMeta
@@ -69,7 +69,7 @@ def train():
     )
 
     dataset = PackingDataset(dataset_meta)
-    dataset.map(SelfCognitionProcessor(model_name='Twinkle Model', model_author='ModelScope Community'))
+    dataset.map(SelfCognitionProcessor(model_name='Twinkle模型', model_author='ModelScope社区'))
     dataset.set_template('Qwen3_5Template', model_id='ms://Qwen/Qwen3.5-4B', max_length=512)
     dataset.encode()
     dataset.pack_dataset()
@@ -89,14 +89,14 @@ def train():
 if __name__ == '__main__':
     train()
 ```
-In the code above, we use PackingDataset to load a dataset called `swift/self-cognition`. PackingDataset can be used to bin-pack data, ensuring that each batch has a length similar to the configured maximum length.
-In the loop, we simply used print to display the output. In actual use, you can continue writing your custom training code below.
+The code above uses PackingDataset to load a dataset named `swift/self-cognition`. PackingDataset packs the data so that every batch has a length close to the configured maximum.
+In the loop we simply use print to show the output. In real use, you can continue below with your own custom training code.
 
-All of Twinkle's components support being used separately. Please refer to the component list in the sections below.
+Every component in Twinkle can be split out and used on its own. See the component list in the sections below.
 
 ### Single GPU
 
-Twinkle supports running training on a single GPU. Here is an example:
+Twinkle supports training on a single GPU. Here is an example:
 
 ```python
 from peft import LoraConfig
@@ -116,7 +116,7 @@ def train():
     # Set template to prepare encoding
     dataset.set_template('Qwen3_5Template', model_id='ms://Qwen/Qwen3.5-4B')
     # Preprocess the dataset to standard format
-    dataset.map(SelfCognitionProcessor('twinkle LLM', 'ModelScope Community'))
+    dataset.map(SelfCognitionProcessor('twinkle大模型', 'ModelScope社区'))
     # Encode dataset
     dataset.encode()
     # Global batch size = 8, for GPUs, so 1 sample per GPU
@@ -152,15 +152,16 @@ def train():
 
 if __name__ == '__main__':
     train()
+
 ```
 
-In this training code, we constructed a dataset and loaded the Qwen/Qwen3.5-4B model, used LoRA with the all-linear approach, and completed one training run. In the logs, you can observe the process of loss gradually converging.
+In this training code, we build a dataset, bring up the Qwen/Qwen3.5-4B model, load a LoRA with the all-linear scheme, and complete one training run. The logs show the loss converging step by step.
 
-> **Tip — Full-Parameter Training**: The example above uses LoRA for efficiency. To switch to full-parameter training, simply remove the `add_adapter_to_model` call (and the `from peft import LoraConfig` import). Everything else stays the same.
+> **Tip — Full-parameter training**: the example above uses LoRA for efficiency. To switch to full-parameter training, just remove the `add_adapter_to_model` call (and the `from peft import LoraConfig` import); the rest of the code stays exactly the same.
 
 ### torchrun
 
-Twinkle supports running training in torchrun mode. In this scenario, Ray-related dependencies do not need to be installed.
+Twinkle supports running training in torchrun mode. In this scenario, you do not need to install the Ray dependencies.
 
 ```python
 from peft import LoraConfig
@@ -186,7 +187,7 @@ def train():
     # Set template to prepare encoding
     dataset.set_template('Qwen3_5Template', model_id='ms://Qwen/Qwen3.5-4B')
     # Preprocess the dataset to standard format
-    dataset.map(SelfCognitionProcessor('twinkle LLM', 'ModelScope Community'))
+    dataset.map(SelfCognitionProcessor('twinkle大模型', 'ModelScope社区'))
     # Encode dataset
     dataset.encode()
     # Global batch size = 8, for GPUs, so 1 sample per GPU
@@ -224,40 +225,40 @@ if __name__ == '__main__':
     train()
 ```
 
-In the code above, we constructed a hybrid parallel mode combining FSDP2 and DP, and used 8 GPUs for training. You can see that it is basically the same as the single-GPU training code, except that `DeviceMesh` is used to declare the model layout.
+The code above builds a hybrid parallel mode of fsdp2 and dp, and trains on eight GPUs. It is basically the same as the single-GPU training code; the only difference is that `DeviceMesh` is used to declare the model layout.
 
-When running, you need to launch training like this:
+At run time, launch the training like this:
 
 ```shell
 CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 torchrun --nproc_per_node=8 train.py
 ```
 
-### Resume from Checkpoint
+### Resuming from a Checkpoint
 
-The training loops above can be extended to support checkpoint resumption. For a complete example, refer to `cookbook/transformers/fsdp2.py`.
+The training loop above can be extended to support resuming from a checkpoint. For a complete example, refer directly to `cookbook/transformers/fsdp2.py`.
 
-**Saving a Checkpoint**
+**Save a checkpoint**
 
 ```python
 model.save(
     checkpoint_name,
     output_dir='./output/fsdp2',
     adapter_name=ADAPTER_NAME,
-    save_optimizer=True,                                    # Store optimizer state
-    consumed_train_samples=dataloader.get_state()['consumed_train_samples'],  # Persist training progress
+    save_optimizer=True,                                    # save the optimizer state
+    consumed_train_samples=dataloader.get_state()['consumed_train_samples'],  # persist the training progress
 )
 ```
 
-> `DataLoader` automatically tracks consumed samples internally — call `dataloader.get_state()` to retrieve the current count.
+> `DataLoader` tracks the number of consumed samples automatically; read it through `dataloader.get_state()`.
 
-**Resuming Training**
+**Resume training**
 
 ```python
 from pathlib import Path
 
 RESUME_FROM_CHECKPOINT = './output/fsdp2/last-checkpoint'
-RESUME_ONLY_MODEL = False   # True: weights only, skip optimizer/scheduler restoration
-IGNORE_DATA_SKIP = False    # True: do not skip consumed samples from trainer_state.json
+RESUME_ONLY_MODEL = False   # True: restore weights only, not optimizer/scheduler and other training state
+IGNORE_DATA_SKIP = False    # True: do not skip consumed data from trainer_state.json
 
 if RESUME_FROM_CHECKPOINT:
     checkpoint_path = str(Path(RESUME_FROM_CHECKPOINT).expanduser().resolve())
@@ -266,35 +267,36 @@ if RESUME_FROM_CHECKPOINT:
         dataloader.resume_from_checkpoint(progress['consumed_train_samples'])
 ```
 
-How the two flags combine:
+The combined effect of the two switches:
 
 | `RESUME_ONLY_MODEL` | `IGNORE_DATA_SKIP` | Effect |
 |---|---|---|
-| `False` (default) | `False` (default) | Full resume: restore weights + optimizer + scheduler + RNG, skip consumed data |
-| `True` | `False` | Weights only, but still skip consumed data (restart optimization from fresh) |
-| `True` | `True` | Weights only, restart dataset from the beginning |
+| `False` (default) | `False` (default) | Full resume: restores weights + optimizer + scheduler + RNG, and skips consumed data |
+| `True` | `False` | Restores weights only, but still skips consumed data (suitable for reusing the weights and restarting optimization) |
+| `True` | `True` | Restores weights only, and trains again from the beginning of the dataset |
 
-**LoRA / Adapter vs Full-Parameter Training**
+**LoRA / adapter vs full-parameter training**
 
-The flow above uses LoRA as the default example. For full-parameter training, the only difference is in `TransformersModel` initialization — use the checkpoint path as `model_id` instead of the base model ID:
+The flow above uses LoRA as the example by default. Resuming full-parameter training differs in one place only: when `TransformersModel` is initialized, `model_id` must be the checkpoint path instead of the base model ID:
 
 ```python
-# LoRA / adapter: base model loaded from hub, checkpoint contains only adapter weights + training state
+# LoRA / adapter: the base model is loaded from the hub; the checkpoint holds only adapter weights and training state
 model = TransformersModel(model_id='ms://Qwen/Qwen3.5-4B')
 progress = model.resume_from_checkpoint(resume_path)
 
-# Full-parameter: model weights are saved entirely in the checkpoint — use it directly as model_id
+# Full-parameter: the model weights are saved whole in the checkpoint; use it directly as model_id
 model = TransformersModel(model_id=resume_path)
 progress = model.resume_from_checkpoint(resume_path)
 ```
 
-> All subsequent calls to `resume_from_checkpoint` and `dataloader.resume_from_checkpoint` are identical in both cases.
+> In both cases, the subsequent `resume_from_checkpoint` and `dataloader.resume_from_checkpoint` calls are exactly the same.
 
 ### Ray Training
 
-[Ray](https://github.com/ray-project/ray) is a commonly used scheduling middleware framework for multi-machine model training and inference scenarios. It provides additional optimizations for multi-model, multi-device execution and resource management, and supports integration with Kubernetes systems for production deployment. These characteristics make it particularly suitable for complex training scenarios such as RL and GKD.
+[Ray](https://github.com/ray-project/ray) is a scheduling middleware framework commonly used in multi-machine model training and inference. It adds extra optimization for execution and resource management across multiple models and devices,
+and supports integration with Kubernetes for production use. These properties make it especially suitable for complex training scenarios such as RL and GKD.
 
-Twinkle supports using Ray for training and sampling, and its code is almost identical to the training API above:
+Twinkle supports training and sampling with Ray, and its code is almost identical to the training API above:
 
 ```python
 import os
@@ -454,16 +456,16 @@ if __name__ == '__main__':
     main()
 ```
 
-In the code above, we provide an RL training example. We can clearly see in the code how data is constructed, how the sampler/model are declared and parameterized, and the construction process for advantage and loss.
-There is no explicit reference to `ray` anywhere in this process. We only declared Ray mode during initialization:
+In the code above, we give an RL training example. The code shows clearly how the data is built, how the sampler and model are declared and passed arguments, and how the advantage and loss are constructed.
+Nothing in this flow explicitly references `ray`. We only declare ray mode at initialization:
 
 ```python
 twinkle.initialize(mode='ray', nproc_per_node=NUM_GPUS, groups=device_groups, lazy_collect=False)
 ```
 
-Developers can customize the construction and invocation methods of components like models. All Transformers and Megatron model parameters can be passed in when constructing the model.
+Developers can customize how the model and other components are constructed and called; all Transformers and Megatron model arguments can be passed in when the model is constructed.
 
-All subsequent Ray calls and data distribution are performed implicitly. Running this script requires having Ray installed beforehand. Then run it like this:
+All subsequent ray calls and data distribution happen implicitly. Install Ray before running this script. Then run it like this:
 
 ```shell
 python train.py
@@ -471,11 +473,11 @@ python train.py
 
 ### Remote Training
 
-A major feature of Twinkle is support for multi-tenant mixed training. Specifically, multiple users can use a single base model for LoRA training, which can greatly reduce server-side deployment costs.
+The client-server training scenario also supports resuming from a checkpoint. The recommended flow is to call `model.resume_from_checkpoint(resume_path)` to restore the weights and optimizer state, then call `dataloader.resume_from_checkpoint(progress['consumed_train_samples'])` to skip consumed data. For detailed examples, see [Twinkle Client](./Server%20and%20Client/Twinkle-Client.md) and [self_cognition.py](https://github.com/modelscope/twinkle/blob/main/cookbook/client/twinkle/self_cognition.py).
 
-Checkpoint resumption is also supported in client-server training. The recommended flow is to call `model.resume_from_checkpoint(resume_path)` to restore weights and optimizer state, then call `dataloader.resume_from_checkpoint(progress['consumed_train_samples'])` to skip consumed data. See [Twinkle-Client](./Server%20and%20Client/Twinkle-Client.md) and [self_cognition.py](https://github.com/modelscope/twinkle/blob/main/cookbook/client/twinkle/self_cognition.py).
+One key feature of Twinkle is support for mixed training across multi-tenant users. Specifically, multiple users can run LoRA training on one base model, which greatly reduces the server deployment cost.
 
-Suppose we start a service using eight GPUs. First, we need to start the Ray cluster:
+Suppose we start a service on eight GPUs. First we need to start the ray cluster:
 
 ```shell
 CUDA_VISIBLE_DEVICES=0,1 ray start --head --port=6379 --num-gpus=2
@@ -483,23 +485,23 @@ CUDA_VISIBLE_DEVICES=2,3 ray start --address=127.0.0.1:6379 --num-gpus=2
 CUDA_VISIBLE_DEVICES="" ray start --address=127.0.0.1:6379 --num-gpus=0
 ```
 
-We started a Ray cluster containing three nodes:
-- GPUs 0 and 1 as one node
-- GPUs 2 and 3 as one node
-- CPU resources as one node
+We start a Ray cluster with three nodes:
+- GPUs 0 and 1 form one node
+- GPUs 2 and 3 form one node
+- CPU resources form one node
 
-For production environments, you can start more nodes and deploy more replicas to accommodate larger user volumes. Here we only use four GPUs as an example.
+In production, you can start more nodes and deploy more replicas to accommodate more users. Here we use only four GPUs as an example.
 
 Next, start the server:
 ```shell
 twinkle-server launch -c cookbook/client/server/transformer/server_config.yaml
 ```
 
-> For details on how to write `server_config.yaml`, see [Server Configuration](Server%20and%20Client/Server.md).
+> For how to write `server_config.yaml`, see [Server Configuration](./Server%20and%20Client/Server.md).
 
-The server will start three services: a sampler cluster, a model cluster, and a utility cluster.
+The server starts the Gateway (`server`), model, sampler, and preprocessor (Processor) services according to the configuration.
 
-Now you can perform client-side training:
+Now you can run training on the client side:
 ```python
 import dotenv
 dotenv.load_dotenv('.env')
@@ -514,7 +516,7 @@ from twinkle import get_logger
 from twinkle.advantage import GRPOAdvantage
 from twinkle.dataset import DatasetMeta
 from twinkle.metric import CompletionRewardMetric
-from twinkle import init_twinkle_client
+from twinkle_client import init_twinkle_client
 from twinkle_client.dataloader import DataLoader
 from twinkle_client.dataset import Dataset
 from twinkle_client.model import MultiLoraTransformersModel
@@ -738,7 +740,7 @@ def train():
 
         # ========== 6. Log ==========
         log_dict = metrics.calculate()
-        log_dict.update(model.calculate_metric())
+        log_dict.update(model.calculate_metric().result)
         log_dict['train/frac_reward_zero_std'] = frac_zero_std
         logger.info(f'Step {step}: {log_dict}')
         step += 1
@@ -752,19 +754,24 @@ if __name__ == '__main__':
     train()
 ```
 
-Multiple developers can use a single base model from this service for parallel training and sampling. Furthermore, the training methods they use are allowed to differ. For example, User A can perform SFT, User B can perform RL, and User C can perform sampling. Similarly, Twinkle also supports Tinker-like APIs for remote training:
+Multiple developers can use the single base model of this service in parallel for training and sampling, and their training methods can differ. For example, user A can do SFT, user B can do RL, and user C can do sampling. Likewise, Twinkle also supports a Tinker-like API for remote training:
 
 ```python
 from tinker import types
 from tqdm import tqdm
-from tinker import ServiceClient
+from twinkle_client import init_tinker_client
 from twinkle.dataloader import DataLoader
 from twinkle.dataset import Dataset, DatasetMeta
 from twinkle.preprocessor import SelfCognitionProcessor
-from twinkle.server.model.tinker_datum import input_feature_to_datum
+from twinkle_client.utils.tinker_datum import input_feature_to_datum
+
+# Initialize the Tinker client before importing ServiceClient
+init_tinker_client()
+
+from tinker import ServiceClient
 
 # The base model to fine-tune / evaluate
-base_model = 'ms://Qwen/Qwen3.5-4B'
+base_model = 'Qwen/Qwen3.5-4B'
 
 
 def train():
@@ -777,7 +784,7 @@ def train():
     dataset.set_template('Qwen3_5Template', model_id=f'ms://{base_model}', max_length=256)
 
     # Replace placeholder names with custom model/author identity
-    dataset.map(SelfCognitionProcessor('twinkle model', 'twinkle team'), load_from_cache_file=False)
+    dataset.map(SelfCognitionProcessor('twinkle模型', 'twinkle团队'), load_from_cache_file=False)
 
     # Tokenize and encode the dataset into model-ready input features
     dataset.encode(batched=True, load_from_cache_file=False)
@@ -819,26 +826,26 @@ if __name__ == '__main__':
     train()
 ```
 
-### Using ModelScope Community's TaaS Training Service
+### Using the TaaS Training Service Provided by ModelScope
 
-Concurrent with the open-source release of the Twinkle framework, we also provide a hosted Training as a Service (TaaS) powered by ModelScope's backend services. Developers can experience Twinkle's training API for free through this service.
-This service shares the same code as the Tinker API section described above. The only difference is that the Endpoint and Token need to use the official ModelScope information. For details on how to use the official service, please refer to the detailed description in [Training Service](./Train-as-a-Service.md).
+Along with open-sourcing the Twinkle framework, we also provide a hosted model training service (Training as a Service) built on ModelScope's backend services. Through this service, developers can try Twinkle's training API for free.
+This service shares the same code as the Tinker API part described above; the only difference is that the Endpoint and Token must be the official ones from ModelScope. For how to use the official service, see the detailed description in [Training Service](./Train-as-a-Service.md).
 
-Twinkle provides a sampling API that can be used to control the sampling process more flexibly for result validation, or to participate in the sampling workflow of RL algorithms.
+Twinkle provides a sampling API. You can use this API to control the sampling method more flexibly in order to validate results, or to take part in the sampling flow of an RL algorithm.
 
-> For complete examples of all supported training modes, please refer to the [cookbook](https://github.com/modelscope/twinkle/tree/main/cookbook) directory.
+> For complete examples of the training modes, see the [cookbook](https://github.com/modelscope/twinkle/tree/main/cookbook) directory.
 
-## Using Hugging Face Models
+## Using Models from Hugging Face
 
-To load models from Hugging Face instead of ModelScope, simply switch the prefix:
+To load a model from Hugging Face instead of ModelScope, just switch the prefix:
 
 ```text
 ms://Qwen/Qwen3.5-4B -> hf://Qwen/Qwen3.5-4B
 ```
 
-All components that accept a `model_id` parameter support this prefix-based routing.
+Every component that accepts the `model_id` parameter supports this prefix-based routing.
 
-## 🛠️ Twinkle✨ Modular Ecosystem
+## Twinkle Modular Ecosystem
 
 <div align="center">
   <table style="width: 100%; border-collapse: separate; border-spacing: 8px;">
@@ -861,33 +868,33 @@ All components that accept a `model_id` parameter support this prefix-based rout
     </tr>
     <tr>
       <td bgcolor="#f6f8fa" style="border: 1px solid #d0d7de; border-radius: 8px; padding: 12px;">
-        <p align="center"><b>Model</b><br><sub>Large models, supports multiple frameworks</sub></p>
+        <p align="center"><b>Model</b><br><sub>LLMs, with support for multiple frameworks</sub></p>
       </td>
       <td style="border: 1px solid #d0d7de; border-radius: 8px; padding: 12px;">
-        <p align="center"><b>Sampler</b><br><sub>Sampler logic</sub></p>
+        <p align="center"><b>Sampler</b><br><sub>Sampling logic</sub></p>
       </td>
       <td bgcolor="#f6f8fa" style="border: 1px solid #d0d7de; border-radius: 8px; padding: 12px;">
         <p align="center"><b>Loss</b><br><sub>Loss functions</sub></p>
       </td>
       <td style="border: 1px solid #d0d7de; border-radius: 8px; padding: 12px;">
-        <p align="center"><b>Metric</b><br><sub>Training metrics collection</sub></p>
+        <p align="center"><b>Metric</b><br><sub>Training metric collection</sub></p>
       </td>
       <td bgcolor="#f6f8fa" style="border: 1px solid #d0d7de; border-radius: 8px; padding: 12px;">
-        <p align="center"><b>Reward</b><br><sub>Reward function</sub></p>
+        <p align="center"><b>Reward</b><br><sub>Reward functions</sub></p>
       </td>
     </tr>
     <tr>
       <td bgcolor="#f6f8fa" style="border: 1px solid #d0d7de; border-radius: 8px; padding: 12px;">
-        <p align="center"><b>Advantage</b><br><sub>Advantage function</sub></p>
+        <p align="center"><b>Advantage</b><br><sub>Advantage functions</sub></p>
       </td>
       <td style="border: 1px solid #d0d7de; border-radius: 8px; padding: 12px;">
-        <p align="center"><b>CheckpointEngine</b><br><sub>Weight synchronization</sub></p>
+        <p align="center"><b>CheckpointEngine</b><br><sub>Weight sync</sub></p>
       </td>
       <td bgcolor="#f6f8fa" style="border: 1px solid #d0d7de; border-radius: 8px; padding: 12px;">
-        <p align="center"><b>Patch</b><br><sub>Patches for model fixes</sub></p>
+        <p align="center"><b>Patch</b><br><sub>Model fix patches</sub></p>
       </td>
       <td style="border: 1px solid #d0d7de; border-radius: 8px; padding: 12px;">
-        <p align="center"><b>Module</b><br><sub>Components, e.g., Optimizer</sub></p>
+        <p align="center"><b>Module</b><br><sub>Components, such as optimizers</sub></p>
       </td>
       <td bgcolor="#f6f8fa" style="border: 1px solid #d0d7de; border-radius: 8px; padding: 12px;">
         <p align="center"><b>Kernel</b><br><sub>Operators</sub></p>
@@ -895,51 +902,51 @@ All components that accept a `model_id` parameter support this prefix-based rout
     </tr>
     <tr>
       <td bgcolor="#f6f8fa" style="border: 1px solid #d0d7de; border-radius: 8px; padding: 12px;">
-        <p align="center"><b>Server</b><br><sub>Start backend cluster</sub></p>
+        <p align="center"><b>Server</b><br><sub>Starts the backend cluster</sub></p>
       </td>
       <td style="border: 1px solid #d0d7de; border-radius: 8px; padding: 12px;">
         <p align="center"><b>Client</b><br><sub>Client code</sub></p>
       </td>
       <td bgcolor="#f6f8fa" style="border: 1px solid #d0d7de; border-radius: 8px; padding: 12px;">
-        <p align="center"><b>Infra</b><br><sub>Isolate ray and torchrun differences</sub></p>
+        <p align="center"><b>Infra</b><br><sub>Hides the differences between ray and torchrun</sub></p>
       </td>
       <td style="border: 1px solid #d0d7de; border-radius: 8px; padding: 12px;">
-        <p align="center"><b>Plugin</b><br><sub>Use hub components</sub></p>
+        <p align="center"><b>Plugin</b><br><sub>Uses hub components</sub></p>
       </td>
       <td bgcolor="#f6f8fa" style="border: 1px solid #d0d7de; border-radius: 8px; padding: 12px;">
-        <p align="center"><b>Hub</b><br><sub>Interface with HF/MS libraries</sub></p>
+        <p align="center"><b>Hub</b><br><sub>Connects to the HF/MS hubs</sub></p>
       </td>
     </tr>
   </table>
 </div>
 
-## Twinkle's Customizable Components
+## Customizable Twinkle Components
 
-In Twinkle's design, training via torchrun, Ray, and HTTP uses the same API and shares the same components and input/output structures. Therefore, many of its components can be customized by developers to implement new algorithms.
+In Twinkle's design, torchrun, Ray, and HTTP training use the same API and share the same components and input/output structures. As a result, many of its components can be customized by developers to develop new algorithms.
 
-Below is a list of recommended components for customization:
+Below is the list of components we recommend customizing:
 
-| Component Name        | Base Class                                 | Description                                                    |
-| --------------------- | ------------------------------------------ | -------------------------------------------------------------- |
-| Loss                  | twinkle.loss.Loss                          | Used to define loss functions for model training               |
-| Metric                | twinkle.metric.Metric                      | Used to define evaluation systems for model training           |
-| Optimizer/LRScheduler | Based on PyTorch                           | Used to define optimizers and LR schedulers for model training |
-| Patch                 | twinkle.patch.Patch                        | Used to fix issues during model training                       |
-| Preprocessor          | twinkle.preprocessor.Preprocessor          | Used for data preprocessing (ETL) and returns standard format usable by Template |
-| Filter                | twinkle.preprocessor.Filter                | Used to filter raw data for reasonableness                     |
-| Task Data Processor   | twinkle.processor.InputProcessor           | Used to convert model inputs to data required by each task and add extra fields |
-| Model                 | twinkle.model.TwinkleModel                 | The large model itself                                         |
-| Sampler               | twinkle.sampler.Sampler                    | Sampler, e.g., vLLM                                            |
-| Reward                | twinkle.reward.Reward                      | Used to implement rewards for different RL training            |
-| Advantage             | twinkle.advantage.Advantage                | Used to implement advantage estimation for different RL training |
-| Template              | twinkle.template.Template                  | Used to process standard inputs and convert them to tokens required by the model |
-| Weight Synchronization | twinkle.checkpoint_engine.CheckpointEngine | Used for weight synchronization in RL training                 |
+| Component             | Base class                                 | Description                                                        |
+| --------------------- | ------------------------------------------ | ------------------------------------------------------- |
+| Loss                  | twinkle.loss.Loss                          | Defines the loss function for model training                       |
+| Metric                | twinkle.metric.Metric                      | Defines the evaluation system for model training                    |
+| Optimizer/LRScheduler | Based on PyTorch                           | Defines the optimizer and LR scheduler for model training          |
+| Patch                 | twinkle.patch.Patch                        | Fixes problems that come up during model training                  |
+| Preprocessor          | twinkle.preprocessor.Preprocessor          | Preprocesses the data (ETL) and returns a standard format that Template can use |
+| Filter                | twinkle.preprocessor.Filter                | Filters raw data for validity                                       |
+| Task processor       | twinkle.processor.InputProcessor           | Converts model inputs into the data each task needs and adds extra fields |
+| Model                 | twinkle.model.TrainableModel               | The LLM itself                                                     |
+| Sampler               | twinkle.sampler.Sampler                    | The sampler, for example vLLM                                     |
+| Reward                | twinkle.reward.Reward                      | Implements rewards for different kinds of RL training              |
+| Advantage             | twinkle.advantage.Advantage                | Implements advantage estimation for different kinds of RL training |
+| Template              | twinkle.template.Template                 | Processes the standard input and converts it into the tokens the model needs |
+| Weight sync           | twinkle.checkpoint_engine.CheckpointEngine | Weight sync in RL training                                         |
 
-> Components not listed in the above table, such as Dataset, DataLoader, etc., can also be customized; simply follow the base class API design.
+> Components not listed in the table above, such as Dataset and DataLoader, can also be customized; just follow the base class API design.
 
 ## DeviceGroup and DeviceMesh
 
-DeviceGroup and DeviceMesh are the core concepts of Twinkle's architecture. All code construction is based on these two designs.
+DeviceGroup and DeviceMesh are the core of Twinkle's architecture. All code is built on these two designs.
 
 ```python
 import twinkle
@@ -956,21 +963,21 @@ device_mesh = DeviceMesh.from_sizes(pp_size=2, tp_size=2, dp_size=2)
 twinkle.initialize(mode='ray', nproc_per_node=8, groups=device_group)
 ```
 
-After defining the device_group, you need to use `twinkle.initialize` to initialize resources.
+After the device_group is defined, you need to call `twinkle.initialize` to initialize the resources.
 
-DeviceGroup: Defines how many resource groups are needed for this training session. Once defined, components can run themselves remotely by selecting a resource group:
+DeviceGroup: defines how many resource groups this training needs. Once defined, a component can run itself remotely by selecting a resource group:
 
 ```python
 from twinkle.model import TransformersModel
-model = TransformersModel(model_id='Qwen/Qwen3.5-4B', remote_group='default', device_mesh=device_mesh)
-# Or
+model = TransformersModel(model_id='ms://Qwen/Qwen3.5-4B', remote_group='default', device_mesh=device_mesh)
+# or
 from twinkle.model import MegatronModel
-model = MegatronModel(model_id='Qwen/Qwen3.5-4B', remote_group='default', device_mesh=device_mesh)
+model = MegatronModel(model_id='ms://Qwen/Qwen3.5-4B', remote_group='default', device_mesh=device_mesh)
 ```
 
-DeviceMesh specifies the topology of components like models within the resource group. It can be understood as how to perform parallelization. This affects a series of framework decisions such as data acquisition, data consumption, and data return.
+DeviceMesh specifies the topology of the model and other components within a resource group. You can think of it as how parallelism is done. It affects a series of framework decisions, such as data fetching, data consumption, and data return.
 
-## Usage Example
+## Example
 
 ```python
 from peft import LoraConfig
@@ -983,7 +990,7 @@ from twinkle.preprocessor import SelfCognitionProcessor
 
 device_group = [DeviceGroup(name='default',ranks=8,device_type='cuda')]
 device_mesh = DeviceMesh.from_sizes(fsdp_size=4, dp_size=2)
-# local for torchrun
+# ray mode
 twinkle.initialize(mode='ray', groups=device_group, global_device_mesh=device_mesh)
 
 
@@ -991,15 +998,15 @@ def train():
     # 1000 samples
     dataset = Dataset(dataset_meta=DatasetMeta('ms://swift/self-cognition', data_slice=range(1000)))
     # Set template to prepare encoding
-    dataset.set_template('Qwen3_5Template', model_id='Qwen/Qwen3.5-4B')
+    dataset.set_template('Qwen3_5Template', model_id='ms://Qwen/Qwen3.5-4B')
     # Preprocess the dataset to standard format
-    dataset.map(SelfCognitionProcessor('twinkle LLM', 'ModelScope Community'))
+    dataset.map(SelfCognitionProcessor('twinkle大模型', 'ModelScope社区'))
     # Encode dataset
     dataset.encode()
     # Global batch size = 8, for GPUs, so 1 sample per GPU
     dataloader = DataLoader(dataset=dataset, batch_size=8, min_batch_size=8)
     # Use a TransformersModel
-    model = TransformersModel(model_id='Qwen/Qwen3.5-4B', remote_group='default')
+    model = TransformersModel(model_id='ms://Qwen/Qwen3.5-4B', remote_group='default')
 
     lora_config = LoraConfig(
         r=8,
@@ -1031,7 +1038,7 @@ if __name__ == '__main__':
     train()
 ```
 
-Start training like this:
+Start the training like this:
 
 ```shell
 python3 train.py

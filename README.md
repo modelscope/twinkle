@@ -21,6 +21,21 @@
         <a href="https://modelscope.github.io/twinkle-web/docs/">English Documentation</a> &nbsp ｜ &nbsp <a href="https://modelscope.github.io/twinkle-web/zh/docs/">中文文档</a> &nbsp ｜ &nbsp <a href="https://modelscope.github.io/twinkle-web/">Twinkle Web</a> &nbsp
 </p>
 
+## 📖 Table of Contents
+
+- [What is Twinkle?](#-what-is-twinkle)
+- [Installation](#installation)
+- [Tutorials](#tutorials)
+- [Changelog](#changelog)
+- [Training as a Service on ModelScope](#training-as-a-service-on-modelscope)
+- [Supported Hardware](#supported-hardware)
+- [Supported Models](#supported-models)
+- [Sample Code](#sample-code)
+- [Architecture Design](#architecture-design)
+- [Multi-Tenancy](#multi-tenancy)
+- [Twinkle Modular Ecosystem](#%EF%B8%8F-twinkle-modular-ecosystem)
+- [License](#license)
+
 ## ✨ What is Twinkle?
 
 Twinkle✨ is a lightweight, client-server training framework engineered
@@ -44,24 +59,31 @@ which offers more functionalities.
 
 ## Installation
 
-### Install with package:
-
-```shell
-pip install 'twinkle-kit'
-```
+| What you want to do | Install |
+| --- | --- |
+| Train or run inference on your own GPU | `pip install twinkle-kit` |
+| Use the Python SDK against a remote service | see the source installation below |
+| Run the HTTP service yourself | see the source installation below |
 
 ### Install from Source:
 
 ```shell
 git clone https://github.com/modelscope/twinkle.git
 cd twinkle
-pip install -e .
+pip install -e .                                                        # local training and inference
+pip install -e . -e ./twinkle_cs/client                                 # Python SDK, provides twinkle-auto
+pip install -e . -e ./twinkle_cs/server                                 # HTTP service, provides twinkle-server
+pip install -e '.[test]' -e ./twinkle_cs/client -e ./twinkle_cs/server  # work on all three
 ```
+
+Install a matching `ms-swift` when you use Swift templates or model loaders.
+
+
 
 ### Use our docker image：
 
 ```text
-modelscope-registry.cn-hangzhou.cr.aliyuncs.com/modelscope-repo/modelscope:twinkle-0.3.0
+modelscope-registry.cn-hangzhou.cr.aliyuncs.com/modelscope-repo/modelscope:twinkle-1.0.0.dev
 ```
 
 If you need to use Twinkle's Client, you can use our one-click installation script:
@@ -98,7 +120,7 @@ sh INSTALL_MEGATRON.sh
 | GRPO Math RL training                | megatron        | [Script](cookbook/rl/grpo/short_math_grpo.py)               |
 | DPO full-parameter training          | transformers    | [Script](cookbook/rl/dpo/dpo_full.py)                      |
 | DPO LoRA training                    | transformers    | [Script](cookbook/rl/dpo/dpo_lora.py)                      |
-| DPO multi-LoRA training              | transformers    | [Script](cookbook/rl/dpo/dpo_multi_lora.py)                |
+| DPO multi-LoRA training              | megatron        | [Script](cookbook/rl/dpo/dpo_multi_lora.py)                |
 | GKD on-policy distillation           | megatron        | [Script](cookbook/rl/gkd/gkd_on_policy.py)                 |
 | GKD off-policy distillation          | megatron        | [Script](cookbook/rl/gkd/gkd_off_policy.py)                |
 | Tinker client finetuning             | transformers    | [Script](cookbook/client/tinker)                       |
@@ -106,6 +128,13 @@ sh INSTALL_MEGATRON.sh
 | Server startup scripts               | transformers/megatron | [Script](cookbook/client/server)                 |
 
 ## Changelog
+- 🎉2026-12-12 Release 1.0, with the following highlights:
+  - **RL algorithms**: standard PPO (GAE + value critic), async RL, Challenger training and continuous sampling; new `DISLoss` and a length-adaptive GAE lambda.
+  - **Agentic**: async multi-turn rollout and streaming multi-turn GRPO in client-server mode; a new RSI cookbook (knowledge-card-guided sandbox curricula).
+  - **Training**: DeepSpeed strategy, Hybrid LoRA, task heads (classification / reranker / value / decision), FlashAttention-3 in sequence parallelism, and delta weight sync.
+  - **Training service**: exclusive full-parameter training, on-demand training, SentenceTransformer training, and multi-tenant observability and operations.
+  - **Evaluation**: an EvalScope-based Agentic Evaluator with multimodal evaluation.
+  - **Hardware**: Ascend NPU, Kunlunxin XPU and Metax MACA GPU support.
 - 🎉2026-08-12 The ModelScope training service has been deployed to [Qwen/Qwen3.8-27B](https://www.modelscope.cn/models/Qwen/Qwen3.8-27B).
 - 🎉2026-08-04 Sandboxed multi-turn RL is now supported: run model-generated code in isolated [AgentENV](https://github.com/kvcache-ai/AgentENV) Firecracker microVMs, or in an OpenEnv server, with the same `train.py`. See the [cookbook](cookbook/rl/envs) and the [deployment guide](docs/source_en/Usage%20Guide/Agentic-RL-Deployment-and-Training.md).
 - 🎉2026-05-20 Support DeepSeek-V4-Flash and DeepSeek-V4-Pro models.
@@ -252,11 +281,11 @@ if __name__ == '__main__':
 import os
 from tqdm import tqdm
 from tinker import types
-from twinkle import init_tinker_client
+from twinkle_client import init_tinker_client
 from twinkle.dataloader import DataLoader
 from twinkle.dataset import Dataset, DatasetMeta
 from twinkle.preprocessor import SelfCognitionProcessor
-from twinkle.server.model.tinker_datum import input_feature_to_datum
+from twinkle_client.utils.tinker_datum import input_feature_to_datum
 
 base_model = 'ms://Qwen/Qwen3.8-27B'
 base_url='your-base-url'
@@ -292,15 +321,13 @@ for epoch in range(3):
 
 ## Architecture Design
 
-<img src="assets/framework.jpg" style="max-width: 500px; width: 100%;" />
+<img src="assets/framework.png" style="max-width: 800px; width: 100%;" />
 
- **Twinkle✨** features a decoupled **Client-Server architecture** designed for maximum flexibility.
- The client-side provides two distinct integration paths:
+**Client and Server.** The Twinkle Client reaches a Tinker-compatible Twinkle Server through the Gateway. On the server side, the model pool, sampler pool, and processors handle model management, sampling, and CPU-side processing respectively.
 
-* **Twinkle✨ Native:** A conforming API that mirrors the server-side interface for seamless end-to-end integration.
-* **Tinker Compatibility:** Full support for the native Tinker API, enabling developers to leverage Twinkle✨’s backend using Tinker client.
+**Building Blocks.** `twinkle-kit` provides the distributed runtime infrastructure and multi-turn interaction capabilities, along with reusable components for models, data loading, sampling, and reward computation.
 
-This dual-path design ensures access to Twinkle✨’s training services using Tinker API, with a simple modification of the Tinker base URL.
+**Asynchronous RL.** Async RL chains together data loading, sampling, multi-turn trajectory generation, reward and advantage computation, training, and weight synchronization. Sampling and training run in parallel, and the updated policy weights are handed to the sampling side through the synchronization pipeline.
 
 ## Multi-Tenancy
 
@@ -424,3 +451,7 @@ including [Transformers](https://github.com/huggingface/transformers),
 
 We welcome
 open contributions via [issues](https://github.com/modelscope/twinkle/issues) and [pull-requests](https://github.com/modelscope/twinkle/pulls).
+
+## License
+
+Twinkle is available under the [Apache 2.0 license](https://github.com/modelscope/twinkle/blob/dev-swift-v5/LICENSE). For models and datasets, consult the original resource pages and follow their respective licenses.

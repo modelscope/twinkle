@@ -1,28 +1,39 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 import os
+import socket
 import torch
 import torch.distributed as dist
 from torch import nn
 from torch.distributed.device_mesh import DeviceMesh as TorchDeviceMesh
-from torch.distributed.fsdp import fully_shard
+from torch.distributed.fsdp import FSDPModule, fully_shard
 from typing import TYPE_CHECKING, Any, Dict, List, Literal, Mapping, Optional, Set
 
+from twinkle.model.state_dict_utils import collect_local_state, is_lora_state_key, key_belongs_to_adapter
 from twinkle.utils import DeviceMesh, Platform, get_logger, torch_util
+from twinkle.utils.framework import Torch
 from twinkle.utils.torch_utils import clone_state_dict_to_cpu
-from .load_context import fsdp_pretrained_load_context
+from .base import TransformerStrategyBase, fsdp_pretrained_load_context
+from .mixed_precision import parse_mp_overrides
 
 if TYPE_CHECKING:
     from torch.distributed.fsdp import MixedPrecisionPolicy
 
 logger = get_logger()
 
-LORA_STATE_KEY_MARKERS = ('lora_A', 'lora_B', 'lora_embedding')
-MODULES_TO_SAVE_SEGMENT = '.modules_to_save.'
 PEFT_BASE_PREFIX = 'base_model.model.'
 PEFT_BASE_LAYER_SEGMENT = 'base_layer'
 
 
-class NativeFSDPStrategy:
+def _shard_fp32_modules(model, *, mesh, reshard_after_forward):
+    # FSDP parameter groups require one storage dtype; keep FP32 modules separate from the BF16 group.
+    for module in model.modules():
+        if (not getattr(module, 'keep_fp32', False) or isinstance(module, FSDPModule)
+                or next(module.parameters(), None) is None):
+            continue
+        fully_shard(module, mesh=mesh, reshard_after_forward=reshard_after_forward, mp_policy=_build_mp_policy('no'))
+
+
+class NativeFSDPStrategy(TransformerStrategyBase):
 
     def __init__(self,
                  device_mesh: Optional[DeviceMesh] = None,
@@ -34,6 +45,10 @@ class NativeFSDPStrategy:
         self.device_mesh = device_mesh
         self.mixed_precision = mixed_precision
         self.fsdp_config = fsdp_config or {}
+        # Per-field precision overrides from fsdp_config['mixed_precision'], resolved (and
+        # validated) once at construction; empty means the mixed_precision string alone rules.
+        self._mp_overrides = parse_mp_overrides(self.fsdp_config.get('mixed_precision'))
+        _check_mp_dtypes(mixed_precision, self._mp_overrides)
         self._memory_efficient_init = memory_efficient_init
         self.enable_ep = enable_ep
         self.ep_fsdp_device_mesh = self._build_ep_fsdp_device_mesh(ep_size) if enable_ep else None
@@ -42,45 +57,29 @@ class NativeFSDPStrategy:
         self._pre_ep_state_captured = False
 
     def pretrained_load_context(self):
-        # Native FSDP loads pretrained weights via rank0 broadcast during wrap_model().
-        # Avoid Transformers' FSDP loading env here; some versions can hang non-rank0
-        # ranks in from_pretrained barriers.
+        # Native FSDP loads pretrained weights via rank0 broadcast during wrap_model(); avoid
+        # transformers' FSDP loading env, which can hang non-rank0 ranks in from_pretrained barriers.
         return fsdp_pretrained_load_context(False)
+
+    def init_kwargs(self) -> Dict[str, Any]:
+        # Sharding happens in wrap_model(), so model construction needs nothing extra.
+        return {}
 
     def use_rank0_pretrained_broadcast(self) -> bool:
         return self._memory_efficient_init and self.device_mesh is not None
+
+    def is_pretrained_loading_source(self) -> bool:
+        rank, _, source_rank, _ = _get_local_rank_info()
+        return rank == source_rank
 
     def capture_pre_ep_state_if_needed(self, model, *, enable_ep: bool) -> None:
         if self._pre_ep_state_captured:
             return
         if not (enable_ep and self.use_rank0_pretrained_broadcast()):
             return
-        local_rank = Platform.get_local_rank()
-        if local_rank < 0:
-            raise RuntimeError('Native FSDP node-local pre-EP state capture requires LOCAL_RANK.')
-        is_source_rank = dist.is_available() and dist.is_initialized() and local_rank == 0
+        is_source_rank = self.is_pretrained_loading_source()
         self.set_rank0_pre_ep_full_state_dict(clone_state_dict_to_cpu(model.state_dict()) if is_source_rank else {})
         self._pre_ep_state_captured = True
-
-    def prepare_adapter_config(self, config_or_dir, *, enable_ep: bool):
-        if not enable_ep:
-            return config_or_dir
-
-        from peft import LoraConfig
-
-        if not isinstance(config_or_dir, LoraConfig):
-            return config_or_dir
-
-        target_params = getattr(config_or_dir, 'target_parameters', None) or []
-        if target_params:
-            if getattr(config_or_dir, 'use_dora', False):
-                raise ValueError('PEFT ParamWrapper does not support use_dora=True with target_parameters; '
-                                 'disable DoRA when training expert parameters.')
-            if getattr(config_or_dir, 'lora_bias', False):
-                raise ValueError('PEFT ParamWrapper does not support lora_bias=True with target_parameters.')
-            if float(getattr(config_or_dir, 'lora_dropout', 0.0)) > 0.0:
-                raise ValueError('PEFT ParamWrapper does not support lora_dropout>0 with target_parameters.')
-        return config_or_dir
 
     def set_rank0_pre_ep_full_state_dict(self, state_dict: Dict[str, torch.Tensor]) -> None:
         self._rank0_pre_ep_full_state_dict = state_dict
@@ -119,9 +118,8 @@ class NativeFSDPStrategy:
             return (model, *optimizers)
         fsdp_mesh = _build_fsdp_mesh(self.device_mesh)
         if fsdp_mesh is None:
-            # FSDP has nothing to shard with a single rank, but callers still
-            # expect the native strategy to place the model on the worker's
-            # local device before CUDA inputs reach it.
+            # FSDP has nothing to shard with a single rank, but callers still expect the model
+            # placed on the worker's local device before CUDA inputs reach it.
             model = model.to(torch.device(Platform.get_local_device()))
         if fsdp_mesh is not None:
             ep_enabled = (self.enable_ep and self.ep_fsdp_device_mesh is not None)
@@ -138,10 +136,7 @@ class NativeFSDPStrategy:
             adapter_source_sd = {}
             adapter_full_sd = {}
             if use_meta:
-                local_rank = Platform.get_local_rank()
-                if local_rank < 0:
-                    raise RuntimeError('Native FSDP node-local state loading requires LOCAL_RANK.')
-                is_source_rank = local_rank == 0
+                is_source_rank = self.is_pretrained_loading_source()
                 if ep_enabled and self._rank0_pre_ep_full_state_dict is not None:
                     original_sd = self._rank0_pre_ep_full_state_dict if is_source_rank else {}
                 else:
@@ -157,8 +152,14 @@ class NativeFSDPStrategy:
 
             if ep_enabled:
                 _ensure_moe_patched_if_needed(model, self.ep_fsdp_device_mesh)
-                _place_ep_experts_on_local_device(model, self.ep_fsdp_device_mesh)
-            mp_policy = _build_mp_policy(self.mixed_precision)
+                # Meta loading materializes shards in _broadcast_sharded_state_dict; allocating
+                # every EP-local expert here could exceed device memory even when the shards fit.
+                if not use_meta:
+                    _place_ep_experts_on_local_device(model, self.ep_fsdp_device_mesh)
+            mp_policy = _build_mp_policy(self.mixed_precision, self._mp_overrides)
+            logger.info('FSDP precision: parameter_storage_dtypes=%s, mixed_precision=%s, policy=%s',
+                        sorted({str(param.dtype)
+                                for param in model.parameters()}), self.mixed_precision, mp_policy)
             reshard_after_forward = self.fsdp_config.get('reshard_after_forward', True)
 
             if ep_enabled:
@@ -166,6 +167,12 @@ class NativeFSDPStrategy:
 
             experts_map = _collect_ep_experts_map(model) if ep_enabled else {}
             expert_params = _collect_expert_params(model) if self.enable_ep else None
+            # Caller-declared frozen towers (swift passes the module paths) stay out of sharding, so a
+            # text-only batch does not have to run them and no dummy media is injected for them.
+            frozen_tower_params = set()
+            for path in self.fsdp_config.get('ignored_modules') or ():
+                frozen_tower_params.update(model.get_submodule(path).parameters())
+            ignored = (expert_params or set()) | frozen_tower_params or None
 
             layers = _get_decoder_layers(model)
             layer_pairs = []
@@ -176,6 +183,8 @@ class NativeFSDPStrategy:
 
             world_size = self.device_mesh.world_size
             ep_fsdp_mesh_1d = self.ep_fsdp_device_mesh['ep_fsdp'] if ep_enabled else None
+
+            _shard_fp32_modules(model, mesh=fsdp_mesh, reshard_after_forward=reshard_after_forward)
 
             for layer_mod, experts_mod in layer_pairs:
                 layer_mod._fsdp_modules = []
@@ -200,7 +209,7 @@ class NativeFSDPStrategy:
                     mesh=fsdp_mesh,
                     reshard_after_forward=reshard_after_forward,
                     mp_policy=mp_policy,
-                    ignored_params=expert_params,
+                    ignored_params=ignored,
                 )
                 layer_mod._fsdp_modules.append(layer_mod)
 
@@ -209,7 +218,7 @@ class NativeFSDPStrategy:
                 mesh=fsdp_mesh,
                 reshard_after_forward=reshard_after_forward,
                 mp_policy=mp_policy,
-                ignored_params=expert_params,
+                ignored_params=ignored,
             )
 
             if use_meta:
@@ -234,8 +243,29 @@ class NativeFSDPStrategy:
             if ep_enabled and layer_pairs and self.fsdp_config.get('manual_prefetch', False):
                 _setup_manual_prefetch([lp[0] for lp in layer_pairs])
 
+            # FSDP2 neither shards nor device-places ignored_params; place frozen towers on the local
+            # device explicitly, restoring their weights from the captured source under meta broadcast.
+            local_device = torch.device(Platform.get_local_device())
+            for path in self.fsdp_config.get('ignored_modules') or ():
+                tower = model.get_submodule(path)
+                if use_meta:
+                    tower_sd = {
+                        k[len(path) + 1:]: v
+                        for k, v in (original_sd or {}).items() if k.startswith(path + '.')
+                    }
+                    if tower_sd:
+                        tower.load_state_dict(tower_sd, strict=False, assign=True)
+                tower.to(local_device)
+
             if ep_enabled:
                 _rebuild_ep_param_groups(model)
+
+            # Capture FSDP2 dtype bookkeeping while adapters are ENABLED (a disable_adapter() first
+            # forward would capture _orig_dtype=None); pre-run _lazy_init on the outermost FSDP module.
+            fsdp_root = model if isinstance(model, FSDPModule) else next(
+                (m for m in model.modules() if isinstance(m, FSDPModule)), None)
+            if fsdp_root is not None:
+                fsdp_root._get_fsdp_state()._lazy_init()
 
         return (model, *(_rebind_optimizer(optimizer, model) if optimizer is not None else None
                          for optimizer in optimizers))
@@ -246,20 +276,28 @@ class NativeFSDPStrategy:
         return StateDictOptions(
             full_state_dict=True,
             cpu_offload=not for_load,
-            broadcast_from_rank0=for_load,
+            broadcast_from_rank0=for_load and dist.is_available() and dist.is_initialized(),
         )
 
     def needs_wrapped_optimizer_state(self) -> bool:
         return self.device_mesh is not None
 
-    def save_optimizer_checkpoint(self, model, optimizer, output_path: str, *, param_name_mapping=None):
+    def save_optimizer_checkpoint(self,
+                                  model,
+                                  optimizer,
+                                  output_path: str,
+                                  *,
+                                  param_name_mapping=None,
+                                  param_state_transform=None):
         import torch
 
-        from .optimizer_state import remap_optimizer_state_names
+        from twinkle.model.state_dict_utils import remap_optimizer_state_names, transform_optimizer_state_tensors
         if not self.needs_wrapped_optimizer_state():
             if Platform.is_master():
                 optim_state = optimizer.state_dict()
                 remap_optimizer_state_names(optim_state, param_name_mapping or {})
+                if param_state_transform is not None:
+                    transform_optimizer_state_tensors(optim_state, param_state_transform)
                 torch.save(optim_state, output_path)
             return
 
@@ -271,31 +309,61 @@ class NativeFSDPStrategy:
             options=self._prepare_optimizer_state_dict_options(for_load=False),
         )
         if Platform.is_master():
+            # DCP requires an entry for every optimizer parameter; Adam leaves unused parameters uninitialized.
+            for group in optim_state['param_groups']:
+                for name in group['params']:
+                    optim_state['state'].setdefault(name, {})
             remap_optimizer_state_names(optim_state, param_name_mapping or {})
+            if param_state_transform is not None:
+                transform_optimizer_state_tensors(optim_state, param_state_transform)
             torch.save(optim_state, output_path)
 
-    def load_optimizer_checkpoint(self, model, optimizer, input_path: str, *, param_name_mapping=None):
+    def load_optimizer_checkpoint(self,
+                                  model,
+                                  optimizer,
+                                  input_path: str,
+                                  *,
+                                  param_name_mapping=None,
+                                  param_state_transform=None):
         import torch
 
-        from .optimizer_state import remap_optimizer_state_names
+        from twinkle.model.state_dict_utils import remap_optimizer_state_names, transform_optimizer_state_tensors
         if not self.needs_wrapped_optimizer_state():
-            optim_state = torch.load(input_path, map_location='cpu', weights_only=False)
+            # weights_only=True: optimizer state is tensors + plain containers (verified), so a
+            # hostile checkpoint's pickle payload never reaches an unrestricted unpickler.
+            optim_state = torch.load(input_path, map_location='cpu', weights_only=True)
             remap_optimizer_state_names(optim_state, param_name_mapping or {})
+            if param_state_transform is not None:
+                transform_optimizer_state_tensors(optim_state, param_state_transform)
             optimizer.load_state_dict(optim_state)
             return
 
         from torch.distributed.checkpoint.state_dict import set_optimizer_state_dict
 
         optim_state = {}
+        empty_states = set()
         if Platform.is_master():
             optim_state = torch.load(input_path, map_location='cpu', weights_only=True)
             remap_optimizer_state_names(optim_state, param_name_mapping or {})
+            if param_state_transform is not None:
+                transform_optimizer_state_tensors(optim_state, param_state_transform)
+            # The save side writes an empty snapshot for every uninitialized Adam slot; collect
+            # them here so the load side can keep those slots lazy.
+            empty_states = {name for name, value in optim_state['state'].items() if not value}
+        if dist.is_initialized():
+            payload = [empty_states]
+            dist.broadcast_object_list(payload, src=0)
+            empty_states = payload[0]
         set_optimizer_state_dict(
             model,
             optimizer,
             optim_state,
             options=self._prepare_optimizer_state_dict_options(for_load=True),
         )
+        # DCP initializes every Adam slot before loading; explicitly empty snapshots remain lazy.
+        parameters = dict(model.named_parameters())
+        for name in empty_states:
+            optimizer.state.pop(parameters[name], None)
 
     def get_ep_clip_kwargs(self, model) -> Dict[str, Any]:
         """Return EP-aware kwargs for normalize_and_clip_grad_norm."""
@@ -309,108 +377,149 @@ class NativeFSDPStrategy:
         return ep_clip_kwargs
 
     def adjust_optimizer_kwargs(self, optimizer_cls, kwargs: Dict[str, Any]) -> Dict[str, Any]:
-        """Adjust optimizer kwargs for EP compatibility (e.g. disable foreach for Adam)."""
+        """Disable default foreach updates for mixed FSDP DTensors and local EP tensors."""
         if not self.enable_ep or 'foreach' in kwargs:
             return kwargs
-        from torch.optim import Adam, AdamW
-        is_adam_family = (
-            optimizer_cls in ('AdamW', 'Adam')
-            or (isinstance(optimizer_cls, type) and issubclass(optimizer_cls, (AdamW, Adam))))
-        if is_adam_family:
+        from torch.optim import SGD, Adam, AdamW
+        if (optimizer_cls in ('AdamW', 'Adam', 'SGD')
+                or (isinstance(optimizer_cls, type) and issubclass(optimizer_cls, (AdamW, Adam, SGD)))):
             kwargs['foreach'] = False
         return kwargs
 
     def unwrap_model(self, model):
         return model
 
+    def offload_to_cpu(self, model, optimizer=None, *, offload_model: bool = True) -> None:
+        """Move this rank's FSDP shard and/or optimizer state to CPU.
+
+        Sharded parameters stay DTensors; ``module.to('cpu')`` is the FSDP2 placement move.
+        ``offload_model=False`` leaves the shard resident. :meth:`reload_to_gpu` restores only
+        what this call moved. Passing neither piece still releases the caching allocator.
+        """
+        import torch
+
+        from twinkle.model.offload import (move_grads, move_optimizer_state, offload_record, parameter_device,
+                                           record_offload, release_caching_allocator)
+
+        module = self.unwrap_model(model)
+        if not offload_model and optimizer is None:
+            release_caching_allocator()
+            return
+        moved_model, moved_optimizer = offload_record(self)
+        # Lazy FSDP wrapping may place an initially CPU model on CUDA between rounds.
+        # Refresh the target for each new round, but retain it for repeated offloads.
+        if not moved_model and not moved_optimizer:
+            self._offload_device = parameter_device(module)
+        if offload_model and not moved_model:
+            # Blocking copy: FSDP's ``_apply`` may read the CPU tensors before a queued
+            # non_blocking transfer has finished.
+            module.to('cpu', non_blocking=False)
+            move_grads(module, torch.device('cpu'))
+        if optimizer is not None and not moved_optimizer:
+            move_optimizer_state(optimizer, torch.device('cpu'))
+        record_offload(self, model=moved_model or offload_model, optimizer=moved_optimizer or optimizer is not None)
+        # The next process to use the device is the colocated sampler. Moving live
+        # tensors to CPU is not enough while our allocator keeps their freed blocks.
+        release_caching_allocator()
+
+    def reload_to_gpu(self, model, optimizer=None) -> None:
+        """Bring back the shard and optimizer state :meth:`offload_to_cpu` moved."""
+        import torch
+
+        from twinkle.model.offload import clear_offload_record, move_grads, move_optimizer_state, offload_record
+
+        moved_model, moved_optimizer = offload_record(self)
+        if not moved_model and not moved_optimizer:
+            return
+        device = getattr(self, '_offload_device', None)
+        if device is None:
+            clear_offload_record(self)
+            return
+        module = self.unwrap_model(model)
+        if moved_model:
+            module.to(device, non_blocking=False)
+            move_grads(module, device)
+        if moved_optimizer and optimizer is not None:
+            move_optimizer_state(optimizer, device)
+        Torch.synchronize()
+        clear_offload_record(self)
+
+    def _ep_gather_context(self):
+        """Return (ep_group, ep_world_size) for the EP submesh, or (None, 1) when EP is off."""
+        ep_fsdp_mesh = self.ep_fsdp_device_mesh
+        if ep_fsdp_mesh is None:
+            return None, 1
+        return ep_fsdp_mesh['ep'].get_group(), ep_fsdp_mesh['ep'].size()
+
+    @staticmethod
+    def _gather_ep_state_tensor(name, tensor, ep_group, ep_world_size):
+        """All-gather one EP-sharded expert tensor back to the full expert dim-0."""
+        tensor = tensor.contiguous().to(Platform.get_local_device())
+        gathered = [torch.empty_like(tensor) for _ in range(ep_world_size)]
+        dist.all_gather(gathered, tensor, group=ep_group)
+        return torch.cat(gathered, dim=_ep_expert_state_dict_gather_dim(name)).cpu()
+
     def get_full_state_dict(self, model) -> dict:
-        """Collect full state dict with EP-aware all-gather for expert parameters.
+        """Collect full state dict (with persistent buffers), EP-aware for expert parameters.
 
-        For non-EP models or non-expert parameters, this is equivalent to
-        calling to_local_tensor(param).cpu() for each parameter.
-
-        For EP-sharded expert parameters, this additionally all-gathers
-        the local expert shards across the EP group to reconstruct the
-        full expert tensor (all num_experts on dim-0).
+        Non-expert tensors reduce to to_local_tensor(tensor).cpu(); EP-sharded expert parameters
+        are additionally all-gathered across the EP group to the full expert dim-0.
         """
         unwrapped = self.unwrap_model(model)
         state_dict = {}
 
-        ep_fsdp_mesh = self.ep_fsdp_device_mesh
-        ep_group = None
-        ep_world_size = 1
-        if ep_fsdp_mesh is not None:
-            ep_group = ep_fsdp_mesh['ep'].get_group()
-            ep_world_size = ep_fsdp_mesh['ep'].size()
-
+        ep_group, ep_world_size = self._ep_gather_context()
         ep_expert_names = _detect_ep_expert_names(unwrapped) if ep_world_size > 1 else set()
 
-        for name, param in unwrapped.named_parameters():
-            local_full = torch_util.to_local_tensor(param)
-
-            if name in ep_expert_names and ep_world_size > 1 and ep_group is not None:
-                local_full = local_full.contiguous().to(Platform.get_local_device())
-                gathered = [torch.empty_like(local_full) for _ in range(ep_world_size)]
-                dist.all_gather(gathered, local_full, group=ep_group)
-                local_full = torch.cat(gathered, dim=_ep_expert_state_dict_gather_dim(name))
-                state_dict[name] = local_full.cpu()
-                del gathered, local_full
+        for name, tensor in collect_local_state(unwrapped, include_buffers=True).items():
+            local_full = torch_util.to_local_tensor(tensor)
+            if name in ep_expert_names and ep_group is not None:
+                state_dict[name] = self._gather_ep_state_tensor(name, local_full, ep_group, ep_world_size)
             else:
                 state_dict[name] = local_full.cpu()
-                del local_full
 
         return state_dict
 
     def load_full_state_dict(self, model, state_dict) -> None:
-        """Load a full (non-sharded) state dict into the (possibly sharded) model.
-
-        Used by full-parameter training to (re)load base weights. Uses
-        ``set_model_state_dict`` when the model is distributed (FSDP2), else a
-        plain in-place ``load_state_dict``.
-        """
+        """Load a full (non-sharded) state dict into the (possibly sharded) model, via
+        ``set_model_state_dict`` when distributed (FSDP2), else a plain in-place load."""
         if self.device_mesh is not None:
             from torch.distributed.checkpoint.state_dict import StateDictOptions, set_model_state_dict
 
-            from .weight_state import with_tied_weight_aliases
+            from twinkle.model.host_embedding import HostEmbedding
+            from twinkle.model.state_dict_utils import with_tied_weight_aliases
+
+            unwrapped = self.unwrap_model(model)
+            device_state = HostEmbedding.load_host_state(unwrapped, state_dict)
+            aligned = with_tied_weight_aliases(unwrapped, device_state)
+            self._probe_load_precision(model, state_dict, after=False)
             set_model_state_dict(
                 model,
-                with_tied_weight_aliases(self.unwrap_model(model), state_dict),
+                aligned,
                 options=StateDictOptions(full_state_dict=True, broadcast_from_rank0=True),
             )
+            self._probe_load_precision(model, state_dict, after=True)
             return
         unwrapped = self.unwrap_model(model)
         unwrapped.load_state_dict(state_dict, strict=False)
 
     def get_adapter_state_dict(self, model, adapter_name: str) -> dict:
-        """Collect LoRA parameters and fully trained PEFT modules, with EP-aware all-gather."""
+        """Collect LoRA parameters, trained modules_to_save copies and their buffers, EP-aware."""
         unwrapped = self.unwrap_model(model)
         state_dict = {}
 
-        ep_fsdp_mesh = self.ep_fsdp_device_mesh
-        ep_group = None
-        ep_world_size = 1
-        if ep_fsdp_mesh is not None:
-            ep_group = ep_fsdp_mesh['ep'].get_group()
-            ep_world_size = ep_fsdp_mesh['ep'].size()
-
+        ep_group, ep_world_size = self._ep_gather_context()
         ep_expert_names = _detect_ep_expert_names(unwrapped) if ep_world_size > 1 else set()
-        adapter_suffix = f'.{adapter_name}.'
 
-        for name, param in unwrapped.named_parameters():
-            if not _is_saveable_adapter_key(name) or adapter_suffix not in name:
+        for name, tensor in collect_local_state(unwrapped, include_buffers=True).items():
+            if not key_belongs_to_adapter(name, adapter_name):
                 continue
 
-            local_full = torch_util.to_local_tensor(param)
-            if name in ep_expert_names and ep_world_size > 1 and ep_group is not None:
-                local_full = local_full.contiguous().to(Platform.get_local_device())
-                gathered = [torch.empty_like(local_full) for _ in range(ep_world_size)]
-                dist.all_gather(gathered, local_full, group=ep_group)
-                local_full = torch.cat(gathered, dim=_ep_expert_state_dict_gather_dim(name))
-                state_dict[name] = local_full.cpu()
-                del gathered, local_full
+            local_full = torch_util.to_local_tensor(tensor)
+            if name in ep_expert_names and ep_group is not None:
+                state_dict[name] = self._gather_ep_state_tensor(name, local_full, ep_group, ep_world_size)
             else:
                 state_dict[name] = local_full.cpu()
-                del local_full
 
         return state_dict
 
@@ -431,11 +540,8 @@ def _detect_ep_expert_names(model: nn.Module) -> Set[str]:
 
 
 def _ep_expert_state_dict_gather_dim(name: str) -> int:
-    # PEFT ParamWrapper keeps expert LoRA tensors flattened instead of storing
-    # them as [num_experts, ...]: lora_A is [r * num_experts, in] and lora_B is
-    # [out, r * num_experts]. EP therefore owns a contiguous expert block on
-    # dim 0 for A and dim 1 for B. This is still expert sharding, not LoRA rank
-    # parallelism, so the forward pass does not need an EP all-reduce.
+    # PEFT ParamWrapper flattens expert LoRA tensors (A: [r*num_experts, in], B: [out, r*num_experts]),
+    # so EP owns a contiguous expert block on dim 0 for A / dim 1 for B; no EP all-reduce in forward.
     if '_twinkle_lora_' in name:
         return 0
     if 'lora_B' in name:
@@ -443,28 +549,60 @@ def _ep_expert_state_dict_gather_dim(name: str) -> int:
     return 0
 
 
-def _build_mp_policy(mixed_precision: str) -> 'MixedPrecisionPolicy':
+def _effective_mp_dtypes(mixed_precision: str, overrides: Optional[Dict[str, torch.dtype]] = None) -> tuple:
+    """Resolve the base string + overrides into the three effective field dtypes.
+
+    ``mixed_precision`` sets the base dtype shared by all three fields ('no'/'fp8' leave the
+    base as None, so FSDP follows each parameter's own dtype); ``overrides`` replaces only
+    the fields the user configured.
+    """
+    base_dtype = {'bf16': torch.bfloat16, 'fp16': torch.float16}.get(mixed_precision)
+    overrides = overrides or {}
+    return (overrides.get('param_dtype',
+                          base_dtype), overrides.get('reduce_dtype',
+                                                     base_dtype), overrides.get('output_dtype', base_dtype))
+
+
+def _check_mp_dtypes(mixed_precision: str, overrides: Optional[Dict[str, torch.dtype]]) -> None:
+    """Reject configs whose effective ``output_dtype`` forms a dtype boundary against ``param_dtype``.
+
+    ``output_dtype`` casts each unit's forward output while ``cast_forward_inputs`` re-casts the
+    next unit's inputs to ``param_dtype``; a differing output_dtype breaks gradient-checkpointing
+    recompute (mixed-dtype SDPA). An effective output_dtype of None performs no cast and is legal;
+    ``reduce_dtype`` only affects gradient reduction and is not constrained.
+    """
+    param_dtype, _, output_dtype = _effective_mp_dtypes(mixed_precision, overrides)
+    if output_dtype is not None and output_dtype != param_dtype:
+        raise ValueError(f"fsdp_config['mixed_precision'] must not give output_dtype ({output_dtype}) a different "
+                         f'effective dtype than param_dtype ({param_dtype}) [mixed_precision={mixed_precision!r}]: '
+                         f'the unit-boundary dtype cast breaks gradient-checkpointing recompute. Set output_dtype '
+                         f'equal to param_dtype or leave both unconfigured; reduce_dtype is unconstrained.')
+
+
+def _build_mp_policy(mixed_precision: str,
+                     overrides: Optional[Dict[str, torch.dtype]] = None) -> 'MixedPrecisionPolicy':
+    """Build the FSDP2 MixedPrecisionPolicy from the base string plus per-field overrides.
+
+    ``overrides`` is the resolved ``fsdp_config['mixed_precision']`` (see :func:`parse_mp_overrides`);
+    boundary combinations are rejected at construction (see :func:`_check_mp_dtypes`).
+    ``cast_forward_inputs`` keeps its legacy value (inert when ``param_dtype`` is unset).
+    """
     from torch.distributed.fsdp import MixedPrecisionPolicy
-    if mixed_precision == 'bf16':
-        dtype = torch.bfloat16
-    elif mixed_precision == 'fp16':
-        dtype = torch.float16
-    else:
+    param_dtype, reduce_dtype, output_dtype = _effective_mp_dtypes(mixed_precision, overrides)
+    if param_dtype is None and reduce_dtype is None and output_dtype is None:
         return MixedPrecisionPolicy()
     return MixedPrecisionPolicy(
-        param_dtype=dtype,
-        reduce_dtype=dtype,
-        output_dtype=dtype,
+        param_dtype=param_dtype,
+        reduce_dtype=reduce_dtype,
+        output_dtype=output_dtype,
         cast_forward_inputs=True,
     )
 
 
 def _build_ep_mp_policy(base_policy: 'MixedPrecisionPolicy') -> 'MixedPrecisionPolicy':
-    """Build a MixedPrecisionPolicy for EP experts with reduce_dtype=float32.
-
-    NCCL's PreMulSum (used by set_gradient_divide_factor) only supports
-    float16/float32/float64. When the base policy uses bfloat16 as reduce_dtype,
-    we must override it to float32 for the expert FSDP group.
+    """Build a MixedPrecisionPolicy for EP experts with reduce_dtype=float32: NCCL's PreMulSum
+    (set_gradient_divide_factor) only supports float16/float32/float64, so a bfloat16 reduce_dtype
+    must be overridden for the expert FSDP group.
     """
     from torch.distributed.fsdp import MixedPrecisionPolicy
     reduce_dtype = base_policy.reduce_dtype
@@ -495,7 +633,11 @@ def _get_decoder_layers(model: nn.Module) -> Optional[List[nn.Module]]:
             if module is not model and module.__class__.__name__ in no_split_modules
         ]
         if layers:
-            return layers
+            # _no_split_modules can name nested ancestors and descendants; fully_shard on overlapping
+            # meshes raises, so keep only the innermost units (ancestors are sharded by the final wrap).
+            layer_set = set(layers)
+            layers = [m for m in layers if not ((set(m.modules()) - {m}) & layer_set)]
+            return layers or None
 
     inner_model = getattr(model, 'model', None)
     if inner_model is not None:
@@ -612,6 +754,14 @@ def _get_local_rank_info() -> tuple[int, int, int, List[int]]:
     """Return local-rank topology for node-local state-dict fanout."""
     rank = dist.get_rank()
     world_size = dist.get_world_size()
+    if os.environ.get('TWINKLE_MODE') == 'ray':
+        # Ray isolates each actor's visible devices, so LOCAL_RANK=0 is a
+        # device index in every actor, not its ordinal among ranks on this node.
+        host = socket.gethostname()
+        hosts = [None] * world_size
+        dist.all_gather_object(hosts, host)
+        node_ranks = [index for index, value in enumerate(hosts) if value == host]
+        return rank, world_size, node_ranks[0], node_ranks
     local_rank = Platform.get_local_rank()
     if 'LOCAL_WORLD_SIZE' not in os.environ and 'LOCAL_SIZE' not in os.environ:
         raise RuntimeError('Native FSDP node-local state loading requires LOCAL_WORLD_SIZE or LOCAL_SIZE.')
@@ -728,14 +878,6 @@ def _rebind_optimizer(optimizer: torch.optim.Optimizer, model: nn.Module) -> tor
     return optimizer
 
 
-def _is_lora_state_key(name: str) -> bool:
-    return any(marker in name for marker in LORA_STATE_KEY_MARKERS)
-
-
-def _is_saveable_adapter_key(name: str) -> bool:
-    return _is_lora_state_key(name) or MODULES_TO_SAVE_SEGMENT in name
-
-
 def _strip_peft_base_prefix(name: str) -> str:
     while name.startswith(PEFT_BASE_PREFIX):
         name = name[len(PEFT_BASE_PREFIX):]
@@ -762,7 +904,7 @@ def _source_key_candidates(param_name: str) -> List[str]:
 
 
 def _resolve_full_state_source_key(param_name: str, source_state: Mapping[str, Any]) -> str:
-    if _is_lora_state_key(param_name):
+    if is_lora_state_key(param_name):
         raise KeyError(f"LoRA parameter '{param_name}' must be loaded from adapter source state.")
 
     # Parametrization renames MoE layer parameters. full_sd stores the original
@@ -780,7 +922,7 @@ def _resolve_full_state_source_key(param_name: str, source_state: Mapping[str, A
 def _collect_adapter_source_state(state_dict: Mapping[str, Any]) -> Dict[str, Any]:
     adapter_state = {}
     for name, tensor in state_dict.items():
-        if not _is_lora_state_key(name) or not hasattr(tensor, 'detach'):
+        if not is_lora_state_key(name) or not hasattr(tensor, 'detach'):
             continue
         if getattr(tensor, 'is_meta', False):
             continue
@@ -910,7 +1052,7 @@ def _broadcast_sharded_state_dict(
         source_metadata = {}
         source_keys = {}
         for param_name in meta_sharded_sd:
-            if _is_lora_state_key(param_name):
+            if is_lora_state_key(param_name):
                 continue
             source_key = _resolve_full_state_source_key(param_name, full_sd)
             source_tensor = full_sd[source_key]
@@ -951,9 +1093,8 @@ def _broadcast_sharded_state_dict(
                     mesh_dim,
                     src_data_rank=None,
                 )
-                # _shard_tensor may return a view into the replicated full
-                # tensor. Clone it so the final DTensor shard does not keep
-                # the full parameter storage alive after loading.
+                # _shard_tensor may return a view into the replicated full tensor; clone it so the
+                # DTensor shard does not keep the full parameter storage alive after loading.
                 local_tensor = local_tensor.contiguous().clone()
             elif isinstance(placement, Replicate):
                 continue
@@ -1042,7 +1183,7 @@ def _broadcast_sharded_state_dict(
 
     for param_name, sharded_param in meta_sharded_sd.items():
         shape = sharded_param.size()
-        is_adapter_param = _is_lora_state_key(param_name)
+        is_adapter_param = is_lora_state_key(param_name)
         is_ep_expert_param = param_name in expert_shard_specs and not is_adapter_param
         if is_adapter_param:
             adapter_tensor, source_shape, source_dtype = _get_adapter_source(param_name)

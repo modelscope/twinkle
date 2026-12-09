@@ -1,10 +1,14 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 from __future__ import annotations
 
+import dataclasses
 import math
 import re
 from typing import TYPE_CHECKING, Any, Sequence
 
+from twinkle.data_format import attach_user_data
+from twinkle_agentic.protocol.api_sampler import APISampler
+from twinkle_agentic.protocol.base import API
 from twinkle_agentic.rollout import MultiTurnRollout
 from twinkle_agentic.utils.llm_backup import llm_backup
 from twinkle_agentic.utils.message_utils import assistant_text
@@ -23,17 +27,11 @@ HARD CEILING: {budget} chars. If core facts fit in far fewer chars, output fewer
 
 
 class Summarizer:
-    """Base summarizer with progressive distillation via llm_backup.
-
-    Subclasses customize compression behavior by providing their own
-    ``system_prompt``, ``user_prompt_template``, and ``lora_path``.
-    The shared ``_sample`` method (decorated with ``@llm_backup``) handles
-    the student-teacher routing transparently.
+    """Base summarizer with progressive distillation via llm_backup; subclasses set ``system_prompt``,
+    ``user_prompt_template`` and ``lora_path``.
 
     Teacher is a global OpenAI-compatible API configured via env vars:
-        - LLM_BACKUP_MODEL: teacher model name
-        - LLM_BACKUP_API_KEY: API key
-        - LLM_BACKUP_BASE_URL: API endpoint
+    LLM_BACKUP_MODEL, LLM_BACKUP_API_KEY, LLM_BACKUP_BASE_URL.
 
     Args:
         backend: a sampler or an API client, driven through
@@ -47,10 +45,8 @@ class Summarizer:
         min_budget_chars: Floor for the character budget in the prompt.
         template: local :class:`Template`, required by the sampler path and also
             what special-token stripping reads its tokenizer from.
-        lora_path: LoRA adapter path specific to this summarizer type.
-            Each subclass can use a different LoRA for its task. Without one the
-            base weights are asked for explicitly -- a sampler mid-training
-            otherwise lends this out the policy LoRA synced into it.
+        lora_path: LoRA adapter path for this summarizer type; without one the
+            base weights are asked for explicitly.
         rollout_kwargs: passed to ``MultiTurnRollout``. API request options
             belong in ``api_kwargs``.
     """
@@ -91,22 +87,24 @@ class Summarizer:
         self._special_tokens_cache: tuple[str, ...] | None = None
         # Built on the first call rather than here, so a summarizer that never
         # compresses anything (every text already under budget) costs nothing.
+        if isinstance(backend, API):
+            if template is None:
+                raise ValueError('an API backend needs template= to account its replies.')
+            backend = APISampler(backend, template)
         self._backend = backend
         self._rollout_kwargs = dict(rollout_kwargs, max_turns=1)
         if template is not None:
             self._rollout_kwargs['template'] = template
         # Which weights, and only for a local sampler: an API endpoint serves
         # whatever it serves and has no notion of an adapter.
-        if hasattr(backend, 'sample'):
+        if not isinstance(backend, APISampler):
             if self.lora_path:
                 self._rollout_kwargs['adapter_path'] = self.lora_path
             else:
                 self._rollout_kwargs['use_base_model'] = True
         self._rollout: Any | None = None
 
-    # ------------------------------------------------------------------
-    # public entry point (pre/post processing, NOT decorated)
-    # ------------------------------------------------------------------
+    # Public entry point (pre/post processing, NOT decorated).
     def __call__(self, text: str, system: str = None, query: str = None, sampling_params: Any = None) -> str:
         system = system or self.system_prompt
         budget = max(self.min_budget_chars, math.ceil(len(text) / self.compression_ratio))
@@ -120,24 +118,22 @@ class Summarizer:
         result = self._postprocess(raw, text, self._get_special_tokens())
         return result if result is not None else text
 
-    # ------------------------------------------------------------------
-    # student sampling (decorated with llm_backup)
-    # ------------------------------------------------------------------
+    # Student sampling (decorated with llm_backup).
     @llm_backup(key_params=['query'])
     def _sample(self, trajectory, sampling_params, query: str = None) -> str:
-        """Student model: trajectory + sampling_params -> raw text.
-
-        The signature is what ``llm_backup`` reads by name to hand the teacher the
-        same input, so it stays even though the body no longer touches a sampler.
+        """Student model: trajectory + sampling_params -> raw text; ``llm_backup`` reads this signature by name, so keep
+        it.
         """
         if self._rollout is None:
             self._rollout = MultiTurnRollout(self._backend, **self._rollout_kwargs)
-        replies = self._rollout([trajectory], sampling_params=sampling_params)
+        # Per-call params ride the trajectory: the rollout reads ``user_data.sampling_params``
+        # as the one episode's override.
+        if sampling_params is not None:
+            trajectory = attach_user_data(trajectory, sampling_params=dataclasses.asdict(sampling_params))
+        replies = self._rollout([trajectory])
         return assistant_text(replies[0]) if replies else ''
 
-    # ------------------------------------------------------------------
-    # internals
-    # ------------------------------------------------------------------
+    # Internals.
     def _get_special_tokens(self) -> tuple[str, ...]:
         if self._special_tokens_cache is not None:
             return self._special_tokens_cache
@@ -156,9 +152,7 @@ class Summarizer:
         self._special_tokens_cache = tuple(dict.fromkeys(tokens))
         return self._special_tokens_cache
 
-    # ------------------------------------------------------------------
-    # static helpers
-    # ------------------------------------------------------------------
+    # Static helpers.
     _CODE_FENCE_RE = re.compile(r'^```[a-zA-Z]*\s*\n(.*?)\n```\s*$', re.DOTALL)
 
     @staticmethod

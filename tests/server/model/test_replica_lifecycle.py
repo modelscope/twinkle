@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 from __future__ import annotations
 
 from types import SimpleNamespace
@@ -5,7 +7,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from twinkle.server.model.app import MODEL_SELECTOR, ModelManagement
+from twinkle_server.model.app import MODEL_SELECTOR, ModelManagement
 
 
 class _CapacityState:
@@ -62,20 +64,25 @@ async def test_replica_lifecycle_updates_shared_capacity() -> None:
 
 
 @pytest.mark.asyncio
-async def test_async_constructor_registers_replica_before_ready() -> None:
+async def test_deferred_startup_registers_replica_before_ready() -> None:
+    # Sync constructor; startup runs once on the first awaited method (check_health),
+    # registering capacity before Serve readiness; a second probe must not re-register.
     state = SimpleNamespace(register_replica=AsyncMock(), touch_replica_last_seen=AsyncMock())
     manager = ModelManagement.__new__(ModelManagement)
     manager._task_queue_config = SimpleNamespace(effective_execution_timeout=1800.0)
 
-    with patch('twinkle.server.model.app.DeviceGroup', return_value=SimpleNamespace(name='group')), \
-         patch('twinkle.server.model.app.init_twinkle_runtime', return_value=None), \
+    # _complete_startup reads device_group.device_type, so the DeviceGroup stand-in
+    # must declare device_type like the real dataclass.
+    with patch('twinkle_server.model.app.DeviceGroup',
+               return_value=SimpleNamespace(name='group', device_type='cuda')), \
+         patch('twinkle_server.model.app.init_twinkle_runtime', return_value=None), \
          patch.object(MODEL_SELECTOR, 'construct', return_value=MagicMock()), \
-         patch('twinkle.server.model.app.get_server_state', return_value=state), \
-         patch('twinkle.server.data_plane.DataPlaneProxy', return_value=MagicMock()), \
+         patch('twinkle_server.model.app.get_server_state', return_value=state), \
+         patch('twinkle_server.data_plane.DataPlaneProxy', return_value=MagicMock()), \
          patch.object(ModelManagement, '_init_task_queue'), \
          patch.object(ModelManagement, 'initialize_training_runtime', new_callable=AsyncMock), \
          patch.object(ModelManagement, 'wait_for_training_workers', new_callable=AsyncMock):
-        await ModelManagement.__init__(
+        ModelManagement.__init__(
             manager,
             model_id='model',
             nproc_per_node=1,
@@ -88,6 +95,10 @@ async def test_async_constructor_registers_replica_before_ready() -> None:
             placement_group=None,
             allocation_devices=[],
         )
+        assert manager._startup_async_done is False
+        state.register_replica.assert_not_awaited()
+        await manager.check_health()
+        await manager.check_health()
 
     state.register_replica.assert_awaited_once_with('replica-1', 3)
     state.touch_replica_last_seen.assert_awaited_once_with('replica-1')

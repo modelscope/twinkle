@@ -1,15 +1,11 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""``run_submit`` must stay a free function.
-
-Reverting it to a decorator would rewrite its signature and deepen the route graph, which
-once hit the CPython C-stack recursion limit in ``serve.ingress``'s cloudpickle phase.
-Adding a ``self: QueuedDeployment`` annotation is a zero-runtime-cost change, so
-the function form must be unchanged.
+"""run_submit must stay a free function: a decorator form deepens the route graph and can
+hit the CPython C-stack recursion limit in serve.ingress's cloudpickle phase.
 """
 import inspect
 
-from twinkle.server.lifecycle.protocols import DataParallelDeployment, QueuedDeployment
-from twinkle.server.lifecycle.submit import input_metrics, run_submit
+from twinkle_server.lifecycle.protocols import DataParallelDeployment, QueuedDeployment
+from twinkle_server.lifecycle.submit import input_metrics, run_submit
 
 
 def test_run_submit_is_a_free_function():

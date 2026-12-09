@@ -1,11 +1,10 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Tests for direct/streaming ErrorPayload construction and Tinker parsing."""
 from __future__ import annotations
 
 import pytest
 from pydantic import ValidationError
 
-from twinkle.server.task_errors import build_error_payload, task_error_payload
+from twinkle_server.task_errors import build_error_payload, task_error_payload
 from twinkle.protocol.types.errors import ErrorCategory, ErrorPayload
 
 
@@ -80,12 +79,8 @@ def test_error_category_matches_tinker_wire_values():
 
 
 def test_tinker_sdk_parses_six_field_like_two_field():
-    """Tinker's RequestFailedResponse ignores extra fields, so a six-field
-    payload parses equal to a two-field one on the declared fields.
-
-    tinker's RequestErrorCategory values are lowercase ('server'), so the payloads
-    here use that value; the point under test is that the four extra fields are
-    ignored, not the category spelling."""
+    """Tinker's RequestFailedResponse ignores extra fields, so a six-field payload
+    parses equal to a two-field one; its category values are lowercase ('server')."""
     from tinker.types import RequestFailedResponse
 
     two = {'error': 'boom', 'category': 'server'}

@@ -12,7 +12,7 @@
 #      → server detects ref_logps and switches to DPOLoss + DPOMetric.
 #   4. optim_step → update LoRA, DPO metrics returned automatically.
 #
-# The server must be running first (see server.py and server_config.yaml).
+# Start the server with `twinkle-server launch -c cookbook/client/server/transformer/server_config.yaml`.
 
 import os
 import numpy as np
@@ -24,11 +24,11 @@ import swanlab
 
 from tinker import types
 from twinkle import get_logger
-from twinkle import init_tinker_client
+from twinkle_client import init_tinker_client
 from twinkle.dataset import Dataset, DatasetMeta, LazyDataset
 from twinkle.dataloader import DataLoader
 from twinkle.preprocessor import EmojiDPOProcessor
-from twinkle.server.model.tinker_datum import input_feature_to_datum
+from twinkle_client.utils.tinker_datum import input_feature_to_datum
 
 logger = get_logger()
 

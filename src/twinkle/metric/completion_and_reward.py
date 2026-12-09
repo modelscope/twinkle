@@ -46,13 +46,21 @@ class CompletionRewardMetric(Metric):
             self.weight_sync_time.append(weight_sync_time)
 
     @staticmethod
+    def _scored(statistic_list: List[float]) -> List[float]:
+        # Reward channels may carry a no-signal NaN sentinel; such rows are excluded and reported,
+        # never averaged in as 0 (statistics.stdev would crash on NaN).
+        return [value for value in statistic_list if value == value]
+
+    @staticmethod
     def _mean(statistic_list: List[float]) -> float:
-        return sum(statistic_list) / len(statistic_list) if len(statistic_list) > 0 else -1.0
+        scored = CompletionRewardMetric._scored(statistic_list)
+        return sum(scored) / len(scored) if len(scored) > 0 else -1.0
 
     @staticmethod
     def _std(statistic_list: List[float]) -> float:
-        if len(statistic_list) > 1:
-            return statistics.stdev(statistic_list)
+        scored = CompletionRewardMetric._scored(statistic_list)
+        if len(scored) > 1:
+            return statistics.stdev(scored)
         return 0.0
 
     def calculate(self) -> Dict[str, Any]:
@@ -64,6 +72,11 @@ class CompletionRewardMetric(Metric):
         for key, values in self.rewards.items():
             metric_dict[f'train/{key}_reward'] = self._mean(values)
             metric_dict[f'train/{key}_reward_std'] = self._std(values)
+            unscored = len(values) - len(self._scored(values))
+            if unscored:
+                # No-signal rows are reported, not silently dropped (same contract as the scorer's
+                # metric_payload 'unscored_rows').
+                metric_dict[f'train/{key}_reward_unscored'] = unscored
 
         if self.completion_lengths:
             metric_dict['train/completion_length'] = self._mean(self.completion_lengths)

@@ -1,24 +1,15 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Static check: no direct Blocking_Backend_Call in ``src/twinkle/server/**``.
-
-Asserts that backend methods are invoked only through ``call_backend``. The check
-covers direct calls, aliases created with ``getattr``, and methods passed to generic
-thread executors. The scan range is the server directory rather than a file list.
-
-Allowed bypasses are read from the shared ``backend_call_exemptions`` module, which
-this spec and ``server-request-lifecycle`` are meant to consume unchanged. This spec
-can only verify that *its* check reads that file; the two-spec binding holds once
-the lifecycle check is wired to the same file.
-"""
+"""Backend methods must be invoked only through call_backend (direct calls, getattr aliases,
+executor escapes and backend-derived .remote() included); bypasses come from backend_call_exemptions."""
 from __future__ import annotations
 
 import ast
 import pathlib
 
-import twinkle
+import twinkle_server
 from tests.server.static.backend_call_exemptions import BACKEND_CALL_EXEMPTIONS
 
-_SERVER_ROOT = pathlib.Path(twinkle.__file__).resolve().parent / 'server'
+_SERVER_ROOT = pathlib.Path(twinkle_server.__file__).resolve().parent
 
 
 def _backend_method(node: ast.AST) -> str | None:
@@ -42,14 +33,8 @@ def _getattr_backend_method(node: ast.AST) -> str | None:
 
 
 def _is_backend_derived(node: ast.AST, backend_names: set[str]) -> bool:
-    """True if *node* is (transitively) the backend or a value bound from it.
-
-    Matches ``self.model`` / ``self.sampler`` and any attribute/subscript chain
-    rooted at them, plus locals recorded in ``backend_names`` (e.g. from
-    ``actors = self.sampler._actors`` then ``actor = actors[0]``). This catches the
-    "bind the private actor list to a local, then call ``.remote()``" bypass that
-    plain attribute-name matching cannot see.
-    """
+    """True if node is (transitively) the backend or a value bound from it: attribute/
+    subscript chains rooted at self.model/self.sampler plus locals recorded in backend_names."""
     while isinstance(node, (ast.Attribute, ast.Subscript)):
         if isinstance(node, ast.Attribute):
             if isinstance(node.value, ast.Name) and node.value.id == 'self' and node.attr in ('model', 'sampler'):

@@ -1,16 +1,16 @@
 # Twinkle Client
 
-Twinkle Client is the native client, designed with the philosophy: **Change `from twinkle import` to `from twinkle_client import`, and you can migrate local training code to remote calls without modifying the original training logic**.
+Define the data, the training objective, and the evaluation on the client; the Twinkle Server runs the model, updates the weights, and saves checkpoints. Connecting to a service needs an address, a token, and a model name published by the server. The client can run in a CPU environment.
 
 ## Initialization
 
 ```python
-from twinkle import init_twinkle_client
+from twinkle_client import init_twinkle_client
 
-# Initialize client, connect to Twinkle Server
+# Initialize the client and connect to the Twinkle Server
 client = init_twinkle_client(
     base_url='http://127.0.0.1:8000',   # Server address
-    api_key='your-api-key'               # Authentication token (can be set via environment variable TWINKLE_SERVER_TOKEN)
+    api_key='your-api-key'               # Authentication token (can be set through the TWINKLE_SERVER_TOKEN environment variable)
 )
 ```
 
@@ -20,25 +20,25 @@ After initialization, the `client` object (`TwinkleClient`) provides the followi
 # Health check
 client.health_check()
 
-# List current user's training runs
+# List the training runs of the current user
 runs = client.list_training_runs(limit=20)
 
-# Get specific training run details
+# Get the details of a specific training run
 run = client.get_training_run(run_id='xxx')
 
 # List checkpoints
 checkpoints = client.list_checkpoints(run_id='xxx')
 
-# Get checkpoint path (for resuming training)
+# Get a checkpoint path (for resuming training)
 path = client.get_checkpoint_path(run_id='xxx', checkpoint_id='yyy')
 
-# Get latest checkpoint path
+# Get the latest checkpoint path
 latest_path = client.get_latest_checkpoint_path(run_id='xxx')
 ```
 
-## Migrating from Local Code to Remote
+## Migrate from local code to remote
 
-Keep the data-processing and training-loop code, then create the remote model through `client.model(...)` after initializing the remote client:
+Keep data processing and the training loop when you migrate. After initializing the remote client, create a remote model explicitly bound to that client with `client.model(...)`:
 
 ```python
 # Local training code (original)
@@ -47,18 +47,20 @@ from twinkle.dataset import Dataset
 from twinkle.model import MultiLoraTransformersModel
 
 # Remote training code (after migration)
-# DataLoader and Dataset can be imported from either local twinkle or remote twinkle_client
-from twinkle.dataloader import DataLoader        # or: from twinkle_client.dataloader import DataLoader
-from twinkle.dataset import Dataset              # or: from twinkle_client.dataset import Dataset
-from twinkle import init_twinkle_client
+# DataLoader and Dataset can come from the local twinkle or the remote twinkle_client
+from twinkle.dataloader import DataLoader        # or from twinkle_client.dataloader import DataLoader
+from twinkle.dataset import Dataset              # or from twinkle_client.dataset import Dataset
+from twinkle_client import init_twinkle_client
 
 client = init_twinkle_client(base_url=base_url, api_key=api_key)
 model = client.model(f'ms://{base_model}')
 ```
 
-Training loops and data processing do not need any modifications. Prefer `client.model(...)` over constructing `MultiLoraTransformersModel(...)` directly so the model wrapper explicitly reuses the current client's transport, session, and authentication context.
+`client.model(...)` binds the session and authentication of the current client. Data processing and the training loop can keep using the operations that the model service supports; check the loss, optimizer, scheduler, and resume capabilities before you migrate.
 
-## Complete Training Example (Transformers Backend)
+## SFT training example
+
+This example needs a model service with Qwen3.5-4B, LoRA, `CrossEntropyLoss`, and `Adam` enabled.
 
 ```python
 import dotenv
@@ -67,9 +69,9 @@ dotenv.load_dotenv('.env')
 from peft import LoraConfig
 from twinkle import get_logger
 from twinkle.dataset import DatasetMeta
-from twinkle import init_twinkle_client
+from twinkle_client import init_twinkle_client
 
-# DataLoader and Dataset can be imported from either local twinkle or remote twinkle_client
+# DataLoader and Dataset can come from the local twinkle or the remote twinkle_client
 from twinkle.dataloader import DataLoader
 from twinkle.dataset import Dataset
 
@@ -79,10 +81,10 @@ base_model = 'Qwen/Qwen3.5-4B'
 base_url = 'http://localhost:8000'
 api_key = 'EMPTY_API_KEY'
 
-# Step 1: Initialize client
+# Step 1: Initialize the client
 client = init_twinkle_client(base_url=base_url, api_key=api_key)
 
-# List available models on the server
+# List the models supported by the server
 print('Available models:')
 for item in client.get_server_capabilities().supported_models:
     print('- ' + item.model_name)
@@ -95,49 +97,46 @@ for run in runs:
     checkpoints = client.list_checkpoints(run.training_run_id)
     for checkpoint in checkpoints:
         logger.info(checkpoint.model_dump_json(indent=2))
-        # Uncomment to resume from checkpoint:
+        # Uncomment to resume from the checkpoint:
         # resume_path = checkpoint.twinkle_path
 
-# Step 3: Prepare dataset
-# data_slice limits the number of samples loaded
+# Step 3: Prepare the dataset
+# data_slice can limit the amount of data loaded
 dataset = Dataset(dataset_meta=DatasetMeta('ms://swift/self-cognition', data_slice=range(500)))
 
-# Set chat template to match model's input format
+# Set the chat template so the data matches the model's input format
 dataset.set_template('Qwen3_5Template', model_id=f'ms://{base_model}', max_length=512)
 
-# Data preprocessing: Replace placeholders with custom names
+# Preprocess the data: replace the placeholders with custom names
 dataset.map('SelfCognitionProcessor',
-            init_args={'model_name': 'twinkle model', 'model_author': 'ModelScope Team'})
+            init_args={'model_name': 'twinkle模型', 'model_author': 'ModelScope社区'})
 
-# Encode dataset into tokens usable by the model
+# Encode the dataset into tokens the model can use
 dataset.encode(batched=True)
-# For large datasets, use num_proc to enable multi-process parallelism:
+# For large datasets, num_proc speeds things up with multiple processes:
 # dataset.encode(batched=True, num_proc=8)
-# When using twinkle_client.dataset, encode calls the remote server over HTTP
-# with a default 600s timeout; raise it via the timeout argument if needed:
+# With twinkle_client.dataset, encode calls the remote service over HTTP
+# with a default timeout of 600 seconds; raise it with the timeout parameter as needed:
 # dataset.encode(batched=True, num_proc=8, timeout=3600)
 
-# Create DataLoader
+# Create the DataLoader
 dataloader = DataLoader(dataset=dataset, batch_size=4)
 
-# Step 4: Create the remote model bound to the current client
+# Step 4: Create a remote model through the current client and bind it
 model = client.model(f'ms://{base_model}')
 
 # Configure LoRA: apply low-rank adapters to all linear layers
 lora_config = LoraConfig(target_modules='all-linear')
-# gradient_accumulation_steps=2: accumulate gradients over 2 micro-batches before each optimizer step
+# gradient_accumulation_steps=2 accumulates the gradients of 2 micro-batches before one optimizer update
 model.add_adapter_to_model('default', lora_config, gradient_accumulation_steps=2)
 
-# Set template, processor, loss function
+# Set the template, processor, and loss function
 model.set_template('Qwen3_5Template')
 model.set_processor('InputProcessor', padding_side='right')
 model.set_loss('CrossEntropyLoss')
 
-# Set optimizer (only Adam is supported if the server uses Megatron backend)
+# Set the optimizer for this example
 model.set_optimizer('Adam', lr=1e-4)
-
-# Set LR scheduler (not supported if the server uses Megatron backend)
-# model.set_lr_scheduler('LinearLR')
 
 # Step 5: Resume training (optional)
 start_step = 0
@@ -153,18 +152,18 @@ logger.info(model.get_train_configs().model_dump())
 for epoch in range(3):
     logger.info(f'Starting epoch {epoch}')
     for cur_step, batch in enumerate(dataloader, start=start_step + 1):
-        # Forward propagation + backward propagation
+        # Forward + backward
         model.forward_backward(inputs=batch)
 
-        # Gradient clipping + optimizer update (equivalent to calling clip_grad_norm / step / zero_grad / lr_step in sequence)
+        # Gradient clipping + optimizer update (equivalent to calling clip_grad_norm / step / zero_grad / lr_step in turn)
         model.clip_grad_and_step()
 
-        # Print metric every 2 steps (aligned with gradient_accumulation_steps)
+        # Print the metric every 2 steps (aligned with gradient_accumulation_steps)
         if cur_step % 2 == 0:
             metric = model.calculate_metric(is_training=True)
             logger.info(f'Current is step {cur_step} of {len(dataloader)}, metric: {metric.result}')
 
-    # Step 7: Save checkpoint
+    # Step 7: Save a checkpoint
     twinkle_path = model.save(
         name=f'twinkle-epoch-{epoch}',
         save_optimizer=True,
@@ -173,129 +172,148 @@ for epoch in range(3):
     logger.info(f'Saved checkpoint: {twinkle_path}')
 
 # Step 8: Upload to ModelScope Hub (optional)
-# The server always uploads in the background; this call waits through the future layer
-# until upload completion or failure. Do not pass async_upload or poll_interval: they
-# remain only for old-call compatibility, are deprecated, and have no effect.
+# The SDK shows the transfer progress while it waits, and returns the repository ID and the committed revision when done.
 # YOUR_USER_NAME = "your_username"
 # hub_model_id = f'{YOUR_USER_NAME}/twinkle-self-cognition'
-# model.upload_to_hub(
+# upload = model.upload_to_hub(
 #     checkpoint_dir=twinkle_path,
 #     hub_model_id=hub_model_id,
 # )
+# logger.info(f'Uploaded {upload.repo_id} at {upload.revision}')
 ```
 
-For checkpoint resumption, the recommended client-side flow is:
+You can pass an `on_progress` callback to show the transferred bytes, the total size, the committed bytes, and the commit status in your own UI. ModelScope updates the progress after a file finishes transferring or a batch is committed. When the Hub deduplicates, the transferred bytes may be smaller than the committed bytes. The server gets the upload dependencies through the `server` install option.
 
-1. Query the server for an existing checkpoint path with `client.list_checkpoints(...)` or `client.get_latest_checkpoint_path(...)`.
-2. Call `model.resume_from_checkpoint(resume_path)` to restore weights, optimizer, scheduler, RNG, and progress metadata.
-3. Call `dataloader.resume_from_checkpoint(progress['consumed_train_samples'])` to skip already-consumed samples.
+If you need to keep querying after a disconnect, save a unique identifier, such as a UUID, before you call `model.upload_to_hub(..., client_upload_id=upload_id)`. When you reconnect, use the same Twinkle credentials, identifier, checkpoint, and target repository. If the server still holds the task, the SDK keeps waiting or returns the original result. If the task has failed, start the upload with a new identifier.
 
-This matches the end-to-end example in `cookbook/client/twinkle/self_cognition.py`.
+For the Twinkle Client, the recommended resume workflow is:
 
-## Differences with Megatron Backend
+1. Get an existing checkpoint path through `client.list_checkpoints(...)` or `client.get_latest_checkpoint_path(...)`.
+2. Call `model.resume_from_checkpoint(resume_path)` to restore the weights, optimizer, scheduler, random number state, and training progress metadata.
+3. Call `dataloader.resume_from_checkpoint(...)` with `consumed_train_samples` from the returned result to skip the data that has already been trained on.
 
-When using the Megatron backend, the main differences in client code:
+For a complete example, refer directly to `cookbook/client/twinkle/self_cognition.py`.
 
-```python
-# Megatron backend does not need explicit loss setting (computed internally by Megatron)
-# model.set_loss('CrossEntropyLoss')  # Not needed
+## Model service and training capabilities
 
-# Optimizer and LR scheduler use Megatron built-in defaults
-model.set_optimizer('default', lr=1e-4)
-model.set_lr_scheduler('default', lr_decay_steps=1000, max_lr=1e-4)
+`client.model(...)` uses a unified HTTP interface. The model name decides which service the request goes to, and the server configuration decides how that service runs. Use `client.get_server_capabilities().supported_models` to see the model catalog. The protocol features and limits currently returned are service-level information; which losses, optimizers, and state recovery a model supports still need to be checked in that service's documentation.
+
+Prefer `forward_backward` for the forward and backward pass, and `forward_only` for standalone scoring. Some services run the training forward and backward pass fused, so the training forward or backward cannot be called separately. Optimizers and schedulers also have different available options. Before you run a tutorial, confirm that the model service provides the required capabilities; then write the training loop according to the objective and the data.
+
+## Learning path for client-side training
+
+Each chapter first answers one training question, then looks at which piece of data in the code decides the update direction. Fix a small set of held-out questions, record the results before and after training, then switch to your own task. For this style, see the OPSD chapter of Agentic-RL-Lab, which puts the method, the runnable steps, the per-checkpoint evaluation, and the limits of the results together. [Agentic-RL-Lab OPSD](https://github.com/datawhalechina/agentic-rl-lab/blob/main/experiments/opsd/readme.md)
+
+| Order | Exercise and model | Training question | What to look at first |
+|---|---|---|---|
+| 1. SFT | Self-cognition fine-tuning (`cookbook/client/twinkle/self_cognition.py`), Qwen3.5-4B | Given the standard answer, which tokens does the model learn? | Check the labels on the assistant reply and compare the outputs on the same set of questions. |
+| 2. DPO (optional) | Preference fine-tuning (`cookbook/client/twinkle/dpo.py`), Qwen3.5-4B | One question has two answers; how do you make the model prefer the better one? | Check the paired responses, then test held-out preference pairs. |
+| 3. GRPO | Short-answer math (`cookbook/client/twinkle/short_math_grpo.py`), Qwen3.5-4B | With only a reward on the answer, how do you decide which sampled results deserve reinforcement? | Look at the scores and advantage of a group of replies to the same question, then check accuracy and length. |
+| 4. Online distillation | [Short multiplication exercise below](#client-online-distillation), Qwen3.5-0.8B student; the external teacher method uses Qwen3.5-2B | Who is the teacher and what does it see? How do its scores update the student? | Check the tokens the teacher and the student score, then compare the held-out questions. |
+| 5. Agentic RL | [Blackjack below](#client-async-grpo), Qwen3.5-4B | Once a training sample becomes a tool-interaction trajectory, where do the reward and the labels land? | First read one trajectory with tool calls, observations, and the final reward, then check the completion rate and the environment reward. |
+
+When you connect these chapters with your own task, let SFT teach the output format or tool calling first, then start reward training from those weights. Keep the same set of held-out questions; when the task changes, verify the answers or the tool results first, then adjust the reward and the model. Each example can run independently.
+
+(client-online-distillation)=
+## Introduction to online distillation
+
+`cookbook/client/twinkle/online_distillation.py` demonstrates three methods with short multiplication. Take `17 × 23`: the student first generates its own answer. GKD compares the two distributions over the candidate tokens selected by the external teacher; OPD-RL compares only the logprob of the tokens actually selected; OPSD has the current student read the reference solution, then scores the original answer. The three methods share sampling, updating, publishing, and evaluation. Read `train()` first for the main line, then `distillation_signal()` to see how the signal is built.
+
+Get the address, the token, and a compatible model service from the service administrator. The example uses `distill-student` (Qwen3.5-0.8B). OPD-RL and GKD also need `distill-teacher` (a frozen Qwen3.5-2B). The reference server configuration is at `cookbook/client/server/transformer/distillation.yaml`.
+
+Install the client in the repository root at the same version as this guide, then fill in the address, token, and model name provided by the administrator:
+
+```bash
+python -m pip install -e . -e ./twinkle_cs/client
+export TWINKLE_SERVER_URL=https://your-twinkle-server
+export TWINKLE_SERVER_TOKEN=your-token
+python cookbook/client/twinkle/online_distillation.py --method opsd --model distill-student --steps 4
 ```
 
-The rest of the data processing, training loop, checkpoint saving, and other code remains exactly the same.
+OPSD takes the raw reply tokens from the sampling result and hands them to the server for scoring together with the prompt that carries the solution. The reference YAML pins the same template for training and sampling. The client can evaluate directly on the text decoded by the server; it needs only the CPU and the client dependencies.
 
-## Trainable Multi-turn Rollout (ClientMultiTurnRollout)
+To run OPD-RL or GKD, you still need the two connection settings above, plus the local student and teacher template files and a matching Swift version:
 
-The examples above are all single-turn training. If you want to do **multi-turn agentic RL with tool use** (e.g. GRPO) and need training-ready token-level alignment info, use `twinkle_client.rollout.ClientMultiTurnRollout`. It drives the "sample → call tool → stitch context → sample again" multi-turn loop on the client side, samples over HTTP each round (`/twinkle/sample`), and produces a trainable result with `logprobs` per trajectory that can be fed directly into GRPO and other RL training.
-
-### Dependencies and Constraints
-
-- **Local Template**: bridge-token stitching (rendering tool turns + the next generation prompt) requires a local `Template` instance on the client.
-- **vLLMSampler**: the client sampler pointing at the server's Sampler service.
-- **ToolManager** (optional): register your tools; if a trajectory produces tool_calls but no tool_manager is provided, a `ValueError` is raised at dispatch.
-- **`num_samples=1`**: each trajectory is sampled once. For a GRPO group, replicate the same prompt into `NUM_GENERATIONS` independent trajectories.
-
-### Minimal Example
-
-```python
-from peft import LoraConfig
-from twinkle import init_twinkle_client
-from twinkle.advantage import GRPOAdvantage
-from twinkle.data_format import SamplingParams
-from twinkle.template import Qwen3_5Template
-from twinkle_agentic.tools.tool_manager import ToolManager
-from twinkle_client.rollout import ClientMultiTurnRollout
-from twinkle_client.sampler import vLLMSampler
-
-MODEL_ID = 'ms://Qwen/Qwen3.5-4B'
-NUM_GENERATIONS = 2   # GRPO group size (rollout samples num_samples=1 per trajectory)
-
-client = init_twinkle_client(base_url='http://127.0.0.1:8000', api_key='EMPTY_TOKEN')
-
-# Training model (GRPO): bind the current transport, session, and authentication context
-model = client.model(MODEL_ID)
-model.add_adapter_to_model('default', LoraConfig(target_modules='all-linear', r=16, lora_alpha=32))
-model.set_loss('GRPOLoss', epsilon=0.2)
-model.set_optimizer('Adam', lr=1e-5)
-model.set_processor('InputProcessor')
-model.set_template('Qwen3_5Template', model_id=MODEL_ID, enable_thinking=False)
-
-# Client sampler (HTTP)
-sampler = vLLMSampler(model_id=MODEL_ID)
-sampler.set_template('Qwen3_5Template', model_id=MODEL_ID, enable_thinking=False)
-
-# Multi-turn rollout: needs a local Template (bridge stitching) and a ToolManager
-rollout_template = Qwen3_5Template(model_id=MODEL_ID, max_length=8192, enable_thinking=False)
-rollout_template.truncation_strategy = 'delete'
-tool_manager = ToolManager([MyCalculatorTool()])   # your tools
-
-rollout = ClientMultiTurnRollout(
-    sampler=sampler,
-    template=rollout_template,
-    tool_manager=tool_manager,
-    sampling_params=SamplingParams(max_tokens=512, num_samples=1, logprobs=1, temperature=1.0, top_p=0.95),
-    max_turns=4,
-)
-advantage_fn = GRPOAdvantage()
-
-for step in range(3):
-    # 1. Batched multi-turn rollout: replicate each prompt into NUM_GENERATIONS trajectories
-    trajectories = build_trajectories(tool_manager.tool_infos())  # see cookbook
-    rolled = rollout(trajectories, tool_manager=tool_manager)
-
-    # 2. Read back token-level logprobs (top-1) and rewards
-    all_inputs, all_old_logps = [], []
-    for traj in rolled:
-        all_old_logps.append([lp[0][1] for lp in (traj.get('logprobs') or [])])
-        all_inputs.append(traj)
-    rewards = compute_rewards(rolled)   # see cookbook
-
-    # 3. GRPO advantages (group-relative)
-    advantages = advantage_fn(rewards, num_generations=NUM_GENERATIONS, scale='group').tolist()
-
-    # 4. Policy update
-    model.forward_backward(inputs=all_inputs, advantages=advantages, old_logps=all_old_logps)
-    model.clip_grad_and_step()
+```bash
+python -m pip install 'ms-swift @ git+https://github.com/modelscope/ms-swift.git@e1ac89d24f47cb8fd73a7245dd79df0959aec284' 'qwen-vl-utils>=0.0.14'
+export TWINKLE_DISTILL_STUDENT_PATH=/path/to/student-template-assets
+export TWINKLE_DISTILL_TEACHER_PATH=/path/to/teacher-template-assets
+export TWINKLE_DISTILL_SERVER_STUDENT_PATH=/server/path/to/student-model
+python cookbook/client/twinkle/online_distillation.py --method opd-rl --model distill-student --steps 4
 ```
 
-### Output Fields
+Change the method to `gkd` to run GKD. By default the teacher selects the 32 most likely tokens at each position, and the probabilities are normalized within those 32 candidates. Use `--gkd-top-k 64` to compare more candidates. Compare the same set of questions under `eval=before` and `eval=after`, and check the number of correct answers and the output length. Four steps are there to learn the workflow. When you compare gains, match the number of training samples and the evaluation setup, and rerun with several seeds.
 
-Each returned trajectory has the following top-level fields appended to the original dict:
+(client-async-grpo)=
+## Client-side async GRPO
 
-| Field | Meaning |
-|:------|:--------|
-| `messages` | Full multi-turn conversation (including assistant tool_calls and tool-response turns) |
-| `logprobs` | Top-1 logprob per trainable token; `None` if the round sampled no logprobs |
-| `turns` | Number of turns actually taken (`<= max_turns`) |
-| `stop_reason` | One of `'stop'` / `'length'` / `'max_turns'` |
-| `truncated` | Whether truncated due to `max_turns` or the length cap |
+The client can train while it samples. After [Twinkle Installation](../Installation.md), pick an example and start it with the steps below:
 
-### Common Errors
+| Scenario | Example |
+|---|---|
+| Streaming single-turn math QA (GSM8K) | `cookbook/client/async_rl/client_orchestrated_grpo.py` |
+| Tool-based multi-turn Blackjack (StreamingDriver, explicit synchronous training loop) | `cookbook/client/async_rl/streaming_multi_turn_grpo.py` |
+| Blackjack in an E2B sandbox (reuses the same training loop) | `cookbook/client/async_rl/e2b_multi_turn_grpo.py` |
 
-- A trajectory triggered a tool call but no `tool_manager` was provided → raises `ValueError`. Pass `tool_manager` at construction or per call.
-- The sampler's network / timeout errors are **raised as-is** (not swallowed); handle retry/backoff outside your loop.
+### Connect to the service and run the single-turn math task
 
-See `cookbook/client/twinkle/multi_turn_rollout.py` for a full runnable example.
+These two examples need a Qwen3.5-4B service that supports GRPO and sampling, provided by the administrator. The client can reuse the install commands for Blackjack below.
+
+Set the connection information on the client and run from the repository root:
+
+```bash
+export TWINKLE_SERVER_URL=https://your-twinkle-server
+export TWINKLE_SERVER_TOKEN=your-token
+TWINKLE_MAX_STEPS=6 python cookbook/client/twinkle/short_math_grpo.py
+
+# Advanced exercise: overlap sampling and training with StreamingDriver
+TWINKLE_MAX_STEPS=6 python cookbook/client/async_rl/client_orchestrated_grpo.py
+```
+
+Both examples use GSM8K. The synchronous version suits a first read of the GRPO loop. A correct answer earns 1 point, plus up to 0.25 points of brevity reward. For example, with group rewards of `[1.25, 1, 0, 0]`, the first two have a positive advantage and the last two a negative one. Try setting the brevity reward coefficient to 0, then compare accuracy and output token count on the same held-out questions. The streaming version scores only on whether the answer is correct. While the previous group trains, `StreamingDriver` can keep sampling and scoring. `TWINKLE_MAX_STEPS` in this example limits the number of groups handed to training; a group with identical rewards skips the update.
+
+Offline, both examples can set `TWINKLE_DATASET_ID` to a local data directory and `TWINKLE_TEMPLATE_MODEL_ID` to the tokenizer and template directory that matches the service model.
+
+### Run multi-turn Blackjack GRPO
+
+The model calls `play(hit/stand)`, and the environment returns the hand and the final reward. `MultiTurnRollout` records the tokens actually generated in each turn and their logprob on the trajectory, and `HTTPSampler` sends the sampling request of each turn to the Twinkle service. The synchronous example collects a full group of games before training; the streaming example has `StreamingDriver` schedule complete groups.
+
+Reuse the server address and token above. The default model is `Qwen/Qwen3.5-4B`; use `TWINKLE_MODEL_ID` to specify a model from the service configuration. The client uses the tokenizer and template consistent with the service. When the service model name is an alias, or the client runs offline, set `TWINKLE_TEMPLATE_MODEL_ID` to the corresponding model ID or a local template directory.
+
+Run the recipe in a regular client shell. If you use a server worker container as your client host, prefix the Python command with `env -u WORKER_NAME -u RAY_ADDRESS TWINKLE_MODE=local`. The client then prepares its own batches and sends training and sampling requests to `TWINKLE_SERVER_URL`.
+
+First install the common client dependencies in the repository root. Running the E2B version needs this step too.
+
+```bash
+python -m pip install -e . -e ./twinkle_cs/client
+python -m pip install python-dotenv \
+  'ms-swift @ git+https://github.com/modelscope/ms-swift.git@e1ac89d24f47cb8fd73a7245dd79df0959aec284'
+```
+
+The synchronous version and the OpenEnv streaming version also need the local game environment.
+
+```bash
+pip install 'openenv==0.11.0' 'open_spiel==2.0.2'
+pip install 'openenv-openspiel-env @ git+https://github.com/huggingface/OpenEnv.git@9c6376390489f28e0e545cf74a277064e7edd52f#subdirectory=envs/openspiel_env'
+
+# Run one of the following from the repository root
+python -m cookbook.client.twinkle.multi_turn_rollout
+python cookbook/client/async_rl/streaming_multi_turn_grpo.py
+```
+
+Games in the same group start from the same dealing seed and each keeps its own state. Only groups where every game reached the end are used, and a group where all games score the same skips the update. `train_batch()` shows the advantage computation, the backward pass, the parameter update, and the LoRA publishing. At the end, check `completed_groups`, `optimizer_updates`, and `latest_lora`. If the number of updates is 0, `latest_lora` points at the initial policy.
+
+### Run the same task in an E2B sandbox
+
+After installing the common client dependencies above, set `E2B_API_KEY` in `.env`. With the official E2B service, leave the endpoint override empty.
+
+```bash
+pip install -e '.[e2b]' -e ./twinkle_cs/client
+python cookbook/client/async_rl/e2b_multi_turn_grpo.py
+```
+
+This entry point reuses the streaming training loop, and each trajectory has its own sandbox. Dealing and rewards are computed inside the sandbox through OpenSpiel; the client only uploads the game program. The default is the `base` template, which needs `open_spiel==2.0.2` installed in the sandbox. Use `E2B_TEMPLATE` to specify a template with that version preinstalled to shorten startup. You do not need to install OpenSpiel on your machine for this entry point.
+
+### Switch to your own tool task
+
+Refer to `BlackjackEnv` or `E2BBlackjackEnv` to define the environment's tools, initial session observation, and reward, then pass the environment to `MultiTurnRollout`. The synchronous call `rollout(trajectories)` returns the complete trajectories at once. To switch to streaming scheduling, pass the same rollout to `StreamingDriver` and iterate over `(rows, facts)`. Both entry points share `ClientCheckpointManager` to publish the new policy, and use `RolloutResources` to close the driver, rollout, and environment in order; release the training handle before you close the client.

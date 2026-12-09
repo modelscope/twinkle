@@ -16,10 +16,12 @@ class TensorMeta(TypedDict):
 
 
 class CheckpointEngine(ABC):
-    """Abstract base class for checkpoint engines.
+    """Abstract base class for cross-process checkpoint engines.
 
     A checkpoint engine handles weight synchronization between trainer and rollout
-    processes. The typical workflow is:
+    processes. Local ``naive`` synchronization bypasses this interface and streams
+    the model's weight generator directly into the sampler. The typical cross-process
+    workflow is:
 
     In trainer process (rank 0):
     >>> engine = CheckpointEngineRegistry.new('nccl', bucket_size=512<<20)
@@ -101,6 +103,10 @@ class CheckpointEngine(ABC):
         3. Clean up communication channels.
         """
         raise NotImplementedError
+
+    def close(self):
+        """Release persistent communication state when this engine will not be reused."""
+        self.finalize()
 
     @abstractmethod
     async def send_weights(self, weights: Generator[tuple[str, 'torch.Tensor'], None, None]):

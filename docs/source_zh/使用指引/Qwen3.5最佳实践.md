@@ -1,6 +1,6 @@
 # Qwen3.5 训练最佳实践
 
-本文以 Qwen3.5-4B 为例，演示 Twinkle 框架的核心能力：**一套组件化代码，从单卡训练到Client-Server环境**。
+本文以 Qwen3.5-4B 为例，演示 Twinkle 框架的核心能力：**一套组件化代码，从单卡训练到 Client-Server 环境**。
 
 ---
 
@@ -130,7 +130,7 @@ CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 torchrun --nproc_per_node=8 fsdp2.py
 device_mesh = DeviceMesh.from_sizes(fsdp_size=4, dp_size=2)
 ```
 
-4 路 FSDP 分片 + 2 路数据并行的混合并行。Qwen3.5-4B 在 bf16 精度下权重占用约8GB，LoRA 模式下单卡显存占用大约 18GB，8 张 A100/H100 流畅跑。
+4 路 FSDP 分片 + 2 路数据并行的混合并行。Qwen3.5-4B 在 bf16 精度下权重占用约 8GB，LoRA 模式下单卡显存占用大约 8GB，全参数约 18GB，8 张 A100/H100 流畅跑。
 
 **梯度累积**
 
@@ -142,13 +142,13 @@ model.add_adapter_to_model('default', lora_config, gradient_accumulation_steps=2
 
 **算法过程外露**
 
-所有训练关键过程——前向、反向、梯度裁剪、检简点保存——都直接写在主循环里，开发者对训练过程有完整的控制权。底层的分布式通信由 Twinkle infra 负责，切换 Ray 还是 torchrun 对主循环并无影响。
+所有训练关键过程——前向、反向、梯度裁剪、检查点保存——都直接写在主循环里，开发者对训练过程有完整的控制权。底层的分布式通信由 Twinkle infra 负责，切换 Ray 还是 torchrun 对主循环并无影响。
 
 对于复杂算法而言，这一点尤为关键。
 
 ### RL 训练：Ray 模式下的强化学习实战
 
-Twinkle 支持多种 RL 算法，包括 GRPO、RLOO、GSPO等。这里以 GRPO（Group Relative Policy Optimization）为例——它是 DeepSeek-R1 中使用的核心 RL 算法——展示如何在 Ray 模式下完成 RL 训练。
+Twinkle 支持多种 RL 算法，包括 GRPO、RLOO、GSPO 等。这里以 GRPO（Group Relative Policy Optimization）为例——它是 DeepSeek-R1 中使用的核心 RL 算法——展示如何在 Ray 模式下完成 RL 训练。
 
 与 PPO 不同，GRPO 不需要单独训练一个价值模型，而是通过组内采样结果的相对奖励来估计优势函数，简化了训练流程并降低了显存开销。Twinkle 的 Ray 模式特别适合这类需要**模型与采样器分离部署**的 RL 算法。在下面的例子中，我们用 4 张卡跑模型训练，另外 4 张卡跑 vLLM 采样，两者通过 Ray 集群协调：
 
@@ -326,7 +326,7 @@ if __name__ == '__main__':
     main()
 ```
 
-由于是Ray集群运行，所以启动只需要：
+由于是 Ray 集群运行，所以启动只需要：
 
 ```shell
 python train.py
@@ -368,7 +368,7 @@ from peft import LoraConfig
 
 from twinkle import get_logger
 from twinkle.dataset import DatasetMeta
-from twinkle import init_twinkle_client
+from twinkle_client import init_twinkle_client
 from twinkle_client.dataloader import DataLoader
 from twinkle_client.dataset import Dataset
 from twinkle_client.model import MultiLoraTransformersModel
@@ -447,18 +447,18 @@ if __name__ == '__main__':
 
 ### 3.2 Tinker Client：简洁即用
 
-Tinker 是一个轻量级训练 API。Twinkle 对 Tinker 客户端提供完整支持，几行代码就能拉起训练。已有 Tinker 代码的项目可以直接迎移到 Twinkle 服务端。
+Tinker 是一个轻量级训练 API。Twinkle 对 Tinker 客户端提供完整支持，几行代码就能拉起训练。已有 Tinker 代码的项目可以直接迁移到 Twinkle 服务端。
 
 ```python
 import os
 from tinker import types
 from tqdm import tqdm
 
-from twinkle import init_tinker_client
+from twinkle_client import init_tinker_client
 from twinkle.dataloader import DataLoader
 from twinkle.dataset import Dataset, DatasetMeta
 from twinkle.preprocessor import SelfCognitionProcessor
-from twinkle.server.model.tinker_datum import input_feature_to_datum
+from twinkle_client.utils.tinker_datum import input_feature_to_datum
 
 # 初始化 Tinker 客户端（必须在导入 ServiceClient 之前）
 init_tinker_client()
@@ -552,3 +552,10 @@ base_model = 'Qwen/Qwen3.8-27B'  # 官方环境当前部署的模型
 - 如果你只是想快速体验 Twinkle 的能力，直接用魔搭官方环境，5 分钟跑通第一个训练任务
 
 Twinkle 的设计哲学是**不替你做决定，但给你足够的选择空间**。无论是追求极致性能的大规模训练，还是追求极致便捷的 API 调用，都能找到合适的解法。
+
+
+## 同卡部署时的 vLLM 全量权重发布
+
+在 CUDA 和昇腾 NPU 同卡部署下，全量权重同步按物理设备 UUID 将每个 vLLM worker 与训练 worker 配对。使用设备 IPC 时，接收端从传输桶的 view 加载权重，等待设备读取完成后才确认桶可复用。超过桶大小的设备张量可直接通过 IPC 映射；CPU 初始权重仍先复制到设备桶。NPU 运行环境不支持设备 IPC 时，仍按相同方式逐 worker 配对，改用共享内存桶传输。LoRA 累积加载和非同卡传输保留原有的张量所有权规则。
+
+`offload_to_cpu(offload_model=False, offload_optimizer=False)` 只释放缓存分配器，不移动参数。可选的 `gc_min_free_fraction` 允许同卡调用方指定需要保留的空闲显存比例：每次调用回收年轻代循环引用，首次、每 16 次调用以及空闲 CUDA 显存低于预留比例时执行完整回收。不传该参数时仍然每次完整回收。

@@ -1,103 +1,75 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Agent harness: framework-owned message/tool lifecycle, minus generate/execute.
-
-``MultiTurnRollout`` owns batched sampling and ``new_input_feature`` extension.
-``Env`` owns tool execution. A harness mutates the same :class:`Trajectory`
-the rest of the stack already uses (``messages`` / ``tools`` / ``user_data``).
-
-Only *append-only* mutations of ``messages`` are safe after the first encode:
-rewriting earlier turns would break the token-id chain MultiTurn keeps in
-``new_input_feature``. Implementations that compact/rewrite history must do
-it in :meth:`start` / the first :meth:`before_generate` (before encode), or
-opt in explicitly.
-"""
-from abc import ABC
-from typing import Any, Dict, List, Optional
+from abc import ABC, abstractmethod
+from typing import TYPE_CHECKING, Literal
 
 from twinkle.data_format import Trajectory
 
+if TYPE_CHECKING:
+    from typing import Any, Dict, List, Optional
 
-class AgentHarness(ABC):
-    """Per-episode agent-framework hooks.
 
-    Default implementations are no-ops so MultiTurn can take ``harness=None``
-    or a subclass that only overrides some phases. Subclasses that wrap a
-    specific framework (ms-agent, …) live next to this file, not in
-    ``rollout/`` or ``rsi/``. Harness-private runtime (LLMAgent, session)
-    lives on the harness instance, not on the trajectory.
+def default_task_text(trajectory: Trajectory) -> str:
+    """The prompt flattened to one string; keeps system and user messages in order, since CLI agents bring their own
+    system prompt.
+    """
+    parts = [
+        str(message['content']) for message in (trajectory.get('messages') or [])
+        if message.get('role') in ('system', 'user') and message.get('content')
+    ]
+    if not parts:
+        raise ValueError('cannot build a task for an external agent: the trajectory has no '
+                         'system or user message to send. Override CliAgent.task for a prompt '
+                         'that lives somewhere else.')
+    return '\n\n'.join(parts)
+
+
+class CliAgent(ABC):
+    """How to run one agent program on one task; nothing about training.
+
+    Attributes:
+        protocol: which OpenAI protocol the program speaks -- ``'chat'``
+            (``/v1/chat/completions``) or ``'responses'`` (``/v1/responses``).
+        timeout: seconds before the program is killed; the only bound on an episode.
     """
 
-    def tool_schemas(self) -> List[Dict[str, Any]]:
-        """OpenAI-shaped tool list this harness puts in the prompt.
+    protocol: Literal['chat', 'responses'] = 'chat'
+    timeout: float = 1800.0
 
-        The harness owns the tool *names and schemas* so training and serving
-        advertise the identical set; the Env owns the *implementation*. Build
-        the executing side from the same list::
+    def echo_fold(self, text: str) -> str:
+        """How the agent's echo of a continued turn relates to the pieces we sent; default is raw concatenation.
 
-            tm = ToolManager(EnvTool.from_schemas(env, harness.tool_schemas()))
-
-        Skipping that step lets the prompt advertise tools the Env cannot run,
-        and every call comes back as an unknown-tool error.
+        An agent that rewrites stored messages before sending must override this with the same
+        rewrite, so the rollout recognises continuations instead of reading a rewritten history.
         """
-        return []
+        return text
 
-    def start(self, query: str, **kwargs) -> Trajectory:
-        """Open an episode: system + user (+ tool schema).
+    def task(self, trajectory: Trajectory) -> str:
+        """The text handed to the agent; defaults to :func:`default_task_text`."""
+        return default_task_text(trajectory)
 
-        Called by the training driver *before* MultiTurn encodes. Not invoked
-        by MultiTurn itself. Extra kwargs are merged onto the trajectory
-        (``user_data``, ``tools``, …).
+    def noise_reply(self, messages: 'List[Dict[str, Any]]', tools: 'List[Dict[str, Any]]',
+                    params: 'Dict[str, Any]') -> 'Optional[Dict[str, Any]]':
+        """Answer one bookkeeping request (ping/handshake/probe) verbatim instead of as a generation.
+
+        Return the complete reply dict (``message`` / ``finish_reason`` / ``usage``) to record
+        it masked with no sampling; ``None`` (default) serves the request as a generation.
+
+        Args:
+            messages: the request's messages, chat shape.
+            tools: the request's tool declarations.
+            params: the request's decoding overrides.
         """
-        traj: Trajectory = {'messages': [{'role': 'user', 'content': query}]}
-        traj.update(kwargs)
-        return traj
+        return None
 
-    def before_generate(self, trajectory: Trajectory) -> Trajectory:
-        """Mutate ``trajectory`` immediately before a generate turn.
+    @abstractmethod
+    def command(self, *, task: str, base_url: str, api_key: str, workspace: str) -> str:
+        """The shell command that runs the agent to completion on ``task``; it must exit when the agent is done.
 
-        First call happens before the initial ``template.encode``. Later calls
-        must be append-only relative to ``messages`` already in the pif,
-        or MultiTurn will ignore the rewrite to protect token alignment.
+        Args:
+            task: the task, as text. The agent's only input.
+            base_url: an OpenAI-compatible endpoint serving the training policy;
+                must be what the agent actually calls.
+            api_key: API key doubling as this episode's identity; the agent must
+                keep sending it or its requests land in no episode.
+            workspace: the directory to work in, or ``''`` when the env keeps none.
         """
-        return trajectory
-
-    def after_generate(
-        self,
-        trajectory: Trajectory,
-        decoded: str,
-        tool_calls: Optional[List[Dict[str, Any]]] = None,
-    ) -> Trajectory:
-        """Normalize the assistant turn (content / tool_calls / reasoning).
-
-        ``decoded`` and ``tool_calls`` come from the sampler; the pif already
-        contains the generated tokens. This hook only updates message metadata
-        so the next encode-bridge and the serving agent see the same shape.
-        """
-        return trajectory
-
-    def after_tools(
-        self,
-        trajectory: Trajectory,
-        observations: List[str],
-        tool_calls: Optional[List[Dict[str, Any]]] = None,
-    ) -> Trajectory:
-        """Turn raw Env observations into ``role=tool`` messages (append).
-
-        Default: one tool message per observation, copying ``id`` / ``name``
-        from the corresponding tool call when present.
-        """
-        msgs = trajectory.setdefault('messages', [])
-        calls = list(tool_calls or [])
-        for i, obs in enumerate(observations):
-            msg: Dict[str, Any] = {'role': 'tool', 'content': obs if obs is not None else ''}
-            if i < len(calls):
-                tc = calls[i] if isinstance(calls[i], dict) else {}
-                fn = tc.get('function') if isinstance(tc.get('function'), dict) else {}
-                tid = tc.get('id') or tc.get('tool_call_id')
-                name = fn.get('name') or tc.get('name') or tc.get('tool_name')
-                if tid:
-                    msg['tool_call_id'] = tid
-                if name:
-                    msg['name'] = name
-            msgs.append(msg)
-        return trajectory

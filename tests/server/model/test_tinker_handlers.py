@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -5,13 +7,13 @@ from starlette.requests import Request
 from tinker import types
 from unittest.mock import ANY, AsyncMock, MagicMock
 
-from twinkle.server.model.app import ModelManagement
-from twinkle.server.model.tinker_handlers import _register_model_tinker_routes
-from twinkle.server.deployment import twinkle_server_error_handler
-from twinkle.server.exceptions import BatchSizeError, TwinkleServerError
-from twinkle.server.config.task_queue import TaskQueueConfig
-from twinkle.server.task_queue.mixin import TaskQueueMixin
-from twinkle.server.model.runtime import TrainingExecutionState
+from twinkle_server.model.app import ModelManagement
+from twinkle_server.model.tinker_handlers import _register_model_tinker_routes
+from twinkle_server.deployment import twinkle_server_error_handler
+from twinkle_server.exceptions import BatchSizeError, TwinkleServerError
+from twinkle_server.config.task_queue import TaskQueueConfig
+from twinkle_server.task_queue.mixin import TaskQueueMixin
+from twinkle_server.model.runtime import TrainingExecutionState
 
 
 class _DummyManagement:
@@ -193,6 +195,7 @@ class _SaveWeightsDummyManagement:
     def __init__(self):
         self.training_state = TrainingExecutionState(grad_ready=True)
         self.model = MagicMock()
+        self.model.checkpoint_io.side_effect = lambda op, *args, **kw: getattr(self.model, op)(*args, **kw)
         self.state = MagicMock()
         self.state.get_model_metadata = AsyncMock(return_value={'base_model': 'test-model'})
         self.state.create_sampling_session = AsyncMock(return_value='session-123')
@@ -211,7 +214,7 @@ class _SaveWeightsDummyManagement:
     async def schedule_task(self, task, **kwargs):
         return await task()
 
-    async def call_backend(self, fn, /, *args, **kwargs):
+    async def call_backend(self, fn, /, *args, fence_on_error=False, wait_on_cancel=False, **kwargs):
         return fn(*args, **kwargs)
 
 
@@ -220,13 +223,13 @@ class _SaveWeightsDummyManagement:
                          ids=['lora', 'full-model', 'backend-failure'])
 async def test_training_save_records_metadata_only_after_backend_success(monkeypatch, tmp_path, fail_backend, full_mode):
     from pathlib import Path
-    import twinkle.server.model.tinker_handlers as handlers
-    from twinkle.server.checkpoint.tinker import TinkerCheckpointManager, TinkerTrainingRunManager
+    import twinkle_server.model.tinker_handlers as handlers
+    from twinkle_server.checkpoint import CheckpointManager, TrainingRunManager
 
-    monkeypatch.setattr('twinkle.server.checkpoint.training_run_manager.TWINKLE_DEFAULT_SAVE_DIR', str(tmp_path))
-    runs = TinkerTrainingRunManager('token1')
+    monkeypatch.setattr('twinkle_server.checkpoint.training_run_manager.TWINKLE_DEFAULT_SAVE_DIR', str(tmp_path))
+    runs = TrainingRunManager('token1')
     runs._write_info('model1', {'base_model': 'test-model'})
-    manager = TinkerCheckpointManager('token1', runs)
+    manager = CheckpointManager('token1', runs)
     monkeypatch.setattr(handlers, 'create_checkpoint_manager', lambda *args, **kwargs: manager)
     management = _SaveWeightsDummyManagement()
     management.train_mode = 'full' if full_mode else 'lora'
@@ -262,12 +265,17 @@ async def test_training_save_records_metadata_only_after_backend_success(monkeyp
 @pytest.mark.asyncio
 @pytest.mark.parametrize('path,output_dir', [('org/model', None), ('twinkle://model1/weights/step', 'local')])
 async def test_load_weights_resolves_location_and_preserves_optimizer_flag(monkeypatch, tmp_path, path, output_dir):
-    import twinkle.server.model.tinker_handlers as handlers
-    from twinkle.server.checkpoint.tinker import TinkerCheckpointManager, TinkerTrainingRunManager
-    monkeypatch.setattr('twinkle.server.checkpoint.training_run_manager.TWINKLE_DEFAULT_SAVE_DIR', str(tmp_path))
-    manager = TinkerCheckpointManager('token1', TinkerTrainingRunManager('token1'))
+    import twinkle_server.model.tinker_handlers as handlers
+    from twinkle_server.checkpoint import CheckpointManager, TrainingRunManager
+    monkeypatch.setattr('twinkle_server.checkpoint.training_run_manager.TWINKLE_DEFAULT_SAVE_DIR', str(tmp_path))
+    manager = CheckpointManager('token1', TrainingRunManager('token1'))
     if output_dir:
-        manager.save('model1', 'step')
+        from pathlib import Path
+
+        async def save(name, output_dir):
+            Path(output_dir, name).mkdir()
+
+        await manager.save_training('model1', 'step', save)
         output_dir = manager.get_save_dir('model1')
     monkeypatch.setattr(handlers, 'create_checkpoint_manager', lambda *args, **kwargs: manager)
     management = _SaveWeightsDummyManagement()
@@ -276,8 +284,8 @@ async def test_load_weights_resolves_location_and_preserves_optimizer_flag(monke
     endpoint = next(r.endpoint for r in app.routes if getattr(r, 'path', '') == '/tinker/load_weights')
     response = await endpoint(Request({'type': 'http', 'headers': []}),
                               types.LoadWeightsRequest(model_id='model1', path=path, optimizer=True), management)
-    management.model.tinker_load.assert_called_once_with(
-        checkpoint_name='step' if output_dir else path, output_dir=output_dir,
+    management.model.load.assert_called_once_with(
+        name='step' if output_dir else path, output_dir=output_dir,
         load_optimizer=True, adapter_name='model1')
     assert management.training_state.grad_ready is False
     assert response.path == path and response.type == 'load_weights'
@@ -320,10 +328,10 @@ async def test_tinker_loss_metric_survives_sdk_reduction(backward):
 @pytest.mark.parametrize('full_mode', [False, True], ids=['lora', 'full-model'])
 async def test_sampler_save_materializes_weights_and_returns_sdk_mode(monkeypatch, tmp_path, name, sequence_id, full_mode):
     from pathlib import Path
-    from twinkle.server.checkpoint import create_checkpoint_manager
-    import twinkle.server.model.tinker_handlers as handlers
-    monkeypatch.setattr('twinkle.server.checkpoint.training_run_manager.TWINKLE_DEFAULT_SAVE_DIR', str(tmp_path))
-    manager = create_checkpoint_manager('token1', client_type='tinker')
+    from twinkle_server.checkpoint import create_checkpoint_manager
+    import twinkle_server.model.tinker_handlers as handlers
+    monkeypatch.setattr('twinkle_server.checkpoint.training_run_manager.TWINKLE_DEFAULT_SAVE_DIR', str(tmp_path))
+    manager = create_checkpoint_manager('token1')
     manager.training_run_manager._write_info('model1', {'base_model': 'test-model'})
     monkeypatch.setattr(handlers, 'create_checkpoint_manager', lambda *args, **kwargs: manager)
     management = _SaveWeightsDummyManagement()
@@ -340,15 +348,33 @@ async def test_sampler_save_materializes_weights_and_returns_sdk_mode(monkeypatc
     body = types.SaveWeightsForSamplerRequest(model_id='model1', path=name, sampling_session_seq_id=sequence_id)
     route = next(route for route in app.routes if getattr(route, 'path', None) == '/tinker/save_weights_for_sampler')
     response = await route.endpoint(Request({'type': 'http', 'headers': []}), body, management)
-    management.model.save.assert_called_once_with(
-        name=name or 'latest', output_dir=ANY, adapter_name='' if full_mode else 'model1', save_optimizer=False)
     management.state.create_sampling_session.assert_awaited_once()
     payload = management.state.create_sampling_session.call_args.args[0]
     uri = payload['model_path']
     assert payload == {**body.model_dump(), 'model_path': uri, 'base_model': 'test-model'}
     checkpoint_id = manager.parse_path(uri).checkpoint_id
-    assert Path(manager.get_ckpt_dir('model1', checkpoint_id), 'weights').read_text() == 'sampler'
+    checkpoint = manager.get_ckpt_dir('model1', checkpoint_id)
+    management.model.save.assert_called_once_with(
+        name=checkpoint.name, output_dir=ANY, adapter_name='' if full_mode else 'model1', save_optimizer=False)
+    if name is None:
+        assert checkpoint.name.startswith('live_') and checkpoint.readlink().parts[0] == '.versions'
+    assert (checkpoint / 'weights').read_text() == 'sampler'
     assert response.path == (uri if sequence_id is None else None)
     if name:
         assert uri == 'twinkle://model1/sampler_weights/step-1'
     assert response.sampling_session_id == 'session-123'
+
+@pytest.mark.asyncio
+async def test_hybrid_save_weights_for_sampler_is_rejected():
+    from twinkle_server.exceptions import RequestRejectedError
+
+    management = _SaveWeightsDummyManagement()
+    management.train_mode = 'hybrid'
+    app = FastAPI()
+    _register_model_tinker_routes(app, lambda: management)
+    route = next(route for route in app.routes if getattr(route, 'path', None) == '/tinker/save_weights_for_sampler')
+    body = types.SaveWeightsForSamplerRequest(model_id='model1', path='step-1')
+    with pytest.raises(RequestRejectedError, match='Hybrid'):
+        await route.endpoint(Request({'type': 'http', 'headers': []}), body, management)
+    management.model.save.assert_not_called()
+    management.state.create_sampling_session.assert_not_called()

@@ -1,12 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Property + unit tests for the typed ``ServerConfig``.
-
-Properties covered:
-- Valid configuration yields a fully validated instance
-- Any constraint violation is rejected with the offending field named
-- Configuration round-trip fidelity
-- Legacy / unknown field names are rejected
-"""
+"""Property + unit tests for the typed ServerConfig."""
 from __future__ import annotations
 
 import re
@@ -18,10 +11,10 @@ from hypothesis import strategies as st
 from pathlib import Path
 from pydantic import ValidationError
 
-from twinkle.server.config import ApplicationSpec, ServerConfig
-from twinkle.server.exceptions import ConfigParseError
-from twinkle.server.launcher import ServerLauncher
-from twinkle.server.sampler.app import SAMPLER_SELECTOR, build_sampler_app
+from twinkle_server.config import ApplicationSpec, ServerConfig
+from twinkle_server.exceptions import ConfigParseError
+from twinkle_server.launcher import ServerLauncher
+from twinkle_server.sampler.app import SAMPLER_SELECTOR, build_sampler_app
 
 # ---------- minimal valid config strategy ---------------------------------- #
 
@@ -97,16 +90,14 @@ def test_bad_backend_names_field(bad_backend: str) -> None:
 @settings(max_examples=100)
 @given(bad_max_input_tokens=st.integers(max_value=0, min_value=-1000))
 def test_nested_field_constraint_violation_named(bad_max_input_tokens: int) -> None:
-    """Nested-section constraints (here ``task_queue.max_input_tokens``) are
-    enforced together with cross-field ones and the offending path is
-    visible in the error."""
+    """Nested-section constraints are enforced and the offending path is visible in the error."""
     with pytest.raises(ValidationError) as exc:
         ServerConfig.model_validate({'task_queue': {'max_input_tokens': bad_max_input_tokens}})
     errors = exc.value.errors()
     assert any('max_input_tokens' in err['loc'] for err in errors)
 
 
-def test_torch_sampler_is_rejected_during_config_validation() -> None:
+def test_unknown_sampler_is_rejected_during_config_validation() -> None:
     with pytest.raises(ValidationError):
         ApplicationSpec.model_validate({
             'name': 'sampler',
@@ -115,15 +106,23 @@ def test_torch_sampler_is_rejected_during_config_validation() -> None:
                 'model_id': 'm',
                 'device_group': {},
                 'device_mesh': {},
-                'sampler_type': 'torch',
+                'sampler_type': 'unknown_sampler',
             },
         })
 
 
 def test_sampler_docstring_values_match_selector() -> None:
     doc = build_sampler_app.__doc__ or ''
-    line = next(line for line in doc.splitlines() if 'sampler_type:' in line)
+    line = doc[doc.index('sampler_type:'):].split('Validated up front')[0]
     assert set(re.findall(r'``(\w+)``', line)) == set(SAMPLER_SELECTOR.builders)
+
+
+@pytest.mark.parametrize('sampler_type', ['torch', 'sglang_async'])
+def test_dev_sampler_extensions_remain_available(sampler_type):
+    app = ApplicationSpec.model_validate({
+        'name': 'sampler', 'import_path': 'sampler', 'args': {
+            'model_id': 'm', 'device_group': {}, 'device_mesh': {}, 'sampler_type': sampler_type}})
+    assert app.args.sampler_type == sampler_type
 
 
 # ---------- round-trip fidelity ----------------------------------------- #
@@ -263,9 +262,28 @@ def test_data_plane_application_uses_its_own_strict_args_schema() -> None:
         })
 
 
+@pytest.mark.parametrize('options', [
+    {'num_replicas': 1},
+    {'autoscaling_config': {'min_replicas': 1, 'max_replicas': 1}},
+])
+def test_processor_accepts_single_replica(options) -> None:
+    ApplicationSpec.model_validate({'name': 'processor', 'import_path': 'processor', 'deployments': [options]})
+
+
+@pytest.mark.parametrize('options', [
+    {'num_replicas': 2},
+    {'num_replicas': 'auto'},
+    {'autoscaling_config': {'min_replicas': 0, 'max_replicas': 1}},
+    {'autoscaling_config': {'min_replicas': 1, 'max_replicas': 2}},
+    {'autoscaling_config': {'min_replicas': 1, 'max_replicas': 1, 'initial_replicas': 0}},
+])
+def test_processor_rejects_config_that_allows_other_replica_counts(options) -> None:
+    with pytest.raises(ValidationError, match='Processor .*replica'):
+        ApplicationSpec.model_validate({'name': 'processor', 'import_path': 'processor', 'deployments': [options]})
+
+
 def test_processor_queue_config_is_rejected() -> None:
-    # A processor deployment has no task queue; queue_config was silently ignored
-    # before and now fails validation (F013 / P009) naming the offending field.
+    # A processor deployment has no task queue; queue_config must fail validation naming the field.
     ApplicationSpec.model_validate({
         'name': 'processor',
         'import_path': 'processor',

@@ -1,17 +1,21 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 import concurrent.futures
+import hashlib
 import os
 import tempfile
+import threading
 from concurrent.futures import Future
-from contextlib import contextmanager
 from pathlib import Path
 from requests.exceptions import HTTPError
-from typing import Dict, List, Literal, Optional, Union
+from typing import Callable, Dict, List, Literal, Optional, Union
 
-from ..utils import requires
+from twinkle.utils import requires
+from twinkle.utils.parallel import processing_lock
 from .model_alias import resolve_model_id_alias
 
-_executor = concurrent.futures.ProcessPoolExecutor(max_workers=8)
+# A thread pool suffices: the pushed payload is network I/O, and a process pool would fork after
+# CUDA is up in the importing process.
+_executor = concurrent.futures.ThreadPoolExecutor(max_workers=8)
 _futures = {}
 
 large_file_pattern = [
@@ -30,20 +34,10 @@ large_file_pattern = [
 
 class HubOperation:
 
-    @classmethod
-    @contextmanager
-    def patch_hub(cls):
-        yield
-
     @staticmethod
     def source_type(resource_name: str):
         resource_name = resource_name or ''
-        if resource_name.startswith('hf://'):
-            source_type = 'hf'
-        elif resource_name.startswith('ms://'):
-            source_type = 'ms'
-        else:
-            source_type = 'ms'
+        source_type = 'hf' if resource_name.startswith('hf://') else 'ms'
         if source_type == 'hf' and os.environ.get('TWINKLE_FORBID_HF', '0') != '0':
             # Preventing from hang
             raise ValueError('Using hf as hub backend is not supported.')
@@ -70,25 +64,7 @@ class HubOperation:
             The Hub class (HFHub or MSHub)
         """
         source = cls.source_type(resource_name)
-        if source == 'hf':
-            return HFHub
-        elif source == 'ms':
-            return MSHub
-        else:
-            raise NotImplementedError(f'Unknown source type: {source}')
-
-    @classmethod
-    def try_login(cls, token: Optional[str] = None) -> bool:
-        """Try to log in to the hub
-
-        Args:
-            token: The hub token to use
-
-        Returns:
-            bool: Whether login is successful
-        """
-        hub = cls._get_hub_class(token)
-        return hub.try_login(cls.remove_source_type(token))
+        return HFHub if source == 'hf' else MSHub
 
     @classmethod
     def create_model_repo(cls, repo_id: str, token: Optional[str] = None, private: bool = False):
@@ -133,6 +109,16 @@ class HubOperation:
             private, revision, ignore_patterns, **kwargs)
 
     @classmethod
+    def upload_checkpoint(cls, repo_id: str, folder_path: str, token: str, report: Callable[..., None]) -> str:
+        """Upload a private checkpoint and return the provider's commit ID.
+
+        Hugging Face does not expose per-byte progress through this path.
+        """
+        if cls.source_type(repo_id) == 'hf':
+            return cls.push_to_hub(repo_id, folder_path, token=token, private=True).oid
+        return MSHub.upload_checkpoint(cls.remove_source_type(repo_id), folder_path, token, report)
+
+    @classmethod
     def async_push_to_hub(cls,
                           repo_id: str,
                           folder_path: Union[str, Path],
@@ -146,18 +132,25 @@ class HubOperation:
                           **kwargs):
         future: Future = _executor.submit(HubOperation.push_to_hub, repo_id, folder_path, path_in_repo, commit_message,
                                           commit_description, token, private, revision, ignore_patterns, **kwargs)
+        replaced = _futures.pop(repo_id, None)
+        if replaced is not None and not replaced.done():
+            import logging
+            logging.getLogger(__name__).warning(
+                'A previous push of %r is still in flight and is now dropped by a newer one.', repo_id)
         _futures[repo_id] = future
 
     @classmethod
     def wait_for(cls, repo_ids: Optional[List[str]] = None) -> Dict[str, str]:
+        """Wait for the pushed repos; each waited-on push is popped (it is done from here on)."""
         results = {}
-        for repo_id, future in _futures.items():
-            future: Future
-            if not repo_ids or repo_id in repo_ids:
-                try:
-                    results[repo_id] = future.result()
-                except Exception as e:
-                    results[repo_id] = str(e)
+        for repo_id in list(_futures):
+            if repo_ids and repo_id not in repo_ids:
+                continue
+            future = _futures.pop(repo_id)
+            try:
+                results[repo_id] = future.result()
+            except Exception as e:
+                results[repo_id] = str(e)
         return results
 
     @classmethod
@@ -184,11 +177,16 @@ class HubOperation:
         return hub.load_dataset(cls.remove_source_type(dataset_id), subset_name, split, streaming, revision, **kwargs)
 
     @classmethod
+    def user_name(cls, token: Optional[str] = None) -> str:
+        """The hub namespace of the account behind ``token`` (``MODELSCOPE_API_TOKEN`` when None)."""
+        return MSHub.user_name(token)
+
+    @classmethod
     def download_model(cls,
                        model_id_or_path: Optional[str] = None,
                        revision: Optional[str] = None,
                        download_model: bool = True,
-                       ignore_patterns: Optional[List[str]] = [],
+                       ignore_patterns: Optional[List[str]] = None,
                        token: Optional[str] = None,
                        **kwargs) -> str:
         """Download model from the hub
@@ -206,95 +204,92 @@ class HubOperation:
             The local dir
         """
         model_id_or_path = resolve_model_id_alias(model_id_or_path)
+        if not model_id_or_path:
+            # ``os.path.exists`` on None would raise a TypeError far from the real cause.
+            raise ValueError('download_model needs a model id or local path.')
         if kwargs.pop('ignore_model', False):
             ignore_patterns = set(ignore_patterns or []) | set(large_file_pattern)
         if os.path.exists(model_id_or_path):
             return model_id_or_path
+        if os.path.isabs(model_id_or_path) or model_id_or_path.startswith(('./', '../')):
+            # A local path shape that does not exist is never a hub repo id; falling through
+            # would send the whole path to the hub and mask the real diagnosis with a 404.
+            raise FileNotFoundError(f'Local model path does not exist: {model_id_or_path}. The path is misspelled, or '
+                                    'the artifact is not written yet (an adapter snapshot still being saved).')
         hub = cls._get_hub_class(model_id_or_path)
-        return hub.download_model(
-            model_id_or_path=cls.remove_source_type(model_id_or_path),
-            revision=revision,
-            ignore_patterns=ignore_patterns,
-            token=token,
-            **kwargs)
-
-    @classmethod
-    def download_file(cls,
-                      repo_id: str,
-                      repo_type: str = 'model',
-                      allow_patterns: Optional[Union[List[str], str]] = None,
-                      token: Optional[str] = None,
-                      **kwargs) -> str:
-        """Download specific files from the hub
-
-        Args:
-            repo_id: The repository id
-            repo_type: The type of repository, default is 'model'
-            allow_patterns: Patterns to filter which files to download
-            token: The hub token
-            **kwargs: Additional arguments passed to the download function
-
-        Returns:
-            The local directory path containing downloaded files
-        """
-        hub = cls._get_hub_class(repo_id)
-        return hub.download_file(
-            repo_id=cls.remove_source_type(repo_id),
-            repo_type=repo_type,
-            allow_patterns=allow_patterns,
-            token=token,
-            **kwargs)
+        # Serialize concurrent ranks pulling the same repo; the key covers the patterns too, and
+        # uses md5 because hash() is salted per process and would give every rank a different key.
+        scope = str(sorted(ignore_patterns or [])) + str(kwargs.get('allow_patterns') or '')
+        scope = hashlib.md5(scope.encode('utf-8')).hexdigest()[:8]
+        with processing_lock(f'download_model:{model_id_or_path}:{scope}', sticky=True):
+            return hub.download_model(
+                model_id_or_path=cls.remove_source_type(model_id_or_path),
+                revision=revision,
+                ignore_patterns=ignore_patterns,
+                token=token,
+                **kwargs)
 
 
 class MSHub(HubOperation):
-    ms_token = None
+
+    @classmethod
+    def user_name(cls, token: Optional[str] = None) -> str:
+        requires('modelscope-hub')
+        from modelscope_hub import HubApi
+        name = HubApi(token=token).whoami().username
+        if not name:
+            raise RuntimeError('ModelScope returned no username for this token.')
+        return name
 
     @staticmethod
-    def create_repo(repo_id: str,
-                    *,
-                    token: Optional[Union[str, bool]] = None,
-                    private: bool = False,
-                    **kwargs) -> 'modelscope.utils.repo_utils.RepoUrl':
-        """
-        Create a new repository on the hub.
-
-        Args:
-            repo_id: The ID of the repository to create.
-            token: The authentication token to use.
-            private: Whether the repository should be private.
-            **kwargs: Additional arguments.
-
-        Returns:
-            RepoUrl: The URL of the created repository.
-        """
-        requires('modelscope')
-        hub_model_id = MSHub.create_model_repo(repo_id, token, private)
-        from modelscope.utils.repo_utils import RepoUrl
-        return RepoUrl(url=hub_model_id, )
+    def _ensure_configuration(folder_path):
+        config = Path(folder_path) / 'configuration.json'
+        if not config.exists():
+            config.write_text(
+                '{"framework": "pytorch", "task": "text-generation", "allow_remote": true}', encoding='utf-8')
 
     @staticmethod
-    def upload_folder(
-        *,
-        repo_id: str,
-        folder_path: Union[str, Path],
-        path_in_repo: Optional[str] = None,
-        commit_message: Optional[str] = None,
-        commit_description: Optional[str] = None,
-        token: Optional[Union[str, bool]] = None,
-        revision: Optional[str] = 'master',
-        ignore_patterns: Optional[Union[List[str], str]] = None,
-        **kwargs,
-    ):
-        requires('modelscope')
-        from modelscope.utils.repo_utils import CommitInfo
-        MSHub.push_to_hub(repo_id, folder_path, path_in_repo, commit_message, commit_description, token, True, revision,
-                          ignore_patterns)
-        return CommitInfo(
-            commit_url=f'https://www.modelscope.cn/models/{repo_id}/files',
-            commit_message=commit_message,
-            commit_description=commit_description,
-            oid='',
-        )
+    def upload_checkpoint(repo_id: str, folder_path: str, token: str, report: Callable[..., None]) -> str:
+        requires('modelscope-hub')
+        from modelscope_hub import HubApi
+        from modelscope_hub.errors import AlreadyExistsError
+
+        api = HubApi(token=token)
+        try:
+            api.create_repo(repo_id, 'model', visibility='private')
+        except AlreadyExistsError:
+            pass
+
+        MSHub._ensure_configuration(folder_path)
+        stages = {
+            'upload_progress': 'uploading',
+            'batch_committed': 'batch_committed',
+            'recovery_committed': 'batch_committed',
+            'batch_failed': 'batch_failed',
+        }
+        uploaded = committed = inline = 0
+        lock = threading.Lock()
+
+        def progress(event):
+            nonlocal uploaded, committed, inline
+            with lock:
+                uploaded = max(uploaded, event.get('uploaded_bytes', 0))
+                committed = max(committed, event['committed_bytes'])
+                inline += event.get('batch_inline_bytes', 0)
+                report(
+                    stage=stages[event['event']],
+                    uploaded_bytes=uploaded + inline,
+                    total_bytes=event['total_bytes'],
+                    committed_bytes=committed)
+
+        # A fresh upload lets the Hub deduplicate bytes and still return its exact commit ID.
+        result = api.upload_folder(
+            repo_id, 'model', folder_path, use_cache=False, disable_tqdm=True, progress_callback=progress)
+        commit = result[-1] if isinstance(result, list) and result else result
+        revision = commit.get('commit_id') if isinstance(commit, dict) else None
+        if not revision:
+            raise RuntimeError(f'ModelScope did not return a commit ID for {repo_id}.')
+        return revision
 
     @classmethod
     def try_login(cls, token: Optional[str] = None) -> bool:
@@ -317,14 +312,13 @@ class MSHub(HubOperation):
 
         if not cls.try_login(token):
             raise ValueError('Please specify a token by `--hub_token` or `MODELSCOPE_API_TOKEN=xxx`')
-        cls.ms_token = token
         visibility = ModelVisibility.PRIVATE if private else ModelVisibility.PUBLIC
         api = HubApi()
         if '/' not in repo_id:
             user_name = ModelScopeConfig.get_user_info()[0]
             assert isinstance(user_name, str)
         try:
-            api.create_model(repo_id, visibility)
+            api.create_model(repo_id, visibility=visibility)
         except HTTPError:
             # The remote repository has been created
             pass
@@ -358,14 +352,13 @@ class MSHub(HubOperation):
                     ignore_patterns: Optional[Union[List[str], str]] = None,
                     **kwargs):
         requires('modelscope')
-        cls.create_model_repo(repo_id, token, private)
+        # ModelScope creates the repository as part of the upload. Use that API
+        # directly so uploading does not require a separate Git checkout.
         from modelscope import push_to_hub
         commit_message = commit_message or 'Upload folder using api'
         if commit_description:
             commit_message = commit_message + '\n' + commit_description
-        if not os.path.exists(os.path.join(folder_path, 'configuration.json')):
-            with open(os.path.join(folder_path, 'configuration.json'), 'w', encoding='utf-8') as f:
-                f.write('{"framework": "pytorch", "task": "text-generation", "allow_remote": true}')
+        cls._ensure_configuration(folder_path)
         if ignore_patterns:
             ignore_patterns = [p for p in ignore_patterns if p != '_*']
         if path_in_repo:
@@ -379,8 +372,8 @@ class MSHub(HubOperation):
             result = push_to_hub(
                 repo_id,
                 folder_path,
-                token or cls.ms_token,
-                private,
+                token=token,
+                private=private,
                 commit_message=commit_message,
                 ignore_file_pattern=ignore_patterns,
                 revision=revision,
@@ -452,44 +445,6 @@ class MSHub(HubOperation):
 
         return snapshot_download(**download_kwargs)
 
-    @classmethod
-    def download_file(cls,
-                      repo_id: str,
-                      repo_type: str = 'model',
-                      allow_patterns: Optional[Union[List[str], str]] = None,
-                      token: Optional[str] = None,
-                      **kwargs) -> str:
-        """Download specific files from ModelScope hub
-
-        Args:
-            repo_id: The repository id
-            repo_type: The type of repository, default is 'model'
-            allow_patterns: Patterns to filter which files to download
-            token: The hub token
-            **kwargs: Additional arguments passed to _snapshot_download
-
-        Returns:
-            The local directory path containing downloaded files
-        """
-        requires('modelscope')
-        cls.try_login(token)
-        import inspect
-        from modelscope.hub.snapshot_download import _snapshot_download
-
-        # Build download arguments
-        download_kwargs = {'repo_id': repo_id, 'repo_type': repo_type, 'allow_patterns': allow_patterns, **kwargs}
-
-        # Add token parameter only if supported by the function signature
-        if token is not None:
-            sig = inspect.signature(_snapshot_download)
-            if 'token' in sig.parameters:
-                download_kwargs['token'] = token
-            else:
-                print('Token parameter is not supported by current modelscope version. '
-                      'Please upgrade to modelscope >= 1.34.0 for token-based authentication.')
-
-        return _snapshot_download(**download_kwargs)
-
     @staticmethod
     def add_patterns_to_file(repo,
                              file_name: str,
@@ -550,14 +505,13 @@ class MSHub(HubOperation):
 class HFHub(HubOperation):
 
     @classmethod
-    def try_login(cls, token: Optional[str] = None) -> bool:
-        pass
-
-    @classmethod
     def create_model_repo(cls, repo_id: str, token: Optional[str] = None, private: bool = False) -> str:
         requires('huggingface_hub')
         from huggingface_hub.hf_api import api
-        return api.create_repo(repo_id, token=token, private=private)
+
+        # exist_ok: a re-run export pushes onto a repo it created the first time; the MS path
+        # tolerates the same through its HTTPError branch below.
+        return api.create_repo(repo_id, token=token, private=private, exist_ok=True)
 
     @classmethod
     def push_to_hub(cls,
@@ -630,27 +584,3 @@ class HFHub(HubOperation):
             ignore_patterns=ignore_patterns,
             token=token,
             **kwargs)
-
-    @classmethod
-    def download_file(cls,
-                      repo_id: str,
-                      repo_type: str = 'model',
-                      allow_patterns: Optional[Union[List[str], str]] = None,
-                      token: Optional[str] = None,
-                      **kwargs) -> str:
-        """Download specific files from HuggingFace hub
-
-        Args:
-            repo_id: The repository id
-            repo_type: The type of repository, default is 'model'
-            allow_patterns: Patterns to filter which files to download
-            token: The hub token
-            **kwargs: Additional arguments passed to snapshot_download
-
-        Returns:
-            The local directory path containing downloaded files
-        """
-        requires('huggingface_hub')
-        from huggingface_hub import snapshot_download
-        return snapshot_download(
-            repo_id=repo_id, repo_type=repo_type, allow_patterns=allow_patterns, token=token, **kwargs)

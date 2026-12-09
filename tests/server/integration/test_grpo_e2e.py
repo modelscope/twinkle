@@ -1,21 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""GRPO (Group Relative Policy Optimization) E2E integration tests.
-
-Tests GRPO training across all 4 combinations:
-  - Twinkle client x (transformers | megatron)
-  - Tinker client x (transformers | megatron)
-
-Backend selection via env var TWINKLE_TEST_BACKEND (default: transformers).
-Requires sampler service to be running.
-
-## How to run
-
-    # Start server (must include sampler)
-    python tests/server/start_e2e_server.py --config tests/server/config/server_config_4b_e2e.yaml
-
-    # Run GRPO tests
-    TWINKLE_TEST_GPU_E2E=1 TWINKLE_TEST_BACKEND=transformers pytest tests/server/integration/test_grpo_e2e.py -v
-"""
+"""Requires a running server with sampler; set TWINKLE_TEST_GPU_E2E=1, backend via TWINKLE_TEST_BACKEND."""
 from __future__ import annotations
 
 import os
@@ -66,9 +50,7 @@ SYSTEM_PROMPT = ('You are a helpful math assistant. Solve the problem with minim
                  'and put your final answer within \\boxed{}.')
 
 
-# ═══════════════════════════════════════════════════════════════════════════
 # Reward Functions (lightweight versions for E2E testing)
-# ═══════════════════════════════════════════════════════════════════════════
 
 def compute_rewards(trajectories: List[Dict[str, Any]]) -> Tuple[List[float], List[float]]:
     """Compute accuracy and brevity rewards for GSM8K.
@@ -103,25 +85,14 @@ def compute_rewards(trajectories: List[Dict[str, Any]]) -> Tuple[List[float], Li
     return total_rewards, accuracy_rewards
 
 
-# ═══════════════════════════════════════════════════════════════════════════
 # Test: GRPO via Twinkle client
-# ═══════════════════════════════════════════════════════════════════════════
 
 def test_grpo_twinkle():
     """GRPO training via Twinkle client (model.save + sampler + forward_backward).
 
-    Flow per step:
-      1. model.save(is_sampler=True) -> adapter_uri
-      2. sampler.sample(inputs, adapter_uri, num_samples=N)
-      3. Compute rewards + advantages
-      4. model.forward_backward(inputs, advantages, old_logps)
-      5. model.clip_grad_and_step()
-
-    Pass criteria:
-    - Sampling returns non-empty completions
-    - forward_backward completes without timeout
-    - Metrics are valid (non-NaN/Inf)
-    - No NCCL hang
+    Per step: save sampler weights, sample, compute rewards/advantages,
+    forward_backward, clip_grad_and_step. Pass criteria: non-empty completions,
+    no timeouts, valid metrics, no NCCL hang.
     """
     from twinkle.advantage import GRPOAdvantage
     from twinkle.dataloader import DataLoader
@@ -153,10 +124,18 @@ def test_grpo_twinkle():
     # Training loop
     current_adapter_uri = None
     step = 0
+    # A batch with no learning signal trains nothing, so it must not count toward GRPO_TRAIN_STEPS.
+    # Budget the retries separately so an all-degenerate dataloader fails instead of "passing".
+    attempts = 0
+    max_attempts = GRPO_TRAIN_STEPS * 4
 
     for batch in dataloader:
         if step >= GRPO_TRAIN_STEPS:
             break
+        attempts += 1
+        assert attempts <= max_attempts, (
+            f'grpo_twinkle: exhausted {max_attempts} batches with only {step} trained steps '
+            f'(need {GRPO_TRAIN_STEPS}) -- no learning signal')
 
         prompts = batch if isinstance(batch, list) else [batch]
 
@@ -203,8 +182,7 @@ def test_grpo_twinkle():
 
         # Skip if all advantages are zero (no learning signal)
         if all(abs(a) < 1e-8 for a in advantages):
-            log(f'[step {step + 1}] All advantages zero, skipping (still counts as success)')
-            step += 1
+            log(f'[step {step + 1}] All advantages zero, skipping (does NOT count as a trained step)')
             continue
 
         # Step 4: forward_backward with GRPO loss
@@ -230,30 +208,19 @@ def test_grpo_twinkle():
         step += 1
         log(f'[step {step}] Complete. accuracy_rewards={accuracy_rewards[:4]}')
 
-    assert step >= GRPO_TRAIN_STEPS, f'Expected {GRPO_TRAIN_STEPS} steps, completed {step}'
+    assert step >= GRPO_TRAIN_STEPS, (
+        f'Expected {GRPO_TRAIN_STEPS} TRAINED steps (optimizer actually stepped), completed {step}')
     log(f'test_grpo_twinkle PASSED (backend={backend})')
 
 
-# ═══════════════════════════════════════════════════════════════════════════
 # Test: GRPO via Tinker client
-# ═══════════════════════════════════════════════════════════════════════════
 
 def test_grpo_tinker():
     """GRPO training via Tinker client (save_weights_and_get_sampling_client).
 
-    Flow per step:
-      1. save_weights_and_get_sampling_client() -> sampling_client
-      2. sampling_client.sample(prompt, params, num_samples=N)
-      3. Compute rewards + advantages
-      4. Build Datums with logprobs + advantages
-      5. forward_backward (importance_sampling)
-      6. optim_step
-
-    Pass criteria:
-    - Sampling returns non-empty completions
-    - forward_backward completes without timeout
-    - Metrics are valid
-    - No NCCL hang
+    Per step: get sampling client, sample, compute rewards/advantages, build Datums,
+    forward_backward (importance_sampling), optim_step. Pass criteria: non-empty
+    completions, no timeouts, valid metrics, no NCCL hang.
     """
     from tinker import types
     from twinkle.advantage import GRPOAdvantage
@@ -283,10 +250,16 @@ def test_grpo_tinker():
     # Training loop
     sampling_client = None
     step = 0
+    attempts = 0
+    max_attempts = GRPO_TRAIN_STEPS * 4
 
     for batch in dataloader:
         if step >= GRPO_TRAIN_STEPS:
             break
+        attempts += 1
+        assert attempts <= max_attempts, (
+            f'grpo_tinker: exhausted {max_attempts} batches with only {step} trained steps '
+            f'(need {GRPO_TRAIN_STEPS}) -- no learning signal')
 
         prompts = batch if isinstance(batch, list) else [batch]
 
@@ -349,8 +322,7 @@ def test_grpo_tinker():
         ).tolist()
 
         if all(abs(a) < 1e-8 for a in advantages):
-            log(f'[step {step + 1}] All advantages zero, skipping')
-            step += 1
+            log(f'[step {step + 1}] All advantages zero, skipping (does NOT count as a trained step)')
             continue
 
         # Step 5: Build training Datums
@@ -384,8 +356,7 @@ def test_grpo_tinker():
             training_data.append(datum)
 
         if not training_data:
-            log(f'[step {step + 1}] No training data, skipping')
-            step += 1
+            log(f'[step {step + 1}] No training data, skipping (does NOT count as a trained step)')
             continue
 
         # Step 6: forward_backward with importance_sampling
@@ -404,7 +375,8 @@ def test_grpo_tinker():
         step += 1
         log(f'[step {step}] Complete. accuracy_rewards={accuracy_rewards[:4]}')
 
-    assert step >= GRPO_TRAIN_STEPS, f'Expected {GRPO_TRAIN_STEPS} steps, completed {step}'
+    assert step >= GRPO_TRAIN_STEPS, (
+        f'Expected {GRPO_TRAIN_STEPS} TRAINED steps (optimizer actually stepped), completed {step}')
     log(f'test_grpo_tinker PASSED (backend={backend})')
 
 

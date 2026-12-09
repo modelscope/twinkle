@@ -1,12 +1,24 @@
-# Copyright (c) Alibaba, Inc. and its affiliates.
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 import math
 import os
-from typing import Dict, List
+from typing import Dict, List, Optional
 
 from twinkle import DeviceGroup, Platform
 from twinkle.utils import get_logger
 
 logger = get_logger()
+
+
+def _allocation_address() -> str:
+    """Read the network address of the node on which an allocation probe actually runs."""
+    import ray
+
+    node_id = ray.get_runtime_context().get_node_id()
+    for node in ray.nodes():
+        if node['NodeID'] == node_id and node['Alive']:
+            return node['NodeManagerAddress']
+    raise RuntimeError('The allocated node is absent from the live runtime topology.')
 
 
 def _gpu_placement_group_cpus(node_cpu: int, nproc_per_node: int) -> int:
@@ -38,6 +50,7 @@ class ResourceManager:
         manager.group_configs = [group]
         manager.placement_groups = [placement_group]
         manager.cpu_placement_groups = []
+        manager.rank_placements = {}
         manager._external_allocation = True
         manager.device_groups = {
             group.name: [{
@@ -51,24 +64,44 @@ class ResourceManager:
                 'placement_group': placement_group,
                 'ray_address': str(ray.get_runtime_context().gcs_address)
             } for _ in devices]
+        manager._publish_addresses()
         return manager
 
-    def __init__(self, nproc_per_node: int, ncpu_proc_per_node: int, groups: List[DeviceGroup]):
-        # CPU placement group default strategy:
-        # - Old approach: use node_cpu//4 as CPU bundle per node, even if only 1~2 CPU processes are needed,
-        #   this creates a huge PG (e.g., 640 CPU node requests 160 CPU PG).
-        # - Ray PG uses "PACK" scheduling: once cluster has scattered CPU usage by other actors,
-        #   such large CPU PGs may stay pending forever, causing Serve replica's __init__ to hang.
-        # - New strategy: request based on "actual CPU processes needed on node * CPUs per process",
-        #   with node_cpu//4 as the upper bound.
+    @staticmethod
+    def infer_nproc_per_node(device_type: str, rank_span: int, nodes=None) -> int:
+        """The per-node device stride for a flat physical rank space, read from the Ray cluster.
+
+        Ranks map to (node, device) via ``rank // stride`` / ``rank % stride``. The stride is
+        ``min(rank_span, largest per-node device count any alive node reports)``. ``nodes`` is
+        ``ray.nodes()`` output (injected for tests).
+        """
+        if nodes is None:
+            import ray
+            nodes = ray.nodes()
+        per_node = max(
+            (int((node.get('Resources') or {}).get(device_type, 0)) for node in nodes if node.get('Alive', True)),
+            default=0,
+        )
+        if per_node <= 0:
+            raise ValueError(f'the device plan spans {rank_span} physical ranks, but no alive node of the Ray cluster '
+                             f'reports a {device_type}; start Ray on the run\'s nodes with their devices visible.')
+        return min(rank_span, per_node)
+
+    def __init__(self, nproc_per_node: Optional[int], ncpu_proc_per_node: int, groups: List[DeviceGroup]):
+        # CPU PG sizing: request actual processes * CPUs per process, capped at node_cpu//4;
+        # oversized PACK-scheduled CPU PGs can stay pending forever on a scattered cluster.
         cpu_pg_cpus_per_proc = int(os.environ.get('TWINKLE_CPU_PG_CPUS_PER_PROC', 1))
         cpu_pg_cpus_per_proc = max(cpu_pg_cpus_per_proc, 1)
 
         import ray
         from ray.util.placement_group import PlacementGroup
         all_ranks = []
+        shared_groups = []
         last_rank = -1
         cpu_proc_count = 0
+        group_names = [group.name for group in groups]
+        if len(group_names) != len(set(group_names)):
+            raise ValueError(f'DeviceGroup names must be unique, got {group_names}.')
         device_types = {group.device_type.upper() for group in groups} - {'CPU'}
         assert len(device_types) <= 1
 
@@ -77,23 +110,43 @@ class ResourceManager:
             device_type = 'CPU'
         else:
             device_type = next(iter(device_types))
-            device_type = Platform.get_platform(device_type).__name__
+            device_type = Platform.get_platform(device_type).ray_device_type()
 
         for group in groups:
             ranks = group.ranks
             if (group.device_type or '').upper() == 'CPU':
+                if group.shared:
+                    raise ValueError(f"CPU DeviceGroup '{group.name}' cannot be shared.")
                 assert isinstance(ranks, int), 'CPU group only supports integer ranks'
                 cpu_proc_count += ranks
                 continue
 
             if isinstance(ranks, int):
+                if group.shared:
+                    raise ValueError(
+                        f"Shared DeviceGroup '{group.name}' requires explicit physical ranks; got ranks={ranks}.")
                 ranks = list(range(last_rank + 1, last_rank + 1 + ranks))
-            all_ranks.extend(ranks)
+            ranks = list(ranks)
+            if not ranks:
+                raise ValueError(f"DeviceGroup '{group.name}' must contain at least one rank.")
             group.ranks = ranks
-            last_rank = ranks[-1]
+            if group.shared:
+                shared_groups.append(group)
+                continue
+            all_ranks.extend(ranks)
+            last_rank = max(last_rank, max(ranks))
 
-        assert len(set(all_ranks)) == len(all_ranks)  # no duplication
+        if len(set(all_ranks)) != len(all_ranks):
+            raise ValueError('Non-shared DeviceGroup ranks must not overlap.')
+        allocated_ranks = set(all_ranks)
+        for group in shared_groups:
+            missing = sorted(set(group.ranks) - allocated_ranks)
+            if missing:
+                raise ValueError(f"Shared DeviceGroup '{group.name}' references unallocated physical ranks {missing}; "
+                                 'shared ranks must be a subset of non-shared DeviceGroup ranks.')
         if device_type != 'CPU':
+            if nproc_per_node is None:
+                nproc_per_node = self.infer_nproc_per_node(device_type, max(all_ranks) + 1)
             # Calculate required nodes based on actual node indices spanned by all_ranks
             if all_ranks:
                 node_indices = [rank // nproc_per_node for rank in all_ranks]
@@ -124,8 +177,15 @@ class ResourceManager:
             if node_cpu // 4 >= ncpu_proc_per_node:
                 self.cpu_nodes.append(node)
 
-        assert self.nnodes <= len(
-            self.nodes), f'Not enough resources, required nodes: {self.nnodes}, available: {len(self.nodes)}'
+        assert self.nnodes <= len(self.nodes), (
+            f'Not enough resources, required nodes: {self.nnodes}, available: {len(self.nodes)}. '
+            f'The device plan allocates physical ranks {sorted(all_ranks)}, which at {nproc_per_node} '
+            f'{device_type}(s) per node spans {self.nnodes} node(s); only {len(self.nodes)} alive node(s) '
+            f'have at least {nproc_per_node} {device_type}(s) '
+            f'(per-node counts: '
+            f'{[int(n["Resources"].get(device_type, 0)) for n in ray.nodes() if n.get("Alive", True)]}). '
+            'Give the run more devices, or shrink the group widths -- auxiliary models (reference/teacher/'
+            'reward) plan disjoint devices on top of the trainer and sampler.')
 
         bundles = []
         cpu_bundles = []
@@ -199,12 +259,8 @@ class ResourceManager:
             for pg in self.placement_groups:
                 probe_options = {'placement_group': pg}
                 if device_type == 'GPU':
-                    # Ask Ray for the GPUs owned by this placement group.  A
-                    # no-GPU probe with NOSET_* only sees the node-global
-                    # CUDA_VISIBLE_DEVICES list, so independently initialized
-                    # Model and Sampler groups both select its first entry.
-                    # The probe is short-lived and releases the bundle before
-                    # component workers are created.
+                    # Ask Ray for the GPUs owned by this placement group: a no-GPU probe only
+                    # sees the node-global visible list and every group would select its first entry.
                     probe_options['num_gpus'] = nproc_per_node
                 else:
                     probe_options['resources'] = {device_type: nproc_per_node}
@@ -232,6 +288,17 @@ class ResourceManager:
             for node_rank, placement_group in zip(self.node_ranks, self.placement_groups):
                 self.node2pg[node_rank] = placement_group
 
+        # Placement of every allocated physical rank, so a pool can grow onto ranks another group owns
+        # (a sampler borrowing idle trainer devices).
+        self.rank_placements = {}
+        if device_type != 'CPU':
+            for rank in all_ranks:
+                node_rank = rank // nproc_per_node
+                self.rank_placements[rank] = {
+                    'gpu_rank': self.visible_devices[node_rank - self.min_node_idx][rank % nproc_per_node],
+                    'placement_group': self.node2pg[node_rank],
+                }
+
         self.device_groups = {}
         ray_address = str(ray.get_runtime_context().gcs_address)
         global_cpu_proc_idx = 0
@@ -240,9 +307,8 @@ class ResourceManager:
                 ranks = group.ranks
                 gpus_per_worker = getattr(group, 'gpus_per_worker', 1)
                 local_device_groups = []
-                # Use original ranks for GPU mapping so each DeviceGroup maps to
-                # the correct physical devices.  E.g. ranks=[2,3] with
-                # nproc_per_node=4 should map to gpu_rank [2,3], not [0,1].
+                # Use original ranks for GPU mapping: ranks=[2,3] with nproc_per_node=4 must
+                # map to gpu_rank [2,3], not [0,1].
                 normalized_ranks = list(ranks)
 
                 if gpus_per_worker > 1:
@@ -273,13 +339,18 @@ class ResourceManager:
                             dict(
                                 gpu_rank=gpu_ranks_local,
                                 placement_group=self.node2pg[node_rank],
-                                ray_address=ray_address))
+                                ray_address=ray_address,
+                                ranks=list(worker_ranks)))
                 else:
                     for alloc_rank in normalized_ranks:
                         node_rank = alloc_rank // nproc_per_node
                         gpu_rank = self.visible_devices[node_rank - self.min_node_idx][alloc_rank % nproc_per_node]
                         local_device_groups.append(
-                            dict(gpu_rank=[gpu_rank], placement_group=self.node2pg[node_rank], ray_address=ray_address))
+                            dict(
+                                gpu_rank=[gpu_rank],
+                                placement_group=self.node2pg[node_rank],
+                                ray_address=ray_address,
+                                ranks=[alloc_rank]))
 
                 self.device_groups[group.name] = local_device_groups
 
@@ -300,9 +371,29 @@ class ResourceManager:
                 self.device_groups[group.name] = local_device_groups
 
         self.group_configs = groups
+        self._publish_addresses()
         logger.info(f"nodes: {[n['NodeID'][:8] for n in self.nodes]}")
         logger.info(f'node_ranks: {self.node_ranks}')
         logger.info(f'node2pg keys: {list(self.node2pg.keys())}')
+
+    def _publish_addresses(self) -> None:
+        """Attach actual node addresses to every reusable allocation, including physical rank views."""
+        import ray
+        from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
+
+        groups = list(dict.fromkeys(self.placement_groups + self.cpu_placement_groups))
+        probe = ray.remote(_allocation_address)
+        refs = [
+            probe.options(num_cpus=0,
+                          scheduling_strategy=PlacementGroupSchedulingStrategy(placement_group=group)).remote()
+            for group in groups
+        ]
+        addresses = dict(zip(groups, ray.get(refs)))
+        for placements in self.device_groups.values():
+            for placement in placements:
+                placement['node_ip'] = addresses[placement['placement_group']]
+        for placement in self.rank_placements.values():
+            placement['node_ip'] = addresses[placement['placement_group']]
 
     @staticmethod
     def noset_env():

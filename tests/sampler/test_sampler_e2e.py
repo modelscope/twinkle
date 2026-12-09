@@ -1,20 +1,8 @@
 #!/usr/bin/env python
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""End-to-end tests for Sampler functionality.
+"""End-to-end Sampler tests; also runnable as a script (--test <name>).
 
-Usage:
-    # Run all tests
-    python test_sampler_e2e.py
-
-    # Run specific test
-    python test_sampler_e2e.py --test vllm_engine
-    python test_sampler_e2e.py --test vllm_batch
-    python test_sampler_e2e.py --test params_conversion
-
-Environment:
-    TWINKLE_MODEL_ID: Model to use (default: Qwen/Qwen2.5-0.5B)
-    TWINKLE_MAX_MODEL_LEN: Max model length (default: 512)
-    TWINKLE_SKIP_SLOW_TESTS: Set to 1 to skip slow tests (vllm/transformers engine) immediately
+Env: TWINKLE_MODEL_ID, TWINKLE_MAX_MODEL_LEN, TWINKLE_SKIP_SLOW_TESTS=1 to skip slow tests.
 """
 
 import argparse
@@ -29,8 +17,9 @@ os.environ.setdefault('TRUST_REMOTE_CODE', '1')
 MODEL_ID = os.environ.get('TWINKLE_MODEL_ID', 'Qwen/Qwen2.5-0.5B')
 MAX_MODEL_LEN = int(os.environ.get('TWINKLE_MAX_MODEL_LEN', '512'))
 
-pytestmark = pytest.mark.skip(
-    reason='Heavy vLLM/Transformers e2e sampler test (model download + GPU); not viable on dual-V100 CI, run manually.')
+# Heavy: real model load + GPU generation; tiered via tests/conftest.py so capable boxes run it
+# while CI ('not slow') and CPU-only boxes deselect/skip it (no hard skip).
+pytestmark = [pytest.mark.slow, pytest.mark.accel(1)]
 
 
 def _skip_slow_if_requested():
@@ -39,13 +28,29 @@ def _skip_slow_if_requested():
         pytest.skip('TWINKLE_SKIP_SLOW_TESTS=1')
 
 
+def _model_is_cached() -> bool:
+    """True when MODEL_ID sits in a local hub cache: ModelScope <cache>/models/<org>--<name> or HF hub."""
+    ms_cache = os.environ.get('MODELSCOPE_CACHE')
+    if ms_cache and os.path.isdir(os.path.join(ms_cache, 'models', MODEL_ID.replace('/', '--'))):
+        return True
+    hf_home = os.environ.get('HF_HOME', os.path.expanduser('~/.cache/huggingface'))
+    return os.path.isdir(os.path.join(hf_home, 'hub', f'models-{MODEL_ID.replace("/", "-")}'))
+
+
 def _skip_if_no_network(timeout: int = 5):
-    """Skip if HuggingFace is unreachable (avoids long hangs on model load)."""
+    """Skip only when the model must be downloaded but the hub is unreachable.
+
+    A warm cache resolves offline, so it is checked before probing the network.
+    """
+    if _model_is_cached():
+        return
+    host = 'https://www.modelscope.cn' if os.environ.get('VLLM_USE_MODELSCOPE', '').lower() == 'true' \
+        else 'https://huggingface.co'
     try:
         import urllib.request
-        urllib.request.urlopen('https://huggingface.co', timeout=timeout)
+        urllib.request.urlopen(host, timeout=timeout)
     except Exception as e:
-        pytest.skip(f'HuggingFace unreachable (timeout={timeout}s): {e}')
+        pytest.skip(f'{host} unreachable and {MODEL_ID} not cached (timeout={timeout}s): {e}')
 
 
 @pytest.mark.skipif(not __import__('torch').cuda.is_available(), reason='Requires CUDA')

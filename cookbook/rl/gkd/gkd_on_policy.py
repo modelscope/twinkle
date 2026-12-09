@@ -38,7 +38,7 @@ Environment variables (all optional):
     LR                – learning rate                        (default: 5e-5)
     N_SAMPLES         – samples per prompt                   (default: 1)
     GKD_BETA          – JSD beta (0=fwd KL, 1=rev KL)        (default: 0.5)
-    GKD_TEMPERATURE   – distillation temperature             (default: 1.0)
+    GKD_TEMPERATURE   – shared rollout/distillation temperature (default: 1.0)
     GKD_TOPK          – top-k vocab for teacher logprobs     (default: 64)
 """
 
@@ -51,7 +51,6 @@ from peft import LoraConfig
 import twinkle
 from twinkle import DeviceMesh, DeviceGroup, get_device_placement, get_logger
 from twinkle.checkpoint_engine import CheckpointEngineManager
-from twinkle.cli import CLI
 from twinkle.data_format import SamplingParams
 from twinkle.dataloader import DataLoader
 from twinkle.dataset import DatasetMeta, LazyDataset
@@ -61,27 +60,26 @@ from twinkle.preprocessor.olympiad_bench import OlympiadBenchProcessor
 from twinkle.sampler import vLLMSampler
 
 logger = get_logger()
-args = CLI.from_args()
 
 # ── Configuration ─────────────────────────────────────────────────────────────
-STUDENT_MODEL_ID = args.rl.student_model_id or 'ms://Qwen/Qwen3.5-4B'
-TEACHER_MODEL_ID = args.rl.teacher_model_id or 'ms://Qwen/Qwen3.5-9B'
-USE_MEGATRON = args.model.strategy != 'native_fsdp'
+STUDENT_MODEL_ID = 'ms://Qwen/Qwen3.5-4B'
+TEACHER_MODEL_ID = 'ms://Qwen/Qwen3.5-9B'
+USE_MEGATRON = True
 
-MODEL_GPUS = args.infra.model_gpus or 4
-SAMPLER_GPUS = args.infra.sampler_gpus or 2
+MODEL_GPUS = 4
+SAMPLER_GPUS = 2
 NUM_GPUS = MODEL_GPUS + 2*SAMPLER_GPUS
 
-MAX_NEW_TOKENS = args.sampling.max_tokens or 2048
-BATCH_SIZE = args.training.batch_size or 4
-MAX_STEPS = args.training.max_steps or 1000
-LEARNING_RATE = args.optimizer.learning_rate or 5e-5
-N_SAMPLES = args.sampling.num_samples
+MAX_NEW_TOKENS = 2048
+BATCH_SIZE = 4
+MAX_STEPS = 1000
+LEARNING_RATE = 5e-05
+N_SAMPLES = 1
 
-GKD_BETA = args.rl.gkd_beta
-GKD_TEMPERATURE = args.rl.gkd_temperature
-GKD_TOPK = args.rl.gkd_topk
-ADAPTER_NAME = args.lora.adapter_name or 'default'
+GKD_BETA = 0.5
+GKD_TEMPERATURE = 1.0
+GKD_TOPK = 64
+ADAPTER_NAME = 'default'
 
 # OlympiadBench subsets
 SUBSETS = [
@@ -272,10 +270,12 @@ def main():
         student_sampler.reset_encoder_cache()
 
         # 2. Student vLLM generates completions
-        sample_response = student_sampler.sample(batch, SamplingParams(max_tokens=MAX_NEW_TOKENS, temperature=1.0, num_samples=N_SAMPLES))
+        sample_response = student_sampler.sample(
+            batch, SamplingParams(max_tokens=MAX_NEW_TOKENS, temperature=GKD_TEMPERATURE, num_samples=N_SAMPLES))
         input_data = [seq.new_input_feature for response in sample_response for seq in response.sequences]
 
-        # 3. Teacher vLLM computes top-k prompt logprobs on generated sequences
+        # 3. Teacher vLLM computes top-k prompt logprobs on generated sequences.
+        # Prompt logprobs are fetched at T=1; GKDLoss applies GKD_TEMPERATURE to both distributions.
         teacher_response = teacher_sampler.sample(
             input_data,
             SamplingParams(max_tokens=0, temperature=1.0, prompt_logprobs=GKD_TOPK),

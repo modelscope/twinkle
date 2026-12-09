@@ -1,9 +1,8 @@
 # Message
 
-A message represents a single round of information in a model conversation. The message definition is:
+`Message` is one turn of a conversation, `Tool` is a tool definition declared to the model, and `ToolCall` is one tool call issued by the model. All three are `TypedDict`s and are plain dicts at runtime.
 
 ```python
-
 class FunctionCall(TypedDict, total=False):
     name: str
     arguments: Union[str, Dict[str, Any]]
@@ -13,6 +12,15 @@ class ToolCall(TypedDict, total=False):
     type: Literal['function']
     function: FunctionCall
 
+class FunctionSpec(TypedDict, total=False):
+    name: str
+    description: str
+    parameters: Union[str, Dict[str, Any]]
+
+class Tool(TypedDict, total=False):
+    type: Literal['function']
+    function: FunctionSpec
+
 class Message(TypedDict, total=False):
     role: Literal['system', 'user', 'assistant', 'tool']
     type: str
@@ -20,30 +28,30 @@ class Message(TypedDict, total=False):
     tool_calls: List[ToolCall]
     tool_call_id: str
     reasoning_content: str
-    images: Optional[List[Union[str, Any]]]
-    videos: Optional[List[Union[str, Any]]]
-    audios: Optional[List[Union[str, Any]]]
 ```
 
-Essentially, `Message` is a Dict. It contains several fields, with the following being strongly relevant to developers:
+## Message
 
-- role: Message type, including four types: 'system', 'user', 'assistant', 'tool'.
-  - system: System instruction message, only appears in the 0th message
-  - user: User input message
-  - assistant: Model reply message
-  - tool: Tool call result, similar to user message input to the model
-- content: Message body, if it contains multimodal information, then placeholders are needed:
-  - <image>: Image placeholder
-  - <video>: Video placeholder
-  - <audio>: Audio placeholder
+| Field | Meaning |
+|---|---|
+| `role` | `system` / `user` / `assistant` / `tool`. `tool` is a tool call result, returned to the model like a user message |
+| `content` | The body. With multimodal content, use the placeholders `<image>`, `<video>`, `<audio>`; the original media go in `images` / `videos` / `audios` of the `Trajectory`, and the template aligns them in placeholder order |
+| `tool_calls` | The list of tool calls issued by an assistant message |
+| `tool_call_id` | The `ToolCall.id` that a `tool` message corresponds to |
+| `reasoning_content` | The thinking segment of a reasoning model, stored separately from `content` |
 
-```text
-<image>The image shows a grassland with three rabbits on it.
+```python
+{'role': 'system', 'content': 'You are a helpful assistant.'}
+{'role': 'user', 'content': 'What is the weather of Beijing today?'}
+{'role': 'assistant', 'content': 'I need to call the weather api.',
+ 'tool_calls': [{'type': 'function', 'function': {'name': 'weather', 'arguments': {'city': 'Beijing'}}}]}
+{'role': 'tool', 'content': 'Sunny', 'tool_call_id': 'call_1'}
 ```
 
-- tool_calls: Tool call list, information output by the model to the user, usually parsed from the content corresponding to assistant.
-  - ToolCall matches the OpenAI chat-completion schema: the outer dict is `{type: "function", function: {...}}`, with the tool name at `function.name`. `arguments` must be a dict at chat-template render time (dispatch also accepts a JSON string).
+## ToolCall
 
-- images: Original image information contained in the message
-- videos: Original video information contained in the message
-- audios: Original audio information contained in the message
+Aligned with the OpenAI chat-completion protocol: the outer layer is `{type: 'function', function: {...}}`, `function.name` is the tool name, and `function.arguments` is a dict when rendered by the chat template. A JSON string is also accepted when dispatching to a tool.
+
+## Tool
+
+Tools declared to the model, in the OpenAI shape: `{'type': 'function', 'function': {'name', 'description', 'parameters'}}`, where `parameters` is a JSON Schema.

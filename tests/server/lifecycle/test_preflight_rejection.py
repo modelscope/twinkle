@@ -1,21 +1,15 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Decision_Boundary tests: preflight rejects with real status codes and zero writes.
-
-Covers the case where a rejected request writes no future record, plus the
-TwinkleServerError handler wire shape. No Ray or GPU is involved: the
-task queue is driven with a spy state that counts ``store_future_status`` calls.
-"""
 from __future__ import annotations
 
 import pytest
 from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 
-from twinkle.server.deployment import twinkle_server_error_handler
-from twinkle.server.exceptions import (BatchSizeError, InputTokensExceededError, RateLimitExceededError,
+from twinkle_server.deployment import twinkle_server_error_handler
+from twinkle_server.exceptions import (BatchSizeError, InputTokensExceededError, RateLimitExceededError,
                                        RequestRejectedError, TwinkleServerError)
-from twinkle.server.config.task_queue import TaskQueueConfig
-from twinkle.server.task_queue.mixin import TaskQueueMixin
+from twinkle_server.config.task_queue import TaskQueueConfig
+from twinkle_server.task_queue.mixin import TaskQueueMixin
 
 
 class _SpyState:

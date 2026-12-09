@@ -1,26 +1,17 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Request / response models for the twinkle-native model endpoints.
+"""Request/response models for the twinkle-native model endpoints, shared by client and server.
 
-One declaration per endpoint, shared by Twinkle_Client and the server handler, so
-there is a single answer to "what may this endpoint receive". Every field carries a
-role (see :mod:`twinkle.protocol.types.base`):
-
-- plain fields are **control** fields: the handler consumes them or passes them as a
-  named argument, and they are never re-forwarded through ``**backend_kwargs``;
-- :func:`backend_kwarg` / :func:`backend_only` fields are forwarded to the backend
-  when their value is not ``None``;
-- :func:`passthrough` fields are declared dicts whose keys are dynamic (plugin
-  constructor / loss arguments) and are flattened into the backend kwargs.
-
-Requests are strict: an unknown top-level field is a typo and fails with 422 before
-the task is enqueued. That is only safe because dynamic parameters have a declared
-home -- the passthrough regions -- so strictness never blocks a legitimate
-user-supplied argument.
+Field roles: plain fields are control (never re-forwarded through ``**backend_kwargs``);
+``backend_kwarg``/``backend_only`` fields forward when not None; ``passthrough`` dicts flatten
+into backend kwargs. Requests are strict (unknown top-level fields fail 422); dynamic
+parameters have a declared home in the passthrough regions.
 """
 from __future__ import annotations
 
-from pydantic import Field, JsonValue, field_validator, model_validator
-from typing import Any, Dict, List, Optional, Union
+import hashlib
+import json
+from pydantic import UUID4, Field, JsonValue, StrictInt, field_validator, model_validator
+from typing import Annotated, Any, Dict, List, Literal, Optional, Union
 
 from .base import ResponseModel, StrictRequest, backend_kwarg, backend_only, passthrough
 from .component import DataRef
@@ -33,9 +24,7 @@ class CreateRequest(StrictRequest):
     training_handles: bool = False
 
 
-# --------------------------------------------------------------------------- #
-# Control-plane requests
-# --------------------------------------------------------------------------- #
+# --- Control-plane requests ---
 
 
 class TrainingRequest(StrictRequest):
@@ -45,14 +34,30 @@ class TrainingRequest(StrictRequest):
     adapter_name: str
 
 
+_Temperature = Annotated[float, Field(strict=True, gt=0, allow_inf_nan=False)]
+
+
+class TaskHeadTemperatureUpdate(StrictRequest):
+    global_temperature: _Temperature | None = None
+    kind_temperatures: list[_Temperature] = Field(min_length=1)
+
+
+class TaskHeadTemperaturesRequest(TrainingRequest):
+    """Read the bound head's temperatures, or replace them if update is supplied."""
+
+    update: TaskHeadTemperatureUpdate | None = None
+
+
+class TaskHeadTemperaturesResponse(ResponseModel):
+    temperatures: TaskHeadTemperatureUpdate | None
+
+
 class AdapterRequest(TrainingRequest):
     """The shared shape of an adapter-scoped operation.
 
-    ``seq_id`` is an idempotency key, not a backend parameter: the submit shell
-    claims ``(session, adapter, seq_id)`` before enqueueing so a retried
-    gradient-mutating call is applied at most once. It must stay a declared field --
-    under ``extra='forbid'`` an undeclared ``seq_id`` would be rejected outright,
-    which would silently disable that dedup.
+    ``seq_id`` is an idempotency key (the submit shell claims ``(session, adapter, seq_id)``
+    before enqueueing), not a backend parameter; it must stay declared or ``extra='forbid'``
+    would reject it and silently disable dedup.
     """
 
     seq_id: int | None = None
@@ -74,12 +79,7 @@ class LrStepRequest(AdapterRequest):
 
 
 class ClipGradNormRequest(AdapterRequest):
-    """Body of ``POST /twinkle/clip_grad_norm``.
-
-    Bound to its own model rather than the bare :class:`AdapterRequest`: the endpoint
-    has always read these two values, and sharing a model with the parameterless ops
-    meant the schema could not say so.
-    """
+    """Body of ``POST /twinkle/clip_grad_norm``."""
 
     max_grad_norm: float = Field(default=1.0, gt=0)
     norm_type: int = Field(default=2, gt=0)
@@ -97,22 +97,29 @@ class CalculateMetricRequest(TrainingRequest):
     is_training: bool = True
 
 
-# --------------------------------------------------------------------------- #
-# Inline forward family
-#
-# Three endpoints, three models. They were one shared model, which meant the schema
-# could not express that only the gradient-mutating variants take ``seq_id`` or that
-# ``forward_only`` does not need an adapter -- the handler had to carry that
-# knowledge instead, as a second source of truth.
-#
-# ``ForwardBackwardRequest`` is deliberately NOT the name of the fwd-bwd model:
-# ``tinker.types.ForwardBackwardRequest`` already exists and two handlers import a
-# module named ``types`` from each package, so a same-named model would be
-# distinguishable only by import alias.
-# --------------------------------------------------------------------------- #
+# Inline forward family: one model per endpoint. Do NOT name the fwd-bwd model
+# ``ForwardBackwardRequest`` -- tinker.types already exports that name.
 
 
-class _InlineForwardBase(TrainingRequest):
+class _ForwardBase(TrainingRequest):
+    """Routing controls and dynamic loss parameters shared by inline and data-plane forwards."""
+
+    router_replay_mode: Literal['disabled', 'R2', 'R3'] | None = backend_kwarg(default=None)
+    router_replay_action: str | None = Field(default=None, description='Unsupported; use router_replay_mode')
+    loss_kwargs: dict[str, JsonValue] = passthrough()
+
+    @model_validator(mode='after')
+    def validate_router_replay_parameters(self) -> _ForwardBase:
+        if self.router_replay_action is not None:
+            raise ValueError('router_replay_action is no longer supported; use router_replay_mode')
+        misplaced = {'router_replay_mode', 'router_replay_action'}.intersection(self.loss_kwargs)
+        if misplaced:
+            raise ValueError(f'{", ".join(sorted(misplaced))} must not be passed in loss_kwargs; '
+                             'use the top-level router_replay_mode field')
+        return self
+
+
+class _InlineForwardBase(_ForwardBase):
     """Fields common to the three inline forward endpoints."""
 
     inputs: WireInputBatch
@@ -123,12 +130,6 @@ class _InlineForwardBase(TrainingRequest):
     gradient_accumulation_steps: int | None = backend_kwarg(default=None, ge=1)
     # Read only by the transformers backend.
     sampling_masks: JsonValue | None = backend_only('transformers', default=None)
-    router_replay_action: str | None = backend_only('transformers', default=None)
-    # Loss inputs (``advantages`` / ``old_logps`` / ``ref_outputs`` / ...). Their key
-    # set is decided by the configured Loss, so they get a declared dict rather than
-    # top-level fields; the flattening in ``backend_kwargs`` keeps the backend call
-    # shape identical to before.
-    loss_kwargs: dict[str, JsonValue] = passthrough()
 
 
 class ForwardRequest(_InlineForwardBase):
@@ -140,12 +141,18 @@ class ForwardRequest(_InlineForwardBase):
 class ForwardOnlyRequest(_InlineForwardBase):
     """Body of ``POST /twinkle/forward_only``: no graph, no gradients.
 
-    An existing ``adapter_name`` supplies the template and adapter context, even when
-    ``disable_lora`` requests base-weight inference. There is no ``seq_id`` because
-    nothing is mutated to be idempotent about.
+    ``adapter_name`` supplies the template and adapter context even with ``disable_lora``;
+    no ``seq_id`` because nothing is mutated.
     """
 
     disable_lora: bool | None = backend_kwarg(default=None)
+    continuation_token_ids: list[list[StrictInt]] | None = Field(
+        default=None, description='One exact, already-generated reply per text trajectory to score')
+    distillation_topk: StrictInt | None = backend_only(
+        'transformers',
+        default=None,
+        ge=2,
+        description='Return only the top token IDs and their logprobs normalized over those candidates')
 
 
 class ForwardBackwardTaskRequest(_InlineForwardBase):
@@ -156,16 +163,11 @@ class ForwardBackwardTaskRequest(_InlineForwardBase):
     loss_scale: float | None = backend_kwarg(default=None)
 
 
-# --------------------------------------------------------------------------- #
-# Data-plane forward family
-#
-# ``input_refs`` / ``input_field`` / ``kwarg_fields`` are control fields: the handler
-# resolves them into rows and bound kwargs. No wire schema applies to a ``DataRef`` --
-# it is an opaque handle and the rows it points at never travel in this body.
-# --------------------------------------------------------------------------- #
+# Data-plane forward family: ``input_refs``/``input_field``/``kwarg_fields`` are control fields;
+# a DataRef is an opaque handle -- its rows never travel in this body.
 
 
-class DataPlaneForwardRequest(TrainingRequest):
+class DataPlaneForwardRequest(_ForwardBase):
     """Body of the ``*_from_data_plane`` forward endpoints."""
 
     input_refs: list[DataRef] = Field(min_length=1)
@@ -180,16 +182,10 @@ class DataPlaneForwardRequest(TrainingRequest):
     disable_lora: bool | None = backend_kwarg(default=None)
     micro_batch_size: int | None = backend_kwarg(default=None, ge=1)
     gradient_accumulation_steps: int | None = backend_kwarg(default=None, ge=1)
-    loss_kwargs: dict[str, JsonValue] = passthrough()
 
 
-class DataPlaneForwardOnlyRequest(TrainingRequest):
-    """Body of ``POST /twinkle/forward_only_from_data_plane``.
-
-    This endpoint is read-only, so it deliberately has no ``seq_id`` idempotency
-    key. Its fields are declared directly rather than inherited from the
-    gradient-mutating data-plane request.
-    """
+class DataPlaneForwardOnlyRequest(_ForwardBase):
+    """Body of ``POST /twinkle/forward_only_from_data_plane``: read-only, so no ``seq_id``."""
 
     input_refs: list[DataRef] = Field(min_length=1)
     input_field: str | None = None
@@ -200,7 +196,6 @@ class DataPlaneForwardOnlyRequest(TrainingRequest):
     disable_lora: bool | None = backend_kwarg(default=None)
     micro_batch_size: int | None = backend_kwarg(default=None, ge=1)
     gradient_accumulation_steps: int | None = backend_kwarg(default=None, ge=1)
-    loss_kwargs: dict[str, JsonValue] = passthrough()
     output_ref: DataRef | None = None
     output_fields: dict[str, str] = Field(default_factory=dict)
 
@@ -211,17 +206,8 @@ class DataPlaneForwardOnlyRequest(TrainingRequest):
         return self
 
 
-# --------------------------------------------------------------------------- #
-# Plugin setters
-#
-# Each takes the plugin identifier as a control field (the handler passes it
-# positionally) plus one passthrough region for the plugin's constructor arguments.
-# The passthrough keys are forwarded to the plugin as given -- there is no spelling
-# check against a sibling ``target``: signature reflection cannot see a parameter a
-# plugin reads straight out of ``**kwargs`` (``InputProcessor`` does this with
-# ``padding_side``), so any such check rejects valid requests. A misspelt argument
-# therefore surfaces from the plugin itself.
-# --------------------------------------------------------------------------- #
+# Plugin setters: plugin id as a control field plus one passthrough region for constructor args.
+# No spelling check on passthrough keys: plugins may read args straight from **kwargs.
 
 
 class SetLossRequest(TrainingRequest):
@@ -242,14 +228,19 @@ class SetLrSchedulerRequest(TrainingRequest):
 class SetTemplateRequest(TrainingRequest):
     """Body of ``POST /twinkle/set_template``.
 
-    No top-level ``model_id``: the backend always overrides it with its own
-    ``tokenizer_id``, so a declared field would advertise a parameter that has no
-    effect. Callers that pass ``model_id`` reach the template constructor through
-    ``init_kwargs`` like any other template argument.
+    No top-level ``model_id`` (the backend overrides it with its own ``tokenizer_id``);
+    callers pass it through ``init_kwargs`` like any other template argument.
     """
 
     template_cls: str
     init_kwargs: dict[str, JsonValue] = passthrough()
+
+    @field_validator('template_cls')
+    @classmethod
+    def registered_template_name(cls, value):
+        if not value.isidentifier():
+            raise ValueError('HTTP template setup requires a registered class name, not a source path')
+        return value
 
 
 class SetProcessorRequest(TrainingRequest):
@@ -268,17 +259,22 @@ class ApplyPatchRequest(TrainingRequest):
     init_kwargs: dict[str, JsonValue] = passthrough()
 
 
-# --------------------------------------------------------------------------- #
-# Checkpoint I/O and adapter lifecycle
-# --------------------------------------------------------------------------- #
+# --- Checkpoint I/O and adapter lifecycle ---
 
 
 class SaveRequest(TrainingRequest):
     name: str | None = None
+    client_save_id: UUID4 | None = None
     save_optimizer: bool = False
-    is_sampler: bool = False  # If True, delete existing sampler weights before saving
+    is_sampler: bool = False
     consumed_train_samples: int | None = backend_kwarg(default=None, ge=0)
     merge_lora: bool | None = backend_only('megatron', default=None)
+
+    def tracked_request_id(self) -> str | None:
+        if self.client_save_id is None:
+            return None
+        payload = json.dumps(self.model_dump(mode='json'), sort_keys=True, separators=(',', ':'))
+        return 'req_save_' + hashlib.sha256(payload.encode()).hexdigest()
 
 
 class LoadRequest(TrainingRequest):
@@ -309,23 +305,18 @@ class AddAdapterRequest(StrictRequest):
 
 
 class UploadToHubRequest(StrictRequest):
-    """Body of ``POST /twinkle/upload_to_hub``.
-
-    No ``async_upload``: the server always runs the upload as a background task and
-    the client waits through the future layer, so the flag could only ever be ignored.
-    """
+    """Body of ``POST /twinkle/upload_to_hub``; the server always uploads as a background task."""
 
     checkpoint_dir: str | dict[str, Any]
     hub_model_id: str
     hub_token: str | None = None
+    client_upload_id: str | None = Field(default=None, min_length=1, max_length=128)
 
     @field_validator('checkpoint_dir', mode='before')
     @classmethod
     def extract_checkpoint_dir(cls, v):
-        """Accept a ``save`` response dict and take its twinkle path.
-
-        Raises a validation error -- not ``KeyError`` -- when the key is absent, so a
-        wrong-shaped dict is a 422 naming the missing key instead of a 500.
+        """Accept a ``save`` response dict and take its twinkle path; a missing key raises a
+        validation error (422 naming the key), not a KeyError (500).
         """
         if isinstance(v, dict):
             if 'twinkle_path' not in v:
@@ -334,9 +325,7 @@ class UploadToHubRequest(StrictRequest):
         return v
 
 
-# --------------------------------------------------------------------------- #
-# Response models
-# --------------------------------------------------------------------------- #
+# --- Response models ---
 
 
 class OkResponse(ResponseModel):
@@ -345,7 +334,7 @@ class OkResponse(ResponseModel):
 
 
 class ModelResult(ResponseModel):
-    """Generic result wrapper; ``ModelResult`` is the retained historical public name."""
+    """Generic result wrapper."""
     result: Any
 
 
@@ -380,6 +369,11 @@ class GetTrainConfigsResponse(ResponseModel):
 class CalculateMetricResponse(ResponseModel):
     """Response for /calculate_metric endpoint (returns Dict)."""
     result: dict[str, Any]
+
+
+class UploadToHubResponse(ResponseModel):
+    repo_id: str
+    revision: str
 
 
 class SaveResponse(ResponseModel):

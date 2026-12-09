@@ -35,7 +35,6 @@ _LEGACY_PUBLIC_NAME_OVERLAP = frozenset({
     'TrainingRun',
     'TrainingRunsResponse',
     'WeightsInfoResponse',
-    'checkpoint',
 })
 
 

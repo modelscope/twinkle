@@ -1,8 +1,7 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-
 # reference from https://github.com/volcengine/verl/blob/main/verl/utils/vllm/patch.py
-# To support different vLLM versions, we add the model into SUPPORTED_MOE_MODELS separately to avoid triggering
-# unsupported issues.
+
+# Register each MoE model separately so an unsupported vLLM version only skips that model.
 from .base import Patch
 
 SUPPORTED_MOE_MODELS = []
@@ -71,22 +70,8 @@ def patch_qwen35_moe_is_3d_moe_weight_false() -> None:
 class VLLMMoEWeights(Patch):
 
     def __call__(self, model, **kwargs):
-        # this is a work around to load the weight of vllm fused moe model
-        # it is from a bug from vllm 0.8.2
-        # all the weights are supposed to have a weight_loader, but the moe weights
-        # do not have a weight_loader, so we need to patch it
-        # (True, 'model.embed_tokens.weight')
-        # (True, 'model.layers.0.self_attn.qkv_proj.weight')
-        # (True, 'model.layers.0.self_attn.qkv_proj.bias')
-        # (True, 'model.layers.0.self_attn.o_proj.weight')
-        # (True, 'model.layers.0.mlp.gate.weight')
-        # (True, 'model.layers.0.mlp.shared_expert.gate_up_proj.weight')
-        # (True, 'model.layers.0.mlp.shared_expert.down_proj.weight')
-        # (False, 'model.layers.0.mlp.shared_expert_gate.weight')   use default
-        # (False, 'model.layers.0.input_layernorm.weight')          use default
-        # (False, 'model.layers.0.post_attention_layernorm.weight') use default
-        # (False, 'model.layers.0.mlp.experts.w13_weight')          use mlp.experts.weight_loader
-        # (False, 'model.layers.0.mlp.experts.w2_weight')          use mlp.experts.weight_loader
+        # Work around vllm 0.8.2 fused-MoE weights lacking a weight_loader:
+        # assign the experts' weight_loader to the w13/w2 params below.
 
         # Early return if no MOE models are supported
         if not SUPPORTED_MOE_MODELS:
@@ -108,14 +93,18 @@ class VLLMMoEWeights(Patch):
 
         DEFAULT_MLP_ATTR = 'mlp'
 
-        # Get inner model (either model.model or model.language_model)
+        # Resolve the inner model without raising: non-MoE/pooling models expose neither attribute
+        # and this patch must stay a no-op for them.
         inner_model = getattr(model, 'model', None) or getattr(model, 'language_model', None)
-        if inner_model is None:
-            raise ValueError("The provided model does not have a valid 'model' or 'language_model' attribute.")
 
         if not isinstance(model, tuple(SUPPORTED_MOE_MODELS)) and not isinstance(inner_model,
                                                                                  tuple(SUPPORTED_MOE_MODELS)):
             return
+
+        # Only a confirmed fused-MoE model is required to expose an inner stack to walk; reaching here
+        # with inner_model None means a supported MoE type arrived malformed, which is a real error.
+        if inner_model is None:
+            raise ValueError("The provided model does not have a valid 'model' or 'language_model' attribute.")
 
         # TODO(@leisuzz): class Qwen3MoeLLMForCausalLM is not available if VLLM version < 0.11.0,
         # will update the 'if statement' with 'isinstance' when verl commonly use VLLM version >= 0.11.0

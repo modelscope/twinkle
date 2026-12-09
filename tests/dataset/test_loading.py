@@ -1,13 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""
-Test dataset loading:
-1. Load local csv/json/jsonl (normal dataset mode)
-2. Load local csv/json/jsonl (iterable mode)
-3. Load HF dataset (normal mode)
-4. Load HF dataset (iterable mode)
-5. Load MS dataset (normal mode)
-6. Load MS dataset (iterable mode)
-"""
 import os
 import pytest
 from pathlib import Path
@@ -20,6 +11,20 @@ TEST_DATA_DIR = Path(__file__).parent / 'test_data'
 
 class TestLocalDatasetLoading:
     """Test local dataset loading (normal mode)"""
+
+    def test_remote_code_switch_applies_to_initial_and_added_datasets(self, monkeypatch):
+        calls = []
+
+        def load(meta, **kwargs):
+            calls.append((meta.dataset_id, kwargs['trust_remote_code']))
+            return {}
+
+        monkeypatch.setenv('TWINKLE_TRUST_REMOTE_CODE', '0')
+        monkeypatch.setattr(Dataset, '_load_dataset', staticmethod(load))
+        dataset = Dataset(DatasetMeta(dataset_id='initial'), trust_remote_code=True)
+        dataset.add_dataset(DatasetMeta(dataset_id='added'), trust_remote_code=True)
+
+        assert calls == [('initial', False), ('added', False)]
 
     def test_load_local_csv(self):
         """Test loading local CSV file"""
@@ -79,10 +84,9 @@ class TestLocalIterableDatasetLoading:
     def test_load_local_csv_iterable(self):
         """Test loading local CSV (iterable mode)"""
         csv_path = str(TEST_DATA_DIR / 'test.csv')
-        try:
-            dataset = IterableDataset(dataset_meta=DatasetMeta(dataset_id=csv_path))
-        except NotImplementedError as e:
-            pytest.xfail(f'Known limitation: streaming local file with num_proc is not supported: {e}')
+        # Local-file streaming must construct cleanly: Dataset._load_dataset keeps num_proc out of
+        # the streaming branch; a regression must fail here, not xfail.
+        dataset = IterableDataset(dataset_meta=DatasetMeta(dataset_id=csv_path))
         with pytest.raises(NotImplementedError):
             _ = len(dataset)
         items = self._iter_take(dataset, 4)
@@ -93,10 +97,8 @@ class TestLocalIterableDatasetLoading:
     def test_load_local_json_iterable(self):
         """Test loading local JSON (iterable mode)"""
         json_path = str(TEST_DATA_DIR / 'test.json')
-        try:
-            dataset = IterableDataset(dataset_meta=DatasetMeta(dataset_id=json_path))
-        except NotImplementedError as e:
-            pytest.xfail(f'Known limitation: streaming local file with num_proc is not supported: {e}')
+        # Local-file streaming must not raise NotImplementedError (num_proc stays out of that branch).
+        dataset = IterableDataset(dataset_meta=DatasetMeta(dataset_id=json_path))
         items = self._iter_take(dataset, 4)
         assert len(items) == 4
         assert items[0]['text'] == 'Hello world'
@@ -104,10 +106,8 @@ class TestLocalIterableDatasetLoading:
     def test_load_local_jsonl_iterable(self):
         """Test loading local JSONL (iterable mode)"""
         jsonl_path = str(TEST_DATA_DIR / 'test.jsonl')
-        try:
-            dataset = IterableDataset(dataset_meta=DatasetMeta(dataset_id=jsonl_path))
-        except NotImplementedError as e:
-            pytest.xfail(f'Known limitation: streaming local file with num_proc is not supported: {e}')
+        # Local-file streaming must not raise NotImplementedError (num_proc stays out of that branch).
+        dataset = IterableDataset(dataset_meta=DatasetMeta(dataset_id=jsonl_path))
         items = self._iter_take(dataset, 4)
         assert len(items) == 4
         assert items[0]['text'] == 'Hello world'

@@ -1,27 +1,34 @@
 # Filter
 
-The preprocessor is a script for data ETL. Its role is to convert messy, uncleaned data into standardized, cleaned data. The preprocessing method supported by Twinkle runs on the dataset.map method.
-
-The base class of Filter:
+A filter decides row by row whether a sample is kept, and runs through `dataset.filter`. `filter` is always called with `batched=False`, so a filter receives a **single-row dict** and returns a `bool`; rows that return `False` are dropped.
 
 ```python
-class DataFilter:
+from twinkle.preprocessor import DataFilter
+
+class MyFilter(DataFilter):
 
     def __call__(self, row) -> bool:
-        ...
+        return bool(row.get('query')) and bool(row.get('response'))
+
+dataset.filter(MyFilter)
+dataset.filter('ms://MyGroup/MyFilter')
 ```
 
-The format is to pass in a raw sample and output a `boolean`. Filter can occur before or after Preprocessor, used in combination:
-```python
-dataset.filter(...)
-dataset.map(...)
-dataset.filter(...)
-```
-
-Filter contains the __call__ method, which means you can use a function to replace the class:
+You can also write a plain function directly:
 
 ```python
 def my_custom_filter(row):
-    ...
-    return True
+    return len(row['response']) > 0
+
+dataset.filter(my_custom_filter)
 ```
+
+Filtering can happen before or after preprocessing, and the two can be combined:
+
+```python
+dataset.filter(...)      # drop dirty data first
+dataset.map(...)         # then normalize
+dataset.filter(...)      # filter once more after normalizing
+```
+
+> Distinguish the two `Filter` classes: `DataFilter` is the row-by-row boolean filter for `dataset.filter`; `twinkle.preprocessor.Filter` is the row-selection step of the quality pipeline (it implements `keep(row)` and returns `(kept, dropped)`), see [Preprocessor](Preprocessor.md).

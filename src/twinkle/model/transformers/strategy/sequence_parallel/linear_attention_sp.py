@@ -1,14 +1,20 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 import warnings
+from functools import wraps
 from importlib import import_module
+from inspect import signature, unwrap
 from transformers.utils.import_utils import is_causal_conv1d_available, is_flash_linear_attention_available
 from typing import Any, Optional, Tuple
 
+from twinkle.kernel.ops.fla import npu
 from twinkle.model.transformers.strategy.sequence_parallel.utils import (
     get_packed_cu_seqlens_from_sequence_parallel_context, head_to_seq_shard, seq_to_head_shard)
 from twinkle.patch import Patch
+from twinkle.utils.transformers_utils import iter_gated_delta_net_classes
 
 if is_flash_linear_attention_available():
     from fla.modules.convolution import causal_conv1d as _FLA_CAUSAL_CONV1D_FN
@@ -66,8 +72,12 @@ def _apply_conv_activation(x: torch.Tensor, activation) -> torch.Tensor:
     raise ValueError(f'Unsupported causal conv activation: {activation!r}')
 
 
-def _ensure_linear_attention_kernels(mod: torch.nn.Module):
-    """Bind causal_conv1d_fn and chunk_gated_delta_rule for SP forward."""
+def _linear_attention_kernels(mod: torch.nn.Module, hidden_states: torch.Tensor):
+    """Choose SP kernels without replacing the native HF layer's operators."""
+    on_npu = npu.is_npu_tensor(hidden_states)
+    npu_ops = npu.installed_fla_ops(mod)
+    if on_npu and npu_ops is not None:
+        return *npu_ops, False
 
     def _torch_causal_conv1d_fn(
         *,
@@ -79,17 +89,15 @@ def _ensure_linear_attention_kernels(mod: torch.nn.Module):
         backend=None,
         cu_seqlens=None,
     ):
-        # Fallback priority:
-        # 1. flash-linear-attention kernels handle padding_free/packed cu_seqlens and are selected above.
-        # 2. causal-conv1d package accelerates non-packed convolution when flash-linear-attention is unavailable.
-        # 3. plain torch conv1d is the final non-packed fallback.
+        # Fallback priority: flash-linear-attention (packed-aware, selected above) > causal-conv1d
+        # (non-packed) > plain torch conv1d.
         del backend
         if cu_seqlens is not None:
             raise NotImplementedError(
                 'Qwen3.5 linear attention sequence parallel with padding_free/packed inputs requires '
                 'flash-linear-attention. The torch fallback only supports non-packed sequences. '
                 'Please install flash-linear-attention or disable padding_free/packing.')
-        if _CAUSAL_CONV1D_FN is not None:
+        if not on_npu and _CAUSAL_CONV1D_FN is not None:
             out = _CAUSAL_CONV1D_FN(
                 x=x.transpose(1, 2).contiguous(),
                 weight=weight,
@@ -106,36 +114,16 @@ def _ensure_linear_attention_kernels(mod: torch.nn.Module):
         out = _apply_conv_activation(out[:, :, :seq_len], activation)
         return out.transpose(1, 2).contiguous()
 
-    # NPU: fla native causal_conv1d and chunk_gated_delta_rule
-    # are both patched by twinkle.kernel.ops.fla.npu at model initialization.
-    # No need to set them here - they are already bound on the module.
-    if getattr(mod, '_twinkle_npu_patched', False):
-        return False
-
-    if _FLA_CAUSAL_CONV1D_FN is not None and _FLA_CHUNK_GATED_DELTA_RULE is not None:
-        mod.causal_conv1d_fn = _FLA_CAUSAL_CONV1D_FN
-        mod.chunk_gated_delta_rule = _FLA_CHUNK_GATED_DELTA_RULE
-        return False
+    if not on_npu and _FLA_CAUSAL_CONV1D_FN is not None and _FLA_CHUNK_GATED_DELTA_RULE is not None:
+        return _FLA_CAUSAL_CONV1D_FN, _FLA_CHUNK_GATED_DELTA_RULE, False
 
     modeling_module = import_module(mod.__class__.__module__)
     torch_chunk_gated_delta_rule = getattr(modeling_module, 'torch_chunk_gated_delta_rule')
-    mod.causal_conv1d_fn = _torch_causal_conv1d_fn
-    mod.chunk_gated_delta_rule = torch_chunk_gated_delta_rule
+    if on_npu:
+        torch_chunk_gated_delta_rule = getattr(torch_chunk_gated_delta_rule, '__wrapped__',
+                                               torch_chunk_gated_delta_rule)
     warnings.warn(_SP_LINEAR_KERNEL_FALLBACK_WARNING, stacklevel=2)
-    return True
-
-
-def _iter_qwen35_gated_delta_net_classes():
-    class_specs = (
-        ('transformers.models.qwen3_5.modeling_qwen3_5', 'Qwen3_5GatedDeltaNet'),
-        ('transformers.models.qwen3_5_moe.modeling_qwen3_5_moe', 'Qwen3_5MoeGatedDeltaNet'),
-    )
-    for module_name, class_name in class_specs:
-        try:
-            modeling_module = import_module(module_name)
-            yield getattr(modeling_module, class_name)
-        except Exception:
-            continue
+    return _torch_causal_conv1d_fn, torch_chunk_gated_delta_rule, True
 
 
 def _get_local_conv_weights(
@@ -179,18 +167,28 @@ class Qwen3_5GatedDeltaNetUlyssesPatch(Patch):
         attention_mask: Optional[torch.Tensor] = None,
         sequence_parallel_context=None,
     ) -> torch.Tensor:
-        using_torch_fallback = _ensure_linear_attention_kernels(mod)
+        causal_conv1d, chunk_gated_delta_rule, using_torch_fallback = _linear_attention_kernels(mod, hidden_states)
         modeling_module = import_module(mod.__class__.__module__)
         apply_mask_to_padding_states = getattr(modeling_module, 'apply_mask_to_padding_states')
 
         local_attention_mask = attention_mask
-        if torch.is_tensor(attention_mask) and attention_mask.dim() == 2:
+        if _sp_is_enabled(sequence_parallel_context):
+            # New HF recurrent-mask helpers crop to the tail on every rank.
+            # Recover the owning batch's global mask before selecting this rank.
+            global_mask = sequence_parallel_context.extra_kwargs.get('attention_mask')
+            if torch.is_tensor(global_mask) and global_mask.dim() == 2:
+                local_attention_mask = global_mask
+        if torch.is_tensor(local_attention_mask) and local_attention_mask.dim() == 2:
             local_attention_mask = _get_local_padding_mask(
-                attention_mask,
+                local_attention_mask,
                 hidden_states.shape[1],
                 sequence_parallel_context,
             )
-        hidden_states = apply_mask_to_padding_states(hidden_states, local_attention_mask)
+            # Ulysses alignment padding can land in any local shard (even batch==1 shards that
+            # apply_mask_to_padding_states skips); mask padding rows explicitly in fwd and bwd.
+            hidden_states = hidden_states * local_attention_mask.to(hidden_states.dtype)[:, :, None]
+        else:
+            hidden_states = apply_mask_to_padding_states(hidden_states, local_attention_mask)
         batch_size, seq_len, _ = hidden_states.shape
 
         has_previous_state = bool(cache_params is not None and getattr(cache_params, 'has_previous_state', False))
@@ -263,7 +261,7 @@ class Qwen3_5GatedDeltaNetUlyssesPatch(Patch):
         if cache_params is not None:
             cache_params.conv_states[mod.layer_idx] = F.pad(
                 mixed_qkv.transpose(1, 2).contiguous(), (mod.conv_kernel_size - mixed_qkv.shape[1], 0))
-        mixed_qkv = mod.causal_conv1d_fn(
+        mixed_qkv = causal_conv1d(
             x=mixed_qkv,
             weight=conv_weight,
             bias=conv_bias,
@@ -305,7 +303,7 @@ class Qwen3_5GatedDeltaNetUlyssesPatch(Patch):
         }
         if packed_cu_seqlens is not None:
             chunk_kwargs['cu_seqlens'] = packed_cu_seqlens
-        core_attn_out, last_recurrent_state = mod.chunk_gated_delta_rule(query, key, value, **chunk_kwargs)
+        core_attn_out, last_recurrent_state = chunk_gated_delta_rule(query, key, value, **chunk_kwargs)
 
         if cache_params is not None:
             cache_params.recurrent_states[mod.layer_idx] = last_recurrent_state
@@ -325,31 +323,41 @@ class Qwen3_5GatedDeltaNetUlyssesPatch(Patch):
             raise NotImplementedError('Qwen3.5 linear attention sequence parallel does not support rp_world_size > 1 '
                                       '(derived ring attention).')
 
-        for gated_delta_net_cls in _iter_qwen35_gated_delta_net_classes():
+        for gated_delta_net_cls in iter_gated_delta_net_classes():
             if getattr(gated_delta_net_cls, '_twinkle_sp_linear_patched', False):
                 continue
 
             origin_forward = gated_delta_net_cls.forward
+            origin_param_names = tuple(signature(unwrap(origin_forward)).parameters)[2:]
 
+            @wraps(origin_forward)
             def sp_linear_forward(
                 mod,
                 hidden_states: torch.Tensor,
-                cache_params=None,
-                cache_position=None,
-                attention_mask: Optional[torch.Tensor] = None,
+                *args,
                 _origin_forward=origin_forward,
+                _origin_param_names=origin_param_names,
                 **extra_kwargs,
             ):
-                sequence_parallel_context = extra_kwargs.pop('sequence_parallel_context', sequence_parallel)
+                from . import _attention_context
+                if 'sequence_parallel_context' in extra_kwargs:
+                    sequence_parallel_context = extra_kwargs.pop('sequence_parallel_context')
+                else:
+                    sequence_parallel_context = _attention_context(mod)
                 if not _sp_is_enabled(sequence_parallel_context):
                     return _origin_forward(
                         mod,
                         hidden_states,
-                        cache_params=cache_params,
-                        cache_position=cache_position,
-                        attention_mask=attention_mask,
+                        *args,
                         **extra_kwargs,
                     )
+                bound = dict(zip(_origin_param_names, args))
+                cache_params = bound.get(
+                    'cache',
+                    bound.get('cache_params', extra_kwargs.get('cache', extra_kwargs.get('cache_params'))),
+                )
+                cache_position = bound.get('cache_position', extra_kwargs.get('cache_position'))
+                attention_mask = bound.get('attention_mask', extra_kwargs.get('attention_mask'))
                 return Qwen3_5GatedDeltaNetUlyssesPatch._run_forward(
                     mod,
                     hidden_states,

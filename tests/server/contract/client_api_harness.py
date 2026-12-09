@@ -1,27 +1,9 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""
-Client-API contract harness.
+"""Client-API contract harness: builds the five Serve apps and extracts their route surface as JSON.
 
-Builds the five FastAPI apps used by the Ray Serve deployments (Data Plane,
-Gateway, Model, Sampler, Processor) by registering their route-registration helpers against a
-fresh FastAPI instance, then extracts route paths, methods, parameters, and
-recursive request/response type shapes as a stable JSON dict.
-
-Used to:
-- snapshot the current surface into ``client_api_baseline.json`` before the
-  refactor begins, and
-- assert post-refactor equality (cross-cutting freeze guard).
-
-Notes:
-- The handler factories accept ``(app, self_fn)``; we pass a no-op ``self_fn``
-  because route registration only inspects the app object — the closures are
-  never invoked here.
-- We restrict the surface to the client-facing endpoints. The Tinker-public
-  surface on the Gateway is at ``/*`` (flat, by design), and the Twinkle
-  surface is at ``/twinkle/*`` everywhere. Internal ``/tinker/*`` routes
-  registered on Model and Sampler are also captured because the Gateway proxy
-  forwards Tinker compute requests to them — their request/response schemas
-  are part of the externally observed Tinker contract.
+Handler factories take (app, self_fn); a no-op self_fn suffices because the closures are never
+invoked. Internal /tinker/* routes on Model/Sampler are captured too: the Gateway proxies Tinker
+compute requests to them, so their schemas are part of the externally observed contract.
 """
 from __future__ import annotations
 
@@ -46,7 +28,7 @@ def _noop_self() -> None:
 
 
 def build_data_plane_app() -> FastAPI:
-    from twinkle.server.data_plane.handlers import register_data_plane_routes
+    from twinkle_server.data_plane.handlers import register_data_plane_routes
 
     app = FastAPI()
     register_data_plane_routes(app, _noop_self)
@@ -54,9 +36,9 @@ def build_data_plane_app() -> FastAPI:
 
 
 def build_gateway_app() -> FastAPI:
-    from twinkle.server.gateway.openai_handlers import _register_openai_routes
-    from twinkle.server.gateway.tinker_handlers import _register_gateway_tinker_routes
-    from twinkle.server.gateway.twinkle_handlers import _register_gateway_twinkle_routes
+    from twinkle_server.gateway.openai_handlers import _register_openai_routes
+    from twinkle_server.gateway.tinker_handlers import _register_gateway_tinker_routes
+    from twinkle_server.gateway.twinkle_handlers import _register_gateway_twinkle_routes
 
     app = FastAPI()
     _register_gateway_tinker_routes(app, _noop_self)
@@ -66,8 +48,8 @@ def build_gateway_app() -> FastAPI:
 
 
 def build_model_app() -> FastAPI:
-    from twinkle.server.model.tinker_handlers import _register_model_tinker_routes
-    from twinkle.server.model.twinkle_handlers import _register_model_twinkle_routes
+    from twinkle_server.model.tinker_handlers import _register_model_tinker_routes
+    from twinkle_server.model.twinkle_handlers import _register_model_twinkle_routes
 
     app = FastAPI()
     _register_model_tinker_routes(app, _noop_self)
@@ -76,8 +58,8 @@ def build_model_app() -> FastAPI:
 
 
 def build_sampler_app() -> FastAPI:
-    from twinkle.server.sampler.tinker_handlers import _register_tinker_sampler_routes
-    from twinkle.server.sampler.twinkle_handlers import _register_twinkle_sampler_routes
+    from twinkle_server.sampler.tinker_handlers import _register_tinker_sampler_routes
+    from twinkle_server.sampler.twinkle_handlers import _register_twinkle_sampler_routes
 
     app = FastAPI()
     _register_tinker_sampler_routes(app, _noop_self)
@@ -86,7 +68,7 @@ def build_sampler_app() -> FastAPI:
 
 
 def build_processor_app() -> FastAPI:
-    from twinkle.server.processor.twinkle_handlers import _register_processor_routes
+    from twinkle_server.processor.twinkle_handlers import _register_processor_routes
 
     app = FastAPI()
     _register_processor_routes(app, _noop_self)
@@ -216,17 +198,9 @@ def _model_name(annotation: Any) -> str | None:
 
 
 def extract_route_inventory() -> dict[str, dict[str, Any]]:
-    """A compact, reviewable projection of the wire surface.
-
-    One entry per route -- ``"<METHOD> <path>" -> {response, body, statusCode}`` --
-    naming the model classes instead of inlining their field schemas.
-
-    This is the projection that gets committed. A route appearing, disappearing, or
-    changing its response/body model shows up as a few readable lines in a PR diff,
-    whereas the full field-level surface is ~8k lines and nobody reads that diff.
-    The trade-off is explicit: this catches route-level and model-level changes, not
-    field-level drift inside a model.
-    """
+    """Compact route inventory: "<METHOD> <path>" -> {response, body, statusCode}, naming model
+    classes instead of inlining field schemas. Catches route/model-level changes, not field-level
+    drift inside a model."""
     inventory: dict[str, dict[str, Any]] = {}
     for name, builder in APP_BUILDERS.items():
         app = builder()
@@ -248,16 +222,12 @@ def extract_route_inventory() -> dict[str, dict[str, Any]]:
 
 # ----- Snapshot I/O -------------------------------------------------------- #
 
-# The full field-level surface (:func:`extract_full_surface`). A GENERATED artifact,
-# deliberately NOT committed: an 8k-line diff on every intentional wire change is noise
-# nobody reads. Being regenerated from the code under test, it cannot by itself detect an
-# unintended change -- ``ROUTES_PATH`` is the guard that can. Keep that asymmetry in mind
-# before treating a green baseline test as evidence of anything.
+# Full field-level surface: a GENERATED artifact, deliberately not committed. Regenerated from the
+# code under test, it cannot detect unintended change by itself -- ROUTES_PATH is the real guard.
 BASELINE_PATH = Path(__file__).parent / 'client_api_baseline.json'
 
-# The compact route inventory (:func:`extract_route_inventory`). COMMITTED to git: this
-# is the actual regression guard, so it has to stay tracked for the guard to mean
-# anything.
+# Compact route inventory: COMMITTED to git; it is the actual regression guard and must stay
+# tracked for the guard to mean anything.
 ROUTES_PATH = Path(__file__).parent / 'client_api_routes.json'
 
 _REGEN_HINT = 'Regenerate with: python -m tests.server.contract.update_baseline'

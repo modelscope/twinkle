@@ -51,9 +51,13 @@ class GRPOMetric(Metric):
         self.sum_clip_low: float = 0.0
         self.sum_clip_high: float = 0.0
         self.clip_n_total: float = 0.0
+        # Unconditional ratio out-of-bound counts (the data off-policy diagnostic, independent
+        # of the advantage-sign gate the clip-ACTION statistic uses).
+        self.sum_oob_low: float = 0.0
+        self.sum_oob_high: float = 0.0
         self.high_kl_records: list = []
         self._gsi_cursor: int = 0
-        # 异常 token 探针：logp 尾部统计 + 与采样端的对账。
+        # Outlier-token probes: logp tail statistics + reconciliation against the sampler.
         self.min_new_logp: float = 0.0
         self.n_logp_lt5: int = 0
         self.n_logp_lt10: int = 0
@@ -74,6 +78,18 @@ class GRPOMetric(Metric):
                 return None
             return [logps_val]
         return None
+
+    @staticmethod
+    def _logps_row_count(logps_mb: Any) -> int:
+        """Rows a microbatch contributes to the flattened per-sample cursor lists."""
+        import torch
+        if torch.is_tensor(logps_mb):
+            if logps_mb.dim() == 0:
+                return 0
+            return 1 if logps_mb.dim() == 1 else int(logps_mb.shape[0])
+        if isinstance(logps_mb, (list, tuple)):
+            return len(logps_mb)
+        return 0
 
     def _collect_high_kl(
         self,
@@ -154,10 +170,8 @@ class GRPOMetric(Metric):
         if n_tok == 0:
             return num_seq
 
-        # Recover T=1 log-probs if user told us the sampler temperature.
-        # At T=1 this is a no-op (temperature field defaults to 1.0).
-        # Rescaling keeps ``logp_diff`` / ``approx_kl`` unchanged because
-        # both new and old logps receive the same multiplier.
+        # Recover T=1 log-probs if the sampler temperature is known (no-op at T=1); rescaling keeps
+        # logp_diff / approx_kl unchanged because both sides receive the same multiplier.
         scale = self.temperature
         logps_raw = logps.float()
         logps_f = logps_raw * scale if (scale > 0.0 and scale != 1.0) else logps_raw
@@ -205,9 +219,8 @@ class GRPOMetric(Metric):
         self.sum_old += float((old_f * mask_f).sum().item())
         self.sum_diff += float((d * mask_f).sum().item())
 
-        # Schulman K3 estimator of KL(old || new):
-        #   samples x ~ old,  r(x) = new(x) / old(x),
-        #   k3 = r - 1 - log(r) = exp(new - old) - (new - old) - 1.
+        # Schulman K3 estimator of KL(old || new): with r = exp(new - old),
+        # k3 = r - 1 - log(r) = exp(new - old) - (new - old) - 1.
         kl = torch.exp(d) - d - 1.0
         kl_masked = kl * mask_f
         self.sum_approx_kl += float(kl_masked.sum().item())
@@ -222,6 +235,12 @@ class GRPOMetric(Metric):
             if cur_max_ratio > self.max_token_ratio:
                 self.max_token_ratio = cur_max_ratio
         self.has_old = True
+
+        # Unconditional token-level out-of-bound rate: drift from the rollout policy regardless of
+        # whether the clip/rejection acts on that token (the sign-gated statistic below differs).
+        ratio = torch.exp(d)
+        self.sum_oob_low += float(((ratio < 1 - self.epsilon).float() * mask_f).sum().item())
+        self.sum_oob_high += float(((ratio > 1 + self.epsilon_high).float() * mask_f).sum().item())
 
         # Clip stats: gated by subclass (token-level / seq-level / unconditional).
         if adv_slice is not None:
@@ -255,7 +274,9 @@ class GRPOMetric(Metric):
         mask: 'torch.Tensor',
         mask_f: 'torch.Tensor',
     ) -> None:
-        smp = align_logps_to_mask(sampler_slice, mask, logps_raw.dtype)
+        # Reconciliation lane: a short sampler row is the very gap this panel reports, so tolerate it
+        # (unlike the ratio legs, which fail loud). A 1-element row is a one-token response.
+        smp = align_logps_to_mask(sampler_slice, mask, logps_raw.dtype, strict=False, broadcast_scalar=False)
         if smp is None:
             return
         rows = sampler_slice if isinstance(sampler_slice, (list, tuple)) else [sampler_slice]
@@ -266,7 +287,11 @@ class GRPOMetric(Metric):
             except TypeError:
                 lens.append(1)
         self.n_sampler_given += sum(lens)
-        cov = align_logps_to_mask([[1.0] * n for n in lens], mask, logps_raw.dtype)
+        cov = align_logps_to_mask([[1.0] * n for n in lens],
+                                  mask,
+                                  logps_raw.dtype,
+                                  strict=False,
+                                  broadcast_scalar=False)
         if cov is None:
             return
         valid = cov * mask_f
@@ -294,6 +319,8 @@ class GRPOMetric(Metric):
         assert 'logps' in outputs
         logps_val = outputs.get('logps')
         logps_list = self._as_mb_list(logps_val)
+        if logps_list is None:
+            return
         ent_val = outputs.get('entropies') if isinstance(outputs, dict) else None
         ent_list = self._as_mb_list(ent_val)
         inputs_list = inputs if isinstance(inputs, list) else [inputs]
@@ -324,10 +351,13 @@ class GRPOMetric(Metric):
         n_mb = min(len(inputs_list), len(logps_list))
         for mb_idx in range(n_mb):
             mb_input = inputs_list[mb_idx]
-            if not isinstance(mb_input, dict):
-                continue
-            labels = mb_input.get('labels')
+            labels = mb_input.get('labels') if isinstance(mb_input, dict) else None
             if labels is None:
+                # A dropped microbatch still owns rows in the flattened lists; advance both cursors
+                # by its logps rows so the next microbatch is not aligned against this one's values.
+                rows = self._logps_row_count(logps_list[mb_idx])
+                cursor += rows
+                self._gsi_cursor += rows
                 continue
 
             labels = torch.as_tensor(labels)
@@ -339,14 +369,8 @@ class GRPOMetric(Metric):
             if flat_old is not None:
                 old_slice = flat_old[cursor:cursor + num_seq_est]
             elif old_logps is not None and hasattr(old_logps, 'shape'):
-                # Aligned tensor from a ref/old model forward. Its seq width is the max over
-                # the WHOLE micro batch (padded before the dp split), while ``logps_mb`` is
-                # padded only to this rank's own max — so old is routinely LONGER, and
-                # requiring exact equality here threw away ratio/kl on most steps whenever the
-                # longest sample of the micro batch lived on another rank. The loss never had
-                # this problem (GRPOLoss._pad_and_align_to_batch has the full-sequence branch),
-                # so the gradients were right all along and only the panel went blank.
-                # align_logps_to_mask now shares that branch; accept anything it can align.
+                # old comes from a whole-micro-batch padded forward and is routinely LONGER than this
+                # rank's logps; accept anything align_logps_to_mask can align instead of exact equality.
                 import torch as _torch  # noqa: F811
                 usable = (
                     _torch.is_tensor(old_logps) and old_logps.dim() == logps_mb.dim()
@@ -389,6 +413,8 @@ class GRPOMetric(Metric):
             'sum_clip_low': self.sum_clip_low,
             'sum_clip_high': self.sum_clip_high,
             'clip_n_total': self.clip_n_total,
+            'sum_oob_low': self.sum_oob_low,
+            'sum_oob_high': self.sum_oob_high,
             'min_new_logp': self.min_new_logp,
             'n_logp_lt5': self.n_logp_lt5,
             'n_logp_lt10': self.n_logp_lt10,
@@ -426,6 +452,8 @@ class GRPOMetric(Metric):
             results['train/approx_kl'] = mean_kl
             results['train/token_kl_max'] = global_max_kl
             results['train/token_ratio_max'] = global_max_ratio
+            results['train/ratio_oob_low'] = sum(r['sum_oob_low'] for r in all_results) / n_total
+            results['train/ratio_oob_high'] = sum(r['sum_oob_high'] for r in all_results) / n_total
 
         n_ent = sum(r.get('n_entropy_tokens', 0) for r in all_results)
         if n_ent > 0:
@@ -439,8 +467,8 @@ class GRPOMetric(Metric):
             results['train/clip_ratio_high'] = sum_high / clip_n
             results['train/clip_ratio'] = (sum_low + sum_high) / clip_n
 
-        # 采样端对账（只在调用方传了 sampler_logps 时出现）。两条都是断言型指标：
-        # sampler_logp_mae 应在引擎精度量级（bf16 约 1e-2），sampler_token_delta 应恒为 0。
+        # Sampler reconciliation (only when the caller passes sampler_logps). Both are assertion-style metrics:
+        # sampler_logp_mae should sit at engine precision (~1e-2 for bf16), sampler_token_delta should stay 0.
         n_smp = sum(r.get('n_sampler_matched', 0) for r in all_results)
         if n_smp > 0:
             results['train/sampler_logp_mae'] = sum(r.get('sum_sampler_abs', 0.0) for r in all_results) / n_smp
@@ -501,3 +529,13 @@ class CISPOMetric(GRPOMetric):
         self.sum_clip_low += float((is_low.float() * mask_f).sum().item())
         self.sum_clip_high += float((is_high.float() * mask_f).sum().item())
         self.clip_n_total += float(mask_f.sum().item())
+
+
+class DISMetric(CISPOMetric):
+    """DIS metric: the rejection rate IS the unconditional out-of-bound rate (a rejected token
+    is exactly one outside the trust interval), so CISPO's sign-free clip statistic applies.
+    An unset epsilon_high keeps DIS's wide 5.0 upper bound (mirroring DISLoss), NOT the base
+    family's fallback-to-epsilon -- the reported bound must match the loss's rejection bound."""
+
+    def __init__(self, *args, epsilon_high: Optional[float] = None, **kwargs):
+        super().__init__(*args, epsilon_high=5.0 if epsilon_high is None else epsilon_high, **kwargs)

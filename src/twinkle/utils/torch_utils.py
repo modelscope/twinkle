@@ -1,9 +1,16 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
+import functools
+import os
 import socket
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, List, Mapping, Optional, Union
 
-from .network import is_valid_ipv6_address
+from .framework import Torch
+from .network import find_free_port, is_valid_ipv6_address
+from .utils import has_signature_parameter
 
 if TYPE_CHECKING:
     import torch
@@ -30,6 +37,34 @@ def clone_state_dict_to_cpu(state_dict: Mapping[str, Any]) -> dict:
         else:
             cloned[key] = value
     return cloned
+
+
+def values_agree(existing, row_values) -> bool:
+    """Compare an explicit value against per-row values element-wise.
+
+    Row-wise with torch.equal for tensor pairs (bare != on tensors raises on truthiness);
+    differing shapes count as disagreement, and a scalar agrees only with a single row.
+    """
+    import torch
+    if torch.is_tensor(existing):
+        if existing.dim() == 0 or existing.shape[0] != len(row_values):
+            return False
+        pairs = zip((existing[i] for i in range(existing.shape[0])), row_values)
+    elif isinstance(existing, (list, tuple)):
+        if len(existing) != len(row_values):
+            return False
+        pairs = zip(existing, row_values)
+    else:
+        return len(row_values) == 1 and bool(existing == row_values[0])
+    for left, right in pairs:
+        if torch.is_tensor(left) or torch.is_tensor(right):
+            left_t = torch.as_tensor(left)
+            right_t = torch.as_tensor(right)
+            if left_t.shape != right_t.shape or not torch.equal(left_t, right_t):
+                return False
+        elif left != right:
+            return False
+    return True
 
 
 def pad_sequence_to_length(
@@ -62,8 +97,22 @@ def pad_sequence_to_length(
 _CHUNKED_SELECTIVE_LOG_SOFTMAX = None
 
 
+@functools.lru_cache(maxsize=1)
+def _flash_cross_entropy():
+    try:
+        from flash_attn.ops.triton.cross_entropy import cross_entropy_loss
+    except (ImportError, OSError):
+        return None
+    from twinkle import get_logger
+
+    get_logger().info('Using FlashAttention CE for accelerator selective_log_softmax '
+                      '(FP32 logps, out-of-place backward).')
+    return cross_entropy_loss
+
+
 def _npu_cross_entropy_log_probs(logits, index):
-    """Return ``log_softmax(logits) -> gather(index)`` with the Ascend CE op."""
+    """Return ``log_softmax(logits) -> gather(index)`` with the Ascend CE op, or ``None`` when the
+    installed ``torch_npu`` does not provide the op (the portable path then applies)."""
     try:
         import torch_npu
     except ImportError:
@@ -74,179 +123,203 @@ def _npu_cross_entropy_log_probs(logits, index):
         return None
 
     try:
-        losses, _, _, _ = cross_entropy(
-            logits,
-            index,
-            None,
-            'none',
-            -100,
-            0.0,
-        )
+        losses, _, _, _ = cross_entropy(logits, index, None, 'none', -100, 0.0)
     except (RuntimeError, TypeError):
-        # Older torch_npu releases may expose a different signature. Preserve
-        # correctness by falling back to Twinkle's autograd implementation.
+        # Older torch_npu releases expose a different signature.
         return None
     return -losses
 
 
 def _chunked_selective_log_softmax_function():
-    """Lazily build the autograd function used by :func:`selective_log_softmax`.
-
-    ``torch`` is imported lazily throughout this module, so the ``Function``
-    subclass cannot live at module scope. It is built once and cached.
-    """
+    """Lazily build (once, cached) the autograd function used by :func:`selective_log_softmax`."""
     global _CHUNKED_SELECTIVE_LOG_SOFTMAX
     if _CHUNKED_SELECTIVE_LOG_SOFTMAX is not None:
         return _CHUNKED_SELECTIVE_LOG_SOFTMAX
     import torch
 
     class ChunkedSelectiveLogSoftmax(torch.autograd.Function):
-        """Chunk the wide softmax while assembling one compact gradient buffer.
+        """One chunk of ``selective_log_softmax`` that recomputes in backward.
 
-        The wide FP32 upcast is a forward-only temporary: only the original
-        dtype logits and their labels are saved. Keeping the chunk loop inside
-        one autograd node avoids one full-sized ``SliceBackward`` allocation
-        and accumulation per chunk.
+        Only the original-dtype chunk and labels are saved, so no full-vocab FP32 copy stays
+        resident until backward.
         """
 
         @staticmethod
-        def forward(ctx, logits, labels, compute_dtype, return_entropy, chunk_rows):
-            logps = []
-            entropies = []
-            for start in range(0, logits.shape[0], chunk_rows):
-                stop = min(start + chunk_rows, logits.shape[0])
-                chunk = logits[start:stop].to(compute_dtype)
-                chunk_labels = labels[start:stop]
-                logsumexp = torch.logsumexp(chunk, dim=-1)
-                selected = torch.gather(chunk, dim=-1, index=chunk_labels.unsqueeze(-1)).squeeze(-1)
-                logps.append(selected - logsumexp)
-                if return_entropy:
-                    probabilities = torch.softmax(chunk, dim=-1)
-                    entropies.append(logsumexp - (probabilities * chunk).sum(dim=-1))
+        def forward(ctx, logits, labels, compute_dtype, return_entropy):
+            chunk = logits.to(compute_dtype)
+            logsumexp = torch.logsumexp(chunk, dim=-1)
+            selected = torch.gather(chunk, dim=-1, index=labels.unsqueeze(-1)).squeeze(-1)
+            logps = selected - logsumexp
             ctx.save_for_backward(logits, labels)
             ctx.compute_dtype = compute_dtype
             ctx.return_entropy = return_entropy
-            ctx.chunk_rows = chunk_rows
             if not return_entropy:
-                return torch.cat(logps)
-            return torch.cat(logps), torch.cat(entropies)
+                return logps
+            probabilities = torch.softmax(chunk, dim=-1)
+            return logps, logsumexp - (probabilities * chunk).sum(dim=-1)
 
         @staticmethod
-        def backward(ctx, grad_logps=None, grad_entropies=None):
+        def backward(ctx, *grad_outputs):
             logits, labels = ctx.saved_tensors
             compute_dtype = ctx.compute_dtype
-            single_chunk = logits.shape[0] <= ctx.chunk_rows
-            grad_logits = None if single_chunk else torch.empty(
-                logits.shape,
-                dtype=logits.dtype,
-                device=logits.device,
-            )
-            if grad_logps is None:
-                grad_logps = torch.zeros(labels.shape, dtype=compute_dtype, device=logits.device)
-            if ctx.return_entropy and grad_entropies is None:
-                grad_entropies = torch.zeros(labels.shape, dtype=compute_dtype, device=logits.device)
+            chunk = logits.to(compute_dtype)
+            probabilities = torch.softmax(chunk, dim=-1)
+            grad_logits = torch.zeros_like(chunk)
 
-            for start in range(0, logits.shape[0], ctx.chunk_rows):
-                stop = min(start + ctx.chunk_rows, logits.shape[0])
-                chunk = logits[start:stop].to(compute_dtype)
-                chunk_labels = labels[start:stop]
-                chunk_grad_logps = grad_logps[start:stop].to(compute_dtype).unsqueeze(-1)
-                probabilities = torch.softmax(chunk, dim=-1)
+            grad_logps = grad_outputs[0]
+            if grad_logps is not None:
+                grad_logps = grad_logps.to(compute_dtype).unsqueeze(-1)
+                # d/dz (z[label] - logsumexp(z)) = onehot(label) - softmax(z)
+                grad_logits.scatter_add_(dim=-1, index=labels.unsqueeze(-1), src=grad_logps)
+                grad_logits.sub_(probabilities * grad_logps)
 
-                # Start from the common -p * dlogp term instead of allocating and
-                # then clearing a full zeros buffer before scatter-add.
-                grad_chunk = probabilities * (-chunk_grad_logps)
-                grad_chunk.scatter_add_(dim=-1, index=chunk_labels.unsqueeze(-1), src=chunk_grad_logps)
-
-                if ctx.return_entropy:
-                    chunk_grad_entropies = grad_entropies[start:stop].to(compute_dtype).unsqueeze(-1)
+            if ctx.return_entropy:
+                grad_entropy = grad_outputs[1]
+                if grad_entropy is not None:
+                    grad_entropy = grad_entropy.to(compute_dtype).unsqueeze(-1)
+                    # H(z) = logsumexp(z) - sum(softmax(z) * z)
+                    # dH/dz = softmax(z) * (E_p[z] - z)
                     expected = (probabilities * chunk).sum(dim=-1, keepdim=True)
-                    grad_chunk.add_(probabilities * (chunk_grad_entropies * (expected - chunk)))
+                    grad_logits.add_(probabilities * (grad_entropy * (expected - chunk)))
 
-                if single_chunk:
-                    grad_logits = grad_chunk.to(logits.dtype)
-                else:
-                    grad_logits[start:stop].copy_(grad_chunk.to(logits.dtype))
-
-            return grad_logits, None, None, None, None
+            return grad_logits.to(logits.dtype), None, None, None
 
     _CHUNKED_SELECTIVE_LOG_SOFTMAX = ChunkedSelectiveLogSoftmax
     return _CHUNKED_SELECTIVE_LOG_SOFTMAX
 
 
-def selective_log_softmax(logits, index, return_entropy: bool = False):
+def bits_fingerprint(tensor: 'torch.Tensor', block: int = 1 << 24, *, order_sensitive: bool = False) -> List[int]:
+    """Two exact integers that change if any element's bits change.
+
+    Raw float bits are reinterpreted as integers and summed (plus squared) modulo 2**64, which is
+    order-independent unlike float reductions; blocks bound memory. Non-float32 inputs are widened to
+    float32 first (lossless for fp16/bf16; float64 may collapse distinct values).
+
+    ``order_sensitive`` weights every element by its position, so a permutation -- a layout-only
+    change whose values are intact -- also changes the fingerprint. The default stays
+    order-independent because partition digests compare reordered views; a weight-sync self-check
+    must pass ``order_sensitive=True`` or it reports identity for exactly the corruption it exists to
+    catch.
+    """
+    import torch
+
+    numel = tensor.numel()
+    if numel == 0:
+        return [0, 0]
+    source = tensor.detach()
+    if source.dtype != torch.float32:
+        source = source.to(torch.float32)
+    total = 0
+    squared = 0
+    flat = source.reshape(-1)
+    for start in range(0, numel, block):
+        bits = flat[start:start + block].view(torch.int32).to(torch.int64)
+        if order_sensitive:
+            weight = torch.arange(start + 1, start + 1 + bits.numel(), device=bits.device, dtype=torch.int64)
+            total += int((bits * weight).sum())
+            squared += int((bits * bits * weight * weight).sum())
+        else:
+            total += int(bits.sum())
+            squared += int((bits * bits).sum())
+    mask = (1 << 64) - 1
+    return [total & mask, squared & mask]
+
+
+def vocab_parallel_group():
+    """The Megatron TP group sharding vocab logits, or None when they are full-vocab."""
+    try:
+        from megatron.core import parallel_state as mpu
+        if mpu.get_tensor_model_parallel_world_size() > 1:
+            return mpu.get_tensor_model_parallel_group()
+    except (ImportError, AssertionError, OSError):
+        pass
+    return None
+
+
+def selective_log_softmax(logits, index, return_entropy: bool = False, vocab_parallel: bool | None = None):
     """
     refer: trl/trainer/utils
 
     A memory-efficient implementation of the common `log_softmax -> gather` operation.
 
-    This function is equivalent to the following naive implementation:
-    ```python
-    logps = torch.gather(logits.log_softmax(-1), dim=-1, index=index.unsqueeze(-1)).squeeze(-1)
-    ```
-
     Args:
         logits (`torch.Tensor`):
             Logits tensor of shape `(..., num_classes)`.
         index (`torch.Tensor`):
-            Index tensor of shape `(...)`, specifying the positions to gather from the log-softmax output.
+            Index tensor of shape `(...)`, specifying the positions to gather.
         return_entropy (`bool`):
-            If True, also compute per-token entropy ``H = -sum_v p_v * log p_v`` in the
-            same pass (logits are only resident here, so computing entropy at this call
-            site avoids materializing a second full-vocab tensor later).
+            If True, also compute per-token entropy ``H = -sum_v p_v * log p_v`` in the same pass.
+        vocab_parallel (`bool`, *optional*):
+            True iff ``logits`` are Megatron vocab-parallel shards. None auto-detects from the
+            global Megatron TP state; callers holding FULL-vocab logits MUST pass False, or a
+            co-resident TP>1 Megatron student would duplicate the vocab and shift every logp
+            by -ln(TP size).
 
     Returns:
-        Gathered log probabilities with the same shape as ``index``. The dtype is
-        float32 (float64 for float64 input) whatever the input dtype: the softmax is
-        computed wide and the result is not narrowed back, because a peaked row
-        reaches log-probs whose bfloat16 ULP is 0.5.
-        If ``return_entropy`` is True, returns ``(per_token_logps, per_token_entropy)``.
+        Gathered log probabilities with the shape of ``index``, computed in float32 (float64
+        for float64 input) and not narrowed back. With ``return_entropy``, returns
+        ``(per_token_logps, per_token_entropy)``.
     """
     import torch
 
-    try:
-        from megatron.core import parallel_state as mpu
-        if mpu.get_tensor_model_parallel_world_size() > 1:
-            if return_entropy:
-                # Under vocab TP, entropy needs extra all-reduces over softmax*logits;
-                # not implemented yet — caller should disable entropy_coef under TP>1.
-                raise NotImplementedError('selective_log_softmax(return_entropy=True) is not supported '
-                                          'under vocab tensor parallelism (TP>1).')
+    if vocab_parallel is None:
+        vocab_parallel = vocab_parallel_group() is not None
+    if vocab_parallel:
+        if return_entropy:
+            # Under vocab TP, entropy needs extra all-reduces over softmax*logits;
+            # not implemented yet — caller should disable entropy_coef under TP>1.
+            raise NotImplementedError('selective_log_softmax(return_entropy=True) is not supported '
+                                      'under vocab tensor parallelism (TP>1).')
+        try:
             # clone to avoid modifying the original logits
             return _vocab_parallel_selective_log_softmax(logits.clone(), index)
-    except (ImportError, AssertionError, OSError):
-        pass
+        except (ImportError, AssertionError, OSError):
+            pass
 
     vocab_size = logits.shape[-1]
+    # FlashAttention CE accumulates in FP32; keep the input intact (in-place backward disabled)
+    # since callers may need the logits for another loss. Other cases use the portable path below.
+    if (logits.is_cuda and logits.dtype in (torch.float16, torch.bfloat16, torch.float32) and not return_entropy
+            and logits.stride(-1) == 1 and not torch.are_deterministic_algorithms_enabled()
+            and os.environ.get('TWINKLE_DISABLE_FLASH_ATTN_CE', '0') != '1'):
+        cross_entropy = _flash_cross_entropy()
+        if cross_entropy is not None:
+            losses, _ = cross_entropy(logits.reshape(-1, vocab_size), index.reshape(-1), inplace_backward=False)
+            return -losses.reshape(index.shape)
     flat_logits = logits.reshape(-1, vocab_size)
-    flat_index = index.reshape(-1).long()
+    flat_index = index.reshape(-1)
     if (not return_entropy and flat_logits.device.type == 'npu' and flat_logits.dtype == torch.float32
             and flat_logits.numel() <= 2_147_483_647):
-        fused_logps = _npu_cross_entropy_log_probs(flat_logits, flat_index)
+        # Ascend's fused CE op replaces the log-softmax + gather round trip for FP32 logps.
+        fused_logps = _npu_cross_entropy_log_probs(flat_logits, flat_index.long())
         if fused_logps is not None:
             return fused_logps.reshape(index.shape)
     compute_dtype = torch.float64 if logits.dtype == torch.float64 else torch.float32
     element_size = torch.empty((), dtype=compute_dtype).element_size()
     temporary_bytes = 32 << 20 if return_entropy else 64 << 20
     chunk_rows = max(1, temporary_bytes // (vocab_size * element_size))
-    if not return_entropy and compute_dtype == logits.dtype:
-        # No wide upcast is needed for FP32/FP64 logp-only. Use one chunk so
-        # the custom backward can return its gradient directly instead of
-        # paying Python loop, copy, and accumulation overhead.
-        chunk_rows = flat_logits.shape[0]
     chunk_function = _chunked_selective_log_softmax_function()
 
-    result = chunk_function.apply(
-        flat_logits,
-        flat_index,
-        compute_dtype,
-        return_entropy,
-        chunk_rows,
-    )
+    logps = []
+    entropies = []
+    for start in range(0, flat_logits.shape[0], chunk_rows):
+        stop = min(start + chunk_rows, flat_logits.shape[0])
+        result = chunk_function.apply(
+            flat_logits[start:stop],
+            flat_index[start:stop],
+            compute_dtype,
+            return_entropy,
+        )
+        if return_entropy:
+            chunk_logps, chunk_entropies = result
+            logps.append(chunk_logps)
+            entropies.append(chunk_entropies)
+        else:
+            logps.append(result)
+    per_token_logps = torch.cat(logps).reshape(index.shape)
     if return_entropy:
-        logps, entropies = result
-        return logps.reshape(index.shape), entropies.reshape(index.shape)
-    return result.reshape(index.shape)
+        return per_token_logps, torch.cat(entropies).reshape(index.shape)
+    return per_token_logps
 
 
 @dataclass(frozen=True)
@@ -337,9 +410,8 @@ def prepare_replayed_selective_log_softmax(
     return ReplayedLogSoftmaxMetadata(tuple(flat_token_ids), tuple(global_offsets))
 
 
-# Re-normalize trainer logits over each rollout-time top-p/top-k support set
-# before reading the sampled token's log probability. Replaying the sampler's
-# action space removes the sampling/training distribution mismatch in GRPO.
+# Re-normalize trainer logits over each rollout-time top-p/top-k support set, removing the
+# sampling/training distribution mismatch in GRPO.
 def replayed_selective_log_softmax(
     logits: 'torch.Tensor',
     labels: 'torch.Tensor',
@@ -432,11 +504,8 @@ def stateless_init_process_group(
 ):
     """Create a stateless process group using vLLM's StatelessProcessGroup.
 
-    vLLM provides `StatelessProcessGroup` to create a process group
-    without considering the global process group in torch.distributed.
-    It is recommended to create `StatelessProcessGroup`, and then initialize
-    the data-plane communication (NCCL/HCCL) between external (train processes)
-    and vLLM workers.
+    Independent of torch.distributed's global group; used for data-plane communication
+    (NCCL/HCCL) between train processes and vLLM workers.
 
     Args:
         master_address: The IP address of the master (rank 0).
@@ -446,18 +515,27 @@ def stateless_init_process_group(
         device: The CUDA device to use. If None, uses current device.
         backend: The communication backend ("nccl" or "hccl").
         listen_socket: Optional pre-created listening socket for master (rank 0).
-            If provided, this socket will be reused instead of creating a new one.
-        listen_fd: Optional file descriptor of the listening socket.
+            Ownership is transferred to TCPStore; the Python socket is detached.
+        listen_fd: Optional owned listening file descriptor for master (rank 0),
+            used when listen_socket is not provided. TCPStore takes ownership.
 
     Returns:
         PyNcclCommunicator or PyHcclCommunicator instance.
     """
     import torch
     from torch.distributed import TCPStore
+
+    # Platform hook: apply hardware vLLM fixes (e.g. vllm_metax) before any vllm
+    # import in this process; no-op on platforms without explicit patches.
+    from .platforms import Platform
+    Platform.apply_vllm_patch()
+
     from vllm.distributed.utils import StatelessProcessGroup
 
-    if backend == 'hccl':
-        # fix: Stateless PG + HCCL path needs the same port policy, otherwise workers can still collide.
+    # The platform hook decides both branches: socket-env injection (HCCL's fixed
+    # base port collides across jobs) and the py communicator class to hand vLLM.
+    if Platform.get_platform().ensures_socket_env():
+        # The stateless PG + HCCL path needs the same port policy to avoid worker collisions.
         from .platforms import ensure_hccl_socket_env
         ensure_hccl_socket_env(master_port)
         from vllm_ascend.distributed.device_communicators.pyhccl import PyHcclCommunicator as Communicator
@@ -465,12 +543,12 @@ def stateless_init_process_group(
         from vllm.distributed.device_communicators.pynccl import PyNcclCommunicator as Communicator
 
     if device is None:
-        device = torch.cuda.current_device() if backend == 'nccl' else torch.npu.current_device()
+        device = Torch.get_current_device()
 
     # Create the stateless process group
     launch_server = rank == 0
 
-    if launch_server and listen_socket is None:
+    if launch_server and listen_socket is None and listen_fd is None:
         # For master, create a listening socket if not provided
         if is_valid_ipv6_address(master_address):
             listen_socket = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
@@ -479,30 +557,107 @@ def stateless_init_process_group(
         listen_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         listen_socket.bind((master_address, master_port))
         listen_socket.listen()
-        listen_fd = listen_socket.fileno()
-    elif launch_server and listen_fd is None:
-        listen_fd = listen_socket.fileno()
+    if launch_server and listen_socket is not None:
+        # TCPStore adopts this descriptor. Keeping a Python owner can close the
+        # listener under its daemon thread and abort the process with POLLNVAL.
+        listen_fd = listen_socket.detach()
 
-    store = TCPStore(
-        host_name=master_address,
-        port=master_port,
-        world_size=world_size,
-        is_master=launch_server,
-        timeout=timedelta(seconds=300),
-        use_libuv=False,  # for compatibility
-        master_listen_fd=listen_fd,
-    )
+    try:
+        store = TCPStore(
+            host_name=master_address,
+            port=master_port,
+            world_size=world_size,
+            is_master=launch_server,
+            timeout=timedelta(seconds=300),
+            use_libuv=False,  # for compatibility
+            master_listen_fd=listen_fd,
+        )
+    except Exception:
+        if launch_server and listen_fd is not None:
+            with suppress(OSError):
+                socket.close(listen_fd)
+        raise
 
-    pg = StatelessProcessGroup(
-        rank=rank,
-        world_size=world_size,
-        store=store,
-        socket=listen_socket,
-        data_expiration_seconds=3600,
-    )
+    group_kwargs = dict(rank=rank, world_size=world_size, store=store, data_expiration_seconds=3600)
+    # Legacy vLLM requires this field; TCPStore owns the descriptor in both APIs.
+    if has_signature_parameter(StatelessProcessGroup, 'socket'):
+        group_kwargs['socket'] = None
+    pg = StatelessProcessGroup(**group_kwargs)
 
     communicator = Communicator(pg, device=device)
     return communicator
+
+
+def ensure_default_process_group(force: bool = False, should_bind_device_id=None) -> bool:
+    """Initialise the default torch.distributed process group if nothing has yet.
+
+    The single lazy-init seam owning platform handling (HCCL socket env, device binding,
+    unbound-default-PG cleanup). ``force`` inits even at world_size==1;
+    ``should_bind_device_id`` (callable taking the backend name) overrides the platform's
+    binding decision. Returns True when this call initialised the group.
+    """
+    import os
+    import torch
+    import torch.distributed as dist
+    from datetime import timedelta
+
+    from .platforms import Platform
+
+    if dist.is_initialized() or not (force or Platform.get_world_size() > 1):
+        return False
+    if 'RANK' not in os.environ and Platform.get_world_size() == 1:
+        # Launcher-less single-process run: env:// rendezvous reads RANK/WORLD_SIZE/MASTER_*
+        # from the environment (ignoring the passed args), so stand up a 1-rank job here.
+        os.environ['RANK'] = '0'
+        os.environ['WORLD_SIZE'] = '1'
+        os.environ.setdefault('MASTER_ADDR', '127.0.0.1')
+        os.environ.setdefault('MASTER_PORT', str(find_free_port()))
+    Torch.set_device()
+    backend = Platform.device_backend()
+    if Platform.get_platform().ensures_socket_env():
+        # Multi-job NPU runs: HCCL default ports collide (bind/listen failures);
+        # inject deterministic per-job port ranges before PG init.
+        from .platforms import ensure_hccl_socket_env
+
+        ensure_hccl_socket_env(int(os.environ.get('MASTER_PORT', '29500')))
+    init_kwargs = {
+        'backend': backend,
+        'init_method': 'env://',
+        'rank': Platform.get_rank(),
+        'world_size': Platform.get_world_size(),
+        # This PG is created first, so accelerate's timeout never applies; without a long
+        # timeout the torch default 600s watchdog kills ranks with slow checkpoint-load I/O skew.
+        'timeout': timedelta(seconds=int(os.environ.get('TWINKLE_DIST_TIMEOUT_SECONDS', '7200'))),
+    }
+    bind = (
+        should_bind_device_id(backend)
+        if should_bind_device_id is not None else Platform.get_platform().binds_device_id_to_process_group())
+    if bind:
+        init_kwargs['device_id'] = torch.device(Platform.get_local_device())
+    dist.init_process_group(**init_kwargs)
+    if Platform.get_platform().requires_unbound_default_pg():
+        default_pg = dist.distributed_c10d._get_default_group()
+        if getattr(default_pg, 'bound_device_id', None) is not None:
+            # A bound device id propagates into later subgroup creation (Gloo DP
+            # groups on NPU) or splits a backend cannot perform (XPU); clear it.
+            default_pg.bound_device_id = None
+    return True
+
+
+def _representable_pad_value(dtype: 'torch.dtype', pad_value: float) -> float:
+    """Clamp *pad_value* into the range *dtype* can actually hold (no-op for float / bool).
+
+    Unsigned dtypes (e.g. uint8 expert indices) cannot represent the -200 default and F.pad
+    would raise; pad slots are sliced off by consumers, so the dtype's nearest bound is safe.
+    """
+    import torch
+    try:
+        info = torch.iinfo(dtype)
+    except TypeError:
+        return pad_value
+    if info.min <= pad_value <= info.max:
+        return pad_value
+    return info.min if pad_value < info.min else info.max
 
 
 def pad_and_stack_tensors(tensors: List['torch.Tensor'], pad_value: float = -200, concat=True) -> 'torch.Tensor':
@@ -520,12 +675,8 @@ def pad_and_stack_tensors(tensors: List['torch.Tensor'], pad_value: float = -200
             t = t.unsqueeze(0)
         expanded_tensors.append(t)
 
-    # dim 0 是 concat 的拼接维，torch.cat 本来就不要求它对齐 —— 把它也 pad 到最大值会**凭空造出
-    # 不存在的样本行**（例如 dp rank0 收 3 行、rank1 收 2 行时，结果是 3+3=6 行而不是 5 行，多出来
-    # 的那行全是 pad_value）。这些假行流进下游后：损失侧 GRPOLoss._pad_and_align_to_batch 靠
-    # `data[i] for i in range(batch_size)` 把它们丢掉所以侥幸无害，但指标侧 align_logps_to_mask 是
-    # 严格判等，行数一多就整步跳过 ratio/kl/clip（日志里的 `old_logps shape (3, N) does not match
-    # logps_mb shape (2, N)` 就是它）。所以 concat 时只对齐 dim>=1，stack 时才需要全维对齐。
+    # For concat, dim 0 is the join dim; padding it fabricates all-pad_value sample rows (the downstream
+    # metric side then skips the whole step on strict equality), so concat aligns dim>=1 only; stack aligns all.
     pad_from = 1 if concat else 0
     max_shape = [max(t.shape[dim] for t in expanded_tensors) for dim in range(max_ndim)]
 
@@ -537,7 +688,7 @@ def pad_and_stack_tensors(tensors: List['torch.Tensor'], pad_value: float = -200
             pad_params = []
             for dim in range(max_ndim - 1, pad_from - 1, -1):
                 pad_params.extend([0, max_shape[dim] - t.shape[dim]])
-            padded = torch.nn.functional.pad(t, pad_params, value=pad_value)
+            padded = torch.nn.functional.pad(t, pad_params, value=_representable_pad_value(t.dtype, pad_value))
             padded_tensors.append(padded)
 
     if concat:
@@ -554,21 +705,11 @@ def gather_cp_load_balanced(
 ) -> 'torch.Tensor':
     """All-gather a CP-load-balanced shard along ``seq_dim`` into the full sequence.
 
-    Inverse of :func:`split_cp_inputs`. For each segment, every CP rank ``r`` holds
-    chunks ``[r, 2*cp - r - 1]`` of the segment's ``2*cp`` chunks; this routine
-    re-scatters those chunks back to their full-sequence positions.
-
-    ``cu_seqlens`` is the **full-sequence** (pre-split) cumulative-sequence-length
-    tensor — i.e. ``packed_seq_params.cu_seqlens_q``. Pass it whenever the local
-    shard came from a multi-segment packed batch; without it the per-segment chunk
-    boundaries cannot be reconstructed and the gathered tensor will be scrambled.
-    Pass ``None`` only for the single-segment case (padded ``[B, S]`` rows or
-    padding-free with one sequence per microbatch).
-
-    The local rank's slice keeps autograd (``gathered[cp_rank]`` is swapped back
-    in after ``all_gather``, which is itself non-differentiable); other ranks'
-    slices are detached copies, so backward only produces gradients for the
-    local chunk.
+    Inverse of :func:`split_cp_inputs`: rank ``r`` holds chunks ``[r, 2*cp - r - 1]`` of each
+    segment's ``2*cp`` chunks. ``cu_seqlens`` must be the FULL-sequence cumulative lengths
+    (``packed_seq_params.cu_seqlens_q``) for multi-segment packed batches, else the gather is
+    scrambled; ``None`` only for the single-segment case. The local rank's slice keeps
+    autograd; other ranks' slices are detached.
     """
     import torch
     cp_size = cp_group.size()
@@ -635,3 +776,32 @@ def split_cp_inputs(inputs: 'torch.Tensor', cu_seqlens: Optional['torch.Tensor']
         view_shape = (*inputs.shape[:dim], -1, *inputs.shape[dim + 1:])
         new_inputs.append(val.view(view_shape))
     return torch.cat(new_inputs, dim=dim)
+
+
+def get_length_grouped_indices(lengths, batch_size, mega_batch_mult=None, generator=None):
+    """Indices whose every ``batch_size``-slice holds similar lengths: permute, sort each mega-batch by
+    length, and put the longest batch first so an OOD-length batch surfaces early.
+
+    Borrowed from ``transformers.trainer_pt_utils.get_length_grouped_indices`` (Apache-2.0).
+    """
+    import torch
+
+    # Default for mega_batch_mult: 50 or the number to get 4 megabatches, whichever is smaller.
+    if mega_batch_mult is None:
+        mega_batch_mult = min(len(lengths) // (batch_size * 4), 50)
+        # Just in case, for tiny datasets
+        if mega_batch_mult == 0:
+            mega_batch_mult = 1
+
+    indices = torch.randperm(len(lengths), generator=generator)
+    megabatch_size = mega_batch_mult * batch_size
+    megabatches = [indices[i:i + megabatch_size].tolist() for i in range(0, len(lengths), megabatch_size)]
+    megabatches = [sorted(megabatch, key=lambda i: lengths[i], reverse=True) for megabatch in megabatches]
+
+    # Each megabatch is sorted by descending length, so the longest element is its first; swap the two
+    # firsts so the megabatch holding the overall longest element comes first.
+    megabatch_maximums = [lengths[megabatch[0]] for megabatch in megabatches]
+    max_idx = torch.argmax(torch.tensor(megabatch_maximums)).item()
+    megabatches[0][0], megabatches[max_idx][0] = megabatches[max_idx][0], megabatches[0][0]
+
+    return [i for megabatch in megabatches for i in megabatch]

@@ -1,11 +1,10 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Agentic challenger: act in a sandbox, verify the result, then describe it."""
 import math
 import re
 import threading
 import uuid
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from twinkle.advantage.group_admission import GroupAdmissionPolicy
 from twinkle.data_format import SamplingParams, Trajectory, attach_user_data, user_data_get
@@ -19,7 +18,7 @@ from twinkle_agentic.utils.message_utils import assistant_text
 from .base import Challenger
 from .recorder import RolloutRecorder
 
-__all__ = ['AgenticChallenger', 'parse_problem_statement']
+__all__ = ['AgenticChallenger', 'check_script_judge', 'parse_problem_statement']
 
 logger = get_logger()
 
@@ -35,48 +34,32 @@ def parse_problem_statement(text: str) -> Optional[str]:
     return body or None
 
 
-def _sample_one(sampler: Any, input_feature: Dict[str, Any], sampling_params: Optional[SamplingParams],
-                adapter_kwargs: Dict[str, Any]) -> SampledSequence:
-    responses = sampler.sample([input_feature], sampling_params=sampling_params, **adapter_kwargs)
-    if not isinstance(responses, list):
-        raise TypeError(f'expected List[SampleResponse] from sampler.sample, got '
-                        f'{type(responses).__name__}')
-    if len(responses) != 1:
-        raise RuntimeError(f'sampler returned {len(responses)} responses for a single request; '
-                           'expected exactly one')
+def check_script_judge(language: str = 'python') -> Callable[[Trajectory, Env, str], Dict[str, bool]]:
+    """An ``on_episode_end`` that grades a solver episode by its task's check script.
+
+    Runs in the episode's own session before it closes; the script rides the trajectory as
+    ``user_data.check_script`` and the verdict comes back as ``{'passed': bool}``.
+    """
+
+    def judge(trajectory: Trajectory, env: Env, episode_id: str) -> Dict[str, bool]:
+        script = user_data_get(trajectory.get('user_data'), 'check_script', '')
+        if not script or env is None:
+            return {'passed': False}
+        return {'passed': env.run_script(episode_id, script, interpreter=language)[0] == 0}
+
+    return judge
+
+
+def _sample_one(sampler: Any, state: Any, sampling_params: SamplingParams, **kwargs: Any) -> SampledSequence:
+    """One sequence from the complete current trajectory."""
+    responses = sampler.sample([state], sampling_params=sampling_params, **kwargs)
+    if not isinstance(responses, list) or len(responses) != 1:
+        count = len(responses) if isinstance(responses, list) else type(responses).__name__
+        raise RuntimeError(f'sampler returned {count} responses for a single request; expected exactly one')
     response = responses[0]
-    if not isinstance(response, SampleResponse):
-        raise TypeError(f'expected SampleResponse from sampler.sample, got '
-                        f'{type(response).__name__}')
-    if len(response.sequences) != 1:
-        raise RuntimeError(f'SampleResponse contains {len(response.sequences)} sequences; '
-                           'expected exactly one')
-    sequence = response.sequences[0]
-    if not isinstance(sequence, SampledSequence):
-        raise TypeError(f'expected SampledSequence, got {type(sequence).__name__}')
-    return sequence
-
-
-def _api_followup_response(
-    sampler: Any,
-    api: Optional[APISampler],
-    sampling_params: Optional[SamplingParams],
-    *,
-    input_feature: Dict[str, Any],
-    adapter_kwargs: Dict[str, Any],
-    followups: int,
-    **kwargs: Any,
-) -> SampledSequence:
-    """Use the API for appended stages and the primary backend otherwise."""
-    if followups:
-        if api is None:
-            raise ValueError('a follow-up stage was routed to the API but none was configured')
-        return api(input_feature, sampling_params, **adapter_kwargs)
-    if sampler is not None:
-        return _sample_one(sampler, input_feature, sampling_params, adapter_kwargs)
-    if api is not None:
-        return api(input_feature, sampling_params, **adapter_kwargs)
-    raise ValueError('AgenticChallenger has neither a sampler nor an API backend')
+    if not isinstance(response, SampleResponse) or len(response.sequences) != 1:
+        raise RuntimeError('expected one SampleResponse with exactly one sequence from sampler.sample')
+    return response.sequences[0]
 
 
 @dataclass
@@ -96,10 +79,7 @@ class _ProposalResult:
 class _Unit:
     """One prompt's worth of work: its proposals, and the attempts they earn.
 
-    Held together by a count of jobs rather than by a barrier, because its jobs do
-    not start together: a proposal that lands early has its attempts queued while
-    its siblings are still proposing. The last job to finish, of either kind, is
-    the one that scores the unit.
+    Held together by a job count, not a barrier; the last job to finish scores the unit.
     """
 
     group_id: str
@@ -111,26 +91,13 @@ class _Unit:
 class AgenticChallenger(Challenger):
     """Invent tool-using tasks by doing, checking, and describing them.
 
-    ``backend`` drives exploration and solver attempts. When an ``api`` backend is
-    given, it generates only the appended check-script and problem-statement turns;
-    those turns retain the masking semantics selected by ``api_appended_as`` in
-    ``rollout_kwargs``.
-
-    What a unit of work proposes *about* is not this class's business: ``seed_fn``
-    is asked once per unit and whatever it returns is appended to the opening
-    instruction. So a run adds a kind of variety -- a keyword pool, earlier
-    trajectories, a difficulty ladder -- by passing a different callable, not by
-    growing a parameter here per kind. Nothing back means propose from scratch,
-    which is also what no ``seed_fn`` at all means.
-
-    ``solver_rollout`` decides how an attempt is *run*. Left out, attempts go
-    through the same loop the proposing side uses: this class writes the opening,
-    generates, dispatches the environment's tools, appends the results. Given one,
-    that whole job is handed over -- to :class:`~..rollout.external.ExternalRollout`
-    for an agent that ships as its own program, or to anything else that answers
-    ``(trajectories, env=..., tool_manager=...) -> List[Trajectory]`` and returns
-    one trained episode per prompt. The proposing side never uses it: proposing is
-    a training-only role, and its loop is this class's own by design.
+    ``backend`` drives exploration and solver attempts; an optional ``api`` (APISampler)
+    generates only the appended check-script and problem-statement turns. Every episode is a
+    session of ``env``. ``seed_fn`` is asked once per unit and its return value is appended to
+    the opening instruction. ``solver_rollout``, if given, must answer
+    ``rollout([trajectory]) -> [trajectory]`` and be built with
+    ``on_episode_end=check_script_judge(check_language)``; otherwise attempts use a
+    MultiTurnRollout over the same backend and env.
     """
 
     _system = ('You invent tasks for another agent to solve. You have a sandbox and '
@@ -159,9 +126,8 @@ class AgenticChallenger(Challenger):
                          'would have to be told to produce what you produced, and nothing about how you '
                          'did it. Name the files to create and quote any input data verbatim. Do not '
                          'reveal values your check script computes. Reply with the statement only.')
-    # The statement says what to produce, not that producing it is the job. Without
-    # this a solver answers with a description of the work and the check script,
-    # reading a workspace nobody touched, fails it.
+    # The statement says what to produce, not that producing it is the job; without this a
+    # solver answers with a description and the check script fails it.
     _solver_system = ('You solve tasks in a workspace using your tools. Do the work -- create the '
                       'files the task asks for. Do not just describe what you would do.')
 
@@ -169,7 +135,9 @@ class AgenticChallenger(Challenger):
         self,
         backend: Any,
         *,
-        api: Optional[Any] = None,
+        env: Env,
+        max_jobs: int = 8,
+        api: Optional[APISampler] = None,
         seed_fn: Optional[Callable[[], Optional[str]]] = None,
         system_prompt: Optional[str] = None,
         from_scratch_prompt: Optional[str] = None,
@@ -185,7 +153,6 @@ class AgenticChallenger(Challenger):
         parse_check_fn: Optional[Callable[[str], Optional[str]]] = None,
         brittle_check_fn: Optional[Callable[[str], Optional[str]]] = None,
         pass_rate_target: float = 0.2,
-        envs: Sequence[Env] = (),
         solver_rollout: Optional[Any] = None,
         num_challenger_rollouts: int = 8,
         num_solver_rollouts: int = 8,
@@ -200,7 +167,8 @@ class AgenticChallenger(Challenger):
         **rollout_kwargs: Any,
     ):
         super().__init__(
-            envs=envs,
+            env=env,
+            max_jobs=max_jobs,
             num_challenger_rollouts=num_challenger_rollouts,
             num_solver_rollouts=num_solver_rollouts,
             pass_band=pass_band,
@@ -217,8 +185,12 @@ class AgenticChallenger(Challenger):
             raise ValueError(f'pass_rate_target must be in [0, 1], got {pass_rate_target}')
         if pass_rate_width <= 0:
             raise ValueError(f'pass_rate_width must be positive, got {pass_rate_width}')
-        if api is not None and rollout_kwargs.get('response_callback') is not None:
-            raise ValueError('api= routes the appended turns and cannot be combined with response_callback')
+        if api is not None and not isinstance(api, APISampler):
+            raise TypeError(f'api must be an APISampler (wrap the client with the rollout template), '
+                            f'got {type(api).__name__}')
+        for name in ('env', 'followup_fn', 'on_episode_end', 'response_callback', 'harness'):
+            if name in rollout_kwargs:
+                raise ValueError(f'{name}= is set by AgenticChallenger itself and cannot be passed through.')
         self.seed_fn = seed_fn
         self._system = self._system if system_prompt is None else system_prompt
         self._from_scratch = self._from_scratch if from_scratch_prompt is None else from_scratch_prompt
@@ -242,50 +214,47 @@ class AgenticChallenger(Challenger):
         self.followup_params = followup_params
         self.save_failed_rollouts = save_failed_rollouts
         self._recorder = RolloutRecorder(save_dir) if save_dir else None
-        kwargs = dict(rollout_kwargs)
+        self._backend = backend
+        self._api = api
+        self._adapter_kwargs = {
+            key: rollout_kwargs[key]
+            for key in ('adapter_path', 'use_base_model') if rollout_kwargs.get(key)
+        }
+        # Per-episode proposing state (snapshot, script, check attempts), by episode id: the
+        # follow-up hook is one function shared by every episode and finds its own here.
+        self._states: Dict[str, Dict[str, Any]] = {}
+        self._states_lock = threading.Lock()
         # A separate API backend takes only the appended check/statement turns;
-        # the acting turns stay on the policy. No api, no split -- the default
-        # callback keeps every turn on the backend.
-        if api is not None:
-            kwargs['api'] = api
-            kwargs['response_callback'] = _api_followup_response
-        # Every job shares one rollout, built here rather than on first use:
-        # building it needs nothing a job has, so building it up front spares the
-        # jobs a race over who gets to -- one they would all lose but one.
-        self._rollout = MultiTurnRollout(backend, **kwargs)
-        # Attempts run through the same loop unless a caller handed one over.
-        # Not owned either way: a rollout passed in was built by the caller and is
-        # the caller's to close, and the one built here is closed as itself.
-        self._solver_rollout = solver_rollout if solver_rollout is not None else self._rollout
+        # the acting turns stay on the policy.
+        self._rollout = MultiTurnRollout(
+            backend,
+            env=env,
+            followup_fn=self._followup,
+            response_callback=self._route if api is not None else None,
+            **rollout_kwargs)
+        # Not owned: a rollout passed in was built by the caller and is the caller's to close.
+        self._solver_rollout = solver_rollout
+        self._own_solver = None
+        if solver_rollout is None and num_solver_rollouts:
+            self._own_solver = MultiTurnRollout(
+                backend, env=env, on_episode_end=check_script_judge(self._check_language), **rollout_kwargs)
         self._tally = threading.Lock()
 
-    def _tool_manager(self, env: Env) -> Optional[Any]:
-        return env.tool_manager() if env.tools() else None
-
-    @staticmethod
-    def _with_tools(prompt: Trajectory, env: Env) -> Trajectory:
-        """A copy of ``prompt`` advertising the tools this environment executes.
-
-        Read off the environment in hand, per job, rather than once at
-        construction: an environment that stands its tool runtime up on first use
-        has nothing to report before it is leased, and taking the schemas from
-        the side that will run them is what keeps the contract in the prompt and
-        the code behind it from drifting apart.
-        """
-        tools = env.tools()
-        if not tools:
-            return prompt
-        prompt = dict(prompt)
-        prompt['tools'] = list(tools)
-        return prompt
+    def _route(self, view: Trajectory, state: Any, params: SamplingParams) -> SampledSequence:
+        """Appended stages go to the API, the acting turns to the policy."""
+        if view.get('followups'):
+            return _sample_one(self._api, state, params)
+        return _sample_one(
+            self._backend,
+            state,
+            params,
+            session_id=user_data_get(view.get('user_data'), 'episode_id'),
+            **self._adapter_kwargs)
 
     def _build_challenge_prompt(self) -> Optional[Trajectory]:
         """The opening turn of a unit of work, with whatever the seeder offered appended.
 
-        Never None: a seeder with nothing left to offer costs this unit a plainer
-        prompt, not the run. What ends a run is ``max_empty_rounds``, which counts
-        units that produced nothing trainable -- the honest measure, since a seed
-        is inspiration and a unit can succeed without one.
+        Never None: an empty seed costs a plainer prompt; runs end via ``max_empty_rounds`` instead.
         """
         seed = (self.seed_fn() if self.seed_fn is not None else None) or ''
         seed = seed.strip()
@@ -314,18 +283,16 @@ class AgenticChallenger(Challenger):
             proposals=[None] * self.num_challenger_rollouts,
             pending=self.num_challenger_rollouts)
         for index in range(self.num_challenger_rollouts):
-            self._submit(lambda env, i=index: self._propose(unit, i, prompt, env))
+            self._submit(lambda i=index: self._propose(unit, i, prompt))
         return True
 
-    def _propose(self, unit: _Unit, index: int, prompt: Trajectory, env: Env) -> None:
+    def _propose(self, unit: _Unit, index: int, prompt: Trajectory) -> None:
         """One proposing episode, and the attempts it earns by producing a task.
 
-        The attempts are queued from here rather than once the unit has finished
-        proposing: a task can be solved the moment it exists, and waiting for its
-        siblings is what leaves environments idle at the end of every round.
+        Attempts are queued immediately so workers never idle waiting for sibling proposals.
         """
         try:
-            result = self._episode(prompt, env)
+            result = self._episode(prompt)
             result.group_id = unit.group_id
             unit.proposals[index] = result
             if result.task is not None and self.num_solver_rollouts:
@@ -334,46 +301,41 @@ class AgenticChallenger(Challenger):
                 with unit.lock:
                     unit.pending += self.num_solver_rollouts
                 for _ in range(self.num_solver_rollouts):
-                    self._submit(lambda solver_env, r=result: self._solve(unit, r, solver_env))
+                    self._submit(lambda r=result: self._solve(unit, r))
         finally:
             self._job_done(unit)
 
-    def _episode(self, prompt: Trajectory, env: Env) -> _ProposalResult:
-        prompt = self._with_tools(prompt, env)
-        state: Dict[str, Any] = {'env': env}
-        kwargs: Dict[str, Any] = {
-            'followup_fn': lambda trajectory, n_before: self._followup(state, trajectory, n_before),
-        }
-        manager = self._tool_manager(env)
-        if manager is not None:
-            kwargs['tool_manager'] = manager
-        explored = self._rollout([prompt], **kwargs)
-        if not explored:
-            self._reject(state, 'rollout_no_output')
-            return _ProposalResult(dict(prompt), reason='rollout_no_output')
-        trajectory = explored[0]
+    def _episode(self, prompt: Trajectory) -> _ProposalResult:
+        episode_id = uuid.uuid4().hex
+        state: Dict[str, Any] = {'episode_id': episode_id}
+        with self._states_lock:
+            self._states[episode_id] = state
+        try:
+            trajectory = self._rollout([attach_user_data(prompt, episode_id=episode_id)])[0]
+        finally:
+            with self._states_lock:
+                self._states.pop(episode_id, None)
+        _raise_if_failed(trajectory)
         task = self._build_query(state, trajectory)
         reason, detail = state.get('reject', ('', ''))
         return _ProposalResult(trajectory, task=task, reason=reason, detail=detail)
 
-    def _solve(self, unit: _Unit, proposal: _ProposalResult, env: Env) -> None:
-        """One attempt at one task, graded in the environment that made it.
-
-        Both the environment and its tool manager go to the rollout, and which of
-        the two it reads is its own business: a loop driven here dispatches through
-        the manager, an agent that runs as a program is handed the environment to
-        run in. Neither has to be told which kind it is talking to.
-        """
+    def _solve(self, unit: _Unit, proposal: _ProposalResult) -> None:
+        """One attempt at one task, graded in its own session by the rollout's ``on_episode_end``."""
         try:
-            kwargs: Dict[str, Any] = {'env': env}
-            manager = self._tool_manager(env)
-            if manager is not None:
-                kwargs['tool_manager'] = manager
-            attempts = self._solver_rollout([self._solver_prompt(proposal.task, env)], **kwargs)
-            if attempts:
-                passed = self._judge(proposal.task, env)
-                with unit.lock:
-                    proposal.attempts.append((attempts[0], passed))
+            rollout = self._solver_rollout if self._solver_rollout is not None else self._own_solver
+            prompt = attach_user_data(
+                self._solver_prompt(proposal.task),
+                episode_id=uuid.uuid4().hex,
+                check_script=user_data_get(proposal.task.get('user_data'), 'check_script', ''))
+            attempt = rollout([prompt])[0]
+            _raise_if_failed(attempt)
+            verdict = attempt.get('episode_end')
+            if not isinstance(verdict, dict) or 'passed' not in verdict:
+                raise RuntimeError('the solver rollout did not grade the attempt: build it with '
+                                   'on_episode_end=check_script_judge(...)')
+            with unit.lock:
+                proposal.attempts.append((attempt, bool(verdict['passed'])))
         finally:
             self._job_done(unit)
 
@@ -385,9 +347,10 @@ class AgenticChallenger(Challenger):
                 return
         self._score(unit)
 
-    def _followup(self, state: Dict[str, Any], trajectory: Trajectory,
-                  n_before: int) -> Optional[Tuple[str, Optional[SamplingParams]]]:
-        if state.get('checked'):
+    def _followup(self, trajectory: Trajectory, n_before: int) -> Optional[Tuple[str, Optional[SamplingParams]]]:
+        with self._states_lock:
+            state = self._states.get(user_data_get(trajectory.get('user_data'), 'episode_id'))
+        if state is None or state.get('checked'):
             return None
         reply = None if n_before == 0 else assistant_text(trajectory)
         followup = self._build_test_case(state, reply)
@@ -396,9 +359,9 @@ class AgenticChallenger(Challenger):
         return followup, self.followup_params
 
     def _build_test_case(self, state: Dict[str, Any], reply: Optional[str]) -> Optional[str]:
-        env: Env = state['env']
+        episode_id = state['episode_id']
         if reply is None:
-            snapshot, error = env.snapshot()
+            snapshot, error = self.env.snapshot(episode_id)
             state['snapshot'] = snapshot
             if not snapshot.strip():
                 state['reject'] = ('snapshot_unavailable' if error else 'empty_workspace', error)
@@ -420,17 +383,14 @@ class AgenticChallenger(Challenger):
             state['reject'] = ('check_parse_fail', reply)
             return None
         state['script'] = script
-        # Read off the script before it is run, because passing on the author's own
-        # workspace is exactly what hides this defect: a check that pins a file's
-        # size or quotes a script's source passes for its author and fails every
-        # correct reproduction. The reason goes back the way a failed assertion
-        # does, since it is the same kind of fault.
+        # Screen the script before running it: a check pinning file sizes or quoting source
+        # passes for its author and fails every correct reproduction; report it like a failed assertion.
         brittle = self._brittle_check_fn(script) if self._brittle_check_fn is not None else None
         exit_code, output = (1, brittle) if brittle else self._verify_check(state, script)
         if exit_code == 0:
             state['checked'] = True
             return self._problem_followup
-        after = env.snapshot()[0]
+        after = self.env.snapshot(episode_id)[0]
         state.setdefault('attempts', []).append(f'--- attempt {attempt}: exit {exit_code} ---\n{output}\n'
                                                 f'--- check script ---\n{script}')
         if attempt <= self._check_retries:
@@ -444,7 +404,7 @@ class AgenticChallenger(Challenger):
 
     def _verify_check(self, state: Dict[str, Any], script: str) -> Tuple[int, str]:
         """Validate a generated check in its author's environment."""
-        return state['env'].run_script(script, interpreter=self._check_language)
+        return self.env.run_script(state['episode_id'], script, interpreter=self._check_language)
 
     def _build_query(self, state: Dict[str, Any], explored: Trajectory) -> Optional[Trajectory]:
         if state.get('reject'):
@@ -480,13 +440,10 @@ class AgenticChallenger(Challenger):
                     f"{f' -- {detail[:400]}' if detail else ''}")
         return None
 
-    def _solver_prompt(self, task: Trajectory, env: Env) -> Trajectory:
+    def _solver_prompt(self, task: Trajectory) -> Trajectory:
         """The opening one attempt starts from: the statement, plus how to read it.
 
-        The tools come from the environment, since the schemas that mean anything
-        are the ones the environment will honour. A rollout that brings its own
-        agent brings its own opening too and reads only the statement out of this,
-        which costs it the unused keys and nothing else.
+        A rollout that brings its own agent reads only the statement out of this.
         """
         statement = next(
             (message.get('content', '')
@@ -495,13 +452,7 @@ class AgenticChallenger(Challenger):
         messages: List[Dict[str, Any]] = [{'role': 'user', 'content': statement}]
         if self._solver_system:
             messages.insert(0, {'role': 'system', 'content': self._solver_system})
-        return self._with_tools({'messages': messages}, env)
-
-    def _judge(self, task: Trajectory, env: Env) -> bool:
-        script = user_data_get(task.get('user_data'), 'check_script', '')
-        if not script:
-            return False
-        return env.run_script(script, interpreter=self._check_language)[0] == 0
+        return {'messages': messages}
 
     def challenger_reward(self, n_pass: Optional[int]) -> float:
         """Reward tasks near the target solver pass rate; unmeasured failures score zero."""
@@ -549,9 +500,8 @@ class AgenticChallenger(Challenger):
     def _score(self, unit: _Unit) -> None:
         """Grade a finished unit and hand over whatever is trainable in it.
 
-        Difficulty is counted here rather than measured: the attempts have already
-        run, each in an environment of its own, and how many of them passed is what
-        puts a task inside the band or outside it.
+        Difficulty is counted from the attempts that already ran: how many passed puts a task
+        inside the band or outside it.
         """
         proposals = [proposal for proposal in unit.proposals if proposal is not None]
         low, high = self.pass_band
@@ -584,13 +534,8 @@ class AgenticChallenger(Challenger):
     def _groups(self, proposals: List[_ProposalResult]) -> Tuple[List[List[Trajectory]], List[List[Trajectory]]]:
         """One proposing group, and the attempts on at most one of the tasks it kept.
 
-        Every proposal is in the proposing group, the rejected ones included: their
-        zero reward is what the rest of the group is measured against. Only one task
-        per unit hands over its attempts, the one whose pass rate landed closest to
-        the target -- the tasks of a unit share a seed and a prompt, so training on
-        several of them buys correlated data with a batch slot that another unit's
-        would have filled better. A unit whose proposals all fell outside the band
-        hands over none.
+        Every proposal is in the proposing group (rejected ones' zero reward is the baseline);
+        only the task whose pass rate landed closest to the target hands over its attempts.
         """
         challenger: List[Trajectory] = []
         solver: List[Tuple[float, List[Trajectory]]] = []
@@ -624,12 +569,14 @@ class AgenticChallenger(Challenger):
         return [challenger] if challenger else [], [best[1]] if best is not None else []
 
     def close(self) -> None:
-        """Workers and environments first, then a solver rollout that holds something.
-
-        In that order because ``super().close()`` is what waits the jobs out, and
-        a rollout must not have its endpoint pulled while a job could still be
-        driving an agent against it.
-        """
+        """Wait the jobs out, then close the rollouts built here (a passed-in solver rollout is the caller's)."""
         super().close()
-        if self._solver_rollout is not self._rollout and hasattr(self._solver_rollout, 'close'):
-            self._solver_rollout.close()
+        self._rollout.close()
+        if self._own_solver is not None:
+            self._own_solver.close()
+
+
+def _raise_if_failed(trajectory: Trajectory) -> None:
+    """An episode the rollout gave up on (an ``EpisodeError``) fails its job: it has nothing to train on."""
+    if trajectory.get('error') is not None and 'input_ids' not in trajectory:
+        raise RuntimeError(f"episode failed: {trajectory['error']}")

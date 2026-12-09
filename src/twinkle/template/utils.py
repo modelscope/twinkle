@@ -1,6 +1,8 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
+import importlib
 import inspect
 from copy import copy, deepcopy
+from functools import lru_cache
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple, TypeVar
 
 from twinkle.data_format import Message, Trajectory
@@ -11,6 +13,56 @@ if TYPE_CHECKING:
 
 logger = get_logger()
 _T = TypeVar('_T')
+
+
+def construct_template(template_cls, *, _default_model_id=None, **kwargs):
+    import twinkle.template
+    from twinkle.template.base import Template
+    from twinkle.utils import Plugin
+
+    template_spec = kwargs.pop('template_spec', None)
+    if isinstance(template_cls, Template):
+        if template_spec is not None:
+            raise TypeError('an existing template cannot also receive template_spec')
+        return template_cls.replace(**kwargs) if kwargs else template_cls
+    if isinstance(template_cls, str):
+        if hasattr(twinkle.template, template_cls):
+            template_cls = getattr(twinkle.template, template_cls)
+        elif template_spec is not None:
+            module, separator, name = template_cls.rpartition('.')
+            if not separator:
+                raise ValueError(f'Template {template_cls!r} is not registered in this worker: worker processes only '
+                                 'know templates their setup hook registered. If it comes from an external package '
+                                 '(e.g. swift.dev), set the model application env_vars '
+                                 'TWINKLE_WORKER_SETUP_HOOK=<module>:<register-fn> and make that package importable '
+                                 'on workers (PYTHONPATH is inherited through raylet).')
+            template_cls = getattr(importlib.import_module(module), name)
+        elif template_cls.isidentifier():
+            raise ValueError(f'Template {template_cls!r} is not registered in this worker: worker processes only know '
+                             'templates their setup hook registered. If it comes from an external package (e.g. '
+                             'swift.dev), set the model application env_vars '
+                             'TWINKLE_WORKER_SETUP_HOOK=<module>:<register-fn> and make that package importable on '
+                             'workers (PYTHONPATH is inherited through raylet).')
+        else:
+            template_cls = Plugin.load_plugin(template_cls, Template)
+    if not isinstance(template_cls, type) or not issubclass(template_cls, Template):
+        raise TypeError('template_cls must be a Template instance, subclass or registered name')
+    if template_spec is not None:
+        if kwargs:
+            raise TypeError(f'Unexpected TemplateSpec construction arguments: {sorted(kwargs)}')
+        factory = getattr(template_cls, 'from_spec', None)
+        if factory is None:
+            raise TypeError(f'{template_cls!r} does not implement from_spec().')
+        return factory(template_spec)
+    if _default_model_id is not None:
+        for base in template_cls.__mro__:
+            parameters = inspect.signature(base.__init__).parameters
+            if 'model_id' in parameters:
+                kwargs.setdefault('model_id', _default_model_id)
+                break
+            if not any(parameter.kind == inspect.Parameter.VAR_KEYWORD for parameter in parameters.values()):
+                break
+    return template_cls(**kwargs)
 
 
 def _coerce_ids_to_list(ids: Any) -> List[int]:
@@ -48,18 +100,20 @@ def _load_image(img: Any) -> Optional[Any]:
     import io
     from PIL import Image
 
+    from twinkle.utils.safe_media import checked_media_path, safe_http_get
+
     if img is None:
         return None
     if isinstance(img, Image.Image):
         return img
     elif isinstance(img, str):
         if img.startswith(('http://', 'https://')):
-            import requests
-            resp = requests.get(img, timeout=30)
-            resp.raise_for_status()
+            # safe_http_get refuses non-public targets and re-validates every redirect hop:
+            # a dataset/serving URL must not turn this process into an SSRF pivot.
+            resp = safe_http_get(img, timeout=30)
             return Image.open(io.BytesIO(resp.content))
         else:
-            return Image.open(img)
+            return Image.open(checked_media_path(img))
     elif isinstance(img, bytes):
         return Image.open(io.BytesIO(img))
     elif isinstance(img, dict) and 'bytes' in img:
@@ -94,9 +148,8 @@ def _transfer_single_message(
         media_idx = 0
         while (pos := content.find(placeholder, start)) != -1:
             if media_idx >= len(media_list):
-                # More placeholders than provided media entries: stop scanning so the extra
-                # placeholder text is preserved verbatim instead of being silently consumed
-                # (which would make user-supplied media references vanish without warning).
+                # More placeholders than media entries: stop scanning so the extra placeholder
+                # text is preserved verbatim instead of silently consumed.
                 logger.warning(f'placeholder {placeholder!r} appears more times than provided '
                                f'{media_type} entries ({len(media_list)}); extra occurrences are kept as literal text.')
                 break
@@ -138,11 +191,7 @@ def transfer_to_standard_message(message: Message, image_placeholder, video_plac
     else:
         new_content = [{'type': 'text', 'text': message['content']}]
 
-    return Message(
-        role=message['role'],
-        content=new_content,
-        tool_calls=message.get('tool_calls'),
-        reasoning_content=message.get('reasoning_content'))
+    return {**message, 'content': new_content}
 
 
 def get_inputs_embeds_hf(inputs_embeds, inputs, visual, processor, config):
@@ -203,30 +252,215 @@ def get_inputs_embeds_hf(inputs_embeds, inputs, visual, processor, config):
     return inputs_embeds
 
 
+@lru_cache(maxsize=128)
+def _compile_assistant_template(chat_template):
+    from jinja2 import nodes
+    from jinja2.visitor import NodeTransformer
+    from transformers.utils.chat_template_utils import _compile_jinja_template
+
+    original = _compile_jinja_template(chat_template)
+    environment = original.environment
+
+    class TrackAssistant(NodeTransformer):
+
+        def __init__(self):
+            self.targets = []
+
+        @staticmethod
+        def boundary(target, kind):
+            message = nodes.Name(target, 'load')
+            selected = nodes.Call(nodes.Name('_assistant_is_selected', 'load'), [message], [], None, None)
+            marker = nodes.Call(nodes.Name('_assistant_boundary', 'load'), [message, nodes.Const(kind)], [], None, None)
+            return nodes.If(selected, [nodes.Output([marker])], [], [])
+
+        def visit_For(self, node, *args, **kwargs):
+            target = node.target.name if isinstance(node.target, nodes.Name) else None
+            self.targets.append(target)
+            node = self.generic_visit(node, *args, **kwargs)
+            self.targets.pop()
+            if target is not None:
+                node.body = [self.boundary(target, 'S'), *node.body, self.boundary(target, 'E')]
+            return node
+
+        def visit_Continue(self, node, *args, **kwargs):
+            if self.targets and self.targets[-1] is not None:
+                return [self.boundary(self.targets[-1], 'E'), node]
+            return node
+
+        visit_Break = visit_Continue
+
+    return original, environment.from_string(TrackAssistant().visit(environment.parse(chat_template)))
+
+
+def jinja_assistant_ranges(tokenizer, messages, selected, expected_text, **kwargs):
+    import re
+    import uuid
+
+    if not selected:
+        return []
+    template = tokenizer.get_chat_template(kwargs.pop('chat_template', None), tools=kwargs.get('tools'))
+    original, compiled = _compile_assistant_template(template)
+    for key in (
+            'tokenize',
+            'return_dict',
+            'return_tensors',
+            'return_assistant_tokens_mask',
+            'padding',
+            'truncation',
+            'max_length',
+            'continue_final_message',
+            'tokenizer_kwargs',
+    ):
+        kwargs.pop(key, None)
+    message_indices = {id(messages[index]): index for index in selected}
+    selected_ids = set(message_indices)
+    seen = set()
+    prefix = f'<<ASSISTANT_{uuid.uuid4().hex}:'
+    block_count = 0
+    pending = {}
+    owners = {}
+
+    def is_selected(message):
+        return id(message) in selected_ids
+
+    def boundary(message, kind):
+        nonlocal block_count
+        message_id = id(message)
+        if kind == 'S':
+            index = block_count
+            block_count += 1
+            pending.setdefault(message_id, []).append(index)
+            owners[index] = message_id
+            seen.add(message_id)
+        else:
+            index = pending[message_id].pop()
+        return f'{prefix}{kind}{index}>>'
+
+    render_kwargs = {
+        **tokenizer.special_tokens_map,
+        'tools': None,
+        'documents': None,
+        'add_generation_prompt': False,
+        **kwargs,
+    }
+    rendered = compiled.render(**{
+        **render_kwargs,
+        'messages': messages,
+        '_assistant_is_selected': is_selected,
+        '_assistant_boundary': boundary,
+    })
+    parts, stack, spans = [], [], []
+    productive = set()
+    cursor, length = 0, 0
+    for match in re.finditer(re.escape(prefix) + r'([SE])(\d+)>>', rendered):
+        part = rendered[cursor:match.start()]
+        parts.append(part)
+        length += len(part)
+        kind, index = match.group(1), int(match.group(2))
+        if kind == 'S':
+            stack.append((index, length))
+        elif not stack or stack[-1][0] != index:
+            raise ValueError('Jinja assistant ownership markers are not balanced')
+        else:
+            start = stack.pop()[1]
+            spans.append((start, length, owners[index]))
+            if length > start:
+                productive.add(owners[index])
+        cursor = match.end()
+    parts.append(rendered[cursor:])
+    if (stack or len(spans) != block_count or seen != selected_ids or productive != selected_ids
+            or ''.join(parts) != expected_text):
+        raise ValueError('Jinja template cannot preserve assistant ownership without changing its rendering')
+    openers = {}
+    result = []
+    for start, end, owner in sorted(spans):
+        if start == end:
+            continue
+        if owner not in openers:
+            options = {**render_kwargs, 'messages': messages[:message_indices[owner]], 'add_generation_prompt': False}
+            before = original.render(**options)
+            after = original.render(**{**options, 'add_generation_prompt': True})
+            if not after.startswith(before):
+                raise ValueError('Jinja generation opener cannot be isolated without changing its prefix rendering')
+            openers[owner] = after[len(before):], before, options
+        opener, before, options = openers[owner]
+        content = expected_text[start:end]
+        if content.startswith(opener):
+            cut = len(opener)
+        else:
+            chat_options = {**options, 'enable_thinking': False, 'thinking': False}
+            chat_before = original.render(**chat_options)
+            chat_after = original.render(**{**chat_options, 'add_generation_prompt': True})
+            chat_opener = (
+                chat_after[len(before):] if chat_before == before and chat_after.startswith(before) else None)
+            if chat_opener is not None and content.startswith(chat_opener):
+                cut = len(chat_opener)
+            else:
+                # Some families insert think blocks by turn position, so a history turn's opener
+                # can match neither thinking mode; measure the content offset against the template.
+                cut = _assistant_content_cut(original, render_kwargs, messages, message_indices[owner], start, end)
+        result.append((start + cut, end))
+    return result
+
+
+def _assistant_content_cut(original, render_kwargs, messages, index, start, end):
+    """Locate where an assistant message's own content begins inside its rendered span: replace the
+    content with a unique sentinel and re-render the FULL message list (positions unchanged), so the
+    sentinel offset is the content start. Fails loud when it cannot be located."""
+    import uuid
+    message = messages[index]
+    sentinel = f'ASSISTANTCONTENT{uuid.uuid4().hex}'
+    probe = [dict(m) for m in messages]
+    content = message.get('content')
+    if isinstance(content, list):
+        blocks = [dict(b) if isinstance(b, dict) else b for b in content]
+        for block in blocks:
+            if isinstance(block, dict) and block.get('type') == 'text':
+                block['text'] = sentinel
+                break
+        else:
+            blocks.append({'type': 'text', 'text': sentinel})
+        probe[index]['content'] = blocks
+    else:
+        probe[index]['content'] = sentinel
+    reasoning_sentinel = None
+    if isinstance(message.get('reasoning_content'), str) and message['reasoning_content'].strip():
+        reasoning_sentinel = f'ASSISTANTREASONING{uuid.uuid4().hex}'
+        probe[index]['reasoning_content'] = reasoning_sentinel
+    rendered = original.render(**{**render_kwargs, 'messages': probe})
+    content_offset = rendered.find(sentinel)
+    if content_offset < 0:
+        raise ValueError('Jinja assistant content cannot be located inside its rendered span')
+    offsets = [content_offset]
+    if reasoning_sentinel is not None:
+        reasoning_offset = rendered.find(reasoning_sentinel)
+        if reasoning_offset >= 0:
+            offsets.append(reasoning_offset)
+        # else: the template may render this turn WITHOUT its reasoning (history turns stripped);
+        # the span then carries content only, so the cut is the content sentinel.
+    cut = min(offsets) - start
+    if cut < 0 or start + cut > end:
+        raise ValueError('Jinja assistant content offset falls outside its ownership span')
+    return cut
+
+
 class TokenizeByRound:
-    """Tokenize by encoding messages round-by-round.
+    """Tokenize by encoding messages round-by-round, deriving boundaries from consecutive encode
+    results; assistant prefixes are excluded from labels via add_generation_prompt=True.
 
-    This approach handles <think></think> tags correctly by encoding each message
-    incrementally, determining token boundaries by comparing consecutive encode results.
-
-    For assistant messages, uses add_generation_prompt=True to exclude the assistant
-    prefix (e.g., '<|im_start|>assistant\n') from training labels.
+    Boundaries are prefix-encode LENGTHS: the caller must hand in a normalized message list
+    (multiple system messages already collapsed), or full and prefix encodes disagree and labels shift.
     """
 
     @staticmethod
-    def tokenize_with_assistant_labels(tokenizer: 'PreTrainedTokenizer',
-                                       encode_func: Callable,
-                                       trajectory: Trajectory,
-                                       train_indices: Optional[set] = None,
+    def tokenize_with_assistant_labels(tokenizer: 'PreTrainedTokenizer', encode_func: Callable, trajectory: Trajectory,
                                        **kwargs) -> Tuple[List[int], List[int], Dict[str, Any]]:
         """Tokenize trajectory and generate labels for assistant turns.
 
         Args:
-            tokenizer: The tokenizer (unused, kept for interface compatibility).
+            tokenizer: Fast tokenizer for full-render offsets, or None for verified round encoders.
             encode_func: Function to encode a trajectory. Must support add_generation_prompt.
             trajectory: The trajectory containing messages.
-            train_indices: If provided, only label assistant messages whose
-                message index is in this set.  ``None`` means label all.
 
         Returns:
             Tuple of (input_ids, labels, extra_encoded_fields).
@@ -246,27 +480,51 @@ class TokenizeByRound:
         if not messages:
             return full_ids, labels, encoded
 
+        spans = None
+        if getattr(tokenizer, 'is_fast', False) and getattr(tokenizer, 'chat_template', None):
+            # Empty tools must be None exactly as in ``_apply_chat_template``: a []/None mismatch
+            # makes this marker render differ from the real one and abandons the fast path.
+            options = {
+                **kwargs, 'tools': list(trajectory.get('tools') or []) or None,
+                'tokenize': False,
+                'return_dict': False,
+                'return_tensors': None,
+                'return_assistant_tokens_mask': False,
+                'add_generation_prompt': False
+            }
+            from jinja2 import TemplateError
+
+            # Any template the marker pass cannot handle falls through to the round-by-round
+            # encoder below, which is correct whenever the template is prefix-stable.
+            try:
+                text = tokenizer.apply_chat_template(messages, **options)
+                tokenized = tokenizer(text, add_special_tokens=False, return_offsets_mapping=True)
+                if tokenized['input_ids'] == full_ids:
+                    selected = {index for index, message in enumerate(messages) if message['role'] == 'assistant'}
+                    spans = jinja_assistant_ranges(tokenizer, messages, selected, text, **options)
+            except (TemplateError, TypeError, ValueError):
+                pass
+        if spans is not None:
+            for index, (start, end) in enumerate(tokenized['offset_mapping']):
+                if end > start and any(left <= start and end <= right for left, right in spans):
+                    labels[index] = full_ids[index]
+            return full_ids, labels, encoded
+
+        def render_length(prefix, add_generation_prompt=False):
+            partial_trajectory = copy(trajectory)
+            partial_trajectory['messages'] = list(prefix)
+            partial_ids = _coerce_ids_to_list(
+                encode_func(partial_trajectory, add_generation_prompt=add_generation_prompt, **kwargs)['input_ids'])
+            if full_ids[:len(partial_ids)] != partial_ids:
+                raise ValueError('Chat template is not prefix-stable and cannot provide safe assistant boundaries')
+            return len(partial_ids)
+
         for i, msg in enumerate(messages):
             if msg['role'] != 'assistant':
                 continue
-            if train_indices is not None and i not in train_indices:
-                continue
-
-            # Get position AFTER assistant prefix:
-            # encode(messages[:i], add_generation_prompt=True) includes the prefix
-            partial_trajectory = copy(trajectory)
-            partial_trajectory['messages'] = list(messages[:i])
-            partial_ids = _coerce_ids_to_list(
-                encode_func(partial_trajectory, add_generation_prompt=True, **kwargs)['input_ids'])
-            start_pos = len(partial_ids)
-
-            # Get end position: encode(messages[:i+1]) includes full assistant turn
-            partial_trajectory = copy(trajectory)
-            partial_trajectory['messages'] = list(messages[:i + 1])
-            partial_ids = _coerce_ids_to_list(encode_func(partial_trajectory, **kwargs)['input_ids'])
-            end_pos = len(partial_ids)
-
-            # Mark assistant CONTENT tokens as trainable (excluding prefix)
+            # start: after the assistant prefix, which the add_generation_prompt encode includes
+            start_pos = render_length(messages[:i], add_generation_prompt=True)
+            end_pos = render_length(messages[:i + 1])
             for j in range(start_pos, min(end_pos, len(full_ids))):
                 labels[j] = full_ids[j]
 
