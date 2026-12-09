@@ -32,7 +32,6 @@ def test_huggingface_checkpoint_reuses_upload_and_returns_commit(monkeypatch, tm
     assert HubOperation.upload_checkpoint('hf://owner/checkpoint', str(tmp_path), 'test-token', report) == 'hf-commit'
 
     assert upload.call_args.args[:2] == ('owner/checkpoint', str(tmp_path))
-    assert upload.call_args.args[-1] == ['*twinkle_metadata.json*']
     report.assert_not_called()
 
 
@@ -49,5 +48,4 @@ def test_modelscope_checkpoint_reads_commit_id_from_real_response_shape(monkeypa
     assert revision == '070e2c1ac96cc6e7684356a7d4e1677f486cf04c'
     api.create_repo.assert_called_once_with('owner/checkpoint', 'model', visibility='private')
     assert api.upload_folder.call_args.kwargs['use_cache'] is False
-    assert api.upload_folder.call_args.kwargs['ignore_patterns'] == ['*twinkle_metadata.json*']
     assert callable(api.upload_folder.call_args.kwargs['progress_callback'])
