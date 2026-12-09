@@ -38,7 +38,7 @@ Environment variables (all optional):
     LR                – learning rate                        (default: 5e-5)
     N_SAMPLES         – samples per prompt                   (default: 1)
     GKD_BETA          – JSD beta (0=fwd KL, 1=rev KL)        (default: 0.5)
-    GKD_TEMPERATURE   – distillation temperature             (default: 1.0)
+    GKD_TEMPERATURE   – shared rollout/distillation temperature (default: 1.0)
     GKD_TOPK          – top-k vocab for teacher logprobs     (default: 64)
 """
 
@@ -270,10 +270,12 @@ def main():
         student_sampler.reset_encoder_cache()
 
         # 2. Student vLLM generates completions
-        sample_response = student_sampler.sample(batch, SamplingParams(max_tokens=MAX_NEW_TOKENS, temperature=1.0, num_samples=N_SAMPLES))
+        sample_response = student_sampler.sample(
+            batch, SamplingParams(max_tokens=MAX_NEW_TOKENS, temperature=GKD_TEMPERATURE, num_samples=N_SAMPLES))
         input_data = [seq.new_input_feature for response in sample_response for seq in response.sequences]
 
-        # 3. Teacher vLLM computes top-k prompt logprobs on generated sequences
+        # 3. Teacher vLLM computes top-k prompt logprobs on generated sequences.
+        # Prompt logprobs are fetched at T=1; GKDLoss applies GKD_TEMPERATURE to both distributions.
         teacher_response = teacher_sampler.sample(
             input_data,
             SamplingParams(max_tokens=0, temperature=1.0, prompt_logprobs=GKD_TOPK),

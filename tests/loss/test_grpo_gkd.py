@@ -219,7 +219,7 @@ class TestGKDLoss:
 
     def test_gkd_topk_teacher(self):
         """GKD with top-k reduced teacher logits."""
-        loss_fn = GKDLoss(beta=0.5, temperature=2.0, chunk_size=64, topk=5)
+        loss_fn = GKDLoss(beta=0.5, temperature=2.0, chunk_size=64)
         torch.manual_seed(42)
         batch, seq, vocab = 2, 4, 16
         student_logits = torch.randn(batch, seq, vocab)
@@ -281,6 +281,14 @@ class TestGKDLoss:
     def test_gkd_invalid_temperature(self):
         with pytest.raises(ValueError, match='temperature'):
             GKDLoss(temperature=0)
+
+    @pytest.mark.parametrize('kwargs', [
+        {'distill_temperature': 0.7},
+        {'sampling_temperature': 0.7},
+    ])
+    def test_gkd_rejects_split_temperature_parameters(self, kwargs):
+        with pytest.raises(TypeError, match='unexpected keyword argument'):
+            GKDLoss(**kwargs)
 
     def test_gkd_no_teacher_raises(self):
         loss_fn = GKDLoss()

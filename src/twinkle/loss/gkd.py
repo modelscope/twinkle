@@ -151,7 +151,7 @@ class GKDLoss(Loss):
 
     Args:
         beta: Weight for teacher in the JSD mixture (default: 0.5).
-        temperature: Softmax temperature applied to logits before divergence (default: 1.0).
+        temperature: Softmax temperature shared by on-policy rollout and distillation (default: 1.0).
         ignore_index: Token index to ignore in the loss mask (default: -100).
         chunk_size: Number of valid tokens processed per chunk to reduce peak memory (default: 512).
         sft_alpha: Weight of an auxiliary SFT cross-entropy term on dataset-sourced rounds
@@ -169,7 +169,6 @@ class GKDLoss(Loss):
         ignore_index: int = -100,
         chunk_size: int = 512,
         sft_alpha: float = 0.0,
-        **kwargs,
     ):
         if not (0.0 <= beta <= 1.0):
             raise ValueError(f'beta must be in [0, 1], got {beta}')
