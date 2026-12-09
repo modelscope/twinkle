@@ -89,7 +89,7 @@ class TrainingRunManager:
                 self._write_json_atomic(pointer_path, pointer_data)
 
     @staticmethod
-    def _write_json_atomic(path: Path, data: dict[str, Any]) -> None:
+    def _write_json_atomic(path: Path, data: dict[str, Any], *, preserve_mtime: bool = False) -> None:
         """Replace a complete JSON file, leaving the previous file on failure."""
         pending: Path | None = None
         try:
@@ -98,6 +98,9 @@ class TrainingRunManager:
                 pending = Path(stream.name)
                 json.dump(data, stream, indent=2)
                 stream.flush()
+                if preserve_mtime:
+                    previous = path.stat()
+                    os.utime(stream.fileno(), ns=(previous.st_atime_ns, previous.st_mtime_ns))
                 os.fsync(stream.fileno())
             os.replace(pending, path)
         finally:
@@ -147,7 +150,8 @@ class TrainingRunManager:
             if data['model_owner'] == owner_fingerprint:
                 return TrainingRun.model_validate(data)
             data['model_owner'] = owner_fingerprint
-            self._write_json_atomic(model_dir / TRAIN_RUN_INFO_FILENAME, data)
+            # The list endpoint orders runs by mtime. Changing the owner format is not a run update.
+            self._write_json_atomic(model_dir / TRAIN_RUN_INFO_FILENAME, data, preserve_mtime=True)
             return TrainingRun.model_validate(data)
         finally:
             release_lock(lock)

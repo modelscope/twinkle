@@ -10,7 +10,7 @@ DSML_TOOL_CALL = ('Need data.\n\n'
                   '</｜DSML｜tool_calls>')
 
 
-def test_load_encoding_from_model_directory(tmp_path):
+def test_load_encoding_from_model_directory(tmp_path, monkeypatch):
     encoding_dir = tmp_path / 'encoding'
     encoding_dir.mkdir()
     (encoding_dir / 'encoding_dsv4.py').write_text(
@@ -22,10 +22,16 @@ def test_load_encoding_from_model_directory(tmp_path):
         encoding='utf-8',
     )
 
+    monkeypatch.setenv('TWINKLE_TRUST_REMOTE_CODE', '0')
+    assert load_deepseek_v4_encoding(str(tmp_path)) is bundled_encoding
+
+    monkeypatch.setenv('TWINKLE_TRUST_REMOTE_CODE', '1')
     encoding = load_deepseek_v4_encoding(str(tmp_path))
 
     assert encoding.dsml_token == 'custom'
     assert encoding.encode_messages([]) == 'custom prompt'
+    monkeypatch.setenv('TWINKLE_TRUST_REMOTE_CODE', '0')
+    assert load_deepseek_v4_encoding(str(tmp_path)) is bundled_encoding
 
 
 def test_load_encoding_falls_back_to_bundled_module(tmp_path):

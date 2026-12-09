@@ -289,8 +289,7 @@ class SamplerController:
 
     async def request(self, payload: ForwardedRequest, stream_queue=None, *,
                       submission: SampleSubmission | None = None, owner_token: str | None = None,
-                      checkpoint: tuple[str, str] | None = None,
-                      allow_full_checkpoint: bool = False) -> ForwardedReply:
+                      checkpoint: tuple[str, str] | None = None) -> ForwardedReply:
         await self.initialize()
         endpoint = payload["endpoint"]
         if endpoint == "twinkle/create":
@@ -304,8 +303,6 @@ class SamplerController:
             }
         control = endpoint in _CONTROL_ENDPOINTS
         selects_weights = endpoint in _SAMPLING_ENDPOINTS
-        full_path = None
-        managed_checkpoint = False
         if submission is not None and submission.request_id in self._sample_replies:
             fingerprint, reply_ready = self._sample_replies[submission.request_id]
             if fingerprint != submission.fingerprint:
@@ -340,9 +337,8 @@ class SamplerController:
                 if control:
                     reply_ready.set_result(await self._mutate(payload=payload))
                     return
-                if selects_weights and full_path != self._base_path:
-                    # A missing checkpoint selects the sampler's original base weights.
-                    await self._mutate(full_path=full_path, managed_checkpoint=managed_checkpoint)
+                if selects_weights and self._base_path is not None:
+                    await self._mutate()
                 # This background operation survives cancellation of the forwarding RPC.
                 parent = extract_context(Headers(raw=payload["headers"]))
                 with traced_operation("sampler.wait_for_replica", parent_context=parent):
@@ -381,13 +377,13 @@ class SamplerController:
 
         async def read_if_weights_match():
             # Check the weights while holding the same guard that all writers use.
-            if selects_weights and full_path != self._base_path:
+            if selects_weights and self._base_path is not None:
                 return False
             await operation()
             return True
 
         async def dispatch(timeout):
-            if control or full_path is not None:
+            if control:
                 await self._guard.run(operation, exclusive=True, queue_timeout=timeout)
             else:
                 deadline = asyncio.get_running_loop().time() + timeout
@@ -396,7 +392,6 @@ class SamplerController:
                     await self._guard.run(operation, exclusive=True, queue_timeout=remaining)
 
         async def guarded():
-            nonlocal full_path, managed_checkpoint
             try:
                 # A concurrent retry may have missed a receipt at ingress while this pool was cold.
                 if (tracked_tinker and not self._ready_instances()
@@ -413,15 +408,13 @@ class SamplerController:
                 async with AsyncExitStack() as stack:
                     try:
                         async with asyncio.timeout_at(deadline):
-                            path, managed_checkpoint = await stack.enter_async_context(
+                            path, _ = await stack.enter_async_context(
                                 hold_sampling_checkpoint(token, uri)
                             )
-                            payload["checkpoint_path"] = path
-                            full_checkpoint = await asyncio.to_thread(is_full_checkpoint, path)
-                            if full_checkpoint and not allow_full_checkpoint:
+                            if await asyncio.to_thread(is_full_checkpoint, path):
                                 raise RequestRejectedError(
                                     'Full checkpoint loading is only available through sampler management.')
-                            full_path = path if full_checkpoint else None
+                            payload["checkpoint_path"] = path
                     except TimeoutError as error:
                         raise ResourceExhaustedError("Timed out waiting for sampler checkpoint access") from error
                     await dispatch(max(0.0, deadline - loop.time()))

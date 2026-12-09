@@ -2,6 +2,7 @@
 
 """Real filesystem save transactions shared by Tinker and Twinkle handlers."""
 import asyncio
+import os
 import threading
 from contextlib import contextmanager
 from pathlib import Path
@@ -50,6 +51,20 @@ def test_list_runs_migrates_legacy_raw_owner(manager):
     assert run.model_owner == _token_fingerprint('test-token')
     metadata = (manager.training_run_manager.get_model_dir('run') / TRAIN_RUN_INFO_FILENAME).read_text()
     assert manager.token not in metadata
+
+
+def test_list_runs_keeps_pagination_order_during_legacy_owner_migration(manager):
+    runs = manager.training_run_manager
+    older = runs.get('run').model_dump(mode='json')
+    runs._write_info('older', {**older, 'training_run_id': 'older'})
+    for name, mtime in [('older', 1), ('run', 2)]:
+        path = runs.get_model_dir(name) / TRAIN_RUN_INFO_FILENAME
+        os.utime(path, (mtime, mtime))
+
+    first = runs.list_runs(limit=1, offset=0).training_runs[0]
+    second = runs.list_runs(limit=1, offset=1).training_runs[0]
+    assert (first.training_run_id, second.training_run_id) == ('run', 'older')
+    assert first.model_owner == second.model_owner == _token_fingerprint(manager.token)
 
 
 def test_owner_fingerprint_lock_recheck_avoids_a_duplicate_write(manager, monkeypatch):
