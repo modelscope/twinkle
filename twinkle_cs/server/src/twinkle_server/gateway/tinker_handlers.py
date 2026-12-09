@@ -126,7 +126,7 @@ def _register_gateway_tinker_routes(app: FastAPI, self_fn: Callable[[], GatewayS
     @app.get('/training_runs/{run_id}')
     async def get_training_run(request: Request, run_id: str) -> types.TrainingRun:
         token = get_token_from_request(request)
-        run = TrainingRunManager(token).get(run_id)
+        run = TrainingRunManager(token).get_with_permission(run_id)
         if not run:
             raise HTTPException(status_code=404, detail=f'Training run {run_id} not found')
         return _tinker_training_run(run)

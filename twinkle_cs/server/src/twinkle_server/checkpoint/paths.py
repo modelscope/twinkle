@@ -12,6 +12,8 @@ TWINKLE_DEFAULT_SAVE_DIR = os.environ.get('TWINKLE_DEFAULT_SAVE_DIR', './outputs
 CHECKPOINT_INFO_FILENAME = 'checkpoint_metadata.json'
 TRAIN_RUN_INFO_FILENAME = 'twinkle_metadata.json'
 SAVE_DIR_POINTER_KEY = 'save_dir_pointer'
+MODEL_OWNER_SCHEME = 'model_owner_scheme'
+MODEL_OWNER_HMAC = 'hmac-sha256'
 
 # Salt used when hashing tokens for directory isolation.
 # Override via env var TWINKLE_TOKEN_SALT to customise per-deployment.
@@ -81,8 +83,14 @@ def ensure_inside(base: Path, candidate: Path) -> Path:
     return candidate
 
 
-def validate_ownership(token: str, model_owner: str) -> bool:
+def validate_ownership(token: str, model_owner: str, scheme: str | None = None) -> bool:
     """True if the token matches the resource owner."""
-    if not token or not model_owner:
+    if not token or not isinstance(model_owner, str) or not model_owner:
         return False
-    return hmac.compare_digest(token, model_owner) or hmac.compare_digest(_token_fingerprint(token), model_owner)
+    if scheme is None:
+        expected = token
+    elif scheme == MODEL_OWNER_HMAC:
+        expected = _token_fingerprint(token)
+    else:
+        return False
+    return hmac.compare_digest(expected.encode(), model_owner.encode())

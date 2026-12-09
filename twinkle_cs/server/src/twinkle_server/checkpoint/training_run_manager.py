@@ -11,7 +11,8 @@ from typing import Any
 from twinkle import get_logger
 from twinkle.protocol.types.training import Cursor, TrainingRun, TrainingRunsResponse
 from twinkle.utils.parallel import FileLock, acquire_lock, release_lock
-from .paths import (SAVE_DIR_POINTER_KEY, TRAIN_RUN_INFO_FILENAME, TWINKLE_DEFAULT_SAVE_DIR, _hash_token,
+from .paths import (MODEL_OWNER_HMAC, MODEL_OWNER_SCHEME, SAVE_DIR_POINTER_KEY, TRAIN_RUN_INFO_FILENAME,
+                    TWINKLE_DEFAULT_SAVE_DIR, _hash_token,
                     _resolve_client_save_dir, _token_fingerprint, ensure_inside, validate_ownership)
 
 logger = get_logger()
@@ -119,6 +120,7 @@ class TrainingRunManager:
             lora_rank=lora.rank if lora else None,
             last_request_time=datetime.now(),
         ).model_dump(mode='json')
+        new_data[MODEL_OWNER_SCHEME] = MODEL_OWNER_HMAC
         if lora:
             new_data.update(train_unembed=lora.train_unembed, train_mlp=lora.train_mlp, train_attn=lora.train_attn)
         save_dir = getattr(run_config, 'save_dir', None)
@@ -134,27 +136,16 @@ class TrainingRunManager:
         return TrainingRun.model_validate(data)
 
     def get_with_permission(self, model_id: str) -> TrainingRun | None:
-        run = self.get(model_id)
-        if not run or not validate_ownership(self.token, run.model_owner):
+        data = self._read_info(model_id)
+        if not data or not validate_ownership(self.token, data.get('model_owner', ''), data.get(MODEL_OWNER_SCHEME)):
             return None
-        owner_fingerprint = _token_fingerprint(self.token)
-        if run.model_owner == owner_fingerprint:
-            return run
-        model_dir = self.get_model_dir(model_id)
-        lock = FileLock(str(model_dir / '.run.lock'))
-        acquire_lock(lock, blocking=True)
-        try:
-            data = self._read_info(model_id)
-            if not data or not validate_ownership(self.token, data.get('model_owner', '')):
-                return None
-            if data['model_owner'] == owner_fingerprint:
-                return TrainingRun.model_validate(data)
-            data['model_owner'] = owner_fingerprint
-            # The list endpoint orders runs by mtime. Changing the owner format is not a run update.
-            self._write_json_atomic(model_dir / TRAIN_RUN_INFO_FILENAME, data, preserve_mtime=True)
-            return TrainingRun.model_validate(data)
-        finally:
-            release_lock(lock)
+        self._fingerprint_legacy_owner(data)
+        return TrainingRun.model_validate(data)
+
+    def _fingerprint_legacy_owner(self, data: dict[str, Any]) -> None:
+        if data.get(MODEL_OWNER_SCHEME) is None and validate_ownership(self.token, data.get('model_owner', '')):
+            data['model_owner'] = _token_fingerprint(self.token)
+            data[MODEL_OWNER_SCHEME] = MODEL_OWNER_HMAC
 
     def set_last_checkpoint(self, model_id: str, checkpoint: dict | None, *, is_sampler: bool) -> None:
         """Commit one checkpoint pointer without rewriting the run's storage location."""
@@ -167,6 +158,7 @@ class TrainingRunManager:
             if info:
                 field = 'last_sampler_checkpoint' if is_sampler else 'last_checkpoint'
                 info[field] = checkpoint
+                self._fingerprint_legacy_owner(info)
                 self._write_json_atomic(path, info)
         finally:
             release_lock(lock)
@@ -181,6 +173,7 @@ class TrainingRunManager:
             info = self._read_json_file(path)
             if info:
                 info['user_metadata'] = {**(info.get('user_metadata') or {}), **metadata}
+                self._fingerprint_legacy_owner(info)
                 self._write_json_atomic(path, info)
         finally:
             release_lock(lock)

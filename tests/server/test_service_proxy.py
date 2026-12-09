@@ -8,7 +8,7 @@ import httpx
 
 import pytest
 from starlette.requests import Request
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock
 
 from twinkle_server.lifecycle.proxy import ServiceProxy
 from twinkle.protocol.headers import H_CLIENT_ID, H_REQUEST_ID
@@ -37,15 +37,6 @@ def _make_request(headers: list[tuple[bytes, bytes]] | None = None) -> Request:
 def test_build_target_url(route_prefix, host, expected):
     proxy = ServiceProxy(http_options={'host': host, 'port': 8000}, route_prefix=route_prefix)
     assert proxy._build_target_url('model', 'Qwen', 'tinker/forward') == expected
-
-
-def test_tls_verification_uses_system_or_explicit_ca():
-    with patch('twinkle_server.lifecycle.proxy.httpx.AsyncClient') as client:
-        ServiceProxy(http_options={'ssl_certfile': 'server-cert'})
-        assert client.call_args.kwargs['verify'] is True
-    with patch('twinkle_server.lifecycle.proxy.httpx.AsyncClient') as client:
-        ServiceProxy(http_options={'ssl_certfile': 'server-cert', 'ssl_ca_certfile': 'private-ca'})
-        assert client.call_args.kwargs['verify'] == 'private-ca'
 
 
 @pytest.mark.asyncio

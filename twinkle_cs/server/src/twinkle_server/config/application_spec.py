@@ -31,7 +31,6 @@ class HttpOptions(BaseModel):
     port: int = 8000
     ssl_keyfile: str | None = None
     ssl_certfile: str | None = None
-    ssl_ca_certfile: str | None = None
 
     @model_validator(mode='after')
     def _ssl_pair_set_together(self) -> HttpOptions:

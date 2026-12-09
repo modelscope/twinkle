@@ -361,7 +361,6 @@ class ServerLauncher:
             return
 
         http_options = self.config.http_options.model_dump()
-        http_options.pop('ssl_ca_certfile', None)
         serve_kwargs: dict[str, Any] = {'http_options': http_options}
         # proxy_location controls where the Serve HTTP proxy runs
         # (EveryNode / HeadOnly / Disabled); honour it instead of silently ignoring.
