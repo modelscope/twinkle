@@ -28,6 +28,14 @@ def worker_setup_hook() -> None:
 
     run_worker_setup_hook()
 
+
+def _release_gpu_memory() -> None:
+    torch = sys.modules.get('torch')
+    if torch is None or not torch.cuda.is_initialized():
+        return
+    torch.cuda.empty_cache()
+
+
 T = TypeVar('T')
 
 #: Registry key holding every device group's placements, published by the process that ran
@@ -147,6 +155,14 @@ class LazyCollect:
             self._timeout)
         return LazyCollect([ref], 'none', self._collect_func, self.device_mesh, timeout=self._timeout)
 
+    def _slice(self, length, slice_dp, dispatch):
+        import ray
+
+        remote = RayHelper._get_remote_component(_slice_collected)
+        return ray.get(
+            remote.options(num_cpus=0).remote(self._futures, self._method, self._collect_func, self.device_mesh,
+                                               length, slice_dp, dispatch, self._timeout))
+
     def __iter__(self):
         kind, structure = self._project('structure').result()
         if kind == 'mapping':
@@ -190,39 +206,98 @@ def _completion_token(refs):
         ray.wait(refs, num_returns=len(refs), fetch_local=False)
 
 
-def _split_collected(futures, method, collect_func, device_mesh, parts, timeout):
-    """Collect once and put each first-axis slice as its own object; returns the refs in ``parts`` order."""
+def _collect_opened(futures, method, collect_func, device_mesh, timeout):
     import ray
-
-    value = LazyCollect(futures, method, collect_func, device_mesh, timeout=timeout).result()
-    while RayHelper._is_handle(value):
-        value = value.result() if isinstance(value, LazyCollect) else ray.get(value, timeout=timeout)
-    return [ray.put(value[part]) for part in parts]
-
-
-def _project_collected(futures, method, collect_func, device_mesh, operation, arguments, timeout):
-    """Project a collected value without assuming any domain-specific fields."""
-    import operator
-    import ray
-    from collections.abc import Mapping
 
     value = LazyCollect(futures, method, collect_func, device_mesh, timeout=timeout).result()
     # Open only the container; unselected stashed channels must remain references.
     while RayHelper._is_handle(value):
         value = value.result() if isinstance(value, LazyCollect) else ray.get(value, timeout=timeout)
-    if operation == 'structure':
-        if isinstance(value, Mapping):
-            return 'mapping', tuple(value)
-        if isinstance(value, (str, bytes)):
-            return 'scalar', None
-        try:
-            kind = 'tuple' if isinstance(value, tuple) else ('tensor' if hasattr(value, 'shape') else 'sequence')
-            return kind, len(value)
-        except TypeError:
-            return 'scalar', None
-    operations = {'getitem': operator.getitem, 'get': lambda value, key, default: value.get(key, default),
-                  'contains': operator.contains, 'len': len}
-    return operations[operation](value, *arguments)
+    return value
+
+
+def _describe_collected(value):
+    from collections.abc import Mapping
+
+    if isinstance(value, Mapping):
+        return 'mapping', tuple(value)
+    if isinstance(value, (str, bytes)):
+        return 'scalar', None
+    try:
+        kind = 'tuple' if isinstance(value, tuple) else ('tensor' if hasattr(value, 'shape') else 'sequence')
+        return kind, len(value)
+    except TypeError:
+        return 'scalar', None
+
+
+def slice_dp_stride(length, device_mesh):
+    if device_mesh is None:
+        raise ValueError('slice_dp dispatch requires a device_mesh.')
+    stride = max(1, device_mesh.world_size // length)
+    if stride * length != device_mesh.world_size:
+        raise ValueError(f'{length} workers cannot tile mesh world_size={device_mesh.world_size}.')
+    return stride
+
+
+def plan_slices(size, length, slice_dp, device_mesh):
+    if slice_dp:
+        stride = slice_dp_stride(length, device_mesh)
+        return [device_mesh.get_slice(size, device_mesh.get_data_rank_from_global_rank(index * stride))
+                for index in range(length)]
+    count, remainder = divmod(size, length)
+    return [slice(index * count + min(index, remainder),
+                  (index + 1) * count + min(index + 1, remainder)) for index in range(length)]
+
+
+def check_slice_plan(parts, dispatch, length, what):
+    empty = [index for index, part in enumerate(parts)
+             if isinstance(part, slice) and part.stop is not None and part.start is not None
+             and part.stop - part.start <= 0]
+    if empty:
+        raise ValueError(f'{dispatch} dispatch over {length} workers leaves worker(s) {empty} with no '
+                         f'{what}: the batch has fewer elements than workers. Use fewer workers, or a '
+                         'dispatch that replicates the input.')
+    return parts
+
+
+def _slice_collected(futures, method, collect_func, device_mesh, length, slice_dp, dispatch, timeout):
+    import ray
+
+    try:
+        value = _collect_opened(futures, method, collect_func, device_mesh, timeout)
+        kind, structure = _describe_collected(value)
+        if not (kind == 'sequence' or (slice_dp and kind == 'tensor')):
+            return kind, structure, None
+        parts = check_slice_plan(plan_slices(structure, length, slice_dp, device_mesh), dispatch, length, 'element')
+        return kind, structure, [ray.put(value[part]) for part in parts]
+    finally:
+        _release_gpu_memory()
+
+
+def _split_collected(futures, method, collect_func, device_mesh, parts, timeout):
+    """Collect once and put each first-axis slice as its own object; returns the refs in ``parts`` order."""
+    import ray
+
+    try:
+        value = _collect_opened(futures, method, collect_func, device_mesh, timeout)
+        return [ray.put(value[part]) for part in parts]
+    finally:
+        _release_gpu_memory()
+
+
+def _project_collected(futures, method, collect_func, device_mesh, operation, arguments, timeout):
+    """Project a collected value without assuming any domain-specific fields."""
+    import operator
+
+    try:
+        value = _collect_opened(futures, method, collect_func, device_mesh, timeout)
+        if operation == 'structure':
+            return _describe_collected(value)
+        operations = {'getitem': operator.getitem, 'get': lambda value, key, default: value.get(key, default),
+                      'contains': operator.contains, 'len': len}
+        return operations[operation](value, *arguments)
+    finally:
+        _release_gpu_memory()
 
 
 class RayHelper:
