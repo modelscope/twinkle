@@ -182,7 +182,7 @@ applications:
       idle_timeout_s: 900
       adapter_config: *lora_lifetime
       max_loras: 3
-      max_r: 16
+      max_r: 32
       max_length: 4096
       queue_config: *lm_queue
       target_modules: [linear_qkv]
@@ -205,7 +205,7 @@ applications:
       idle_timeout_s: 900
       adapter_config: *lora_lifetime
       max_loras: 3
-      max_r: 16
+      max_r: 32
       max_length: 8192
       queue_config: *lm_queue
       target_modules: [linear_qkv]
@@ -234,8 +234,8 @@ applications:
       max_replicas: 1
       idle_timeout_s: 900
       adapter_config: *lora_lifetime
-      max_loras: 2
-      max_r: 16
+      max_loras: 3
+      max_r: 32
       max_length: 2048
       queue_config: &retrieval_queue {rps_limit: 20, max_input_tokens: 16384, tps_limit: 32768}
       target_modules: [q_proj, v_proj]
@@ -259,8 +259,8 @@ applications:
       max_replicas: 1
       idle_timeout_s: 900
       adapter_config: *lora_lifetime
-      max_loras: 2
-      max_r: 16
+      max_loras: 3
+      max_r: 32
       max_length: 2048
       queue_config: *retrieval_queue
       target_modules: [linear_qkv]
@@ -286,7 +286,7 @@ applications:
       idle_timeout_s: 900
       adapter_config: *lora_lifetime
       max_loras: 3
-      max_r: 16
+      max_r: 32
       max_length: 8192
       queue_config: {rps_limit: 20, max_input_tokens: 32768, tps_limit: 32768}
       # Audio and vision use wrapped projections. Adapt only the text layers.
@@ -334,7 +334,7 @@ applications:
         gpu_memory_utilization: 0.70
         enable_lora: true
         max_loras: 2
-        max_lora_rank: 16
+        max_lora_rank: 32
         logprobs_mode: processed_logprobs
         trust_remote_code: false
 
