@@ -8,6 +8,7 @@ import threading
 import uuid
 from collections.abc import Callable, Mapping
 from pathlib import Path
+from time import monotonic
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -18,7 +19,8 @@ from twinkle.protocol.types.component import DataRef
 from twinkle.protocol.types.lifecycle import UploadProgress
 from twinkle.utils.logger import get_logger
 from twinkle_client._request_builder import build_request, to_wire_value
-from twinkle_client._training_releases import _TrainingRelease
+from twinkle_client._training_releases import RELEASE_TIMEOUT_SECONDS, _TrainingRelease
+from twinkle_client.exceptions import TaskWaitTimeoutError
 from twinkle_client.http import ClientTransport
 from twinkle_client.http.context import capture_transport
 from twinkle_client.operations import _guarded_operation
@@ -219,16 +221,24 @@ class MultiLoraTransformersModel:
                 self._training_changed.notify_all()
 
     def close(self) -> None:
-        """Release only bindings created by this handle, keeping failed bindings available for retry."""
+        """Release only bindings created by this handle, keeping failed bindings available for retry.
+
+        Teardown waits on a time budget: a release whose backend already died never settles, and
+        an unbounded retrieve here would hang the process after the original training error. A
+        release that ran out of it stays bound for a retry (the server's lease expires it).
+        """
         with self._close_lock:
             with self._training_changed:
                 self._closing = True
                 self._training_changed.wait_for(lambda: not self._creating)
                 names = list(self._training_ids)
             failures = []
+            deadline = monotonic() + RELEASE_TIMEOUT_SECONDS
             for name in names:
                 try:
-                    self.remove_adapter(name)
+                    self.remove_adapter(name, deadline=deadline)
+                except (TimeoutError, TaskWaitTimeoutError) as error:
+                    logger.warning('Did not confirm the release of client-owned training %s: %s', name, error)
                 except BaseException as error:
                     failures.append(error)
                     logger.exception('Failed to release client-owned training %s.', name)
@@ -236,15 +246,22 @@ class MultiLoraTransformersModel:
                 raise BaseExceptionGroup('Model binding cleanup is incomplete', failures)
 
     @_guarded_operation
-    def remove_adapter(self, adapter_name: str | None = None) -> None:
-        """Release one client-owned adapter from the training component."""
+    def remove_adapter(self, adapter_name: str | None = None, *, deadline: float | None = None) -> None:
+        """Release one client-owned adapter from the training component.
+
+        ``deadline`` (monotonic seconds) bounds both the submit and the retrieve long-poll; the
+        interactive call leaves it unset and keeps waiting for the server as before.
+        """
         name = adapter_name or self.adapter_name
         with self._training_lock:
             training_id = self._training_ids.get(name)
         if training_id is None:
             raise RuntimeError('Create this training with add_adapter_to_model on this object before using it.')
         release = self._adapter_release(name, training_id)
-        release.confirm(release.submit(self._transport), self._transport)
+        if deadline is None:
+            release.confirm(release.submit(self._transport), self._transport)
+        else:
+            release.release_within(self._transport, deadline)
 
     def _adapter_release(self, name, training_id):
         return _TrainingRelease(

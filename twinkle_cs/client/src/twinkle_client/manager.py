@@ -19,7 +19,7 @@ from twinkle.protocol.types.training import (
     TrainingRun,
     WeightsInfoResponse,
 )
-from twinkle_client._training_releases import _TrainingReleases
+from twinkle_client._training_releases import RELEASE_TIMEOUT_SECONDS, _TrainingReleases
 from twinkle_client.exceptions import TwinkleHTTPError
 from twinkle_client.http import ClientContext, ClientTransport
 from twinkle_client.http.client import DEFAULT_TIMEOUT
@@ -35,7 +35,6 @@ if TYPE_CHECKING:
     from twinkle_client.dataloader import DataLoader
 
 logger = get_logger()
-_CLOSE_TIMEOUT_SECONDS = 5.0
 
 
 class TwinkleClient:
@@ -204,7 +203,7 @@ class TwinkleClient:
             if self._closed:
                 return
             self._closed = True
-        deadline = time.monotonic() + _CLOSE_TIMEOUT_SECONDS
+        deadline = time.monotonic() + RELEASE_TIMEOUT_SECONDS
         try:
             if release_trainings:
                 self._transport._training_releases.close(self._heartbeat_transport, deadline)

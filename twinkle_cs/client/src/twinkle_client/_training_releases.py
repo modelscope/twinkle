@@ -14,6 +14,9 @@ from twinkle_client.exceptions import TwinkleHTTPError
 
 logger = get_logger()
 
+#: How long teardown waits for the training releases it can still confirm.
+RELEASE_TIMEOUT_SECONDS = 5.0
+
 
 @dataclass
 class _TrainingRelease:
@@ -32,6 +35,16 @@ class _TrainingRelease:
                 raise
             return None
         return TaskEnvelope.model_validate(response.json())
+
+    def release_within(self, transport, deadline):
+        """Release with what is left of ``deadline`` (monotonic seconds); raises once it has run out.
+
+        The submit only queues the release, so it gets at most a second and the poll the rest.
+        """
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            raise TimeoutError(f'No time left to release training {self.body.training_id}.')
+        self.confirm(self.submit(transport, timeout=Timeout(total=min(1, remaining))), transport, deadline=deadline)
 
     def confirm(self, response, transport, *, deadline=None):
         if response is not None:

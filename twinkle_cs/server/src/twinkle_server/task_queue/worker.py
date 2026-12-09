@@ -9,7 +9,7 @@ from collections.abc import Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Callable
 
-from ray.exceptions import RayTaskError
+from ray.exceptions import RayActorError, RayTaskError
 
 from twinkle.protocol.types.errors import ErrorCategory, QueueState
 from twinkle.protocol.types.lifecycle import TaskStatus
@@ -592,6 +592,25 @@ class ComputeWorker:
                     attribution=exc.category.value,
                     traceback_text=traceback.format_exc() if is_server else None,
                 )
+            except RayActorError as exc:
+                task_status = 'failed'
+                set_span_error(span, 'backend_actor_died')
+                error = _exception_summary(exc)
+                logger.error(f'[ComputeWorker] Task {task.request_id} FAILED after {exec_time:.2f}s, '
+                             f'type={task_type}, error={type(exc).__name__}',
+                             extra=task.log_fields(task_status, trace_id))
+                await self._store_task_failed(
+                    task,
+                    error,
+                    QueueState.ACTIVE.value,
+                    reason_code='backend_actor_died',
+                    traceback_text=traceback.format_exc(),
+                )
+                # The actor that would run the rest of this replica's queues is gone, so those
+                # futures can never settle. Fail them now: a client waiting on one otherwise
+                # blocks for its whole retrieve budget, and its executor thread is joined at exit.
+                for queue_key in list(self.task_queues):
+                    await self.fail_queue_tasks(queue_key, 'Backend actor died before the task could execute.')
             except Exception as exc:
                 task_status = 'failed'
                 set_span_error(span, type(exc).__name__)

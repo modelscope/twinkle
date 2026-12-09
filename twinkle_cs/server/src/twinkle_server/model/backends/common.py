@@ -72,11 +72,13 @@ def to_cpu_safe_output(obj: Any) -> Any:
 
     if isinstance(obj, torch.Tensor):
         tensor = torch_util.to_local_tensor(obj).detach().cpu()
-        if tensor.numel() == 1:
+        # Only a genuine 0-d tensor is a scalar. numel()==1 also matches shaped single-element
+        # tensors (a one-row pooled readout is [1, C]); .item() there drops the batch/label axes.
+        if tensor.dim() == 0:
             return tensor.item()
         return tensor.tolist()
     if isinstance(obj, np.ndarray):
-        if obj.size == 1:
+        if obj.ndim == 0:
             return obj.item()
         return obj.tolist()
     if isinstance(obj, np.generic):

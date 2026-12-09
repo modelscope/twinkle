@@ -874,6 +874,14 @@ class StreamingDriver:
             for episode_id in tuple(episodes):
                 enqueue_stop(episode_id)
             while self._pending or stopping:
+                with self._lock:
+                    terminal = self._error
+                if terminal is not None:
+                    # The driver thread died, so the backend owning these in-flight calls has
+                    # already failed (its adapter is fenced) and they can never settle. Waiting
+                    # for them only burns the close deadline and hides the original failure.
+                    self._pending.clear()
+                    raise terminal
                 if self._pending:
                     kind, episode = next(iter(self._pending.values()))
                     self._close_waiting_on = f'{kind} for episode {episode.episode_id}'

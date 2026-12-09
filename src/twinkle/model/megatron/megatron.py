@@ -579,6 +579,11 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         if response_rows is not None:
             # Row identity for the response projection, captured before the feature split.
             kwargs['_response_rows'] = response_rows
+        # bf16 kernels make a row's pooled score depend on the rows batched with it, so score one row per
+        # forward. ``compute_loss`` defaults as in ``forward_backward``.
+        compute_loss = kwargs.get('compute_loss', not kwargs.get('disable_lora', False))
+        if not get_task_spec(kwargs.get('task', 'causal_lm')).token_level_labels and not compute_loss:
+            micro_batch_size = 1
         self._lazy_wrap_model()
         modules = {module: module.training for chunk in self.model for module in chunk.modules()}
         try:
@@ -1223,8 +1228,9 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
                     with (torch.no_grad() if forward_only else contextlib.nullcontext()):
                         if not forward_only:
                             self._before_backward_schedule(optimizer_config)
-                            # Keep the scope open through result processing and the PP broadcast.
-                            training_scope.enter_context(self._distributed_training_scope())
+                        # The scope covers eval as well: the same collectives run here, and a failure inside
+                        # them can leave other ranks blocked. It stays open through the PP broadcast.
+                        training_scope.enter_context(self._distributed_training_scope())
                         losses = forward_backward_func(
                             forward_step_func=forward_step_func,
                             data_iterator=data_iter,
