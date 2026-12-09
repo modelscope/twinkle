@@ -120,7 +120,7 @@ def test_worker_visibility_preserves_devices_and_orders_npu_ids(
     monkeypatch.setattr(RayHelper, 'get_master_id_port', lambda placement_group: ('127.0.0.1', 12345))
     monkeypatch.setattr(RayHelper, '_created_actors', [])
     monkeypatch.setattr(Platform, 'get_platform', lambda platform: SimpleNamespace(
-        visible_device_env=lambda: visible_env))
+        visible_device_env=lambda: visible_env, set_extra_envs=lambda env_vars: None))
     monkeypatch.setattr(ray.util.scheduling_strategies, 'PlacementGroupSchedulingStrategy',
                         lambda **kwargs: SimpleNamespace(**kwargs))
     remote = Mock()
