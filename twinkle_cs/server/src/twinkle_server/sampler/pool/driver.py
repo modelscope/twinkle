@@ -87,10 +87,6 @@ class SamplerDriver:
             await asyncio.sleep(delay)
             delay = min(delay * 2, 0.2)
 
-    async def load_weights(self, instance, path):
-        handle = await self.handle(instance)
-        await handle.install_base_weights.remote(path)
-
     async def health(self, instance):
         async with asyncio.timeout(5):
             handle = await self.handle(instance)

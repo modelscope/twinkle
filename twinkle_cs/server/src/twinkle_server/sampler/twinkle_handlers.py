@@ -30,9 +30,7 @@ from twinkle_server.exceptions import EndpointUnavailableError, RequestRejectedE
 from twinkle_server.lifecycle.envelope import envelope_from_record
 from twinkle_server.lifecycle.submit import backend_kwargs, resolve_twinkle_adapter_name, to_backend_inputs
 from twinkle_server.sampler.submission import existing_sample, sample_submission
-from twinkle_server.sampler.weights import (
-    is_full_checkpoint, resolve_sampler_weights, sample_with_checkpoint, sample_with_weights,
-)
+from twinkle_server.sampler.weights import is_full_checkpoint, sample_with_checkpoint, sample_with_weights
 from twinkle_server.task_errors import task_error_payload
 from twinkle_server.telemetry.correlation import MODEL_ID
 from twinkle_server.telemetry.tracing import traced_operation
@@ -342,7 +340,7 @@ def _register_twinkle_sampler_routes(app: FastAPI, self_fn: Callable[[], Sampler
             if body.adapter_uri:
                 responses = await sample_with_checkpoint(self, request, token, body.adapter_uri, generate)
             else:
-                responses = await sample_with_weights(self, deployed_uri, generate, full_checkpoint=False)
+                responses = await sample_with_weights(self, deployed_uri, generate)
             samples = _to_sample_response_models(
                 responses,
                 prompt_token_ids_echoed=getattr(self, 'sampler_type', None) in ('sglang', 'sglang_async'),
@@ -607,7 +605,7 @@ def _register_twinkle_sampler_routes(app: FastAPI, self_fn: Callable[[], Sampler
                 if body.adapter_uri:
                     await sample_with_checkpoint(self, request, token, body.adapter_uri, _stream_generation)
                 else:
-                    await sample_with_weights(self, deployed_uri, _stream_generation, full_checkpoint=False)
+                    await sample_with_weights(self, deployed_uri, _stream_generation)
             except Exception as error:
                 try:
                     await q.put_async(error)

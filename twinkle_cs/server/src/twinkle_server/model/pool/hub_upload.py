@@ -63,7 +63,8 @@ async def submit_upload(router, token: str, body: UploadToHubRequest) -> TaskEnv
             hub_model_id = HubOperation.remove_source_type(body.hub_model_id)
             if not hub_model_id:
                 # Unnamed destination: the caller's own namespace, the trained base, the upload time.
-                run = manager.training_run_manager.get(parsed.training_run_id) if parsed is not None else None
+                run = (manager.training_run_manager.get_with_permission(parsed.training_run_id)
+                       if parsed is not None else None)
                 name = ((run.base_model if run is not None and run.base_model else os.path.basename(folder))
                         or 'checkpoint').replace('/', '_')
                 hub_model_id = f'{HubOperation.user_name(body.hub_token or token)}/{name}-{time.strftime("%Y%m%d%H%M%S")}'

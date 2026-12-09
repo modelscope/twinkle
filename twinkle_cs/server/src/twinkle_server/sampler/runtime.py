@@ -167,13 +167,6 @@ class SamplerRuntime:
         self._operations.pop(ticket, None)
         return True
 
-    async def install_base_weights(self, path):
-        from .weights import resolve_sampler_weights
-
-        await self.owner.sampling_guard.run(
-            lambda: resolve_sampler_weights(self.owner, path, full_checkpoint=True), exclusive=True
-        )
-
     async def runtime_identity(self):
         import ray
 
