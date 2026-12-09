@@ -183,7 +183,7 @@ applications:
       adapter_config: *lora_lifetime
       max_loras: 3
       max_r: 32
-      max_length: 4096
+      max_length: 8192
       queue_config: *lm_queue
       target_modules: [linear_qkv]
       nproc_per_node: 2
