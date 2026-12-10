@@ -86,18 +86,18 @@ public final class SelfCognitionTest {
                         model.forwardBackward(batch);
                         model.clipGradAndStep(1.0, 2);
                         if (step % 10 == 0) {
-                            LOGGER.log(Level.INFO, "epoch %d, step %d, metrics: %s%n",
+                            LOGGER.log(Level.INFO, "epoch {0}, step {1}, metrics: {2}",
                                 new Object[]{epoch + 1, step, model.calculateMetric(true)});
                         }
                         step++;
                     }
-                    LOGGER.log(Level.INFO, "epoch %d finished, %d steps%n", new Object[]{epoch + 1, step});
+                    LOGGER.log(Level.INFO, "epoch {0} finished, steps {1}", new Object[]{epoch + 1, step});
                 }
                 // Step 6: Save the final checkpoint on the server.
                 SaveResponse saved = model.save("twinkle-java-final", true);
-                LOGGER.log(Level.INFO, "checkpoint twinkle path:{0} " + saved.twinklePath());
+                LOGGER.log(Level.INFO, "checkpoint twinkle path:{0} " , saved.twinklePath());
                 if (saved.checkpointDir() != null) {
-                    LOGGER.log(Level.INFO, "checkpoint local dir: {0}" + saved.checkpointDir());
+                    LOGGER.log(Level.INFO, "checkpoint local dir: {0}" , saved.checkpointDir());
                 }
             }
         }

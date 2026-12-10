@@ -123,12 +123,17 @@ public final class SamplerClient implements AutoCloseable {
             body.put("require_deployed_adapter", request.requireDeployedAdapter());
         }
         if (request.clientSampleId() != null) {
+            UUID clientSampleId;
             try {
-                UUID.fromString(request.clientSampleId());
+                clientSampleId = UUID.fromString(request.clientSampleId());
             } catch (IllegalArgumentException error) {
                 throw new TwinkleValidationException("clientSampleId must be a UUID");
             }
-            body.put("client_sample_id", request.clientSampleId());
+            if (clientSampleId.version() != 4) {
+                throw new TwinkleValidationException(
+                    "clientSampleId must be a version-4 UUID: the protocol field is UUID4");
+            }
+            body.put("client_sample_id", clientSampleId.toString());
         }
 
         if (request.clientSampleId() != null && request.idempotencyKey() != null) {

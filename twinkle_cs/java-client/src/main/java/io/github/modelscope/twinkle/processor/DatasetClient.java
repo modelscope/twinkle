@@ -26,7 +26,8 @@ public final class DatasetClient extends RemoteProcessor {
     }
 
     public JsonElement setTemplate(String templateFunction, Map<String, ?> options) {
-        return call("set_template", merge(values("template_func", templateFunction), options));
+        String field = kind == DatasetKind.ITERABLE_PACKING_DATASET ? "template_cls" : "template_func";
+        return call("set_template", merge(values(field, templateFunction), options));
     }
 
     public JsonElement encode(boolean addGenerationPrompt, Map<String, ?> options) {
@@ -77,7 +78,8 @@ public final class DatasetClient extends RemoteProcessor {
     }
 
     public JsonElement getItem(int index) {
-        return call("__getitem__", Map.of("idx", index));
+        String argument = kind == DatasetKind.PACKING_DATASET ? "index" : "idx";
+        return call("__getitem__", Map.of(argument, index));
     }
 
     public int length() {

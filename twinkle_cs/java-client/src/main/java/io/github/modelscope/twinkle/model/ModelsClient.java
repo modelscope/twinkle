@@ -3,15 +3,16 @@ package io.github.modelscope.twinkle.model;
 import io.github.modelscope.twinkle.task.TaskFuture;
 import io.github.modelscope.twinkle.transport.HttpTransport;
 
-/** Opens remote training model clients. */
-public final class ModelsClient {
+import java.time.Duration;
+
+/** Opens remote training model clients and owns their release registry. */
+public final class ModelsClient implements AutoCloseable {
+
+    private static final Duration RELEASE_BUDGET = Duration.ofSeconds(5);
 
     private final HttpTransport transport;
     private final TaskFuture future;
-
-    public ModelsClient(HttpTransport transport, String routePrefix) {
-        this(transport, new TaskFuture(transport, routePrefix));
-    }
+    private final TrainingReleases releases = new TrainingReleases();
 
     public ModelsClient(HttpTransport transport, TaskFuture future) {
         this.transport = transport;
@@ -26,6 +27,12 @@ public final class ModelsClient {
      * rather than from construction.
      */
     public ModelClient open(String modelId) {
-        return new ModelClient(transport, future, modelId);
+        return new ModelClient(transport, future, modelId, releases);
+    }
+
+    /** Releases every training this client registered; called by {@code TwinkleClient.close()}. */
+    @Override
+    public void close() {
+        releases.close(transport, future, RELEASE_BUDGET);
     }
 }

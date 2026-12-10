@@ -53,7 +53,7 @@ public final class TwinkleClient implements AutoCloseable {
         this.trainingRuns = new TrainingRunsClient(transport, config.routePrefix());
         this.models = new ModelsClient(transport, future);
         this.samplers = new SamplersClient(transport, future);
-        this.processors = new ProcessorsClient(transport, config.routePrefix());
+        this.processors = new ProcessorsClient(transport);
     }
 
     public static Builder builder() {
@@ -102,8 +102,6 @@ public final class TwinkleClient implements AutoCloseable {
     /**
      * Returns the server capabilities, cached after the first call.
      *
-     * <p>{@code features.taskEnvelope()} is the 5.0 marker. A 4.0 server does not
-     * send it, so callers can detect a version mismatch before issuing work.
      */
     public ServerCapabilities serverCapabilities() {
         ServerCapabilities current = cachedCapabilities;
@@ -131,10 +129,20 @@ public final class TwinkleClient implements AutoCloseable {
         if (!closed.compareAndSet(false, true)) {
             return;
         }
+        RuntimeException failure = null;
         try {
-            session.close();
+            models.close();                 // 先释放所有 LoRA 槽位（≤5s），再关 session/连接
+        } catch (RuntimeException error) {
+            failure = error;
         } finally {
-            transport.close();
+            try {
+                session.close();
+            } finally {
+                transport.close();
+            }
+        }
+        if (failure != null) {
+            throw failure;
         }
     }
 

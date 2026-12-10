@@ -30,7 +30,7 @@ public class TwinkleServiceException extends TwinkleException {
 
     public TwinkleServiceException(int statusCode, URI endpoint, String requestId, String detail,
                                    Integer errorCode, String category, JsonArray details, String traceback) {
-        super(detail);
+        super(statusCode + " Error for url: " + endpoint + "\nServer detail:\n" + detail);
         this.statusCode = statusCode;
         this.endpoint = endpoint;
         this.requestId = requestId;

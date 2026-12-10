@@ -12,7 +12,9 @@ import io.github.modelscope.twinkle.transport.HttpTransport;
 import io.github.modelscope.twinkle.types.LoraConfig;
 import io.github.modelscope.twinkle.types.SaveResponse;
 
+import java.time.Duration;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -34,53 +36,66 @@ import java.util.concurrent.atomic.AtomicLong;
 public final class ModelClient implements AutoCloseable {
 
     private static final Set<String> SEQUENCED_ENDPOINTS = Set.of(
-            "forward_backward", "backward", "step", "lr_step", "clip_grad_and_step");
+        "forward_backward", "backward", "step", "lr_step", "clip_grad_and_step");
 
     private static final Set<String> ADD_ADAPTER_FIELDS = Set.of(
-            "save_dir", "gradient_accumulation_steps", "init_kwargs");
+        "save_dir", "gradient_accumulation_steps", "init_kwargs");
 
     private static final Set<String> FORWARD_FIELDS = Set.of(
-            "task", "temperature", "return_logits", "micro_batch_size", "gradient_accumulation_steps",
-            "disable_lora", "router_replay_mode", "sampling_masks");
+        "task", "temperature", "return_logits", "micro_batch_size", "gradient_accumulation_steps",
+        "disable_lora", "router_replay_mode", "sampling_masks");
 
     private static final Set<String> FORWARD_BACKWARD_FIELDS = Set.of(
-            "task", "temperature", "return_logits", "micro_batch_size", "gradient_accumulation_steps",
-            "disable_lora", "router_replay_mode", "sampling_masks", "sync_gradients", "loss_scale");
+        "task", "temperature", "return_logits", "micro_batch_size", "gradient_accumulation_steps",
+        "router_replay_mode", "sampling_masks", "sync_gradients", "loss_scale");
 
     private static final Set<String> FORWARD_ONLY_FIELDS = Set.of(
-            "task", "temperature", "return_logits", "micro_batch_size", "gradient_accumulation_steps",
-            "disable_lora", "sampling_masks", "continuation_token_ids", "distillation_topk");
+        "task", "temperature", "return_logits", "micro_batch_size", "gradient_accumulation_steps",
+        "disable_lora", "router_replay_mode", "sampling_masks", "continuation_token_ids", "distillation_topk");
 
     private static final Set<String> SAVE_FIELDS = Set.of(
-            "save_optimizer", "is_sampler", "consumed_train_samples", "merge_lora", "client_save_id");
+        "save_optimizer", "is_sampler", "consumed_train_samples", "merge_lora", "client_save_id");
 
     private static final Set<String> LOAD_FIELDS = Set.of(
-            "load_optimizer", "no_load_optim", "no_load_rng", "strict");
+        "load_optimizer", "no_load_optim", "no_load_rng", "strict");
 
     private static final Set<String> STEP_FIELDS = Set.of("optim_params", "gradient_accumulation_steps");
     private static final Set<String> LR_STEP_FIELDS = Set.of("increment", "gradient_accumulation_steps");
     private static final Set<String> GRAD_FIELDS = Set.of(
-            "max_grad_norm", "norm_type", "gradient_accumulation_steps");
+        "max_grad_norm", "norm_type", "gradient_accumulation_steps");
 
+    private static final Duration CLOSE_WAIT = Duration.ofSeconds(5);
     private final HttpTransport transport;
     private final TaskFuture future;
     private final String modelId;
     private final String basePath;
+    private final TrainingReleases releases;
 
     private final Map<String, TrainingHandle> handles = new ConcurrentHashMap<>();
     private final Map<String, AtomicLong> sequences = new ConcurrentHashMap<>();
     private final AtomicInteger completedStepCalls = new AtomicInteger();
+    /**
+     * Names whose create request is in flight; guarded by {@link #adapterLock}.
+     */
+    private final Set<String> creating = new HashSet<>();
+    private final Object adapterLock = new Object();
+
 
     private volatile String adapterName;
     private volatile boolean created;
     private volatile boolean closed;
+    /**
+     * True once {@link #close()} started: no new training may be created.
+     */
+    private volatile boolean closing;
     private volatile SaveResponse lastCheckpoint;
     private final Object createLock = new Object();
 
-    ModelClient(HttpTransport transport, TaskFuture future, String modelId) {
+    ModelClient(HttpTransport transport, TaskFuture future, String modelId, TrainingReleases releases) {
         if (modelId == null || modelId.isBlank()) {
             throw new IllegalArgumentException("modelId must not be blank");
         }
+        this.releases = releases;
         this.transport = transport;
         this.future = future;
         this.modelId = stripScheme(modelId);
@@ -95,17 +110,22 @@ public final class ModelClient implements AutoCloseable {
         return adapterName;
     }
 
-    /** Number of successful step / clip_grad_and_step replies on this object. */
+    /**
+     * Number of successful step / clip_grad_and_step replies on this object.
+     */
     public int completedStepCalls() {
         return completedStepCalls.get();
     }
-
-    /** The last successful save response, retained even if a later wait was interrupted. */
+      /**
+     * The last successful save response, retained even if a later wait was interrupted.
+     */
     public SaveResponse lastCheckpoint() {
         return lastCheckpoint;
     }
 
-    /** The handle bound by {@code addAdapter} for {@code name}. */
+    /**
+     * The handle bound by {@code addAdapter} for {@code name}.
+     */
     public TrainingHandle handle(String name) {
         if (name == null || name.isBlank()) {
             throw new TwinkleValidationException("adapterName must not be blank");
@@ -113,13 +133,15 @@ public final class ModelClient implements AutoCloseable {
         TrainingHandle handle = handles.get(name);
         if (handle == null) {
             throw new TwinkleValidationException(
-                    "No training handle for adapter '" + name + "'; call addAdapter first. Known: "
-                            + handles.keySet());
+                "No training handle for adapter '" + name + "'; call addAdapter first. Known: "
+                    + handles.keySet());
         }
         return handle;
     }
 
-    /** Selects the adapter used by the no-handle convenience methods. */
+    /**
+     * Selects the adapter used by the no-handle convenience methods.
+     */
     public ModelClient useAdapter(String name) {
         handle(name);
         adapterName = name;
@@ -130,7 +152,9 @@ public final class ModelClient implements AutoCloseable {
     // Adapter lifecycle
     // ------------------------------------------------------------------ //
 
-    /** Adds a LoRA adapter and returns its training handle. */
+    /**
+     * Adds a LoRA adapter and returns its training handle.
+     */
     public TrainingHandle addAdapter(String name, LoraConfig config) {
         return addAdapter(name, config, Map.of());
     }
@@ -144,59 +168,108 @@ public final class ModelClient implements AutoCloseable {
      * containing {@code _TWINKLE_TYPE_} and an integer {@code r}.
      */
     public TrainingHandle addAdapter(String name, LoraConfig config, Map<String, ?> options) {
-        ensureOpen();
         requireName(name);
-        if (handles.containsKey(name)) {
-            throw new TwinkleValidationException(
+        synchronized (adapterLock) {
+            ensureOpen();
+            if (closing) {
+                throw new TwinkleValidationException(
+                    "ModelClient is closing and cannot create new trainings");
+            }
+            if (creating.contains(name)) {
+                throw new TwinkleValidationException(
+                    "A training with adapter '" + name + "' is already being created on this client");
+            }
+            if (handles.containsKey(name)) {
+                throw new TwinkleValidationException(
                     "A training with adapter '" + name + "' already exists on this client; release it first");
+            }
+            creating.add(name);
         }
-        ensureCreated();
-        Map<String, Object> body = new LinkedHashMap<>();
-        body.put("client_create_id", UUID.randomUUID().toString());
-        body.put("adapter_name", name);
-        if (config != null) {
-            body.put("config", config);
-        }
-        RequestBuilder.route(body, options, ADD_ADAPTER_FIELDS, "init_kwargs");
-        JsonElement result = submitRaw("add_adapter_to_model", body);
-        JsonObject value = JsonResults.object(result, "training handle");
-        TrainingHandle handle = new TrainingHandle(
+        try {
+            ensureCreated();
+            Map<String, Object> body = new LinkedHashMap<>();
+            body.put("client_create_id", UUID.randomUUID().toString());
+            body.put("adapter_name", name);
+            if (config != null) {
+                body.put("config", config);
+            }
+            RequestBuilder.route(body, options, ADD_ADAPTER_FIELDS, "init_kwargs");
+            JsonElement result = submitRaw("add_adapter_to_model", body);
+            JsonObject value = JsonResults.object(result, "training handle");
+            TrainingHandle handle = new TrainingHandle(
                 JsonResults.requiredString(value, "training_id"), name);
-        handles.put(name, handle);
-        adapterName = name;
-        return handle;
+            synchronized (adapterLock) {
+                releases.add(new TrainingReleases.Release(
+                    basePath + "/remove_adapter", name, handle.trainingId(),
+                    () -> forget(name, handle.trainingId())));
+                handles.put(name, handle);
+                adapterName = name;
+                creating.remove(name);
+                adapterLock.notifyAll();
+            }
+            return handle;
+        } catch (RuntimeException error) {
+            synchronized (adapterLock) {
+                creating.remove(name);
+                adapterLock.notifyAll();
+            }
+            throw error;
+        }
     }
 
-    /** Releases one client-owned adapter from the training component. */
+
+    /**
+     * Releases one client-owned adapter from the training component.
+     */
     public void removeAdapter(String name) {
         ensureOpen();
         TrainingHandle handle = handle(name);
-        submitFor(handle, "remove_adapter", new LinkedHashMap<>(), false);
-        handles.remove(name);
-        if (name.equals(adapterName)) {
-            adapterName = null;
-        }
+        releases.release(new TrainingReleases.Release(
+            basePath + "/remove_adapter", name, handle.trainingId(),
+            () -> forget(name, handle.trainingId())), transport, future, false);
     }
-
-    /** Releases every adapter created by this object. */
+    /**
+     * Releases every adapter created by this object.
+     */
     public void close() {
-        if (closed) {
-            return;
+        List<String> names;
+        synchronized (adapterLock) {
+            if (closed || closing) {
+                return;
+            }
+            closing = true;
+            long deadline = System.nanoTime() + CLOSE_WAIT.toNanos();
+            while (!creating.isEmpty()) {
+                long remaining = deadline - System.nanoTime();
+                if (remaining <= 0) {
+                    break;
+                }
+                try {
+                    adapterLock.wait(Math.max(1L, remaining / 1_000_000L));
+                } catch (InterruptedException error) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            }
+            names = List.copyOf(handles.keySet());
         }
-        closed = true;
         List<TwinkleException> failures = new ArrayList<>();
-        for (String name : List.copyOf(handles.keySet())) {
+        for (String name : names) {
+            TrainingHandle handle = handles.get(name);
+            if (handle == null) {
+                continue;
+            }
             try {
-                removeAdapter0(name);
+                releases.release(new TrainingReleases.Release(
+                    basePath + "/remove_adapter", name, handle.trainingId(),
+                    () -> forget(name, handle.trainingId())), transport, future, true);
             } catch (RuntimeException error) {
-                TwinkleException wrapped = error instanceof TwinkleException twinkle
-                        ? twinkle : new TwinkleException("Failed to release adapter " + name, error);
-                failures.add(wrapped);
+                failures.add(error instanceof TwinkleException twinkle
+                    ? twinkle : new TwinkleException("Failed to release adapter " + name, error));
             }
         }
-        if (failures.isEmpty()) {
-            handles.clear();
-            adapterName = null;
+        synchronized (adapterLock) {
+            closed = true;
         }
         if (!failures.isEmpty()) {
             TwinkleException first = failures.get(0);
@@ -207,19 +280,21 @@ public final class ModelClient implements AutoCloseable {
         }
     }
 
-    /** Stops the underlying training without requiring a live session. */
+    /**
+     * Stops the underlying training without requiring a live session.
+     */
     public void stopTraining() {
         ensureOpen();
-        submitFor(current(), "stop_training", new LinkedHashMap<>(), false);
-        handles.remove(adapterName);
-        adapterName = null;
+        TrainingHandle handle = current();
+        submitFor(handle, "stop_training", new LinkedHashMap<>(), false);
+        releases.discard(handle.trainingId());
+        forget(handle.adapterName(), handle.trainingId());
     }
 
     // ------------------------------------------------------------------ //
     // Forward family
     // ------------------------------------------------------------------ //
-
-    public JsonElement forward(JsonElement inputs) {
+     public JsonElement forward(JsonElement inputs) {
         return forward(inputs, Map.of());
     }
 
@@ -279,7 +354,6 @@ public final class ModelClient implements AutoCloseable {
     // ------------------------------------------------------------------ //
     // Optimizer / scheduler
     // ------------------------------------------------------------------ //
-
     public void step() {
         step(Map.of());
     }
@@ -336,7 +410,6 @@ public final class ModelClient implements AutoCloseable {
     public void setLoss(String lossClass) {
         setLoss(lossClass, Map.of());
     }
-
     public void setLoss(String lossClass, Map<String, ?> initKwargs) {
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("loss_cls", require(lossClass, "lossClass"));
@@ -401,8 +474,7 @@ public final class ModelClient implements AutoCloseable {
         RequestBuilder.route(body, initKwargs, Set.of(), "init_kwargs");
         submit("apply_patch", body, false);
     }
-
-    // ------------------------------------------------------------------ //
+     // ------------------------------------------------------------------ //
     // Checkpoint I/O
     // ------------------------------------------------------------------ //
 
@@ -418,8 +490,8 @@ public final class ModelClient implements AutoCloseable {
         JsonElement result = submit("save", body, false);
         JsonObject value = JsonResults.object(result, "save result");
         SaveResponse response = new SaveResponse(
-                JsonResults.requiredString(value, "twinkle_path"),
-                JsonResults.string(value, "checkpoint_dir"));
+            JsonResults.requiredString(value, "twinkle_path"),
+            JsonResults.string(value, "checkpoint_dir"));
         lastCheckpoint = response;
         return response;
     }
@@ -447,8 +519,7 @@ public final class ModelClient implements AutoCloseable {
     // ------------------------------------------------------------------ //
     // Request plumbing
     // ------------------------------------------------------------------ //
-
-    private void ensureCreated() {
+     private void ensureCreated() {
         if (created) {
             return;
         }
@@ -462,12 +533,12 @@ public final class ModelClient implements AutoCloseable {
             }
             JsonObject value = body.getAsJsonObject();
             boolean supported = value.has("training_handles")
-                    && !value.get("training_handles").isJsonNull()
-                    && value.get("training_handles").getAsBoolean();
+                && !value.get("training_handles").isJsonNull()
+                && value.get("training_handles").getAsBoolean();
             if (!supported) {
                 throw new TwinkleProtocolException(
-                        "Server does not support training handles. Upgrade the Twinkle server to 5.0 "
-                                + "and keep the Java client in sync.");
+                    "Server does not support training handles. Upgrade the Twinkle server to 5.0 "
+                        + "and keep the Java client in sync.");
             }
             created = true;
         }
@@ -477,7 +548,7 @@ public final class ModelClient implements AutoCloseable {
         String name = adapterName;
         if (name == null) {
             throw new TwinkleValidationException(
-                    "No adapter is bound; call addAdapter(...) or useAdapter(...) first");
+                "No adapter is bound; call addAdapter(...) or useAdapter(...) first");
         }
         return handle(name);
     }
@@ -518,10 +589,20 @@ public final class ModelClient implements AutoCloseable {
         return sequences.computeIfAbsent(trainingId, key -> new AtomicLong()).incrementAndGet();
     }
 
-    private void removeAdapter0(String name) {
-        TrainingHandle handle = handle(name);
-        submitFor(handle, "remove_adapter", new LinkedHashMap<>(), false);
-        handles.remove(name);
+    /**
+     * A late response must never erase a newer same-name binding.
+     */
+    private void forget(String name, String trainingId) {
+        synchronized (adapterLock) {
+            TrainingHandle current = handles.get(name);
+            if (current != null && current.trainingId().equals(trainingId)) {
+                handles.remove(name);
+                if (name.equals(adapterName)) {
+                    adapterName = null;
+                }
+            }
+        }
+        releases.discard(trainingId);
     }
 
     private void ensureOpen() {
@@ -543,8 +624,8 @@ public final class ModelClient implements AutoCloseable {
 
     private static String encodeSegment(String value) {
         return java.net.URLEncoder.encode(value, java.nio.charset.StandardCharsets.UTF_8)
-                .replace("+", "%20")
-                .replace("%2F", "/");
+            .replace("+", "%20")
+            .replace("%2F", "/");
     }
 
     private static String require(String value, String name) {

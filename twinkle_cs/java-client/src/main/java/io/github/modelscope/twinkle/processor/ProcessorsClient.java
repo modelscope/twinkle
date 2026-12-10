@@ -19,7 +19,7 @@ public final class ProcessorsClient {
 
     private final HttpTransport transport;
 
-    public ProcessorsClient(HttpTransport transport, String ignoredRoutePrefix) {
+    public ProcessorsClient(HttpTransport transport ) {
         this.transport = transport;
     }
 

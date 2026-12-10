@@ -32,5 +32,5 @@ jobs:
           cache: maven
           cache-dependency-path: twinkle_cs/java-client/pom.xml
 
-      - name: Run Formatting and Build Verification
-        run: mvn -B -f twinkle_cs/java-client/pom.xml verify
+      - name: Run Java Client Build and Tests
+        run: mvn -B -Drevision="$(cat VERSION)" -f twinkle_cs/java-client/pom.xml verify

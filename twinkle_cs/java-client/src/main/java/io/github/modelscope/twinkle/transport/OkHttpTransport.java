@@ -18,13 +18,21 @@ import okhttp3.RequestBody;
 import okhttp3.Response;
 
 import java.io.IOException;
+import java.net.ConnectException;
+import java.net.NoRouteToHostException;
+import java.net.SocketTimeoutException;
 import java.net.URI;
+import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.time.ZonedDateTime;
+import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeParseException;
 import java.util.LinkedHashMap;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
-import java.util.concurrent.TimeUnit;
 
 /**
  * Synchronous OkHttp transport for the 5.0 protocol.
@@ -54,13 +62,14 @@ public final class OkHttpTransport implements HttpTransport {
         this.config = config;
         this.retryPolicy = retryPolicy;
         this.client = new OkHttpClient.Builder()
-                .connectTimeout(config.connectTimeout())
-                .readTimeout(config.requestTimeout())
-                .writeTimeout(config.requestTimeout())
-                .callTimeout(config.requestTimeout())
-                .followRedirects(false)
-                .followSslRedirects(false)
-                .build();
+            .connectTimeout(config.connectTimeout())
+            .readTimeout(config.requestTimeout())
+            .writeTimeout(config.requestTimeout())
+            .callTimeout(config.requestTimeout())
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .retryOnConnectionFailure(false)
+            .build();
     }
 
     @Override
@@ -147,52 +156,104 @@ public final class OkHttpTransport implements HttpTransport {
         String requestId = UUID.randomUUID().toString().replace("-", "");
         int maxAttempts = idempotent ? retryPolicy.maxAttempts() : 1;
         for (int attempt = 1; ; attempt++) {
-            Request.Builder builder = template.build().newBuilder()
-                    .header("Authorization", "Bearer " + token)
-                    .header("Twinkle-Authorization", "Bearer " + token)
-                    .header("x-request-id", requestId)
-                    .header("X-Twinkle-Client-Id", clientId);
-            String currentSession = sessionId;
-            if (currentSession != null && !currentSession.isBlank()) {
-                builder.header("X-Twinkle-Session-Id", currentSession);
-            }
-            if (extraHeaders != null) {
-                extraHeaders.forEach((name, value) -> {
-                    if (name != null && value != null) {
-                        builder.header(name, value);
-                    }
-                });
-            }
-            Request request = builder.build();
-            try (Response response = call(request, timeout)) {
-                URI endpoint = response.request().url().uri();
-                String text = readBody(response);
-                int status = response.code();
-                if (status == 410) {
-                    throw new TwinkleIterationExhaustedException(endpoint, requestId, detail(text));
-                }
-                if (!response.isSuccessful()) {
-                    if (attempt < maxAttempts && retryPolicy.retryableStatus(status)) {
-                        sleep(retryPolicy.backoff(attempt));
-                        continue;
-                    }
-                    throw serviceException(status, text, endpoint, requestId);
-                }
-                return new TransportResponse(parse(text, endpoint), status, headersOf(response));
+            Request request = buildRequest(template, token, requestId, extraHeaders);
+            Response response;
+            try {
+                response = call(request, timeout);
             } catch (IOException error) {
-                if (attempt < maxAttempts && !Thread.currentThread().isInterrupted()) {
-                    sleep(retryPolicy.backoff(attempt));
+                if (attempt < maxAttempts && !Thread.currentThread().isInterrupted()
+                    && connectionFailure(error)) {
+                    sleep(retryPolicy.backoff(attempt + 1));
                     continue;
                 }
                 throw new TwinkleTransportException("HTTP request failed: " + request.url(), error);
             }
+            try (response) {
+                URI endpoint = response.request().url().uri();
+                String text;
+                try {
+                    text = readBody(response);
+                } catch (IOException error) {
+                    throw new TwinkleTransportException(
+                        "Failed to read the response from " + request.url(), error);
+                }
+                int status = response.code();
+                if (status == 410) {
+                    throw new TwinkleIterationExhaustedException(endpoint, detail(text));
+                }
+                if (!response.isSuccessful()) {
+                    if (attempt < maxAttempts && retryPolicy.retryableStatus(status)) {
+                        int nextAttempt = attempt + 1;
+                        Duration delay = retryAfter(response)
+                            .orElseGet(() -> retryPolicy.backoff(nextAttempt));
+                        sleep(delay);
+                        continue;
+                    }
+                    throw serviceException(status, text, endpoint);
+                }
+                return new TransportResponse(parse(text, endpoint), status, headersOf(response));
+            }
         }
     }
 
+
+    private static boolean connectionFailure(IOException error) {
+        if (error instanceof ConnectException || error instanceof UnknownHostException
+            || error instanceof NoRouteToHostException) {
+            return true;
+        }
+        return error instanceof SocketTimeoutException
+            && String.valueOf(error.getMessage()).toLowerCase(Locale.ROOT).contains("connect");
+    }
+
+
+    private static Optional<Duration> retryAfter(Response response) {
+        String value = response.header("Retry-After");
+        if (value == null || value.isBlank()) {
+            return Optional.empty();
+        }
+        try {
+            return Optional.of(Duration.ofSeconds(Math.max(0L, Long.parseLong(value.trim()))));
+        } catch (NumberFormatException ignored) {
+            try {
+                ZonedDateTime at = ZonedDateTime.parse(value.trim(), DateTimeFormatter.RFC_1123_DATE_TIME);
+                return Optional.of(Duration.ofMillis(Math.max(0L,
+                    at.toInstant().toEpochMilli() - System.currentTimeMillis())));
+            } catch (DateTimeParseException alsoIgnored) {
+                return Optional.empty();
+            }
+        }
+    }
+
+    private Request buildRequest(Request.Builder template, String token, String requestId,
+                                 Map<String, String> extraHeaders) {
+        Request.Builder builder = template.build().newBuilder()
+            .header("Authorization", "Bearer " + token)
+            .header("Twinkle-Authorization", "Bearer " + token)
+            .header("x-request-id", requestId)
+            .header("X-Twinkle-Client-Id", clientId);
+        String currentSession = sessionId;
+        if (currentSession != null && !currentSession.isBlank()) {
+            builder.header("X-Twinkle-Session-Id", currentSession);
+        }
+        if (extraHeaders != null) {
+            extraHeaders.forEach((name, value) -> {
+                if (name != null && value != null) {
+                    builder.header(name, value);
+                }
+            });
+        }
+        return builder.build();
+    }
+
     private Response call(Request request, Duration timeout) throws IOException {
-        Call call = client.newCall(request);
-        call.timeout().timeout(timeout.toMillis(), TimeUnit.MILLISECONDS);
-        return call.execute();
+        OkHttpClient scoped = client.newBuilder()
+            .connectTimeout(timeout)
+            .readTimeout(timeout)
+            .writeTimeout(timeout)
+            .callTimeout(timeout)
+            .build();
+        return scoped.newCall(request).execute();
     }
 
     private String requireToken() {
@@ -239,7 +300,7 @@ public final class OkHttpTransport implements HttpTransport {
         return new String(body, StandardCharsets.UTF_8);
     }
 
-    private static TwinkleServiceException serviceException(int status, String text, URI endpoint, String requestId) {
+    private static TwinkleServiceException serviceException(int status, String text, URI endpoint) {
         JsonObject body = null;
         try {
             JsonElement parsed = JsonParser.parseString(text);
@@ -252,7 +313,7 @@ public final class OkHttpTransport implements HttpTransport {
         String error = null;
         String category = "unknown";
         Integer errorCode = null;
-        String bodyRequestId = requestId;
+        String bodyRequestId = null;
         String traceback = null;
         JsonArray details = null;
         if (body != null) {

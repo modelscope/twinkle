@@ -31,9 +31,9 @@ public record RetryPolicy(int maxAttempts, Duration initialBackoff, double multi
         retryableStatuses = Set.copyOf(retryableStatuses);
     }
 
-    /** The defaults used by the 5.0 Python client: 3 attempts on 408/429/5xx. */
+    /** The defaults used by the 5.0 Python client: 4 attempts on 408/429/5xx. */
     public static RetryPolicy defaults() {
-        return new RetryPolicy(3, Duration.ofMillis(250), 2.0, Set.of(408, 429, 500, 502, 503, 504));
+        return new RetryPolicy(4, Duration.ofMillis(250), 2.0, Set.of(408, 429, 500, 502, 503, 504));
     }
 
     public boolean retryableStatus(int status) {

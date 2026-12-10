@@ -9,9 +9,6 @@ public final class SamplersClient {
     private final HttpTransport transport;
     private final TaskFuture future;
 
-    public SamplersClient(HttpTransport transport, String routePrefix) {
-        this(transport, new TaskFuture(transport, routePrefix));
-    }
 
     public SamplersClient(HttpTransport transport, TaskFuture future) {
         this.transport = transport;

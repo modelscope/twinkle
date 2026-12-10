@@ -16,7 +16,7 @@ public record ClientFeatures(
         boolean fullTraining,
         boolean batchRetrieve) {
 
-    /** Defaults for an older server that sends no {@code features} block. */
+    /** Field defaults, matching the Python {@code ClientFeatures} model. */
     public static ClientFeatures defaults() {
         return new ClientFeatures(true, false, false, false, false);
     }

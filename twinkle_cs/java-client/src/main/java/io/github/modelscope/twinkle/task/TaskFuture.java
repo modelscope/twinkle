@@ -69,9 +69,12 @@ public final class TaskFuture {
      *                   {@code after_progress} and only newer snapshots are reported
      * @return the terminal {@code result}, possibly {@code null} for void operations
      */
-    public JsonElement await(TransportResponse submit, Consumer<UploadProgress> onProgress) {
+     public JsonElement await(TransportResponse submit, Consumer<UploadProgress> onProgress) {
         TaskEnvelope envelope = TaskEnvelope.parse(submit.body());
-        int cursor = report(envelope, 0, onProgress);
+
+        Consumer<UploadProgress> progressSink = envelope.progress() == null ? null : onProgress;
+        int cursor = report(envelope, 0, progressSink);
+
         if (envelope.terminal()) {
             return unwrap(envelope);
         }
@@ -87,12 +90,11 @@ public final class TaskFuture {
                     throw new TaskWaitTimeoutException(requestId, totalTimeout.toMillis());
                 }
                 if (Thread.currentThread().isInterrupted()) {
-                    throw new TwinkleTransportException("Interrupted while waiting for task " + requestId,
-                            new InterruptedException());
+                    throw new ThreadInterrupt(new InterruptedException());
                 }
                 Map<String, Object> body = new LinkedHashMap<>();
                 body.put("request_id", requestId);
-                if (onProgress != null && cursor > 0) {
+                if (progressSink != null) {
                     body.put("after_progress", cursor);
                 }
                 try {
@@ -129,20 +131,19 @@ public final class TaskFuture {
                     continue;
                 }
 
-                cursor = report(envelope, cursor, onProgress);
+                cursor = report(envelope, cursor, progressSink);
                 if (envelope.terminal()) {
                     return unwrap(envelope);
                 }
                 pollRequestId = randomId();
             }
         } catch (ThreadInterrupt interrupt) {
-            cancelQuietly(requestId);
-            Thread.currentThread().interrupt();
+            cancelThenRestore(requestId);
             throw new TwinkleTransportException("Interrupted while waiting for task " + requestId,
-                    interrupt.getCause());
+                interrupt.getCause());
         } catch (RuntimeException error) {
             if (Thread.currentThread().isInterrupted()) {
-                cancelQuietly(requestId);
+                cancelThenRestore(requestId);
             }
             throw error;
         }
@@ -204,7 +205,20 @@ public final class TaskFuture {
             // Best effort: a failed cancel must not mask the interrupt.
         }
     }
-
+    /**
+     * Clears the interrupt flag for the duration of the cancel POST, then restores it.
+     * OkHttp/Okio fails the request immediately when the calling thread is interrupted.
+     */
+    private void cancelThenRestore(String requestId) {
+        boolean interrupted = Thread.interrupted();
+        try {
+            cancelQuietly(requestId);
+        } finally {
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
     private static String randomId() {
         return UUID.randomUUID().toString().replace("-", "");
     }
