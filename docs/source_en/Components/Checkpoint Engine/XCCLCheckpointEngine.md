@@ -28,7 +28,7 @@ BKCL identifies a rank's device by **local device index** and does not translate
 ## Use Cases
 
 - Weight synchronization on Kunlunxin XPU (training ↔ sampling)
-- Full weight synchronization under colocate / disaggregated RL (GRPO) (`merge_and_sync=True`)
+- Full weight synchronization under colocate / standalone RL (GRPO) (`merge_and_sync=True`)
 
 ## Limitations
 

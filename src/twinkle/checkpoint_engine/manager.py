@@ -54,7 +54,7 @@ class CheckpointEngineManager:
 
     ``mode`` selects the synchronization path: ``naive`` streams a local model's weight generator
     directly into a local sampler; ``colocate`` connects Ray model and sampler actors sharing GPUs
-    through CUDA IPC; ``standalone`` connects disaggregated Ray actors through NCCL/HCCL. ``auto``
+    through CUDA IPC; ``standalone`` connects Ray actors that hold separate devices through NCCL/HCCL. ``auto``
     uses ``naive`` only when both endpoints share the caller's direct-stream execution context,
     otherwise ``standalone``; ``colocate`` remains an explicit allocation choice.
 
