@@ -62,6 +62,8 @@ class TrainingArguments(BaseModel):
     # ``twinkle/model/tasks.py``); ``causal_lm`` carries no head.
     task_type: Literal['causal_lm', 'embedding', 'seq_cls', 'reranker', 'value', 'decision'] | None = None
     num_labels: int | None = Field(default=None, gt=0, strict=True)
+    # On the transformers backend this needs ``model_loader``: only the loader supplies the
+    # ``model_arch`` vision roles used to freeze the tower and skip its text-only dummy pass.
     language_model_only: bool | None = Field(default=None, strict=True)
     # Build the served model replay-enabled so it can replay sampler-exported
     # routed_experts; forwarded verbatim to the model ctor, and the sampler must export them.
@@ -152,8 +154,11 @@ class ModelArgs(TrainingArguments, LoraArguments):
     @model_validator(mode='after')
     def _validate_spectral_backend(self):
         self.validate_backend(self.backend, mode=self.train_mode, hybrid=self.hybrid)
-        if self.language_model_only is not None and self.backend != 'megatron':
-            raise ValueError('language_model_only requires the megatron backend')
+        if self.language_model_only is not None and self.backend not in ('megatron', 'transformers'):
+            raise ValueError('language_model_only requires the transformers or megatron backend')
+        if self.language_model_only and self.backend == 'transformers' and not self.model_loader:
+            raise ValueError('language_model_only on the transformers backend requires model_loader: '
+                             'it supplies the model_arch vision roles')
         return self
 
 
