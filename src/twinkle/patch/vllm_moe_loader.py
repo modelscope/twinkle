@@ -28,12 +28,12 @@ def _register_moe_models(module_path: str, class_names: Iterable[str]) -> None:
 
 
 _register_moe_models('vllm.model_executor.models.deepseek_v2', ('DeepseekV2ForCausalLM', 'DeepseekV3ForCausalLM'))
-_register_moe_models('vllm.model_executor.models.mixtral', ('MixtralForCausalLM',))
-_register_moe_models('vllm.model_executor.models.qwen2_moe', ('Qwen2MoeForCausalLM',))
-_register_moe_models('vllm.model_executor.models.qwen3_moe', ('Qwen3MoeForCausalLM',))
-_register_moe_models('vllm.model_executor.models.qwen3_vl_moe', ('Qwen3MoeLLMForCausalLM',))
-_register_moe_models('vllm.model_executor.models.qwen3_next', ('Qwen3NextForCausalLM',))
-_register_moe_models('vllm.model_executor.models.kimi_vl', ('KimiVLForConditionalGeneration',))
+_register_moe_models('vllm.model_executor.models.mixtral', ('MixtralForCausalLM', ))
+_register_moe_models('vllm.model_executor.models.qwen2_moe', ('Qwen2MoeForCausalLM', ))
+_register_moe_models('vllm.model_executor.models.qwen3_moe', ('Qwen3MoeForCausalLM', ))
+_register_moe_models('vllm.model_executor.models.qwen3_vl_moe', ('Qwen3MoeLLMForCausalLM', ))
+_register_moe_models('vllm.model_executor.models.qwen3_next', ('Qwen3NextForCausalLM', ))
+_register_moe_models('vllm.model_executor.models.kimi_vl', ('KimiVLForConditionalGeneration', ))
 _register_moe_models(
     'vllm.models.qwen4_exp.amd.model',
     (

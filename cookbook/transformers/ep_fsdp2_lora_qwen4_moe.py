@@ -3,9 +3,11 @@
 
 Prerequisites:
     - ``transformers`` with native ``qwen4_moe`` / ``qwen4_exp`` support (``transformers>=5.26.0``).
-    - BF16 base checkpoint weights (e.g. ``Qwen/Qwen4-35B-A3B``). Under LoRA, the frozen ~20B
-      (~38 GiB BF16) PLE n-gram embedding table is automatically pinned to host CPU memory via
-      ``HostEmbedding.pin_frozen_ple_embeddings()`` so it does not consume accelerator HBM.
+    - BF16 base checkpoint weights (e.g. ``Qwen/Qwen4-35B-A3B``). ``memory_efficient_init=True``
+      loads the checkpoint once per node (avoiding 8x CPU duplication), and under LoRA the frozen
+      ~20B (~38 GiB BF16) PLE n-gram embedding table is automatically pinned to host CPU memory
+      and shared across intra-node ranks via ``HostEmbedding`` (preferring unlinked ``/dev/shm``
+      mapping with automatic chunked CPU Gloo fallback) so it never touches accelerator HBM.
 
 Run on 8 GPUs / Ascend NPUs (adjust ``--nproc-per-node`` to match your node):
     torchrun --nproc-per-node=8 cookbook/transformers/ep_fsdp2_lora_qwen4_moe.py
@@ -38,13 +40,14 @@ Matching vLLM / vLLM-Ascend serving flags for the resulting 3D fused MoE LoRA:
         --max-loras 1 --max-lora-rank 8 \
         --lora-modules '{"name":"qwen4-lora","path":"/path/to/checkpoint-final","is_3d_lora_weight":true}'
 """
+
 from __future__ import annotations
-import os
-from pathlib import Path
-from typing import TYPE_CHECKING
 
 import json
+import os
+from pathlib import Path
 from peft import LoraConfig
+from typing import TYPE_CHECKING
 
 import twinkle
 from twinkle import DeviceMesh, Platform, get_device_placement, get_logger
@@ -59,13 +62,10 @@ QWEN4_SUPPORTED_MODEL_TYPES = ('qwen4_moe', 'qwen4_exp', 'qwen4')
 ASCEND_SUPPORTED_LORA_RANKS = (8, 16, 32, 64)
 MOE_3D_TARGET_PARAMETERS = ('mlp.experts.gate_up_proj', 'mlp.experts.down_proj')
 
-_FROZEN_MULTIMODAL_EXCLUDE_PATTERN = (
-    r'(?:^|.*\.)(?:visual|vision|vision_tower|merger|multi_modal_projector)(?:\..*|$)'
-)
+_FROZEN_MULTIMODAL_EXCLUDE_PATTERN = r'(?:^|.*\.)(?:visual|vision|vision_tower|merger|multi_modal_projector)(?:\..*|$)'
 _FROZEN_HYPER_CONNECTION_EXCLUDE_PATTERN = (
     r'(?:^|.*\.)(?:attn_hyper_connection|mlp_hyper_connection|hyper_connection|hyper_connection_mixer'
-    r'|input_mix_weight_down|input_mix_weight_up|block_inject_weight)(?:\..*|$)'
-)
+    r'|input_mix_weight_down|input_mix_weight_up|block_inject_weight)(?:\..*|$)')
 _FROZEN_PLE_EXCLUDE_PATTERN = r'(?:^|.*\.)(?:ple|ple_embedding|ngram_embedding)(?:\..*|$)'
 _FROZEN_INDEXER_EXCLUDE_PATTERN = r'(?:^|.*\.)(?:indexer|index_qk_proj)(?:\..*|$)'
 _FROZEN_ROUTER_AND_GATE_EXCLUDE_PATTERN = r'(?:^|.*\.)(?:gate|shared_expert_gate|lm_head)$'
@@ -81,6 +81,7 @@ LORA_ALPHA = 32
 LORA_TARGET_MODULES: str | list[str] = 'all-linear'
 ADAPTER_NAME = 'default'
 ENABLE_EP = True
+MEMORY_EFFICIENT_INIT = True
 INCLUDE_HC_LORA = False
 INCLUDE_PLE_LORA = False
 OUTPUT_DIR = './output_qwen4_moe_lora'
@@ -129,8 +130,7 @@ def _has_local_auto_map(model_id: str) -> bool:
     if not isinstance(auto_map, dict):
         return False
     return bool(auto_map.get('AutoConfig')) and bool(
-        auto_map.get('AutoModelForCausalLM') or auto_map.get('AutoModelForImageTextToText')
-    )
+        auto_map.get('AutoModelForCausalLM') or auto_map.get('AutoModelForImageTextToText'))
 
 
 def _ensure_qwen4_transformers_support(model_id: str) -> None:
@@ -139,16 +139,14 @@ def _ensure_qwen4_transformers_support(model_id: str) -> None:
     from transformers.models.auto.configuration_auto import CONFIG_MAPPING
 
     local_model_type = _read_local_model_type(model_id)
-    required_types = (local_model_type,) if local_model_type in QWEN4_SUPPORTED_MODEL_TYPES else ('qwen4_moe',)
+    required_types = (local_model_type, ) if local_model_type in QWEN4_SUPPORTED_MODEL_TYPES else ('qwen4_moe', )
     if any(mt in CONFIG_MAPPING for mt in required_types) or _has_local_auto_map(model_id):
         return
 
-    raise RuntimeError(
-        f'Installed transformers=={transformers.__version__} does not register '
-        f'{list(required_types)} in CONFIG_MAPPING and {model_id!r} does not define local '
-        'config.json auto_map modules. Upgrade to transformers>=5.26.0 with native qwen4_moe / '
-        'qwen4_exp support before running this cookbook.'
-    )
+    raise RuntimeError(f"Installed transformers=={transformers.__version__} does not register "
+                       f"{list(required_types)} in CONFIG_MAPPING and {model_id!r} does not define local "
+                       'config.json auto_map modules. Upgrade to transformers>=5.26.0 with native qwen4_moe / '
+                       'qwen4_exp support before running this cookbook.')
 
 
 def _build_lora_config(
@@ -212,8 +210,7 @@ def train():
     from twinkle.preprocessor import SelfCognitionProcessor
 
     resolved_model_id = (
-        MODEL_ID if Path(MODEL_ID).expanduser().exists() else HubOperation.download_model(MODEL_ID, ignore_model=True)
-    )
+        MODEL_ID if Path(MODEL_ID).expanduser().exists() else HubOperation.download_model(MODEL_ID, ignore_model=True))
     _ensure_qwen4_transformers_support(resolved_model_id)
 
     device_mesh = DeviceMesh.from_sizes(
@@ -245,6 +242,7 @@ def train():
         config=config,
         device_mesh=device_mesh,
         strategy='native_fsdp',
+        memory_efficient_init=MEMORY_EFFICIENT_INIT,
         fsdp_config={
             'expert_parallel': {
                 'enabled': ENABLE_EP,
@@ -286,12 +284,10 @@ def train():
 
     logger.info(get_device_placement())
     logger.info(model.get_train_configs())
-    logger.info(
-        f'Total steps: {len(dataloader)}, batch_size={BATCH_SIZE}, '
-        f'grad_accum={GRADIENT_ACCUMULATION_STEPS}, enable_ep={ENABLE_EP}, '
-        f'include_hc_lora={INCLUDE_HC_LORA}, include_ple_lora={INCLUDE_PLE_LORA}, '
-        f'output_dir={OUTPUT_DIR}'
-    )
+    logger.info(f"Total steps: {len(dataloader)}, batch_size={BATCH_SIZE}, "
+                f"grad_accum={GRADIENT_ACCUMULATION_STEPS}, enable_ep={ENABLE_EP}, "
+                f"include_hc_lora={INCLUDE_HC_LORA}, include_ple_lora={INCLUDE_PLE_LORA}, "
+                f"output_dir={OUTPUT_DIR}")
 
     optimizer_group = model.optimizer_group[ADAPTER_NAME]
     for batch in dataloader:
@@ -307,10 +303,10 @@ def train():
             metric = model.calculate_metric(is_training=True)
             if callable(metric):
                 metric = metric()
-            logger.info(f'Current is step {cur_step} of {len(dataloader)}, metric: {metric}')
+            logger.info(f"Current is step {cur_step} of {len(dataloader)}, metric: {metric}")
 
     final_checkpoint = save_checkpoint(model, 'checkpoint-final', dataloader)
-    logger.info(f'Saved final adapter to {final_checkpoint}')
+    logger.info(f"Saved final adapter to {final_checkpoint}")
 
 
 if __name__ == '__main__':
