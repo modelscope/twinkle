@@ -2075,7 +2075,8 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             if loss_weight != 1.0:
                 raise ValueError('streaming transactions require loss_weight=1.0')
             if self.mixed_precision == 'fp16':
-                raise ValueError('streaming transactions require bf16/fp32 (GradScaler would rescale accumulated grads)')
+                raise ValueError(
+                    'streaming transactions require bf16/fp32 (GradScaler would rescale accumulated grads)')
             if self.strategy.owns_update_step():
                 raise ValueError('streaming transactions do not support a strategy that owns the optimizer step')
             loss_instance = optimizer_config.get_loss(loss_key)
