@@ -203,6 +203,9 @@ class StreamingDriver:
         cluster_adapter: rebalances replicas after each version change (``adjust``), lends the
             trainer's devices while it waits for a batch (``lend``) and takes them back before the
             batch is handed out (``reclaim``).
+        streaming: hand complete-group chunks as soon as they are ready and bind them into one
+            target optimizer step. ``facts['streaming_final']`` marks the last chunk; only then
+            does ``handed`` advance.
     """
 
     #: Stop after this many episode failures in a row.
@@ -245,7 +248,8 @@ class StreamingDriver:
                  on_group: Callable[[Any, list[RolloutStatus], int], list[Any]] | None = None,
                  max_group_regenerations: int = 0,
                  cluster_adapter: Any = None,
-                 max_no_slot_wait: float = 1800.0):
+                 max_no_slot_wait: float = 1800.0,
+                 streaming: bool = False):
         if num_generations < 1 or batch_size < 1 or batch_size % num_generations:
             raise ValueError(f'batch_size ({batch_size}) must be a positive multiple of num_generations '
                              f'({num_generations}): a batch holds whole groups.')
@@ -279,6 +283,7 @@ class StreamingDriver:
         self.on_group = on_group
         self.max_group_regenerations = max_group_regenerations
         self.cluster_adapter = cluster_adapter
+        self.streaming = bool(streaming)
         #: Wall-clock ceiling of environment silence before a no-slot member's group is dropped;
         #: scheduling delay never spends max_group_regenerations or increments group_attempt.
         self.max_no_slot_wait = max_no_slot_wait
@@ -299,6 +304,10 @@ class StreamingDriver:
         self._replay_skip_rows: int = 0
         self._stale_groups: deque[_Group] = deque()
         self._ready_rows = 0
+        #: Groups already handed out in the current streaming target step, in delivery order.
+        self._streaming_groups: list[_Group] = []
+        self._streaming_step_rows = 0
+        self._streaming_chunks = 0
         self._thread: threading.Thread | None = None
         self._closed = False
         self._exhausted = False
@@ -376,6 +385,8 @@ class StreamingDriver:
         light per-batch facts built in the same locked section.
         """
         self._start()
+        if self.streaming:
+            return self._next_streaming_chunk()
         started = time.monotonic()
         waited = 0.0
         if self._returned_at is not None:
@@ -505,6 +516,165 @@ class StreamingDriver:
             facts['replay_trained_offset'] = replay_trained_offset
         return trajs, facts
 
+    def _next_streaming_chunk(self) -> tuple | None:
+        """Hand one complete-group chunk of the current target optimizer step."""
+        started = time.monotonic()
+        waited = 0.0
+        if self._returned_at is not None:
+            busy = started - self._returned_at
+            waited = max(self._wait_time - self._reclaim_cost, 0.0)
+            self._idle_ratio = waited / max(waited + busy, 1e-9)
+        version = self._read_version()
+        with self._lock:
+            if self._closed:
+                return None
+            self._version = max(self._version, version)
+            if not self._streaming_groups:
+                # Pulling the first chunk of a new target acknowledges the previous target.
+                self._consumed_batches = self._handed
+                self._unacked = []
+                self._streaming_chunks = 0
+                self._streaming_step_rows = 0
+            if self.max_steps is not None and self._handed >= self.max_steps:
+                return None
+            self._drop_stale()
+            self._admit()
+            self._retry_no_slot_due()
+            self._lock.notify_all()
+        try:
+            with self._lock:
+                if not self._wait_for_streaming_chunk():
+                    return None
+        finally:
+            # Streaming mode deliberately leaves device lending to the full-batch path until
+            # the chunk transaction has its own measured reclaim boundary.
+            self._reclaim_cost = 0.0
+
+        with self._lock:
+            # A policy sync can invalidate ready groups while this call waited.
+            if not self._wait_for_streaming_chunk():
+                return None
+            if self.checkpoint_manager is not None:
+                for members in self._ready:
+                    versions = [episode.version for episode in members]
+                    if versions and max(versions) - min(versions) > self.max_staleness:
+                        raise RuntimeError(
+                            f'ready group spans {max(versions) - min(versions)} policy versions '
+                            f'({min(versions)}..{max(versions)}), more than max_staleness='
+                            f'{self.max_staleness}; per-member staleness left an over-age member.')
+            target_groups = self.batch_size // self.num_generations
+            remaining = target_groups - len(self._streaming_groups)
+            chunk_floor = max(1, (target_groups + 3) // 4)
+            ready_groups = len(self._ready)
+            if ready_groups >= remaining:
+                chunk_capacity = remaining
+            else:
+                chunk_capacity = max(1, min(ready_groups, remaining - min(chunk_floor, remaining - 1)))
+            chunk_groups = []
+            trajs: list[Any] = []
+            samples: list[RolloutStatus] = []
+            scores: list[dict[str, Any]] = []
+            version_spans: list[int] = []
+            while len(chunk_groups) < chunk_capacity and self._ready:
+                members = self._ready.popleft()
+                group = members[0].group
+                chunk_groups.append(group)
+                self._streaming_groups.append(group)
+                self._unacked = list(self._streaming_groups)
+                for episode in members:
+                    episode.sample.version_span = self._version - episode.sample.policy_version
+                    score = self._score_update(episode)
+                    lengths = (episode.sample.extra or {}).get('row_token_lengths')
+                    if len(episode.deliver) == 1 or not lengths:
+                        row_samples = [episode.sample] * len(episode.deliver)
+                    else:
+                        if len(lengths) != len(episode.deliver):
+                            raise RuntimeError(
+                                f'episode {episode.sample.episode_id!r}: {len(episode.deliver)} delivered rows '
+                                f'but {len(lengths)} row lengths on its status.')
+                        extra = {
+                            key: value
+                            for key, value in (episode.sample.extra or {}).items() if key != 'row_token_lengths'
+                        }
+                        row_samples = [
+                            replace(
+                                episode.sample,
+                                token_lengths=tuple(map(int, pair)),
+                                extra=dict(extra, segment_index=index),
+                            ) for index, pair in enumerate(lengths)
+                        ]
+                    for row, row_sample in zip(episode.deliver, row_samples):
+                        trajs.append(row)
+                        samples.append(row_sample)
+                        scores.append(score)
+                        version_spans.append(row_sample.version_span)
+            self._ready_rows -= len(trajs)
+            self._streaming_step_rows += len(trajs)
+            final = len(self._streaming_groups) == target_groups
+            step_index = self._handed
+            chunk_index = self._streaming_chunks
+            self._streaming_chunks += 1
+            step_rows = self._streaming_step_rows
+            if final:
+                self._handed += 1
+                self._streaming_groups = []
+            self._lock.notify_all()
+        self._returned_at = time.monotonic()
+        self._wait_time = self._returned_at - started
+        _record_driver_probe(
+            'batch_handed',
+            rows=len(trajs),
+            handed=self._handed,
+            waited=self._wait_time,
+            streaming=True,
+            final=final,
+            chunk=chunk_index,
+        )
+        facts = _sample_facts(samples, scores, version_spans)
+        facts.update(
+            streaming=True,
+            streaming_final=final,
+            streaming_step=step_index,
+            streaming_chunk=chunk_index,
+            streaming_chunk_groups=len(chunk_groups),
+            streaming_step_groups=target_groups,
+            streaming_step_rows=step_rows,
+        )
+        return trajs, facts
+
+    def _wait_for_streaming_chunk(self) -> bool:
+        wait_started = time.monotonic()
+        last_report = wait_started
+        target_groups = self.batch_size // self.num_generations
+        chunk_floor = max(1, (target_groups + 3) // 4)
+        while not self._closed:
+            if self._error is not None:
+                raise self._error
+            if self.max_steps is not None and self._handed >= self.max_steps and not self._streaming_groups:
+                return False
+            self._drop_stale()
+            remaining = target_groups - len(self._streaming_groups)
+            if len(self._ready) >= min(remaining, chunk_floor):
+                return True
+            if self._exhausted and self._inflight == 0 and not self._groups:
+                if len(self._ready) + len(self._streaming_groups) >= target_groups:
+                    return True
+                if self._streaming_groups:
+                    raise RuntimeError(
+                        'stream ended before the streaming target step completed; '
+                        'discard its deferred gradients before starting another optimizer step')
+                logger.warning(
+                    f'stream ended without a complete streaming target of '
+                    f'{self.batch_size // self.num_generations} groups; {self._progress_snapshot(slots=True)}')
+                return False
+            self._lock.wait(0.5)
+            now = time.monotonic()
+            if now - last_report >= self.STALL_REPORT_INTERVAL:
+                last_report = now
+                logger.warning(f'streaming delivery has waited {now - wait_started:.0f}s for a chunk: '
+                               f'{self._progress_snapshot(slots=True)}')
+        return False
+
     def _wait_for_batch(self) -> bool:
         """Wait under the condition lock, rechecking staleness before delivery."""
         wait_started = time.monotonic()
@@ -605,6 +775,9 @@ class StreamingDriver:
             live=self._live,
             open_groups=len(self._groups),
             ready_rows=self._ready_rows,
+            streaming_chunks=self._streaming_chunks,
+            streaming_groups=len(self._streaming_groups),
+            streaming_step_rows=self._streaming_step_rows,
             served_ago=(None if self._env_served_at is None else round(time.monotonic() - self._env_served_at, 1)),
             train_idle_ratio=self._idle_ratio)
         if slots:
@@ -831,6 +1004,9 @@ class StreamingDriver:
             self._groups.clear()
             self._ready.clear()
             self._unacked = []
+            self._streaming_groups = []
+            self._streaming_chunks = 0
+            self._streaming_step_rows = 0
             self._stale_groups.clear()
             self._ready_rows = self._live = self._inflight = 0
         while not self._events.empty():
@@ -1050,7 +1226,8 @@ class StreamingDriver:
             remaining_groups = (self.max_steps - self._handed) * (self.batch_size // self.num_generations)
         while not self._closed and not self._exhausted and self._live + self.num_generations <= self._capacity():
             # A group with missing members keeps its reservation until the group itself is dropped.
-            if remaining_groups is not None and len(self._ready) + len(self._groups) >= remaining_groups:
+            if (remaining_groups is not None
+                    and len(self._ready) + len(self._groups) + len(self._streaming_groups) >= remaining_groups):
                 return
             row = self._next_row()
             if self._closed:
@@ -1400,6 +1577,7 @@ class StreamingDriver:
         del self._groups[group.key]
         self._ready.append(list(group.members))
         self._ready_rows += sum(len(episode.deliver) for episode in group.members)
+        self._lock.notify_all()
         _record_driver_probe(
             'group_ready',
             group.members[0].episode_id if group.members else '',

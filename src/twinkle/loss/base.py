@@ -40,3 +40,14 @@ class Loss:
     def batch_normalizer(self, inputs: list[InputFeature]):
         """Return this batch's additive reduction denominator, or ``None`` for mean-reduced losses."""
         return None
+
+    def streaming_normalizer(self, inputs: list[InputFeature]):
+        """Return ``(units, local_scale, aggregation)`` for a multi-RPC streaming update.
+
+        ``units`` is the additive denominator of the objective over this chunk.
+        ``local_scale`` converts the chunk's local aggregate to its unnormalized additive
+        value, and ``aggregation`` is ``"mean"`` or ``"sum"``. Losses that cannot preserve
+        their full-batch semantics across independently normalized chunks must leave this
+        method unimplemented.
+        """
+        raise NotImplementedError(f'{self.__class__.__name__} does not support streaming backward transactions')
