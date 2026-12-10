@@ -558,10 +558,9 @@ class StreamingDriver:
                 for members in self._ready:
                     versions = [episode.version for episode in members]
                     if versions and max(versions) - min(versions) > self.max_staleness:
-                        raise RuntimeError(
-                            f'ready group spans {max(versions) - min(versions)} policy versions '
-                            f'({min(versions)}..{max(versions)}), more than max_staleness='
-                            f'{self.max_staleness}; per-member staleness left an over-age member.')
+                        raise RuntimeError(f'ready group spans {max(versions) - min(versions)} policy versions '
+                                           f'({min(versions)}..{max(versions)}), more than max_staleness='
+                                           f'{self.max_staleness}; per-member staleness left an over-age member.')
             target_groups = self.batch_size // self.num_generations
             remaining = target_groups - len(self._streaming_groups)
             chunk_floor = max(1, (target_groups + 3) // 4)
@@ -660,9 +659,8 @@ class StreamingDriver:
                 if len(self._ready) + len(self._streaming_groups) >= target_groups:
                     return True
                 if self._streaming_groups:
-                    raise RuntimeError(
-                        'stream ended before the streaming target step completed; '
-                        'discard its deferred gradients before starting another optimizer step')
+                    raise RuntimeError('stream ended before the streaming target step completed; '
+                                       'discard its deferred gradients before starting another optimizer step')
                 logger.warning(
                     f'stream ended without a complete streaming target of '
                     f'{self.batch_size // self.num_generations} groups; {self._progress_snapshot(slots=True)}')

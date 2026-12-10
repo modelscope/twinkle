@@ -833,8 +833,7 @@ class PPOLoss(GRPOLoss):
         if self.loss_agg_mode == 'seq-mean-token-mean':
             return super().streaming_normalizer(inputs)
         loss_mask_fn = None if self._advanced else self._resolve_loss_mask
-        units = float(
-            sum(count_loss_tokens(row, self.ignore_index, loss_mask_fn=loss_mask_fn) for row in inputs))
+        units = float(sum(count_loss_tokens(row, self.ignore_index, loss_mask_fn=loss_mask_fn) for row in inputs))
         return units, units, 'mean'
 
     def _aggregate_loss(
@@ -918,9 +917,9 @@ class CISPOLoss(GRPOLoss):
     def streaming_normalizer(self, inputs):
         units = float(
             sum(
-                int(model_input['labels'].ne(self.ignore_index).sum().item())
-                if hasattr(model_input['labels'], 'ne') else
-                sum(int(token != self.ignore_index) for token in model_input['labels']) for model_input in inputs))
+                int(model_input['labels'].ne(self.ignore_index).sum().item()
+                    ) if hasattr(model_input['labels'], 'ne') else sum(
+                        int(token != self.ignore_index) for token in model_input['labels']) for model_input in inputs))
         return units, units, 'mean'
 
     def _compute_per_token_loss(
