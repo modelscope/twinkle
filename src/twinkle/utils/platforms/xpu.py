@@ -86,10 +86,23 @@ def ensure_bkcl_nonuniform_env() -> None:
 
 class XPU(GPU):
 
+    ray_resource_name = 'GPU'
+
     @staticmethod
     def visible_device_env():
         # Kunlunxin XPU runtime takes over CUDA_VISIBLE_DEVICES semantics.
         return 'CUDA_VISIBLE_DEVICES'
+
+    @classmethod
+    def set_extra_envs(cls, env_vars, placement) -> None:
+        # A worker holding more than one card is a multi-card process: BKCL keys its ranks by
+        # local index (NONUNIFORM=0), so the visible list must be the physical card order.
+        # Single-card workers stay on NONUNIFORM=1 (set by ensure_bkcl_nonuniform_env), where
+        # BKCL maps their colliding local index 0 by PCI address.
+        own_cards = sorted(int(r) for r in placement['gpu_rank'])
+        if len(own_cards) > 1:
+            env_vars[XPU.visible_device_env()] = ','.join(str(r) for r in own_cards)
+            env_vars['BKCL_NONUNIFORM_VISIBLE_DEVICES'] = '0'
 
     @staticmethod
     def device_prefix():
@@ -107,7 +120,26 @@ class XPU(GPU):
         return 'nccl'
 
     @staticmethod
+    def supports_device_ipc() -> bool:
+        # XPU copy_kernel rejects CUDA-IPC mappings rebuilt onto a different
+        # local device (copy_kernel.cpp:475 INVALID PARAMETER). Fall back to
+        # shared-memory buckets so each TP worker copies from host onto its
+        # own card, matching v4's cross-device fallback.
+        return False
+
+    @staticmethod
     def get_vllm_device_uuid(device_id: int = 0) -> str:
+        # torch_xmlir rewrites torch.cuda onto XPU and honors CUDA_VISIBLE_DEVICES,
+        # so properties(device_id).uuid is the physical card behind the local index.
+        # xpu-smi ignores CUDA_VISIBLE_DEVICES and numbers cards physically, so asking
+        # it with a local index maps every single-card worker to physical card 0.
+        try:
+            import torch
+            uuid = getattr(torch.cuda.get_device_properties(device_id), 'uuid', None)
+            if uuid:
+                return str(uuid).removeprefix('GPU-')
+        except Exception:
+            pass
         try:
             from vllm.platforms import current_platform
         except ImportError:

@@ -95,8 +95,11 @@ def test_xpu_overrides_capabilities_explicitly():
     on BKCL)."""
     assert issubclass(XPU, GPU), 'XPU is expected to reuse the cuda-alike GPU implementation'
     for capability in ('bootstrap', 'requires_unbound_default_pg', 'requires_unbound_pg_for_subgroups',
-                       'ray_resources', 'checkpoint_engine'):
+                       'ray_resources', 'checkpoint_engine', 'supports_device_ipc'):
         assert capability in XPU.__dict__, f'XPU must override {capability} explicitly'
+    # Inheriting GPU's True routes weight sync through CUDA IPC, which XPU's copy_kernel rejects
+    # across cards; the shared-memory fallback depends on this staying False.
+    assert XPU.supports_device_ipc() is False
 
 
 def _block_vllm_import(monkeypatch):
@@ -106,9 +109,29 @@ def _block_vllm_import(monkeypatch):
     monkeypatch.setitem(sys.modules, 'vllm.platforms', None)
 
 
+def _hide_torch_device_uuid(monkeypatch):
+    """Make the torch lookup fail so the fallback chain under test is actually reached.
+
+    ``get_vllm_device_uuid`` asks torch first on purpose: ``torch.cuda`` honors
+    ``CUDA_VISIBLE_DEVICES``, while ``xpu-smi`` numbers cards physically and would map every
+    single-card worker's local index to physical card 0. On a host where that torch lookup
+    succeeds it returns before the vllm / xpu-smi branches these tests exercise.
+    """
+    try:
+        import torch
+    except ImportError:
+        return
+
+    def unavailable(device_id):
+        raise RuntimeError('no device')
+
+    monkeypatch.setattr(torch.cuda, 'get_device_properties', unavailable)
+
+
 def test_xpu_missing_vllm_prefers_bus_id(monkeypatch):
     """Without vllm the xpu-smi fallback chain must run, Bus-Id first."""
     _block_vllm_import(monkeypatch)
+    _hide_torch_device_uuid(monkeypatch)
     monkeypatch.setattr(xpu, '_get_xpu_bus_id_from_xpu_smi', lambda device_id: '0000:3b:00.0')
     monkeypatch.setattr(xpu, '_get_xpu_uuid_from_xpu_smi', lambda device_id: 'XPU-smi-uuid')
 
@@ -117,6 +140,7 @@ def test_xpu_missing_vllm_prefers_bus_id(monkeypatch):
 
 def test_xpu_missing_vllm_falls_back_to_uuid_then_hash(monkeypatch):
     _block_vllm_import(monkeypatch)
+    _hide_torch_device_uuid(monkeypatch)
     monkeypatch.setattr(xpu, '_get_xpu_bus_id_from_xpu_smi', lambda device_id: None)
     monkeypatch.setattr(xpu, '_get_xpu_uuid_from_xpu_smi', lambda device_id: 'XPU-smi-uuid')
     assert XPU.get_vllm_device_uuid(0) == 'XPU-smi-uuid'
@@ -134,16 +158,29 @@ def test_xpu_vllm_not_implemented_keeps_existing_fallback(monkeypatch):
 
     monkeypatch.setitem(sys.modules, 'vllm.platforms', SimpleNamespace(
         current_platform=SimpleNamespace(get_device_uuid=unsupported)))
+    _hide_torch_device_uuid(monkeypatch)
     monkeypatch.setattr(xpu, '_get_xpu_bus_id_from_xpu_smi', lambda device_id: '0000:3b:00.0')
 
     assert XPU.get_vllm_device_uuid(0) == '0000:3b:00.0'
 
 
 def test_xpu_vllm_uuid_passes_through(monkeypatch):
+    _hide_torch_device_uuid(monkeypatch)
     monkeypatch.setitem(sys.modules, 'vllm.platforms', SimpleNamespace(
         current_platform=SimpleNamespace(get_device_uuid=lambda device_id: f'XPU-vllm-{device_id}')))
 
     assert XPU.get_vllm_device_uuid(2) == 'XPU-vllm-2'
+
+
+def test_xpu_torch_uuid_precedes_vllm_and_xpu_smi(monkeypatch):
+    """torch wins on purpose: it follows CUDA_VISIBLE_DEVICES, vllm and xpu-smi need not."""
+    monkeypatch.setitem(sys.modules, 'torch', SimpleNamespace(
+        cuda=SimpleNamespace(get_device_properties=lambda device_id: SimpleNamespace(uuid='GPU-torch-uuid'))))
+    monkeypatch.setitem(sys.modules, 'vllm.platforms', SimpleNamespace(
+        current_platform=SimpleNamespace(get_device_uuid=lambda device_id: 'XPU-vllm')))
+    monkeypatch.setattr(xpu, '_get_xpu_bus_id_from_xpu_smi', lambda device_id: '0000:3b:00.0')
+
+    assert XPU.get_vllm_device_uuid(0) == 'torch-uuid'
 
 
 def test_metax_keeps_gpu_behaviour():

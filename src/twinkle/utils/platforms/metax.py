@@ -30,7 +30,7 @@ class Metax(GPU):
         ensure_vllm_metax_patch()
 
     @classmethod
-    def set_extra_envs(cls, env_vars: dict[str, str]) -> None:
+    def set_extra_envs(cls, env_vars: dict[str, str], placement=None) -> None:
         """Append Metax-only worker env vars (see :meth:`set_extra_visible_device_env`)."""
         cls.set_extra_visible_device_env(env_vars)
 

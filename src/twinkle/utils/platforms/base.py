@@ -18,7 +18,12 @@ class Platform(ABC):
         return Platform.get_platform(platform).visible_device_env()
 
     @classmethod
-    def set_extra_envs(cls, env_vars: dict[str, str]) -> None:
+    def set_extra_envs(cls, env_vars: dict[str, str], placement: Dict[str, Any] = None) -> None:
+        """Append platform-specific worker env vars; the default is a no-op.
+
+        ``placement`` is this worker's own allocation (its ``gpu_rank``), so platforms
+        like XPU can switch multi-card workers to the uniform layout.
+        """
         return None
 
     @staticmethod
