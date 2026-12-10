@@ -534,17 +534,19 @@ class ComputeWorker:
                     checkpoint_execution.reset(checkpoint_binding)
                     current_tenant_fingerprint.reset(binding)
                     span.set_attribute('twinkle.execution_seconds', exec_time)
-                sampling = result if isinstance(result, SamplingTaskResult) else None
+                output_tokens = None
+                if isinstance(result, SamplingTaskResult):
+                    result, output_tokens = result.response, result.output_tokens
                 committed = await self._state.store_future_status(
                     task.request_id,
                     TaskStatus.COMPLETED.value,
                     task.model_id,
-                    result=sampling.response if sampling is not None else result,
+                    result=result,
                     queue_state=QueueState.ACTIVE.value,
                 )
-                if committed and sampling is not None and self._task_metrics and task.base_model:
+                if committed and output_tokens is not None and self._task_metrics and task.base_model:
                     self._task_metrics.usage_output_tokens.add(
-                        sampling.output_tokens, attributes={'base_model': task.base_model})
+                        output_tokens, attributes={'base_model': task.base_model})
                 logger.info(
                     f'[ComputeWorker] Task {task.request_id} completed in {exec_time:.2f}s, type={task_type}',
                     extra=task.log_fields(task_status, trace_id))

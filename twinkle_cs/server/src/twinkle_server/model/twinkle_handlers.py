@@ -47,21 +47,18 @@ def _bind_swift_template_spec(service, kwargs: dict, *, processor: bool = False)
     # ModelRef and model_type otherwise select which snapshot and Python loader the worker opens.
     from swift.dev.model.loader.base import match_model_type
 
-    return {
-        **kwargs,
-        'template_spec': {
-            **spec,
-            'model': {
-                'model_id_or_dir': service.base_model,
-                'trust_remote_code': (service._startup_template or {}).get('trust_remote_code', trust_remote_code()),
-            },
-            'model_info': {
-                **info,
-                'model_type':
-                match_model_type(service._telemetry_base_model) or match_model_type(service.base_model),
-            },
+    model_type = match_model_type(service._telemetry_base_model) or match_model_type(service.base_model)
+    bound_spec = {
+        **spec,
+        'model': {
+            'model_id_or_dir': service.base_model,
+            'trust_remote_code': (service._startup_template or {}).get('trust_remote_code', trust_remote_code()),
+        },
+        'model_info': {
+            **info, 'model_type': model_type
         },
     }
+    return {**kwargs, 'template_spec': bound_spec}
 
 
 def tensorize_flat_lists(inputs: dict) -> None:

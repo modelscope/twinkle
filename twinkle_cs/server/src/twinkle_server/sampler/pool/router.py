@@ -14,9 +14,9 @@ from twinkle_server.lifecycle.proxy import ForwardedRequest
 from twinkle_server.lifecycle.sampling_target import resolve_tinker_sampling_target
 from twinkle_server.middleware.auth import get_token_from_request, install_api_key_gate
 from twinkle_server.sampler.submission import existing_sample, sample_submission
+from twinkle_server.sampler.template import sampler_template_config
 from twinkle_server.state import get_server_state
 from twinkle_server.telemetry.tracing import inject_context, record_http_status, traced_operation
-from twinkle_server.utils import get_template_for_model
 
 from twinkle.protocol.types.sampler import SamplerSetTemplateRequest, SamplerSetTemplateResponse
 from .controller import sampler_controller_name
@@ -128,8 +128,7 @@ def _check_template_request(body: SamplerSetTemplateRequest, args: SamplerArgs, 
         raise RequestRejectedError('Shared sampler templates cannot be changed per adapter')
 
     if body.template_cls == 'SwiftTemplate' and args.sampler_type in ('vllm', 'vllm_async'):
-        # Modern Swift HTTPSampler sends token IDs encoded by its local SwiftTemplate.
-        # Acknowledge its setup call without constructing a template from its spec.
+        # Swift sends token IDs encoded by its own template.
         spec = body.init_kwargs.get('template_spec')
         model = spec.get('model') if isinstance(spec, dict) else None
         if (set(body.init_kwargs) == {'template_spec'} and isinstance(model, dict)
@@ -137,20 +136,15 @@ def _check_template_request(body: SamplerSetTemplateRequest, args: SamplerArgs, 
             return
         raise RequestRejectedError('Swift sampling requires a template spec for the deployed model')
 
-    configured = dict(args.template or {'template_cls': get_template_for_model(args.model_id)})
+    configured = sampler_template_config(args.model_id, args.sampler_type, args.template, args.engine_args)
     template_cls = configured.pop('template_cls')
     configured.setdefault('model_id', args.model_id)
-    if not args.template and args.sampler_type in ('vllm', 'vllm_async'):
-        trust = (args.engine_args or {}).get('trust_remote_code')
-        if trust is not None:
-            configured['trust_remote_code'] = trust
-    requested = dict(body.init_kwargs)
+    requested = body.init_kwargs
     if requested.get('model_id') == model_id:
-        requested['model_id'] = args.model_id
-    if body.template_cls == template_cls and all(key in configured and value == configured[key]
-                                                 for key, value in requested.items()):
-        return
-    raise RequestRejectedError('Shared sampler uses its deployment template')
+        requested = {**requested, 'model_id': args.model_id}
+    if body.template_cls != template_cls or any(key not in configured or configured[key] != value
+                                                for key, value in requested.items()):
+        raise RequestRejectedError('Shared sampler uses its deployment template')
 
 
 def build_sampler_router(namespace, pool_id, deploy_options, *, model_id, args: SamplerArgs):
