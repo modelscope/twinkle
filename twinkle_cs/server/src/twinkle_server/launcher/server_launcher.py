@@ -404,7 +404,10 @@ class ServerLauncher:
         }
         models = self.config.training_config.models
         if models:
-            args['training_models'] = [model.name for model in models]
+            args['training_models'] = [{
+                'model_name': model.name,
+                'training_backend': model.backend,
+            } for model in models]
         return args
 
     def _deploy_samplers(self, applications: list[ApplicationSpec]) -> None:
@@ -440,8 +443,7 @@ class ServerLauncher:
             if app.name not in self._existing_applications:
                 self._owned_applications.add(app.name)
             serve.run(
-                build_sampler_router(
-                    self.ray_namespace, pool_id, options, model_id=base_model, api_key=app.args.api_key),
+                build_sampler_router(self.ray_namespace, pool_id, options, model_id=base_model, args=app.args),
                 name=app.name,
                 route_prefix=app.route_prefix,
             )

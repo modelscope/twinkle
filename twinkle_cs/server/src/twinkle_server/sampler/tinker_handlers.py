@@ -15,6 +15,7 @@ from twinkle_server.exceptions import RequestRejectedError
 from twinkle_server.lifecycle.sampling_target import resolve_tinker_sampling_target
 from twinkle_server.sampler.submission import existing_sample, sample_submission
 from twinkle_server.sampler.weights import sample_with_checkpoint
+from twinkle_server.task_queue.types import SamplingTaskResult
 
 from twinkle.data_format import SamplingParams
 from twinkle.protocol.headers import H_SAMPLE_IDEMPOTENCY_KEY
@@ -124,11 +125,12 @@ def _register_tinker_sampler_routes(app: FastAPI, self_fn: Callable[[], SamplerM
                             tokens=list(seq.tokens),
                             logprobs=logprobs,
                         ))
-            return _sample_response(
+            response = _sample_response(
                 sequences=tinker_sequences,
                 prompt_logprobs=responses[0].prompt_logprobs,
                 topk_prompt_logprobs=responses[0].topk_prompt_logprobs,
             )
+            return SamplingTaskResult.from_samples(response, responses)
 
         # Not the serial compute queue: vLLM batches concurrent requests itself.
         return await self.schedule_concurrent_task(

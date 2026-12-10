@@ -22,6 +22,7 @@ from twinkle_server.lifecycle.submit import backend_kwargs, resolve_twinkle_adap
 from twinkle_server.sampler.submission import existing_sample, sample_submission
 from twinkle_server.sampler.weights import is_full_checkpoint, sample_with_checkpoint, sample_with_weights
 from twinkle_server.task_errors import task_error_payload
+from twinkle_server.task_queue.types import SamplingTaskResult
 from twinkle_server.telemetry.correlation import MODEL_ID
 from twinkle_server.telemetry.tracing import traced_operation
 
@@ -348,7 +349,8 @@ def _register_twinkle_sampler_routes(app: FastAPI, self_fn: Callable[[], Sampler
                 responses,
                 prompt_token_ids_echoed=getattr(self, 'sampler_type', None) in ('sglang', 'sglang_async'),
                 return_routed_experts=body.return_routed_experts)
-            return types.SampleResponseModelList(samples=samples).model_dump()
+            return SamplingTaskResult.from_samples(
+                types.SampleResponseModelList(samples=samples).model_dump(), responses)
 
         return await self.submit_concurrent_and_peek(
             _task,

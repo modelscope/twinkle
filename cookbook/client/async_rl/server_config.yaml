@@ -86,6 +86,9 @@ applications:
       model_id: ${oc.env:TWINKLE_LOCAL_MODEL_PATH}
       nproc_per_node: 1
       sampler_type: vllm
+      template:
+        template_cls: Qwen3_5Template
+        enable_thinking: false
       engine_args:
         max_model_len: 4096
         gpu_memory_utilization: 0.5
