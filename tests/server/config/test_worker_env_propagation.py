@@ -19,9 +19,9 @@ from twinkle_server.config.env_propagation import (
 )
 
 
-def test_perf_and_hook_keys_are_shared():
+def test_perf_is_shared_and_hook_target_is_not():
     assert 'TWINKLE_PERF' in SHARED_WORKER_ENV_KEYS
-    assert 'TWINKLE_WORKER_SETUP_HOOK' in SHARED_WORKER_ENV_KEYS
+    assert 'TWINKLE_WORKER_SETUP_HOOK' not in SHARED_WORKER_ENV_KEYS
 
 
 def test_shared_env_propagates_perf_when_set(monkeypatch):
@@ -29,7 +29,7 @@ def test_shared_env_propagates_perf_when_set(monkeypatch):
     monkeypatch.setenv('TWINKLE_WORKER_SETUP_HOOK', 'some.plugin:register')
     shared = build_shared_env_vars()
     assert shared.get('TWINKLE_PERF') == '1'
-    assert shared.get('TWINKLE_WORKER_SETUP_HOOK') == 'some.plugin:register'
+    assert 'TWINKLE_WORKER_SETUP_HOOK' not in shared
 
 
 def test_shared_env_omits_perf_when_unset(monkeypatch):
@@ -145,3 +145,38 @@ def test_checkpoint_scratch_config_reaches_model_replicas(monkeypatch, tmp_path)
     worker_env = build_worker_env_vars()
     assert worker_env[CHECKPOINT_SCRATCH_DIR_ENV] == str(tmp_path)
     assert worker_env[CHECKPOINT_SCRATCH_SAVE_RESERVE_ENV] == '48'
+
+
+def test_job_level_env_masks_inherited_hook_target(monkeypatch):
+    """Infrastructure worker path: a launcher-exported target leaks into local-Ray workers via
+    process inheritance, so the job-level env must overwrite it with ''."""
+    from twinkle_server.launcher.server_launcher import build_ray_runtime_env
+
+    monkeypatch.setenv('TWINKLE_WORKER_SETUP_HOOK', 'some.plugin:register')
+    env_vars = build_ray_runtime_env().get('env_vars', {})
+    assert env_vars.get('TWINKLE_WORKER_SETUP_HOOK') == ''
+
+
+def test_empty_hook_target_is_a_noop(monkeypatch):
+    """The contract the job-level masking relies on: blank targets resolve no modules."""
+    from twinkle.utils import loader
+
+    monkeypatch.setenv(loader.WORKER_SETUP_HOOK_ENV, ' , ')
+    recorded = []
+    monkeypatch.setattr(loader.importlib, 'import_module', lambda name: recorded.append(name))
+    loader.run_worker_setup_hook()
+    assert recorded == []
+
+
+def test_application_workers_get_hook_target_via_per_actor_env(monkeypatch, tmp_path):
+    """Application worker path: Serve replicas receive the real target via their per-actor env,
+    overwriting the job-level '' mask."""
+    from twinkle_server.config import ServerConfig
+    from twinkle_server.launcher.server_launcher import ServerLauncher
+
+    monkeypatch.setenv('TWINKLE_WORKER_SETUP_HOOK', 'some.plugin:register')
+    path = tmp_path / 'server.yaml'
+    path.write_text('{}\n')
+    launcher = ServerLauncher(ServerConfig.from_yaml(path))
+    env_vars = launcher._deployment_options({})['ray_actor_options']['runtime_env']['env_vars']
+    assert env_vars.get('TWINKLE_WORKER_SETUP_HOOK') == 'some.plugin:register'
