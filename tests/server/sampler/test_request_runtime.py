@@ -300,3 +300,25 @@ def test_shared_sampler_template_requests_do_not_reach_a_worker(monkeypatch):
     assert client.post(endpoint, json={**swift, 'init_kwargs': {'template_spec': {
         'model': {'model_id_or_dir': 'another-model'}
     }}}, headers=headers).status_code == 400
+
+
+def test_grpo_cookbook_accepts_its_sampler_template_request(monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from twinkle_server.config import ServerConfig
+    from twinkle_server.sampler.pool import router
+
+    config = ServerConfig.from_yaml('cookbook/client/server/transformer/server_config.yaml')
+    sampler = next(app for app in config.applications if app.name == 'sampler-Qwen3.5-4B')
+    monkeypatch.setattr(router, 'bind_deployment', lambda app, *args, **kwargs: app)
+    app = router.build_sampler_router('test', 'sampler', {}, model_id='Qwen/Qwen3.5-4B', args=sampler.args)
+
+    with TestClient(app) as client:
+        response = client.post(
+            '/twinkle/set_template',
+            headers={'x-request-id': 'grpo-sampler-template'},
+            json={'template_cls': 'Qwen3_5Template', 'init_kwargs': {'enable_thinking': False}},
+        )
+
+    assert response.status_code == 200
+    assert response.json() == {'status': 'ok'}
