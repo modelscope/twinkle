@@ -464,12 +464,7 @@ class AccelerateStrategy(TransformerStrategyBase):
             finally:
                 _peft_save_and_load._maybe_shard_state_dict_for_tp = shard_for_tp
         self._probe_load_precision(model, adapter_weights, after=True)
-         # A key the checkpoint holds but the model does not (or the reverse) is dropped silently by
-         # peft, leaving the resumed adapter short of the source run's -- so report rather than discard.
 
-        self._probe_load_precision(model, adapter_weights, after=True)
-        # peft silently drops keys held by only one side; report rather than discard. For an adapter
-        # load, missing base keys are normal -- only absent adapter keys are a defect.
         unexpected = list(getattr(load_result, 'unexpected_keys', []) or [])
         absent = [
             key for key in (getattr(load_result, 'missing_keys', []) or [])
