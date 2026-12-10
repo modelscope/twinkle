@@ -829,6 +829,19 @@ class TrainableModel(ABC):
         } for row in rows]
 
     @staticmethod
+    def _positions_index(positions, target):
+        """Reuse an already-materialized response-position tensor to index ``target``.
+
+        ``positions`` comes from ``nonzero()`` on the forward labels, so it is already a
+        device tensor: indexing with it needs no host-side list round-trip. Containers that
+        cannot take a tensor index (plain Python sequences) keep the original list form.
+        """
+        device = getattr(target, 'device', None)
+        if device is None:
+            return positions.tolist()
+        return positions if positions.device == device else positions.to(device)
+
+    @staticmethod
     def project_response_frame(outputs: Dict[str, Any], *, labels, completion_mask, rows, tokenizer) -> Dict[str, Any]:
         """Project a forward_only public return copy onto per-sample response rows.
 
@@ -859,7 +872,7 @@ class TrainableModel(ABC):
                     raise ValueError(
                         f'row {i} declared response_token_ids of {len(declared)} entries but the forward labels '
                         f'carry {token_ids}: the rows and this forward are not the same sequences')
-            positions_rows.append(positions.tolist())
+            positions_rows.append(positions)
             token_rows.append(token_ids)
         projected = dict(outputs)
         frames: Dict[str, str] = {}
@@ -869,7 +882,8 @@ class TrainableModel(ABC):
                 continue
             rows_out = []
             for i, positions in enumerate(positions_rows):
-                values = channel[i][positions]
+                channel_row = channel[i]
+                values = channel_row[TrainableModel._positions_index(positions, channel_row)]
                 rows_out.append([float(v) for v in (values.tolist() if hasattr(values, 'tolist') else values)])
             projected[key] = rows_out
             frames[key] = 'response'
@@ -879,13 +893,13 @@ class TrainableModel(ABC):
                 if logits.ndim != 3:
                     raise ValueError(f'response-framed logits must be [batch, seq, vocab], got {tuple(logits.shape)}.')
                 logits_rows = [
-                    logits[i].index_select(0, torch.tensor(positions, device=logits.device, dtype=torch.long))
+                    logits[i].index_select(0, TrainableModel._positions_index(positions, logits[i]))
                     for i, positions in enumerate(positions_rows)
                 ]
             elif isinstance(logits, (list, tuple)):
                 if len(logits) == batch and all(isinstance(row, torch.Tensor) and row.ndim == 2 for row in logits):
                     logits_rows = [
-                        row.index_select(0, torch.tensor(positions, device=row.device, dtype=torch.long))
+                        row.index_select(0, TrainableModel._positions_index(positions, row))
                         for row, positions in zip(logits, positions_rows)
                     ]
                 else:
@@ -901,7 +915,7 @@ class TrainableModel(ABC):
                     if len(flat) != batch:
                         raise ValueError(f'logits carry {len(flat)} rows for a {batch}-row forward.')
                     logits_rows = [
-                        row.index_select(0, torch.tensor(positions, device=row.device, dtype=torch.long))
+                        row.index_select(0, TrainableModel._positions_index(positions, row))
                         for row, positions in zip(flat, positions_rows)
                     ]
             else:
