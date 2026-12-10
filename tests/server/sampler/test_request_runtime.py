@@ -302,13 +302,18 @@ def test_shared_sampler_template_requests_do_not_reach_a_worker(monkeypatch):
     }}}, headers=headers).status_code == 400
 
 
-def test_grpo_cookbook_accepts_its_sampler_template_request(monkeypatch):
+@pytest.mark.parametrize('config_path', [
+    'cookbook/client/server/transformer/server_config.yaml',
+    'cookbook/client/async_rl/server_config.yaml',
+], ids=['transformer', 'async_rl'])
+def test_grpo_cookbook_accepts_its_sampler_template_request(monkeypatch, tmp_path, config_path):
     from fastapi.testclient import TestClient
 
     from twinkle_server.config import ServerConfig
     from twinkle_server.sampler.pool import router
 
-    config = ServerConfig.from_yaml('cookbook/client/server/transformer/server_config.yaml')
+    monkeypatch.setenv('TWINKLE_LOCAL_MODEL_PATH', str(tmp_path / 'Qwen3.5-4B'))
+    config = ServerConfig.from_yaml(config_path)
     sampler = next(app for app in config.applications if app.name == 'sampler-Qwen3.5-4B')
     monkeypatch.setattr(router, 'bind_deployment', lambda app, *args, **kwargs: app)
     app = router.build_sampler_router('test', 'sampler', {}, model_id='Qwen/Qwen3.5-4B', args=sampler.args)
