@@ -169,11 +169,11 @@ def build_sampler_router(namespace, pool_id, deploy_options, *, model_id, args: 
 
         @app.post('/twinkle/{endpoint}')
         async def native(request: Request, endpoint: str, self=Depends(get_self)):
-            return await self.forward(request, f"twinkle/{endpoint}")
+            return await self.forward(request, f'twinkle/{endpoint}')
 
         @app.post('/tinker/{endpoint}')
         async def tinker(request: Request, endpoint: str, self=Depends(get_self)):
-            return await self.forward(request, f"tinker/{endpoint}")
+            return await self.forward(request, f'tinker/{endpoint}')
 
     app = build_deployment_app('SamplerRouter', routes)
     # Public ingress on the gateway's proxy port: without this gate callers could bypass
