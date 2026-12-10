@@ -9,9 +9,11 @@ from pathlib import Path
 from requests.exceptions import HTTPError
 from typing import Callable, Dict, List, Literal, Optional, Union
 
-from twinkle.utils import requires
+from twinkle.utils import get_logger, requires
 from twinkle.utils.parallel import processing_lock
 from .model_alias import resolve_model_id_alias
+
+logger = get_logger()
 
 # A thread pool suffices: the pushed payload is network I/O, and a process pool would fork after
 # CUDA is up in the importing process.
@@ -440,8 +442,8 @@ class MSHub(HubOperation):
             if 'token' in sig.parameters:
                 download_kwargs['token'] = token
             else:
-                print('Token parameter is not supported by current modelscope version. '
-                      'Please upgrade to modelscope >= 1.34.0 for token-based authentication.')
+                logger.warning('Token parameter is not supported by current modelscope version. '
+                               'Please upgrade to modelscope >= 1.34.0 for token-based authentication.')
 
         return snapshot_download(**download_kwargs)
 

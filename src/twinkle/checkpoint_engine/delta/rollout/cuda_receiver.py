@@ -6,9 +6,11 @@ import os
 import torch
 from collections.abc import Iterator
 
-from twinkle import remote_class, remote_function
+from twinkle import get_logger, remote_class, remote_function
 from ..config import DeltaReceiverPlacement, DeltaSyncConfig, DeltaTransportEndpoint
 from ..transport.nccl_engine import DeltaShardedCheckpointEngine
+
+logger = get_logger()
 
 TensorFlush = tuple[list[tuple[str, torch.Tensor]], bool]
 
@@ -21,10 +23,8 @@ class CudaDeltaReceiver:
                  placement: DeltaReceiverPlacement) -> None:
         visible_device = placement.get('cuda_visible_device', placement['device_uuid'])
         os.environ['CUDA_VISIBLE_DEVICES'] = visible_device
-        print(
-            f'[delta receiver rank={placement["rank"]}] '
-            f'CUDA_VISIBLE_DEVICES={visible_device!r}, expected_uuid={placement["device_uuid"]}',
-            flush=True)
+        logger.info(f'[delta receiver rank={placement["rank"]}] '
+                    f'CUDA_VISIBLE_DEVICES={visible_device!r}, expected_uuid={placement["device_uuid"]}')
         try:
             torch.cuda.set_device(0)
         except RuntimeError as error:
