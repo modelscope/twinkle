@@ -9,6 +9,8 @@
 !twinkle_cs/
 !twinkle_cs/server/
 !twinkle_cs/server/**
+!twinkle_cs/client/
+!twinkle_cs/client/**
 !cookbook/
 !cookbook/**
 **/.env

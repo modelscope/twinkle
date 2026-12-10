@@ -1,6 +1,6 @@
 # Twinkle Server launch candidate | 3 nodes × 8 H20 | shared model snapshots
 # twinkle-runtime head waits for all 24 GPUs, then launches this YAML.
-# Run twinkle-runtime h20-a, h20-b and h20-c to register the Ray node labels.
+# Use the Ray node labels documented in the deployment guide.
 # Set RAY_ADDRESS to the Ray head address for the server and worker roles.
 # Supply the private Redis and OTLP endpoints through the deployment environment.
 # Open the external gateway after both resident trainers and samplers are READY.
@@ -8,12 +8,12 @@
 # via TWINKLE_DEFAULT_SAVE_DIR. Keep the Serve port on the private network.
 # Set TWINKLE_TELEMETRY_USER_ID_KEY for tenant usage and Redis snapshots.
 # The external gateway must authenticate callers and preserve tenant identity.
-# Set TWINKLE_MODEL_SNAPSHOT_ROOT to the shared NAS model directory.
-# Store complete snapshots under <provider>/<model>/<snapshot> on all three nodes.
-# Each resident trainer or sampler reserves a single-node 4-GPU group.
+# Set TWINKLE_MODEL_SNAPSHOT_ROOT to a versioned catalog on the shared NAS.
+# Each model ID below resolves to a complete, pre-published ModelScope snapshot.
+# Each resident trainer or sampler on A/B reserves a single-node 4-GPU group.
 # Node selectors place 27B on A, 35B on B and dynamic models on C.
 # The three GPU nodes share the same checkpoint mount.
-# A/B reserve 16 GPUs. C reserves one sampler GPU and shares seven for on-demand training.
+# A/B reserve 16 GPUs. C reserves one sampler GPU and shares seven for on-demand training and sampling.
 ray_namespace: twinkle-h20
 # Routers forward via localhost. Each node with a Serve replica needs a proxy.
 proxy_location: EveryNode
@@ -67,7 +67,7 @@ applications:
     import_path: model
     route_prefix: /api/v1/model/Qwen/Qwen3.8-27B
     args:
-      model_id: &qwen27_weights "${oc.env:TWINKLE_MODEL_SNAPSHOT_ROOT}/Qwen/Qwen3.8-27B/6e218df9c23850fe143662112737b1fcb62ee880"
+      model_id: &qwen27_weights "${oc.env:TWINKLE_MODEL_SNAPSHOT_ROOT}/Qwen/Qwen3.8-27B"
       node_selector: {twinkle-node: a}
       backend: megatron
       train_mode: lora
@@ -92,7 +92,7 @@ applications:
     import_path: model
     route_prefix: /api/v1/model/Qwen/Qwen4-35B-A3B
     args:
-      model_id: &qwen4_weights "${oc.env:TWINKLE_MODEL_SNAPSHOT_ROOT}/Qwen/Qwen4-35B-A3B/validated-9de58b38a12f"
+      model_id: &qwen4_weights "${oc.env:TWINKLE_MODEL_SNAPSHOT_ROOT}/Qwen/Qwen4-35B-A3B"
       template: {template_cls: Template, trust_remote_code: true}
       env_vars: {TWINKLE_TRUST_REMOTE_CODE: "1"}
       node_selector: {twinkle-node: b}
@@ -116,6 +116,7 @@ applications:
 
   # Each resident sampler has one pool instance containing two TP2 engines.
   # DP here is across Twinkle workers. Each vLLM engine sees just its two GPUs.
+  # The vLLM routed-expert connector requires prefix caching, which this profile leaves off.
   - name: sample-qwen38-27b
     import_path: sampler
     route_prefix: /api/v1/sampler/Qwen/Qwen3.8-27B
@@ -123,6 +124,7 @@ applications:
       model_id: *qwen27_weights
       node_selector: {twinkle-node: a}
       sampler_type: vllm
+      enable_router_replay: false
       min_replicas: 1
       max_replicas: 1
       nproc_per_node: 4
@@ -150,9 +152,9 @@ applications:
     route_prefix: /api/v1/sampler/Qwen/Qwen4-35B-A3B
     args:
       model_id: *qwen4_weights
-      template: {template_cls: Template, trust_remote_code: true}
       node_selector: {twinkle-node: b}
       sampler_type: vllm
+      enable_router_replay: false
       min_replicas: 1
       max_replicas: 1
       nproc_per_node: 4
@@ -167,12 +169,12 @@ applications:
         hf_overrides:
           architectures: [Qwen4ExpForConditionalGeneration]
 
-  # Dynamic pool: trainers acquire cards on demand alongside the resident 4B sampler.
+  # On-demand trainers and samplers share the cards alongside the resident 4B sampler.
   - name: train-qwen35-4b
     import_path: model
     route_prefix: /api/v1/model/Qwen/Qwen3.5-4B
     args:
-      model_id: &qwen4b_weights "${oc.env:TWINKLE_MODEL_SNAPSHOT_ROOT}/Qwen/Qwen3.5-4B/ed182e32090db791077e12e0f58d22f3daafa173"
+      model_id: &qwen4b_weights "${oc.env:TWINKLE_MODEL_SNAPSHOT_ROOT}/Qwen/Qwen3.5-4B"
       node_selector: {twinkle-node: c}
       backend: megatron
       train_mode: lora
@@ -183,8 +185,8 @@ applications:
       idle_timeout_s: 900
       adapter_config: *lora_lifetime
       max_loras: 3
-      max_r: 16
-      max_length: 4096
+      max_r: 32
+      max_length: 8192
       queue_config: *lm_queue
       target_modules: [linear_qkv]
       nproc_per_node: 2
@@ -195,7 +197,7 @@ applications:
     import_path: model
     route_prefix: /api/v1/model/Qwen/Qwen3.5-9B
     args:
-      model_id: "${oc.env:TWINKLE_MODEL_SNAPSHOT_ROOT}/Qwen/Qwen3.5-9B/460979c3d11864dd16408d860ac930a360a2fac2"
+      model_id: &qwen9b_weights "${oc.env:TWINKLE_MODEL_SNAPSHOT_ROOT}/Qwen/Qwen3.5-9B"
       node_selector: {twinkle-node: c}
       backend: megatron
       train_mode: lora
@@ -206,8 +208,8 @@ applications:
       idle_timeout_s: 900
       adapter_config: *lora_lifetime
       max_loras: 3
-      max_r: 16
-      max_length: 4096
+      max_r: 32
+      max_length: 8192
       queue_config: *lm_queue
       target_modules: [linear_qkv]
       nproc_per_node: 2
@@ -221,7 +223,7 @@ applications:
     import_path: model
     route_prefix: /api/v1/model/Qwen/Qwen3-Embedding-0.6B
     args:
-      model_id: "${oc.env:TWINKLE_MODEL_SNAPSHOT_ROOT}/Qwen/Qwen3-Embedding-0.6B/dd3e37eb506b3addbd930037796e25d349ae9010"
+      model_id: "${oc.env:TWINKLE_MODEL_SNAPSHOT_ROOT}/Qwen/Qwen3-Embedding-0.6B"
       node_selector: {twinkle-node: c}
       backend: transformers
       model_cls: "swift.dev.model.multi_lora_sentence_transformer_model:MultiLoraSentenceTransformerModel"
@@ -235,8 +237,8 @@ applications:
       max_replicas: 1
       idle_timeout_s: 900
       adapter_config: *lora_lifetime
-      max_loras: 2
-      max_r: 16
+      max_loras: 3
+      max_r: 32
       max_length: 2048
       queue_config: &retrieval_queue {rps_limit: 20, max_input_tokens: 16384, tps_limit: 32768}
       target_modules: [q_proj, v_proj]
@@ -250,7 +252,7 @@ applications:
     import_path: model
     route_prefix: /api/v1/model/Qwen/Qwen3-Reranker-0.6B
     args:
-      model_id: "${oc.env:TWINKLE_MODEL_SNAPSHOT_ROOT}/Qwen/Qwen3-Reranker-0.6B/0311d7b88fd535395d154b17fe08f85327306508"
+      model_id: "${oc.env:TWINKLE_MODEL_SNAPSHOT_ROOT}/Qwen/Qwen3-Reranker-0.6B"
       node_selector: {twinkle-node: c}
       backend: megatron
       train_mode: lora
@@ -260,8 +262,8 @@ applications:
       max_replicas: 1
       idle_timeout_s: 900
       adapter_config: *lora_lifetime
-      max_loras: 2
-      max_r: 16
+      max_loras: 3
+      max_r: 32
       max_length: 2048
       queue_config: *retrieval_queue
       target_modules: [linear_qkv]
@@ -274,7 +276,7 @@ applications:
     import_path: model
     route_prefix: /api/v1/model/google/gemma-4-E2B-it
     args: &gemma4_trainer
-      model_id: "${oc.env:TWINKLE_MODEL_SNAPSHOT_ROOT}/google/gemma-4-E2B-it/validated-9de58b38a12f"
+      model_id: &gemma4_e2b_weights "${oc.env:TWINKLE_MODEL_SNAPSHOT_ROOT}/google/gemma-4-E2B-it"
       node_selector: {twinkle-node: c}
       backend: transformers
       # Keep the training-mode activation kernels local, just as weight loading is local to NAS.
@@ -287,9 +289,9 @@ applications:
       idle_timeout_s: 900
       adapter_config: *lora_lifetime
       max_loras: 3
-      max_r: 16
-      max_length: 4096
-      queue_config: {rps_limit: 20, max_input_tokens: 8192, tps_limit: 32768}
+      max_r: 32
+      max_length: 8192
+      queue_config: {rps_limit: 20, max_input_tokens: 32768, tps_limit: 32768}
       # Audio and vision use wrapped projections. Adapt only the text layers.
       target_modules: 'model\.language_model\.layers\.\d+\.self_attn\.(q_proj|v_proj)'
       nproc_per_node: 1
@@ -301,23 +303,24 @@ applications:
     route_prefix: /api/v1/model/google/gemma-4-E4B-it
     args:
       <<: *gemma4_trainer
-      model_id: "${oc.env:TWINKLE_MODEL_SNAPSHOT_ROOT}/google/gemma-4-E4B-it/validated-9de58b38a12f"
+      model_id: &gemma4_e4b_weights "${oc.env:TWINKLE_MODEL_SNAPSHOT_ROOT}/google/gemma-4-E4B-it"
 
   - name: train-gemma4-12b
     import_path: model
     route_prefix: /api/v1/model/google/gemma-4-12B-it
     args:
       <<: *gemma4_trainer
-      model_id: "${oc.env:TWINKLE_MODEL_SNAPSHOT_ROOT}/google/gemma-4-12B-it/validated-9de58b38a12f"
+      model_id: &gemma4_12b_weights "${oc.env:TWINKLE_MODEL_SNAPSHOT_ROOT}/google/gemma-4-12B-it"
 
   # One resident vLLM sampler for the 4B model, including LoRA GRPO rollouts.
   - name: sample-qwen35-4b
     import_path: sampler
     route_prefix: /api/v1/sampler/Qwen/Qwen3.5-4B
-    args:
+    args: &single_gpu_sampler
       model_id: *qwen4b_weights
       node_selector: {twinkle-node: c}
       sampler_type: vllm
+      enable_router_replay: false
       min_replicas: 1
       max_replicas: 1
       target_ongoing_requests: 8
@@ -335,6 +338,37 @@ applications:
         gpu_memory_utilization: 0.70
         enable_lora: true
         max_loras: 2
-        max_lora_rank: 16
+        max_lora_rank: 32
         logprobs_mode: processed_logprobs
         trust_remote_code: false
+
+  # Register the routes at launch. Each vLLM replica takes one card on demand.
+  - name: sample-qwen35-9b
+    import_path: sampler
+    route_prefix: /api/v1/sampler/Qwen/Qwen3.5-9B
+    args: &on_demand_sampler
+      <<: *single_gpu_sampler
+      model_id: *qwen9b_weights
+      min_replicas: 0
+      idle_timeout_s: 900
+
+  - name: sample-gemma4-e2b
+    import_path: sampler
+    route_prefix: /api/v1/sampler/google/gemma-4-E2B-it
+    args:
+      <<: *on_demand_sampler
+      model_id: *gemma4_e2b_weights
+
+  - name: sample-gemma4-e4b
+    import_path: sampler
+    route_prefix: /api/v1/sampler/google/gemma-4-E4B-it
+    args:
+      <<: *on_demand_sampler
+      model_id: *gemma4_e4b_weights
+
+  - name: sample-gemma4-12b
+    import_path: sampler
+    route_prefix: /api/v1/sampler/google/gemma-4-12B-it
+    args:
+      <<: *on_demand_sampler
+      model_id: *gemma4_12b_weights
