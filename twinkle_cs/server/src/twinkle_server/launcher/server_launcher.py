@@ -24,8 +24,20 @@ logger = get_logger()
 
 
 def build_ray_runtime_env() -> dict[str, Any]:
-    """The ``runtime_env`` every Ray worker needs: the setup hook plus propagated
-    env vars; shared by the launcher and callers pre-starting a local Ray head."""
+    """The ``runtime_env`` for the launcher's own ``ray.init`` (the job-level env).
+
+    Installs the worker setup hook at JOB level -- the only level Ray actually honours (a
+    ``worker_process_setup_hook`` inside a per-actor RuntimeEnv is silently never called). The hook
+    itself (:func:`twinkle.utils.loader.run_worker_setup_hook`) is no-op-safe: it resolves targets
+    from ``TWINKLE_WORKER_SETUP_HOOK`` in the worker's env, and the job-level env_vars deliberately
+    do NOT carry that target (see SHARED_WORKER_ENV_KEYS) -- so Serve's infrastructure actors
+    (proxy/controller) run the hook, find no target, and return before importing anything.
+    Application workers get the target through their per-actor env_vars
+    (:meth:`ServerLauncher._deployment_options` -> build_worker_env_vars), which Ray merges into the
+    worker process env -- the observed failure mode when the target rode the job-level env instead
+    was the proxy importing swift -> torch -> vllm (tens of seconds) and blowing its 30s readiness
+    budget: "Proxy actor reported not ready" x3 -> unhealthy -> ActorDiedError -> deploy failed.
+    """
     runtime_env = {'worker_process_setup_hook': WORKER_SETUP_HOOK}
     propagated_env_vars = build_propagated_env_vars()
     if propagated_env_vars:

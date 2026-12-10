@@ -15,9 +15,13 @@ SHARED_WORKER_ENV_KEYS: tuple[str, ...] = (
     'TWINKLE_MODEL_ID_ALIASES',
     'TWINKLE_TRUST_REMOTE_CODE',
     CHECKPOINT_STORAGE_LIMIT_ENV,
-    # Must reach every backend worker (RayRuntime.deployment_options), not just the
-    # deployment replica: run_worker_setup_hook reads it to register startup plugins.
-    'TWINKLE_WORKER_SETUP_HOOK',
+    # ``TWINKLE_WORKER_SETUP_HOOK`` is deliberately NOT here: the job-level env must stay clean of
+    # the hook TARGET. Ray only honours ``worker_process_setup_hook`` at job level, so the no-op-safe
+    # hook runs in EVERY worker including Serve's proxy/controller; those read the target from env,
+    # find nothing, and return before importing anything. Application workers get the target via
+    # ``build_worker_env_vars()`` (per-actor ``runtime_env.env_vars``), which Ray merges into the
+    # worker process env -- putting the target in the job-level env instead made the proxy import the
+    # full framework (swift -> torch -> vllm, tens of seconds) and blow its 30s readiness budget.
     # Must reach both the Serve replica runtime env and the training workers' env:
     # server-side perf instruments and twinkle's timing gate each read it in their own runtime.
     'TWINKLE_PERF',
@@ -68,8 +72,19 @@ def build_propagated_env_vars() -> dict[str, str]:
 
 
 def build_worker_env_vars() -> dict[str, str]:
-    """Policy plus the explicit process settings shared by launcher and resource owners."""
+    """Policy plus the explicit process settings shared by launcher and resource owners.
+
+    Carries the worker setup hook TARGET (``TWINKLE_WORKER_SETUP_HOOK``): these env vars ride each
+    application/training worker's per-actor ``runtime_env.env_vars``, which Ray merges into the
+    worker process env -- so ``run_worker_setup_hook`` (installed job-level, harmless when the
+    target is absent) resolves and runs the real registrations ONLY in these workers. See the
+    ``SHARED_WORKER_ENV_KEYS`` comment for why the target must not ride the job-level env.
+    """
+    from twinkle.utils.loader import WORKER_SETUP_HOOK_ENV
+
     env = build_propagated_env_vars()
+    if WORKER_SETUP_HOOK_ENV in os.environ:
+        env[WORKER_SETUP_HOOK_ENV] = os.environ[WORKER_SETUP_HOOK_ENV]
     for key in EXPLICIT_PROCESS_ENV_KEYS:
         if key in os.environ:
             env.setdefault(key, os.environ[key])
