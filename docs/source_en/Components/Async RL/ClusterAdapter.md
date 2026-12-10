@@ -57,19 +57,22 @@ Current limitation: `adjust` migrations do not weigh their own cost. Retiring a 
 
 ## Resource planning
 
-`estimate_plan(...)` estimates an `RLResourcePlan` from the model config and the prompt lengths before Ray is initialized and writes it back to the config; it returns `None` with `resource_mode='manual'`.
+`RLResourceEstimator` estimates an `RLResourcePlan` from the model architecture, the prompt lengths and the memory budget before Ray is initialized. It takes plain values only and never reads a config object of any upper-layer framework; reading the configuration and writing the plan back are the caller's job.
 
 ```python
-from twinkle_agentic.async_rl import estimate_plan, resource_device_groups
+from twinkle_agentic.async_rl import resource_device_groups
+from twinkle_agentic.async_rl.cluster_adapter import RLResourceEstimator
 
-plan = estimate_plan(
-    model_config=hf_config, distributed_config=dist_config, rollout_config=rollout_config,
-    template=template, prompt_rows=rows, auxiliary_groups=[('reward', 1)],
-    max_completion_length=2048)
+estimator = RLResourceEstimator(gpu_memory_gib=80, utilization=0.9)
+plan = estimator.estimate(
+    hf_config=hf_config, trainer_gpus=4, auxiliary_widths={'reward': 1},
+    sampler_width=1, prompt_lengths=[512, 1024], max_completion_length=2048,
+    trainer_parallel_spec='dp4', resource_total_gpus=8)
 groups = resource_device_groups(plan)     # [('model', [...]), ('sampler', [...]), ('resource_flex', [...])]
 ```
 
-- `RLResourceEstimator.from_rollout_config(rollout_config)` reads `resource_gpu_memory_gib` (an error if unset) and the engine memory fraction; `estimate()` picks the smallest model-parallel width at which the trainer and the sampler each fit, with the sampler replica count defaulting to 1 (when `resource_total_gpus` is set, the remaining GPUs automatically add replicas). `max_num_seqs` is the number of tokens the KV cache can hold divided by the prompt p95 plus `max_completion_length`, then capped by `vllm_max_num_seqs`. `flex_ranks` is fixed to `resource_flex_gpus` GPUs, and in `adaptive` mode it must fit one complete sampler replica. An error is raised when the maximum prompt length plus `max_completion_length` exceeds the engine context.
-- `resource_overrides` can override `trainer_model_parallel_width`, `sampler_model_parallel_width`, `sampler_replicas`, `flex_gpus`, and `max_num_seqs`; the overridden values must still pass the memory check, and an error is raised if they contradict an explicit `parallel_spec`.
-- `apply_plan` writes the plan back to the config: `parallel_spec` (left unchanged when the trainer is specified explicitly), vLLM's `vllm_tensor_parallel_size` / `vllm_data_parallel_size` / `vllm_max_num_seqs`, or SGLang's `sglang_tp_size` / `sglang_dp_size`.
+- The constructor takes the per-card memory `gpu_memory_gib` and the usable fraction `utilization` (the share the sampling engine reserves).
+- `estimate()` picks the smallest model-parallel width at which the trainer and the sampler each fit, with the sampler replica count defaulting to 1 (when `resource_total_gpus` is set, the remaining GPUs automatically add replicas). `max_num_seqs` is the number of tokens the KV cache can hold divided by the prompt p95 plus `max_completion_length`, then capped by `sampler_max_num_seqs`. `flex_ranks` is fixed to `resource_flex_gpus` GPUs, and in `adaptive` mode it must fit one complete sampler replica. An error is raised when the maximum prompt length plus `max_completion_length` exceeds `sampler_context`.
+- `resource_overrides` can override `trainer_model_parallel_width`, `sampler_model_parallel_width`, `sampler_replicas`, `flex_gpus`, and `max_num_seqs`; the overridden values must still pass the memory check, and an error is raised if they contradict an explicit `trainer_parallel_spec`.
+- The caller writes the plan back into its own configuration (the trainer's parallel layout, and the vLLM or SGLang parallel sizes).
 - The per-role `ranks` of an `RLResourcePlan` must not overlap, and together with `flex_ranks` they must form a contiguous range starting from 0; `describe()` returns a readable description of the plan.

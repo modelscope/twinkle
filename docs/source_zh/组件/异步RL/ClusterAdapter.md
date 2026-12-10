@@ -57,19 +57,22 @@ ms-swift 的对应关系：`resource_flex_gpus` → `spare_ranks`，`resource_wi
 
 ## 资源规划
 
-`estimate_plan(...)` 在 Ray 初始化前根据模型配置与 prompt 长度估算一份 `RLResourcePlan` 并写回配置，`resource_mode='manual'` 时返回 `None`。
+`RLResourceEstimator` 在 Ray 初始化前根据模型结构、prompt 长度与显存预算估算一份 `RLResourcePlan`。估算器只接收普通数值，不读取任何上层框架的配置对象；读取配置与把规划写回配置由调用方完成。
 
 ```python
-from twinkle_agentic.async_rl import estimate_plan, resource_device_groups
+from twinkle_agentic.async_rl import resource_device_groups
+from twinkle_agentic.async_rl.cluster_adapter import RLResourceEstimator
 
-plan = estimate_plan(
-    model_config=hf_config, distributed_config=dist_config, rollout_config=rollout_config,
-    template=template, prompt_rows=rows, auxiliary_groups=[('reward', 1)],
-    max_completion_length=2048)
+estimator = RLResourceEstimator(gpu_memory_gib=80, utilization=0.9)
+plan = estimator.estimate(
+    hf_config=hf_config, trainer_gpus=4, auxiliary_widths={'reward': 1},
+    sampler_width=1, prompt_lengths=[512, 1024], max_completion_length=2048,
+    trainer_parallel_spec='dp4', resource_total_gpus=8)
 groups = resource_device_groups(plan)     # [('model', [...]), ('sampler', [...]), ('resource_flex', [...])]
 ```
 
-- `RLResourceEstimator.from_rollout_config(rollout_config)` 读 `resource_gpu_memory_gib`（未设时报错）与引擎显存比例；`estimate()` 选训练器与采样器各自能放下的最小模型并行宽度，采样器副本数默认 1（设了 `resource_total_gpus` 时用剩余卡自动补副本），`max_num_seqs` 为 KV 缓存可容纳的 token 数除以 prompt p95 加 `max_completion_length`，再与 `vllm_max_num_seqs` 取小。`flex_ranks` 固定为 `resource_flex_gpus` 张卡，`adaptive` 模式下须能放下一个完整的采样器副本。prompt 最大长度加 `max_completion_length` 超过引擎上下文时报错。
-- `resource_overrides` 可覆盖 `trainer_model_parallel_width`、`sampler_model_parallel_width`、`sampler_replicas`、`flex_gpus`、`max_num_seqs`；覆盖后的值仍要满足显存检查，与显式 `parallel_spec` 矛盾时报错。
-- `apply_plan` 把规划写回配置：`parallel_spec`（训练器已显式指定时不改）、vLLM 的 `vllm_tensor_parallel_size` / `vllm_data_parallel_size` / `vllm_max_num_seqs` 或 SGLang 的 `sglang_tp_size` / `sglang_dp_size`。
+- 构造参数是单卡显存 `gpu_memory_gib` 与可用比例 `utilization`（采样引擎占用的显存比例）。
+- `estimate()` 选训练器与采样器各自能放下的最小模型并行宽度，采样器副本数默认 1（设了 `resource_total_gpus` 时用剩余卡自动补副本）。`max_num_seqs` 为 KV 缓存可容纳的 token 数除以 prompt p95 加 `max_completion_length`，再与 `sampler_max_num_seqs` 取小。`flex_ranks` 固定为 `resource_flex_gpus` 张卡，`adaptive` 模式下须能放下一个完整的采样器副本。prompt 最大长度加 `max_completion_length` 超过 `sampler_context` 时报错。
+- `resource_overrides` 可覆盖 `trainer_model_parallel_width`、`sampler_model_parallel_width`、`sampler_replicas`、`flex_gpus`、`max_num_seqs`；覆盖后的值仍要满足显存检查，与显式 `trainer_parallel_spec` 矛盾时报错。
+- 调用方负责把规划写回自己的配置（训练器的并行布局、vLLM 或 SGLang 的并行参数）。
 - `RLResourcePlan` 的各角色 `ranks` 不能重叠，与 `flex_ranks` 合起来须是从 0 开始的连续区间；`describe()` 返回可读的规划说明。
