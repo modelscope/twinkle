@@ -998,8 +998,8 @@ class BNPOLoss(GRPOLoss):
 
     def __init__(self, *args, token_mean_scope: str = 'micro', **kwargs):
         super().__init__(*args, **kwargs)
-        assert token_mean_scope in ('global', 'micro'), \
-            f'token_mean_scope must be global|micro, got {token_mean_scope!r}'
+        if token_mean_scope not in ('global', 'micro'):
+            raise ValueError(f'token_mean_scope must be global|micro, got {token_mean_scope!r}')
         self.token_mean_scope = token_mean_scope
         # 'global' returns a token sum (downstream divides by num_tokens=Σmask). Mark it sum-reduction,
         # else LossMetric averages the sums as means and shows a token-count-inflated loss (display only).
@@ -1107,9 +1107,9 @@ class REALLoss(GRPOLoss):
     ) -> LossOutput:
         import torch
         batch_size = loss_mask.shape[0]
-        assert self.num_generations > 0 and batch_size % self.num_generations == 0, (
-            f'REAL needs num_generations ({self.num_generations}) to divide the batch ({batch_size}) '
-            'into whole groups.')
+        if self.num_generations <= 0 or batch_size % self.num_generations != 0:
+            raise ValueError(f'REAL needs num_generations ({self.num_generations}) to divide the batch '
+                             f'({batch_size}) into whole groups.')
         mask_sum = loss_mask.sum(-1).clamp(min=1.0)
 
         # Per-sequence score = mean token log importance ratio, recomputed UNCLAMPED from
