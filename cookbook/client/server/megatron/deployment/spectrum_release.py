@@ -281,8 +281,8 @@ def main():
         activate_cmd.add_argument('--timeout', type=int, default=1800, help='Seconds per phase')
     commands.add_parser('status', help='Show desired release and each rank’s last report')
     run = commands.add_parser('run', help='Run the stable Runtime supervisor on this rank')
-    run.add_argument('--launcher', type=Path, default=Path(__file__).resolve().parents[2] / 'twinkle-runtime.sh',
-                     help='Path to the stable twinkle-runtime.sh shipped with this supervisor')
+    run.add_argument('--launcher', type=Path, default=Path('/usr/local/bin/twinkle-runtime'),
+                     help='Path to the H20 launcher installed by the GPU image')
     args = cli.parse_args()
     root = args.root.resolve()
     try:

@@ -25,4 +25,6 @@ python3 "$release_cli" --root "$RELEASE_ROOT" status
 
 For a dependency update, drain work and stop the active release with `stop --drained`. Verify all ranks stopped, update the original GPU deployment to the new Runtime, read back its mount and image, and activate the staged ID with `switch "$release_id" --drained`. For a source-only update, use the same Runtime and issue the switch after drainage. Use a reviewed platform rollout strategy when the pool has room for only one group.
 
+The GPU Runtime starts `spectrum_release.py --root "$RELEASE_ROOT" run --launcher /usr/local/bin/twinkle-runtime`. The GPU image installs the launcher with support for `spectrum-group` at this path.
+
 If the GPU Head IP changes, reload the upstream in the active CPU Gateway container and verify that its Nginx master, EAS service and credentials remain in place. Verify the GPU release and business endpoints before running one-step Swift training, Qwen4 GRPO and native Twinkle sampling through the intended Gateway.
