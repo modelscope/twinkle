@@ -21,7 +21,7 @@ if TYPE_CHECKING:
     from .kl import KLEstimator
     from .loader import Plugin, construct_class, load_module
     from .logger import get_logger
-    from .network import find_free_port, find_node_ip, is_valid_ipv6_address
+    from .network import bind_listening_socket, find_free_port, find_node_ip, is_valid_ipv6_address
     from .parallel import processing_lock
     from .platforms import (GPU, NPU, XPU, Metax, Platform, ensure_hccl_socket_env, ensure_npu_backend,
                             is_metax_available)
@@ -43,7 +43,7 @@ else:
         'kl': ['KLEstimator'],
         'loader': ['Plugin', 'construct_class', 'load_module'],
         'logger': ['get_logger'],
-        'network': ['find_free_port', 'find_node_ip', 'is_valid_ipv6_address'],
+        'network': ['bind_listening_socket', 'find_free_port', 'find_node_ip', 'is_valid_ipv6_address'],
         'parallel': ['processing_lock'],
         'platforms': [
             'GPU', 'is_metax_available', 'Metax', 'NPU', 'Platform', 'ensure_hccl_socket_env', 'ensure_npu_backend',

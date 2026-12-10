@@ -51,7 +51,7 @@ class HCCLCommunicator(Communicator):
 
     backend_name = 'hccl'
     #: ``socket_env``: HCCL socket env every rank of this group must share (see module docstring).
-    supported_options = frozenset({'socket_env'})
+    supported_options = frozenset({'socket_env', 'listen_socket'})
 
     def __init__(self, rank: int, world_size: int, device: torch.device | str, store: dist.Store,
                  pg: dist.ProcessGroup) -> None:
@@ -71,7 +71,8 @@ class HCCLCommunicator(Communicator):
                 device: torch.device,
                 *,
                 timeout: timedelta,
-                socket_env: dict[str, str] | None = None) -> HCCLCommunicator:
+                socket_env: dict[str, str] | None = None,
+                listen_socket=None) -> HCCLCommunicator:
         if device.type != 'npu':
             raise ValueError(f'hccl communicator needs an npu device, got {device}')
         try:
@@ -85,6 +86,10 @@ class HCCLCommunicator(Communicator):
 
         from twinkle.utils.platforms import hccl_socket_env_scope
 
+        # The master may already hold the listening socket (see bind_listening_socket): taking its
+        # descriptor here removes the window between picking a port and binding it, in which a
+        # third process could claim the port.
+        listen_fd = listen_socket.detach() if (rank == 0 and listen_socket is not None) else None
         store = dist.TCPStore(
             host_name=rendezvous.host,
             port=rendezvous.port,
@@ -92,6 +97,7 @@ class HCCLCommunicator(Communicator):
             is_master=rank == 0,
             timeout=timeout,
             wait_for_workers=True,
+            master_listen_fd=listen_fd,
         )
         options = ProcessGroupHCCL.Options()
         options._timeout = timeout

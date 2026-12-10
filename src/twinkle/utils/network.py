@@ -65,3 +65,33 @@ def find_free_port(address: str = '', start_port: Optional[int] = None, retry: i
             except OSError:
                 pass
     raise RuntimeError(f'No free port found in [{start_port}, {start_port + retry})')
+
+
+def bind_listening_socket(address: str = '', backlog: int = 128) -> tuple[socket.socket, int]:
+    """Create, bind and listen a TCP socket; return it together with its port.
+
+    ``find_free_port`` closes the probe socket before returning, so another process can claim the
+    port between the probe and the caller's bind. Keeping the socket bound removes that window:
+    hand the descriptor to the component that ends up listening (``TCPStore`` takes it through
+    ``master_listen_fd``) and nothing else can bind the port in between.
+
+    Args:
+        address: Interface to bind, '' for every interface.
+        backlog: ``listen()`` backlog for the returned socket.
+
+    Returns:
+        The bound listening socket and the port the OS assigned to it.
+    """
+    family = socket.AF_INET6 if address and is_valid_ipv6_address(address) else socket.AF_INET
+    sock = socket.socket(family, socket.SOCK_STREAM)
+    try:
+        if os.name != 'nt':
+            # Matches the probe: rebinding a port left in TIME_WAIT is allowed, a second live
+            # listener on it is not (that is what keeps the reservation exclusive).
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind((address, 0))
+        sock.listen(backlog)
+    except BaseException:
+        sock.close()
+        raise
+    return sock, sock.getsockname()[1]
