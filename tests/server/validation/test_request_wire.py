@@ -245,3 +245,29 @@ def test_missing_training_handle_is_rejected_before_handler(client):
     assert response.status_code == 422
     assert any(detail['field'] == 'training_id' for detail in response.json()['details'])
     assert 'reached_handler' not in response.json()
+
+
+def test_swift_training_template_spec_uses_server_model_source(monkeypatch):
+    import json
+    import sys
+    from types import SimpleNamespace
+
+    from twinkle_server.exceptions import RequestRejectedError
+    from twinkle_server.model.twinkle_handlers import _bind_swift_template_spec
+
+    model_id = 'Qwen/Qwen4-35B-A3B'
+    snapshot = f'/models/{model_id}'
+    monkeypatch.setenv('TWINKLE_MODEL_ID_ALIASES', json.dumps({model_id: snapshot}))
+    monkeypatch.setitem(sys.modules, 'swift.dev.model.loader.base',
+                        SimpleNamespace(match_model_type=lambda name: 'qwen4_moe' if name == model_id else None))
+    owner = SimpleNamespace(base_model=snapshot, _telemetry_base_model=model_id, _startup_template=None)
+    monkeypatch.setenv('TWINKLE_TRUST_REMOTE_CODE', '0')
+    spec = {'model': {'model_id_or_dir': model_id, 'trust_remote_code': True, 'revision': 'other'},
+            'model_info': {'model_type': 'other'}, 'template_type': 'qwen4_moe'}
+
+    scoped = _bind_swift_template_spec(owner, {'template_spec': spec})['template_spec']
+    assert scoped['model'] == {'model_id_or_dir': snapshot, 'trust_remote_code': False}
+    assert scoped['model_info']['model_type'] == 'qwen4_moe'
+    with pytest.raises(RequestRejectedError, match='deployed model'):
+        different_model = {**spec, 'model': {'model_id_or_dir': 'another-model'}}
+        _bind_swift_template_spec(owner, {'template_spec': different_model}, processor=True)

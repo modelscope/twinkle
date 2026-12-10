@@ -440,8 +440,7 @@ class ServerLauncher:
             if app.name not in self._existing_applications:
                 self._owned_applications.add(app.name)
             serve.run(
-                build_sampler_router(
-                    self.ray_namespace, pool_id, options, model_id=base_model, api_key=app.args.api_key),
+                build_sampler_router(self.ray_namespace, pool_id, options, model_id=base_model, args=app.args),
                 name=app.name,
                 route_prefix=app.route_prefix,
             )

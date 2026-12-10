@@ -216,7 +216,7 @@ def test_sampler_warmups_are_submitted_together_before_routes_are_published(monk
     launcher._deploy_samplers(samplers)
 
     assert [app.args.api_key for app in samplers] == ['gateway-key', 'sampler-key']
-    assert [call.kwargs['api_key'] for call in router.call_args_list] == ['gateway-key', 'sampler-key']
+    assert [call.kwargs['args'].api_key for call in router.call_args_list] == ['gateway-key', 'sampler-key']
     assert [call.kwargs['name'] for call in run.call_args_list] == ['sample-a', 'sample-b']
 
 

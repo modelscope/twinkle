@@ -3,6 +3,7 @@
 deployment name; assert external behaviour only, without a live Ray Serve cluster."""
 from __future__ import annotations
 
+import inspect
 import json
 import pytest
 from fastapi import FastAPI
@@ -67,7 +68,8 @@ def _capture_builder(monkeypatch, build_callable, *args, **kwargs) -> _CaptureRe
                 def options(self, **_opts):
                     return self
 
-                def bind(self, *_a, **_k):
+                def bind(self, *args, **kwargs):
+                    inspect.signature(cls).bind(*args, **kwargs)
                     return self
 
             return _Bound()
@@ -136,6 +138,7 @@ def test_sampler_builder_characterization(monkeypatch) -> None:
         device_mesh={},
         deploy_options={},
         sampler_type='mock',
+        enable_router_replay=True,
     )
     assert res.deployment_name == 'SamplerManagement'
     assert _route_set(res.app) == _baseline_route_set('sampler')
