@@ -18,6 +18,8 @@ class TrainingHarness:
     _forward_backward_micro_batches = TransformersModel._forward_backward_micro_batches
     _build_micro_batch_plan = TransformersModel._build_micro_batch_plan
     _global_loss_normalizer = TransformersModel._global_loss_normalizer
+    _global_streaming_units = TransformersModel._global_streaming_units
+    _scale_pending_gradients = TransformersModel._scale_pending_gradients
     # ``_rollout_features`` is a ``staticmethod`` on ``TrainableModel``; re-wrap it or a bare
     # assignment binds ``self`` into the ``inputs`` parameter.
     _rollout_features = staticmethod(TransformersModel._rollout_features)
@@ -45,6 +47,7 @@ class TrainingHarness:
         self.strategy = SimpleNamespace(owns_update_step=lambda: False)
         self.calculate_loss = MethodType(TransformersModel.calculate_loss.__wrapped__, self)
         self.backward = MethodType(TransformersModel.backward.__wrapped__, self)
+        self.cancel_streaming_update = MethodType(TransformersModel.cancel_streaming_update.__wrapped__, self)
 
     def _get_default_group(self):
         return 'default'
@@ -125,6 +128,80 @@ def test_global_bnpo_normalizer_counts_only_completion_tokens():
     inputs = [{'labels': [-100, 1, 2, 3], 'completion_mask': [0, 1, 0, 1]}]
     assert BNPOLoss(token_mean_scope='global').batch_normalizer(inputs) == 2
     assert BNPOLoss(token_mean_scope='micro').batch_normalizer(inputs) is None
+
+
+def test_streaming_normalizer_exposes_the_objective_denominator():
+    rows = data()[:4]
+    assert GRPOLoss().streaming_normalizer(rows) == (4.0, 4.0, 'mean')
+    expected_tokens = float(sum(len(row['labels']) for row in rows))
+    assert CISPOLoss().streaming_normalizer(rows) == (expected_tokens, expected_tokens, 'mean')
+    assert BNPOLoss(token_mean_scope='global').streaming_normalizer(rows) == (
+        expected_tokens,
+        1.0,
+        'sum',
+    )
+
+
+@pytest.mark.parametrize('loss_factory', [GRPOLoss, CISPOLoss])
+@pytest.mark.parametrize('micro_batch_size', [None, 2])
+def test_external_streaming_chunks_match_whole_batch_gradient(loss_factory, micro_batch_size, monkeypatch):
+    from twinkle import Platform
+    monkeypatch.setattr(Platform, 'get_local_device', lambda: torch.device('cpu'))
+    rows = data()[:6]
+    kwargs = {
+        'advantages': [1., -.5, .7, -1.2, .4, -.3],
+        'old_logps': [[0.] * len(row['labels']) for row in rows],
+    }
+    baseline, streaming = TrainingHarness(loss_factory()), TrainingHarness(loss_factory())
+
+    baseline_output = baseline.run(rows, **kwargs)
+    micro = {} if micro_batch_size is None else {'micro_batch_size': micro_batch_size}
+    streaming.run(
+        rows[:2],
+        streaming=True,
+        finalize_gradients=False,
+        **micro,
+        **{key: value[:2] for key, value in kwargs.items()},
+    )
+    streaming.run(
+        rows[2:5],
+        streaming=True,
+        finalize_gradients=False,
+        **micro,
+        **{key: value[2:5] for key, value in kwargs.items()},
+    )
+    streaming.run(
+        rows[5:],
+        streaming=True,
+        finalize_gradients=True,
+        **micro,
+        **{key: value[5:] for key, value in kwargs.items()},
+    )
+
+    assert streaming.optimizer_group['default'].cur_step == 1
+    assert float(streaming.optimizer_group['default'].train_status.outputs['loss']) == pytest.approx(
+        float(baseline_output['loss']))
+    torch.testing.assert_close(streaming.weight.grad, baseline.weight.grad)
+
+
+def test_cancel_streaming_update_discards_partial_gradients(monkeypatch):
+    from twinkle import Platform
+    monkeypatch.setattr(Platform, 'get_local_device', lambda: torch.device('cpu'))
+    rows = data()[:2]
+    model = TrainingHarness(GRPOLoss())
+    model.run(
+        rows,
+        streaming=True,
+        finalize_gradients=False,
+        advantages=[1., -1.],
+        old_logps=[[0.] * len(row['labels']) for row in rows],
+    )
+    assert model.weight.grad is not None
+    assert model.optimizer_group['default'].pending_backward is True
+    model.cancel_streaming_update()
+    assert model.weight.grad is None
+    assert model.optimizer_group['default'].pending_backward is False
+    assert model.optimizer_group['default'].pending_units == 0.0
 
 
 @pytest.mark.parametrize('algorithm', ['ffd', 'kk'])

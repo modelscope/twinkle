@@ -47,7 +47,7 @@ from twinkle.reward import GSM8KAccuracyReward, GSM8KBrevityReward
 from twinkle.reward.base import Reward
 from twinkle.reward.worker import FunctionWorker
 from twinkle.sampler import vLLMSampler
-from twinkle.template import Qwen3_5Template
+from twinkle.template import Qwen3_5Template, Template
 from twinkle.utils import Platform
 from twinkle_agentic.async_rl import StreamingDriver
 from twinkle_agentic.rollout.multi_turn import MultiTurnRollout
@@ -76,6 +76,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--lora-r', type=int, default=8)
     parser.add_argument('--adapter-name', default='durable-grpo')
     parser.add_argument('--resume-checkpoint', default='')
+    parser.add_argument(
+        '--streaming',
+        action='store_true',
+        help='Train completed groups while the rest of the target batch is still rolling out.',
+    )
     return parser.parse_args()
 
 
@@ -131,6 +136,8 @@ def main() -> None:
     sampler_gpus = args.sampler_gpus
     total_gpus = model_gpus + sampler_gpus
     global_batch_size = args.batch_size * args.num_generations
+    template_cls = Qwen3_5Template if 'qwen3.5' in args.model_id.lower() else Template
+    template_cls_name = template_cls.__name__
     output_root = Path(os.environ.get('TWINKLE_DURABLE_OUTPUT', 'output/durable-gsm8k'))
     checkpoint_root = output_root / 'model-checkpoints'
     history_path = output_root / 'training-metrics.jsonl'
@@ -151,6 +158,7 @@ def main() -> None:
         device_mesh=model_mesh,
         remote_group='model',
         mixed_precision='bf16',
+        attn_implementation=os.environ.get('TWINKLE_ATTN_IMPLEMENTATION', 'flash_attention_2'),
     )
     model.add_adapter_to_model(
         args.adapter_name,
@@ -161,7 +169,7 @@ def main() -> None:
     model.set_lr_scheduler('CosineAnnealingLR', T_max=args.max_steps, eta_min=0)
     model.set_loss('GRPOLoss', epsilon=0.2)
     model.set_processor(InputProcessor, padding_free=True)
-    model.set_template('Qwen3_5Template', model_id=args.model_id, enable_thinking=False)
+    model.set_template(template_cls_name, model_id=args.model_id, enable_thinking=False)
 
     sampler = vLLMSampler(
         model_id=args.model_id,
@@ -171,11 +179,12 @@ def main() -> None:
             'max_lora_rank': max(32, args.lora_r),
             'enable_lora': True,
             'enable_tower_connector_lora': True,
+            'enforce_eager': os.environ.get('TWINKLE_VLLM_ENFORCE_EAGER', '0') == '1',
         },
         device_mesh=sampler_mesh,
         remote_group='sampler',
     )
-    sampler.set_template('Qwen3_5Template', model_id=args.model_id, enable_thinking=False)
+    sampler.set_template(template_cls_name, model_id=args.model_id, enable_thinking=False)
     checkpoint_manager = CheckpointEngineManager(model=model, sampler=sampler)
 
     checkpoint = args.resume_checkpoint or _latest_checkpoint(checkpoint_root)
@@ -201,7 +210,7 @@ def main() -> None:
     dataset = Dataset()
     dataset.add_dataset(DatasetMeta('ms://modelscope/gsm8k', subset_name='main', split='train'))
     dataset.set_template(
-        'Qwen3_5Template',
+        template_cls_name,
         model_id=args.model_id,
         max_length=4096,
         truncation_strategy='delete',
@@ -217,7 +226,7 @@ def main() -> None:
         remote_group='model',
     )
 
-    template = Qwen3_5Template(args.model_id, max_length=4096, enable_thinking=False)
+    template = template_cls(args.model_id, max_length=4096, enable_thinking=False)
     template.truncation_strategy = 'delete'
     rollout = MultiTurnRollout(
         sampler=sampler,
@@ -244,6 +253,7 @@ def main() -> None:
         checkpoint_manager=checkpoint_manager,
         orms=[_reward_future(GSM8KAccuracyReward()), _reward_future(GSM8KBrevityReward())],
         orm_names=['accuracy', 'brevity'],
+        streaming=args.streaming,
     )
     driver.load_state_dict(driver_state)
 
@@ -265,12 +275,21 @@ def main() -> None:
             rewards = _score_vector(facts)
             rows, _ = advantage_fn(rows, scores=facts['scores'], global_step=optim_step)
             metrics.accumulate(completion_lengths=facts['response_lengths'], rewards={'total': rewards})
-            model.forward_backward(inputs=rows, micro_batch_size=args.micro_batch_size)
+            finalize = not args.streaming or facts['streaming_final']
+            model.forward_backward(
+                inputs=rows,
+                micro_batch_size=args.micro_batch_size,
+                streaming=args.streaming,
+                finalize_gradients=finalize,
+            )
+            if not finalize:
+                continue
             model.clip_grad_and_step()
             optim_step += 1
 
             component_states = {
-                'streaming_driver': driver.state_dict(trained_rows=facts['num_rows']),
+                'streaming_driver': driver.state_dict(
+                    trained_rows=facts.get('streaming_step_rows', facts['num_rows'])),
                 'checkpoint_manager': checkpoint_manager.state_dict(),
             }
             checkpoint = model.save(
@@ -297,6 +316,13 @@ def main() -> None:
             _write_history(history_path, history)
             logger.info('durable step %s/%s: %s', optim_step, args.max_steps, log_dict)
             metrics.reset()
+    except BaseException:
+        if args.streaming:
+            try:
+                model.cancel_streaming_update()
+            except Exception as cleanup_error:
+                logger.warning('failed to discard incomplete streaming gradients: %s', cleanup_error)
+        raise
     finally:
         driver.close()
 

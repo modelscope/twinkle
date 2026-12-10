@@ -57,6 +57,9 @@ class BaseOptimizerGroup:
     pending_backward: bool = False
     pending_failed: bool = False
     pending_loss: float = 0.0
+    #: Additive units and raw objective accumulated across a streaming optimizer update.
+    pending_units: float = 0.0
+    pending_raw_loss: float = 0.0
 
     def set_loss(self, loss: Loss, loss_key: Optional[str] = None) -> None:
         if loss_key is None:
@@ -84,10 +87,16 @@ class BaseOptimizerGroup:
             raise ValueError(f'loss_key is required when multiple losses are registered: {list(self.loss_registry)}')
         return self.loss_instance
 
-    def prepare_backward_transaction(self, finalize_gradients: bool, loss_weight: float) -> bool:
-        """Validate and open/complete a two-RPC backward transaction.
+    def prepare_backward_transaction(self,
+                                     finalize_gradients: bool,
+                                     loss_weight: float,
+                                     *,
+                                     streaming: bool = False) -> bool:
+        """Validate and open/complete a backward transaction.
 
-        Returns whether this call completes an already pending backward.
+        The legacy CHORD path permits one deferred and one final RPC. Streaming mode
+        permits any number of deferred RPCs before the final RPC while preserving the
+        same interruption fencing.
         """
         if not math.isfinite(loss_weight) or loss_weight < 0:
             raise ValueError(f'loss_weight must be finite and non-negative, got {loss_weight}')
@@ -96,7 +105,7 @@ class BaseOptimizerGroup:
                                'Reinitialize the model/optimizer state before continuing.')
         completing_pending = self.pending_backward
         if not finalize_gradients:
-            if completing_pending:
+            if completing_pending and not streaming:
                 raise RuntimeError('A deferred backward is already pending; finalize it before starting another one.')
             self.pending_backward = True
             self.pending_failed = True
@@ -113,10 +122,32 @@ class BaseOptimizerGroup:
         self.reset_backward_transaction()
         return total_loss
 
+    def streaming_total_units(self, local_units: float) -> float:
+        if not math.isfinite(local_units) or local_units <= 0:
+            raise ValueError(f'streaming units must be finite and positive, got {local_units}')
+        return self.pending_units + float(local_units)
+
+    def record_streaming_transaction(self, raw_loss: float, units: float, finalize_gradients: bool) -> float:
+        """Accumulate one chunk's additive objective and optionally close the update."""
+        if not math.isfinite(raw_loss):
+            raise ValueError(f'streaming loss must be finite, got {raw_loss}')
+        if not math.isfinite(units) or units <= 0:
+            raise ValueError(f'streaming units must be finite and positive, got {units}')
+        self.pending_units += float(units)
+        self.pending_raw_loss += float(raw_loss)
+        self.pending_failed = False
+        if not finalize_gradients:
+            return self.pending_raw_loss / self.pending_units
+        total = self.pending_raw_loss / self.pending_units
+        self.reset_backward_transaction()
+        return total
+
     def reset_backward_transaction(self) -> None:
         self.pending_backward = False
         self.pending_failed = False
         self.pending_loss = 0.0
+        self.pending_units = 0.0
+        self.pending_raw_loss = 0.0
 
     def require_finalized(self, operation: str) -> None:
         if self.pending_failed:
