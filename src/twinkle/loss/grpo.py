@@ -117,6 +117,11 @@ class GRPOLoss(Loss):
     def micro_batch_scale(self, inputs, indices):
         return len(indices) / len(inputs)
 
+    def streaming_normalizer(self, inputs):
+        """GRPO's base reduction is the mean over complete sequences."""
+        units = float(len(inputs))
+        return units, units, 'mean'
+
     def _compute_log_importance_weights(
         self,
         per_token_logps: 'torch.Tensor',
@@ -824,6 +829,14 @@ class PPOLoss(GRPOLoss):
         total_tokens = sum(token_counts)
         return sum(token_counts[index] for index in indices) / total_tokens if total_tokens else 0.0
 
+    def streaming_normalizer(self, inputs):
+        if self.loss_agg_mode == 'seq-mean-token-mean':
+            return super().streaming_normalizer(inputs)
+        loss_mask_fn = None if self._advanced else self._resolve_loss_mask
+        units = float(
+            sum(count_loss_tokens(row, self.ignore_index, loss_mask_fn=loss_mask_fn) for row in inputs))
+        return units, units, 'mean'
+
     def _aggregate_loss(
         self,
         per_token_loss: 'torch.Tensor',
@@ -901,6 +914,14 @@ class CISPOLoss(GRPOLoss):
         if total_tokens == 0:
             return 0.0
         return sum(token_counts[index] for index in indices) / total_tokens
+
+    def streaming_normalizer(self, inputs):
+        units = float(
+            sum(
+                int(model_input['labels'].ne(self.ignore_index).sum().item())
+                if hasattr(model_input['labels'], 'ne') else
+                sum(int(token != self.ignore_index) for token in model_input['labels']) for model_input in inputs))
+        return units, units, 'mean'
 
     def _compute_per_token_loss(
         self,
@@ -1016,6 +1037,13 @@ class BNPOLoss(GRPOLoss):
             total += int(self._resolve_loss_mask(model_input, labels).sum().item())
         return total
 
+    def streaming_normalizer(self, inputs):
+        if self.token_mean_scope != 'global':
+            return super().streaming_normalizer(inputs)
+        units = float(self.batch_normalizer(inputs))
+        # The global BNPO objective already returns a token sum.
+        return units, 1.0, 'sum'
+
     def micro_batch_scale(self, inputs, indices):
         """The weight one micro-batch carries, which has to follow ``token_mean_scope``.
 
@@ -1093,6 +1121,9 @@ class REALLoss(GRPOLoss):
         super().__init__(**kwargs)
         self.real_tau = real_tau
         self.num_generations = num_generations
+
+    def streaming_normalizer(self, inputs):
+        raise NotImplementedError('REALLoss currently requires its complete group-level batch')
 
     def _reduce_loss(
         self,
