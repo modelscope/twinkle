@@ -404,7 +404,10 @@ class ServerLauncher:
         }
         models = self.config.training_config.models
         if models:
-            args['training_models'] = [model.name for model in models]
+            args['training_models'] = [{
+                'model_name': model.name,
+                'training_backend': model.backend,
+            } for model in models]
         return args
 
     def _deploy_samplers(self, applications: list[ApplicationSpec]) -> None:
