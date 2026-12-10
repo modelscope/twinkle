@@ -1237,6 +1237,7 @@ class Template:
                     'position_ids',
                     'output_hidden_states',
                     'logits_to_keep',
+                    'twinkle_shared_prefix_layout',
                     'max_length_q',
                     'max_length_k',
                     'cu_seq_lens_q',
@@ -1248,6 +1249,8 @@ class Template:
                 kwargs[k] = v
         if 'inputs_embeds' in kwargs:
             kwargs.pop('input_ids', None)
+        if 'twinkle_shared_prefix_layout' in kwargs:
+            kwargs['use_cache'] = False
 
         from peft import PeftModel
 

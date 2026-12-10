@@ -57,6 +57,27 @@ Explicit guards in the code:
 - GatedDeltaNet models (sequence parallel not enabled): non-FA backends raise `RuntimeError` directly
 - Sequence parallel + packed input: FA2/3 is required, otherwise `NotImplementedError`; the SDPA backend raises `RuntimeError` directly when it sees `padding_free`
 
+## Training With a Shared Prefix
+
+With the Transformers backend and a compatible SDPA decoder, pass `share_prefix=True` to reuse a common prefix within each rank's micro-batch.
+
+```python
+model.forward_backward(inputs=batch, micro_batch_size=2, share_prefix=True)
+model.clip_grad_and_step()
+```
+
+The prefix is evaluated once. A causal mask lets each suffix attend to the prefix and to its own earlier tokens. For losses that only need token log probabilities, Twinkle normalizes each packed vocabulary row once and gathers each branch's labels from it. The resulting token scores keep their original batch layout, and the backward pass adds the contributions of all branches at the shared position. Modes that need full logits or specialized scoring still use the original batch layout for logits.
+
+The full-attention implementation covers Llama, Qwen2 and Qwen3 text decoders and can preserve Qwen2.5-VL media inputs when the common prefix consists of text before the media. Each rank uses its local inputs in data-parallel training. Dense Qwen3.5 text inputs have a separate GatedDeltaNet execution path for single-device FP32 with the Torch GDN implementation. It aligns the prefix to a recurrence chunk and gives each branch the same differentiable convolution history and recurrent state. Eligible tokens must have identical IDs and position encodings. Twinkle uses the ordinary forward for incompatible inputs, models or kernels, and when the dense attention mask exceeds its size or attention-work limits.
+
+For a benchmark, keep sample order, micro-batch sizes, optimizer settings and weights fixed. Report end-to-end step time and peak allocated memory from both paths. Savings in processed tokens and wall-clock speedup are separate measurements because both paths may use different SDPA kernels.
+
+When the single-device Qwen3.5 GDN path shares a prefix with cross-entropy or log-probability-only GRPO, the LM head projects only unique packed positions used by the loss. The projection optimization is inactive when sharing is disabled or the micro-batch falls back.
+
+Losses that use the fused LM head keep their existing execution path.
+
+From the Twinkle repository root, run `bash cookbook/transformers/shared_prefix.sh` to compare the two modes on synthetic inputs with a public model. To exercise the GDN path on an Ascend host, pass `--device npu --model-id /path/to/Qwen3.5-4B`. The example checks the actual packed input shape before the optimizer step.
+
 ## GatedDeltaNet patch (Qwen3.5 / Qwen4Exp)
 
 Qwen3.5 is a hybrid architecture of standard attention and GatedDeltaNet linear attention. The native torch GatedDeltaNet does not reset the linear-attention state at packing boundaries, so the state of the previous sequence leaks into the next one.
