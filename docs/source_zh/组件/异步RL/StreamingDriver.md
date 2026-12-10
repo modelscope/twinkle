@@ -86,3 +86,69 @@ driver 负责准入、版本记账和已完成记录的交接；optimizer batch 
 ## checkpoint
 
 `state_dict(trained_rows)` / `load_state_dict(state)` 保存并恢复原始 query、dataloader 游标与已交付未确认的批次，见 [Agentic RL 训练恢复](DurableRolloutResume.md)。
+
+## 多分块流式 GRPO
+
+Agentic rollout 的长度和完成时间通常有长尾。默认模式必须等完整
+`batch_size` 行到达后才开始训练，因此剩余组尚未生成时 trainer 会空转。
+`streaming=True` 把同一个目标 optimizer step 拆成多个完整组 chunk：
+
+- 每到达一个完整组，就立即做 forward/backward，不等待其他尚未完成的组；
+- 目标组数较大时，至少等到约四分之一目标组就绪，避免 `1 + 剩余全部` 的
+  极不对称 chunk；
+- gradient 跨任意多个 chunk 累积；
+- 完整目标 batch 齐备后，使用完整 step 的 valid-token 或 sequence 数统一归一化；
+- 只执行一次 `clip_grad_and_step()`、权重发布和 checkpoint；
+- 默认关闭，旧路径行为不变。
+
+示例：
+
+```python
+driver = StreamingDriver(
+    dataloader,
+    rollout,
+    batch_size=64,
+    num_generations=8,
+    streaming=True,
+)
+
+for rows, facts in driver:
+    rows, _ = advantage_fn(rows, scores=facts['scores'])
+    finalize = facts['streaming_final']
+    model.forward_backward(
+        inputs=rows,
+        micro_batch_size=2,
+        streaming=True,
+        finalize_gradients=finalize,
+    )
+    if finalize:
+        model.clip_grad_and_step()
+        checkpoint_manager.sync_weights()
+```
+
+每个 chunk 的 `facts` 还包含：
+
+| 字段 | 含义 |
+|---|---|
+| `streaming` | 当前迭代来自流式目标 step |
+| `streaming_final` | 是否是目标 step 的最后一个 chunk |
+| `streaming_step` | 目标 optimizer step 序号 |
+| `streaming_chunk` | 当前 step 内的 chunk 序号 |
+| `streaming_chunk_groups` | 当前 chunk 包含的完整组数 |
+| `streaming_step_groups` | 目标 step 的总组数 |
+| `streaming_step_rows` | 到当前 chunk 为止交付的总行数 |
+
+当前实现边界：
+
+- 只支持 `TransformersModel`；不支持 owns-update-step 的外部 engine 策略；
+- 不支持 fp16 GradScaler，使用 bf16 或 fp32；
+- loss 必须能声明跨 RPC 的 additive normalizer；内置 `GRPOLoss`、
+  `PPOLoss`、`CISPOLoss` 和 `BNPOLoss(token_mean_scope='global')` 已支持，
+  `REALLoss` 需要完整组级 batch，暂不支持；
+- advantage 必须按完整组局部计算，不能使用跨整个 batch 再做归一化的 advantage；
+- checkpoint 只能在 `streaming_final=True` 后保存；
+- 当前 `cluster_adapter` 的 device lend/reclaim 仍只用于原 full-batch 路径，
+  streaming 模式不会自动借卡。
+
+如果流在目标 step 完成前结束，driver 会抛错。训练脚本应调用
+`model.cancel_streaming_update()` 清掉该 step 已经累积的部分梯度，再进入错误处理。
