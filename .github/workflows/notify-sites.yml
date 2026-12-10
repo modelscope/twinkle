@@ -1,15 +1,13 @@
 name: Notify docs sites
 
 # Both websites pull this repo's docs at build time, so a merge here must tell them to rebuild.
-# ms-swift-space reads the component reference from dev-swift-v5 until main reaches 1.0, so it is
-# notified on both branches; twinkle-web checks out this repo's default branch (main) only.
 # repository_dispatch needs a PAT with push access to the target repos -- the default
 # GITHUB_TOKEN is scoped to this repo. Add SITES_DISPATCH_TOKEN (Settings > Secrets and
 # variables > Actions); until then the jobs warn and skip instead of failing every push.
 
 on:
   push:
-    branches: [main, dev-swift-v5]
+    branches: [main]
   workflow_dispatch:
 
 permissions: {}
@@ -27,7 +25,6 @@ jobs:
         target: [modelscope/ms-swift-space, modelscope/twinkle-web]
     steps:
       - name: Trigger ${{ matrix.target }} rebuild
-        if: matrix.target == 'modelscope/ms-swift-space' || github.ref_name == 'main'
         env:
           TOKEN: ${{ secrets.SITES_DISPATCH_TOKEN }}
           TARGET: ${{ matrix.target }}

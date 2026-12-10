@@ -454,4 +454,4 @@ open contributions via [issues](https://github.com/modelscope/twinkle/issues) an
 
 ## License
 
-Twinkle is available under the [Apache 2.0 license](https://github.com/modelscope/twinkle/blob/dev-swift-v5/LICENSE). For models and datasets, consult the original resource pages and follow their respective licenses.
+Twinkle is available under the [Apache 2.0 license](https://github.com/modelscope/twinkle/blob/main/LICENSE). For models and datasets, consult the original resource pages and follow their respective licenses.

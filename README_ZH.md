@@ -433,4 +433,4 @@ for epoch in range(3):
 
 ## 许可证
 
-Twinkle 采用 Apache 2.0 许可证。 [许可证原文](https://github.com/modelscope/twinkle/blob/dev-swift-v5/LICENSE) 模型与数据集请参考其原始资源页面并遵循对应许可证。
+Twinkle 采用 Apache 2.0 许可证。 [许可证原文](https://github.com/modelscope/twinkle/blob/main/LICENSE) 模型与数据集请参考其原始资源页面并遵循对应许可证。
