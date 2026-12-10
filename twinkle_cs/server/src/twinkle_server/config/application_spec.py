@@ -58,9 +58,11 @@ class SamplerArgs(_ArgsBase):
     sampler_type: Literal['mock', 'vllm', 'vllm_async', 'sglang', 'sglang_async', 'torch']
     engine_args: dict[str, Any] | None = None
     #: Serve R3 router replay: the engine captures per-token MoE routing and a request that sets
-    #: ``return_routed_experts`` receives it. On by default because the capture is cheap and the
-    #: response only carries routing when asked; an explicit engine_args value still wins.
-    enable_router_replay: bool = True
+    #: ``return_routed_experts`` receives it. Off by default: the routed-experts capturer is a
+    #: MoE-only path -- on a dense model vLLM cannot determine ``num_experts_per_tok`` and dies
+    #: at engine init. The RL recipe enables it explicitly (swift passes True whenever
+    #: ``router_replay_mode != 'disabled'``); an explicit engine_args value still wins.
+    enable_router_replay: bool = False
     #: Bearer credential for the sampler's own public routes; None leaves them
     #: unauthenticated. Set the SAME key as the gateway so direct calls cannot bypass its auth.
     api_key: str | None = None
