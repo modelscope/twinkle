@@ -58,6 +58,9 @@ class DataLoader:
         retry_seed: Seeds the replacement draw, so a given failing index resolves to the same
             replacement on every rank and on every run. Defaults to the process-wide torch seed
             (see :meth:`_resolve_retry_seed`); pass the caller's own data seed to tie the two together.
+        node_local_reader: For an iterable (streaming) dataset, read the stream once per node -- on
+            local rank 0 -- and hand each local rank its slice of every global batch over a node-local
+            gloo group, instead of every rank reading the whole stream. Same slicing as the default path.
         kwargs: The dataloader creation parameters.
     """
 
@@ -65,6 +68,7 @@ class DataLoader:
                  dataset: Union[Dataset, Callable],
                  *,
                  batch_size: int,
+                 node_local_reader: bool = False,
                  min_batch_size: Optional[int] = None,
                  device_mesh: Optional[DeviceMesh] = None,
                  data_seed: Optional[int] = None,
@@ -78,6 +82,11 @@ class DataLoader:
         else:
             self.dataset: Dataset = dataset
         self.dataloader = None
+        # Iterable datasets only: one reader per node (local rank 0) instead of one per rank; see
+        # `_node_reader_iter`. Callers enable it for object-store streams, where every rank reading the
+        # whole stream multiplies the remote traffic. TWINKLE_STREAMING_NODE_READER=0 turns it off.
+        self.node_local_reader = node_local_reader
+        self._node_group = None
         self.max_retries = kwargs.pop('max_retries', 20)
         self.min_batch_size = min_batch_size
         if self.min_batch_size is None and device_mesh is not None:
@@ -259,9 +268,116 @@ class DataLoader:
 
     @remote_function()
     def __iter__(self):
+        if self._node_reader_active():
+            return self._node_reader_iter()
         self._lazy_init_dataloader()
         self._begin_pass()
         return self._tracking_iter(self.dataloader.__iter__())
+
+    def _node_reader_active(self) -> bool:
+        import os
+
+        import torch.distributed as dist
+        from torch.utils.data import IterableDataset
+        if not self.node_local_reader or os.environ.get('TWINKLE_STREAMING_NODE_READER', '1') == '0':
+            return False
+        if not isinstance(self.dataset, IterableDataset) or not (dist.is_available() and dist.is_initialized()):
+            return False
+        return int(os.environ.get('LOCAL_WORLD_SIZE', '1')) > 1
+
+    def _node_process_group(self):
+        """The gloo group of this node's ranks (created once; every rank creates every node's group)."""
+        import os
+
+        import torch.distributed as dist
+        if self._node_group is None:
+            world, local_world = dist.get_world_size(), int(os.environ['LOCAL_WORLD_SIZE'])
+            if world % local_world:
+                raise RuntimeError(f'world_size={world} is not a multiple of LOCAL_WORLD_SIZE={local_world}')
+            groups = [
+                dist.new_group(list(range(n * local_world, (n + 1) * local_world)), backend='gloo')
+                for n in range(world // local_world)
+            ]
+            self._node_group = groups[dist.get_rank() // local_world]
+        return self._node_group
+
+    def _node_reader_iter(self):
+        """Read the stream once per node and scatter each local rank's share of every global batch.
+
+        Local rank 0 reads the whole stream exactly like :class:`StreamShardDataset` (same grouping into
+        global batches, same resume skip, its own dataloader workers reading files in parallel) and cuts
+        each global batch with ``device_mesh.get_slice`` for every local rank's data rank -- so every rank
+        receives precisely what the per-rank path would have kept, and all ranks see the same number of
+        batches. Rows travel over a node-local gloo group and each rank runs its own ``collate_fn``.
+
+        Whatever ``self.dataset`` computes per row (e.g. a lazily mapped encode) runs on the leader, in its
+        dataloader workers, for the whole node; callers whose per-row work cannot be spread over those
+        workers (ms-swift's streaming packing forces ``num_workers=0``) should keep the per-rank path.
+        Like the per-rank path it honours ``drop_last`` and advances the epoch at the end of the stream.
+        """
+        import os
+
+        import torch.distributed as dist
+        from torch.utils.data import DataLoader as TorchDataLoader
+
+        rank = dist.get_rank()
+        local_world = int(os.environ['LOCAL_WORLD_SIZE'])
+        leader = rank - rank % local_world
+        group = self._node_process_group()
+        collate = self.dataloader_params.get('collate_fn') or self.processor or (lambda rows: rows)
+        drop_last = bool(self.dataloader_params.get('drop_last', False))
+
+        skip = 0
+        if self._resume_pending:
+            self._epoch = self._resume_epoch
+            skip = self._resume_offset
+            self._resume_pending = False
+            self._resume_offset = 0
+        reader_iter = None
+        if rank == leader:
+            reader = StreamShardDataset(
+                self.dataset,
+                self.batch_size,
+                None,  # keep whole global batches; they are cut per local rank below
+                min_batch_size=self.min_batch_size,
+                max_retries=self.max_retries,
+                skip_samples=skip,
+                data_seed=self.data_seed)
+            reader.set_epoch(self._epoch)
+            params = {
+                k: v
+                for k, v in self.dataloader_params.items()
+                if k not in ('collate_fn', 'shuffle', 'batch_size', 'drop_last', 'sampler', 'batch_sampler')
+            }
+            reader_iter = iter(TorchDataLoader(reader, batch_size=self.batch_size, collate_fn=lambda rows: rows,
+                                               **params))
+        local_data_ranks = [
+            self.device_mesh.get_data_rank_from_global_rank(r) if self.device_mesh is not None else None
+            for r in range(leader, leader + local_world)
+        ]
+        while True:
+            payload = None
+            if rank == leader:
+                rows = next(reader_iter, None)
+                # a trailing partial global batch: the per-rank loader drops it under drop_last
+                short = rows is not None and drop_last and len(rows) < self.batch_size
+                if rows is None or short or (self.min_batch_size and len(rows) < self.min_batch_size):
+                    payload = [None] * local_world
+                else:
+                    payload = [(rows if data_rank is None else rows[self.device_mesh.get_slice(len(rows), data_rank)],
+                                len(rows)) for data_rank in local_data_ranks]
+            received = [None]
+            dist.scatter_object_list(received, payload, src=leader, group=group)
+            if received[0] is None:
+                break
+            my_rows, width = received[0]
+            self._consumed_in_pass += width
+            self._consumed_train_samples += width
+            yield collate(my_rows)
+        # the pass is over: same bookkeeping as _tracking_iter, so the next pass reshuffles and a
+        # checkpoint taken now does not carry this pass's offset into the next one
+        self._epoch += 1
+        self._consumed_in_pass = 0
 
     def _tracking_iter(self, inner):
         """Yield batches while recording only samples handed to the training loop."""
