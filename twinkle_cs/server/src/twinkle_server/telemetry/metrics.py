@@ -114,6 +114,8 @@ class MetricsRegistry:
             'twinkle.usage.requests.total', description='Admitted training compute and sampling requests')
         self.usage_input_tokens = meter.create_counter(
             'twinkle.usage.input_tokens.total', description='Input tokens of admitted compute requests')
+        self.usage_output_tokens = meter.create_counter(
+            'twinkle.usage.output_tokens.total', description='Output tokens of completed non-streaming sampling tasks')
 
         # === Managed training ===
         self.training_instances_active = _AbsoluteUpDownCounter(

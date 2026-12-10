@@ -23,10 +23,12 @@ from twinkle_server.processor.twinkle_handlers import _register_processor_routes
 from twinkle_server.state.resource_snapshot_publisher import ResourceSnapshotPublisher
 from twinkle_server.state.server_state import ServerState
 from twinkle_server.task_queue.mixin import TaskQueueMixin
+from twinkle_server.task_queue.types import SamplingTaskResult
 from twinkle_server.config.telemetry import TelemetryConfig
 from twinkle_server.telemetry import metrics, resource_metrics
 from twinkle_server.telemetry.http_middleware import create_metrics_middleware
 from twinkle_server.telemetry.tracing import create_tracing_middleware
+from twinkle.data_format import SampledSequence, SampleResponse
 from twinkle.utils.logger import get_logger
 
 TOKEN = 'synthetic-credential-测试'
@@ -87,7 +89,7 @@ def test_checkpoint_fingerprint_keeps_the_previous_directory(monkeypatch, salt):
 
 
 @pytest.mark.asyncio
-async def test_usage_is_recorded_once_at_admission(
+async def test_admitted_and_completed_usage_are_recorded_once(
     monkeypatch, in_memory_span_exporter, caplog, isolated_metrics_registry,
 ):
     from opentelemetry.sdk.metrics import MeterProvider
@@ -145,8 +147,18 @@ async def test_usage_is_recorded_once_at_admission(
 
     @app.post('/sample')
     async def sample(request: Request):
+        async def generate():
+            samples = [
+                SampleResponse(sequences=[
+                    SampledSequence(stop_reason='length', tokens=[7, 8]),
+                    SampledSequence(stop_reason='stop', tokens=[]),
+                ], prompt_token_ids=[1, 2, 3, 4, 5]),
+                SampleResponse(sequences=[SampledSequence(stop_reason='length', tokens=[9, 10, 11])]),
+            ]
+            return SamplingTaskResult.from_samples({'sampled': True}, samples)
+
         return await queue.submit_concurrent_and_peek(
-            compute, token=get_token_from_request(request), input_tokens=5, task_type='sample',
+            generate, token=get_token_from_request(request), input_tokens=5, task_type='sample',
             request_id='sample-1', submission_fingerprint='stable-request-retry-receipt')
 
     @app.post('/save')
@@ -163,7 +175,8 @@ async def test_usage_is_recorded_once_at_admission(
 
     @app.post('/poll')
     async def retrieve_future():
-        return {}
+        record = await queue.state.get_future('sample-1')
+        return {'status': record['status'], 'result': record['result']}
 
     @app.post('/rejected', status_code=429)
     async def rejected():
@@ -184,11 +197,13 @@ async def test_usage_is_recorded_once_at_admission(
         ) as client:
             routes = (
                 'train', 'train', 'clip/training-1', 'clip/training-1', 'clip/training-2',
-                'sample', 'sample', 'save', 'heartbeat', 'poll', 'rejected', 'create-session',
+                'sample', 'sample', 'save', 'heartbeat', 'poll', 'poll', 'rejected', 'create-session',
             )
             for route in routes:
                 response = await client.post('/' + route)
                 assert response.status_code == (429 if route == 'rejected' else 200)
+                if route == 'poll':
+                    assert response.json()['result'] == {'sampled': True}
             response = await client.post(
                 '/twinkle/call', json={'processor_id': 'pid:processor-1', 'function': 'process', 'call_kwargs': {}})
             assert response.json() == {'result': 'processed'}
@@ -210,6 +225,9 @@ async def test_usage_is_recorded_once_at_admission(
         assert {point.attributes['task_type']: point.value for point in requests} == {
             'forward_backward': 1, 'clip_grad_and_step': 2, 'sample': 1}
         assert sum(point.value for point in instruments['twinkle.usage.input_tokens.total']) == 8
+        output, = instruments['twinkle.usage.output_tokens.total']
+        assert output.value == 5
+        assert output.attributes == {'base_model': 'base-model'}
         assert sum(point.sum for point in instruments['twinkle.task.execution_seconds']) > 0
         assert {point.attributes['base_model'] for point in requests} == {'base-model'}
         user_id = tenant_fingerprint(token)
