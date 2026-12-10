@@ -143,8 +143,8 @@ def _ensure_qwen4_transformers_support(model_id: str) -> None:
     if any(mt in CONFIG_MAPPING for mt in required_types) or _has_local_auto_map(model_id):
         return
 
-    raise RuntimeError(f"Installed transformers=={transformers.__version__} does not register "
-                       f"{list(required_types)} in CONFIG_MAPPING and {model_id!r} does not define local "
+    raise RuntimeError(f'Installed transformers=={transformers.__version__} does not register '
+                       f'{list(required_types)} in CONFIG_MAPPING and {model_id!r} does not define local '
                        'config.json auto_map modules. Upgrade to transformers>=5.26.0 with native qwen4_moe / '
                        'qwen4_exp support before running this cookbook.')
 
@@ -284,10 +284,10 @@ def train():
 
     logger.info(get_device_placement())
     logger.info(model.get_train_configs())
-    logger.info(f"Total steps: {len(dataloader)}, batch_size={BATCH_SIZE}, "
-                f"grad_accum={GRADIENT_ACCUMULATION_STEPS}, enable_ep={ENABLE_EP}, "
-                f"include_hc_lora={INCLUDE_HC_LORA}, include_ple_lora={INCLUDE_PLE_LORA}, "
-                f"output_dir={OUTPUT_DIR}")
+    logger.info(f'Total steps: {len(dataloader)}, batch_size={BATCH_SIZE}, '
+                f'grad_accum={GRADIENT_ACCUMULATION_STEPS}, enable_ep={ENABLE_EP}, '
+                f'include_hc_lora={INCLUDE_HC_LORA}, include_ple_lora={INCLUDE_PLE_LORA}, '
+                f'output_dir={OUTPUT_DIR}')
 
     optimizer_group = model.optimizer_group[ADAPTER_NAME]
     for batch in dataloader:
@@ -303,10 +303,10 @@ def train():
             metric = model.calculate_metric(is_training=True)
             if callable(metric):
                 metric = metric()
-            logger.info(f"Current is step {cur_step} of {len(dataloader)}, metric: {metric}")
+            logger.info(f'Current is step {cur_step} of {len(dataloader)}, metric: {metric}')
 
     final_checkpoint = save_checkpoint(model, 'checkpoint-final', dataloader)
-    logger.info(f"Saved final adapter to {final_checkpoint}")
+    logger.info(f'Saved final adapter to {final_checkpoint}')
 
 
 if __name__ == '__main__':

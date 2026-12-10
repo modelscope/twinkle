@@ -38,7 +38,7 @@ def _shm_enabled() -> bool:
 def _dtype_from_name(name: str) -> torch.dtype:
     dtype = getattr(torch, name.split('.')[-1], None)
     if not isinstance(dtype, torch.dtype):
-        raise ValueError(f"Unsupported torch dtype name {name!r}.")
+        raise ValueError(f'Unsupported torch dtype name {name!r}.')
     return dtype
 
 
@@ -59,8 +59,8 @@ def _iter_ple_ngram_slots(model: nn.Module, *, include_pinned: bool = False):
         if mod_id in seen:
             continue
         seen.add(mod_id)
-        ple_fqn = f"{mod_name}.ple_embedding" if mod_name else 'ple_embedding'
-        yield f"{ple_fqn}.ngram_embedding", ple_embedding, ngram_mod
+        ple_fqn = f'{mod_name}.ple_embedding' if mod_name else 'ple_embedding'
+        yield f'{ple_fqn}.ngram_embedding', ple_embedding, ngram_mod
 
 
 def _should_offload_ple_embedding(ngram_mod: nn.Module, forced: bool | None) -> bool:
@@ -164,14 +164,14 @@ class HostEmbedding(nn.Module):
     def host_parameter_names(cls, model: nn.Module) -> set[str]:
         """Return qualified ``*.weight`` names of all host-pinned embeddings on ``model``."""
         return {
-            f"{name}.weight" if name else 'weight'
+            f'{name}.weight' if name else 'weight'
             for name, module in model.named_modules() if isinstance(module, cls)
         }
 
     @classmethod
     def ple_parameter_names(cls, model: nn.Module) -> set[str]:
         """Return qualified ``*.weight`` names of all PLE n-gram embeddings on ``model``."""
-        return {f"{fqn}.weight" for fqn, _, _ in _iter_ple_ngram_slots(model, include_pinned=True)}
+        return {f'{fqn}.weight' for fqn, _, _ in _iter_ple_ngram_slots(model, include_pinned=True)}
 
     @classmethod
     def has_ple_embeddings_to_pin(cls, model: nn.Module) -> bool:
@@ -300,7 +300,7 @@ class HostEmbedding(nn.Module):
 
                 weight = ngram_mod.weight
                 if weight.is_meta:
-                    src = _lookup_source_weight(f"{fqn}.weight", source_state_dict)
+                    src = _lookup_source_weight(f'{fqn}.weight', source_state_dict)
                 else:
                     src = weight
                 if src is None or src.is_meta:
@@ -487,9 +487,9 @@ class HostEmbedding(nn.Module):
         remaining = dict(state_dict)
         for name, module in model.named_modules():
             if isinstance(module, HostEmbedding):
-                key = f"{name}.weight" if name else 'weight'
+                key = f'{name}.weight' if name else 'weight'
                 if key not in remaining:
-                    raise ValueError(f"Full checkpoint is missing host embedding {key!r}.")
+                    raise ValueError(f'Full checkpoint is missing host embedding {key!r}.')
                 module.load_state_dict({'weight': remaining.pop(key)})
         return remaining
 
