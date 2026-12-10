@@ -17,7 +17,7 @@ from typing import Any
 
 from twinkle import get_logger
 from twinkle.hub.model_alias import MODEL_ID_ALIASES_ENV, build_model_alias_map, extract_model_alias
-from twinkle.utils.loader import WORKER_SETUP_HOOK
+from twinkle.utils.loader import WORKER_SETUP_HOOK, WORKER_SETUP_HOOK_ENV
 from .builder_registry import get_builders, resolve_builder
 
 logger = get_logger()
@@ -26,24 +26,16 @@ logger = get_logger()
 def build_ray_runtime_env() -> dict[str, Any]:
     """The ``runtime_env`` for the launcher's own ``ray.init`` (the job-level env).
 
-    Installs the worker setup hook at JOB level -- the only level Ray actually honours (a
-    ``worker_process_setup_hook`` inside a per-actor RuntimeEnv is silently never called). The hook
-    itself (:func:`twinkle.utils.loader.run_worker_setup_hook`) is no-op-safe: it resolves targets
-    from ``TWINKLE_WORKER_SETUP_HOOK`` in the worker's env, and the job-level env_vars deliberately
-    do NOT carry that target (see SHARED_WORKER_ENV_KEYS) -- so Serve's infrastructure actors
-    (proxy/controller) run the hook, find no target, and return before importing anything.
-    Application workers get the target through their per-actor env_vars
-    (:meth:`ServerLauncher._deployment_options` -> build_worker_env_vars), which Ray merges into the
-    worker process env -- the observed failure mode when the target rode the job-level env instead
-    was the proxy importing swift -> torch -> vllm (tens of seconds) and blowing its 30s readiness
-    budget: "Proxy actor reported not ready" x3 -> unhealthy -> ActorDiedError -> deploy failed.
+    Installs the worker setup hook at JOB level -- the only level Ray actually honours -- while
+    ``env_vars`` MASK ``TWINKLE_WORKER_SETUP_HOOK`` with '': a launcher-exported target would
+    otherwise leak into workers through process inheritance and make Serve's infrastructure actors
+    (proxy/controller) import the full framework. Application workers overwrite the mask with the
+    real target via their per-actor ``env_vars`` (:func:`build_worker_env_vars`).
     """
-    runtime_env = {'worker_process_setup_hook': WORKER_SETUP_HOOK}
+    runtime_env = {'worker_process_setup_hook': WORKER_SETUP_HOOK, 'env_vars': {WORKER_SETUP_HOOK_ENV: ''}}
     propagated_env_vars = build_propagated_env_vars()
     if propagated_env_vars:
-        merged_env_vars = dict(runtime_env.get('env_vars') or {})
-        merged_env_vars.update(propagated_env_vars)
-        runtime_env['env_vars'] = merged_env_vars
+        runtime_env['env_vars'].update(propagated_env_vars)
     return runtime_env
 
 
