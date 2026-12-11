@@ -9,7 +9,7 @@ from pathlib import Path
 from requests.exceptions import HTTPError
 from typing import Callable, Dict, List, Literal, Optional, Union
 
-from twinkle.utils import requires
+from twinkle.utils import get_logger, requires
 from twinkle.utils.parallel import processing_lock
 from .model_alias import resolve_model_id_alias
 
@@ -230,6 +230,76 @@ class HubOperation:
                 **kwargs)
 
 
+def _is_cache_miss(exc: BaseException) -> bool:
+    """Whether a load failure means the cache exists but this load cannot name it."""
+    if isinstance(exc, ValueError):
+        return str(exc).startswith("Couldn't find cache for")
+    return (isinstance(exc, FileNotFoundError)
+            and os.path.basename(getattr(exc, 'filename', '') or '') == 'dataset_info.json')
+
+
+def _resolve_hashed_cache_config(dataset_id: str, subset_name: Optional[str]):
+    """Find a complete cached build whose config_name matches, under a hashed config directory.
+
+    modelscope sometimes writes ``<config>-<hash>`` instead of the plain config name, which the
+    datasets Cache reader then refuses to name. Returns (config_dir, version, hash) or None.
+    """
+    import glob
+    import json
+    from datasets.naming import camelcase_to_snakecase
+    from modelscope.utils.config_ds import MS_DATASETS_CACHE
+    parts = dataset_id.split('/')
+    parts[-1] = camelcase_to_snakecase(parts[-1])
+    root = os.path.join(MS_DATASETS_CACHE, '___'.join(parts))
+    wanted = subset_name or 'default'
+    plain = os.path.join(root, wanted)
+    # A complete plain-name build wins; a half-built residue must not block the rescue.
+    if os.path.isdir(plain) and glob.glob(os.path.join(plain, '*', '*', 'dataset_info.json')):
+        return None
+    candidates = {}
+    for info_path in glob.glob(os.path.join(root, '*', '*', '*', 'dataset_info.json')):
+        leaf = Path(info_path).parent
+        try:
+            with open(info_path, encoding='utf-8') as f:
+                config_name = json.load(f).get('config_name')
+        except (OSError, ValueError):
+            continue
+        if config_name == wanted:
+            candidates.setdefault(leaf.parent.parent.name, []).append(leaf)
+    if not candidates:
+        return None
+    all_leaves = [(name, leaf) for name, leaves in candidates.items() for leaf in leaves]
+    config_dir, latest = max(all_leaves, key=lambda item: item[1].stat().st_mtime)
+    if len(all_leaves) > 1:
+        get_logger().warning(f'{dataset_id}:{wanted} has {len(all_leaves)} cached builds '
+                             f'({sorted(candidates)}); using the most recent, {config_dir}.')
+    return config_dir, latest.parent.name, latest.name
+
+
+def _load_hashed_cache(dataset_id, subset_name, split, streaming, download_mode, exc):
+    """Read a fully-built modelscope cache that the datasets Cache reader rejects."""
+    if download_mode != 'reuse_dataset_if_exists' or not _is_cache_miss(exc):
+        return None
+    resolved = _resolve_hashed_cache_config(dataset_id, subset_name)
+    if resolved is None:
+        return None
+    config_dir, version, cache_hash = resolved
+    from datasets.naming import camelcase_to_snakecase
+    from datasets.packaged_modules.cache.cache import Cache
+    from modelscope.utils.config_ds import MS_DATASETS_CACHE
+    get_logger().warning(f'Loading {dataset_id}:{subset_name} from hashed cache config '
+                         f'{config_dir}/{version}/{cache_hash}.')
+    builder = Cache(
+        cache_dir=MS_DATASETS_CACHE,
+        dataset_name=camelcase_to_snakecase(dataset_id.split('/')[-1]),
+        repo_id=dataset_id,
+        config_name=config_dir,
+        version=version,
+        hash=cache_hash)
+    builder.download_and_prepare()
+    return builder.as_streaming_dataset(split=split) if streaming else builder.as_dataset(split=split)
+
+
 class MSHub(HubOperation):
 
     @classmethod
@@ -402,15 +472,21 @@ class MSHub(HubOperation):
         if revision is None or revision == 'main':
             revision = 'master'
         load_kwargs = {'trust_remote_code': kwargs.get('trust_remote_code', True)}
-        return MsDataset.load(
-            dataset_id,
-            subset_name=subset_name,
-            split=split,
-            version=revision,
-            download_mode=download_mode,  # noqa
-            use_streaming=streaming,
-            **load_kwargs,
-        )
+        try:
+            return MsDataset.load(
+                dataset_id,
+                subset_name=subset_name,
+                split=split,
+                version=revision,
+                download_mode=download_mode,  # noqa
+                use_streaming=streaming,
+                **load_kwargs,
+            )
+        except Exception as exc:
+            rescued = _load_hashed_cache(dataset_id, subset_name, split, streaming, download_mode, exc)
+            if rescued is not None:
+                return rescued
+            raise
 
     @classmethod
     def download_model(cls,
