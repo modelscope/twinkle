@@ -23,12 +23,7 @@ _FIELD_UNAVAILABLE = ((AttributeError, TypeError, NotImplementedError, _Ambiguou
 def worker_setup_hook() -> None:
     """Publish this worker's initialization address before loading startup plugins or child processes."""
     os.environ['TWINKLE_NODE_IP'] = _allocation_address()
-    # trust_remote_code classes (transformers_modules.*) deserialize in workers only if the HF
-    # dynamic-modules cache is importable here, as it is in the driver that loaded the checkpoint.
-    import sys
-    from transformers.dynamic_module_utils import HF_MODULES_CACHE
-    if HF_MODULES_CACHE not in sys.path:
-        sys.path.insert(0, HF_MODULES_CACHE)
+    # run_worker_setup_hook also makes the HF dynamic-modules cache importable (trust_remote_code).
     from twinkle.utils.loader import run_worker_setup_hook
 
     run_worker_setup_hook()

@@ -617,25 +617,34 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         self.model.set_input_embeddings(new_emb)
         if head_tied:
             self.model.tie_weights()
+            # tie_weights follows config.tie_word_embeddings; a head that shares the embedding through
+            # the checkpoint's own code is rebound here so it follows the widened embedding either way.
+            if getattr(head, 'weight', None) is not new_emb.weight:
+                head.weight = new_emb.weight
         elif head_is_vocab:
             # Leaving the head narrow makes the template's own special tokens unrepresentable:
             # internlm2 declares vocab_size=92544 while its tokenizer adds <|im_start|>/<|im_end|>
             # at 92548/92549, so assistant labels index past the logits. The fused triton CE does
             # not bounds-check and yields a silent NaN loss; the portable gather asserts instead.
-            new_head = nn.Linear(
-                head_weight.shape[1],
-                new_vocab,
-                bias=head.bias is not None,
-                dtype=head_weight.dtype,
-                device=head_weight.device)
+            # Only the head's parameters are widened: the module stays, so remote code subclassing
+            # nn.Linear with extra behaviour keeps it.
+            new_weight = nn.Parameter(
+                torch.empty(new_vocab, head_weight.shape[1], dtype=head_weight.dtype, device=head_weight.device),
+                requires_grad=head_weight.requires_grad)
             if head_weight.device.type != 'meta':
                 with torch.no_grad():
-                    new_head.weight[:old_vocab] = head_weight
-                    new_head.weight[old_vocab:] = head_weight.mean(dim=0, keepdim=True)
-                    if head.bias is not None:
-                        new_head.bias[:old_vocab] = head.bias
-                        new_head.bias[old_vocab:] = 0
-            self.model.set_output_embeddings(new_head)
+                    new_weight[:old_vocab] = head_weight
+                    new_weight[old_vocab:] = head_weight.mean(dim=0, keepdim=True)
+            head.weight = new_weight
+        if head_is_vocab and getattr(head, 'bias', None) is not None and head.bias.shape[0] == old_vocab:
+            # A vocab head's bias has one row per id, like its weight.
+            new_bias = nn.Parameter(
+                torch.zeros(new_vocab, dtype=head.bias.dtype, device=head.bias.device),
+                requires_grad=head.bias.requires_grad)
+            if head.bias.device.type != 'meta':
+                with torch.no_grad():
+                    new_bias[:old_vocab] = head.bias
+            head.bias = new_bias
         if head_is_vocab:
             # Remote code reshapes logits by model.vocab_size and save/reload sizes the head from
             # config.vocab_size, so both must follow the widened head or the checkpoint round-trips

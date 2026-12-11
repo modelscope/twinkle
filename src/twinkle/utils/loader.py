@@ -32,6 +32,13 @@ def run_worker_setup_hook() -> None:
     Executed before tasks/actor arguments are handled, so driver-loaded plugin modules are importable
     (and their registration side effects re-run) in the worker. No-op when nothing is registered.
     """
+    # trust_remote_code classes (transformers_modules.*) deserialize in workers only if the HF
+    # dynamic-modules cache is importable here, as it is in the driver that loaded the checkpoint.
+    # Both Ray setup hooks (twinkle's RayHelper and twinkle-server's launcher) run this function.
+    import sys
+    from transformers.dynamic_module_utils import HF_MODULES_CACHE
+    if HF_MODULES_CACHE not in sys.path:
+        sys.path.insert(0, HF_MODULES_CACHE)
     for target in os.environ.get(WORKER_SETUP_HOOK_ENV, '').split(','):
         module_name, _, attr = target.strip().partition(':')
         if module_name:
