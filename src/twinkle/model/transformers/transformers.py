@@ -579,11 +579,12 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             self.model.resize_token_embeddings(vocab_size)
 
     def _ensure_input_embedding_vocab(self) -> None:
-        """Widen a remote-code checkpoint's input embedding to the tokenizer vocab, input-only.
+        """Widen a remote-code checkpoint's embedding to the tokenizer vocab, input plus vocab head.
 
         Some remote-code reward checkpoints ship an input embedding narrower than the tokenizer;
         the generic ``resize_token_embeddings`` would also widen the tied output head (a reward
-        model's ``v_head``), corrupting it. Resize the input embedding alone.
+        model's ``v_head``), corrupting it. So the head is widened only when it is a vocabulary
+        projection, identified by its row count matching the input embedding's.
 
         Meta builds resize too: only the loading rank holds real weights, so skipping meta would
         leave the ranks with different vocab widths for the rank0-sourced shard broadcast.
@@ -601,6 +602,11 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         if new_vocab <= old_vocab:
             return
         from torch import nn
+        head = self.model.get_output_embeddings()
+        head_weight = getattr(head, 'weight', None)
+        # A vocab head has one row per id; a score head (reward v_head / seq_cls) has num_labels.
+        head_is_vocab = head_weight is not None and head_weight.shape[0] == old_vocab
+        head_tied = head_is_vocab and head_weight is emb.weight
         new_emb = nn.Embedding(new_vocab, emb.weight.shape[1], dtype=emb.weight.dtype, device=emb.weight.device)
         if emb.weight.device.type != 'meta':
             with torch.no_grad():
@@ -609,9 +615,28 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                 # a fresh N(0,1) row on tokens present in every input overflows the forward to NaN.
                 new_emb.weight[old_vocab:] = emb.weight.mean(dim=0, keepdim=True)
         self.model.set_input_embeddings(new_emb)
+        if head_tied:
+            self.model.tie_weights()
+        elif head_is_vocab:
+            # Leaving the head narrow makes the template's own special tokens unrepresentable:
+            # internlm2 declares vocab_size=92544 while its tokenizer adds <|im_start|>/<|im_end|>
+            # at 92548/92549, so assistant labels index past the logits. The fused triton CE does
+            # not bounds-check and yields a silent NaN loss; the portable gather asserts instead.
+            new_head = nn.Linear(
+                new_vocab, head_weight.shape[1], bias=head.bias is not None, dtype=head_weight.dtype,
+                device=head_weight.device)
+            if head_weight.device.type != 'meta':
+                with torch.no_grad():
+                    new_head.weight[:old_vocab] = head_weight
+                    new_head.weight[old_vocab:] = head_weight.mean(dim=0, keepdim=True)
+                    if head.bias is not None:
+                        new_head.bias[:old_vocab] = head.bias
+                        new_head.bias[old_vocab:] = 0
+            self.model.set_output_embeddings(new_head)
         logger.info_once(
             '[TransformersModel] widened input embedding %d -> %d to cover the tokenizer vocab '
-            '(input-only; the output/score head keeps its width).', old_vocab, new_vocab)
+            '(output head: %s).', old_vocab, new_vocab,
+            'tied' if head_tied else ('widened' if head_is_vocab else 'score head, keeps its width'))
 
     def _apply_init_strategy(self, init_strategy: str) -> None:
         """Re-initialize the weights a blank / partially-loaded config left uninitialized.
