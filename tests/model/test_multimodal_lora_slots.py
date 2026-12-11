@@ -10,7 +10,6 @@ from peft.tuners.lora import LoraLayer
 
 from twinkle.model.multi_lora import MultiLora
 from twinkle.model.transformers.multi_lora_transformers import MultiLoraTransformersModel
-from twinkle.model.transformers.transformers import TransformersModel
 
 
 class _VisionLanguageModel(torch.nn.Module):
@@ -37,8 +36,6 @@ def test_multimodal_tenant_updates_only_requested_towers(vision_only):
         _copy_lora_config=MultiLoraTransformersModel._copy_lora_config,
         _register_adapter=lambda name, config, **kwargs: manager.acquire_lora(name, config),
     )
-    host._expand_multimodal_lora_target = lambda *args, **kwargs: TransformersModel._expand_multimodal_lora_target(
-        host, *args, **kwargs)
     config = LoraConfig(r=2, lora_alpha=2, target_modules='all-linear', lora_dropout=0.0)
     original = deepcopy(config.to_dict())
     inspect.unwrap(MultiLoraTransformersModel.add_adapter_to_model)(

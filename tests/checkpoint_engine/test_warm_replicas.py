@@ -194,6 +194,7 @@ def test_warm_publishes_learned_lora_weights(monkeypatch):
         strategy=NS(unwrap_model=lambda module: module, params_for_read=lambda *_: nullcontext()),
         hf_config=NS(tie_word_embeddings=False),
         _get_default_group=lambda: "default",
+        _prepare_model_for_training=lambda: None,
     )
     manager, sub, _ = _manager(monkeypatch)
     published = {}

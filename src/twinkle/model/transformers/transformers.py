@@ -503,6 +503,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             self._apply_init_strategy(init_strategy)
         self.sp_strategy = None
         self._model_wrapped = False
+        self._model_prepared = False
         self.optimizer_group: Dict[str, OptimizerGroup] = {
             _default_adapter_name: self._construct_default_optimizer_group()
         }
@@ -835,12 +836,26 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                 break
         fill(int(micro_batch_size), int(ga or 1))
 
+    def _prepare_model_for_training(self):
+        """Run the loader's ``prepare_model_for_training`` once, before any state_dict is read.
+
+        Tuning has established requires_grad by now; the loader pins what it keeps on host (e.g. a
+        frozen PLE n-gram table) and settles placement. Wrapping is deliberately not part of this:
+        the strategies wrap lazily at the first forward, and a wrap moved ahead of that (e.g. by a
+        weight export) would skip what the forward path resolves first, such as DeepSpeed's
+        ``"auto"`` fields.
+        """
+        if self._model_prepared:
+            return
+        prepare = getattr(getattr(self, '_model_loader', None), 'prepare_model_for_training', None)
+        if prepare is not None:
+            prepare(self.strategy.unwrap_model(self.model), self.strategy)
+        self._model_prepared = True
+
     def _lazy_wrap_model(self):
         if not self._model_wrapped:
             # Tuning has established requires_grad; placement must finish before EP/FSDP captures state.
-            prepare = getattr(getattr(self, '_model_loader', None), 'prepare_model_for_training', None)
-            if prepare is not None:
-                prepare(self.strategy.unwrap_model(self.model), self.strategy)
+            self._prepare_model_for_training()
             optimizer_groups = [og for og in self.optimizer_group.values() if og.optimizer is not None]
             self.strategy.capture_pre_ep_state_if_needed(self.model, enable_ep=self._enable_expert_parallel)
             self._maybe_apply_expert_parallel()
@@ -3243,14 +3258,17 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         freeze_vit = kwargs.pop('freeze_vit', True)
         freeze_aligner = kwargs.pop('freeze_aligner', True)
         unwrapped_model = self.strategy.unwrap_model(self.model)
+        is_multimodal = bool(self.model_arch.get('vision_tower') or self.model_arch.get('aligner'))
         if not isinstance(config_or_dir, str):
-            # Multimodal all-linear must be narrowed to unfrozen towers before peft's generic expansion
-            # in prepare_adapter_config bakes frozen-tower linears into an explicit target set that
-            # expand_multimodal_lora_target no longer recognizes as all-linear. Dense/EP stays post-EP.
-            if self.model_arch.get('vision_tower') or self.model_arch.get('aligner'):
-                self._expand_multimodal_lora_target(
-                    config_or_dir,
+            # Resolve a multimodal ``all-linear`` first: prepare_adapter_config replaces the sentinel
+            # with an explicit name list on peft < 0.22, and the narrowing only recognizes the
+            # sentinel. A dense model's ``all-linear`` is resolved after expert parallel, below.
+            if is_multimodal:
+                from twinkle.model.transformers.target_modules import narrow_multimodal_all_linear
+                narrow_multimodal_all_linear(
                     unwrapped_model,
+                    config_or_dir,
+                    self.model_arch,
                     freeze_llm=freeze_llm,
                     freeze_vit=freeze_vit,
                     freeze_aligner=freeze_aligner)
@@ -3279,8 +3297,11 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             config = peft_configs.get(adapter_name, None) or next(iter(peft_configs.values()))
         else:
             config = config_or_dir
-            self._expand_multimodal_lora_target(
-                config, unwrapped_model, freeze_llm=freeze_llm, freeze_vit=freeze_vit, freeze_aligner=freeze_aligner)
+            # Expert parallel has rewritten the experts by now, which is what decides whether PEFT's
+            # native ``all-linear`` can adapt every linear of a dense model.
+            if not is_multimodal:
+                from twinkle.model.transformers.target_modules import expand_dense_all_linear
+                expand_dense_all_linear(unwrapped_model, config, self.model_arch)
             self._expand_modules_to_save(config, unwrapped_model)
             if not isinstance(unwrapped_model, PeftModel):
                 assert unwrapped_model is self.model, 'Cannot wrap model with peft after DDP/FSDP!'
@@ -3396,12 +3417,6 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             tower = deep_getattr(base_model, prefix)
             if isinstance(tower, torch.nn.Module) and not any(p.requires_grad for p in tower.parameters()):
                 patch_frozen_module(tower, amp_dtype=amp_dtype)
-
-    def _expand_multimodal_lora_target(self, config, model, *, freeze_llm: bool, freeze_vit: bool,
-                                       freeze_aligner: bool) -> None:
-        from twinkle.model.transformers.target_modules import expand_multimodal_lora_target
-        expand_multimodal_lora_target(
-            model, config, self.model_arch, freeze_llm=freeze_llm, freeze_vit=freeze_vit, freeze_aligner=freeze_aligner)
 
     def _expand_modules_to_save(self, config, model) -> None:
         from twinkle.model.transformers.target_modules import expand_modules_to_save
@@ -3606,10 +3621,13 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         **kwargs,
     ):
         # Initial publication can precede the first forward (GRPO syncs weights before any training
-        # step), so prepare_model_for_training must run here regardless of memory_efficient_init: it
-        # pins the frozen PLE n-gram table on host CPU and establishes requires_grad/placement before
-        # the export reads state_dict. _lazy_wrap_model is idempotent (_model_wrapped guard).
-        self._lazy_wrap_model()
+        # step), so the loader's preparation must run here: it pins the frozen PLE n-gram table on
+        # host CPU and establishes requires_grad/placement before the export reads state_dict.
+        # Wrapping stays lazy, as in save(): only the rank0 broadcast build materializes here,
+        # because its non-source ranks hold meta tensors until the wrap.
+        self._prepare_model_for_training()
+        if isinstance(self.strategy, NativeFSDPStrategy) and self.strategy.use_rank0_pretrained_broadcast():
+            self._lazy_wrap_model()
         if adapter_name is None:
             adapter_name = self._get_default_group()
         # Get state dict from unwrapped model. Key shaping (PEFT segment stripping,
