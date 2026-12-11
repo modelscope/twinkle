@@ -25,6 +25,21 @@ _VALID_MODES = {'auto', 'naive', 'colocate', 'standalone'}
 FULL_SYNC_RPC_TIMEOUT = 3600.0
 
 
+def _close_timeout() -> float:
+    """Bound (seconds) on the channel-teardown reset wait; ``TWINKLE_CKPT_CLOSE_TIMEOUT_S`` overrides.
+
+    Teardown is best-effort: a peer stuck in a collective must not block the driver forever, so the
+    reset wait is capped well below the sync RPC budget and a timeout abandons rather than hangs.
+    """
+    env = os.environ.get('TWINKLE_CKPT_CLOSE_TIMEOUT_S')
+    if env:
+        value = float(env)
+        if value <= 0:
+            raise ValueError(f'TWINKLE_CKPT_CLOSE_TIMEOUT_S must be > 0, got {value}')
+        return value
+    return 120.0
+
+
 def _wait(result: Any) -> Any:
     """The value of a lazily collected call (its handle is called), or the value itself."""
     return result() if callable(result) else result
@@ -243,9 +258,45 @@ class CheckpointEngineManager:
         receiver = self.sampler if receiver is None else receiver
         channel = channel or self.channel
         # NCCL comm teardown is a rendezvous: resetting the model first deadlocks waiting for
-        # peers never told to reset, so dispatch both sides side by side.
-        _together(lambda: self.model.reset_checkpoint_engine(channel, self.backend),
-                  lambda: receiver.reset_checkpoint_engine(channel, self.backend))
+        # peers never told to reset, so dispatch both sides side by side. Bound the wait: a peer
+        # stuck inside a collective (e.g. a failed comm init left it in NCCL's bootstrap) must not
+        # block the driver's teardown forever -- on timeout, abandon the reset and let the original
+        # training exception propagate so the process exits non-zero instead of hanging silently.
+        calls = (
+            lambda: self.model.reset_checkpoint_engine(channel, self.backend),
+            lambda: receiver.reset_checkpoint_engine(channel, self.backend),
+        )
+        timeout = _close_timeout()
+        # Daemon workers: a peer stuck inside a collective must not block the driver's teardown nor
+        # its exit. The bounded wait returns (or raises) on the calling thread; any worker still
+        # blocked on a dead peer is a daemon and dies with the process instead of joining at exit.
+        lock = threading.Lock()
+        errors: List[BaseException] = []
+        pending = set(range(len(calls)))
+        done = threading.Event()
+
+        def worker(index: int, call) -> None:
+            try:
+                _wait(call())
+            except BaseException as error:  # noqa: BLE001 - surfaced on the calling thread below
+                with lock:
+                    errors.append(error)
+            finally:
+                with lock:
+                    pending.discard(index)
+                    if not pending:
+                        done.set()
+
+        for index, call in enumerate(calls):
+            threading.Thread(target=worker, args=(index, call), name=f'ckpt-close-{index}', daemon=True).start()
+        finished = done.wait(timeout)
+        if errors:
+            raise errors[0]
+        if not finished:
+            logger.warning(
+                'checkpoint channel %s close: %d peer reset(s) did not finish within %.0fs; '
+                'abandoning teardown so the driver does not block on a stuck peer.',
+                channel, len(pending), timeout)
 
     @remote_function(collect='first', lazy_collect=False)
     def close(self) -> None:

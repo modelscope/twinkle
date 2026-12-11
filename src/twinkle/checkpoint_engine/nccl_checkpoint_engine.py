@@ -2,6 +2,8 @@
 # Adapted from https://github.com/volcengine/verl/blob/main/verl/checkpoint_engine/nccl_checkpoint_engine.py
 
 import asyncio
+import os
+import threading
 import time
 import torch
 import zmq
@@ -378,27 +380,115 @@ class NCCLCheckpointEngine(CheckpointEngine):
         if self.rank > 0 and self.socket is None:
             self._connect_zmq_client(master_metadata)
 
-        # The barrier is where a missing participant becomes an infinite wait; record the arrival
-        # with the rendezvous store and the device the communicator is bound to.
+        # The barrier is where a missing participant becomes an infinite wait: the first collective
+        # lazily runs ncclCommInitRank, whose intra-node bootstrap barrier blocks in accept() with no
+        # timeout. A peer that dies during its own comm init never connects that socket, so this rank
+        # would hang forever and the driver's teardown would deadlock on it. Bound the barrier with a
+        # peer-liveness watch over the rendezvous store: a failed peer publishes a marker, and every
+        # other rank aborts within the deadline instead of blocking in NCCL's bootstrap.
         logger.info(f'init_process_group: rank={rank} entering the barrier '
                     f'(world_size={world_size}, store={master_metadata.nccl_store_host}:'
                     f'{master_metadata.nccl_store_port}, current_device={torch.cuda.current_device()}, '
                     f'device_count={torch.cuda.device_count()}, comm_device={self._comm.device})')
         try:
-            self._comm.barrier()
+            self._bounded_barrier(master_metadata)
             # Wait until every receiver's SUB subscription has propagated to the PUB socket before the
             # first manifest broadcast, else a slow joiner misses it and the first weight sync hangs.
             self._rendezvous_subscribers()
-        except BaseException:
+        except BaseException as error:
+            # Tell the peers still waiting in their bootstrap that this rank failed, so they abort
+            # bounded too instead of hanging on a socket this rank will never connect. Carry the
+            # original error text so the waiting peer (and the driver) sees the root cause.
+            self._signal_init_failure(master_metadata, error)
             # A half-initialized group must not be picked up by the next init_process_group call,
-            # which may arrive with fresh rendezvous metadata.
-            self._comm.destroy()
-            self._comm = None
+            # which may arrive with fresh rendezvous metadata. If the barrier thread is still stuck
+            # inside NCCL's bootstrap, destroy() (synchronize + shutdown) would block on it too, so
+            # abandon the comm without tearing it down; its daemon thread dies with the process.
+            comm, self._comm = self._comm, None
+            if comm is not None and not getattr(self, '_comm_init_stuck', False):
+                comm.destroy()
+            self._comm_init_stuck = False
             raise
 
         self._group_initialized = True
         logger.info(f'init_process_group: rank={self.rank}, '
                     f'world_size={self.world_size}')
+
+    @staticmethod
+    def _init_timeout() -> float:
+        """Bound (seconds) on the comm-establishment barrier; ``TWINKLE_CKPT_INIT_TIMEOUT_S`` overrides."""
+        env = os.environ.get('TWINKLE_CKPT_INIT_TIMEOUT_S')
+        if env:
+            value = float(env)
+            if value <= 0:
+                raise ValueError(f'TWINKLE_CKPT_INIT_TIMEOUT_S must be > 0, got {value}')
+            return value
+        return 300.0
+
+    def _failure_key(self, master_metadata: MasterMetadata) -> str:
+        # Namespace by the rendezvous store port so concurrent channels/syncs do not share a marker.
+        return f'{self.group_name}:{master_metadata.nccl_store_port}:init_failed'
+
+    def _signal_init_failure(self, master_metadata: MasterMetadata, error: BaseException) -> None:
+        """Best-effort publish of this rank's comm-init failure (with its text) on the rendezvous store."""
+        comm = getattr(self, '_comm', None)
+        store = getattr(comm, '_store', None)
+        if store is None:
+            return
+        try:
+            store.set(self._failure_key(master_metadata), repr(error).encode('utf-8', 'replace'))
+        except Exception as signal_error:  # noqa: BLE001 - signaling must never mask the original failure
+            logger.warning(f'init_process_group: could not publish failure marker: {signal_error}')
+
+    def _bounded_barrier(self, master_metadata: MasterMetadata) -> None:
+        """Run the readiness barrier with a deadline and a peer-failure watch.
+
+        The NCCL barrier runs on a daemon thread; this thread polls the rendezvous store for a peer's
+        failure marker and the deadline. On peer failure or timeout it raises bounded and flags the
+        comm as stuck so the caller abandons it without a blocking destroy. The green path is
+        unchanged: the barrier completes and the watch exits immediately.
+        """
+        comm = self._comm
+        store = getattr(comm, '_store', None)
+        fail_key = self._failure_key(master_metadata)
+        timeout = self._init_timeout()
+        outcome: dict = {}
+        self._comm_init_stuck = False
+
+        def run_barrier():
+            try:
+                comm.barrier()
+                outcome['ok'] = True
+            except BaseException as error:  # noqa: BLE001 - re-raised on the calling thread
+                outcome['error'] = error
+
+        thread = threading.Thread(target=run_barrier, name='ckpt-init-barrier', daemon=True)
+        thread.start()
+        deadline = time.monotonic() + timeout
+        while thread.is_alive():
+            if store is not None:
+                try:
+                    failed = store.check([fail_key])
+                except Exception:  # noqa: BLE001 - a store hiccup must not abort a healthy barrier
+                    failed = False
+                if failed:
+                    self._comm_init_stuck = True
+                    try:
+                        detail = store.get(fail_key).decode('utf-8', 'replace')
+                    except Exception:  # noqa: BLE001 - the marker value is best-effort context
+                        detail = '(peer error text unavailable)'
+                    raise RuntimeError(
+                        f'checkpoint comm init aborted: a peer failed while establishing the NCCL group '
+                        f'(world_size={self.world_size}, store={master_metadata.nccl_store_host}:'
+                        f'{master_metadata.nccl_store_port}). Peer error: {detail}')
+            if time.monotonic() > deadline:
+                self._comm_init_stuck = True
+                raise TimeoutError(
+                    f'checkpoint comm init barrier timed out after {timeout:.0f}s '
+                    f'(world_size={self.world_size}); a participant never joined the NCCL bootstrap.')
+            time.sleep(0.1)
+        if 'error' in outcome:
+            raise outcome['error']
 
     def _group_broadcast(self, tensor: torch.Tensor) -> None:
         """Broadcast ``tensor`` from group rank 0; subclasses with their own group override this."""
