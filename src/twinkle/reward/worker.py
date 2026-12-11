@@ -41,8 +41,9 @@ class _Scorer:
 
     def _pressure(self) -> float:
         state = self.__dict__.get('_scorer_inflight')
-        capacity = (getattr(self, '_max_concurrency', None) or int(os.environ.get('TWINKLE_ACTOR_MAX_CONCURRENCY')
-                                                                     or 0) or SCORER_MAX_CONCURRENCY)
+        capacity = (
+            getattr(self, '_max_concurrency', None) or int(os.environ.get('TWINKLE_ACTOR_MAX_CONCURRENCY') or 0)
+            or SCORER_MAX_CONCURRENCY)
         return (state[1] if state else 0) / capacity
 
 

@@ -48,7 +48,7 @@ Install the three packages in editable mode from the repository root (Python 3.1
 pip install -e '.[test]' -e ./twinkle_cs/client -e ./twinkle_cs/server
 ```
 
-All dependency ranges live in `pyproject.toml` (twinkle-client and twinkle-server each have their own under `twinkle_cs/<name>/pyproject.toml`); the `test` extra includes pytest and the ruff version pinned by CI. CI installs the same sources with `pip install --no-deps -e . -e ./twinkle_cs/client -e ./twinkle_cs/server` and runs `pytest`.
+All dependency ranges live in `pyproject.toml` (twinkle-client and twinkle-server each have their own under `twinkle_cs/<name>/pyproject.toml`); the `test` extra includes pytest. CI installs the same sources with `pip install --no-deps -e . -e ./twinkle_cs/client -e ./twinkle_cs/server` and runs `pytest`.
 
 ### Code Standards and Development Practices
 
@@ -58,26 +58,16 @@ twinkle has established conventions for variable naming and development practice
 2. All Python indentation uses four spaces instead of one tab
 3. Use well-known open-source libraries; avoid closed-source or unstable open-source libraries; avoid reinventing the wheel
 
-twinkle uses [ruff](https://docs.astral.sh/ruff/) for both linting and formatting. The ruff configuration lives in `pyproject.toml` under `[tool.ruff]`. Key settings:
-
-- **Line length**: 120
-- **Target version**: Python 3.11
-- **Lint rules**: `B`, `E`, `F`, `W`, `I`, `UP`, `T` (bugbear, pycodestyle, pyflakes, isort, pyupgrade, flake8-print)
-- **Format style**: double quotes (`quote-style = "double"`)
-- **Excluded paths**: `cookbook/`, `twinkle_cs/client/src/twinkle_client/`, `tests/`
+twinkle uses pre-commit with flake8, isort, yapf and pyupgrade for linting and formatting. The hook list lives in `.pre-commit-config.yaml`; the flake8 / isort / yapf settings live in `setup.cfg`. `cookbook/`, `tests/` and the generated `twinkle_cs/client/src/twinkle_client/` are excluded.
 
 twinkle runs two types of tests after a PR is submitted:
 
 - Code Lint Tests: Static code analysis tests. To ensure this test passes, please run Code lint locally beforehand. Here's how:
 
   ```shell
-  pip install pre-commit ruff==0.13.0  # ruff is pinned to the CI/pre-commit version
+  pip install pre-commit
   pre-commit run --all-files
-  # Or run ruff directly:
-  ruff check .              # Check lint issues (read-only)
-  ruff check --fix .        # Check and auto-fix lint issues
-  ruff format --check .     # Check formatting (read-only)
-  ruff format .             # Format code
+  # Fix any errors reported by pre-commit until all checks pass
   ```
 
 - CI Tests: Smoke tests and unit tests. Please refer to the next section

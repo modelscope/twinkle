@@ -5,10 +5,10 @@ in every model-resolving process (including TP workers); activated only when an 
 sglang 0.5.x fuses ``in_proj_b`` + ``in_proj_a`` into one module its LoRA system does not know:
 ``get_hidden_dim`` raises NotImplementedError, ``get_stacked_multiply`` defaults to 1, and it is
 absent from the attention-TP LoRA name set."""
-from sglang.srt.models.qwen3_5 import (Qwen3_5ForCausalLM, Qwen3_5ForConditionalGeneration,
-                                       Qwen3_5MoeForCausalLM, Qwen3_5MoeForConditionalGeneration)
 from sglang.srt.lora import mem_pool as _mem_pool
 from sglang.srt.lora.utils import get_stacked_multiply as _default_stacked_multiply
+from sglang.srt.models.qwen3_5 import (Qwen3_5ForCausalLM, Qwen3_5ForConditionalGeneration, Qwen3_5MoeForCausalLM,
+                                       Qwen3_5MoeForConditionalGeneration)
 
 # in_proj_ba is built on the attention-TP group like the other GDN input projection.
 _mem_pool.ATTN_TP_LORA_MODULE_NAMES = frozenset(set(_mem_pool.ATTN_TP_LORA_MODULE_NAMES) | {'in_proj_ba'})

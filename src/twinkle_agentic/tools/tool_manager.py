@@ -24,7 +24,9 @@ def _extract_name(info: Any) -> Optional[str]:
 
 
 def _unpack_tool_call(tool_call: Any) -> Tuple[Optional[str], Dict[str, Any], Optional[str]]:
-    """Split an OpenAI-shaped tool_call into ``(name, args, error)``; ``error`` is set when the payload cannot be executed."""
+    """Split an OpenAI-shaped tool_call into ``(name, args, error)``; ``error`` is set when the payload cannot be
+    executed.
+    """
     if not isinstance(tool_call, dict):
         return None, {}, f'Error: tool_call must be an object, got {type(tool_call).__name__}.'
     fn = tool_call.get('function')

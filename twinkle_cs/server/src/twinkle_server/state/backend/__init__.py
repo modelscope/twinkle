@@ -1,6 +1,7 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 
 from twinkle_server.config.persistence import PersistenceConfig
+
 from .base import StateBackend
 from .factory import create_backend
 from .redis_backend import RedisBackend

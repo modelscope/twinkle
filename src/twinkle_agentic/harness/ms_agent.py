@@ -4,7 +4,6 @@ from typing import List, Optional
 
 from .base import CliAgent
 
-
 _VALIDATE_AND_RUN = '''\
 import os
 from ms_agent.config import Config
@@ -65,6 +64,7 @@ class MsAgent(CliAgent):
     """
 
     protocol = 'chat'
+
     # ms-agent strips stored message content at send time; declaring the same rule here
     # lets the multi-turn fold and harness-side recognition match.
     def echo_fold(self, text):

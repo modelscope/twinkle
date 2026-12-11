@@ -1,8 +1,7 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 
-from typing import Optional
-
 import torch
+from typing import Optional
 
 from twinkle.utils.torch_utils import vocab_parallel_group
 

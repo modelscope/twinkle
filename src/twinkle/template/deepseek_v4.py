@@ -178,7 +178,12 @@ class DeepseekV4Template(Template):
         truncation_strategy: Literal['raise', 'left', 'right', 'split', 'delete'] = 'raise',
         default_system: Optional[str] = None,
         enable_thinking: Optional[bool] = None,
-        *, processor=None, media_types=None, preserve_thinking=None, padding_side='right', **kwargs,
+        *,
+        processor=None,
+        media_types=None,
+        preserve_thinking=None,
+        padding_side='right',
+        **kwargs,
     ):
         self.model_id = model_id
         model_id = HubOperation.download_model(model_id, ignore_model=True)
@@ -190,9 +195,15 @@ class DeepseekV4Template(Template):
         self.processor = get_deepseek_v4_tokenizer(base_tokenizer, model_id)
         self.config = AutoConfig.from_pretrained(model_id, **kwargs)
 
-        self._init_common(model_id=self.model_id, max_length=max_length, truncation_strategy=truncation_strategy,
-                          use_chat_template=use_chat_template, enable_thinking=enable_thinking,
-                          preserve_thinking=preserve_thinking, media_types=media_types, padding_side=padding_side)
+        self._init_common(
+            model_id=self.model_id,
+            max_length=max_length,
+            truncation_strategy=truncation_strategy,
+            use_chat_template=use_chat_template,
+            enable_thinking=enable_thinking,
+            preserve_thinking=preserve_thinking,
+            media_types=media_types,
+            padding_side=padding_side)
         self.default_system = default_system
         logger.info(f'default_system: {self.default_system!r}')
         logger.info(f'max_length: {self.max_length}')

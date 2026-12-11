@@ -238,8 +238,7 @@ class DPOLoss(PreferenceLossBase):
         else:
             divergence_margin = plain_margin
             if self.f_divergence_type == 'js_divergence':
-                divergence_margin = divergence_margin - (
-                    F.softplus(chosen_logratios) - F.softplus(rejected_logratios))
+                divergence_margin = divergence_margin - (F.softplus(chosen_logratios) - F.softplus(rejected_logratios))
 
         # ipo is the one variant defined on the LENGTH-NORMALIZED sequence log probs, so it needs its own
         # margin built from the per-token averages of the policy AND the reference sums (same token counts).
@@ -548,15 +547,15 @@ class KTOLoss(PreferenceLossBase):
             raise ValueError(f'KTO label count ({label_mask.shape[0]}) does not match the completion '
                              f'batch size ({policy_logps.shape[0]}).')
 
-        z_kl_value = (torch.as_tensor(z_kl, device=device, dtype=dtype).reshape(())
-                      if z_kl is not None else torch.zeros((), device=device, dtype=dtype))
+        z_kl_value = (
+            torch.as_tensor(z_kl, device=device, dtype=dtype).reshape(()) if z_kl is not None else torch.zeros(
+                (), device=device, dtype=dtype))
         logratios = policy_logps - reference_logps
         chosen_losses = 1 - torch.sigmoid(self.beta * (logratios[label_mask] - z_kl_value))
         rejected_losses = 1 - torch.sigmoid(self.beta * (z_kl_value - logratios[~label_mask]))
         # Either side may be empty (an all-desirable or all-undesirable batch); cat + mean handles that,
         # each side scaled by its imbalance-correcting weight.
-        losses = torch.cat(
-            (self.desirable_weight * chosen_losses, self.undesirable_weight * rejected_losses), 0)
+        losses = torch.cat((self.desirable_weight * chosen_losses, self.undesirable_weight * rejected_losses), 0)
         return LossOutput(loss=losses.mean(), num_tokens=0)
 
 

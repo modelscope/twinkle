@@ -188,7 +188,6 @@ class GptqQuantizer(CalibrationQuantizer):
         produce a checkpoint in the default format.
         """
         import inspect
-
         from optimum.gptq import GPTQQuantizer
 
         kwargs = dict(

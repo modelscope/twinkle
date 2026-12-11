@@ -168,21 +168,22 @@ def seed_from_env(default: int = 42) -> int:
 
 
 def collect(value: Any) -> Any:
-    """Resolve a maybe-lazy remote result to its value, through lists / tuples / dicts.
+    """Resolve a maybe-lazy remote result and any stashed references to their values.
 
     A method declared ``lazy_collect=True`` returns a pending handle under ray (``.result()``
     materialises it, raising the worker's exception here) and the plain value when it ran in this
-    process. Judged by the ``result`` attribute rather than an infra type, so this stays
-    importable without ray. Containers are rebuilt with their elements resolved, so a handle
-    nested inside a batch payload is caught too; anything else comes back as is. Callers that
-    consume the VALUE, or need a worker-side failure to fail THIS step, route through here.
+    process. Containers are rebuilt recursively, including references inside a stashed result;
+    anything else comes back as is. Callers that consume the VALUE route through here.
     """
     if hasattr(value, 'result'):
-        return value.result()
+        return collect(value.result())
     if isinstance(value, list):
         return [collect(item) for item in value]
     if isinstance(value, tuple):
         return tuple(collect(item) for item in value)
     if isinstance(value, dict):
         return {key: collect(item) for key, item in value.items()}
+    if type(value).__module__ == 'ray' and type(value).__name__ == 'ObjectRef':
+        import ray
+        return ray.get(value)
     return value

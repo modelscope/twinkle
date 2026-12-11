@@ -5,10 +5,9 @@ into the storage a CUDA graph captured. refer: verl (``verl/utils/vllm/vllm_fp8_
 import contextlib
 import inspect
 import math
+import torch
 from typing import Dict, List, Optional
 from unittest.mock import patch
-
-import torch
 
 from twinkle import get_logger
 
@@ -250,8 +249,8 @@ def process_fp8_weights_after_loading(layers, model=None, loaded_params=None) ->
             delattr(layer, _FP8_LIVE_ATTR)
 
 
-def _make_process_weights_after_loading_wrapper(original_fn,
-                                                replace_param_modules=('vllm.model_executor.layers.quantization.fp8',)):
+def _make_process_weights_after_loading_wrapper(
+    original_fn, replace_param_modules=('vllm.model_executor.layers.quantization.fp8', )):
     """Wrap a quant method's post-load hook so a later refit can restore the checkpoint layout.
 
     ``replace_param_modules`` must list every namespace whose ``replace_parameter`` the hook may
@@ -276,10 +275,8 @@ def _process_weights_after_loading_for_vllm14(self, layer) -> None:
     """Linear post-load for vLLM 0.18-0.19: same transformation as upstream, but without creating new
     ``Parameter`` objects that would drop the ``weight_loader`` attribute the refit needs."""
     from torch.nn import Parameter
-    from vllm.model_executor.layers.quantization.utils.fp8_utils import (
-        maybe_post_process_fp8_weight_block,
-        process_fp8_weight_block_strategy,
-    )
+    from vllm.model_executor.layers.quantization.utils.fp8_utils import (maybe_post_process_fp8_weight_block,
+                                                                         process_fp8_weight_block_strategy)
     from vllm.model_executor.parameter import BlockQuantScaleParameter, ModelWeightParameter
 
     assert self.block_quant and self.quant_config.is_checkpoint_fp8_serialized

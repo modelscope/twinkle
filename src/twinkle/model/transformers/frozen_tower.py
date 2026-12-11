@@ -2,12 +2,11 @@
 from __future__ import annotations
 
 import contextlib
+import torch
+import torch.nn as nn
 from collections.abc import Mapping
 from functools import wraps
 from types import MethodType
-
-import torch
-import torch.nn as nn
 
 _ORIGINAL_FORWARD_ATTR = '_twinkle_frozen_module_forward'
 
@@ -40,8 +39,9 @@ def patch_frozen_module(module: nn.Module, amp_dtype: torch.dtype | None = None)
         if requires_grad:
             requires_grad = any(parameter.requires_grad for parameter in self.parameters()) or _needs_input_grad(
                 (args, kwargs))
-        amp_ctx = (torch.autocast(device_type=next(self.parameters()).device.type, dtype=amp_dtype)
-                   if use_amp else contextlib.nullcontext())
+        amp_ctx = (
+            torch.autocast(device_type=next(self.parameters()).device.type, dtype=amp_dtype)
+            if use_amp else contextlib.nullcontext())
         with torch.set_grad_enabled(requires_grad), amp_ctx:
             return getattr(self, _ORIGINAL_FORWARD_ATTR)(*args, **kwargs)
 

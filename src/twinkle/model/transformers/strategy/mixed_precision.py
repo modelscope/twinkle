@@ -5,9 +5,8 @@ Only the native FSDP2 path consumes this sub-config; combinations whose effectiv
 ``output_dtype`` differs from ``param_dtype`` are rejected at strategy construction
 (see ``native_fsdp._check_mp_dtypes``).
 """
-from typing import Any
-
 import torch
+from typing import Any
 
 # The FSDP2 ``MixedPrecisionPolicy`` fields users may override. ``cast_forward_inputs``
 # is intentionally not exposed: it must stay aligned with ``param_dtype``.

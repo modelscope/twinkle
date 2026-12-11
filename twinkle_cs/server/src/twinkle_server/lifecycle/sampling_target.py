@@ -1,8 +1,8 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 from __future__ import annotations
-from typing import TYPE_CHECKING
 
 from twinkle_server.exceptions import RequestRejectedError, ResourceNotFoundError
+from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from twinkle_server.state import ServerState

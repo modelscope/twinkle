@@ -12,13 +12,12 @@ from .resource_manager import ResourceManager, _allocation_address
 # Exceptions meaning a dataclass field has no answer (ref scans leave it untouched); any other
 # exception is an accessor defect and must propagate, not hide the field behind a silent default.
 try:
-    from transformers.integrations.heterogeneity.configuration_utils import (
-        AmbiguousGlobalPerLayerAttributeError as _AmbiguousPerLayer,
-    )
+    from transformers.integrations.heterogeneity.configuration_utils import \
+        AmbiguousGlobalPerLayerAttributeError as _AmbiguousPerLayer
 except ImportError:  # transformers without the heterogeneity integration never raises it
     _AmbiguousPerLayer = None
-_FIELD_UNAVAILABLE = ((AttributeError, TypeError, NotImplementedError, _AmbiguousPerLayer) if _AmbiguousPerLayer
-                      else (AttributeError, TypeError, NotImplementedError))
+_FIELD_UNAVAILABLE = ((AttributeError, TypeError, NotImplementedError, _AmbiguousPerLayer) if _AmbiguousPerLayer else
+                      (AttributeError, TypeError, NotImplementedError))
 
 
 def worker_setup_hook() -> None:
@@ -27,6 +26,7 @@ def worker_setup_hook() -> None:
     from twinkle.utils.loader import run_worker_setup_hook
 
     run_worker_setup_hook()
+
 
 T = TypeVar('T')
 
@@ -77,8 +77,8 @@ class LazyCollect:
         self._notify_read()
         if not self._has_result:
             values = dict(fetched or {})
-            pending = list(dict.fromkeys(ref for ref in self._futures
-                                         if isinstance(ref, ray.ObjectRef) and ref not in values))
+            pending = list(
+                dict.fromkeys(ref for ref in self._futures if isinstance(ref, ray.ObjectRef) and ref not in values))
             if pending:
                 values.update(zip(pending, ray.get(pending, timeout=self._timeout)))
             result = [values[ref] if isinstance(ref, ray.ObjectRef) else ref for ref in self._futures]
@@ -142,9 +142,8 @@ class LazyCollect:
         """Project the return value remotely; the caller retains only the selected reference."""
         self._notify_read()
         remote = RayHelper._get_remote_component(_project_collected)
-        ref = remote.options(num_cpus=0).remote(
-            self._futures, self._method, self._collect_func, self.device_mesh, operation, arguments,
-            self._timeout)
+        ref = remote.options(num_cpus=0).remote(self._futures, self._method, self._collect_func, self.device_mesh,
+                                                operation, arguments, self._timeout)
         return LazyCollect([ref], 'none', self._collect_func, self.device_mesh, timeout=self._timeout)
 
     def __iter__(self):
@@ -169,12 +168,12 @@ class LazyCollect:
 
         self._notify_read()
         remote = RayHelper._get_remote_component(_split_collected)
-        refs = ray.get(remote.options(num_cpus=0).remote(
-            self._futures, self._method, self._collect_func, self.device_mesh, list(parts), self._timeout))
+        refs = ray.get(
+            remote.options(num_cpus=0).remote(self._futures, self._method, self._collect_func, self.device_mesh,
+                                              list(parts), self._timeout))
         # The returned list holds the slice refs themselves: ``ray.get`` of the outer ref opens the
         # list only, and an inner ObjectRef is passed through as a reference, not dereferenced.
-        return [LazyCollect([ref], 'none', self._collect_func, self.device_mesh, timeout=self._timeout)
-                for ref in refs]
+        return [LazyCollect([ref], 'none', self._collect_func, self.device_mesh, timeout=self._timeout) for ref in refs]
 
     def get(self, key, default=None):
         return self._project('get', key, default)
@@ -220,8 +219,12 @@ def _project_collected(futures, method, collect_func, device_mesh, operation, ar
             return kind, len(value)
         except TypeError:
             return 'scalar', None
-    operations = {'getitem': operator.getitem, 'get': lambda value, key, default: value.get(key, default),
-                  'contains': operator.contains, 'len': len}
+    operations = {
+        'getitem': operator.getitem,
+        'get': lambda value, key, default: value.get(key, default),
+        'contains': operator.contains,
+        'len': len
+    }
     return operations[operation](value, *arguments)
 
 
@@ -347,7 +350,7 @@ class RayHelper:
                 """``(group, slot, ranks)`` of every replica of every pool."""
                 return [(member['group'], member.get('slot'), tuple(member.get('ranks') or ()))
                         for pool in self.pools.values() for member in pool.values()]
-        
+
         registry_name = os.environ.get('TWINKLE_RAY_REGISTRY_NAME', 'config_registry')
         registry_namespace = os.environ.get('TWINKLE_RAY_NAMESPACE')
         try:
@@ -389,10 +392,11 @@ class RayHelper:
                 num_gpus = int(resources.pop('GPU')) if 'GPU' in resources else None
             # The setup hook must be installed here at the job level: Ray 2.56 accepts a per-actor
             # runtime_env's worker_process_setup_hook and then silently never calls it.
-            ray.init(ignore_reinit_error=True,
-                     resources=resources or None,
-                     num_gpus=num_gpus,
-                     runtime_env={'worker_process_setup_hook': 'twinkle.infra._ray.ray_helper.worker_setup_hook'})
+            ray.init(
+                ignore_reinit_error=True,
+                resources=resources or None,
+                num_gpus=num_gpus,
+                runtime_env={'worker_process_setup_hook': 'twinkle.infra._ray.ray_helper.worker_setup_hook'})
 
         # The session may have been restarted outside RayHelper (a raw ray.shutdown() + ray.init()):
         # invalidate the previous session's registry/actors/resource manager BEFORE reusing them.
@@ -402,20 +406,22 @@ class RayHelper:
             RayHelper.resource_manager = ResourceManager(nproc_per_node, ncpu_proc_per_node, device_groups)
         RayHelper.init_registry()
         manager = RayHelper.resource_manager
-        RayHelper.add_config(_GROUPS_KEY, {
-            config.name: {
-                'device_type': config.device_type,
-                'gpus_per_worker': getattr(config, 'gpus_per_worker', 1),
-                'placements': manager.get_group(config.name),
-            }
-            for config in manager.group_configs
-        })
+        RayHelper.add_config(
+            _GROUPS_KEY, {
+                config.name: {
+                    'device_type': config.device_type,
+                    'gpus_per_worker': getattr(config, 'gpus_per_worker', 1),
+                    'placements': manager.get_group(config.name),
+                }
+                for config in manager.group_configs
+            })
         RayHelper.add_config(_RANKS_KEY, getattr(manager, 'rank_placements', {}))
 
     @staticmethod
     def release_workers(actors):
         """Release process-owned replicas; retain failed handles for a later cleanup attempt."""
         import ray
+
         from ..continuous_work import worker_id_of
 
         failures = []
@@ -430,9 +436,8 @@ class RayHelper:
                 except ray.exceptions.ActorHandleNotFoundError:
                     # Unresolvable cross-session handle: kill is impossible, so drop it instead of
                     # retaining it to fail every later cleanup with the same error.
-                    get_logger().warning(
-                        'Dropping actor handle %s: not resolvable in the current Ray session.',
-                        worker_id_of(actor))
+                    get_logger().warning('Dropping actor handle %s: not resolvable in the current Ray session.',
+                                         worker_id_of(actor))
                     if actor in actors:
                         actors.remove(actor)
                     RayHelper._created_actors.remove(actor)
@@ -509,7 +514,9 @@ class RayHelper:
         return RayHelper.ray_inited() and ray._private.worker.global_worker.mode == ray._private.worker.WORKER_MODE
 
     @staticmethod
-    def execute_all_sync(method_name: str, workers_and_args: List[Tuple[Any, List[Any], Dict[str, Any]]], *,
+    def execute_all_sync(method_name: str,
+                         workers_and_args: List[Tuple[Any, List[Any], Dict[str, Any]]],
+                         *,
                          timeout=None):
         """Execute method and return results; ``timeout`` bounds the whole ``ray.get``."""
         import ray
@@ -571,26 +578,34 @@ class RayHelper:
                 raise ValueError('A constructor DeviceGroup must be a shared view with explicit node addresses.')
             devices = group.visible_devices
             devices = list(devices) if isinstance(devices, (list, tuple)) else [devices]
-            if len(devices) != len(group.node_addresses) * group.gpus_per_worker or any(
-                    device is None for device in devices):
+            if len(devices) != len(group.node_addresses) * group.gpus_per_worker or any(device is None
+                                                                                        for device in devices):
                 raise ValueError('Each shared worker needs a node address and its visible device selectors.')
             manager = RayHelper.resource_manager
-            groups = ({config.name: RayHelper.group_info(config.name) for config in manager.group_configs}
-                      if manager is not None else RayHelper.get_config(_GROUPS_KEY) or {})
-            allocations = [placement for info in groups.values()
-                           if info['device_type'].upper() == group.device_type.upper()
-                           for placement in info['placements']]
+            groups = ({
+                config.name: RayHelper.group_info(config.name)
+                for config in manager.group_configs
+            } if manager is not None else RayHelper.get_config(_GROUPS_KEY) or {})
+            allocations = [
+                placement for info in groups.values() if info['device_type'].upper() == group.device_type.upper()
+                for placement in info['placements']
+            ]
             placements = []
             for index, address in enumerate(group.node_addresses):
                 selectors = devices[index * group.gpus_per_worker:(index + 1) * group.gpus_per_worker]
-                matches = [placement for placement in allocations
-                           if placement.get('node_ip') == address
-                           and set(map(str, selectors)) <= set(map(str, placement.get('gpu_rank', ())))]
+                matches = [
+                    placement for placement in allocations if placement.get('node_ip') == address
+                    and set(map(str, selectors)) <= set(map(str, placement.get('gpu_rank', ())))
+                ]
                 if not matches:
-                    raise ValueError(f'Shared devices {selectors!r} on {address!r} are not in an initialized allocation.')
+                    raise ValueError(
+                        f'Shared devices {selectors!r} on {address!r} are not in an initialized allocation.')
                 placements.append(dict(matches[0], gpu_rank=selectors))
-            return {'device_type': group.device_type, 'gpus_per_worker': group.gpus_per_worker,
-                    'placements': placements}
+            return {
+                'device_type': group.device_type,
+                'gpus_per_worker': group.gpus_per_worker,
+                'placements': placements
+            }
         manager = RayHelper.resource_manager
         if manager is not None:
             config = manager.get_config(group)
@@ -708,8 +723,7 @@ class RayHelper:
                     fv = getattr(value, field.name)
                 except _FIELD_UNAVAILABLE:
                     continue
-                object.__setattr__(result, field.name,
-                                   RayHelper._resolve_arg_refs(fv, resolved))
+                object.__setattr__(result, field.name, RayHelper._resolve_arg_refs(fv, resolved))
             return result
         return value
 
@@ -826,14 +840,14 @@ class RayHelper:
 
     @staticmethod
     def _create_workers(worker_cls: Type[T],
-                       group: str,
-                       execute: Literal['all', 'peer', 'first'],
-                       *args,
-                       instance_id,
-                       extra_torch_kwargs: Optional[Dict[str, Any]] = None,
-                       max_concurrency: Optional[int] = None,
-                       placements: Optional[List[Dict[str, Any]]] = None,
-                       **kwargs) -> List[T]:
+                        group: str,
+                        execute: Literal['all', 'peer', 'first'],
+                        *args,
+                        instance_id,
+                        extra_torch_kwargs: Optional[Dict[str, Any]] = None,
+                        max_concurrency: Optional[int] = None,
+                        placements: Optional[List[Dict[str, Any]]] = None,
+                        **kwargs) -> List[T]:
         """Create one actor per placement of ``group`` (or per explicit ``placements``)."""
         import ray
         from ray.runtime_env import RuntimeEnv
@@ -892,6 +906,7 @@ class RayHelper:
                 env_vars['MASTER_PORT'] = str(port)
                 # Prevent Ray from overriding CUDA_VISIBLE_DEVICES set in runtime_env
                 # This is critical for multi-GPU workers (gpus_per_worker > 1)
+                Platform.get_platform(device_type_upper).set_extra_envs(env_vars)
                 env_vars.update(ResourceManager.noset_env())
             if max_concurrency is not None:
                 # Read back in the worker to size the thread pool that runs

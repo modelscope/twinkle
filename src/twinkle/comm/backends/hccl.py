@@ -6,11 +6,11 @@ share the HCCL socket port layout: pass ``socket_env`` whenever any rank may hav
 or ranks with different layouts time out in the group's first collective.
 """
 from __future__ import annotations
-import uuid
-from datetime import timedelta
 
 import torch
 import torch.distributed as dist
+import uuid
+from datetime import timedelta
 
 from ..base import Communicator, ReduceOp, Rendezvous, Work, normalize_device
 
@@ -64,8 +64,14 @@ class HCCLCommunicator(Communicator):
         return self._pg
 
     @classmethod
-    def _create(cls, rendezvous: Rendezvous, rank: int, world_size: int, device: torch.device, *,
-                timeout: timedelta, socket_env: dict[str, str] | None = None) -> HCCLCommunicator:
+    def _create(cls,
+                rendezvous: Rendezvous,
+                rank: int,
+                world_size: int,
+                device: torch.device,
+                *,
+                timeout: timedelta,
+                socket_env: dict[str, str] | None = None) -> HCCLCommunicator:
         if device.type != 'npu':
             raise ValueError(f'hccl communicator needs an npu device, got {device}')
         try:

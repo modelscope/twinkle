@@ -2,6 +2,7 @@
 """Resource (CPU/Memory/GPU) observable gauges; psutil/pynvml are optional -- missing
 sources report no data and the collector never raises."""
 from __future__ import annotations
+
 import fcntl
 import os
 import tempfile
@@ -9,9 +10,9 @@ from collections.abc import Iterator
 from functools import cached_property
 from hashlib import sha256
 from pathlib import Path
+from twinkle_server.config.telemetry import TelemetryConfig
 from typing import Any
 
-from twinkle_server.config.telemetry import TelemetryConfig
 from .correlation import telemetry_node
 from .provider import get_meter
 

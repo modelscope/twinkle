@@ -27,7 +27,8 @@ HARD CEILING: {budget} chars. If core facts fit in far fewer chars, output fewer
 
 
 class Summarizer:
-    """Base summarizer with progressive distillation via llm_backup; subclasses set ``system_prompt``, ``user_prompt_template`` and ``lora_path``.
+    """Base summarizer with progressive distillation via llm_backup; subclasses set ``system_prompt``,
+    ``user_prompt_template`` and ``lora_path``.
 
     Teacher is a global OpenAI-compatible API configured via env vars:
     LLM_BACKUP_MODEL, LLM_BACKUP_API_KEY, LLM_BACKUP_BASE_URL.
@@ -120,7 +121,9 @@ class Summarizer:
     # Student sampling (decorated with llm_backup).
     @llm_backup(key_params=['query'])
     def _sample(self, trajectory, sampling_params, query: str = None) -> str:
-        """Student model: trajectory + sampling_params -> raw text; ``llm_backup`` reads this signature by name, so keep it."""
+        """Student model: trajectory + sampling_params -> raw text; ``llm_backup`` reads this signature by name, so keep
+        it.
+        """
         if self._rollout is None:
             self._rollout = MultiTurnRollout(self._backend, **self._rollout_kwargs)
         # Per-call params ride the trajectory: the rollout reads ``user_data.sampling_params``

@@ -5,7 +5,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 from twinkle import Platform, get_logger, requires
 from twinkle.data_format.sampling import (PoolingParams, PoolingResponse, SampledSequence, SampleResponse,
-                                           SamplingParams, StopReason, pooling_to_list)
+                                          SamplingParams, StopReason, pooling_to_list)
 from twinkle.sampler.base_engine import BaseSamplerEngine
 
 logger = get_logger()
@@ -96,10 +96,9 @@ class SGLangEngine(BaseSamplerEngine):
         unknown = sorted(key for key in engine_kwargs if key not in accepted)
         if unknown:
             import sglang
-            logger.warning(
-                f'sglang {getattr(sglang, "__version__", "?")} does not accept engine argument(s) '
-                f'{unknown}; dropping them. These are retired or renamed knobs, and one left at its '
-                'config default must not stop the engine from starting.')
+            logger.warning(f'sglang {getattr(sglang, "__version__", "?")} does not accept engine argument(s) '
+                           f'{unknown}; dropping them. These are retired or renamed knobs, and one left at its '
+                           'config default must not stop the engine from starting.')
         return {key: value for key, value in engine_kwargs.items() if key not in unknown}
 
     @property
@@ -120,7 +119,8 @@ class SGLangEngine(BaseSamplerEngine):
     # Core Sampling API
 
     async def abort_request(self, request_id: str) -> None:
-        """Abort an in-flight request (``rid`` from :meth:`sample`); it returns finish reason ``'abort'`` + partial tokens.
+        """Abort an in-flight request (``rid`` from :meth:`sample`); it returns finish reason ``'abort'`` + partial
+        tokens.
 
         sglang's abort API is sync in some releases and a coroutine in others, so await only an
         awaitable result -- awaiting a sync abort's ``None`` raises ``TypeError``.
@@ -192,16 +192,15 @@ class SGLangEngine(BaseSamplerEngine):
         for output in outputs:
             meta = output.get('meta_info') or {}
             tokens = self._output_token_ids(meta, output)
-            seq_logprobs, seq_logprob_tokens = self._sequence_logprobs_and_tokens(
-                meta, tokens, sampling_params.logprobs)
+            seq_logprobs, seq_logprob_tokens = self._sequence_logprobs_and_tokens(meta, tokens,
+                                                                                  sampling_params.logprobs)
             sequences.append(
                 SampledSequence(
                     stop_reason=self._map_finish_reason(meta.get('finish_reason')),
                     tokens=tokens,
                     logprobs=seq_logprobs,
                     logprob_tokens=seq_logprob_tokens,
-                )
-            )
+                ))
 
         # Prompt logprobs describe the shared prompt, so they are the same on every sample.
         first_meta = (outputs[0].get('meta_info') or {}) if outputs else {}
@@ -297,7 +296,8 @@ class SGLangEngine(BaseSamplerEngine):
 
         if len(input_ids) != len(layouts):
             raise ValueError(f'encode_decision got {len(input_ids)} records but {len(layouts)} layouts')
-        request = EmbeddingReqInput(input_ids=[list(ids) for ids in input_ids], decision_layout=[list(l) for l in layouts])
+        request = EmbeddingReqInput(
+            input_ids=[list(ids) for ids in input_ids], decision_layout=[list(layout) for layout in layouts])
         generator = self._manager.generate_request(request, None)
         output = await generator.__anext__()
         rets = output if isinstance(output, list) else [output]
@@ -308,9 +308,8 @@ class SGLangEngine(BaseSamplerEngine):
         for index, ret in enumerate(rets):
             scores = ret.get('embedding') if isinstance(ret, dict) else None
             if not scores:
-                raise RuntimeError(
-                    f'the sglang decision pooler scored no options for record {index}; the decision '
-                    'layout did not match the prompt it read.')
+                raise RuntimeError(f'the sglang decision pooler scored no options for record {index}; the decision '
+                                   'layout did not match the prompt it read.')
             logits.append([float(value) for value in scores])
         return logits
 
@@ -371,16 +370,15 @@ class SGLangEngine(BaseSamplerEngine):
         return [int(entry[1]) for entry in token_logprobs]
 
     @classmethod
-    def _sequence_logprobs(
-        cls, meta: Dict[str, Any], tokens: List[int], logprobs_k: int | None
-    ) -> List[List[Tuple[int, float]]] | None:
+    def _sequence_logprobs(cls, meta: Dict[str, Any], tokens: List[int],
+                           logprobs_k: int | None) -> List[List[Tuple[int, float]]] | None:
         """Return each sampled token first, followed by its requested alternatives."""
         return cls._sequence_logprobs_and_tokens(meta, tokens, logprobs_k)[0]
 
     @classmethod
     def _sequence_logprobs_and_tokens(
-        cls, meta: dict[str, Any], tokens: list[int], logprobs_k: int | None
-    ) -> tuple[list[list[tuple[int, float]]] | None, list[list[str]] | None]:
+            cls, meta: dict[str, Any], tokens: list[int],
+            logprobs_k: int | None) -> tuple[list[list[tuple[int, float]]] | None, list[list[str]] | None]:
         """``(logprobs, token_texts)`` built in one pass so the texts stay aligned entry-for-entry;
         a triple without text falls back to the token id string."""
         if logprobs_k is None:
@@ -518,7 +516,9 @@ class SGLangEngine(BaseSamplerEngine):
         else:
             logger.info('delta round carried no flushes: the rollout weights are unchanged')
 
-    async def _flush_bucket(self, bucket: List[Tuple[str, torch.Tensor]], flush_cache: bool,
+    async def _flush_bucket(self,
+                            bucket: List[Tuple[str, torch.Tensor]],
+                            flush_cache: bool,
                             load_format: Optional[str] = None) -> None:
         """Hand one bucket to sglang, which forwards it to the TP workers as device IPC handles.
 
@@ -536,8 +536,9 @@ class SGLangEngine(BaseSamplerEngine):
         device = torch.device(Platform.get_local_device())
         staged = [(name, tensor.detach().to(device)) for name, tensor in bucket]
         request = UpdateWeightsFromTensorReqInput(
-            serialized_named_tensors=[MultiprocessingSerializer.serialize(staged)
-                                      for _ in range(self.tensor_parallel_size)],
+            serialized_named_tensors=[
+                MultiprocessingSerializer.serialize(staged) for _ in range(self.tensor_parallel_size)
+            ],
             load_format=load_format,
             flush_cache=flush_cache,
         )

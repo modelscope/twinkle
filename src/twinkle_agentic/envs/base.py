@@ -1,4 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
+import shlex
 import threading
 import time
 from abc import ABC, abstractmethod
@@ -26,8 +27,10 @@ def _record_tool_exec(episode_id: str, n: int) -> None:
     if not root:
         return
     rank = int(os.environ.get('RANK') or os.environ.get('LOCAL_RANK') or 0)
-    append_probe('TWINKLE_ROLLOUT_TRAJ_DUMP', f'tool_counts.rank{rank}.jsonl',
-                 {'episode_id': episode_id, 'executed': int(n)})
+    append_probe('TWINKLE_ROLLOUT_TRAJ_DUMP', f'tool_counts.rank{rank}.jsonl', {
+        'episode_id': episode_id,
+        'executed': int(n)
+    })
 
 
 # What run_script returns when it had to kill the script; 124 matches GNU ``timeout``.
@@ -147,9 +150,9 @@ class NoSlot:
 
 
 class _Session:
-    __slots__ = ('state', 'reward', 'rewarded', 'touched', 'script_inflight')
+    __slots__ = ('state', 'reward', 'rewarded', 'touched', 'script_inflight', 'env')
 
-    def __init__(self, state: Any):
+    def __init__(self, state: Any, env: Optional[Dict[str, str]] = None):
         self.state = state
         self.reward = 0.0
         #: Whether any step ever carried a reward: ``close`` tells a never-scored session's 0.0
@@ -159,6 +162,17 @@ class _Session:
         #: A whole script is executing in this session; idle reaping must skip it since
         #: ``touched`` only refreshes on env method calls.
         self.script_inflight = False
+        #: Environment variables every script of this session sees (see ``run_script``).
+        self.env = dict(env or {})
+
+
+def _exported(source: str, interpreter: str, env: Dict[str, str]) -> str:
+    """``source`` behind the session's environment variables, set in the script's own language."""
+    if not env:
+        return source
+    if interpreter == 'python':
+        return f'import os\nos.environ.update({env!r})\n{source}'
+    return ''.join(f'export {name}={shlex.quote(value)}\n' for name, value in env.items()) + source
 
 
 class Env(ABC):
@@ -174,7 +188,7 @@ class Env(ABC):
     """
     # ``close(episode_id)`` is a per-episode business call, not teardown; only ``shutdown``
     # releases the owned workers.
-    _lifecycle = ('shutdown',)
+    _lifecycle = ('shutdown', )
 
     #: Snapshot truncation budget (files, per-file bytes, total bytes, skipped dirs); class
     #: attributes so a subclass overrides them once instead of at every construction site.
@@ -208,7 +222,11 @@ class Env(ABC):
     def _step(self, state: Any, tool_name: str, arguments: Dict[str, Any]) -> StepResult:
         """Run one tool call in the episode."""
 
-    def _run_script(self, state: Any, source: str, interpreter: str, timeout: Optional[float],
+    def _run_script(self,
+                    state: Any,
+                    source: str,
+                    interpreter: str,
+                    timeout: Optional[float],
                     cap_memory: bool = True) -> Tuple[int, str]:
         raise NotImplementedError(f'{type(self).__name__} cannot run scripts; act through its tools instead.')
 
@@ -231,20 +249,27 @@ class Env(ABC):
     def _close_idle_sessions(self) -> None:
         now = time.monotonic()
         with self._sessions_lock:
-            idle = [eid for eid, session in self._sessions.items()
-                    if not session.script_inflight and now - session.touched > self.session_idle_timeout]
+            idle = [
+                eid for eid, session in self._sessions.items()
+                if not session.script_inflight and now - session.touched > self.session_idle_timeout
+            ]
         for eid in idle:
             logger.warning(f'{type(self).__name__}: closing session {eid!r}, idle for over '
                            f'{self.session_idle_timeout:.0f}s.')
             self.close(eid)
 
     @remote_function(enable_continous_work=True, sticky_key='episode_id')
-    def reset(self, episode_id: str, traj: Optional[Trajectory] = None, wait: Optional[float] = None) -> Any:
+    def reset(self,
+              episode_id: str,
+              traj: Optional[Trajectory] = None,
+              wait: Optional[float] = None,
+              env: Optional[Dict[str, str]] = None) -> Any:
         """Open the episode's session (closing an earlier one under the same id); returns the first observation.
 
         ``wait`` overrides :attr:`session_wait_timeout` for this call: a positive number waits
         then raises ``TimeoutError``; ``None`` inherits the instance default (which may wait
         forever); ``0`` returns :class:`NoSlot` immediately when every permit is taken.
+        ``env`` names environment variables every script the session runs sees (:meth:`run_script`).
         """
         self._close_idle_sessions()
         if episode_id in self._sessions:
@@ -261,12 +286,11 @@ class Env(ABC):
                 now = time.monotonic()
                 holders = sorted((eid, now - session.touched) for eid, session in self._sessions.items())
             detail = ', '.join(f'{eid} idle {age:.0f}s' for eid, age in holders[:8])
-            raise TimeoutError(
-                f'{type(self).__name__}: no free session within {effective:.0f}s '
-                f'({self._max_sessions} permits, {len(holders)} sessions registered). '
-                f'Holders: {detail or "none"}. '
-                'Fewer registered sessions than permits means the missing permits are held by resets '
-                'still inside _open, or were stranded by an earlier overwrite.')
+            raise TimeoutError(f'{type(self).__name__}: no free session within {effective:.0f}s '
+                               f'({self._max_sessions} permits, {len(holders)} sessions registered). '
+                               f'Holders: {detail or "none"}. '
+                               'Fewer registered sessions than permits means the missing permits are held by resets '
+                               'still inside _open, or were stranded by an earlier overwrite.')
         try:
             state, result = self._open(traj)
         except BaseException:
@@ -274,15 +298,17 @@ class Env(ABC):
             raise
         with self._sessions_lock:
             displaced = self._sessions.get(episode_id)
-            self._sessions[episode_id] = _Session(state)
+            self._sessions[episode_id] = _Session(state, env)
         if displaced is not None:
             # The displaced entry holds its own permit; close() only sees the surviving entry,
             # so release here or each concurrent-reset overwrite strands one permit.
             try:
                 self._close(displaced.state)
             except Exception:  # noqa
-                logger.warning(f'{type(self).__name__}: closing the session displaced by a concurrent '
-                               f'reset of episode {episode_id!r} failed.', exc_info=True)
+                logger.warning(
+                    f'{type(self).__name__}: closing the session displaced by a concurrent '
+                    f'reset of episode {episode_id!r} failed.',
+                    exc_info=True)
             finally:
                 self._session_slots.release()
         return result
@@ -334,12 +360,15 @@ class Env(ABC):
 
         Returns:
             ``(exit_code, output)``; output is stdout followed by stderr. A non-zero exit code
-            is the only failure signal; a timeout yields :data:`TIMEOUT_EXIT_CODE`.
+            is the only failure signal; a timeout yields :data:`TIMEOUT_EXIT_CODE`. The session's
+            environment variables (``reset(env=...)``) are set ahead of the script, in the script's
+            own language (so a python script cannot then start with a ``from __future__`` import).
         """
         session = self._session(episode_id)
         session.script_inflight = True
         try:
-            return self._run_script(session.state, source, interpreter, timeout, cap_memory)
+            return self._run_script(session.state, _exported(source, interpreter, session.env), interpreter, timeout,
+                                    cap_memory)
         finally:
             session.script_inflight = False
 

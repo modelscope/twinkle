@@ -1,21 +1,22 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 
 from __future__ import annotations
+
 import asyncio
 from collections.abc import Iterator
 from dataclasses import dataclass
-
-from twinkle.protocol.types.data import WireInputFeature, WireInputs
-from twinkle.template.contract import feature_has_media
 from twinkle_server.deployment import build_deployment_app
 from twinkle_server.exceptions import InputTokensExceededError, ResourceNotFoundError
 from twinkle_server.lifecycle.proxy import ForwardedReply, ForwardedRequest
 from twinkle_server.task_queue.types import ExecutionScope
 
+from twinkle.protocol.types.data import WireInputFeature, WireInputs
+from twinkle.template.contract import feature_has_media
+
 
 def request_execution_scope(request) -> ExecutionScope | None:
     """Internal ASGI metadata, absent for direct standalone endpoint calls."""
-    return request.scope.get("state", {}).get("execution_scope")
+    return request.scope.get('state', {}).get('execution_scope')
 
 
 def validate_prompt_lengths(owner, lengths) -> None:
@@ -49,6 +50,7 @@ class SamplingOperation:
 
 
 class SamplerRuntime:
+
     def __init__(self, owner):
         self.owner = owner
         self._operations: dict[str, SamplingOperation] = {}
@@ -75,7 +77,7 @@ class SamplerRuntime:
     async def invoke(self, ticket: str, payload: ForwardedRequest, stream_queue=None) -> ForwardedReply:
         """Return the HTTP reply early while retaining every actual generation job."""
         if ticket in self._operations:
-            raise ResourceNotFoundError("Sampling request was already dispatched")
+            raise ResourceNotFoundError('Sampling request was already dispatched')
         if self._rpc_app is None:
             from .tinker_handlers import _register_tinker_sampler_routes
             from .twinkle_handlers import _register_twinkle_sampler_routes
@@ -84,33 +86,33 @@ class SamplerRuntime:
                 _register_tinker_sampler_routes(app, lambda: self.owner)
                 _register_twinkle_sampler_routes(app, lambda: self.owner)
 
-            self._rpc_app = build_deployment_app("Sampler", routes)
+            self._rpc_app = build_deployment_app('Sampler', routes)
         loop = asyncio.get_running_loop()
         reply = loop.create_future()
         record = SamplingOperation(ExecutionScope())
         self._operations[ticket] = record
 
         async def dispatch():
-            response: ForwardedReply = {"status": 500, "headers": [], "body": b""}
+            response: ForwardedReply = {'status': 500, 'headers': [], 'body': b''}
             sent = False
 
             async def receive():
                 nonlocal sent
                 if not sent:
                     sent = True
-                    return {"type": "http.request", "body": payload["body"], "more_body": False}
+                    return {'type': 'http.request', 'body': payload['body'], 'more_body': False}
                 await asyncio.Event().wait()
 
             async def send(message):
-                if message["type"] == "http.response.start":
-                    response["status"] = message["status"]
-                    response["headers"] = message["headers"]
+                if message['type'] == 'http.response.start':
+                    response['status'] = message['status']
+                    response['headers'] = message['headers']
                     if stream_queue is not None and not reply.done():
                         reply.set_result(dict(response))
-                elif message["type"] == "http.response.body":
-                    chunk = message.get("body", b"")
+                elif message['type'] == 'http.response.body':
+                    chunk = message.get('body', b'')
                     if stream_queue is None:
-                        response["body"] += chunk
+                        response['body'] += chunk
                     elif chunk:
                         try:
                             await stream_queue.put_async(chunk)
@@ -118,22 +120,26 @@ class SamplerRuntime:
                             pass  # Keep draining generation after an HTTP consumer disconnects.
 
             scope = {
-                "type": "http",
-                "state": {"execution_scope": record.scope},
-                "asgi": {"version": "3.0"},
-                "http_version": "1.1",
-                "scheme": "http",
-                "method": payload["method"],
-                "path": "/" + payload["endpoint"],
-                "raw_path": ("/" + payload["endpoint"]).encode(),
-                "root_path": "",
-                "query_string": payload.get("query_string", b""),
-                "headers": payload["headers"],
-                "server": ("sampler", 80),
-                "client": ("controller", 0),
+                'type': 'http',
+                'state': {
+                    'execution_scope': record.scope
+                },
+                'asgi': {
+                    'version': '3.0'
+                },
+                'http_version': '1.1',
+                'scheme': 'http',
+                'method': payload['method'],
+                'path': '/' + payload['endpoint'],
+                'raw_path': ('/' + payload['endpoint']).encode(),
+                'root_path': '',
+                'query_string': payload.get('query_string', b''),
+                'headers': payload['headers'],
+                'server': ('sampler', 80),
+                'client': ('controller', 0),
             }
-            if "checkpoint_path" in payload:
-                scope["state"]["checkpoint_path"] = payload["checkpoint_path"]
+            if 'checkpoint_path' in payload:
+                scope['state']['checkpoint_path'] = payload['checkpoint_path']
             try:
                 await self._rpc_app(scope, receive, send)
                 if not reply.done():
@@ -159,7 +165,7 @@ class SamplerRuntime:
         """Check physical completion without holding a Serve slot while generation runs."""
         record = self._operations.get(ticket)
         if record is None:
-            raise ResourceNotFoundError("Unknown sampling operation")
+            raise ResourceNotFoundError('Unknown sampling operation')
         if not record.task.done():
             return False
         record.task.result()
@@ -167,22 +173,14 @@ class SamplerRuntime:
         self._operations.pop(ticket, None)
         return True
 
-    async def install_base_weights(self, path):
-        from .weights import resolve_sampler_weights
-
-        await self.owner.sampling_guard.run(
-            lambda: resolve_sampler_weights(self.owner, path, full_checkpoint=True), exclusive=True
-        )
-
     async def runtime_identity(self):
         import ray
 
-        actors = getattr(self.owner.sampler, "_actors", ())
+        actors = getattr(self.owner.sampler, '_actors', ())
         states = await asyncio.to_thread(
-            lambda: [ray._private.state.actors(actor._actor_id.hex()).get("State") for actor in actors]
-        )
+            lambda: [ray._private.state.actors(actor._actor_id.hex()).get('State') for actor in actors])
         return {
-            "unhealthy": self.owner.sampling_guard._closed
-            or self.owner.sampling_guard._weights_error is not None
-            or any(state != "ALIVE" for state in states)
+            'unhealthy':
+            self.owner.sampling_guard._closed or self.owner.sampling_guard._weights_error is not None
+            or any(state != 'ALIVE' for state in states)
         }

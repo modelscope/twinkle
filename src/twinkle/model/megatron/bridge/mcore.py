@@ -16,8 +16,9 @@ class MCoreBridgeBackend:
         # TODO: MLLM
         return False
 
-    def build_model_config(self, hf_config: Any, parallel_kwargs: Dict[str, Any], strategy: Any, **kwargs) -> Any:
+    def build_model_config(self, hf_config: Any, parallel_kwargs: dict[str, Any], strategy: Any, **kwargs) -> Any:
         from mcore_bridge import ModelConfig, hf_to_mcore_config
+
         from twinkle import Platform
         from twinkle.model.megatron.strategy.megatron import finalize_model_grads_for_lora
 
@@ -27,14 +28,15 @@ class MCoreBridgeBackend:
         config_kwargs = hf_to_mcore_config(hf_config)
         # Preserve a checkpoint's classification head instead of constructing a
         # vocabulary-sized language-model output layer and skipping score weights.
-        if any(name.endswith('ForSequenceClassification')
-               for name in (getattr(hf_config, 'architectures', None) or [])):
+        if any(
+                name.endswith('ForSequenceClassification')
+                for name in (getattr(hf_config, 'architectures', None) or [])):
             if kwargs.get('task_type', 'seq_cls') != 'seq_cls':
                 raise ValueError('A sequence-classification checkpoint requires task_type=seq_cls.')
             if kwargs.get('num_labels', hf_config.num_labels) != hf_config.num_labels:
                 raise ValueError('num_labels must match the persisted classification head.')
-            kwargs.update(task_type='seq_cls', num_labels=hf_config.num_labels,
-                          untie_embeddings_and_output_weights=True)
+            kwargs.update(
+                task_type='seq_cls', num_labels=hf_config.num_labels, untie_embeddings_and_output_weights=True)
         config_kwargs.update(kwargs)
         # per-token-mean grad normalization (mcore default is False; twinkle forces True).
         if 'calculate_per_token_loss' not in config_kwargs:
@@ -63,7 +65,7 @@ class MCoreBridgeBackend:
         Platform.get_platform().configure_model_config(model_config)
         return model_config
 
-    def create_model(self, config: Any, model_dir: str, *, load_weights: bool, move_to_gpu) -> List[Any]:
+    def create_model(self, config: Any, model_dir: str, *, load_weights: bool, move_to_gpu) -> list[Any]:
         import torch.distributed as dist
         from mcore_bridge import get_mcore_model
 

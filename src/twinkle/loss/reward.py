@@ -1,5 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Pairwise Bradley-Terry reward-model loss; the batch must be interleaved ``[chosen_1, rejected_1, chosen_2, rejected_2, ...]`` and the loss reads one scalar score per sequence from ``outputs['logits']``.
+"""Pairwise Bradley-Terry reward-model loss; the batch must be interleaved ``[chosen_1, rejected_1, chosen_2,
+rejected_2, ...]`` and the loss reads one scalar score per sequence from ``outputs['logits']``.
 """
 from typing import TYPE_CHECKING
 
@@ -31,7 +32,7 @@ class RewardLoss(Loss):
         return len(indices) / len(inputs)
 
     def __call__(self, inputs, outputs, **kwargs) -> LossOutput:
-        import torch
+        import torch  # noqa: F811 - runtime import; the module-level one is TYPE_CHECKING only
         import torch.nn.functional as F
 
         logits = outputs['logits']

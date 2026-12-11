@@ -11,8 +11,9 @@ from typing import Any
 from twinkle import get_logger
 from twinkle.protocol.types.training import Cursor, TrainingRun, TrainingRunsResponse
 from twinkle.utils.parallel import FileLock, acquire_lock, release_lock
-from .paths import (SAVE_DIR_POINTER_KEY, TRAIN_RUN_INFO_FILENAME, TWINKLE_DEFAULT_SAVE_DIR, _hash_token,
-                    _resolve_client_save_dir, ensure_inside, validate_ownership)
+from .paths import (MODEL_OWNER_HMAC, MODEL_OWNER_SCHEME, SAVE_DIR_POINTER_KEY, TRAIN_RUN_INFO_FILENAME,
+                    TWINKLE_DEFAULT_SAVE_DIR, _hash_token, _resolve_client_save_dir, _token_fingerprint, ensure_inside,
+                    validate_ownership)
 
 logger = get_logger()
 
@@ -89,7 +90,7 @@ class TrainingRunManager:
                 self._write_json_atomic(pointer_path, pointer_data)
 
     @staticmethod
-    def _write_json_atomic(path: Path, data: dict[str, Any]) -> None:
+    def _write_json_atomic(path: Path, data: dict[str, Any], *, preserve_mtime: bool = False) -> None:
         """Replace a complete JSON file, leaving the previous file on failure."""
         pending: Path | None = None
         try:
@@ -98,6 +99,9 @@ class TrainingRunManager:
                 pending = Path(stream.name)
                 json.dump(data, stream, indent=2)
                 stream.flush()
+                if preserve_mtime:
+                    previous = path.stat()
+                    os.utime(stream.fileno(), ns=(previous.st_atime_ns, previous.st_mtime_ns))
                 os.fsync(stream.fileno())
             os.replace(pending, path)
         finally:
@@ -109,13 +113,14 @@ class TrainingRunManager:
         lora = run_config.lora_config
         new_data = TrainingRun(
             training_run_id=model_id,
-            model_owner=self.token,
+            model_owner=_token_fingerprint(self.token),
             base_model=run_config.base_model,
             user_metadata=run_config.user_metadata,
             is_lora=lora is not None,
             lora_rank=lora.rank if lora else None,
             last_request_time=datetime.now(),
         ).model_dump(mode='json')
+        new_data[MODEL_OWNER_SCHEME] = MODEL_OWNER_HMAC
         if lora:
             new_data.update(train_unembed=lora.train_unembed, train_mlp=lora.train_mlp, train_attn=lora.train_attn)
         save_dir = getattr(run_config, 'save_dir', None)
@@ -131,8 +136,10 @@ class TrainingRunManager:
         return TrainingRun.model_validate(data)
 
     def get_with_permission(self, model_id: str) -> TrainingRun | None:
-        run = self.get(model_id)
-        return run if run and validate_ownership(self.token, run.model_owner) else None
+        data = self._read_info(model_id)
+        if not data or not validate_ownership(self.token, data.get('model_owner', ''), data.get(MODEL_OWNER_SCHEME)):
+            return None
+        return TrainingRun.model_validate(data)
 
     def set_last_checkpoint(self, model_id: str, checkpoint: dict | None, *, is_sampler: bool) -> None:
         """Commit one checkpoint pointer without rewriting the run's storage location."""
@@ -177,7 +184,7 @@ class TrainingRunManager:
         # All runs in the token directory belong to this user
         runs = []
         for d in candidates:
-            run = self.get(d.name)
+            run = self.get_with_permission(d.name)
             if run:
                 runs.append(run)
 

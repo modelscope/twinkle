@@ -6,8 +6,7 @@ from typing import Any, Dict, Literal, Mapping, Optional
 from twinkle import DeviceMesh
 from twinkle.model.state_dict_utils import collect_local_state, key_belongs_to_adapter
 from twinkle.utils import get_logger
-from .base import TransformerStrategyBase
-from .base import fsdp_pretrained_load_context
+from .base import TransformerStrategyBase, fsdp_pretrained_load_context
 
 logger = get_logger()
 
@@ -195,6 +194,7 @@ class AccelerateStrategy(TransformerStrategyBase):
         Re-calling either direction is harmless. Passing neither piece still releases the cache.
         """
         import torch
+
         from twinkle.model.offload import move_optimizer_state, record_offload, release_caching_allocator
         if not offload_model and optimizer is None:
             record_offload(self, model=False, optimizer=False)
@@ -253,13 +253,13 @@ class AccelerateStrategy(TransformerStrategyBase):
             result = self.accelerator.prepare(model, *args)
         # ``Accelerator.prepare`` returns a lone argument bare, so the container's type says
         # nothing about what was prepared; do not test for a tuple here.
-        prepared = result if isinstance(result, (tuple, list)) else (result,)
+        prepared = result if isinstance(result, (tuple, list)) else (result, )
         for optimizer in prepared[1:]:
             if isinstance(optimizer, torch.optim.Optimizer):
                 # Repair first, then record: the map has to describe an optimizer whose entries are
                 # the model's own objects, and an argument would be evaluated before the call.
-                self._rebind_unsharded_optimizer_params(
-                    prepared[0], optimizer, self.__dict__.get('_optimizer_param_names'))
+                self._rebind_unsharded_optimizer_params(prepared[0], optimizer,
+                                                        self.__dict__.get('_optimizer_param_names'))
                 self._remember_optimizer_params(prepared[0], optimizer)
         self._init_fsdp_dtype_bookkeeping(prepared[0])
         return result
@@ -273,8 +273,9 @@ class AccelerateStrategy(TransformerStrategyBase):
         """
         import torch
 
-        clone_off = (isinstance(model, torch.nn.parallel.DistributedDataParallel) and not torch.is_grad_enabled()
-                     and getattr(model, '_ddp_sink_clone', False))
+        clone_off = (
+            isinstance(model, torch.nn.parallel.DistributedDataParallel) and not torch.is_grad_enabled()
+            and getattr(model, '_ddp_sink_clone', False))
         if clone_off:
             model._set_ddp_sink_clone(False)
         try:
@@ -333,8 +334,8 @@ class AccelerateStrategy(TransformerStrategyBase):
             fresh = torch.nn.Parameter(param.detach().clone(), requires_grad=True)
             setattr(module, attribute, fresh)
             partner = by_name.get(partner_name)
-            group = next((group for group in groups if partner is not None
-                          and any(item is partner for item in group['params'])), None)
+            group = next((group for group in groups if partner is not None and any(item is partner
+                                                                                   for item in group['params'])), None)
             if group is None and groups:
                 group = groups[0]
             if group is not None:
@@ -383,8 +384,11 @@ class AccelerateStrategy(TransformerStrategyBase):
             return
         model_params = list(model.named_parameters())
         optimizer_ids = {id(param) for group in param_groups for param in group['params']}
-        stale = [param for group in param_groups for param in group['params'] if id(param) not in
-                 {id(owned) for _, owned in model_params}]
+        stale = [
+            param for group in param_groups for param in group['params']
+            if id(param) not in {id(owned)
+                                 for _, owned in model_params}
+        ]
         if not stale:
             return
         named = dict(model_params)
@@ -404,8 +408,7 @@ class AccelerateStrategy(TransformerStrategyBase):
         taken = {id(param) for param in replacement.values()}
         if remaining:
             candidates = [
-                param for _, param in model_params
-                if param.requires_grad and not isinstance(param, DTensor)
+                param for _, param in model_params if param.requires_grad and not isinstance(param, DTensor)
                 and id(param) not in optimizer_ids and id(param) not in taken
             ]
 
@@ -452,8 +455,7 @@ class AccelerateStrategy(TransformerStrategyBase):
         # load, missing base keys are normal -- only absent adapter keys are a defect.
         unexpected = list(getattr(load_result, 'unexpected_keys', []) or [])
         absent = [
-            key for key in (getattr(load_result, 'missing_keys', []) or [])
-            if 'lora_' in key or key in adapter_weights
+            key for key in (getattr(load_result, 'missing_keys', []) or []) if 'lora_' in key or key in adapter_weights
         ]
         logger.info(f'Loaded adapter "{adapter_name}": {len(adapter_weights)} tensors, '
                     f'{len(absent)} adapter keys absent, {len(unexpected)} unexpected.')
@@ -512,8 +514,7 @@ class AccelerateStrategy(TransformerStrategyBase):
         # Also report params the model trains but the optimizer never received: offenders-only
         # means stale objects; offenders plus missing means lost weights (a worse failure).
         optimizer_ids = {id(param) for param in params}
-        missing = [fqn for fqn, param in model_params
-                   if param.requires_grad and id(param) not in optimizer_ids]
+        missing = [fqn for fqn, param in model_params if param.requires_grad and id(param) not in optimizer_ids]
         # Name each offender BY POSITION (i-th optimizer param == i-th trainable FQN) and BY SHAPE
         # (fallback when counts diverged), with dtype/DTensor-ness showing pre-wrap copy vs shard.
         trainable = [fqn for fqn, param in model_params if param.requires_grad]
@@ -529,12 +530,13 @@ class AccelerateStrategy(TransformerStrategyBase):
             same_shape = [fqn for fqn, other in model_params if tuple(other.shape) == tuple(param.shape)]
             named = sum(1 for fqn, other in model_params
                         if tuple(other.shape) == tuple(param.shape) and id(other) in optimizer_ids)
-            offenders.append(
-                f'#{index} {positional}: optimizer holds {tuple(param.shape)} {param.dtype}; '
-                f'model exposes '
-                f'{"nothing under that name" if model_param is None else f"{tuple(model_param.shape)} {model_param.dtype}" + (" (DTensor)" if isinstance(model_param, DTensor) else " (plain)")}'
-                f'; same-shape model params {same_shape or ["<none>"]} '
-                f'({named} of them already named by the optimizer)')
+            exposed = ('nothing under that name'
+                       if model_param is None else f'{tuple(model_param.shape)} {model_param.dtype}' +
+                       (' (DTensor)' if isinstance(model_param, DTensor) else ' (plain)'))
+            offenders.append(f'#{index} {positional}: optimizer holds {tuple(param.shape)} {param.dtype}; '
+                             f'model exposes {exposed}'
+                             f'; same-shape model params {same_shape or ["<none>"]} '
+                             f'({named} of them already named by the optimizer)')
         raise RuntimeError(
             f'{len(orphans)} optimizer state entr(y/ies) belong to a parameter no group holds any '
             f'more, and {len(unreachable)} of {len(params)} optimizer parameter(s) are not reachable '
@@ -547,7 +549,12 @@ class AccelerateStrategy(TransformerStrategyBase):
             'path; an adapter run (--tuner lora) keeps every optimizer parameter inside a wrapped unit '
             'and saves normally.')
 
-    def save_optimizer_checkpoint(self, model, optimizer, output_path: str, *, param_name_mapping=None,
+    def save_optimizer_checkpoint(self,
+                                  model,
+                                  optimizer,
+                                  output_path: str,
+                                  *,
+                                  param_name_mapping=None,
                                   param_state_transform=None):
         import torch
 
@@ -561,8 +568,7 @@ class AccelerateStrategy(TransformerStrategyBase):
             inner_optimizer = getattr(optimizer, 'optimizer', optimizer)
             # FSDP2's mixed-precision cast may replace a parameter object after prepare; repair again
             # here, where the divergence is observable, before torch maps state by identity.
-            self._rebind_unsharded_optimizer_params(
-                model, inner_optimizer, self.__dict__.get('_optimizer_param_names'))
+            self._rebind_unsharded_optimizer_params(model, inner_optimizer, self.__dict__.get('_optimizer_param_names'))
             self._check_optimizer_params_reachable(model, inner_optimizer)
             optim_state = get_optimizer_state_dict(
                 model,
@@ -583,7 +589,12 @@ class AccelerateStrategy(TransformerStrategyBase):
                 transform_optimizer_state_tensors(optim_state, param_state_transform)
             torch.save(optim_state, output_path)
 
-    def load_optimizer_checkpoint(self, model, optimizer, input_path: str, *, param_name_mapping=None,
+    def load_optimizer_checkpoint(self,
+                                  model,
+                                  optimizer,
+                                  input_path: str,
+                                  *,
+                                  param_name_mapping=None,
                                   param_state_transform=None):
         import torch
 
@@ -607,8 +618,8 @@ class AccelerateStrategy(TransformerStrategyBase):
             )
             probe = os.environ.get('TWINKLE_OPT_LOAD_PROBE')
             if probe:
-                self._probe_loaded_optimizer_state(model, inner_optimizer, input_path, probe,
-                                                   param_name_mapping=param_name_mapping)
+                self._probe_loaded_optimizer_state(
+                    model, inner_optimizer, input_path, probe, param_name_mapping=param_name_mapping)
             return
 
         # weights_only=True: optimizer state is tensors + plain containers (verified), so a
@@ -619,15 +630,13 @@ class AccelerateStrategy(TransformerStrategyBase):
             transform_optimizer_state_tensors(optim_state, param_state_transform)
         optimizer.load_state_dict(optim_state)
 
-    def _probe_loaded_optimizer_state(self, model, optimizer, checkpoint_path, path,
-                                      param_name_mapping=None) -> None:
+    def _probe_loaded_optimizer_state(self, model, optimizer, checkpoint_path, path, param_name_mapping=None) -> None:
         """Compare the moments in the live optimizer against the ones the checkpoint holds.
 
         The checkpoint is a FULL state dict while FSDP2 moments are DTensor shards: redistribute
         each saved tensor into the live DTensor's own placement and compare shard by shard.
         """
         import json
-
         import torch
         from torch.distributed.tensor import DTensor, distribute_tensor
 
@@ -656,44 +665,58 @@ class AccelerateStrategy(TransformerStrategyBase):
                 if isinstance(live_value, DTensor):
                     # Every rank runs this loop over the same names, so the collectives inside
                     # redistribute match up; a rank that skipped one would deadlock the others.
-                    target = distribute_tensor(saved_value.to(dtype=live_value.dtype,
-                                                              device=live_value.device),
-                                               live_value.device_mesh, live_value.placements)
+                    target = distribute_tensor(
+                        saved_value.to(dtype=live_value.dtype, device=live_value.device), live_value.device_mesh,
+                        live_value.placements)
                     diff = float((target.to_local() - live_value.to_local()).abs().max())
                 else:
-                    diff = float((saved_value.to(dtype=live_value.dtype, device=live_value.device)
-                                  - live_value).abs().max())
+                    diff = float(
+                        (saved_value.to(dtype=live_value.dtype, device=live_value.device) - live_value).abs().max())
                 checked += 1
                 if diff > worst['diff']:
                     worst = {'name': name, 'key': key, 'diff': diff}
                 if name in watched:
                     detail[name] = detail.get(name, {})
                     detail[name][key] = {
-                        'diff': diff,
-                        'live_l1': float(live_value.to_local().abs().sum()) if isinstance(live_value, DTensor)
-                        else float(live_value.abs().sum()),
-                        'saved_l1': float(saved_value.abs().sum()),
-                        'is_dtensor': isinstance(live_value, DTensor),
+                        'diff':
+                        diff,
+                        'live_l1':
+                        float(live_value.to_local().abs().sum())
+                        if isinstance(live_value, DTensor) else float(live_value.abs().sum()),
+                        'saved_l1':
+                        float(saved_value.abs().sum()),
+                        'is_dtensor':
+                        isinstance(live_value, DTensor),
                     }
         payload = {
-            'rank': rank,
-            'group_params': sum(len(group['params']) for group in optimizer.param_groups),
-            'state_entries': len(state),
-            'group_params_without_state': sum(
-                1 for group in optimizer.param_groups for param in group['params'] if param not in state),
-            'saved_state_entries': len(saved_state),
-            'tensors_compared': checked,
-            'worst': worst,
+            'rank':
+            rank,
+            'group_params':
+            sum(len(group['params']) for group in optimizer.param_groups),
+            'state_entries':
+            len(state),
+            'group_params_without_state':
+            sum(1 for group in optimizer.param_groups for param in group['params'] if param not in state),
+            'saved_state_entries':
+            len(saved_state),
+            'tensors_compared':
+            checked,
+            'worst':
+            worst,
             # The update also depends on group hyperparameters rebuilt from config on resume;
             # lr is logged but weight_decay/betas/eps are not, so compare them too.
-            'groups': [{k: v for k, v in group.items() if k != 'params'}
-                       for group in optimizer.param_groups],
+            'groups': [{
+                k: v
+                for k, v in group.items() if k != 'params'
+            } for group in optimizer.param_groups],
             'group_sizes': [len(group['params']) for group in optimizer.param_groups],
-            'saved_groups': [{k: v for k, v in group.items() if k != 'params'}
-                             for group in (saved.get('param_groups') or [])],
-            'saved_group_sizes': [len(group.get('params') or [])
-                                  for group in (saved.get('param_groups') or [])],
-            'detail': detail,
+            'saved_groups': [{
+                k: v
+                for k, v in group.items() if k != 'params'
+            } for group in (saved.get('param_groups') or [])],
+            'saved_group_sizes': [len(group.get('params') or []) for group in (saved.get('param_groups') or [])],
+            'detail':
+            detail,
         }
         with open(f'{path}.rank{rank}.json', 'w') as handle:
             json.dump(payload, handle, indent=1)
@@ -758,8 +781,8 @@ class AccelerateStrategy(TransformerStrategyBase):
             if not isinstance(entry, dict):
                 continue
             counter = entry.get('step')
-            out[f'adam_step[{name}]'] = int(counter.item()) if hasattr(counter, 'item') else (
-                int(counter) if counter is not None else None)
+            out[f'adam_step[{name}]'] = int(counter.item()) if hasattr(
+                counter, 'item') else (int(counter) if counter is not None else None)
             # Record the type beside the value: a tensor restored where a fresh run holds an int
             # reaches the kernel differently even when int(...) reports the same number.
             out[f'adam_step_type[{name}]'] = type(counter).__name__
@@ -837,8 +860,7 @@ class AccelerateStrategy(TransformerStrategyBase):
         state = collect_local_state(unwrapped, include_buffers=True)
         return {
             name: torch_util.to_local_tensor(tensor).cpu()
-            for name, tensor in state.items()
-            if key_belongs_to_adapter(name, adapter_name)
+            for name, tensor in state.items() if key_belongs_to_adapter(name, adapter_name)
         }
 
 

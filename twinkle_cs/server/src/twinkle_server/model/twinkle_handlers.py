@@ -12,24 +12,53 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from .app import ModelManagement
 
-import twinkle.protocol.types as types
-from twinkle.hub import HubOperation
-from twinkle.protocol.serialize import deserialize_object
 from twinkle_server.checkpoint import create_checkpoint_manager
 from twinkle_server.exceptions import RequestRejectedError
 from twinkle_server.lifecycle.submit import backend_kwargs, input_metrics, run_submit, to_backend_inputs
 from twinkle_server.model.data_plane_inputs import (data_plane_request_shape, merge_forward_kwargs,
                                                     resolve_data_plane_model_inputs, select_output_rows)
 from twinkle_server.validation import BackendCapability, assert_sampler_weights_supported
+
+import twinkle.protocol.types as types
+from twinkle.hub import HubOperation, resolve_model_id_alias
+from twinkle.processor.trajectory import response_positions
+from twinkle.protocol.serialize import deserialize_object
 from twinkle.utils.logger import get_logger
+from twinkle.utils.unsafe import trust_remote_code
 from .checkpoint import (allow_checkpoint_peer_compute, resolve_checkpoint_load_path, restore_checkpoint_weights,
-                          save_checkpoint_weights)
+                         save_checkpoint_weights)
 
 logger = get_logger()
 
-
 #: Keys ``InputProcessor.to_tensor`` tensorizes unconditionally, so they keep riding tensors here.
 _TENSOR_LIST_KEYS = ('position_ids', 'completion_mask', 'mm_token_type_ids', 'routed_experts')
+
+
+def _bind_swift_template_spec(service, kwargs: dict, *, processor: bool = False) -> dict:
+    allowed = {'template_spec', 'padding_free', 'padding_side', 'cp_partition_mode'} if processor else {'template_spec'}
+    spec = kwargs.get('template_spec')
+    model = spec.get('model') if isinstance(spec, dict) else None
+    info = spec.get('model_info') if isinstance(spec, dict) else None
+    model_id = model.get('model_id_or_dir') if isinstance(model, dict) else None
+    if (kwargs.keys() - allowed or not isinstance(info, dict) or not isinstance(model_id, str)
+            or resolve_model_id_alias(model_id) != service.base_model):
+        raise RequestRejectedError('Swift template spec must use the deployed model and supported arguments')
+
+    # ModelRef and model_type otherwise select which snapshot and Python loader the worker opens.
+    from swift.dev.model.loader.base import match_model_type
+
+    model_type = match_model_type(service._telemetry_base_model) or match_model_type(service.base_model)
+    bound_spec = {
+        **spec,
+        'model': {
+            'model_id_or_dir': service.base_model,
+            'trust_remote_code': (service._startup_template or {}).get('trust_remote_code', trust_remote_code()),
+        },
+        'model_info': {
+            **info, 'model_type': model_type
+        },
+    }
+    return {**kwargs, 'template_spec': bound_spec}
 
 
 def tensorize_flat_lists(inputs: dict) -> None:
@@ -66,28 +95,40 @@ def _data_plane_metrics(self, body):
 def _restore_teacher_topk(kwargs, inputs):
     indices = kwargs.get('teacher_topk_indices')
     logprobs = kwargs.get('teacher_topk_logprobs')
-    if (not isinstance(indices, list) or not isinstance(logprobs, list)
-            or len(indices) != len(inputs) or len(logprobs) != len(inputs) or not inputs
-            or kwargs.get('teacher_logits') is not None):
+    if (not isinstance(indices, list) or not isinstance(logprobs, list) or len(indices) != len(inputs)
+            or len(logprobs) != len(inputs) or not inputs or kwargs.get('teacher_logits') is not None):
         raise ValueError('Supply both Top-K teacher fields with one row per input, or teacher_logits alone.')
 
     token_rows, score_rows = [], []
     k = None
+    row_mode = None
     for feature, token_row, score_row in zip(inputs, indices, logprobs, strict=True):
         tokens = torch.as_tensor(token_row, device='cpu')
         scores = torch.as_tensor(score_row, dtype=torch.float32, device='cpu')
         input_ids = feature.get('input_ids')
-        if (getattr(input_ids, 'ndim', None) != 1 or tokens.ndim != 2 or tokens.shape != scores.shape
-                or tokens.shape[0] != len(input_ids) or tokens.shape[1] < 2
-                or (k is not None and tokens.shape[1] != k)):
-            raise ValueError('Top-K teacher rows must match the encoded input length and share K >= 2.')
+        positions = response_positions(feature)
+        if tokens.shape[0] == len(input_ids):
+            mode = 'dense'
+        elif tokens.shape[0] == len(positions):
+            mode = 'response'
+        else:
+            mode = None
+        if (getattr(input_ids, 'ndim', None) != 1 or tokens.ndim != 2 or tokens.shape != scores.shape or mode is None
+                or tokens.shape[1] < 2 or (k is not None and tokens.shape[1] != k)
+                or (row_mode is not None and mode != row_mode)):
+            raise ValueError('Top-K teacher rows must match the encoded input length or response frame '
+                             'and share K >= 2 in one representation.')
         if tokens.dtype != torch.int64 or tokens.min() < 0 or not scores.isfinite().all():
             raise ValueError('Top-K teacher rows require nonnegative integer token IDs and finite logprobs.')
         k = tokens.shape[1]
+        row_mode = mode
         token_rows.append(tokens)
         score_rows.append(scores)
-    return dict(teacher_topk_indices=torch.nn.utils.rnn.pad_sequence(token_rows, batch_first=True),
-                teacher_topk_logprobs=torch.nn.utils.rnn.pad_sequence(score_rows, batch_first=True))
+    if row_mode == 'response':
+        return dict(teacher_topk_indices=token_rows, teacher_topk_logprobs=score_rows)
+    return dict(
+        teacher_topk_indices=torch.nn.utils.rnn.pad_sequence(token_rows, batch_first=True),
+        teacher_topk_logprobs=torch.nn.utils.rnn.pad_sequence(score_rows, batch_first=True))
 
 
 def _register_model_twinkle_routes(app: FastAPI, self_fn: Callable[[], ModelManagement]) -> None:
@@ -146,8 +187,8 @@ def _register_model_twinkle_routes(app: FastAPI, self_fn: Callable[[], ModelMana
             if body.continuation_token_ids is not None:
                 encode = getattr(self.model, 'encode_scoring_inputs', None)
                 if encode is None:
-                    raise RequestRejectedError('This model service does not support continuation scoring.',
-                                               error_code=422)
+                    raise RequestRejectedError(
+                        'This model service does not support continuation scoring.', error_code=422)
                 inputs = await self.call_backend(
                     encode, inputs, body.continuation_token_ids, adapter_name=resolved_adapter_name)
             kwargs = backend_kwargs(body)
@@ -163,10 +204,7 @@ def _register_model_twinkle_routes(app: FastAPI, self_fn: Callable[[], ModelMana
                 padding = -num_records % self.data_world_size
                 inputs = inputs + [inputs[-1].copy() for _ in range(padding)]
             ret = await self.call_backend(
-                self.model.forward_only,
-                inputs=inputs,
-                adapter_name=resolved_adapter_name,
-                **kwargs)
+                self.model.forward_only, inputs=inputs, adapter_name=resolved_adapter_name, **kwargs)
             if decision:
                 counts = ret.get('counts')
                 if counts is None or len(counts) != len(inputs):
@@ -199,16 +237,16 @@ def _register_model_twinkle_routes(app: FastAPI, self_fn: Callable[[], ModelMana
                 kwargs.update(await asyncio.to_thread(_restore_teacher_topk, kwargs, rows))
             elif isinstance(teacher_logits, list):
                 # Restore the dense GKD tensor on CPU before splitting the batch across workers.
-                teacher_logits = await asyncio.to_thread(torch.as_tensor, teacher_logits, dtype=torch.float32,
-                                                         device='cpu')
+                teacher_logits = await asyncio.to_thread(
+                    torch.as_tensor, teacher_logits, dtype=torch.float32, device='cpu')
                 if teacher_logits.ndim != 3 or teacher_logits.shape[0] != len(rows) or not teacher_logits.numel():
                     raise ValueError('teacher_logits must have shape [batch_size, sequence_length, vocab_size] '
                                      'with one row per input and non-empty sequence and vocabulary axes.')
                 kwargs['teacher_logits'] = teacher_logits
             resolved_adapter_name = self.resolve_model_adapter_name(adapter_name)
             preflight = getattr(self.model, 'preflight_loss_inputs', None)
-            if preflight is not None and (has_teacher_topk or any(
-                    key in kwargs for key in ('old_logps', 'ref_logps', 'advantages'))):
+            if preflight is not None and (has_teacher_topk
+                                          or any(key in kwargs for key in ('old_logps', 'ref_logps', 'advantages'))):
                 # Full, unsliced batch on every rank: a loss alignment error must
                 # fail all ranks before any of them enters its backward collective.
                 await self.call_backend(preflight, inputs=all_inputs, adapter_name=resolved_adapter_name, **kwargs)
@@ -416,15 +454,16 @@ def _register_model_twinkle_routes(app: FastAPI, self_fn: Callable[[], ModelMana
 
     @app.post('/twinkle/task_head_temperatures', response_model=types.TaskEnvelope)
     async def task_head_temperatures(
-        request: Request, body: types.TaskHeadTemperaturesRequest, self: ModelManagement = Depends(self_fn)
-    ) -> types.TaskEnvelope:
+        request: Request, body: types.TaskHeadTemperaturesRequest,
+        self: ModelManagement = Depends(self_fn)) -> types.TaskEnvelope:
 
         async def _call(self, body, adapter_name, token):
             operation = getattr(self.model, 'task_head_temperatures', None)
             if operation is None:
                 raise RequestRejectedError('This backend does not expose task-head temperatures.', error_code=422)
             return await self.call_backend(
-                operation, adapter_name=self.resolve_model_adapter_name(adapter_name),
+                operation,
+                adapter_name=self.resolve_model_adapter_name(adapter_name),
                 update=None if body.update is None else body.update.model_dump())
 
         return await run_submit(self, request, body, task_type='task_head_temperatures', backend_call=_call)
@@ -475,12 +514,16 @@ def _register_model_twinkle_routes(app: FastAPI, self_fn: Callable[[], ModelMana
         request: Request, body: types.SetTemplateRequest,
         self: ModelManagement = Depends(self_fn)) -> types.TaskEnvelope:
 
+        kwargs = backend_kwargs(body)
+        if body.template_cls == 'SwiftTemplate':
+            kwargs = _bind_swift_template_spec(self, kwargs)
+
         async def _call(self, body, adapter_name, token):
             await self.call_backend(
                 self.model.set_template,
                 body.template_cls,
                 adapter_name=self.resolve_model_adapter_name(adapter_name),
-                **backend_kwargs(body))
+                **kwargs)
 
         return await run_submit(self, request, body, task_type='set_template', backend_call=_call)
 
@@ -489,12 +532,16 @@ def _register_model_twinkle_routes(app: FastAPI, self_fn: Callable[[], ModelMana
         request: Request, body: types.SetProcessorRequest,
         self: ModelManagement = Depends(self_fn)) -> types.TaskEnvelope:
 
+        kwargs = backend_kwargs(body)
+        if body.processor_cls == 'DevInputProcessor':
+            kwargs = _bind_swift_template_spec(self, kwargs, processor=True)
+
         async def _call(self, body, adapter_name, token):
             await self.call_backend(
                 self.model.set_processor,
                 body.processor_cls,
                 adapter_name=self.resolve_model_adapter_name(adapter_name),
-                **backend_kwargs(body))
+                **kwargs)
 
         return await run_submit(self, request, body, task_type='set_processor', backend_call=_call)
 
@@ -558,17 +605,19 @@ def _register_model_twinkle_routes(app: FastAPI, self_fn: Callable[[], ModelMana
                 save_optimizer=body.save_optimizer,
                 **backend_kwargs(body))
             if body.is_sampler:
-                twinkle_path, checkpoint_dir = await checkpoint_manager.save_sampler(adapter_name, body.name, save_weights)
+                twinkle_path, checkpoint_dir = await checkpoint_manager.save_sampler(
+                    adapter_name, body.name, save_weights)
             else:
                 twinkle_path, checkpoint_dir = await checkpoint_manager.save_training(
-                    adapter_name, body.name, save_weights,
+                    adapter_name,
+                    body.name,
+                    save_weights,
                     allow_peer_compute=allow_checkpoint_peer_compute(self, body.save_optimizer))
             return {'twinkle_path': twinkle_path, 'checkpoint_dir': checkpoint_dir}
 
         if body.is_sampler:
             assert_sampler_weights_supported(self)
-        return await run_submit(self, request, body, task_type='save', backend_call=_call,
-                                checkpoint_kind='save')
+        return await run_submit(self, request, body, task_type='save', backend_call=_call, checkpoint_kind='save')
 
     @app.post('/twinkle/load', response_model=types.TaskEnvelope)
     async def load(request: Request, body: types.LoadRequest,
@@ -579,12 +628,17 @@ def _register_model_twinkle_routes(app: FastAPI, self_fn: Callable[[], ModelMana
             resolved = await resolve_checkpoint_load_path(checkpoint_manager, body.name)
             model_adapter = self.resolve_model_adapter_name(adapter_name)
             await restore_checkpoint_weights(
-                self, 'load', managed_directory=resolved.managed_directory, name=resolved.checkpoint_name,
-                output_dir=resolved.checkpoint_dir, adapter_name=model_adapter, load_optimizer=body.load_optimizer,
-                token=token, **backend_kwargs(body))
+                self,
+                'load',
+                managed_directory=resolved.managed_directory,
+                name=resolved.checkpoint_name,
+                output_dir=resolved.checkpoint_dir,
+                adapter_name=model_adapter,
+                load_optimizer=body.load_optimizer,
+                token=token,
+                **backend_kwargs(body))
 
-        return await run_submit(self, request, body, task_type='load', backend_call=_call,
-                                checkpoint_kind='restore')
+        return await run_submit(self, request, body, task_type='load', backend_call=_call, checkpoint_kind='restore')
 
     @app.post('/twinkle/resume_from_checkpoint', response_model=types.TaskEnvelope)
     async def resume_from_checkpoint(
@@ -600,14 +654,15 @@ def _register_model_twinkle_routes(app: FastAPI, self_fn: Callable[[], ModelMana
                 # A Hub repo id: the network I/O of its download stays off the event loop.
                 checkpoint_dir = await asyncio.to_thread(HubOperation.download_model, checkpoint_dir, token=token)
             ret = await restore_checkpoint_weights(
-                self, 'resume_from_checkpoint', checkpoint_dir,
+                self,
+                'resume_from_checkpoint',
+                checkpoint_dir,
                 managed_directory=resolved.managed_directory,
-                resume_only_model=body.resume_only_model, adapter_name=model_adapter)
+                resume_only_model=body.resume_only_model,
+                adapter_name=model_adapter)
             return {'result': ret}
 
-        return await run_submit(
-            self, request, body, task_type='resume', backend_call=_call,
-            checkpoint_kind='restore')
+        return await run_submit(self, request, body, task_type='resume', backend_call=_call, checkpoint_kind='restore')
 
     # Adapter lifecycle (create / drop the adapter itself: no resource assert).
 
@@ -625,8 +680,8 @@ def _register_model_twinkle_routes(app: FastAPI, self_fn: Callable[[], ModelMana
         raise RequestRejectedError('Training lifecycle operations must use the catalog endpoint')
 
     @app.post('/twinkle/stop_training', response_model=types.TaskEnvelope)
-    async def stop_training(
-        request: Request, body: types.AdapterRequest, self: ModelManagement = Depends(self_fn)) -> types.TaskEnvelope:
+    async def stop_training(request: Request, body: types.AdapterRequest,
+                            self: ModelManagement = Depends(self_fn)) -> types.TaskEnvelope:
         # Owner-side stop lives on the pool router (wildcard /twinkle/{endpoint} -> native_request);
         # the model app rejects lifecycle operations like its create/add_adapter siblings.
         raise RequestRejectedError('Training lifecycle operations must use the catalog endpoint')

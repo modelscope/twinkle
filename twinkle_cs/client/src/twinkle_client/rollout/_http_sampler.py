@@ -8,6 +8,7 @@ from typing import Any, Dict, List, Optional
 from twinkle.data_format.sampling import SampledSequence, SampleResponse, SamplingMask
 from twinkle.data_format import copy_trajectory
 from twinkle.protocol.json_utils import media_ref as _media_ref
+from twinkle.protocol.routed_experts import decode_routed_experts
 from twinkle.template.contract import MediaBundle, engine_input_ids, feature_has_media
 
 
@@ -20,10 +21,11 @@ class HTTPSampler:
     the policy weights (None: the server's base weights).
     """
 
-    def __init__(self, sampler, template, *, adapter_name: str = ''):
+    def __init__(self, sampler, template, *, adapter_name: str = '', return_routed_experts: bool = False):
         self.sampler = sampler
         self.template = template
         self.adapter_name = adapter_name
+        self.return_routed_experts = return_routed_experts
         self.adapter_path: Optional[str] = None
         self.adapter_lease = None
         self.on_adapter_task_unknown = None
@@ -70,7 +72,7 @@ class HTTPSampler:
             options['on_outcome_unknown'] = partial(self.on_adapter_task_unknown, adapter_uri)
         responses = self.sampler.sample(
             [entry], sampling_params, adapter_name=self.adapter_name, adapter_uri=adapter_uri, token_only=True,
-            **options)
+            return_routed_experts=self.return_routed_experts, **options)
         if len(responses) != 1:
             raise RuntimeError(f'the server returned {len(responses)} responses for one prompt.')
         response = responses[0]
@@ -101,9 +103,10 @@ class HTTPSampler:
                 if key not in feature or _is_raw_media(feature[key]):
                     feature[key] = refs
             # Routing belongs to this generation; a missing export must not reuse the prefix's old routing.
+            routed_experts = decode_routed_experts(seq.routed_experts)
             feature.pop('routed_experts', None)
-            if seq.routed_experts is not None:
-                feature['routed_experts'] = seq.routed_experts
+            if routed_experts is not None:
+                feature['routed_experts'] = routed_experts
             if seq.sampling_masks is not None and len(seq.sampling_masks.offsets) != len(tokens) + 1:
                 raise RuntimeError('Token-only sampling masks must contain one CSR segment per sampled token.')
             sampling_masks = (SamplingMask(token_ids=list(seq.sampling_masks.token_ids),
@@ -112,7 +115,7 @@ class HTTPSampler:
             sequences.append(SampledSequence(
                 stop_reason=seq.stop_reason, tokens=tokens, logprobs=seq.logprobs,
                 decoded=self.template.decode(tokens), new_input_feature=feature,
-                routed_experts=seq.routed_experts, sampling_masks=sampling_masks))
+                routed_experts=routed_experts, sampling_masks=sampling_masks))
         return SampleResponse(sequences=sequences, prompt_token_ids=response.prompt_token_ids,
                               prompt_logprobs=response.prompt_logprobs,
                               topk_prompt_logprobs=response.topk_prompt_logprobs)

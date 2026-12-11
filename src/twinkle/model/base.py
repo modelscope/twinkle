@@ -2,13 +2,13 @@
 import os
 import re
 import shutil
+import torch
 from abc import ABC, abstractmethod
 from concurrent.futures import Future, ThreadPoolExecutor
 from itertools import chain
 from typing import TYPE_CHECKING, Any, Callable, Dict, Optional, Protocol, Tuple, Type, Union
 
 from twinkle import Platform, remote_function, torch_util
-from twinkle.utils.framework import Framework
 from twinkle.data_format import InputFeature, ModelOutput
 from twinkle.hub import HubOperation
 from twinkle.loss.base import Loss
@@ -19,13 +19,12 @@ from twinkle.perf import timed
 from twinkle.processor import InputProcessor
 from twinkle.processor.tasks import get_task_spec
 from twinkle.template import Template
+from twinkle.utils.framework import Framework
 
 if TYPE_CHECKING:
-    import torch
     from torch.optim import Optimizer
     from torch.optim.lr_scheduler import LRScheduler
     from transformers import PreTrainedModel, PretrainedConfig
-
 
 from twinkle.utils.storage import LocalDiskStorage, Storage, WriteLease
 
@@ -39,15 +38,14 @@ def warn_cumulative_metric_state_not_restored(optimizer_config, backend: str) ->
     """
     from twinkle.utils import get_logger
     names = []
-    for status in (getattr(optimizer_config, 'train_status', None),
-                   getattr(optimizer_config, 'eval_status', None)):
+    for status in (getattr(optimizer_config, 'train_status', None), getattr(optimizer_config, 'eval_status', None)):
         names += [type(m).__name__ for m in (getattr(status, 'metrics', None) or [])]
     if names:
         get_logger().warning(
             'Cumulative metric state is not part of the checkpoint (%s backend): registered '
             'metrics %s keep only post-resume accumulation; counters built up before the '
-            'checkpoint are not restored. Per-step calculate_metric values are unaffected.',
-            backend, sorted(set(names)))
+            'checkpoint are not restored. Per-step calculate_metric values are unaffected.', backend,
+            sorted(set(names)))
 
 
 def copy_checkpoint_args(output_dir: str, checkpoint_dir: str) -> None:
@@ -59,8 +57,7 @@ def copy_checkpoint_args(output_dir: str, checkpoint_dir: str) -> None:
     """
     if not Platform.is_master():
         return
-    LocalDiskStorage().copy_into_local(
-        os.path.join(output_dir, 'args.json'), os.path.join(checkpoint_dir, 'args.json'))
+    LocalDiskStorage().copy_into_local(os.path.join(output_dir, 'args.json'), os.path.join(checkpoint_dir, 'args.json'))
 
 
 def stage_checkpoint_args(output_dir: str, lease: WriteLease) -> None:
@@ -99,8 +96,10 @@ def write_task_head_checkpoint(checkpoint_dir: str, state: Dict[str, Any]) -> No
     if not state:
         return
     from safetensors.torch import save_file
-    save_file({key: value.contiguous() for key, value in state.items()},
-              os.path.join(checkpoint_dir, 'task_head.safetensors'))
+    save_file({
+        key: value.contiguous()
+        for key, value in state.items()
+    }, os.path.join(checkpoint_dir, 'task_head.safetensors'))
 
 
 def rotate_checkpoints(output_dir: str, current_checkpoint_dir: str, save_total_limit: Optional[int]) -> None:
@@ -125,9 +124,8 @@ def rotate_checkpoints(output_dir: str, current_checkpoint_dir: str, save_total_
                 if not storage.same_dir(entry.path, current_checkpoint_dir):
                     storage.delete_tree(entry.path)
                 continue
-        checkpoints.append(
-            (storage.same_dir(entry.path, current_checkpoint_dir),
-             entry.mtime_ns or _rotation_order(entry.name), entry.name, entry.path))
+        checkpoints.append((storage.same_dir(entry.path, current_checkpoint_dir), entry.mtime_ns
+                            or _rotation_order(entry.name), entry.name, entry.path))
     checkpoints.sort()
     for _, _, _, checkpoint_path in checkpoints[:-save_total_limit]:
         storage.delete_tree(checkpoint_path)
@@ -136,8 +134,17 @@ def rotate_checkpoints(output_dir: str, current_checkpoint_dir: str, save_total_
 # Trajectory fields ``TrainableModel._rollout_features`` lifts into loss kwargs on training calls.
 # The names match the loss kwargs exactly; token-level fields are response-framed on both sides.
 _LIFTED_TRAJECTORY_FIELDS = (
-    'rollout_logps', 'rollout_topk_ids', 'rollout_topk_logps', 'sampling_masks', 'advantages', 'returns',
-    'ref_logps', 'teacher_logps', 'old_logps', 'old_values', 'truncated',
+    'rollout_logps',
+    'rollout_topk_ids',
+    'rollout_topk_logps',
+    'sampling_masks',
+    'advantages',
+    'returns',
+    'ref_logps',
+    'teacher_logps',
+    'old_logps',
+    'old_values',
+    'truncated',
 )
 
 
@@ -198,13 +205,13 @@ def _tower_freeze_names(tower_prefixes, freeze_towers):
     plain LLM) yields empty lists, leaving the knobs inert.
     """
     freeze_names, trainable_names = [], []
-    for role in ("language_model", "vision_tower", "aligner"):
+    for role in ('language_model', 'vision_tower', 'aligner'):
         prefixes = list(tower_prefixes.get(role) or [])
         if freeze_towers.get(role):
             freeze_names.extend(prefixes)
-        elif role == "aligner":
+        elif role == 'aligner':
             trainable_names.extend(prefixes)
-    freeze_names.extend(tower_prefixes.get("generator") or [])
+    freeze_names.extend(tower_prefixes.get('generator') or [])
     return freeze_names, trainable_names
 
 
@@ -217,9 +224,15 @@ class ModelLoaderProtocol(Protocol):
     a base class: twinkle never imports or ``isinstance``-checks the concrete loader.
     """
 
-    def prepare(self, model_dir: str, *, trust_remote_code: Optional[bool] = None, revision: Optional[str] = None,
-                torch_dtype: Optional['torch.dtype'] = None, attn_implementation: Optional[str] = None,
-                rope_scaling: Optional[Any] = None, max_model_len: Optional[int] = None) -> Tuple['PretrainedConfig', Any]:
+    def prepare(self,
+                model_dir: str,
+                *,
+                trust_remote_code: Optional[bool] = None,
+                revision: Optional[str] = None,
+                torch_dtype: Optional['torch.dtype'] = None,
+                attn_implementation: Optional[str] = None,
+                rope_scaling: Optional[Any] = None,
+                max_model_len: Optional[int] = None) -> Tuple['PretrainedConfig', Any]:
         """config -> processor as one sequence (``build_config``/``process_config``/``build_processor``/
         ``process_tokenizer`` under the loader's remote-code module lock), with the rope override applied
         to the config before the model builds."""
@@ -242,20 +255,24 @@ class ModelLoaderProtocol(Protocol):
     def process_tokenizer(self, tokenizer: Any) -> Any:
         ...
 
-    def build_model(self, model_dir: str, config: 'PretrainedConfig', processor: Any,
-                    **kwargs) -> 'PreTrainedModel':
+    def build_model(self, model_dir: str, config: 'PretrainedConfig', processor: Any, **kwargs) -> 'PreTrainedModel':
         ...
 
-    def build_model_from_config(self, config: 'PretrainedConfig', processor: Any,
-                                **kwargs) -> 'PreTrainedModel':
+    def build_model_from_config(self, config: 'PretrainedConfig', processor: Any, **kwargs) -> 'PreTrainedModel':
         """Construct without checkpoint I/O, inside the backend's empty-weight context."""
         ...
 
     def process_model(self, model: 'PreTrainedModel') -> 'PreTrainedModel':
         ...
 
-    def finalize_load(self, model: Optional['PreTrainedModel'], processor: Any, info: Any, model_dir: str,
-                      *, new_special_tokens: Optional[list] = None, pad_token_id: Optional[int] = None) -> int:
+    def finalize_load(self,
+                      model: Optional['PreTrainedModel'],
+                      processor: Any,
+                      info: Any,
+                      model_dir: str,
+                      *,
+                      new_special_tokens: Optional[list] = None,
+                      pad_token_id: Optional[int] = None) -> int:
         """Post-build steps shared by the training builder and the transformers sampler engine:
         grow the encoding tokenizer with the training new special tokens, normalize pad/eos, attach
         model_info / model_meta / model_dir, initialize generation_config and write pad_token_id.
@@ -327,8 +344,7 @@ class TrainableModel(ABC):
     def _async_save_executor(self) -> ThreadPoolExecutor:
         # Lazily created so instances that never save asynchronously pay nothing.
         if self._async_write_executor is None:
-            self._async_write_executor = ThreadPoolExecutor(
-                max_workers=1, thread_name_prefix='async-save')
+            self._async_write_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='async-save')
         return self._async_write_executor
 
     def _join_async_save(self) -> None:
@@ -531,8 +547,7 @@ class TrainableModel(ABC):
             raise ValueError(f'task={task!r} carries no readout head; nothing to attach.')
         if task == 'decision':
             if task_head_loader is None:
-                raise ValueError(
-                    "task='decision' needs task_head_loader=(module, class) to rebuild its family head.")
+                raise ValueError("task='decision' needs task_head_loader=(module, class) to rebuild its family head.")
             module_name, loader_name = task_head_loader
             loader_cls = getattr(importlib.import_module(module_name), loader_name)
             processor = self._default_tokenizer
@@ -542,9 +557,8 @@ class TrainableModel(ABC):
                 self._default_tokenizer = processor
             return loader_cls.build_task_head(self._head_model_path(), self.hf_config, processor)
         if task_head_loader is not None:
-            raise ValueError(
-                'task_head_loader is the decision families\' head replay; '
-                f'task={task!r} builds its standard head from the config instead.')
+            raise ValueError('task_head_loader is the decision families\' head replay; '
+                             f'task={task!r} builds its standard head from the config instead.')
         return spec_obj.build_head(self.hf_config, num_labels)
 
     def _attached_head(self, adapter_name):
@@ -564,8 +578,10 @@ class TrainableModel(ABC):
         head = self._attached_head(adapter_name)
         if head is None:
             return {}
-        return {f'task_head.{name}': torch_util.to_local_tensor(tensor).detach().clone().cpu()
-                for name, tensor in chain(head.named_parameters(), head.named_buffers())}
+        return {
+            f'task_head.{name}': torch_util.to_local_tensor(tensor).detach().clone().cpu()
+            for name, tensor in chain(head.named_parameters(), head.named_buffers())
+        }
 
     def _task_head_carries_on_this_rank(self) -> bool:
         """Whether THIS rank is expected to hold the head at all. True by default;
@@ -581,18 +597,16 @@ class TrainableModel(ABC):
         head = self._attached_head(adapter_name)
         if head is None:
             if state and self._task_head_carries_on_this_rank():
-                raise ValueError(
-                    f'task_head checkpoint has keys {sorted(state)} but adapter {adapter_name!r} '
-                    'carries no head to restore them into.')
+                raise ValueError(f'task_head checkpoint has keys {sorted(state)} but adapter {adapter_name!r} '
+                                 'carries no head to restore them into.')
             return
         params = dict(head.named_parameters())
         tensors = {**params, **dict(head.named_buffers())}
         expected = {f'task_head.{name}' for name in tensors}
         legacy = {f'task_head.{name}' for name in params}
         if set(state) not in (expected, legacy):
-            raise ValueError(
-                f'task_head checkpoint keys {sorted(state)} do not match the head it '
-                f'restores: expected {sorted(expected)}.')
+            raise ValueError(f'task_head checkpoint keys {sorted(state)} do not match the head it '
+                             f'restores: expected {sorted(expected)}.')
         for key, value in state.items():
             tensor = tensors[key[len('task_head.'):]]
             if value.shape != tensor.shape:
@@ -652,8 +666,9 @@ class TrainableModel(ABC):
             if buffer is None:
                 values[name] = None
                 continue
-            value = (torch_util.to_local_tensor(buffer).detach().cpu() if update is None
-                     else torch.as_tensor(update[name], dtype=buffer.dtype, device='cpu'))
+            value = (
+                torch_util.to_local_tensor(buffer).detach().cpu() if update is None else torch.as_tensor(
+                    update[name], dtype=buffer.dtype, device='cpu'))
             if value.shape != buffer.shape or not (value.isfinite() & (value > 0)).all():
                 raise ValueError(f'{name} must have shape {tuple(buffer.shape)} and finite positive values.')
             values[name] = value.tolist()
@@ -753,9 +768,8 @@ class TrainableModel(ABC):
                 elif not values_agree(existing, row_values):
                     # Both sides present: the explicit kwarg wins only when it repeats the same
                     # values; a silent override would mask a stale parallel list.
-                    raise ValueError(
-                        f'kwarg {field!r} is also set on the trajectories and disagrees; '
-                        'pass one of them, not two different values')
+                    raise ValueError(f'kwarg {field!r} is also set on the trajectories and disagrees; '
+                                     'pass one of them, not two different values')
         keys = InputProcessor.FEATURE_KEYS
         features = [{key: value for key, value in row.items() if key in keys} for row in rows]
         return (features if isinstance(inputs, list) else features[0]), kwargs
@@ -809,8 +823,10 @@ class TrainableModel(ABC):
             return None
         if not any('episode_id' in row or 'response_token_ids' in row for row in rows):
             return None
-        return [{'episode_id': row.get('episode_id'), 'response_token_ids': row.get('response_token_ids')}
-                for row in rows]
+        return [{
+            'episode_id': row.get('episode_id'),
+            'response_token_ids': row.get('response_token_ids')
+        } for row in rows]
 
     @staticmethod
     def project_response_frame(outputs: Dict[str, Any], *, labels, completion_mask, rows, tokenizer) -> Dict[str, Any]:
@@ -857,8 +873,41 @@ class TrainableModel(ABC):
                 rows_out.append([float(v) for v in (values.tolist() if hasattr(values, 'tolist') else values)])
             projected[key] = rows_out
             frames[key] = 'response'
-        if outputs.get('logits') is not None:
-            frames['logits'] = 'sequence'
+        logits = outputs.get('logits')
+        if logits is not None:
+            if isinstance(logits, torch.Tensor):
+                if logits.ndim != 3:
+                    raise ValueError(f'response-framed logits must be [batch, seq, vocab], got {tuple(logits.shape)}.')
+                logits_rows = [
+                    logits[i].index_select(0, torch.tensor(positions, device=logits.device, dtype=torch.long))
+                    for i, positions in enumerate(positions_rows)
+                ]
+            elif isinstance(logits, (list, tuple)):
+                if len(logits) == batch and all(isinstance(row, torch.Tensor) and row.ndim == 2 for row in logits):
+                    logits_rows = [
+                        row.index_select(0, torch.tensor(positions, device=row.device, dtype=torch.long))
+                        for row, positions in zip(logits, positions_rows)
+                    ]
+                else:
+                    flat = []
+                    for item in logits:
+                        row = item if isinstance(item, torch.Tensor) else torch.as_tensor(item)
+                        if row.ndim == 2:
+                            flat.append(row)
+                        elif row.ndim == 3:
+                            flat.extend(row.unbind(0))
+                        else:
+                            raise ValueError(f'logits rows must be 2-D or 3-D tensors, got {tuple(row.shape)}.')
+                    if len(flat) != batch:
+                        raise ValueError(f'logits carry {len(flat)} rows for a {batch}-row forward.')
+                    logits_rows = [
+                        row.index_select(0, torch.tensor(positions, device=row.device, dtype=torch.long))
+                        for row, positions in zip(flat, positions_rows)
+                    ]
+            else:
+                raise ValueError(f'unsupported logits container {type(logits).__name__}.')
+            projected['logits'] = logits_rows
+            frames['logits'] = 'response'
         if outputs.get('embeddings') is not None:
             frames['embeddings'] = 'row'
         if outputs.get('routed_experts') is not None:
@@ -896,7 +945,10 @@ class TrainableModel(ABC):
 
     @remote_function(dispatch='all', collect='none', lazy_collect=False)
     @timed
-    def offload_to_cpu(self, *, offload_model: bool = True, offload_optimizer: bool = True,
+    def offload_to_cpu(self,
+                       *,
+                       offload_model: bool = True,
+                       offload_optimizer: bool = True,
                        gc_min_free_fraction: float | None = None) -> None:
         """Hand this rank's training memory back so a colocated process can use the device.
 
@@ -1037,5 +1089,4 @@ class TrainableModel(ABC):
         """
         from twinkle.utils.torch_utils import ensure_default_process_group
 
-        ensure_default_process_group(
-            force=force, should_bind_device_id=self._should_bind_device_id_for_process_group)
+        ensure_default_process_group(force=force, should_bind_device_id=self._should_bind_device_id_for_process_group)

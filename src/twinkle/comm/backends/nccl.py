@@ -4,10 +4,10 @@
 One rank per device: NCCL refuses two ranks of one group on the same device.
 """
 from __future__ import annotations
-from datetime import timedelta
 
 import torch
 import torch.distributed as dist
+from datetime import timedelta
 
 from ..base import Communicator, ReduceOp, Rendezvous, Work
 

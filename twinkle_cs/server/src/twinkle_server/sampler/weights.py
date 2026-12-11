@@ -5,14 +5,11 @@ import asyncio
 import glob
 import os
 from contextlib import asynccontextmanager
-from safetensors import SafetensorError
-
-from twinkle.hub import HubOperation
-from twinkle.utils import FullWeightLoadError
 from twinkle_server.checkpoint import create_checkpoint_manager
 from twinkle_server.checkpoint.checkpoint_manager import await_checkpoint_io
 from twinkle_server.exceptions import RequestRejectedError
-from twinkle_server.task_queue.backend_gate import BACKEND_TIMEOUT_EXCEPTIONS
+
+from twinkle.hub import HubOperation
 
 
 def is_full_checkpoint(resolved_uri: str | None) -> bool:
@@ -28,35 +25,13 @@ def is_full_checkpoint(resolved_uri: str | None) -> bool:
     return True
 
 
-async def resolve_sampler_weights(service, resolved_uri: str | None, *, full_checkpoint=None) -> str | None:
-    """Load base weights or return the adapter path."""
-    if full_checkpoint is None:
-        full_checkpoint = is_full_checkpoint(resolved_uri)
-        if full_checkpoint:
-            return await service.sampling_guard.run(
-                lambda: resolve_sampler_weights(service, resolved_uri, full_checkpoint=True), exclusive=True)
-    if not full_checkpoint:
-        return resolved_uri or None
-    try:
-        await service.call_backend(service.sampler.load_full_weights_from_path, resolved_uri)
-    except (FullWeightLoadError, *BACKEND_TIMEOUT_EXCEPTIONS) as error:
-        service.sampling_guard.invalidate_weights(error)
-        raise
-    except (ValueError, OSError, KeyError, SafetensorError) as error:
-        raise RequestRejectedError(str(error)) from error
-    return None
+def validate_sampler_checkpoint(resolved_uri: str | None) -> None:
+    if is_full_checkpoint(resolved_uri):
+        raise RequestRejectedError('Full checkpoints are not supported by sampling requests.')
 
 
-async def sample_with_weights(service, resolved_uri: str | None, generate, *, full_checkpoint: bool | None = None):
-    """Keep a full checkpoint's load and generation in the same exclusive job."""
-    if full_checkpoint is None:
-        full_checkpoint = is_full_checkpoint(resolved_uri)
-
-    async def job():
-        adapter_path = await resolve_sampler_weights(service, resolved_uri, full_checkpoint=full_checkpoint)
-        return await generate(adapter_path)
-
-    return await service.sampling_guard.run(job, exclusive=full_checkpoint)
+async def sample_with_weights(service, resolved_uri: str | None, generate):
+    return await service.sampling_guard.run(lambda: generate(resolved_uri or None))
 
 
 @asynccontextmanager
@@ -74,10 +49,13 @@ async def sample_with_checkpoint(service, request, token, uri, generate, *, clie
     if not uri:
         return await sample_with_weights(service, None, generate)
     async with hold_sampling_checkpoint(
-        token, uri, physical_path=request.scope.get('state', {}).get('checkpoint_path'),
+            token,
+            uri,
+            physical_path=request.scope.get('state', {}).get('checkpoint_path'),
     ) as (path, _):
         if client_type == 'tinker' and path and not await asyncio.to_thread(os.path.exists, path):
             raise RequestRejectedError(f'Adapter URI {uri} does not exist. Please check the model path.')
+        validate_sampler_checkpoint(path)
         sampling = sample_with_weights(service, path, generate)
         if uri.startswith('twinkle://'):
             return await await_checkpoint_io(asyncio.create_task(sampling))

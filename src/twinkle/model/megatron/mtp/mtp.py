@@ -121,7 +121,7 @@ class MtpTrainingState:
         """Record the microbatch count of the forward_backward currently running."""
         self._last_num_microbatches = num_microbatches
 
-    def pop(self, loss_scale: Optional[float] = None) -> dict[str, float]:
+    def pop(self, loss_scale: float | None = None) -> dict[str, float]:
         """Drain megatron's MTP loss tracker into per-depth losses plus a total.
 
         The tracker accumulates across microbatches and megatron never clears it, so it must be
@@ -183,4 +183,3 @@ class MtpTrainingState:
             dist.all_reduce(values, group=tracker['reduce_group'])
         if tracker.get('avg_group') is not None:
             dist.all_reduce(values, group=tracker['avg_group'], op=dist.ReduceOp.AVG)
-

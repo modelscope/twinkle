@@ -8,9 +8,8 @@ prefixes (the ``freeze_llm`` / ``freeze_vit`` / ``freeze_aligner`` partition arr
 from __future__ import annotations
 
 import re
-from typing import Any, Callable, Dict, List, Optional
-
 from torch import nn
+from typing import Any, Callable, Dict, List, Optional
 
 from twinkle.utils import deep_getattr, get_logger
 
@@ -27,13 +26,13 @@ GLU_LINEAR_CLS = ('glulinear', 'gemma4clippablelinear')  # phi4-mm, gemma4
 
 #: ``nn.Linear`` subclasses whose forward is not a plain matmul (e.g. block-diagonal
 #: DeepseekV4GroupedLinear): the standard LoRA residual shape-mismatches, so exclude them.
-NON_PLAIN_LINEAR_CLS = ('deepseekv4groupedlinear',)
+NON_PLAIN_LINEAR_CLS = ('deepseekv4groupedlinear', )
 
 
 def find_layers(model: nn.Module,
                 cond: Callable[[str, nn.Module], bool],
-                sub_module: Optional[str] = None,
-                min_name_len: Optional[int] = None) -> List[str]:
+                sub_module: str | None = None,
+                min_name_len: int | None = None) -> list[str]:
     """The *leaf* module names under ``sub_module`` satisfying ``cond``, disambiguated against inner nodes.
 
     PEFT matches a list target by ``key.endswith('.' + name)``, so a leaf is lengthened with just
@@ -61,8 +60,8 @@ def find_layers(model: nn.Module,
             for inner_node in inner_nodes:
                 # module_name_list must gate BOTH branches: popping an already-empty list on a
                 # top-level single-segment leaf would raise IndexError.
-                while module_name_list and (inner_node.endswith(re.sub(
-                        r'\d+\.', '{}.', module_name)) or (min_name_len and i < min_name_len)):
+                while module_name_list and (inner_node.endswith(re.sub(r'\d+\.', '{}.', module_name)) or
+                                            (min_name_len and i < min_name_len)):
                     module_name = f'{module_name_list.pop()}.{module_name}'
                     i += 1
             target_module_names.add(module_name)
@@ -70,9 +69,9 @@ def find_layers(model: nn.Module,
 
 
 def find_all_linears(model: nn.Module,
-                     lm_head: Optional[str] = None,
-                     extra_layers: Optional[List[type]] = None,
-                     sub_module: Optional[str] = None) -> List[str]:
+                     lm_head: str | None = None,
+                     extra_layers: list[type] | None = None,
+                     sub_module: str | None = None) -> list[str]:
     """Every LoRA-able linear leaf under ``model`` (or ``sub_module``), by class-name heuristic.
 
     Matching ``'linear' in class_name`` also catches parallel / fused linears defined in remote
@@ -104,25 +103,24 @@ def find_all_linears(model: nn.Module,
     return find_layers(model, _cond, sub_module=sub_module)
 
 
-def find_norm(model: nn.Module) -> List[str]:
+def find_norm(model: nn.Module) -> list[str]:
     """Every normalization leaf under ``model``, by class identity / name heuristic.
 
     Expands the ``'all-norm'`` shorthand in ``modules_to_save``; matching ``nn.LayerNorm`` plus a
     ``'rmsnorm'`` class-name check also catches fused RMSNorm defined in remote code.
     """
     return find_layers(
-        model,
-        lambda name, module: isinstance(module, nn.LayerNorm) or 'rmsnorm' in module.__class__.__name__.lower())
+        model, lambda name, module: isinstance(module, nn.LayerNorm) or 'rmsnorm' in module.__class__.__name__.lower())
 
 
-def find_embedding(model: nn.Module) -> List[str]:
+def find_embedding(model: nn.Module) -> list[str]:
     """Every ``nn.Embedding`` leaf under ``model``, to expand the ``'all-embedding'`` shorthand in
     ``modules_to_save``."""
     return find_layers(model, lambda name, module: isinstance(module, nn.Embedding))
 
 
 def get_multimodal_target_regex(model: nn.Module,
-                                model_arch: Dict[str, Any],
+                                model_arch: dict[str, Any],
                                 *,
                                 freeze_llm: bool = False,
                                 freeze_vit: bool = True,
@@ -136,7 +134,7 @@ def get_multimodal_target_regex(model: nn.Module,
 
     Raises when every tower is frozen or the declared towers resolve to no linear at all.
     """
-    modules: List[str] = []
+    modules: list[str] = []
     if not freeze_llm:
         modules += list(model_arch.get('language_model') or [])
     if not freeze_vit:
@@ -149,7 +147,7 @@ def get_multimodal_target_regex(model: nn.Module,
 
     aligner = list(model_arch.get('aligner') or [])
     lm_head = model_arch.get('lm_head')
-    extra_layers: List[type] = [nn.Embedding] if include_embedding else []
+    extra_layers: list[type] = [nn.Embedding] if include_embedding else []
 
     res = []
     for module in modules:
@@ -169,7 +167,7 @@ def get_multimodal_target_regex(model: nn.Module,
         if isinstance(sub_module, nn.Linear) and module.endswith('lm_head'):
             # A tower entry that IS the output head (some loaders list lm_head under language_model):
             # never adapt the read-out head.
-            target_modules: List[str] = []
+            target_modules: list[str] = []
         else:
             target_modules = find_all_linears(sub_module, lm_head, extra_layers)
         rejected_pattern = rf'(?!({"|".join(rejected_modules)}))' if rejected_modules else ''
@@ -183,9 +181,8 @@ def get_multimodal_target_regex(model: nn.Module,
             res.append(rf'{module_pattern}(?=\.){target_pattern}')
 
     if not res:
-        raise ValueError(
-            f'multimodal target expansion found no linear layer under the unfrozen towers {modules}; '
-            f'the threaded model_arch does not match this model. Check the loader\'s ModelArch.')
+        raise ValueError(f'multimodal target expansion found no linear layer under the unfrozen towers {modules}; '
+                         f'the threaded model_arch does not match this model. Check the loader\'s ModelArch.')
     # The QSA indexer (qwen4_exp/qwen4_moe) is not trained by the causal-LM loss; its linears share
     # leaf names with attention projections, so exclude the subtree by name, detected by class.
     # Inkling's loop-specific projections and MoE router are likewise excluded (main's
@@ -208,13 +205,8 @@ def _unwrap_peft(model: nn.Module) -> nn.Module:
     return model
 
 
-def expand_multimodal_lora_target(model: nn.Module,
-                                  config,
-                                  model_arch: Dict[str, Any],
-                                  *,
-                                  freeze_llm: bool,
-                                  freeze_vit: bool,
-                                  freeze_aligner: bool) -> None:
+def expand_multimodal_lora_target(model: nn.Module, config, model_arch: dict[str, Any], *, freeze_llm: bool,
+                                  freeze_vit: bool, freeze_aligner: bool) -> None:
     """Expand transformers/PEFT ``all-linear``; Megatron has its own mcore expansion."""
     target = getattr(config, 'target_modules', None)
     is_all_linear = target == 'all-linear' or (isinstance(target, (list, tuple, set)) and 'all-linear' in target)
@@ -227,28 +219,26 @@ def expand_multimodal_lora_target(model: nn.Module,
         base_model = _unwrap_peft(model)
         # Preserve PEFT's native expansion unless quantized linears are invisible to it.
         invisible = any(
-            'linear' in type(module).__name__.lower()
-            and not isinstance(module, (nn.Linear, Conv1D, BaseTunerLayer))
-            and type(module).__name__.lower() not in GLU_LINEAR_CLS
-            and not any(part in name for part in ('lora_A', 'lora_B', 'base_layer'))
+            'linear' in type(module).__name__.lower() and not isinstance(module, (nn.Linear, Conv1D, BaseTunerLayer))
+            and type(module).__name__.lower() not in GLU_LINEAR_CLS and not any(
+                part in name for part in ('lora_A', 'lora_B', 'base_layer'))
             for name, module in base_model.named_modules())
         # Non-plain nn.Linear subclasses are visible to PEFT's native all-linear but cannot carry
         # the standard LoRA residual; switch to the explicit expansion, which skips them.
         non_plain = [
-            name for name, module in base_model.named_modules()
-            if type(module).__name__.lower() in NON_PLAIN_LINEAR_CLS
+            name for name, module in base_model.named_modules() if type(module).__name__.lower() in NON_PLAIN_LINEAR_CLS
         ]
         if non_plain:
-            logger.warning(
-                f"all-linear: skipping non-plain grouped linear modules {non_plain} "
-                '(block-diagonal forward; standard LoRA residual does not shape-match).')
+            logger.warning(f'all-linear: skipping non-plain grouped linear modules {non_plain} '
+                           '(block-diagonal forward; standard LoRA residual does not shape-match).')
         if invisible or non_plain:
             expanded = find_all_linears(base_model, model_arch.get('lm_head'), extra_layers=[nn.Linear, Conv1D])
             if not expanded:
                 raise ValueError("Dense 'all-linear' expansion found no LoRA-able layer; "
                                  'pass target_modules explicitly.')
-            config.target_modules = (expanded if isinstance(target, str) else list(
-                dict.fromkeys([name for name in target if name != 'all-linear'] + expanded)))
+            config.target_modules = (
+                expanded if isinstance(target, str) else list(
+                    dict.fromkeys([name for name in target if name != 'all-linear'] + expanded)))
         return
     include_embedding = isinstance(target, (list, tuple, set)) and 'all-embedding' in target
     config.target_modules = get_multimodal_target_regex(

@@ -11,14 +11,18 @@ import os
 import torch
 from collections.abc import Callable
 
-from twinkle.utils import stateless_init_process_group
 from twinkle.checkpoint_engine.zmq_auth import recv_auth_pyobj
+from twinkle.utils import stateless_init_process_group
 
 _REQUIRED_KEYS = ('is_last', )
 _REQUIRED_FLUSH_KEYS = ('encoding', 'val_numel', 'val_dtype', 'spec')
 
 
-def build_delta_hccl_communicator(dist_ip: str, dist_port: int, group_rank: int, world_size: int, device,
+def build_delta_hccl_communicator(dist_ip: str,
+                                  dist_port: int,
+                                  group_rank: int,
+                                  world_size: int,
+                                  device,
                                   hccl_env: dict[str, str] | None = None):
     """Join the trainer's HCCL broadcast group at ``group_rank``.
 

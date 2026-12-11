@@ -1,39 +1,34 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 from __future__ import annotations
+
 import re
 from types import MappingProxyType
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, cast
 
-from .types import EncodedRow, InputOrderRow, MaxLengthError, MediaBundle
 from twinkle.data_format import Trajectory
+from .types import EncodedRow, InputOrderRow, MaxLengthError, MediaBundle
 
-SHIFTED_FIELDS: Mapping[str, Any] = MappingProxyType(
-    {
-        "labels": -100,
-        "loss_scale": 0.0,
-        "completion_mask": 0,
-    }
-)
-TOKEN_FILL: Mapping[str, int] = MappingProxyType(
-    {
-        "token_type_ids": 0,
-        "mm_token_type_ids": 0,
-    }
-)
-_MEDIA_TAG = re.compile(r"<(?:image|video|audio)>")
-_MEDIA_PAYLOAD_KEYS = frozenset(
-    {
-        "pixel_values",
-        "pixel_values_videos",
-        "image_grid_thw",
-        "video_grid_thw",
-        "input_features",
-        "audio_values",
-        "audio_features",
-        "feature_attention_mask",
-    }
-)
-_ANCHOR = [{"role": "user", "content": "x"}]
+SHIFTED_FIELDS: Mapping[str, Any] = MappingProxyType({
+    'labels': -100,
+    'loss_scale': 0.0,
+    'completion_mask': 0,
+})
+TOKEN_FILL: Mapping[str, int] = MappingProxyType({
+    'token_type_ids': 0,
+    'mm_token_type_ids': 0,
+})
+_MEDIA_TAG = re.compile(r'<(?:image|video|audio)>')
+_MEDIA_PAYLOAD_KEYS = frozenset({
+    'pixel_values',
+    'pixel_values_videos',
+    'image_grid_thw',
+    'video_grid_thw',
+    'input_features',
+    'audio_values',
+    'audio_features',
+    'feature_attention_mask',
+})
+_ANCHOR = [{'role': 'user', 'content': 'x'}]
 
 
 def feature_has_media(feature: Mapping[str, Any]) -> bool:
@@ -59,35 +54,38 @@ def check_generation_prompt(sample, add_generation_prompt):
     if not messages:
         return
     last = messages[-1]
-    open_turn = last.get('role') not in {'assistant', 'tool_call'} or (
-        last.get('role') == 'assistant' and last.get('content') is None and not last.get('tool_calls'))
+    open_turn = last.get('role') not in {
+        'assistant', 'tool_call'
+    } or (last.get('role') == 'assistant' and last.get('content') is None and not last.get('tool_calls'))
     if add_generation_prompt and not open_turn:
-        raise ValueError(
-            'add_generation_prompt=True but the conversation already ends with an assistant turn; '
-            'drop the trailing response or encode it as a complete conversation.')
+        raise ValueError('add_generation_prompt=True but the conversation already ends with an assistant turn; '
+                         'drop the trailing response or encode it as a complete conversation.')
     if not add_generation_prompt and open_turn:
-        raise ValueError(
-            f"add_generation_prompt=False but the conversation ends with a {last.get('role')!r} turn, "
-            'which the encoder would open a generation prompt after.')
+        raise ValueError(f"add_generation_prompt=False but the conversation ends with a {last.get('role')!r} turn, "
+                         'which the encoder would open a generation prompt after.')
 
 
 def model_payload_keys(feature):
     from twinkle.data_format import InputFeature, Trajectory
     metadata = set(Trajectory.__annotations__) - set(InputFeature.__annotations__)
-    text = {'input_ids', 'labels', 'loss_scale', 'completion_mask', 'attention_mask', 'attention_mask_2d',
-            'position_ids', 'text_position_ids', 'token_type_ids', 'mm_token_type_ids', 'routed_experts',
-            'replay_mask', 'length', 'lengths', 'channel', 'margin', 'label', 'objects', 'chat_template_kwargs',
-            'template_inputs', 'packed_seq_params', 'cu_seq_lens_q', 'cu_seq_lens_k', 'cu_seqlens_q',
-            'cu_seqlens_kv', 'max_length_q', 'max_length_k', 'system', 'extra_kwargs', 'inputs_embeds',
-            'logprobs', 'stuck_stop', 'tool_stop', 'followups', 'error', 'rollout_infos', 'decoded'}
-    return frozenset(key for key, value in feature.items() if value is not None and key not in metadata
-                     and key not in text and key not in ('images', 'videos', 'audios', 'tools', 'mm_processor_kwargs')
-                     and not key.startswith('_') and key not in feature.get('_trajectory_columns', ()))
+    text = {
+        'input_ids', 'labels', 'loss_scale', 'completion_mask', 'attention_mask', 'attention_mask_2d', 'position_ids',
+        'text_position_ids', 'token_type_ids', 'mm_token_type_ids', 'routed_experts', 'replay_mask', 'length',
+        'lengths', 'channel', 'margin', 'label', 'objects', 'chat_template_kwargs', 'template_inputs',
+        'packed_seq_params', 'cu_seq_lens_q', 'cu_seq_lens_k', 'cu_seqlens_q', 'cu_seqlens_kv', 'max_length_q',
+        'max_length_k', 'system', 'extra_kwargs', 'inputs_embeds', 'logprobs', 'stuck_stop', 'tool_stop', 'followups',
+        'error', 'rollout_infos', 'decoded'
+    }
+    return frozenset(
+        key for key, value in feature.items()
+        if value is not None and key not in metadata and key not in text and key not in (
+            'images', 'videos', 'audios', 'tools',
+            'mm_processor_kwargs') and not key.startswith('_') and key not in feature.get('_trajectory_columns', ()))
 
 
 def normalize_token_fields(row):
-    for key in ('input_ids', 'engine_input_ids', 'labels', 'loss_scale', 'completion_mask',
-                'attention_mask', 'token_type_ids', 'mm_token_type_ids', 'position_ids'):
+    for key in ('input_ids', 'engine_input_ids', 'labels', 'loss_scale', 'completion_mask', 'attention_mask',
+                'token_type_ids', 'mm_token_type_ids', 'position_ids'):
         value = row.get(key)
         if value is not None and hasattr(value, 'ndim') and value.ndim == 1:
             row[key] = value.tolist()
@@ -142,8 +140,10 @@ def truncate_rows(row, max_length, strategy, *, placeholder_tokens=(), multimoda
     if strategy == 'split':
         if multimodal:
             raise ValueError('multimodal token splitting cannot partition its media payload safely')
-        return [slice_row(row, list(range(start, min(start + max_length, length))), supervised=supervised)
-                for start in range(0, length, max_length)]
+        return [
+            slice_row(row, list(range(start, min(start + max_length, length))), supervised=supervised)
+            for start in range(0, length, max_length)
+        ]
     protected_tokens = set(placeholder_tokens)
     protected = [index for index, token in enumerate(ids) if int(token) in protected_tokens]
     protected_set = set(protected)
@@ -154,25 +154,25 @@ def truncate_rows(row, max_length, strategy, *, placeholder_tokens=(), multimoda
 
 
 def _is_numpy(value):
-    return type(value).__module__.startswith("numpy")
+    return type(value).__module__.startswith('numpy')
 
 
 def _is_torch(value):
-    return type(value).__module__.startswith("torch")
+    return type(value).__module__.startswith('torch')
 
 
 def _boundary_is(value, index, fill):
     if _is_numpy(value) or _is_torch(value):
         result = value[..., index] == fill
-        return bool(result.all().item() if hasattr(result.all(), "item") else result.all())
+        return bool(result.all().item() if hasattr(result.all(), 'item') else result.all())
     return value[index] == fill
 
 
 def shift_values(values, fill):
     if len(values) == 0:
-        return values.copy() if hasattr(values, "copy") else type(values)(values)
+        return values.copy() if hasattr(values, 'copy') else type(values)(values)
     if not _boundary_is(values, 0, fill):
-        raise ValueError(f"shift expects the first position to be {fill!r}.")
+        raise ValueError(f'shift expects the first position to be {fill!r}.')
     if _is_numpy(values):
         import numpy as np
 
@@ -189,9 +189,9 @@ def shift_values(values, fill):
 
 def unshift_values(values, fill):
     if len(values) == 0:
-        return values.copy() if hasattr(values, "copy") else type(values)(values)
+        return values.copy() if hasattr(values, 'copy') else type(values)(values)
     if not _boundary_is(values, -1, fill):
-        raise ValueError(f"unshift expects the last position to be {fill!r}.")
+        raise ValueError(f'unshift expects the last position to be {fill!r}.')
     if _is_numpy(values):
         import numpy as np
 
@@ -207,7 +207,7 @@ def unshift_values(values, fill):
 
 
 def shift(row: InputOrderRow) -> EncodedRow:
-    result: Dict[str, Any] = dict(row)
+    result: dict[str, Any] = dict(row)
     for key, fill in SHIFTED_FIELDS.items():
         if result.get(key) is not None:
             result[key] = shift_values(result[key], fill)
@@ -215,7 +215,7 @@ def shift(row: InputOrderRow) -> EncodedRow:
 
 
 def unshift(row: EncodedRow) -> InputOrderRow:
-    result: Dict[str, Any] = dict(row)
+    result: dict[str, Any] = dict(row)
     for key, fill in SHIFTED_FIELDS.items():
         if result.get(key) is not None:
             result[key] = unshift_values(result[key], fill)
@@ -238,26 +238,26 @@ def _append_fill(value, count, fill):
 
 
 def append_input_order(row: EncodedRow, tokens: Sequence[int], *, scored: bool, sampled: bool) -> InputOrderRow:
-    if row.get("loss_scale") is not None:
-        raise ValueError("a rollout prefix must not carry loss_scale.")
+    if row.get('loss_scale') is not None:
+        raise ValueError('a rollout prefix must not carry loss_scale.')
     result = cast(Dict[str, Any], unshift(row))
-    input_ids = list(result["input_ids"])
+    input_ids = list(result['input_ids'])
     new_tokens = list(tokens)
-    labels = result.get("labels")
+    labels = result.get('labels')
     labels = [-100] * len(input_ids) if labels is None else list(labels)
-    completion_mask = result.get("completion_mask")
+    completion_mask = result.get('completion_mask')
     if completion_mask is None:
         completion_mask = [0 if label == -100 else 1 for label in labels]
     else:
         completion_mask = list(completion_mask)
     if len(labels) != len(input_ids) or len(completion_mask) != len(input_ids):
-        raise ValueError("input_ids, labels and completion_mask must be aligned before splice.")
-    result["input_ids"] = input_ids + new_tokens
+        raise ValueError('input_ids, labels and completion_mask must be aligned before splice.')
+    result['input_ids'] = input_ids + new_tokens
     if new_tokens:
         for key in ('position_ids', 'text_position_ids', 'attention_mask_2d'):
             result.pop(key, None)
-    result["labels"] = labels + (new_tokens if scored else [-100] * len(new_tokens))
-    result["completion_mask"] = completion_mask + [int(sampled)] * len(new_tokens)
+    result['labels'] = labels + (new_tokens if scored else [-100] * len(new_tokens))
+    result['completion_mask'] = completion_mask + [int(sampled)] * len(new_tokens)
     for key, fill in TOKEN_FILL.items():
         if result.get(key) is not None:
             result[key] = _append_fill(result[key], len(new_tokens), fill)
@@ -270,14 +270,14 @@ def append_and_finalize(
     *,
     scored: bool,
     sampled: bool,
-    finalize: Callable[[List[Dict[str, Any]]], List[Dict[str, Any]]],
-) -> Optional[EncodedRow]:
+    finalize: Callable[[list[dict[str, Any]]], list[dict[str, Any]]],
+) -> EncodedRow | None:
     input_order = append_input_order(_batched_token_fields_as_arrays(row), tokens, scored=scored, sampled=sampled)
     finalized = finalize([input_order])
     if not finalized:
         return None
     if len(finalized) != 1:
-        raise ValueError("appending one turn must produce exactly one feature.")
+        raise ValueError('appending one turn must produce exactly one feature.')
     result = cast(EncodedRow, finalized[0])
     if list(result['input_ids']) != list(row['input_ids']) + list(tokens):
         raise ValueError('appending sampled tokens must not truncate or modify the recorded sequence')
@@ -285,43 +285,42 @@ def append_and_finalize(
 
 
 def refresh(row: InputOrderRow) -> EncodedRow:
-    result: Dict[str, Any] = dict(row)
-    input_ids = result.get("input_ids")
+    result: dict[str, Any] = dict(row)
+    input_ids = result.get('input_ids')
     if input_ids is None:
         return shift(cast(InputOrderRow, result))
-    result["attention_mask"] = [1] * len(input_ids)
-    result["length"] = len(input_ids)
+    result['attention_mask'] = [1] * len(input_ids)
+    result['length'] = len(input_ids)
     return shift(cast(InputOrderRow, result))
 
 
-def _has_media(message: Dict[str, Any]) -> bool:
-    content = message.get("content")
+def _has_media(message: dict[str, Any]) -> bool:
+    content = message.get('content')
     if isinstance(content, str):
         return bool(_MEDIA_TAG.search(content))
     return isinstance(content, list) and any(
-        isinstance(item, dict) and item.get("type", "text") != "text" for item in content
-    )
+        isinstance(item, dict) and item.get('type', 'text') != 'text' for item in content)
 
 
-def _without_media(message: Dict[str, Any]) -> Dict[str, Any]:
-    content = message.get("content")
+def _without_media(message: dict[str, Any]) -> dict[str, Any]:
+    content = message.get('content')
     if isinstance(content, str):
-        return {**message, "content": _MEDIA_TAG.sub("", content)}
-    if isinstance(content, list) and content and isinstance(content[0], dict) and "type" in content[0]:
-        return {**message, "content": "".join(item.get("text") or "" for item in content if item.get("type") == "text")}
+        return {**message, 'content': _MEDIA_TAG.sub('', content)}
+    if isinstance(content, list) and content and isinstance(content[0], dict) and 'type' in content[0]:
+        return {**message, 'content': ''.join(item.get('text') or '' for item in content if item.get('type') == 'text')}
     return message
 
 
 def render_delta(
-    messages_before: List[Dict[str, Any]],
-    appended: List[Dict[str, Any]],
+    messages_before: list[dict[str, Any]],
+    appended: list[dict[str, Any]],
     *,
     gen_prompt_before: bool,
     gen_prompt_after: bool,
-    render: Callable[[List[Dict[str, Any]], bool], Sequence[int]],
-    render_text: Optional[Callable[[List[Dict[str, Any]], bool], Optional[str]]] = None,
-    encode: Optional[Callable[[str], Sequence[int]]] = None,
-) -> List[int]:
+    render: Callable[[list[dict[str, Any]], bool], Sequence[int]],
+    render_text: Callable[[list[dict[str, Any]], bool], str | None] | None = None,
+    encode: Callable[[str], Sequence[int]] | None = None,
+) -> list[int]:
     """Tokens the appended turns add after ``messages_before`` as it was rendered before.
 
     ``render_text``/``encode`` let the caller re-tokenize around the seam when the divergence is a
@@ -329,25 +328,25 @@ def render_delta(
     cannot render text, and the anchors below then decide.
     """
     if any(_has_media(message) for message in appended):
-        raise NotImplementedError("render_delta does not render media in appended turns.")
+        raise NotImplementedError('render_delta does not render media in appended turns.')
     history = [_without_media(message) for message in messages_before]
     before = list(render(history, gen_prompt_before))
     after = list(render(history + list(appended), gen_prompt_after))
-    if after[: len(before)] == before:
-        return after[len(before) :]
+    if after[:len(before)] == before:
+        return after[len(before):]
     if render_text is not None and encode is not None:
         before_text = render_text(history, gen_prompt_before)
         after_text = None if before_text is None else render_text(history + list(appended), gen_prompt_after)
         if before_text is not None and after_text is not None and after_text.startswith(before_text):
             # Same text up to the seam: tokenize the bridge TEXT from the served prefix's boundary,
             # not the canonical ids after the common token prefix (which would merge across the seam).
-            return list(encode(after_text[len(before_text) :]))
-    anchors = [_ANCHOR if gen_prompt_before else _ANCHOR + [{"role": "assistant", "content": "x"}]]
+            return list(encode(after_text[len(before_text):]))
+    anchors = [_ANCHOR if gen_prompt_before else _ANCHOR + [{'role': 'assistant', 'content': 'x'}]]
     if not gen_prompt_before:
         anchors.append(_ANCHOR)
     # Keep the last assistant turn in the anchor: a template may render the appended turns
     # relative to it (a tool block answering its tool_calls, a final-turn thinking block).
-    last_assistant = [message for message in history if message.get("role") == "assistant"]
+    last_assistant = [message for message in history if message.get('role') == 'assistant']
     if last_assistant:
         anchors.append([_ANCHOR[0], last_assistant[-1]])
     rejected = []
@@ -359,17 +358,17 @@ def render_delta(
             # tool_calls turn); it is a probe, not the user's conversation
             rejected.append(f'{len(anchor)}-message anchor: {type(error).__name__}: {error}')
             continue
-        if anchor_after[: len(anchor_before)] != anchor_before:
+        if anchor_after[:len(anchor_before)] != anchor_before:
             rejected.append(f'{len(anchor)}-message anchor: not a prefix extension')
             continue
-        bridge = anchor_after[len(anchor_before) :]
+        bridge = anchor_after[len(anchor_before):]
         # The anchor's bridge is trustworthy only if the appended turns render the same way after
         # the real history; otherwise reject and fail loudly rather than splice wrong tokens.
-        if bridge and after[-len(bridge) :] == bridge:
+        if bridge and after[-len(bridge):] == bridge:
             return bridge
         rejected.append(f'{len(anchor)}-message anchor: bridge differs from the history render')
-    raise RuntimeError("non-monotonic render: appended turns are not a prefix-extension of the history "
-                       "or anchor. " + "; ".join(rejected))
+    raise RuntimeError('non-monotonic render: appended turns are not a prefix-extension of the history '
+                       'or anchor. ' + '; '.join(rejected))
 
 
 def _batched_token_fields_as_arrays(row):
@@ -457,8 +456,10 @@ def project_sliced_messages(messages, original_ids, kept_indices, *, render_pref
             from twinkle.data_format import copy_trajectory
             result.append(copy_trajectory(message))
         else:
-            partial = {'role': message.get('role', 'user'),
-                       'content': decode([original_ids[index] for index in selected])}
+            partial = {
+                'role': message.get('role', 'user'),
+                'content': decode([original_ids[index] for index in selected])
+            }
             if message.get('tool_call_id') is not None:
                 partial['tool_call_id'] = message['tool_call_id']
             result.append(partial)

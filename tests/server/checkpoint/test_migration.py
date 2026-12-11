@@ -6,18 +6,13 @@ import pytest
 from typer.testing import CliRunner
 
 from twinkle_server.checkpoint import create_checkpoint_manager
+from twinkle_server.checkpoint.paths import MODEL_OWNER_HMAC, MODEL_OWNER_SCHEME, _token_fingerprint
 from twinkle_server.cli.app import app
 
 
 def _legacy_checkpoint(manager, save_dir, kind="weights", name="step", *, live=False):
     run = manager.training_run_manager
-    run._write_info("run", {
-        "training_run_id": "run",
-        "model_owner": manager.token,
-        "base_model": "test-model",
-        "save_dir": str(save_dir) if save_dir else None,
-    })
-    published = run.get_model_dir("run") / kind / name
+    published = run.get_model_dir("run", save_dir=str(save_dir) if save_dir else None) / kind / name
     published.mkdir(parents=True)
     (published / "weights").write_text("old weights")
     alias = published.with_name("live_original")
@@ -32,7 +27,15 @@ def _legacy_checkpoint(manager, save_dir, kind="weights", name="step", *, live=F
         "tinker_path": f"twinkle://run/{checkpoint_id}",
     }
     (published / "checkpoint_metadata.json").write_text(json.dumps(record))
-    run.set_last_checkpoint("run", record, is_sampler=kind == "sampler_weights")
+    field = "last_sampler_checkpoint" if kind == "sampler_weights" else "last_checkpoint"
+    run._write_info("run", {
+        "training_run_id": "run",
+        "model_owner": _token_fingerprint(manager.token),
+        MODEL_OWNER_SCHEME: MODEL_OWNER_HMAC,
+        "base_model": "test-model",
+        "save_dir": str(save_dir) if save_dir else None,
+        field: record,
+    })
     return published, record
 
 
@@ -59,6 +62,8 @@ async def test_migration_dry_run_resume_and_checkpoint_lifecycle(tmp_path, monke
     assert not public.is_symlink()
     assert not (public.parent / ".versions").exists()
     assert json.loads((public / "checkpoint_metadata.json").read_text()) == record
+    fingerprint = _token_fingerprint(native.token)
+    assert native.training_run_manager._read_info("run")["model_owner"] == fingerprint
 
     replace = Path.replace
 
@@ -78,6 +83,9 @@ async def test_migration_dry_run_resume_and_checkpoint_lifecycle(tmp_path, monke
 
     result = runner.invoke(app, [*command, "--apply"])
     assert result.exit_code == 0, result.output
+    migrated_run = native.training_run_manager.get_with_permission("run")
+    assert migrated_run is not None
+    assert migrated_run.model_owner == fingerprint
     assert Path(native.resolve_checkpoint_dir(uri)).resolve(strict=True) == original
     if live:
         assert not public.is_symlink()
@@ -111,6 +119,43 @@ async def test_migration_dry_run_resume_and_checkpoint_lifecycle(tmp_path, monke
         assert native.delete("run", native.parse_path(new_uri).checkpoint_id)
         assert not Path(directory).exists()
     assert not original.exists()
+
+
+def test_migration_rejects_plaintext_run_owner(tmp_path, monkeypatch):
+    root = tmp_path / "save"
+    root.mkdir()
+    monkeypatch.setattr("twinkle_server.checkpoint.training_run_manager.TWINKLE_DEFAULT_SAVE_DIR", str(root))
+    manager = create_checkpoint_manager("owner")
+    public, _ = _legacy_checkpoint(manager, None)
+    runs = manager.training_run_manager
+    data = runs._read_info("run")
+    data.pop(MODEL_OWNER_SCHEME)
+    runs._write_info("run", {**data, "model_owner": manager.token})
+    result = CliRunner().invoke(app, ["migrate-checkpoints", "--save-root", str(root), "--apply"])
+    assert result.exit_code != 0
+    assert "Invalid run owner format" in result.output
+    assert not public.is_symlink()
+
+
+def test_migration_preserves_current_user_metadata(tmp_path, monkeypatch):
+    root = tmp_path / "save"
+    root.mkdir()
+    monkeypatch.setattr("twinkle_server.checkpoint.training_run_manager.TWINKLE_DEFAULT_SAVE_DIR", str(root))
+    manager = create_checkpoint_manager("owner")
+    _legacy_checkpoint(manager, None)
+    run_dir = manager.training_run_manager.get_model_dir("run")
+    info = run_dir / "twinkle_metadata.json"
+    stale = json.loads(info.read_text())
+    manager.training_run_manager.update_user_metadata("run", {"label": "keep me"})
+
+    import twinkle_server.checkpoint.migration as migration
+
+    monkeypatch.setattr(migration, "_runs", lambda roots: {run_dir: stale})
+    result = migration.migrate_checkpoints([root], apply=True)
+    assert result[1] == 2
+    updated = json.loads(info.read_text())
+    assert updated["model_owner"] == stale["model_owner"]
+    assert updated["user_metadata"] == {"label": "keep me"}
 
 
 def test_migration_rejects_link_outside_save_root_before_moving(tmp_path, monkeypatch):

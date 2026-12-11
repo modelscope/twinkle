@@ -5,13 +5,11 @@ Transforms return ``(new_trajs, summary)`` on copies -- nothing mutates an alrea
 ObjectRef; the caller replaces its old references with the new ones.
 """
 import copy
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
-
 import numpy as np
 import torch
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from twinkle import remote_class, remote_function
-
 from twinkle.data_format import Trajectory, ground_truth, turn_token_spans, validate_trajectory
 
 
@@ -23,8 +21,16 @@ def response_positions(feature: Dict[str, Any]) -> List[int]:
     if labels is None:
         return []
     if isinstance(labels, torch.Tensor):
-        return torch.nonzero(labels.reshape(-1) != -100, as_tuple=True)[0].tolist()
-    return np.flatnonzero(np.asarray(labels) != -100).tolist()
+        mask = labels != -100
+        completion_mask = feature.get('completion_mask')
+        if completion_mask is not None:
+            mask = mask & (completion_mask != 0)
+        return torch.nonzero(mask.reshape(-1), as_tuple=True)[0].tolist()
+    mask = np.asarray(labels) != -100
+    completion_mask = feature.get('completion_mask')
+    if completion_mask is not None:
+        mask = mask & (np.asarray(completion_mask) != 0)
+    return np.flatnonzero(mask).tolist()
 
 
 def batch_summary(trajs: Sequence[Trajectory]) -> Dict[str, Any]:
@@ -66,6 +72,7 @@ class TrajectoryUpdate:
     def expand_prompts(self, batch, *, num_generations: int = 1, sampling_params=None):
         """Expand prompt groups at the data boundary, with distinct identities for every episode."""
         import uuid
+
         from twinkle.data_format import attach_user_data
 
         rows = batch.get('rows', []) if isinstance(batch, dict) else batch
@@ -150,13 +157,15 @@ class TrajectoryUpdate:
     @staticmethod
     def score_rows(trajs: Sequence[Trajectory]) -> List[Dict[str, Any]]:
         """Extract the estimator's score-row contract at the data compute boundary."""
-        return [{'rewards': dict(traj.get('rewards') or {}), 'prm_segments': traj.get('prm_segments')}
-                for traj in trajs]
+        return [{
+            'rewards': dict(traj.get('rewards') or {}),
+            'prm_segments': traj.get('prm_segments')
+        } for traj in trajs]
 
-    @remote_function(execute='first', collect='first', lazy_collect=False, stash=(0,))
-    def update(self, trajs: List[Trajectory], *,
-               updates: List[Dict[str, Any]], merge_fields: Sequence[str] = ()
-               ) -> Tuple[List[Trajectory], Dict[str, Any]]:
+    @remote_function(execute='first', collect='first', lazy_collect=False, stash=(0, ))
+    def update(
+        self, trajs: List[Trajectory], *, updates: List[Dict[str, Any]],
+        merge_fields: Sequence[str] = ()) -> Tuple[List[Trajectory], Dict[str, Any]]:
         """Write fields onto copies of ``trajs`` and return ``(new_trajs, summary)``.
 
         ``updates`` aligns row for row with ``trajs``; a mismatched count or a field update that
@@ -183,9 +192,15 @@ class TrajectoryFilter:
     """The remote carrier for row selection: one caller-supplied rule picks the rows that train."""
 
     @remote_function(execute='first', collect='first', lazy_collect=False, stash=(0, 1, 2))
-    def select_scored(self, trajs: List[Trajectory], *, mode: str = 'threshold',
-                      num_generations: int = 8, top_k: int = 1, threshold: float = 0.0,
-                      signals: Sequence[Tuple[str, Any]] = (), scores: Optional[List[Dict[str, Any]]] = None):
+    def select_scored(self,
+                      trajs: List[Trajectory],
+                      *,
+                      mode: str = 'threshold',
+                      num_generations: int = 8,
+                      top_k: int = 1,
+                      threshold: float = 0.0,
+                      signals: Sequence[Tuple[str, Any]] = (),
+                      scores: Optional[List[Dict[str, Any]]] = None):
         """Apply one score-based selection to trajectories, model channels, and score rows."""
         from twinkle.data_format.output import select_model_output
 
@@ -237,11 +252,12 @@ class TrajectoryFilter:
         summary = {'values': {'kept': len(keep), 'dropped': len(trajs) - len(keep)}, 'invalid_count': 0}
         return rows, lanes, [scores[index] for index in keep], summary
 
-    @remote_function(execute='first', collect='first', lazy_collect=False, stash=(0,))
-    def select(self, trajs: List[Trajectory], *,
+    @remote_function(execute='first', collect='first', lazy_collect=False, stash=(0, ))
+    def select(self,
+               trajs: List[Trajectory],
+               *,
                indices: Optional[List[int]] = None,
-               where: Optional[Callable[[Trajectory], bool]] = None
-               ) -> Tuple[List[Trajectory], Dict[str, Any]]:
+               where: Optional[Callable[[Trajectory], bool]] = None) -> Tuple[List[Trajectory], Dict[str, Any]]:
         """Select rows by ``indices`` or a ``where`` rule as ``(kept, summary)``.
 
         ``where`` runs in the worker on materialised rows and may read any trajectory field.
@@ -277,8 +293,8 @@ _MULTIMODAL_KEYS = ('images', 'videos', 'audios', 'tools', 'objects', 'chat_temp
 
 # What a privileged row inherits from its student trajectory: identity and the original response
 # ids (the encode-and-check tail guarantees the re-encoded tokens are exactly those ids).
-_PRIVILEGED_KEYS = ('episode_id', 'group_key', 'policy_version', 'role',
-                    'response_token_ids', 'tokenizer_fingerprint')
+_PRIVILEGED_KEYS = ('episode_id', 'group_key', 'policy_version', 'role', 'response_token_ids', 'tokenizer_fingerprint',
+                    'teacher_prompt', 'teacher_images')
 
 
 def encode_privileged_view(
@@ -314,8 +330,11 @@ def encode_privileged_view(
     return feature
 
 
-def encode_privileged_feature(template: Any, prompt_messages: List[dict], teacher_prompt: Any,
-                              response_ids: List[int], extra: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+def encode_privileged_feature(template: Any,
+                              prompt_messages: List[dict],
+                              teacher_prompt: Any,
+                              response_ids: List[int],
+                              extra: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Encode one single-turn privileged teacher view.
 
     Replaces the FIRST user turn's content with ``teacher_prompt``, appends the assistant turn
@@ -327,7 +346,8 @@ def encode_privileged_feature(template: Any, prompt_messages: List[dict], teache
         messages = messages[:-1]
     for message in messages:
         if message.get('role') == 'user':
-            message['content'] = teacher_prompt
+            if teacher_prompt is not None:
+                message['content'] = teacher_prompt
             break
     else:
         raise ValueError('teacher_prompt requires a user turn in the prompt to carry the privileged context.')
@@ -335,8 +355,7 @@ def encode_privileged_feature(template: Any, prompt_messages: List[dict], teache
     return encode_privileged_view(template, messages, response_ids, extra)
 
 
-def _messages_with_token_ids(messages: List[dict], response_ids: List[int],
-                             encoded: Dict[str, Any]) -> List[dict]:
+def _messages_with_token_ids(messages: List[dict], response_ids: List[int], encoded: Dict[str, Any]) -> List[dict]:
     """Splice each assistant turn's exact sampled tokens back into the messages.
 
     Turns carry ids verbatim (re-encoding text can drift to different ids); ``turn_token_spans``
@@ -354,11 +373,10 @@ def _messages_with_token_ids(messages: List[dict], response_ids: List[int],
         message['content'] = {'token_ids': ids, 'loss_scale': [1] * len(ids)}
         completion_index += 1
     if completion_index != len(turn_token_ids):
-        raise RuntimeError(
-            f'multi-turn messages contain {completion_index} generated assistant turns, but the '
-            f'trajectory has {len(turn_token_ids)} trainable token runs. A run-splitting mismatch '
-            'means an assistant turn produced no trainable token (an empty generation) or a '
-            'completion_mask split one turn in two.')
+        raise RuntimeError(f'multi-turn messages contain {completion_index} generated assistant turns, but the '
+                           f'trajectory has {len(turn_token_ids)} trainable token runs. A run-splitting mismatch '
+                           'means an assistant turn produced no trainable token (an empty generation) or a '
+                           'completion_mask split one turn in two.')
     return result
 
 
@@ -376,24 +394,28 @@ class PrivilegedView:
         self.template = template
 
     @remote_function(dispatch='all', collect='first', lazy_collect=True, stash=True)
-    def __call__(self, trajs: List[Trajectory], *, require_teacher_prompt: bool = False,
+    def __call__(self,
+                 trajs: List[Trajectory],
+                 *,
+                 require_teacher_prompt: bool = False,
                  **kwargs) -> List[Dict[str, Any]]:
         features = []
         for traj in trajs:
             teacher_prompt = ground_truth(traj, 'teacher_prompt') or traj.get('teacher_prompt')
-            if not teacher_prompt:
+            teacher_images = ground_truth(traj, 'teacher_images')
+            if teacher_images is None:
+                teacher_images = traj.get('teacher_images')
+            if not teacher_prompt and teacher_images is None:
                 if require_teacher_prompt:
                     raise ValueError('OPSD requires a per-sample `teacher_prompt` carrying the privileged '
                                      'context; a row in this batch has none.')
                 features.append(traj)
                 continue
-            # An on-policy rollout row declares its sampled ids; an off-policy encoded dataset row
-            # carries them only in its labels, at the trainable positions.
-            # TODO: this reads the response as ``labels != -100`` alone, while the MOPD teacher
-            # projection (``model/base.py::project_response_frame``) intersects the same mask with
-            # ``completion_mask``. The two agree on every current distill path (labels are set on
-            # response positions only); they would diverge on a row whose labels also cover prompt
-            # tokens. Unify on one definition before such a row exists.
+            extra = dict(traj)
+            if teacher_images is not None:
+                extra['images'] = teacher_images
+            # On-policy rows declare their sampled ids; off-policy rows carry them in labels at
+            # the same response positions used by model output projection.
             response_ids = traj.get('response_token_ids')
             if response_ids is None:
                 labels = traj.get('labels')
@@ -405,19 +427,20 @@ class PrivilegedView:
             messages = list(traj.get('messages') or [])
             assistant = [i for i, message in enumerate(messages) if message.get('role') == 'assistant']
             if len(assistant) == 1:
-                feature = encode_privileged_feature(
-                    self.template, messages[:assistant[0]], teacher_prompt, response_ids, traj)
+                feature = encode_privileged_feature(self.template, messages[:assistant[0]], teacher_prompt,
+                                                    response_ids, extra)
             else:
                 pinned = [dict(message) for message in messages]
                 for message in pinned:
                     if message.get('role') == 'user':
-                        message['content'] = teacher_prompt
+                        if teacher_prompt is not None:
+                            message['content'] = teacher_prompt
                         break
                 else:
                     raise ValueError('teacher_prompt requires a user turn in the prompt to carry the '
                                      'privileged context.')
-                feature = encode_privileged_view(
-                    self.template, _messages_with_token_ids(pinned, response_ids, traj), response_ids, traj)
+                feature = encode_privileged_view(self.template, _messages_with_token_ids(pinned, response_ids, traj),
+                                                 response_ids, extra)
             for key in _PRIVILEGED_KEYS:
                 if key in traj:
                     feature[key] = traj[key]

@@ -1,8 +1,7 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-from contextlib import ExitStack
-
 import torch
 import torch.nn.functional as F
+from contextlib import ExitStack
 from torch.autograd.function import once_differentiable
 
 from twinkle.data_format import LossOutput
@@ -27,7 +26,7 @@ def _project(hidden, weight, bias, cap):
 
 def _chunk_loss(hidden, weight, bias, labels, valid, scale, smoothing, cap):
     logits, _ = _project(hidden, weight, bias, cap)
-    loss = F.cross_entropy(logits, labels, reduction="none", label_smoothing=smoothing)
+    loss = F.cross_entropy(logits, labels, reduction='none', label_smoothing=smoothing)
     if scale is not None:
         loss = loss * scale
     return loss.masked_fill(~valid, 0).sum()
@@ -49,6 +48,7 @@ def _chunk_grad(hidden, weight, bias, labels, valid, scale, smoothing, cap, upst
 
 
 class _ChunkedLinearCE(torch.autograd.Function):
+
     @staticmethod
     def forward(ctx, hidden, weight, bias, labels, valid, scale, chunk_size, smoothing, cap):
         ctx.save_for_backward(hidden, weight, bias, labels, valid, scale)
@@ -107,9 +107,9 @@ class _ChunkedLinearCE(torch.autograd.Function):
 def _recomputable_param(stack, param):
     if param is None:
         return None
-    if hasattr(param, "ds_id"):
+    if hasattr(param, 'ds_id'):
         if param.requires_grad:
-            raise ValueError("Chunked linear CE does not support a trainable ZeRO-3 output projection.")
+            raise ValueError('Chunked linear CE does not support a trainable ZeRO-3 output projection.')
         # The gather restores the empty ZeRO shard on exit. Keep an independent view of the
         # gathered storage (detach has a separate TensorImpl) for backward recomputation.
         with _readable_weight(param) as full:
@@ -134,19 +134,19 @@ class ChunkedLinearCrossEntropyLoss(CrossEntropyLoss):
         self,
         chunk_size: int = 1024,
         ignore_index: int = -100,
-        reduction: str = "sum",
+        reduction: str = 'sum',
         label_smoothing: float = 0.0,
         softcap: float | None = None,
         skip_ignored_tokens: bool = True,
     ):
         if not isinstance(chunk_size, int) or isinstance(chunk_size, bool) or chunk_size <= 0:
-            raise ValueError("chunk_size must be a positive integer.")
-        if reduction not in ("sum", "mean"):
+            raise ValueError('chunk_size must be a positive integer.')
+        if reduction not in ('sum', 'mean'):
             raise ValueError("reduction must be 'sum' or 'mean'.")
         if not 0 <= label_smoothing <= 1:
-            raise ValueError("label_smoothing must be in [0, 1].")
+            raise ValueError('label_smoothing must be in [0, 1].')
         if softcap is not None and not softcap > 0:
-            raise ValueError("softcap must be positive.")
+            raise ValueError('softcap must be positive.')
         super().__init__(ignore_index=ignore_index, reduction=reduction, label_smoothing=label_smoothing)
         self.chunk_size = chunk_size
         self.softcap = softcap
@@ -161,31 +161,31 @@ class ChunkedLinearCrossEntropyLoss(CrossEntropyLoss):
         return [count_loss_tokens(row, self.ignore_index, loss_mask_fn=mask) for row in inputs]
 
     def micro_batch_scale(self, inputs, indices):
-        if self.reduction == "sum":
+        if self.reduction == 'sum':
             return 1.0
         counts = self._count_tokens(inputs)
         return sum(counts[i] for i in indices) / max(sum(counts), 1)
 
     def batch_normalizer(self, inputs):
-        return sum(self._count_tokens(inputs)) if self.reduction == "sum" else None
+        return sum(self._count_tokens(inputs)) if self.reduction == 'sum' else None
 
     def __call__(self, inputs, outputs, **kwargs):
-        source = outputs["logits"]
-        labels = inputs["labels"].reshape(-1).to(device=source.device, dtype=torch.long)
+        source = outputs['logits']
+        labels = inputs['labels'].reshape(-1).to(device=source.device, dtype=torch.long)
         if labels.numel() != source.numel() // source.shape[-1]:
-            raise ValueError("Labels must match the number of token rows in the model output.")
+            raise ValueError('Labels must match the number of token rows in the model output.')
         valid = self._valid(labels)
         count = valid.sum().clamp_min(1)
         # Replace *all* ignored IDs (including positive IDs outside the vocabulary) before
         # indexing logits; genuinely out-of-range, unmasked labels still fail in PyTorch CE.
         labels = labels.masked_fill(~valid, 0)
-        scale = inputs.get("loss_scale")
+        scale = inputs.get('loss_scale')
         if scale is not None:
             scale = torch.as_tensor(scale, device=source.device).detach().reshape(-1)
             if scale.numel() != labels.numel():
-                raise ValueError(f"loss_scale has {scale.numel()} elements, expected {labels.numel()} to match labels.")
+                raise ValueError(f'loss_scale has {scale.numel()} elements, expected {labels.numel()} to match labels.')
 
-        head = outputs.get("lm_head")
+        head = outputs.get('lm_head')
         source = source.reshape(-1, source.shape[-1])
         if head is None:
             # The caller asked for real logits. Do not use any separately requested logps:
@@ -193,7 +193,7 @@ class ChunkedLinearCrossEntropyLoss(CrossEntropyLoss):
             logits = source.to(_ce_dtype(source))
             if self.softcap is not None:
                 logits = self.softcap * _softcap(logits, self.softcap)
-            per_token = F.cross_entropy(logits, labels, reduction="none", label_smoothing=self.label_smoothing)
+            per_token = F.cross_entropy(logits, labels, reduction='none', label_smoothing=self.label_smoothing)
             if scale is not None:
                 per_token = per_token * scale.to(per_token.dtype)
             total = per_token.masked_fill(~valid, 0).sum()
@@ -207,7 +207,7 @@ class ChunkedLinearCrossEntropyLoss(CrossEntropyLoss):
                         scale = scale[indices]
             with ExitStack() as stack:
                 weight = _recomputable_param(stack, head.weight)
-                bias = _recomputable_param(stack, getattr(head, "bias", None))
+                bias = _recomputable_param(stack, getattr(head, 'bias', None))
                 hidden = _align_hidden_dtype(source, weight)
                 total = _ChunkedLinearCE.apply(
                     hidden,
@@ -220,8 +220,5 @@ class ChunkedLinearCrossEntropyLoss(CrossEntropyLoss):
                     self.label_smoothing,
                     self.softcap,
                 )
-        return (
-            LossOutput(loss=total / count, num_tokens=0)
-            if self.reduction == "mean"
-            else LossOutput(loss=total, num_tokens=count)
-        )
+        return (LossOutput(loss=total / count, num_tokens=0) if self.reduction == 'mean' else LossOutput(
+            loss=total, num_tokens=count))

@@ -2,10 +2,9 @@
 """Refit support for vLLM's ``Mxfp4MoEMethod`` (DeepSeek-V4 routed experts): stage checkpoint-layout
 buffers for the reload, then replay the backend's conversion and fold it back into the live storage
 so CUDA-graph-captured addresses stay put. refer: verl (``verl/utils/vllm/vllm_fp4_utils.py``)."""
+import torch
 from typing import Iterable, List, Optional, Tuple
 from unittest.mock import patch
-
-import torch
 
 from twinkle import get_logger
 

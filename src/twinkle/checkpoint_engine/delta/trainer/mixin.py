@@ -2,11 +2,10 @@
 from __future__ import annotations
 
 import asyncio
+import torch.distributed as dist
 from datetime import timedelta
 from time import perf_counter
 from typing import Any
-
-import torch.distributed as dist
 
 from twinkle import Platform, remote_function
 from ..config import DeltaMasterMetadata, DeltaSyncConfig, DeltaTrainerMetadata, DeltaTransportEndpoint
@@ -59,8 +58,7 @@ class DeltaTrainerMixin:
             raise
         self._delta_device = DELTA_DEVICES[platform_name]
         self._delta_pin_snapshots = config.delta_pin_snapshots
-        self._delta_engine = engine_cls(
-            bucket_size=config.bucket_bytes, batch_gather=config.gather_batch_size)
+        self._delta_engine = engine_cls(bucket_size=config.bucket_bytes, batch_gather=config.gather_batch_size)
         self._delta_engine.is_master = self._delta_rank() == 0
         self._delta_master_metadata = self._delta_engine.prepare()
 

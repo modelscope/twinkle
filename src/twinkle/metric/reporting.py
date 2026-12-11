@@ -1,6 +1,8 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 
 from __future__ import annotations
+
+import json
 import logging
 import math
 import os
@@ -12,8 +14,6 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
-
-import json
 
 from .types import MetricRecord
 
@@ -532,8 +532,8 @@ def create_metrics_reporter(config: Mapping[str, Any] | None, *, run_id: str) ->
     }
     if bool(jsonl_config.get('enabled', True)):
         try:
-            backends.append(_JSONLBackend(
-                jsonl_config['path'], append=bool(jsonl_config.get('append', False)), **backend_defaults))
+            backends.append(
+                _JSONLBackend(jsonl_config['path'], append=bool(jsonl_config.get('append', False)), **backend_defaults))
         except Exception as exc:
             backend_errors['jsonl'] = exc
             logger.warning('JSONL metrics backend could not start: %s', exc)

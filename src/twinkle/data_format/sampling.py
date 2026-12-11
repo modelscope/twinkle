@@ -5,7 +5,7 @@ from typing import Any, Literal, Optional, Union
 
 from .trajectory import Trajectory
 
-StopReason = Literal["length", "stop", "abort", "error"]
+StopReason = Literal['length', 'stop', 'abort', 'error']
 
 #: Generation budget when ``max_tokens`` is unset; the engines' own defaults disagree (vLLM caps
 #: an unspecified request at 16 tokens), so the unset case is normalised here once.
@@ -30,86 +30,86 @@ class SamplingParams:
 
     def __post_init__(self):
         if not isinstance(self.temperature, (int, float)):
-            raise ValueError(f"temperature must be a number, got {type(self.temperature)}")
+            raise ValueError(f'temperature must be a number, got {type(self.temperature)}')
         if self.temperature < 0:
-            raise ValueError(f"temperature must be >= 0, got {self.temperature}")
+            raise ValueError(f'temperature must be >= 0, got {self.temperature}')
 
         if not isinstance(self.top_p, (int, float)):
-            raise ValueError(f"top_p must be a number, got {type(self.top_p)}")
+            raise ValueError(f'top_p must be a number, got {type(self.top_p)}')
         if not 0 < self.top_p <= 1:
-            raise ValueError(f"top_p must be in range (0, 1], got {self.top_p}")
+            raise ValueError(f'top_p must be in range (0, 1], got {self.top_p}')
 
         if not isinstance(self.top_k, int):
-            raise ValueError(f"top_k must be an int, got {type(self.top_k)}")
+            raise ValueError(f'top_k must be an int, got {type(self.top_k)}')
         if self.top_k != -1 and self.top_k < 1:
-            raise ValueError(f"top_k must be -1 or >= 1, got {self.top_k}")
+            raise ValueError(f'top_k must be -1 or >= 1, got {self.top_k}')
 
         if self.logprobs is not None:
             if not isinstance(self.logprobs, int):
-                raise ValueError(f"logprobs must be an int or None, got {type(self.logprobs)}")
+                raise ValueError(f'logprobs must be an int or None, got {type(self.logprobs)}')
             if self.logprobs < 0:
-                raise ValueError(f"logprobs must be >= 0, got {self.logprobs}")
+                raise ValueError(f'logprobs must be >= 0, got {self.logprobs}')
 
         if self.prompt_logprobs is not None:
             if not isinstance(self.prompt_logprobs, int):
-                raise ValueError(f"prompt_logprobs must be an int or None, got {type(self.prompt_logprobs)}")
+                raise ValueError(f'prompt_logprobs must be an int or None, got {type(self.prompt_logprobs)}')
             if self.prompt_logprobs < 0:
-                raise ValueError(f"prompt_logprobs must be >= 0, got {self.prompt_logprobs}")
+                raise ValueError(f'prompt_logprobs must be >= 0, got {self.prompt_logprobs}')
 
         if not isinstance(self.num_samples, int):
-            raise ValueError(f"num_samples must be an int, got {type(self.num_samples)}")
+            raise ValueError(f'num_samples must be an int, got {type(self.num_samples)}')
         if self.num_samples < 1:
-            raise ValueError(f"num_samples must be >= 1, got {self.num_samples}")
+            raise ValueError(f'num_samples must be >= 1, got {self.num_samples}')
 
         if self.max_tokens is not None:
             if not isinstance(self.max_tokens, int):
-                raise ValueError(f"max_tokens must be an int or None, got {type(self.max_tokens)}")
+                raise ValueError(f'max_tokens must be an int or None, got {type(self.max_tokens)}')
             if self.max_tokens < 0:
-                raise ValueError(f"max_tokens must be >= 1, got {self.max_tokens}")
+                raise ValueError(f'max_tokens must be >= 0, got {self.max_tokens}')
 
         if not isinstance(self.repetition_penalty, (int, float)):
-            raise ValueError(f"repetition_penalty must be a number, got {type(self.repetition_penalty)}")
+            raise ValueError(f'repetition_penalty must be a number, got {type(self.repetition_penalty)}')
         if self.repetition_penalty <= 0:
-            raise ValueError(f"repetition_penalty must be > 0, got {self.repetition_penalty}")
+            raise ValueError(f'repetition_penalty must be > 0, got {self.repetition_penalty}')
 
     def to_vllm(self, **kwargs):
         """Convert to vLLM SamplingParams."""
         from vllm import SamplingParams as VLLMSamplingParams
 
         kwargs = {
-            "temperature": self.temperature,
-            "top_p": self.top_p,
-            "n": self.num_samples,
+            'temperature': self.temperature,
+            'top_p': self.top_p,
+            'n': self.num_samples,
             **kwargs,
         }
 
-        kwargs["max_tokens"] = DEFAULT_MAX_TOKENS if self.max_tokens is None else self.max_tokens
+        kwargs['max_tokens'] = DEFAULT_MAX_TOKENS if self.max_tokens is None else self.max_tokens
 
         if self.seed is not None:
-            kwargs["seed"] = self.seed
+            kwargs['seed'] = self.seed
 
         # Always carried, including -1 ("disabled"): omitting it would let engine defaults
         # (possibly seeded from generation_config.json) keep filtering; a caller override wins.
-        kwargs.setdefault("top_k", self.top_k)
+        kwargs.setdefault('top_k', self.top_k)
 
         if self.repetition_penalty != 1.0:
-            kwargs["repetition_penalty"] = self.repetition_penalty
+            kwargs['repetition_penalty'] = self.repetition_penalty
 
         if self.stop:
             if isinstance(self.stop, str):
-                kwargs["stop"] = [self.stop]
+                kwargs['stop'] = [self.stop]
             elif isinstance(self.stop, (list, tuple)) and self.stop and isinstance(self.stop[0], int):
-                kwargs["stop_token_ids"] = list(self.stop)
+                kwargs['stop_token_ids'] = list(self.stop)
             else:
-                kwargs["stop"] = list(self.stop)
+                kwargs['stop'] = list(self.stop)
             if self.include_stop_str_in_output:
-                kwargs["include_stop_str_in_output"] = True
+                kwargs['include_stop_str_in_output'] = True
 
         if self.logprobs is not None:
-            kwargs["logprobs"] = self.logprobs
+            kwargs['logprobs'] = self.logprobs
 
         if self.prompt_logprobs is not None:
-            kwargs["prompt_logprobs"] = self.prompt_logprobs
+            kwargs['prompt_logprobs'] = self.prompt_logprobs
 
         vllm_params = VLLMSamplingParams(**kwargs)
         if self.num_samples > 1:
@@ -127,33 +127,33 @@ class SamplingParams:
         :class:`~twinkle.sampler.SGLangEngine` translates them instead.
         """
         params = {
-            "temperature": self.temperature,
-            "top_p": self.top_p,
-            "n": self.num_samples,
+            'temperature': self.temperature,
+            'top_p': self.top_p,
+            'n': self.num_samples,
             **kwargs,
         }
 
-        params["max_new_tokens"] = DEFAULT_MAX_TOKENS if self.max_tokens is None else self.max_tokens
+        params['max_new_tokens'] = DEFAULT_MAX_TOKENS if self.max_tokens is None else self.max_tokens
 
         if self.seed is not None:
-            params["sampling_seed"] = self.seed
+            params['sampling_seed'] = self.seed
 
         # -1 means "all tokens" to sglang; carry it explicitly so a model-declared
         # default top_k cannot survive a request that disabled top-k (see to_vllm).
-        params.setdefault("top_k", self.top_k)
+        params.setdefault('top_k', self.top_k)
 
         if self.repetition_penalty != 1.0:
-            params["repetition_penalty"] = self.repetition_penalty
+            params['repetition_penalty'] = self.repetition_penalty
 
         if self.stop:
             if isinstance(self.stop, str):
-                params["stop"] = [self.stop]
+                params['stop'] = [self.stop]
             elif isinstance(self.stop, (list, tuple)) and self.stop and isinstance(self.stop[0], int):
-                params["stop_token_ids"] = list(self.stop)
+                params['stop_token_ids'] = list(self.stop)
             else:
-                params["stop"] = list(self.stop)
+                params['stop'] = list(self.stop)
             if self.include_stop_str_in_output:
-                params["no_stop_trim"] = True
+                params['no_stop_trim'] = True
 
         return params
 
@@ -162,51 +162,51 @@ class SamplingParams:
         import torch
 
         gen_kwargs = {
-            "do_sample": self.temperature > 0,
-            "temperature": self.temperature,
-            "top_p": self.top_p,
+            'do_sample': self.temperature > 0,
+            'temperature': self.temperature,
+            'top_p': self.top_p,
         }
 
         if self.max_tokens is not None:
-            gen_kwargs["max_new_tokens"] = self.max_tokens
+            gen_kwargs['max_new_tokens'] = self.max_tokens
         else:
-            gen_kwargs["max_new_tokens"] = DEFAULT_MAX_TOKENS
+            gen_kwargs['max_new_tokens'] = DEFAULT_MAX_TOKENS
 
         if self.seed is not None:
             torch.manual_seed(self.seed)
 
         # HF spells "disabled" as 0; carry it explicitly so generation_config's own top_k
         # cannot keep filtering a request that asked for no top-k cut.
-        gen_kwargs["top_k"] = self.top_k if self.top_k > 0 else 0
+        gen_kwargs['top_k'] = self.top_k if self.top_k > 0 else 0
 
         if self.repetition_penalty != 1.0:
-            gen_kwargs["repetition_penalty"] = self.repetition_penalty
+            gen_kwargs['repetition_penalty'] = self.repetition_penalty
 
         if tokenizer is not None:
-            gen_kwargs["pad_token_id"] = tokenizer.pad_token_id
-            gen_kwargs["eos_token_id"] = tokenizer.eos_token_id
+            gen_kwargs['pad_token_id'] = tokenizer.pad_token_id
+            gen_kwargs['eos_token_id'] = tokenizer.eos_token_id
 
             if self.stop:
                 if not isinstance(self.stop, str) and isinstance(self.stop[0], int):
                     eos = tokenizer.eos_token_id
                     eos_ids = [] if eos is None else ([eos] if isinstance(eos, int) else list(eos))
-                    gen_kwargs["eos_token_id"] = eos_ids + list(self.stop)
+                    gen_kwargs['eos_token_id'] = eos_ids + list(self.stop)
                 else:
-                    from transformers import StopStringCriteria, StoppingCriteriaList
+                    from transformers import StoppingCriteriaList, StopStringCriteria
                     stops = [self.stop] if isinstance(self.stop, str) else list(self.stop)
-                    gen_kwargs["stopping_criteria"] = StoppingCriteriaList([StopStringCriteria(tokenizer, stops)])
+                    gen_kwargs['stopping_criteria'] = StoppingCriteriaList([StopStringCriteria(tokenizer, stops)])
 
         return gen_kwargs
 
     @classmethod
-    def from_dict(cls, d: dict[str, Any]) -> "SamplingParams":
+    def from_dict(cls, d: dict[str, Any]) -> 'SamplingParams':
         """Create SamplingParams from a dict; keys that are not fields are ignored.
 
         The caller's dict is never mutated: the max_new_tokens -> max_tokens rename happens on a copy.
         """
         d = dict(d)
-        if "max_new_tokens" in d and "max_tokens" not in d:
-            d["max_tokens"] = d.pop("max_new_tokens")
+        if 'max_new_tokens' in d and 'max_tokens' not in d:
+            d['max_tokens'] = d.pop('max_new_tokens')
 
         valid_fields = {f.name for f in cls.__dataclass_fields__.values()}
         filtered = {k: v for k, v in d.items() if k in valid_fields}
@@ -250,10 +250,10 @@ class SampleResponse:
 
 #: Pooling heads in vLLM's vocabulary; a cross-encoder relevance score is served as ``classify``
 #: (flagged via is_cross_encoder), while a generative reranker runs on the generation path.
-PoolingTask = Literal["embed", "classify", "decision"]
+PoolingTask = Literal['embed', 'classify', 'decision']
 
 #: The decision (System-1 scoring) checkpoint families a serving engine scores natively.
-DECISION_FAMILIES = ("kev", "clef")
+DECISION_FAMILIES = ('kev', 'clef')
 
 
 def pooling_to_list(raw: Any, normalize: bool = False) -> list[float]:
@@ -263,19 +263,19 @@ def pooling_to_list(raw: Any, normalize: bool = False) -> list[float]:
     wants plain floats. ``normalize`` L2-normalises the vector, as retrieval embeddings need.
     """
     values = raw
-    if hasattr(values, "detach"):
+    if hasattr(values, 'detach'):
         values = values.detach()
-    if hasattr(values, "float"):
+    if hasattr(values, 'float'):
         try:
             values = values.float()
         except (TypeError, ValueError, RuntimeError):
             pass
-    if hasattr(values, "cpu"):
+    if hasattr(values, 'cpu'):
         try:
             values = values.cpu()
         except (TypeError, ValueError, RuntimeError):
             pass
-    if hasattr(values, "tolist"):
+    if hasattr(values, 'tolist'):
         values = values.tolist()
     if isinstance(values, (int, float)):
         values = [float(values)]
@@ -302,7 +302,7 @@ class PoolingParams:
     served only by SGLang for the ``decision_family`` checkpoint families (``kev`` / ``clef``).
     """
 
-    task: PoolingTask = "embed"
+    task: PoolingTask = 'embed'
     use_activation: bool = False
     is_cross_encoder: bool = False
     dimensions: int | None = None
@@ -310,19 +310,19 @@ class PoolingParams:
     decision_family: str | None = None
 
     def __post_init__(self):
-        valid = ("embed", "classify", "decision")
+        valid = ('embed', 'classify', 'decision')
         if self.task not in valid:
-            raise ValueError(f"task must be one of {valid}, got {self.task!r}")
-        if self.task == "decision" and self.decision_family not in DECISION_FAMILIES:
+            raise ValueError(f'task must be one of {valid}, got {self.task!r}')
+        if self.task == 'decision' and self.decision_family not in DECISION_FAMILIES:
             raise ValueError(f"task 'decision' needs decision_family one of {DECISION_FAMILIES}, "
-                             f"got {self.decision_family!r}")
-        if self.task != "decision" and self.decision_family is not None:
+                             f'got {self.decision_family!r}')
+        if self.task != 'decision' and self.decision_family is not None:
             raise ValueError('decision_family is only read by task \'decision\'; set task or drop it.')
         if self.dimensions is not None:
             if not isinstance(self.dimensions, int) or isinstance(self.dimensions, bool):
-                raise ValueError(f"dimensions must be an int or None, got {type(self.dimensions)}")
+                raise ValueError(f'dimensions must be an int or None, got {type(self.dimensions)}')
             if self.dimensions <= 0:
-                raise ValueError(f"dimensions must be > 0, got {self.dimensions}")
+                raise ValueError(f'dimensions must be > 0, got {self.dimensions}')
 
     def to_vllm(self, *, task: str | None = None, **kwargs):
         """Convert to vLLM's ``PoolingParams``, keeping only the fields the installed version takes.
@@ -332,24 +332,23 @@ class PoolingParams:
         supports that task); the caller-facing :class:`PoolingResponse` keeps the original task.
         """
         import inspect
-
         from vllm.pooling_params import PoolingParams as VLLMPoolingParams
 
         params = dict(kwargs)
         signature = inspect.signature(VLLMPoolingParams).parameters
-        if "task" in signature:
-            params["task"] = task if task is not None else self.task
+        if 'task' in signature:
+            params['task'] = task if task is not None else self.task
         if self.use_activation:
-            if "use_activation" in signature:
-                params["use_activation"] = True
-            elif "activation" in signature:
-                params["activation"] = True
-        if self.dimensions is not None and "dimensions" in signature:
-            params["dimensions"] = self.dimensions
+            if 'use_activation' in signature:
+                params['use_activation'] = True
+            elif 'activation' in signature:
+                params['activation'] = True
+        if self.dimensions is not None and 'dimensions' in signature:
+            params['dimensions'] = self.dimensions
         return VLLMPoolingParams(**params)
 
     @classmethod
-    def from_dict(cls, d: dict[str, Any]) -> "PoolingParams":
+    def from_dict(cls, d: dict[str, Any]) -> 'PoolingParams':
         """Create PoolingParams from a dict, ignoring keys that are not fields."""
         valid_fields = {f.name for f in cls.__dataclass_fields__.values()}
         filtered = {k: v for k, v in d.items() if k in valid_fields}
@@ -367,7 +366,7 @@ class PoolingResponse:
     """
 
     data: list[float]
-    task: PoolingTask = "embed"
+    task: PoolingTask = 'embed'
     prompt_token_ids: list[int] | None = None
     #: What the backend adds about the record it scored; ``decision`` names the option count of each
     #: question (``n_options``), the boundaries ``data``'s flat logits are grouped by.
@@ -401,6 +400,6 @@ def sampled_token_logprobs(tokens: list[int], logprobs) -> list[float]:
     for token, row in zip(tokens, _sampler_candidates(tokens, logprobs)):
         matched = next((value for token_id, value in row if token_id == int(token)), None)
         if matched is None:
-            raise RuntimeError(f"sampled token {token} is missing from its returned logprobs: {row!r}.")
+            raise RuntimeError(f'sampled token {token} is missing from its returned logprobs: {row!r}.')
         result.append(float(matched))
     return result

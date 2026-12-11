@@ -6,25 +6,19 @@ import functools
 import glob
 import json
 import os
+import torch
 import weakref
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Set, Tuple
-
-import torch
 
 from twinkle import get_logger
 from .fp8_kernel import scaled_fp8_blockwise, scaled_fp8_per_tensor
 from .mxfp4_kernel import quantize_mxfp4_e2m1
 from .vllm_fp8 import build_fp8_method_patchers, process_fp8_weights_after_loading, stage_fp8_params_for_loading
-from .vllm_mxfp4 import (
-    has_mxfp4_experts,
-    is_deepseek_v4_model,
-    process_mxfp4_moe_weights_after_loading,
-    stage_mxfp4_moe_params_for_loading,
-)
+from .vllm_mxfp4 import (has_mxfp4_experts, is_deepseek_v4_model, process_mxfp4_moe_weights_after_loading,
+                         stage_mxfp4_moe_params_for_loading)
 
 logger = get_logger()
-
 
 
 @dataclass
@@ -79,11 +73,9 @@ def is_quantized_sync_model(vllm_config) -> bool:
         try:
             from vllm.model_executor.layers.quantization.online.base import OnlineQuantizationConfig
             if isinstance(quant_config, OnlineQuantizationConfig):
-                from vllm.model_executor.layers.quantization.utils.quant_utils import (
-                    kFp8Static128BlockSym,
-                    kFp8StaticChannelSym,
-                    kFp8StaticTensorSym,
-                )
+                from vllm.model_executor.layers.quantization.utils.quant_utils import (kFp8Static128BlockSym,
+                                                                                       kFp8StaticChannelSym,
+                                                                                       kFp8StaticTensorSym)
                 fp8_keys = {kFp8StaticTensorSym, kFp8Static128BlockSym, kFp8StaticChannelSym}
                 if any(key in fp8_keys for key in _online_fp8_weight_keys(quant_config)):
                     return True
@@ -334,10 +326,9 @@ def _resolve_shard_id(name: str, model, drafter):
     if not hasattr(WeightsMapper, '_map_name_with_shard'):
         import vllm
 
-        raise RuntimeError(
-            f"vLLM {getattr(vllm, '__version__', '?')} WeightsMapper no longer has "
-            "'_map_name_with_shard'; the per-tensor FP8 weight sync cannot resolve the shard of a "
-            'fused weight. Update the shard lookup in quant_sync/manager.py to the new vLLM API.')
+        raise RuntimeError(f"vLLM {getattr(vllm, '__version__', '?')} WeightsMapper no longer has "
+                           "'_map_name_with_shard'; the per-tensor FP8 weight sync cannot resolve the shard of a "
+                           'fused weight. Update the shard lookup in quant_sync/manager.py to the new vLLM API.')
 
     for owner in (model, drafter):
         if owner is None:
@@ -513,8 +504,7 @@ def _quant_deepseek_v4_weights(weights: Iterable[Tuple[str, torch.Tensor]],
                     'carry packed expert bytes.')
             yield (name, weight.view(torch.uint8))
             continue
-        if (is_routed_expert and experts_are_mxfp4
-                and weight.dtype in (torch.bfloat16, torch.float16, torch.float32)):
+        if (is_routed_expert and experts_are_mxfp4 and weight.dtype in (torch.bfloat16, torch.float16, torch.float32)):
             source_scale = checkpoint_scales.get(name)
             if source_scale is None:
                 raise RuntimeError(
@@ -573,8 +563,8 @@ def quant_weights(weights: Iterable[Tuple[str, torch.Tensor]],
     the module a weight belongs to; the stream itself is unchanged.
     """
     if is_deepseek_v4_model(model):
-        yield from _quant_deepseek_v4_weights(weights, model, quant_config, dtype, model_dir,
-                                              experts_staged=experts_staged)
+        yield from _quant_deepseek_v4_weights(
+            weights, model, quant_config, dtype, model_dir, experts_staged=experts_staged)
         return
 
     _quant_state.seen_params.clear()
@@ -600,8 +590,8 @@ def quant_weights(weights: Iterable[Tuple[str, torch.Tensor]],
             if not name.endswith('weight') or getattr(module, 'logical_widths', None) is None:
                 raise RuntimeError(
                     f'Per-tensor FP8 weight sync is implemented for dense linear layers only; {name!r} '
-                    'belongs to {kind}. Use a block-quantized FP8 engine (weight_block_size) for it.'
-                    .format(kind='a fused MoE layer' if module is not None else 'no resolvable layer'))
+                    'belongs to {kind}. Use a block-quantized FP8 engine (weight_block_size) for it.'.format(
+                        kind='a fused MoE layer' if module is not None else 'no resolvable layer'))
             widths = _per_tensor_shard_widths(name, module, model, drafter, rows=weight.shape[0])
             param_lp, param_scale = scaled_fp8_per_tensor(weight.to(dtype), widths)
             yield (name, param_lp)
@@ -657,13 +647,7 @@ def load_quanted_weights(weights: Iterable[Tuple[str, torch.Tensor]],
     """
     experts_staged = (reload_state or {}).get('experts_staged', False)
     weights_quantized = quant_weights(
-        weights,
-        model,
-        quant_config,
-        dtype=dtype,
-        model_dir=model_dir,
-        experts_staged=experts_staged,
-        drafter=drafter)
+        weights, model, quant_config, dtype=dtype, model_dir=model_dir, experts_staged=experts_staged, drafter=drafter)
     if drafter is not None:
         # Consumed twice (target, then drafter): materialised for that span only.
         weights_quantized = list(weights_quantized)

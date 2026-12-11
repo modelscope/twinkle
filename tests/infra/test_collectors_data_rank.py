@@ -95,6 +95,25 @@ def test_empty_outputs():
     assert tensor_dict([], mesh) == {}
 
 
+def test_tensor_dict_preserves_response_framed_rows():
+    mesh = DeviceMesh.from_sizes(dp_size=2)
+    rows = [torch.full((length, 3), float(index)) for index, length in enumerate((2, 1, 3))]
+    outputs = [
+        {'logits': rows[:1], 'field_frames': {'logits': 'response'}},
+        {'logits': rows[1:], 'field_frames': {'logits': 'response'}},
+    ]
+    merged = tensor_dict(outputs, mesh)
+    assert isinstance(merged['logits'], list)
+    assert len(merged['logits']) == 3
+    for actual, expected in zip(merged['logits'], rows):
+        torch.testing.assert_close(actual, expected)
+
+    single = tensor_dict([outputs[0]], mesh)
+    assert isinstance(single['logits'], list)
+    assert len(single['logits']) == 1
+    torch.testing.assert_close(single['logits'][0], rows[0])
+
+
 def test_tensor_dict_mixed_tensor_and_variable_seq_list():
     """A variable-seq channel is a STACKED tensor on ranks whose local micro-batches share a shape
     and a per-micro-batch LIST on ranks that do not; tensor_dict must flatten both domains in

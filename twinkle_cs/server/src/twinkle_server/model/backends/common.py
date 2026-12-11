@@ -1,22 +1,21 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-from copy import copy
-
 import numpy as np
 import re
 import torch
 from collections.abc import Mapping
+from copy import copy
 from numbers import Number
 from tinker import types
+from twinkle_server.model.tinker_datum import datum_to_input_feature, extract_rl_features_for_loss
+from twinkle_server.validation.tinker_loss import validate_tinker_loss
 from typing import Any, List
 
 from twinkle import DeviceMesh, remote_function
 from twinkle.data_format.encoding import is_encoded
 from twinkle.processor.trajectory import response_positions
-from .checkpoint_io import CheckpointIOMixin
-from twinkle_server.model.tinker_datum import datum_to_input_feature, extract_rl_features_for_loss
-from twinkle_server.validation.tinker_loss import validate_tinker_loss
 from twinkle.template import Template
 from twinkle.utils import torch_util
+from .checkpoint_io import CheckpointIOMixin
 
 
 def collect_forward_backward_results(results, device_mesh: DeviceMesh):
@@ -72,11 +71,13 @@ def to_cpu_safe_output(obj: Any) -> Any:
 
     if isinstance(obj, torch.Tensor):
         tensor = torch_util.to_local_tensor(obj).detach().cpu()
-        if tensor.numel() == 1:
+        # Only a genuine 0-d tensor is a scalar. numel()==1 also matches shaped single-element
+        # tensors (a one-row pooled readout is [1, C]); .item() there drops the batch/label axes.
+        if tensor.dim() == 0:
             return tensor.item()
         return tensor.tolist()
     if isinstance(obj, np.ndarray):
-        if obj.size == 1:
+        if obj.ndim == 0:
             return obj.item()
         return obj.tolist()
     if isinstance(obj, np.generic):
@@ -94,15 +95,17 @@ def decision_forward_output(output) -> dict:
     if any(not isinstance(output.get(key), torch.Tensor) for key in keys):
         raise ValueError('Decision forward requires option logits, mask, kinds and record counts.')
     logits, mask, kinds, counts = (torch_util.to_local_tensor(output[key]).detach().cpu() for key in keys)
-    if (logits.ndim != 2 or mask.shape != logits.shape or mask.dtype != torch.bool
-            or kinds.shape != logits.shape[:1] or kinds.dtype != torch.long or counts.ndim != 1
-            or counts.dtype != torch.long or (counts < 0).any() or counts.sum().item() != len(logits)
-            or not mask.any(dim=1).all()):
+    if (logits.ndim != 2 or mask.shape != logits.shape or mask.dtype != torch.bool or kinds.shape != logits.shape[:1]
+            or kinds.dtype != torch.long or counts.ndim != 1 or counts.dtype != torch.long or (counts < 0).any()
+            or counts.sum().item() != len(logits) or not mask.any(dim=1).all()):
         raise ValueError('Invalid decision forward shapes, option mask, kinds or record counts.')
     if not logits[mask].isfinite().all():
         raise ValueError('Decision forward returned non-finite logits for real options.')
-    return dict(logits=logits.masked_fill(~mask, 0).tolist(), option_mask=mask.tolist(),
-                kinds=kinds.tolist(), counts=counts.tolist())
+    return dict(
+        logits=logits.masked_fill(~mask, 0).tolist(),
+        option_mask=mask.tolist(),
+        kinds=kinds.tolist(),
+        counts=counts.tolist())
 
 
 def clean_metrics(metrics: dict) -> dict:
@@ -248,12 +251,16 @@ class TwinkleCompatModelBase(CheckpointIOMixin):
         optimizer_config = self.optimizer_group.get(adapter_name)
         indices = loss_values.get('teacher_topk_indices')
         if indices is not None:
-            if self.device_mesh is not None and (
-                    self.device_mesh.tp_world_size > 1 or self.device_mesh.cp_world_size > 1):
+            if self.device_mesh is not None and (self.device_mesh.tp_world_size > 1
+                                                 or self.device_mesh.cp_world_size > 1):
                 raise ValueError('Top-K GKD requires unsharded vocabulary and sequence logits (TP=CP=1).')
             if optimizer_config.processor.padding_side != 'right':
                 raise ValueError('Top-K GKD requires right padding.')
-            if indices.max().item() >= self.hf_config.get_text_config().vocab_size:
+            index_rows = indices if isinstance(indices, (list, tuple)) else (indices, )
+            if not index_rows or any(row.numel() == 0 for row in index_rows):
+                raise ValueError('Top-K teacher token IDs must be non-empty.')
+            vocab_size = self.hf_config.get_text_config().vocab_size
+            if any(row.max().item() >= vocab_size for row in index_rows):
                 raise ValueError('Top-K teacher token IDs exceed the student vocabulary.')
         loss = getattr(optimizer_config, 'loss_instance', None)
         if loss is not None:

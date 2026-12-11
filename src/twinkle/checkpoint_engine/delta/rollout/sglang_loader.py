@@ -11,11 +11,11 @@ Wire contract per flush:
   element offsets ``val_start:val_end``.
 """
 from __future__ import annotations
+
 import logging
+import torch
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
-
-import torch
 
 from ..protocol.decode import DeltaPatch, decode_delta_wire
 
@@ -77,10 +77,9 @@ def _densify(encoding: str, patch: DeltaPatch) -> torch.Tensor:
     numel = 1
     for dim in patch.shape:
         numel *= dim
-    flat = torch.full((numel,), float('nan'), dtype=patch.dtype, device=patch.values.device)
+    flat = torch.full((numel, ), float('nan'), dtype=patch.dtype, device=patch.values.device)
     if patch.values.numel():
-        flat.index_copy_(0, patch.positions.view(torch.int32).to(torch.int64),
-                         patch.values.to(patch.dtype))
+        flat.index_copy_(0, patch.positions.view(torch.int32).to(torch.int64), patch.values.to(patch.dtype))
     return flat.view(patch.shape)
 
 

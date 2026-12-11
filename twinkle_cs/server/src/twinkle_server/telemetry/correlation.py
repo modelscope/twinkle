@@ -18,6 +18,7 @@ TASK_ID = f'{PREFIX}task_id'
 SAMPLING_SESSION_ID = f'{PREFIX}sampling_session_id'
 BASE_MODEL = f'{PREFIX}base_model'
 
+
 def telemetry_node() -> str:
     return os.getenv('NODE_NAME') or socket.gethostname()
 

@@ -8,6 +8,7 @@ batches; only policy versions determine staleness. All waiting goes through comp
 callbacks on one event queue.
 """
 from __future__ import annotations
+
 import copy
 import math
 import queue
@@ -23,8 +24,8 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence
 from twinkle import remote_class, remote_function
 from twinkle.data_format import user_data_get
 from twinkle.utils import get_logger
-from twinkle_agentic.rollout.multi_turn import EpisodeError, RolloutStatus
 from twinkle.utils.probe import append_probe
+from twinkle_agentic.rollout.multi_turn import EpisodeError, RolloutStatus
 
 logger = get_logger()
 
@@ -58,8 +59,12 @@ def _record_driver_probe(event: str, episode_id: str = '', **fields: Any) -> Non
     arrivals, group readiness and batch hand-off, with monotonic ``t`` stamps.
     """
     import os
-    append_probe('TWINKLE_DRIVER_PROBE', f'driver.{os.getpid()}.jsonl',
-                 {'t': time.monotonic(), 'event': event, 'episode_id': episode_id, **fields})
+    append_probe('TWINKLE_DRIVER_PROBE', f'driver.{os.getpid()}.jsonl', {
+        't': time.monotonic(),
+        'event': event,
+        'episode_id': episode_id,
+        **fields
+    })
 
 
 def _is_episode_error(exc: BaseException) -> bool:
@@ -74,14 +79,14 @@ def _role_of(traj: Any) -> str:
     return str(role or '')
 
 
-def _sample_facts(samples: Sequence[RolloutStatus], scores: Sequence[Dict[str, Any]],
-                   version_spans: Sequence[int]) -> Dict[str, Any]:
+def _sample_facts(samples: Sequence[RolloutStatus], scores: Sequence[dict[str, Any]],
+                  version_spans: Sequence[int]) -> dict[str, Any]:
     """The delivery facts of one batch, off the light sample records -- never the trajectories.
 
     Rows are never opened (references under ray); score columns arrive row-aligned in ``scores``.
     """
-    prompt_lengths: List[int] = []
-    response_lengths: List[int] = []
+    prompt_lengths: list[int] = []
+    response_lengths: list[int] = []
     for sample in samples:
         tokens = sample.token_lengths
         # None means the episode never produced an encoded frame (an empty prompt); a delivered
@@ -97,7 +102,8 @@ def _sample_facts(samples: Sequence[RolloutStatus], scores: Sequence[Dict[str, A
         'response_length_min': min(response_lengths) if response_lengths else 0,
         'response_length_max': max(response_lengths) if response_lengths else 0,
         'response_length_sum': sum(response_lengths),
-        'policy_versions': sorted({sample.policy_version for sample in samples}),
+        'policy_versions': sorted({sample.policy_version
+                                   for sample in samples}),
         'truncated': truncated,
         'num_truncated': sum(truncated),
         'turns': [sample.turns for sample in samples],
@@ -113,9 +119,9 @@ class _Group:
     row: Any
     attempt: int = 0
     #: The current attempt's member trajectories, aligned with ``members`` (a lost one is redone from here).
-    source: List[Any] = field(default_factory=list)
-    members: List['_Episode'] = field(default_factory=list)
-    baselines: List['_Episode'] = field(default_factory=list)
+    source: list[Any] = field(default_factory=list)
+    members: list[_Episode] = field(default_factory=list)
+    baselines: list[_Episode] = field(default_factory=list)
     #: Members of the current attempt that will not produce a sample (failed, stopped, dropped).
     missing: int = 0
 
@@ -127,28 +133,28 @@ class _Episode:
     role: str
     version: int
     traj: Any = None
-    sample: Optional[RolloutStatus] = None
+    sample: RolloutStatus | None = None
     done: bool = False
     #: Set once the episode has no further work: scored (``finished``) or given up (``lost``).
     finished: bool = False
     lost: bool = False
-    orm: Optional[List[Any]] = None
+    orm: list[Any] | None = None
     orm_pending: int = 0
-    prm: Optional[List[List[Any]]] = None
-    prm_turns: List[int] = field(default_factory=list)
+    prm: list[list[Any]] | None = None
+    prm_turns: list[int] = field(default_factory=list)
     prm_pending: int = 0
     #: The PRM segment the episode waits for before its next step (only with ``on_step``).
-    held: Optional[int] = None
+    held: int | None = None
     #: The episode's training rows as the last step returned them (one, or one per collected
     #: segment); an unfinished episode holds none.
-    deliver: List[Any] = field(default_factory=list)
+    deliver: list[Any] = field(default_factory=list)
     #: The trajectory this episode was submitted with, kept so a no-slot retry can resubmit the same
     #: member slot without touching group_attempt or the quality-regeneration budget.
     submit_traj: Any = None
     #: No-slot retry state (scheduling delay, not failure): when to retry next, the wall-clock deadline
     #: after which the group is dropped, and how many no-slot returns this member has accumulated.
-    no_slot_retry_at: Optional[float] = None
-    no_slot_deadline: Optional[float] = None
+    no_slot_retry_at: float | None = None
+    no_slot_deadline: float | None = None
     no_slot_attempts: int = 0
     #: Whether this episode currently contributes 1 to ``_inflight``; lets ``_drop_group``
     #: decrement exactly the episodes still counted (a no-slot waiter is not decremented twice).
@@ -225,18 +231,18 @@ class StreamingDriver:
                  batch_size: int,
                  num_generations: int = 1,
                  num_epochs: float = 1.0,
-                 max_steps: Optional[int] = None,
+                 max_steps: int | None = None,
                  max_staleness: int = 0,
                  sync_interval: int = 1,
                  checkpoint_manager: Any = None,
                  orms: Sequence[Any] = (),
-                 orm_names: Optional[Sequence[str]] = None,
+                 orm_names: Sequence[str] | None = None,
                  prms: Sequence[Any] = (),
-                 prm_names: Optional[Sequence[str]] = None,
-                 prm_segment: Optional[Callable[[RolloutStatus, Any], bool]] = None,
-                 on_step: Optional[Callable[[RolloutStatus, List[Any]], bool]] = None,
-                 on_sample: Optional[Callable[[RolloutStatus], Optional[bool]]] = None,
-                 on_group: Optional[Callable[[Any, List[RolloutStatus], int], List[Any]]] = None,
+                 prm_names: Sequence[str] | None = None,
+                 prm_segment: Callable[[RolloutStatus, Any], bool] | None = None,
+                 on_step: Callable[[RolloutStatus, list[Any]], bool] | None = None,
+                 on_sample: Callable[[RolloutStatus], bool | None] | None = None,
+                 on_group: Callable[[Any, list[RolloutStatus], int], list[Any]] | None = None,
                  max_group_regenerations: int = 0,
                  cluster_adapter: Any = None,
                  max_no_slot_wait: float = 1800.0):
@@ -283,44 +289,51 @@ class StreamingDriver:
         self._close_waiting_on = ''
         self._closing_episodes: dict[str, _Episode] = {}
         self._pending: dict[Any, tuple[str, _Episode]] = {}
-        self._events: 'queue.Queue[tuple[Any, ...]]' = queue.Queue()
+        self._events: queue.Queue[tuple[Any, ...]] = queue.Queue()
         self._ready: deque = deque()
         #: Groups of the delivery the trainer has not acknowledged; a mid-batch checkpoint must
         #: still replay them or the rest of the batch's optimizer steps would be silently skipped.
-        self._unacked: List[_Group] = []
+        self._unacked: list[_Group] = []
         #: Rows of the replayed, unacknowledged delivery the trainer had already trained when the
         #: checkpoint was taken; the next delivery hands out the rest only.
         self._replay_skip_rows: int = 0
         self._stale_groups: deque[_Group] = deque()
         self._ready_rows = 0
-        self._thread: Optional[threading.Thread] = None
+        self._thread: threading.Thread | None = None
         self._closed = False
         self._exhausted = False
-        self._error: Optional[BaseException] = None
-        self._rows: Optional[Iterator[Any]] = None
+        self._error: BaseException | None = None
+        self._rows: Iterator[Any] | None = None
         self._pending_rows: deque[Any] = deque()
         self._prompt_seq = 0
         self._skip_prompts = 0
         self._start_epoch = 0
         self._loader_resumed = False
-        self._groups: Dict[str, _Group] = {}
+        self._groups: dict[str, _Group] = {}
         #: Member rows admitted and not dropped (baselines excluded): what the version bound caps.
         self._live = 0
         self._inflight = 0
         #: When the environment last took a step of this driver; a no-slot member is dropped only
         #: once nothing has been served for max_no_slot_wait.
-        self._env_served_at: Optional[float] = None
+        self._env_served_at: float | None = None
         self._handed = 0
         self._consumed_batches = 0
         self._version = 0
         self._base_version = 0
         #: Set by load_state_dict so the first _start keeps the original admission epoch.
-        self._resume_base_version: Optional[int] = None
+        self._resume_base_version: int | None = None
         self._failures: deque = deque(maxlen=self.FAILURE_WINDOW)
         self._consecutive_failures = 0
-        self._counters: Dict[str, int] = {
-            'admitted': 0, 'dropped_stale': 0, 'dropped_sample': 0, 'dropped_group': 0, 'episode_errors': 0,
-            'stopped': 0, 'regenerated': 0, 'no_slot': 0, 'no_slot_dropped': 0,
+        self._counters: dict[str, int] = {
+            'admitted': 0,
+            'dropped_stale': 0,
+            'dropped_sample': 0,
+            'dropped_group': 0,
+            'episode_errors': 0,
+            'stopped': 0,
+            'regenerated': 0,
+            'no_slot': 0,
+            'no_slot_dropped': 0,
             'resumed_queries': 0,
         }
         self._adjusting = False
@@ -334,13 +347,13 @@ class StreamingDriver:
         #: the lend->reclaim cycle now in flight (the thread, until the reclaim in ``_next_batch``'s
         #: finally completes): while it runs the adapter's lock is legitimately held
         self._lending = None
-        self._returned_at: Optional[float] = None
+        self._returned_at: float | None = None
         self._idle_ratio = 0.0
         self._iter_started = False
 
     # ------------------------------------------------------------------ iteration
 
-    @remote_function(execute='first', collect='first', lazy_collect=False, stash=(0,))
+    @remote_function(execute='first', collect='first', lazy_collect=False, stash=(0, ))
     def __iter__(self):
         """Iterate the driver once: ``(rows, facts)`` per batch, delivered together."""
         if self._iter_started:
@@ -349,14 +362,14 @@ class StreamingDriver:
         self._iter_started = True
         return self._batches()
 
-    def _batches(self) -> Iterator[List[Any]]:
+    def _batches(self) -> Iterator[list[Any]]:
         while True:
             batch = self._next_batch()
             if batch is None:
                 return
             yield batch
 
-    def _next_batch(self) -> Optional[tuple]:
+    def _next_batch(self) -> tuple | None:
         """Wait for ``batch_size`` rows of complete, fresh groups; ``None`` once nothing more will come.
 
         A delivery is ``(rows, facts)``: rows exactly as they travel (never opened here) plus
@@ -383,7 +396,7 @@ class StreamingDriver:
         # the trainer waits from here on: its devices may be lent until the batch is ready
         lending = None
         if self.cluster_adapter is not None and short:
-            lending = threading.Thread(target=self._lend, args=(waited,), name='twinkle-cluster-lend', daemon=True)
+            lending = threading.Thread(target=self._lend, args=(waited, ), name='twinkle-cluster-lend', daemon=True)
         #: Mirrors ``lending`` until the reclaim completes; published under the lock before the
         #: thread starts so ``close`` drains the cycle before the lifecycle release kills the actor.
         with self._lock:
@@ -427,15 +440,14 @@ class StreamingDriver:
                 for members in self._ready:
                     versions = [episode.version for episode in members]
                     if versions and max(versions) - min(versions) > self.max_staleness:
-                        raise RuntimeError(
-                            f'ready group spans {max(versions) - min(versions)} policy versions '
-                            f'({min(versions)}..{max(versions)}), more than max_staleness='
-                            f'{self.max_staleness}; per-member staleness left an over-age member.')
-            trajs: List[Any] = []
-            samples: List[RolloutStatus] = []
-            scores: List[Dict[str, Any]] = []
-            version_spans: List[int] = []
-            unacked: Dict[str, _Group] = {}
+                        raise RuntimeError(f'ready group spans {max(versions) - min(versions)} policy versions '
+                                           f'({min(versions)}..{max(versions)}), more than max_staleness='
+                                           f'{self.max_staleness}; per-member staleness left an over-age member.')
+            trajs: list[Any] = []
+            samples: list[RolloutStatus] = []
+            scores: list[dict[str, Any]] = []
+            version_spans: list[int] = []
+            unacked: dict[str, _Group] = {}
             while len(trajs) < self.batch_size and self._ready:
                 for episode in self._ready.popleft():
                     unacked[episode.group.key] = episode.group
@@ -452,12 +464,16 @@ class StreamingDriver:
                                 f'but {len(lengths)} row lengths on its status.')
                         # A collected episode's rows carry their own length facts: the episode
                         # totals would repeat on every row and weigh the metrics by row count.
-                        extra = {key: value for key, value in (episode.sample.extra or {}).items()
-                                 if key != 'row_token_lengths'}
+                        extra = {
+                            key: value
+                            for key, value in (episode.sample.extra or {}).items() if key != 'row_token_lengths'
+                        }
                         row_samples = [
-                            replace(episode.sample, token_lengths=tuple(map(int, pair)),
-                                    extra=dict(extra, segment_index=index))
-                            for index, pair in enumerate(lengths)]
+                            replace(
+                                episode.sample,
+                                token_lengths=tuple(map(int, pair)),
+                                extra=dict(extra, segment_index=index)) for index, pair in enumerate(lengths)
+                        ]
                     for row, row_sample in zip(episode.deliver, row_samples):
                         trajs.append(row)
                         samples.append(row_sample)
@@ -472,9 +488,8 @@ class StreamingDriver:
                 # column is cut by the same offset so the facts stay row-aligned.
                 skip, self._replay_skip_rows = self._replay_skip_rows, 0
                 if skip >= len(trajs):
-                    raise RuntimeError(
-                        f'StreamingDriver replay_skip_rows={skip} exceeds the {len(trajs)} rows of the '
-                        'replayed delivery; the checkpoint does not match this driver.')
+                    raise RuntimeError(f'StreamingDriver replay_skip_rows={skip} exceeds the {len(trajs)} rows of the '
+                                       'replayed delivery; the checkpoint does not match this driver.')
                 # Cut at the whole-group boundary at or below the trained row count: advantage and
                 # DP lanes need complete groups; the trainer skips trained rows via replay_trained_offset.
                 group_skip = (skip // self.num_generations) * self.num_generations
@@ -514,7 +529,7 @@ class StreamingDriver:
                                f'{self._progress_snapshot(slots=True)}')
         return False
 
-    def _score_update(self, episode: _Episode) -> Dict[str, Any]:
+    def _score_update(self, episode: _Episode) -> dict[str, Any]:
         """One row's light score entry, off the private bookkeeping -- never written onto the row.
 
         Mirrors the row's column contract (``rewards.orm`` / ``rewards.baseline``, ``prm_segments``)
@@ -522,9 +537,11 @@ class StreamingDriver:
         A missing verdict stays ``None`` (never a silent 0), an unparseable one keeps its nan.
         """
         sample = episode.sample
-        rewards: Dict[str, Any] = {
-            'orm': {name: (None if value is None else float(value))
-                    for name, value in zip(self.orm_names, episode.orm or ())},
+        rewards: dict[str, Any] = {
+            'orm': {
+                name: (None if value is None else float(value))
+                for name, value in zip(self.orm_names, episode.orm or ())
+            },
         }
         if sample.baseline is not None:
             rows = sample.baseline if (sample.baseline and isinstance(sample.baseline[0], (list, tuple))) \
@@ -532,14 +549,18 @@ class StreamingDriver:
             if len(rows) != 1:
                 raise RuntimeError(f'episode {episode.episode_id} carries {len(rows)} baseline rows; the named '
                                    'baseline column carries one. Return a single baseline per group.')
-            rewards['baseline'] = {name: (None if value is None else float(value))
-                                   for name, value in zip(self.orm_names, rows[0])}
-        score: Dict[str, Any] = {'rewards': rewards}
+            rewards['baseline'] = {
+                name: (None if value is None else float(value))
+                for name, value in zip(self.orm_names, rows[0])
+            }
+        score: dict[str, Any] = {'rewards': rewards}
         if episode.prm is not None:
             score['prm_segments'] = {
                 'end_turns': [int(turns) for turns in episode.prm_turns],
-                'scores': {name: [(None if value is None else float(value)) for value in column]
-                           for name, column in zip(self.prm_names, episode.prm)},
+                'scores': {
+                    name: [(None if value is None else float(value)) for value in column]
+                    for name, column in zip(self.prm_names, episode.prm)
+                },
             }
         return score
 
@@ -571,14 +592,19 @@ class StreamingDriver:
             self._stale_groups.append(group)
         self._ready = kept
 
-    def _progress_snapshot(self, slots: bool = False) -> Dict[str, Any]:
+    def _progress_snapshot(self, slots: bool = False) -> dict[str, Any]:
         """Where the rows of the pending delivery are (under the lock).
 
         ``slots`` is O(open groups), so only stall reports ask for it; ``stats()`` stays O(1).
         """
         snapshot = dict(
-            self._counters, version=self._version, handed=self._handed, inflight=self._inflight, live=self._live,
-            open_groups=len(self._groups), ready_rows=self._ready_rows,
+            self._counters,
+            version=self._version,
+            handed=self._handed,
+            inflight=self._inflight,
+            live=self._live,
+            open_groups=len(self._groups),
+            ready_rows=self._ready_rows,
             served_ago=(None if self._env_served_at is None else round(time.monotonic() - self._env_served_at, 1)),
             train_idle_ratio=self._idle_ratio)
         if slots:
@@ -588,13 +614,13 @@ class StreamingDriver:
         return snapshot
 
     @remote_function(execute='first', collect='first', lazy_collect=False)
-    def stats(self) -> Dict[str, Any]:
+    def stats(self) -> dict[str, Any]:
         """Counters of the run so far (small; for logging)."""
         with self._lock:
             return self._progress_snapshot()
 
     @remote_function(execute='first', collect='first', lazy_collect=False)
-    def state_dict(self, trained_rows: int = 0) -> Dict[str, Any]:
+    def state_dict(self, trained_rows: int = 0) -> dict[str, Any]:
         """Return the driver state persisted in the model's ``component_states``.
 
         Only original query rows are persisted; after a crash every saved query replays from its
@@ -627,29 +653,21 @@ class StreamingDriver:
                 'unacked_live': self._live_for_groups(self._unacked),
                 'loader_state': loader_state,
                 'pending_rows': list(self._pending_rows),
-                'queries': [
-                    {
-                        'key': group.key,
-                        'row': group.row,
-                    }
-                    for group in groups
-                ],
+                'queries': [{
+                    'key': group.key,
+                    'row': group.row,
+                } for group in groups],
             }
             return state
 
     @staticmethod
     def _live_for_groups(groups: Sequence[_Group]) -> int:
         """Member rows currently represented by persisted queries."""
-        return sum(
-            1
-            for group in groups
-            for episode in group.members
-            if episode.role != _BASELINE and not episode.lost
-        )
+        return sum(1 for group in groups for episode in group.members if episode.role != _BASELINE and not episode.lost)
 
-    def _snapshot_groups(self) -> List[_Group]:
+    def _snapshot_groups(self) -> list[_Group]:
         """Collect the queries a resume must replay: active, ready, and the unacknowledged delivery."""
-        by_key: Dict[str, _Group] = {}
+        by_key: dict[str, _Group] = {}
         for group in self._groups.values():
             by_key[group.key] = group
         for members in self._ready:
@@ -664,7 +682,7 @@ class StreamingDriver:
         return copy.deepcopy(getter()) if callable(getter) else None
 
     @remote_function(execute='first', collect='first', lazy_collect=False)
-    def load_state_dict(self, state: Optional[Dict[str, Any]]) -> None:
+    def load_state_dict(self, state: dict[str, Any] | None) -> None:
         """Restore queries previously returned by :meth:`state_dict`.
 
         Load the model checkpoint first. Restored groups are submitted as fresh attempts from
@@ -685,8 +703,7 @@ class StreamingDriver:
             observed_version = self._read_version()
             self._version = max(int(state.get('policy_version') or 0), observed_version)
             self._handed = int(state.get('handed') or 0)
-            self._consumed_batches = _nonnegative_component_state_int(
-                state, 'consumed_batches', default=0)
+            self._consumed_batches = _nonnegative_component_state_int(state, 'consumed_batches', default=0)
             self._replay_skip_rows = _nonnegative_component_state_int(state, 'replay_skip_rows', default=0)
             self._prompt_seq = int(state.get('prompts_drawn') or 0)
             unacked = {str(key) for key in (state.get('unacked_keys') or ())}
@@ -702,8 +719,7 @@ class StreamingDriver:
                 # The dropped delivery's rows are not recreated by _start_attempt() below.
                 active_live = max(0, active_live - _nonnegative_component_state_int(state, 'unacked_live', default=0))
             if active_live is not None and saved_live is not None and active_live > saved_live:
-                raise ValueError(
-                    f'StreamingDriver active_live={active_live} exceeds live={saved_live}')
+                raise ValueError(f'StreamingDriver active_live={active_live} exceeds live={saved_live}')
             # Successful history is cumulative. The active part is recreated by _start_attempt()
             # below, so restore only the history first to avoid double counting the queries.
             self._live = max(0, (saved_live or 0) - (active_live or 0))
@@ -738,10 +754,8 @@ class StreamingDriver:
 
             loader_state = state.get('loader_state')
             loader = (
-                getattr(self.dataloader, 'load_state_dict', None)
-                or getattr(self.dataloader, 'load_state', None)
-                or getattr(self.dataloader, 'set_state', None)
-            )
+                getattr(self.dataloader, 'load_state_dict', None) or getattr(self.dataloader, 'load_state', None)
+                or getattr(self.dataloader, 'set_state', None))
             if loader_state is not None:
                 if not callable(loader):
                     raise ValueError('component state has a dataloader snapshot, but the dataloader cannot load it')
@@ -781,8 +795,8 @@ class StreamingDriver:
                 self._close_waiting_on = 'driver thread'
                 drain = self._close_future = Future()
                 # The worker keeps ownership if the caller times out or is interrupted.
-                threading.Thread(target=self._drain_on_close, args=(drain,),
-                                 name='twinkle-streaming-close', daemon=True).start()
+                threading.Thread(
+                    target=self._drain_on_close, args=(drain, ), name='twinkle-streaming-close', daemon=True).start()
         try:
             drain.result(timeout=max(0.0, deadline - time.monotonic()))
         except TimeoutError:
@@ -827,8 +841,8 @@ class StreamingDriver:
         episodes.update((episode.episode_id, episode) for group in self._groups.values()
                         for episode in group.members + group.baselines if not episode.done)
         # A dropped group can still have a pending call that owns its session.
-        episodes.update((episode.episode_id, episode) for kind, episode in self._pending.values()
-                        if kind in ('step', 'stop'))
+        episodes.update(
+            (episode.episode_id, episode) for kind, episode in self._pending.values() if kind in ('step', 'stop'))
         pending_by_episode = Counter(episode.episode_id for _, episode in self._pending.values())
         requests: queue.SimpleQueue[_Episode | None] = queue.SimpleQueue()
         completions: queue.SimpleQueue = queue.SimpleQueue()
@@ -836,8 +850,7 @@ class StreamingDriver:
         def stop_episodes() -> None:
             for episode in iter(requests.get, None):
                 try:
-                    future = self.rollout.stop(episode.traj or episode.submit_traj or {},
-                                               episode_id=episode.episode_id)
+                    future = self.rollout.stop(episode.traj or episode.submit_traj or {}, episode_id=episode.episode_id)
                     if future is not None:
                         future.result()
                 except BaseException as error:
@@ -874,6 +887,14 @@ class StreamingDriver:
             for episode_id in tuple(episodes):
                 enqueue_stop(episode_id)
             while self._pending or stopping:
+                with self._lock:
+                    terminal = self._error
+                if terminal is not None:
+                    # The driver thread died, so the backend owning these in-flight calls has
+                    # already failed (its adapter is fenced) and they can never settle. Waiting
+                    # for them only burns the close deadline and hides the original failure.
+                    self._pending.clear()
+                    raise terminal
                 if self._pending:
                     kind, episode = next(iter(self._pending.values()))
                     self._close_waiting_on = f'{kind} for episode {episode.episode_id}'
@@ -945,8 +966,8 @@ class StreamingDriver:
                     self._admit()
                     self._retry_no_slot_due()
                     self._lock.notify_all()
-                _record_driver_probe('admit', live=self._live, capacity=self._capacity(),
-                                     qsize=self._events.qsize(), version=version)
+                _record_driver_probe(
+                    'admit', live=self._live, capacity=self._capacity(), qsize=self._events.qsize(), version=version)
                 if version != adjusted:
                     adjusted = version
                     self._maybe_adjust()
@@ -1059,7 +1080,7 @@ class StreamingDriver:
                 if isinstance(batch, (list, tuple)):
                     rows = batch
                 else:
-                    rows = (batch,)
+                    rows = (batch, )
                 self._pending_rows.extend(rows)
                 while self._pending_rows:
                     if self._skip_prompts:
@@ -1068,7 +1089,7 @@ class StreamingDriver:
                         continue
                     yield self._pending_rows.popleft()
 
-    def _start_attempt(self, group: _Group, trajectories: List[Any]) -> None:
+    def _start_attempt(self, group: _Group, trajectories: list[Any]) -> None:
         """Submit one attempt's trajectories: the non-baseline ones replace the members (under the lock)."""
         members = [traj for traj in trajectories if _role_of(traj) != _BASELINE]
         baselines = [traj for traj in trajectories if _role_of(traj) == _BASELINE]
@@ -1092,8 +1113,12 @@ class StreamingDriver:
         # The identity travels on top of the trajectory: episode / group / role / the admission
         # version. The rollout reads the episode id to route its steps back to this episode.
         traj = dict(traj)
-        traj.update(episode_id=episode.episode_id, group_key=group.key, role=role,
-                    policy_version=episode.version, group_attempt=group.attempt)
+        traj.update(
+            episode_id=episode.episode_id,
+            group_key=group.key,
+            role=role,
+            policy_version=episode.version,
+            group_attempt=group.attempt)
         episode.submit_traj = traj
         self._inflight += 1
         episode.counted_inflight = True
@@ -1127,7 +1152,7 @@ class StreamingDriver:
 
     # ------------------------------------------------------------------ completions
 
-    def _handle(self, kind: str, episode: _Episode, index: Optional[int], future: Any) -> None:
+    def _handle(self, kind: str, episode: _Episode, index: int | None, future: Any) -> None:
         _record_driver_probe('handle', episode.episode_id, kind=kind)
         exc = future.exception()
         with self._lock:
@@ -1167,8 +1192,8 @@ class StreamingDriver:
                 segment, scorer = index
                 episode.prm[scorer][segment] = future.result()[0]
                 episode.prm_pending -= 1
-                if episode.held == segment and not any(
-                        episode.prm[k][segment] is _PENDING for k in range(len(self.prms))):
+                if episode.held == segment and not any(episode.prm[k][segment] is _PENDING
+                                                       for k in range(len(self.prms))):
                     self._release(episode, segment)
                 self._maybe_finish(episode)
             self._lock.notify_all()
@@ -1180,7 +1205,7 @@ class StreamingDriver:
         if episode.done:
             episode.deliver = list(trajs)
         if self.prms and episode.role != _BASELINE and (episode.done or self.prm_segment is None
-                                                         or self.prm_segment(sample, trajs[0])):
+                                                        or self.prm_segment(sample, trajs[0])):
             segment = self._score_prm(episode)
             if self.on_step is not None and not episode.done:
                 episode.held = segment
@@ -1262,7 +1287,7 @@ class StreamingDriver:
         if episode.no_slot_deadline is None:
             episode.no_slot_deadline = now + self.max_no_slot_wait
         episode.no_slot_attempts += 1
-        delay = min(self.NO_SLOT_BASE_DELAY * (2 ** (episode.no_slot_attempts - 1)), self.NO_SLOT_MAX_DELAY)
+        delay = min(self.NO_SLOT_BASE_DELAY * (2**(episode.no_slot_attempts - 1)), self.NO_SLOT_MAX_DELAY)
         episode.no_slot_retry_at = now + delay + random.uniform(0, self.NO_SLOT_JITTER)
 
     def _retry_no_slot_due(self) -> None:
@@ -1282,8 +1307,7 @@ class StreamingDriver:
                     # Drop only when the member waited its ceiling AND the environment served nothing
                     # of this driver's for as long; a busy pool keeps the member queued.
                     if (episode.no_slot_deadline is not None and now > episode.no_slot_deadline
-                            and (self._env_served_at is None
-                                 or now - self._env_served_at > self.max_no_slot_wait)):
+                            and (self._env_served_at is None or now - self._env_served_at > self.max_no_slot_wait)):
                         self._counters['no_slot_dropped'] += 1
                         logger.warning(f'group {group.key} dropped: member {episode.episode_id} got no session '
                                        f'slot in {self.max_no_slot_wait:.0f}s while the environment served '
@@ -1376,8 +1400,11 @@ class StreamingDriver:
         del self._groups[group.key]
         self._ready.append(list(group.members))
         self._ready_rows += sum(len(episode.deliver) for episode in group.members)
-        _record_driver_probe('group_ready', group.members[0].episode_id if group.members else '',
-                             group=group.key, ready_rows=self._ready_rows)
+        _record_driver_probe(
+            'group_ready',
+            group.members[0].episode_id if group.members else '',
+            group=group.key,
+            ready_rows=self._ready_rows)
 
     def _drop_group(self, group: _Group) -> None:
         """Give the group up: its counted rows leave the bound, its unfinished episodes stop (under the lock)."""

@@ -29,20 +29,29 @@ def tensor_dict(outputs: List[Dict[str, Any]], device_mesh: DeviceMesh) -> Dict[
         # A single output still carries the per-micro-batch list shape the multi-output path
         # flattens; merge it the same way so consumers see a tensor in every deployment shape.
         single = outputs[0]
-        return {key: (pad_and_stack_tensors(value) if isinstance(value, list) and value
-                      and isinstance(value[0], torch.Tensor) else value)
-                for key, value in single.items()}
+        frames = single.get('field_frames') or {}
+        return {
+            key: (value if frames.get(key) == 'response' else
+                  (pad_and_stack_tensors(value)
+                   if isinstance(value, list) and value and isinstance(value[0], torch.Tensor) else value))
+            for key, value in single.items()
+        }
 
     all_keys = set()
     for d in outputs:
         all_keys.update(d.keys())
 
     outputs = _data_rank_order(outputs, device_mesh)
+    frames = outputs[0].get('field_frames') or {}
     result = {}
     for key in all_keys:
         values = [d[key] for d in outputs if key in d]
 
         if not values or all([v is None for v in values]):
+            continue
+
+        if frames.get(key) == 'response':
+            result[key] = [row for value in values for row in value]
             continue
 
         first_value = values[0]

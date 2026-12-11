@@ -86,9 +86,10 @@ class GRPOLoss(Loss):
         self.sdar_gate_beta = sdar_gate_beta
         # ``_advanced`` selects the configured surrogate pipeline (see ``_configured_grpo``);
         # ``importance_sampling_level`` alone stays on the base path and does not set it.
-        self._advanced = (loss_type == 'fipo' or delta is not None or top_entropy_quantile < 1.0 or log_entropy
-                          or overlong_filter or rollout_importance_sampling_mode is not None
-                          or log_rollout_offpolicy_metrics or off_policy_sequence_mask_delta is not None)
+        self._advanced = (
+            loss_type == 'fipo' or delta is not None or top_entropy_quantile < 1.0 or log_entropy or overlong_filter
+            or rollout_importance_sampling_mode is not None or log_rollout_offpolicy_metrics
+            or off_policy_sequence_mask_delta is not None)
         # ``_distill_wrap`` marks the SDAR auxiliary objective, which reads the rollout logits/logps.
         self._distill_wrap = sdar_loss_coef > 0.0
         # The configured pipeline never calls ``_reduce_loss``, so pairing it with a variant whose
@@ -249,9 +250,8 @@ class GRPOLoss(Loss):
                 return torch.where(mask, expanded, fill)
             # A 2D tensor must carry exactly this batch's rows: extra rows used to be
             # silently dropped (misaligned loss) and missing rows raised a bare IndexError.
-            assert data.shape[0] == batch_size, (
-                f'2D alignment input has {data.shape[0]} rows but the mask batch is '
-                f'{batch_size}: {tuple(data.shape)} vs mask {tuple(mask.shape)}')
+            assert data.shape[0] == batch_size, (f'2D alignment input has {data.shape[0]} rows but the mask batch is '
+                                                 f'{batch_size}: {tuple(data.shape)} vs mask {tuple(mask.shape)}')
             data = [data[i] for i in range(batch_size)]  # To list
 
         # Handle list (scalars or sequences)
@@ -472,8 +472,8 @@ class GRPOLoss(Loss):
 
         # ── Compute loss ────────────────────────────────────────────────
         log_importance_weights = self._compute_log_importance_weights(logps, old_logps, loss_mask)
-        return self._reduce_loss(logps, old_logps, ref_logps, advantages, loss_mask, log_importance_weights,
-                                 outputs, **kwargs)
+        return self._reduce_loss(logps, old_logps, ref_logps, advantages, loss_mask, log_importance_weights, outputs,
+                                 **kwargs)
 
     def _reduce_loss(
         self,
@@ -573,14 +573,26 @@ class GRPOLoss(Loss):
         is exactly :meth:`_base_grpo`.
         """
         if not (self._advanced or self._distill_wrap):
-            return self._base_grpo(inputs, outputs, old_logps=old_logps, ref_logps=ref_logps,
-                                   advantages=advantages, rollout_topk_ids=rollout_topk_ids,
-                                   rollout_topk_logps=rollout_topk_logps, **kwargs)
+            return self._base_grpo(
+                inputs,
+                outputs,
+                old_logps=old_logps,
+                ref_logps=ref_logps,
+                advantages=advantages,
+                rollout_topk_ids=rollout_topk_ids,
+                rollout_topk_logps=rollout_topk_logps,
+                **kwargs)
 
         if self._advanced:
             result = self._configured_grpo(
-                inputs, outputs, old_logps=old_logps, ref_logps=ref_logps, advantages=advantages,
-                rollout_logps=rollout_logps, truncated=truncated, **kwargs)
+                inputs,
+                outputs,
+                old_logps=old_logps,
+                ref_logps=ref_logps,
+                advantages=advantages,
+                rollout_logps=rollout_logps,
+                truncated=truncated,
+                **kwargs)
         else:
             result = self._base_grpo(
                 inputs, outputs, old_logps=old_logps, ref_logps=ref_logps, advantages=advantages, **kwargs)
@@ -625,8 +637,9 @@ class GRPOLoss(Loss):
             raise RuntimeError('The advanced GRPO controls require outputs["logps"].')
         alignment_mask = labels.ne(self.ignore_index)
         device, dtype = logps.device, logps.dtype
-        old = (logps.detach() if old_logps is None else self._pad_and_align_to_batch(
-            old_logps, alignment_mask, device, dtype))
+        old = (
+            logps.detach()
+            if old_logps is None else self._pad_and_align_to_batch(old_logps, alignment_mask, device, dtype))
         if advantages is None:
             # Mirror _base_grpo's zero-loss contract: a probe without advantages stays
             # autograd-connected instead of crashing the advanced controls.
@@ -642,12 +655,10 @@ class GRPOLoss(Loss):
                 raise RuntimeError('Entropy logging/filtering requires outputs["entropies"].')
             if self.log_entropy:
                 count = alignment_mask.sum().detach().float()
-                channel_loss['entropy'] = torch.stack(
-                    ((entropies * alignment_mask).sum().detach().float(), count))
+                channel_loss['entropy'] = torch.stack(((entropies * alignment_mask).sum().detach().float(), count))
             if self.top_entropy_quantile < 1.0 and alignment_mask.any():
                 # The entropy threshold is local to the current micro-batch.
-                threshold = torch.quantile(
-                    entropies[alignment_mask].float(), 1.0 - self.top_entropy_quantile)
+                threshold = torch.quantile(entropies[alignment_mask].float(), 1.0 - self.top_entropy_quantile)
                 entropy_mask = entropies.ge(threshold)
 
         if self.overlong_filter and truncated is not None:
@@ -738,8 +749,7 @@ class GRPOLoss(Loss):
             return torch.clamp(ratio, max=threshold)
         if mode == 'token_mask':
             return torch.where(ratio <= threshold, ratio, torch.zeros_like(ratio))
-        sequence = torch.exp((torch.log(ratio.clamp(min=1e-10)) * mask).sum(-1)
-                             / mask.sum(-1).clamp(min=1.0))
+        sequence = torch.exp((torch.log(ratio.clamp(min=1e-10)) * mask).sum(-1) / mask.sum(-1).clamp(min=1.0))
         if mode == 'sequence_truncate':
             return torch.clamp(sequence, max=threshold).unsqueeze(-1).expand_as(ratio)
         if mode == 'sequence_mask':
@@ -761,8 +771,7 @@ class GRPOLoss(Loss):
             block_positions = torch.arange(start, end, device=log_ratio.device).unsqueeze(0)
             distance = block_positions - positions
             decay = torch.pow(
-                torch.as_tensor(self.fipo_gamma, dtype=log_ratio.dtype, device=log_ratio.device),
-                distance.clamp(min=0))
+                torch.as_tensor(self.fipo_gamma, dtype=log_ratio.dtype, device=log_ratio.device), distance.clamp(min=0))
             decay = decay * (distance >= 0).to(log_ratio.dtype)
             future_kl += torch.matmul(future_delta[:, start:end], decay.t())
         weights = torch.exp(future_kl.masked_fill(~mask, 0.0))
@@ -781,8 +790,7 @@ class GRPOLoss(Loss):
         from twinkle.loss.sdar import compute_sdar_loss
         student_logps = rl_outputs['logps']
         response_mask = rl_inputs['labels'].ne(self.ignore_index)
-        teacher = self._pad_and_align_to_batch(
-            teacher_logps, response_mask, student_logps.device, student_logps.dtype)
+        teacher = self._pad_and_align_to_batch(teacher_logps, response_mask, student_logps.device, student_logps.dtype)
         sdar_loss, _ = compute_sdar_loss(student_logps, teacher, response_mask, self.sdar_gate_beta)
         return loss + self.sdar_loss_coef * sdar_loss
 
@@ -812,9 +820,7 @@ class PPOLoss(GRPOLoss):
             return super().micro_batch_scale(inputs, indices)
         # The configured path scores labels alone; the base path also intersects completion_mask.
         loss_mask_fn = None if self._advanced else self._resolve_loss_mask
-        token_counts = [
-            count_loss_tokens(row, self.ignore_index, loss_mask_fn=loss_mask_fn) for row in inputs
-        ]
+        token_counts = [count_loss_tokens(row, self.ignore_index, loss_mask_fn=loss_mask_fn) for row in inputs]
         total_tokens = sum(token_counts)
         return sum(token_counts[index] for index in indices) / total_tokens if total_tokens else 0.0
 
@@ -1000,13 +1006,13 @@ class BNPOLoss(GRPOLoss):
         self.reduction = 'sum' if token_mean_scope == 'global' else 'mean'
 
     def batch_normalizer(self, inputs):
-        if self.token_mean_scope != "global":
+        if self.token_mean_scope != 'global':
             return None
         import torch
 
         total = 0
         for model_input in inputs:
-            labels = torch.as_tensor(model_input["labels"]).reshape(1, -1)
+            labels = torch.as_tensor(model_input['labels']).reshape(1, -1)
             total += int(self._resolve_loss_mask(model_input, labels).sum().item())
         return total
 

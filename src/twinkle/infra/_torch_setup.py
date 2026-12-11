@@ -83,4 +83,3 @@ def apply_in_worker(fallback: Optional[Dict[str, Any]] = None) -> None:
         os.environ['TORCHINDUCTOR_COMPILE_THREADS'] = '1'
         # Keep tokenizers in its parallel mode.
         os.environ['TOKENIZERS_PARALLELISM'] = 'true'
-

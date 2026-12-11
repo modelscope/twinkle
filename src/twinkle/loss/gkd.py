@@ -72,9 +72,8 @@ def _get_chunked_jsd_func():
             total_loss = student_logits.new_zeros(())
             for start in range(0, n, chunk_size):
                 end = min(start + chunk_size, n)
-                total_loss = total_loss + _chunk_jsd_sum(
-                    student_logits[start:end], teacher_logits[start:end], beta, beta_t, log_beta,
-                    log_1_minus_beta)
+                total_loss = total_loss + _chunk_jsd_sum(student_logits[start:end], teacher_logits[start:end], beta,
+                                                         beta_t, log_beta, log_1_minus_beta)
             # Divide by the ORIGINAL num_valid object: tensor/tensor division casts the divisor to
             # the logits dtype while tensor/scalar keeps it exact; switching forms shifts bf16 by 1 ulp.
             return total_loss / num_valid
@@ -132,6 +131,17 @@ def _get_chunked_jsd_func():
     return _CHUNKED_JSD_FUNC
 
 
+def _align_vocab(student_logits, teacher_logits):
+    import torch
+
+    stu_dim, tea_dim = student_logits.shape[-1], teacher_logits.shape[-1]
+    if stu_dim < tea_dim:
+        student_logits = torch.cat((student_logits, teacher_logits[..., stu_dim:]), dim=-1)
+    elif stu_dim > tea_dim:
+        teacher_logits = torch.cat((teacher_logits, student_logits[..., tea_dim:]), dim=-1)
+    return student_logits, teacher_logits
+
+
 class GKDLoss(Loss):
     """Generalized Knowledge Distillation (GKD) loss based on Jensen-Shannon Divergence.
 
@@ -140,7 +150,7 @@ class GKDLoss(Loss):
 
     Args:
         beta: Weight for teacher in the JSD mixture (default: 0.5).
-        temperature: Softmax temperature applied to logits before divergence (default: 1.0).
+        temperature: Softmax temperature shared by on-policy rollout and distillation (default: 1.0).
         ignore_index: Token index to ignore in the loss mask (default: -100).
         chunk_size: Number of valid tokens processed per chunk to reduce peak memory (default: 512).
         sft_alpha: Weight of an auxiliary SFT cross-entropy term on dataset-sourced rounds
@@ -149,6 +159,7 @@ class GKDLoss(Loss):
     """
 
     require_logits = True
+    requires_full_vocab_logits = True
 
     def __init__(
         self,
@@ -157,7 +168,6 @@ class GKDLoss(Loss):
         ignore_index: int = -100,
         chunk_size: int = 512,
         sft_alpha: float = 0.0,
-        **kwargs,
     ):
         if not (0.0 <= beta <= 1.0):
             raise ValueError(f'beta must be in [0, 1], got {beta}')
@@ -209,16 +219,19 @@ class GKDLoss(Loss):
         # Align seq dimension: some MLLMs return extra prefix logits
         if student_logits.shape[1] != labels.shape[1]:
             student_logits = student_logits[:, -labels.shape[1]:]
-        if teacher_logits is not None and teacher_logits.shape[1] > student_logits.shape[1]:
+        if (teacher_logits is not None and not isinstance(teacher_logits, (list, tuple))
+                and teacher_logits.shape[1] > student_logits.shape[1]):
             teacher_logits = teacher_logits[:, :student_logits.shape[1]]
-        if teacher_topk_logprobs is not None and teacher_topk_logprobs.shape[1] > student_logits.shape[1]:
-            teacher_topk_logprobs = teacher_topk_logprobs[:, :student_logits.shape[1]]
-            teacher_topk_indices = teacher_topk_indices[:, :student_logits.shape[1]]
+        if teacher_topk_logprobs is not None and not isinstance(teacher_topk_logprobs, (list, tuple)):
+            if teacher_topk_logprobs.shape[1] > student_logits.shape[1]:
+                teacher_topk_logprobs = teacher_topk_logprobs[:, :student_logits.shape[1]]
+                teacher_topk_indices = teacher_topk_indices[:, :student_logits.shape[1]]
 
         loss = self._generalized_jsd_loss(
             student_logits=student_logits,
             teacher_logits=teacher_logits,
             labels=labels,
+            completion_mask=inputs.get('completion_mask'),
             beta=self.beta,
             temperature=self.temperature,
             ignore_index=self.ignore_index,
@@ -234,20 +247,19 @@ class GKDLoss(Loss):
     def _supervised_ce(self, labels, logits):
         """Mean cross-entropy on the labelled rows, the auxiliary SFT term scaled by ``sft_alpha``."""
         import torch.nn.functional as F
+
         # Align the seq dimension the same way the JSD path does: some MLLMs return extra prefix logits.
         if logits.shape[1] != labels.shape[1]:
             logits = logits[:, -labels.shape[1]:]
         return F.cross_entropy(
-            logits.reshape(-1, logits.shape[-1]),
-            labels.reshape(-1),
-            ignore_index=self.ignore_index,
-            reduction='mean')
+            logits.reshape(-1, logits.shape[-1]), labels.reshape(-1), ignore_index=self.ignore_index, reduction='mean')
 
     @staticmethod
     def _generalized_jsd_loss(
         student_logits,
         teacher_logits=None,
         labels=None,
+        completion_mask=None,
         beta: float = 0.5,
         temperature: float = 1.0,
         ignore_index: int = -100,
@@ -280,7 +292,21 @@ class GKDLoss(Loss):
             Scalar loss tensor.
         """
         import torch
-        import torch.nn.functional as F
+
+        if isinstance(teacher_logits, (list, tuple)) or isinstance(teacher_topk_logprobs, (list, tuple)):
+            return GKDLoss._response_generalized_jsd_loss(
+                student_logits=student_logits,
+                teacher_logits=teacher_logits,
+                labels=labels,
+                completion_mask=completion_mask,
+                beta=beta,
+                temperature=temperature,
+                ignore_index=ignore_index,
+                chunk_size=chunk_size,
+                topk=topk,
+                teacher_topk_logprobs=teacher_topk_logprobs,
+                teacher_topk_indices=teacher_topk_indices,
+            )
 
         # ── Top-k reduction ──────────────────────────────────────────────────
         # Top-k mode: gather/topk first to get small [*, k] tensors, then scale in-place
@@ -306,18 +332,10 @@ class GKDLoss(Loss):
             teacher_logits = teacher_logits.to(student_logits.device)
 
         # ── Mask valid (response) tokens ──────────────────────────────────────
+        if teacher_topk_logprobs is None and topk is None:
+            student_logits, teacher_logits = _align_vocab(student_logits, teacher_logits)
         if labels is not None:
             mask = labels != ignore_index
-            # Vocab-size mismatch (e.g. Qwen2.5-VL-3B vs 7B): pad the smaller side
-            # so both distributions are defined over the same token set.
-            stu_dim = student_logits.shape[-1]
-            tea_dim = teacher_logits.shape[-1]
-            if stu_dim < tea_dim:
-                student_logits = F.pad(student_logits, (0, tea_dim - stu_dim))
-                student_logits[..., stu_dim:] = teacher_logits[..., stu_dim:]
-            elif stu_dim > tea_dim:
-                teacher_logits = F.pad(teacher_logits, (0, stu_dim - tea_dim))
-                teacher_logits[..., tea_dim:] = student_logits[..., tea_dim:]
             student_logits = student_logits[mask]  # [num_valid, vocab/topk]
             teacher_logits = teacher_logits[mask]
             num_valid = mask.sum()
@@ -339,3 +357,73 @@ class GKDLoss(Loss):
         # [chunk, V] intermediates until backward and OOM on long on-policy rounds.
         func = _get_chunked_jsd_func()
         return func.apply(student_logits, teacher_logits, chunk_size, beta, num_valid)
+
+    @staticmethod
+    def _response_generalized_jsd_loss(
+        student_logits,
+        *,
+        teacher_logits=None,
+        labels,
+        completion_mask=None,
+        beta: float,
+        temperature: float,
+        ignore_index: int,
+        chunk_size: int,
+        topk: Optional[int] = None,
+        teacher_topk_logprobs=None,
+        teacher_topk_indices=None,
+    ):
+        """JSD over response-framed teacher rows, including privileged prompts of different lengths."""
+        import torch
+
+        if labels is None:
+            raise ValueError('response-framed teacher logits require labels.')
+        mask = labels != ignore_index
+        if completion_mask is not None:
+            mask &= completion_mask != 0
+        student = student_logits[mask]
+        num_valid = mask.sum()
+        if num_valid == 0:
+            return student.sum()
+
+        def _rows(values, name, dtype=None):
+            if len(values) != labels.shape[0]:
+                raise ValueError(f'{name} carries {len(values)} rows for {labels.shape[0]} samples.')
+            rows = []
+            for row in values:
+                row = row if isinstance(row, torch.Tensor) else torch.as_tensor(row)
+                if row.ndim == 1:
+                    row = row.unsqueeze(-1)
+                rows.append(row.to(device=student.device, dtype=dtype or student.dtype))
+            return rows
+
+        if teacher_topk_logprobs is not None and teacher_topk_indices is not None:
+            teacher = torch.cat(_rows(teacher_topk_logprobs, 'teacher_topk_logprobs'), dim=0)
+            indices = torch.cat(_rows(teacher_topk_indices, 'teacher_topk_indices', torch.long), dim=0)
+            if teacher.shape != indices.shape:
+                raise ValueError('teacher_topk_logprobs and teacher_topk_indices must have identical shapes.')
+            if teacher.shape[0] != num_valid:
+                raise ValueError('teacher top-k rows do not cover exactly the student response tokens.')
+            student = torch.gather(student, dim=-1, index=indices)
+            student.div_(temperature)
+            teacher = teacher / temperature
+            temperature = 1.0
+        else:
+            teacher = torch.cat(_rows(teacher_logits, 'teacher_logits'), dim=0)
+            if teacher.shape[0] != num_valid:
+                raise ValueError('teacher logits rows do not cover exactly the student response tokens.')
+            if topk is not None:
+                teacher, indices = torch.topk(teacher, k=topk, dim=-1)
+                student = torch.gather(student, dim=-1, index=indices)
+            else:
+                student, teacher = _align_vocab(student, teacher)
+            student.div_(temperature)
+            teacher.div_(temperature)
+            temperature = 1.0
+        if student.shape[-1] != teacher.shape[-1]:
+            raise ValueError(f'student/teacher selected-support mismatch: student={student.shape[-1]}, '
+                             f'teacher={teacher.shape[-1]}.')
+        student.div_(temperature)
+        teacher.div_(temperature)
+        func = _get_chunked_jsd_func()
+        return func.apply(student, teacher, chunk_size, beta, num_valid)

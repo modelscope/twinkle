@@ -533,10 +533,9 @@ def _run_router(
                 native_probs = torch.softmax(router_logits, dim=-1, dtype=router_dtype)
                 _, native_indices = torch.topk(native_probs, top_k, dim=-1)
             if selected_experts.shape != native_indices.shape or replay_mask.numel() != router_logits.shape[0]:
-                raise RuntimeError(
-                    'Router replay tensors are not aligned: '
-                    f'logits={tuple(router_logits.shape)}, targets={tuple(selected_experts.shape)}, '
-                    f'native={tuple(native_indices.shape)}, mask={tuple(replay_mask.shape)}')
+                raise RuntimeError('Router replay tensors are not aligned: '
+                                   f'logits={tuple(router_logits.shape)}, targets={tuple(selected_experts.shape)}, '
+                                   f'native={tuple(native_indices.shape)}, mask={tuple(replay_mask.shape)}')
             selected_experts = torch.where(replay_mask.bool().unsqueeze(-1), selected_experts, native_indices)
         routing_weights = torch.softmax(router_logits, dim=-1, dtype=router_dtype)
         routing_weights = routing_weights.gather(-1, selected_experts)

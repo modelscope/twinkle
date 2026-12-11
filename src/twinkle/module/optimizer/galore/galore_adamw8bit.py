@@ -1,12 +1,13 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 # code borrowed from https://github.com/jiaweizzhao/GaLore
 import torch
+
 from twinkle.utils import torch_util
 from .galore_projector import GaLoreOptimizerStateMixin, GaLoreProjector
 
 try:
     from bitsandbytes.optim.optimizer import Optimizer2State
-except ImportError as e:
+except ImportError:
     Optimizer2State = object
 
 
@@ -33,7 +34,8 @@ class GaLoreAdamW8bit(GaLoreOptimizerStateMixin, Optimizer2State):
         try:
             from bitsandbytes.optim.optimizer import Optimizer2State
         except ImportError as e:
-            raise ImportError('GaLoreAdamW8bit requires bitsandbytes, please install it by `pip install bitsandbytes`.') from e
+            raise ImportError(
+                'GaLoreAdamW8bit requires bitsandbytes, please install it by `pip install bitsandbytes`.') from e
 
         super().__init__(
             'adam',

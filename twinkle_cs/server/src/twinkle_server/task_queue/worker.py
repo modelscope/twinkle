@@ -1,5 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 from __future__ import annotations
+
 import asyncio
 import logging
 import time
@@ -7,36 +8,24 @@ import traceback
 from collections import OrderedDict, deque
 from collections.abc import Sequence
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any, Callable
-
-from ray.exceptions import RayTaskError
-
-from twinkle.protocol.types.errors import ErrorCategory, QueueState
-from twinkle.protocol.types.lifecycle import TaskStatus
+from ray.exceptions import RayActorError, RayTaskError
 from twinkle_server.config.task_queue import TaskQueueConfig
-from twinkle_server.exceptions import (
-    BackendBusyError,
-    BatchSizeError,
-    CheckpointScratchUnavailableError,
-    EndpointUnavailableError,
-    FullModeBusyError,
-    InputTokensExceededError,
-    RateLimitExceededError,
-    RequestRejectedError,
-    ResourceExhaustedError,
-    ResourceNotFoundError,
-    ResourceQuotaExceededError,
-    StateBackendError,
-    TrainModeMismatchError,
-    TwinkleServerError,
-)
+from twinkle_server.exceptions import (BackendBusyError, BatchSizeError, CheckpointScratchUnavailableError,
+                                       EndpointUnavailableError, FullModeBusyError, InputTokensExceededError,
+                                       RateLimitExceededError, RequestRejectedError, ResourceExhaustedError,
+                                       ResourceNotFoundError, ResourceQuotaExceededError, StateBackendError,
+                                       TrainModeMismatchError, TwinkleServerError)
 from twinkle_server.identity import current_tenant_fingerprint
 from twinkle_server.state.backend.base import ConcurrencyError
 from twinkle_server.state.models import FutureFailureRecord
 from twinkle_server.task_queue.backend_gate import BACKEND_TIMEOUT_EXCEPTIONS
 from twinkle_server.telemetry.metrics import METERED_TASK_TYPES
 from twinkle_server.telemetry.tracing import get_trace_id, set_span_error, traced_operation
-from .types import CheckpointExecution, QueuedTask, checkpoint_execution
+from typing import TYPE_CHECKING, Any, Callable
+
+from twinkle.protocol.types.errors import ErrorCategory, QueueState
+from twinkle.protocol.types.lifecycle import TaskStatus
+from .types import CheckpointExecution, QueuedTask, SamplingTaskResult, checkpoint_execution
 
 if TYPE_CHECKING:
     from twinkle_server.state import ServerState
@@ -105,15 +94,15 @@ class ComputeWorker:
     """
 
     def __init__(
-        self,
-        state: ServerState,
-        config: TaskQueueConfig,
-        task_metrics: MetricsRegistry | None,
-        deployment_name: str,
-        on_backend_timeout: Callable[[], Any] | None = None,
-        *,
-        compute_node: str | None = None,
-        gpu_devices: Sequence[str] = (),
+            self,
+            state: ServerState,
+            config: TaskQueueConfig,
+            task_metrics: MetricsRegistry | None,
+            deployment_name: str,
+            on_backend_timeout: Callable[[], Any] | None = None,
+            *,
+            compute_node: str | None = None,
+            gpu_devices: Sequence[str] = (),
     ) -> None:
         self._state = state
         self._config = config
@@ -177,8 +166,9 @@ class ComputeWorker:
         for running, task in detached:
             if (task.submission_fingerprint is None and running.cancelled()
                     and not await self._is_record_terminal(task.request_id)):
-                logger.warning(f'[ComputeWorker] Task {task.request_id} cancelled during replica shutdown',
-                               extra=task.log_fields('cancelled'))
+                logger.warning(
+                    f'[ComputeWorker] Task {task.request_id} cancelled during replica shutdown',
+                    extra=task.log_fields('cancelled'))
                 await self._store_task_failed(
                     task,
                     'Sampler task stopped during replica shutdown.',
@@ -341,8 +331,9 @@ class ComputeWorker:
         self.notify_new_task()
 
         for task in q:
-            logger.warning(f'[ComputeWorker] Task {task.request_id} failed before execution: {reason}',
-                           extra=task.log_fields('failed'))
+            logger.warning(
+                f'[ComputeWorker] Task {task.request_id} failed before execution: {reason}',
+                extra=task.log_fields('failed'))
             await self._store_task_failed(task, reason, QueueState.UNKNOWN.value, queue_state_reason=reason)
             await self.finish_task(task, False)
 
@@ -360,8 +351,12 @@ class ComputeWorker:
         finally:
             await self.finish_task(task, False)
 
-    async def submit_detached(self, task: QueuedTask, *, replica_id: str | None,
-                              absolute_deadline: float, submission_fingerprint: str | None = None,
+    async def submit_detached(self,
+                              task: QueuedTask,
+                              *,
+                              replica_id: str | None,
+                              absolute_deadline: float,
+                              submission_fingerprint: str | None = None,
                               track_execution: bool = False) -> bool:
         """Own admission, future persistence and startup as one lifecycle."""
         self.reserve_detached()
@@ -379,18 +374,20 @@ class ComputeWorker:
             if submission_fingerprint is None:
                 await self._state.store_future_status(task.request_id, TaskStatus.PENDING.value, **fields)
             elif not await self._state.create_pending_future(
-                    task.request_id, submission_fingerprint=submission_fingerprint,
-                    awaiting_claim=recoverable, **fields):
+                    task.request_id, submission_fingerprint=submission_fingerprint, awaiting_claim=recoverable, **
+                    fields):
                 self.release_detached()
                 return False
             wrote_status = not recoverable
-            self.run_detached(replace(task, submission_fingerprint=submission_fingerprint if recoverable else None),
-                              track_execution=track_execution, replica_id=replica_id)
+            self.run_detached(
+                replace(task, submission_fingerprint=submission_fingerprint if recoverable else None),
+                track_execution=track_execution,
+                replica_id=replica_id)
         except BaseException:
             self.release_detached()
             if wrote_status:
-                logger.warning(f'[ComputeWorker] Task {task.request_id} could not start',
-                               extra=task.log_fields('failed'))
+                logger.warning(
+                    f'[ComputeWorker] Task {task.request_id} could not start', extra=task.log_fields('failed'))
                 await self._store_task_failed(
                     task,
                     'Replica stopped before the concurrent task could start.',
@@ -449,7 +446,9 @@ class ComputeWorker:
                             claimed = admission.result()
                         if claimed:
                             await self._store_task_failed(
-                                task, 'Sampler task stopped after claiming execution.', QueueState.ACTIVE.value,
+                                task,
+                                'Sampler task stopped after claiming execution.',
+                                QueueState.ACTIVE.value,
                                 reason_code='orphaned_replica')
                         raise
                     if not claimed:
@@ -483,7 +482,11 @@ class ComputeWorker:
         running.add_done_callback(done)
 
     async def _process_task(
-        self, task: QueuedTask, queue_wait: float, checkpoint: CheckpointExecution | None = None, *,
+        self,
+        task: QueuedTask,
+        queue_wait: float,
+        checkpoint: CheckpointExecution | None = None,
+        *,
         already_started: bool = False,
     ) -> None:
         """Run a single task: update status, run the coroutine, record metrics; handles
@@ -504,8 +507,9 @@ class ComputeWorker:
             try:
                 if not already_started and not await self._state.try_start_future(task.request_id):
                     task_status = 'cancelled'
-                    logger.info(f'[ComputeWorker] Task {task.request_id} was not acquired; skipping.',
-                                extra=task.log_fields(task_status))
+                    logger.info(
+                        f'[ComputeWorker] Task {task.request_id} was not acquired; skipping.',
+                        extra=task.log_fields(task_status))
                     return
                 binding = current_tenant_fingerprint.set(task.tenant_fingerprint)
                 checkpoint_binding = checkpoint_execution.set(checkpoint)
@@ -521,8 +525,7 @@ class ComputeWorker:
                         # The future can time out while ranks or storage I/O still own the checkpoint.
                         checkpoint_task = asyncio.create_task(operation)
                         operation = asyncio.shield(checkpoint_task)
-                    result = await asyncio.wait_for(
-                        operation, timeout=self._config.effective_execution_timeout)
+                    result = await asyncio.wait_for(operation, timeout=self._config.effective_execution_timeout)
                     finished_at = time.time()
                 finally:
                     if checkpoint_task is not None and not checkpoint_task.done():
@@ -531,24 +534,33 @@ class ComputeWorker:
                     checkpoint_execution.reset(checkpoint_binding)
                     current_tenant_fingerprint.reset(binding)
                     span.set_attribute('twinkle.execution_seconds', exec_time)
-                await self._state.store_future_status(
+                output_tokens = None
+                if isinstance(result, SamplingTaskResult):
+                    result, output_tokens = result.response, result.output_tokens
+                committed = await self._state.store_future_status(
                     task.request_id,
                     TaskStatus.COMPLETED.value,
                     task.model_id,
                     result=result,
                     queue_state=QueueState.ACTIVE.value,
                 )
-                logger.info(f'[ComputeWorker] Task {task.request_id} completed in {exec_time:.2f}s, type={task_type}',
-                            extra=task.log_fields(task_status, trace_id))
+                if committed and output_tokens is not None and self._task_metrics and task.base_model:
+                    self._task_metrics.usage_output_tokens.add(
+                        output_tokens, attributes={'base_model': task.base_model})
+                logger.info(
+                    f'[ComputeWorker] Task {task.request_id} completed in {exec_time:.2f}s, type={task_type}',
+                    extra=task.log_fields(task_status, trace_id))
             except asyncio.CancelledError:
                 task_status = 'cancelled'
-                logger.warning('[ComputeWorker] Task %s cancelled, type=%s', task.request_id, task_type,
-                               extra=task.log_fields(task_status, trace_id))
+                logger.warning(
+                    '[ComputeWorker] Task %s cancelled, type=%s',
+                    task.request_id,
+                    task_type,
+                    extra=task.log_fields(task_status, trace_id))
                 if not await self._is_record_terminal(task.request_id):
                     await self._store_task_failed(
-                        task,
-                        ('Task stopped during replica shutdown.' if self._stopping
-                         else 'Backend generation was cancelled.'),
+                        task, ('Task stopped during replica shutdown.'
+                               if self._stopping else 'Backend generation was cancelled.'),
                         QueueState.ACTIVE.value,
                         reason_code='orphaned_replica' if self._stopping else 'backend_cancelled')
                 raise
@@ -557,16 +569,22 @@ class ComputeWorker:
                 set_span_error(span, 'execution_timeout')
                 error = (f'Backend call timed out (bound {self._config.effective_execution_timeout}s), '
                          f'actual execution time: {exec_time:.2f}s')
-                logger.error(f'[ComputeWorker] Task {task.request_id} TIMEOUT after {exec_time:.2f}s, '
-                             f'type={task_type}', extra=task.log_fields(task_status, trace_id))
+                logger.error(
+                    f'[ComputeWorker] Task {task.request_id} TIMEOUT after {exec_time:.2f}s, '
+                    f'type={task_type}',
+                    extra=task.log_fields(task_status, trace_id))
                 # asyncio.TimeoutError and Ray_Get_Timeout are 504/Server.
                 await self._store_task_failed(task, error, QueueState.ACTIVE.value, reason_code='execution_timeout')
             except BackendBusyError as exc:
                 task_status = 'failed'
                 set_span_error(span, 'backend_gate_unavailable')
                 error = str(exc)
-                logger.error('[ComputeWorker] Task %s refused after %.2fs, type=%s, reason=backend_gate_unavailable',
-                             task.request_id, exec_time, task_type, extra=task.log_fields('refused', trace_id))
+                logger.error(
+                    '[ComputeWorker] Task %s refused after %.2fs, type=%s, reason=backend_gate_unavailable',
+                    task.request_id,
+                    exec_time,
+                    task_type,
+                    extra=task.log_fields('refused', trace_id))
                 # Gate held by a leaked timed-out call -> 503/Server.
                 await self._store_task_failed(
                     task, error, QueueState.ACTIVE.value, reason_code='backend_gate_unavailable')
@@ -578,12 +596,15 @@ class ComputeWorker:
                 reason_code = _reason_code_for_server_error(exc)
                 if is_server:
                     set_span_error(span, reason_code)
-                    logger.error(f'[ComputeWorker] Task {task.request_id} FAILED after {exec_time:.2f}s, '
-                                 f'type={task_type}, reason={reason_code}',
-                                 extra=task.log_fields(task_status, trace_id))
+                    logger.error(
+                        f'[ComputeWorker] Task {task.request_id} FAILED after {exec_time:.2f}s, '
+                        f'type={task_type}, reason={reason_code}',
+                        extra=task.log_fields(task_status, trace_id))
                 else:
-                    logger.info(f'[ComputeWorker] Task {task.request_id} rejected, type={task_type}, '
-                                f'reason={reason_code}', extra=task.log_fields('refused', trace_id))
+                    logger.info(
+                        f'[ComputeWorker] Task {task.request_id} rejected, type={task_type}, '
+                        f'reason={reason_code}',
+                        extra=task.log_fields('refused', trace_id))
                 await self._store_task_failed(
                     task,
                     f'{type(exc).__name__}: {exc}',
@@ -592,13 +613,34 @@ class ComputeWorker:
                     attribution=exc.category.value,
                     traceback_text=traceback.format_exc() if is_server else None,
                 )
+            except RayActorError as exc:
+                task_status = 'failed'
+                set_span_error(span, 'backend_actor_died')
+                error = _exception_summary(exc)
+                logger.error(
+                    f'[ComputeWorker] Task {task.request_id} FAILED after {exec_time:.2f}s, '
+                    f'type={task_type}, error={type(exc).__name__}',
+                    extra=task.log_fields(task_status, trace_id))
+                await self._store_task_failed(
+                    task,
+                    error,
+                    QueueState.ACTIVE.value,
+                    reason_code='backend_actor_died',
+                    traceback_text=traceback.format_exc(),
+                )
+                # The actor that would run the rest of this replica's queues is gone, so those
+                # futures can never settle. Fail them now: a client waiting on one otherwise
+                # blocks for its whole retrieve budget, and its executor thread is joined at exit.
+                for queue_key in list(self.task_queues):
+                    await self.fail_queue_tasks(queue_key, 'Backend actor died before the task could execute.')
             except Exception as exc:
                 task_status = 'failed'
                 set_span_error(span, type(exc).__name__)
                 error = _exception_summary(exc)
-                logger.error(f'[ComputeWorker] Task {task.request_id} FAILED after {exec_time:.2f}s, '
-                             f'type={task_type}, error={type(exc).__name__}',
-                             extra=task.log_fields(task_status, trace_id))
+                logger.error(
+                    f'[ComputeWorker] Task {task.request_id} FAILED after {exec_time:.2f}s, '
+                    f'type={task_type}, error={type(exc).__name__}',
+                    extra=task.log_fields(task_status, trace_id))
                 await self._store_task_failed(
                     task,
                     error,
@@ -619,9 +661,8 @@ class ComputeWorker:
                 if executed:
                     self._record_execution_time(task, exec_time)
                 self._record_tasks_total(task, task_status)
-                unsafe = executed and (
-                    checkpoint.backend_unsafe if checkpoint is not None else task_status in ('timeout', 'cancelled')
-                )
+                unsafe = executed and (checkpoint.backend_unsafe
+                                       if checkpoint is not None else task_status in ('timeout', 'cancelled'))
                 await self.finish_task(task, executed, unsafe, finished_at)
 
     async def _try_run_one(self) -> bool:

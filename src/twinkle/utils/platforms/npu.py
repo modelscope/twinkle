@@ -6,9 +6,8 @@ import re
 import socket
 import subprocess
 from contextlib import contextmanager
-from typing import Optional
-
 from packaging import version
+from typing import Optional
 
 from .base import Platform
 
@@ -19,6 +18,7 @@ _HCCL_IF_BASE_PORT_ENV = 'HCCL_IF_BASE_PORT'
 _HCCL_HOST_SOCKET_PORT_RANGE_ENV = 'HCCL_HOST_SOCKET_PORT_RANGE'
 # NPU-side socket port pool used by HCCL for device communication channels.
 _HCCL_NPU_SOCKET_PORT_RANGE_ENV = 'HCCL_NPU_SOCKET_PORT_RANGE'
+
 
 def _derive_hccl_socket_env_defaults(master_port: int) -> dict:
     """Derive deterministic default HCCL socket env values from master_port."""
@@ -137,11 +137,12 @@ class NPU(Platform):
     def is_ipc_supported() -> bool:
         """Return whether HDK and CANN meet the NPU device-IPC requirement."""
         try:
-            result = subprocess.run(
-                ['npu-smi', 'info', '-t', 'board', '-i', '1'], capture_output=True, text=True, check=True)
+            result = subprocess.run(['npu-smi', 'info', '-t', 'board', '-i', '1'],
+                                    capture_output=True,
+                                    text=True,
+                                    check=True)
         except subprocess.CalledProcessError:
-            visible_devices = (os.environ.get('ASCEND_VISIBLE_DEVICES')
-                               or os.environ.get('ASCEND_RT_VISIBLE_DEVICES'))
+            visible_devices = (os.environ.get('ASCEND_VISIBLE_DEVICES') or os.environ.get('ASCEND_RT_VISIBLE_DEVICES'))
             if not visible_devices:
                 raise
             device_id = int(visible_devices.split(',')[0])
@@ -156,7 +157,8 @@ class NPU(Platform):
                 # Dual-chip Ascend boards (e.g. Atlas 300I Duo) index boards by physical card, so
                 # the board index is half the visible (chip-level) device id.
                 result = subprocess.run(
-                    ['npu-smi', 'info', '-t', 'board', '-i', str(device_id // 2)],
+                    ['npu-smi', 'info', '-t', 'board', '-i',
+                     str(device_id // 2)],
                     capture_output=True,
                     text=True,
                     check=True,
@@ -372,8 +374,7 @@ class NPU(Platform):
             return None
         # find_spec for a submodule imports its parent, which is optional.
         import importlib.util
-        if (importlib.util.find_spec('megatron') is not None
-                and importlib.util.find_spec('megatron.core') is not None):
+        if (importlib.util.find_spec('megatron') is not None and importlib.util.find_spec('megatron.core') is not None):
             from megatron.core import parallel_state as mpu
             if mpu.model_parallel_is_initialized():
                 return mpu.get_data_parallel_group_gloo(

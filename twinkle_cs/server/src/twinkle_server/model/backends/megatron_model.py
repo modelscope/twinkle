@@ -2,15 +2,15 @@
 import torch
 from contextlib import contextmanager
 from tinker import types
-
-from twinkle import remote_class, remote_function
-from twinkle.data_format import InputFeature, Trajectory
-from twinkle.model.megatron import MegatronModel, MultiLoraMegatronModel
 from twinkle_server.exceptions import DistributedTrainingError
 from twinkle_server.model.backends.common import (TwinkleCompatModelBase, clean_metrics,
                                                   collect_forward_backward_results, decision_forward_output,
                                                   to_cpu_safe_output)
 from twinkle_server.model.tinker_datum import datum_to_input_feature, extract_rl_features_for_loss
+
+from twinkle import remote_class, remote_function
+from twinkle.data_format import InputFeature, Trajectory
+from twinkle.model.megatron import MegatronModel, MultiLoraMegatronModel
 from twinkle.utils.nccl_safe import nccl_safe_megatron
 
 
@@ -131,6 +131,7 @@ class _MegatronTinkerCompatMixin(TwinkleCompatModelBase):
 @remote_class(execute='all')
 class TwinkleCompatMegatronModel(_MegatronTinkerCompatMixin, MultiLoraMegatronModel):
     """Compatibility wrapper around MultiLoraMegatronModel for Twinkle/Tinker."""
+
 
 @remote_class(execute='all')
 class TwinkleCompatFullMegatronModel(_MegatronTinkerCompatMixin, MegatronModel):

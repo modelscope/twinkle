@@ -4,13 +4,8 @@ from __future__ import annotations
 import asyncio
 import importlib
 import os
-
 import ray
 from fastapi import FastAPI, Request
-from typing import Any
-
-from twinkle import DeviceGroup, remote_class
-from twinkle.model.base import TrainableModel
 from twinkle_server.config.backend_dispatch import BackendSelector
 from twinkle_server.config.task_queue import TaskQueueConfig
 from twinkle_server.deployment import bind_deployment, build_deployment_app
@@ -19,6 +14,10 @@ from twinkle_server.state import ServerState, get_server_state
 from twinkle_server.state.training_records import TrainingRuntimeContext
 from twinkle_server.task_queue import TaskQueueMixin
 from twinkle_server.utils import wrap_builder_with_device_group_env
+from typing import Any
+
+from twinkle import DeviceGroup, remote_class
+from twinkle.model.base import TrainableModel
 from twinkle.utils.logger import get_logger
 from twinkle.utils.unsafe import trust_remote_code
 from .runtime import TrainingRuntime
@@ -69,16 +68,17 @@ def _validate_model_task(kw: dict[str, Any]) -> None:
         return
     from pathlib import Path
     from transformers import AutoConfig
+
     from twinkle.hub import HubOperation
 
     path = HubOperation.download_model(kw['model_id'])
     if task_type == 'embedding' and kw.get('model_cls') is None and (Path(path) / 'modules.json').is_file():
-        raise ValueError(
-            'native sentence-transformers checkpoint requires model_cls; '
-            'the generic embedding wrapper cannot preserve its module pipeline')
+        raise ValueError('native sentence-transformers checkpoint requires model_cls; '
+                         'the generic embedding wrapper cannot preserve its module pipeline')
     loader = kw.get('model_loader')
-    config = (loader.process_config(loader.build_config(path)) if loader is not None else
-              AutoConfig.from_pretrained(path, trust_remote_code=trust_remote_code()))
+    config = (
+        loader.process_config(loader.build_config(path)) if loader is not None else AutoConfig.from_pretrained(
+            path, trust_remote_code=trust_remote_code()))
     architectures = getattr(config, 'architectures', None) or []
     classification = any(name.endswith('ForSequenceClassification') for name in architectures)
     num_labels = kw.get('num_labels')
@@ -151,9 +151,10 @@ def _make_transformers_model(kw: dict[str, Any]) -> Any:
     # of a multimodal backbone, as on the loader's native training path.
     arch = getattr(kw.get('model_loader'), 'model_arch', None)
     if arch is not None:
-        kw['model_arch'] = {name: getattr(arch, name) for name in
-                            ('language_model', 'vision_tower', 'aligner', 'lm_head')
-                            if getattr(arch, name, None)}
+        kw['model_arch'] = {
+            name: getattr(arch, name)
+            for name in ('language_model', 'vision_tower', 'aligner', 'lm_head') if getattr(arch, name, None)
+        }
     # ``model_cls`` arrives as plain data and is resolved here so the class object never reaches
     # the constructor (rejected in safe mode, or leaked into every worker's ctor kwargs).
     model_cls_spec = kw.pop('model_cls', None)
@@ -217,8 +218,7 @@ def _resolve_model_loader(spec: str, model_id: str) -> Any:
     _require_trusted_imports(spec)
     module_name, _, attr = spec.partition(':')
     if not attr:
-        raise ValueError(
-            f'model_loader must be a "module:callable" import spec naming a loader factory, got {spec!r}')
+        raise ValueError(f'model_loader must be a "module:callable" import spec naming a loader factory, got {spec!r}')
     factory = getattr(importlib.import_module(module_name), attr)
     loader = factory(model_id)
     # Fail here, not at first use inside the model constructor: a misspelled factory that returns
@@ -272,8 +272,8 @@ class ModelManagement(TrainingRuntime, TaskQueueMixin):
                  data_plane_url: str | None = None,
                  telemetry_base_model: str | None = None,
                  **kwargs):
-        self._startup_args = (model_id, nproc_per_node, device_group, device_mesh, backend,
-                              queue_config, data_plane_url)
+        self._startup_args = (model_id, nproc_per_node, device_group, device_mesh, backend, queue_config,
+                              data_plane_url)
         self._startup_kwargs = kwargs
         self._startup_async_done = False
         self._telemetry_base_model = telemetry_base_model or model_id

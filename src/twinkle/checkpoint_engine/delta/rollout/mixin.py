@@ -7,10 +7,9 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 from twinkle import DeviceGroup, Platform, get_logger, remote_function
-from ..config import (DeltaReceiverPlacement, DeltaSyncConfig, DeltaTransportEndpoint,
-                     DeltaWorkerCapabilities, DeltaWorkerMetadata)
+from ..config import (DeltaReceiverPlacement, DeltaSyncConfig, DeltaTransportEndpoint, DeltaWorkerCapabilities,
+                      DeltaWorkerMetadata)
 from .cuda_receiver import CudaDeltaReceiver
-
 
 logger = get_logger()
 
@@ -40,9 +39,9 @@ class VLLMDeltaSamplerMixin:
         rank = Platform.get_rank()
         world_size = Platform.get_world_size()
         if rank < 0 or rank >= world_size:
-            raise RuntimeError(
-                f'cannot determine the delta replica rank of this sampler actor (RANK={rank}, WORLD_SIZE={world_size}); '
-                'NPU delta sync requires sampler actors created by Ray with a per-actor RANK')
+            raise RuntimeError(f'cannot determine the delta replica rank of this sampler actor '
+                               f'(RANK={rank}, WORLD_SIZE={world_size}); '
+                               'NPU delta sync requires sampler actors created by Ray with a per-actor RANK')
         return rank
 
     async def _delta_rpc(self, method: str, kwargs: dict[str, Any] | None = None) -> list[Any]:
@@ -69,14 +68,17 @@ class VLLMDeltaSamplerMixin:
                 # Level 1 preserves the baseline needed by sparse updates.
                 await self.engine.engine.sleep(level=1)
                 await self.engine.engine.wake_up(tags=['weights'])
+
         self._run_in_loop(begin())
 
     @remote_function(dispatch='all', lazy_collect=False, offload_blocking=True)
     def publish_delta_sampler(self) -> None:
+
         async def publish():
             if self._delta_config.free_cache_engine:
                 await self.engine.engine.wake_up(tags=['kv_cache'])
                 await self._reset_delta_prefix_cache()
+
         self._run_in_loop(publish())
         self.engine._delta_unavailable = False
         self.resume_generation()
@@ -113,17 +115,22 @@ class VLLMDeltaSamplerMixin:
         return self._run_in_loop(self._delta_rpc('delta_receiver_metadata'))
 
     def _delta_receiver_placements(
-        self, metadata: list[DeltaWorkerMetadata], endpoint: DeltaTransportEndpoint,
+        self,
+        metadata: list[DeltaWorkerMetadata],
+        endpoint: DeltaTransportEndpoint,
     ) -> list[DeltaReceiverPlacement]:
         workers = endpoint['rollout_workers']
         ranks = {(item['node_ip'], item['device_uuid']): rank for rank, item in enumerate(workers, start=1)}
         if not metadata or any(item not in workers for item in metadata):
             raise ValueError('local vLLM workers are missing from the delta topology')
-        return [dict(rank=ranks[item['node_ip'], item['device_uuid']], node_ip=item['node_ip'],
-                     device_uuid=item['device_uuid'],
-                     cuda_visible_device=item.get('cuda_visible_device', item['device_uuid']),
-                     zmq_handle=item['zmq_handle'])
-                for item in metadata]
+        return [
+            dict(
+                rank=ranks[item['node_ip'], item['device_uuid']],
+                node_ip=item['node_ip'],
+                device_uuid=item['device_uuid'],
+                cuda_visible_device=item.get('cuda_visible_device', item['device_uuid']),
+                zmq_handle=item['zmq_handle']) for item in metadata
+        ]
 
     @remote_function(dispatch='all', lazy_collect=True, offload_blocking=True)
     def init_delta_sampler_transport(self, endpoint: DeltaTransportEndpoint) -> None:
@@ -140,12 +147,19 @@ class VLLMDeltaSamplerMixin:
         try:
             for placement in placements:
                 group = DeviceGroup(
-                    name=f'delta_receiver_{placement["rank"]}', ranks=1, device_type='GPU', shared=True,
+                    name=f'delta_receiver_{placement["rank"]}',
+                    ranks=1,
+                    device_type='GPU',
+                    shared=True,
                     node_addresses=[placement['node_ip']],
                     visible_devices=[placement.get('cuda_visible_device', placement['device_uuid'])])
                 receiver = CudaDeltaReceiver(
-                    self._delta_config, endpoint, placement, remote_group=group,
-                    instance_id=uuid.uuid4().hex, call_timeout=self._delta_config.timeout_seconds)
+                    self._delta_config,
+                    endpoint,
+                    placement,
+                    remote_group=group,
+                    instance_id=uuid.uuid4().hex,
+                    call_timeout=self._delta_config.timeout_seconds)
                 self._delta_receivers.append(receiver)
             # Submit every readiness wait CONCURRENTLY: ready() blocks in the group's broadcast
             # barrier until all receivers reach it, so a serial submit would deadlock.
@@ -190,9 +204,13 @@ class VLLMDeltaSamplerMixin:
         if not self._delta_weight_transfer_initialized:
             master = endpoint['master_metadata']
             init_info = {
-                'dist_ip': master.dist_ip, 'dist_port': master.dist_port,
-                'zmq_ip': master.zmq_ip, 'zmq_port': master.zmq_port,
-                'topic': 'bucket_metadata', 'world_size': endpoint['world_size']}
+                'dist_ip': master.dist_ip,
+                'dist_port': master.dist_port,
+                'zmq_ip': master.zmq_ip,
+                'zmq_port': master.zmq_port,
+                'topic': 'bucket_metadata',
+                'world_size': endpoint['world_size']
+            }
             if endpoint.get('hccl_env'):
                 init_info['hccl_env'] = dict(endpoint['hccl_env'])
             # The trainer signs every manifest with this key; the worker rejects anything else.
@@ -202,8 +220,10 @@ class VLLMDeltaSamplerMixin:
         await self._delta_rpc('start_weight_update')
         # Group rank 0 is the trainer; workers are numbered replica-major, TP-minor.
         base = 1 + self._delta_replica_rank * self._delta_tp
-        await self._delta_rpc('update_twinkle_delta_weights', {
-            'update_info': [{'group_rank': base + index} for index in range(self._delta_tp)]})
+        await self._delta_rpc('update_twinkle_delta_weights',
+                              {'update_info': [{
+                                  'group_rank': base + index
+                              } for index in range(self._delta_tp)]})
         await self._delta_rpc('finish_weight_update')
         await self._clear_delta_cache()
         return {'changed': True}
@@ -236,6 +256,7 @@ class VLLMDeltaSamplerMixin:
             await self._delta_rpc('finish_weight_update')
             await self._clear_delta_cache()
             return {'changed': True}
+
         return self._run_in_loop(receive())
 
     @remote_function(dispatch='all', lazy_collect=False, offload_blocking=True)

@@ -2,13 +2,11 @@
 # Delta payload schema and checksum based on verl.
 from __future__ import annotations
 
+import torch
 from dataclasses import dataclass
 from typing import Literal
 
-import torch
-
-DeltaEncodingName = Literal["indices"]
-
+DeltaEncodingName = Literal['indices']
 
 # ---------- diff ----------------------------------------------------------
 
@@ -48,7 +46,7 @@ def _xor_tree(t: torch.Tensor) -> int:
         if n % 2 == 0:
             v = v[:half] ^ v[half:]
         else:
-            v = torch.cat((v[:half] ^ v[half + 1 :], v[half : half + 1]))
+            v = torch.cat((v[:half] ^ v[half + 1:], v[half:half + 1]))
     return int(v.item())
 
 

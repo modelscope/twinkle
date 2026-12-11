@@ -1,5 +1,7 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""The rollout: ``step(traj)`` advances one episode one generation and returns ``(rows, RolloutStatus)``; ``__call__`` runs whole episodes."""
+"""The rollout: ``step(traj)`` advances one episode one generation and returns ``(rows, RolloutStatus)``; ``__call__``
+runs whole episodes.
+"""
 import json
 import queue
 import re
@@ -17,11 +19,11 @@ from twinkle.infra import remote_class, remote_function
 from twinkle.protocol.types.sampler import SampleResponseModel
 from twinkle.template.base import Template
 from twinkle.utils import get_logger
+from twinkle.utils.probe import append_probe
 from twinkle_agentic.envs.base import NoSlot
 from twinkle_agentic.envs.env_tool import EnvTool
 from twinkle_agentic.protocol.api_sampler import APIGenerationError
 from twinkle_agentic.tools.tool_manager import ToolManager
-from twinkle.utils.probe import append_probe
 from twinkle_agentic.verifier.result_check import CheckContext, checks_from_dicts, run_checks
 from .endpoint import ENDPOINTS, EndpointRequest, PolicyEndpoint, assistant_message
 from .ledger import MessageLedger, TurnLedger
@@ -44,7 +46,9 @@ def _final_answer(traj: Trajectory) -> str:
 
 
 def _dump_rollout_rows(episode_id: str, rows: list) -> None:
-    """Write each delivered training row's contract arrays when ``TWINKLE_ROLLOUT_TRAJ_DUMP`` names a dir; env-gated no-op otherwise."""
+    """Write each delivered training row's contract arrays when ``TWINKLE_ROLLOUT_TRAJ_DUMP`` names a dir; env-gated
+    no-op otherwise.
+    """
     import os
     root = os.environ.get('TWINKLE_ROLLOUT_TRAJ_DUMP')
     if not root:
@@ -103,11 +107,17 @@ MAX_FOLLOWUPS = 20
 #: ceiling only: how many episodes are in flight is the driver's admission, not this.
 ROLLOUT_MAX_CONCURRENCY = 1024
 
+
 def _record_dispatch_probe(event: str, episode_id: str, **fields: Any) -> None:
-    """Append one dispatch event per call when ``TWINKLE_DISPATCH_PROBE`` names a directory; env-gated no-op otherwise."""
+    """Append one dispatch event per call when ``TWINKLE_DISPATCH_PROBE`` names a directory; env-gated no-op otherwise.
+    """
     import os
-    append_probe('TWINKLE_DISPATCH_PROBE', f'dispatch.{os.getpid()}.jsonl',
-                 {'t': time.monotonic(), 'event': event, 'episode_id': episode_id, **fields})
+    append_probe('TWINKLE_DISPATCH_PROBE', f'dispatch.{os.getpid()}.jsonl', {
+        't': time.monotonic(),
+        'event': event,
+        'episode_id': episode_id,
+        **fields
+    })
 
 
 #: Put on an episode's request queue when its agent program exits.
@@ -121,7 +131,9 @@ ResponseCallback = Callable[[Trajectory, Any, SamplingParams], SampledSequence]
 
 
 class EpisodeError(RuntimeError):
-    """An episode that cannot produce a sample; the driver skips it and counts it. Any other exception is a bug and stops the run."""
+    """An episode that cannot produce a sample; the driver skips it and counts it. Any other exception is a bug and
+    stops the run.
+    """
 
 
 @dataclass(frozen=True)
@@ -148,7 +160,9 @@ class StreamDone:
 
 @dataclass
 class RolloutStatus:
-    """The light half of one step: episode fields filled by the rollout; group, version and scores stamped by the driver."""
+    """The light half of one step: episode fields filled by the rollout; group, version and scores stamped by the
+    driver.
+    """
 
     # Group identity and role, stamped by the driver.
     prompt_id: str = ''
@@ -196,8 +210,8 @@ def _single_sequence(responses: Any) -> SampledSequence:
     if isinstance(response, SampleResponseModel):
         payload = {name: getattr(sequence, name) for name in SampledSequence.__dataclass_fields__}
         if sequence.sampling_masks is not None:
-            payload['sampling_masks'] = SamplingMask(token_ids=list(sequence.sampling_masks.token_ids),
-                                                    offsets=list(sequence.sampling_masks.offsets))
+            payload['sampling_masks'] = SamplingMask(
+                token_ids=list(sequence.sampling_masks.token_ids), offsets=list(sequence.sampling_masks.offsets))
         return SampledSequence(**payload)
     return sequence
 
@@ -219,7 +233,9 @@ def is_error_observation(observation: str) -> bool:
 
 
 def _call_key(tool_call: dict[str, Any]) -> str:
-    """A stable identity for a tool call: name plus arguments, byte-identical (a retry with changed arguments is progress)."""
+    """A stable identity for a tool call: name plus arguments, byte-identical (a retry with changed arguments is
+    progress).
+    """
     fn = tool_call.get('function') if isinstance(tool_call.get('function'), dict) else {}
     name = fn.get('name') or tool_call.get('name') or tool_call.get('tool_name') or ''
     args = fn.get('arguments', tool_call.get('arguments'))
@@ -263,10 +279,13 @@ def _default_tool_messages(
 
 
 def _malformed_tool_message(errors: list[str]) -> dict[str, Any]:
-    """What goes back to the model when its tool-call markup did not parse; role='tool' with no tool_call_id (the call never became a call)."""
+    """What goes back to the model when its tool-call markup did not parse; role='tool' with no tool_call_id (the call
+    never became a call).
+    """
     reason = '; '.join(e for e in errors if e) or 'the markup could not be parsed'
     return {
-        'role': 'tool',
+        'role':
+        'tool',
         'content': ('Your tool call was not run: ' + reason + '. Send the call again. Inside '
                     'a JSON string a backslash has to be written as \\\\ and a line break as '
                     '\\n; a single quote needs no backslash at all.'),
@@ -291,7 +310,9 @@ def _episode_key(args: tuple, kwargs: dict) -> Optional[str]:
 
 
 def _canonical(message: dict[str, Any]) -> tuple:
-    """A message reduced to what an agent cannot reformat without changing it, so a grown conversation is distinguishable from a rewritten one."""
+    """A message reduced to what an agent cannot reformat without changing it, so a grown conversation is
+    distinguishable from a rewritten one.
+    """
     content = message.get('content')
     if isinstance(content, list):
         content = ''.join(part.get('text') or '' for part in content if isinstance(part, dict))
@@ -321,6 +342,8 @@ class _Episode:
         #: Set by ``_discard``; ``_open`` may block in ``env.reset`` while the episode is
         #: discarded, so the returning call must know nobody owns its session any more.
         self.discarded = False
+        #: Sum of the scores the sandbox asked for (``scorers`` over the endpoint); None when it asked none.
+        self.sandbox_reward: Optional[float] = None
         self.touched = time.monotonic()
         self.busy = False
         # The tool loop: see ``MultiTurnRollout._tool_step``.
@@ -383,6 +406,12 @@ class MultiTurnRollout:
         followup_fn: ``(trajectory, n_followups) -> text | (text, SamplingParams) | None``.
         on_episode_end: ``(trajectory, env, episode_id) -> value``, run before the env session
             closes (a check that reads the workspace); a dict lands in ``RolloutStatus.extra``.
+        scorers: outcome scorers by name, the same workers a driver scores with
+            (``scorer([row]) -> [score]``), served to the sandbox over the rollout endpoint:
+            ``POST {base_url}/rewards/<name>`` with one row scores it and adds the score
+            to the episode's env reward. Every script run in the session (``Env.run_script``:
+            the terminal checks, ``on_episode_end``) sees ``TWINKLE_BASE_URL``, ``TWINKLE_API_KEY``
+            (the episode id) and ``TWINKLE_REWARDS`` (the names, space-separated) in its environment.
         stop_after_stuck_turns: stuck tool turns in a row that end the episode; 0 never.
         max_malformed_retries: replies with unparsable tool markup told so and retried.
         adapter_path / use_base_model: which weights every generation uses.
@@ -406,6 +435,7 @@ class MultiTurnRollout:
         response_callback: ResponseCallback | None = None,
         followup_fn: Callable[[Trajectory, int], Any] | None = None,
         on_episode_end: Callable[[Trajectory, Any, str], Any] | None = None,
+        scorers: Optional[dict[str, Callable[[list[Trajectory]], list]]] = None,
         stop_after_stuck_turns: int = 0,
         max_malformed_retries: int = 2,
         adapter_path: str | None = None,
@@ -442,6 +472,8 @@ class MultiTurnRollout:
                                  'apply to the tool loop only.')
             if harness.protocol not in ENDPOINTS:
                 raise ValueError(f'harness protocol {harness.protocol!r} is not one of {sorted(ENDPOINTS)}')
+        if scorers and env is None:
+            raise ValueError('scorers answer requests from the sandbox: pass env= (LocalEnv for this machine).')
         # Stuck turns in a row that end the episode; 0 runs to max_turns. A turn is stuck when
         # every call errored or every call was byte-identical to one already made.
         if stop_after_stuck_turns < 0:
@@ -470,6 +502,7 @@ class MultiTurnRollout:
         # a user message and the episode goes on (tools withdrawn); None ends it.
         self.followup_fn = followup_fn
         self.on_episode_end = on_episode_end
+        self.scorers = dict(scorers or {})
         self.stop_after_stuck_turns = stop_after_stuck_turns
         self.max_malformed_retries = max_malformed_retries
         # Left out entirely when unset, so a sampler without LoRA sees the call it always did.
@@ -490,8 +523,10 @@ class MultiTurnRollout:
 
     # ------------------------------------------------------------------ entries
 
-    @remote_function(enable_continous_work=True, sticky_key=_episode_key, stash=(0,), lazy_collect=True)
-    def step(self, traj: Trajectory, episode_id: str | None = None,
+    @remote_function(enable_continous_work=True, sticky_key=_episode_key, stash=(0, ), lazy_collect=True)
+    def step(self,
+             traj: Trajectory,
+             episode_id: str | None = None,
              session_wait: Optional[float] = None) -> tuple[list, RolloutStatus]:
         """Advance the episode one generation; ``(rows, sample)`` with ``sample.done`` on the last.
 
@@ -585,7 +620,9 @@ class MultiTurnRollout:
 
     # ------------------------------------------------------------------ episode
 
-    def _step(self, traj: Trajectory, episode_id: str | None,
+    def _step(self,
+              traj: Trajectory,
+              episode_id: str | None,
               session_wait: Optional[float] = None) -> tuple[list, RolloutStatus]:
         episode_id = episode_id or _episode_id_of(traj)
         if not episode_id:
@@ -625,8 +662,19 @@ class MultiTurnRollout:
         """Open the episode's env session and first turn. Returns True only on a no-slot sentinel."""
         if self.env is not None:
             _record_dispatch_probe('reset_start', ep.episode_id)
+            session_env = None
+            if self.scorers:
+                # The sandbox learns where to score from; without a harness nothing else opens the key.
+                endpoint = self._endpoint()
+                if self.harness is None:
+                    ep.requests = endpoint.open(ep.episode_id)
+                session_env = {
+                    'TWINKLE_BASE_URL': endpoint.base_url,
+                    'TWINKLE_API_KEY': ep.episode_id,
+                    'TWINKLE_REWARDS': ' '.join(self.scorers),
+                }
             try:
-                result = self.env.reset(ep.episode_id, ep.trajectory, wait=session_wait)
+                result = self.env.reset(ep.episode_id, ep.trajectory, wait=session_wait, env=session_env)
             except Exception as exc:
                 # Wrap reset failures as EpisodeError so one bad episode records a generation_error
                 # row instead of crashing the whole batch; the real cause is preserved.
@@ -644,8 +692,10 @@ class MultiTurnRollout:
                 try:
                     self.env.close(ep.episode_id)
                 except Exception:  # noqa
-                    logger.warning(f'closing the env session opened for discarded episode '
-                                   f'{ep.episode_id!r} failed.', exc_info=True)
+                    logger.warning(
+                        f'closing the env session opened for discarded episode '
+                        f'{ep.episode_id!r} failed.',
+                        exc_info=True)
                 raise EpisodeError(f'episode {ep.episode_id!r} was discarded while its env session was '
                                    'waiting to open.')
             ep.env_open = True
@@ -671,8 +721,12 @@ class MultiTurnRollout:
         Under ``segment_policy='collect'`` the frozen segment rows join the final row in order.
         """
         traj = ep.ledger.merge(
-            ep.trajectory, turns=ep.ledger.turns, stop_reason=ep.stop_reason, truncated=ep.truncated,
-            segment_index=len(ep.closed_rows), **fields)
+            ep.trajectory,
+            turns=ep.ledger.turns,
+            stop_reason=ep.stop_reason,
+            truncated=ep.truncated,
+            segment_index=len(ep.closed_rows),
+            **fields)
         if ep.error is not None:
             traj['error'] = ep.error
         episode_end = None
@@ -683,25 +737,26 @@ class MultiTurnRollout:
         check_score: Optional[float] = None
         if traj.get('checks') is not None:
             if self.env is not None and not ep.env_open:
-                raise EpisodeError(
-                    f'episode {ep.episode_id!r}: its env session is already closed, so its terminal '
-                    'checks cannot see the state the agent left behind.')
+                raise EpisodeError(f'episode {ep.episode_id!r}: its env session is already closed, so its terminal '
+                                   'checks cannot see the state the agent left behind.')
             try:
                 checks = checks_from_dicts(traj.get('checks'))
             except Exception as exc:
-                raise EpisodeError(
-                    f'episode {ep.episode_id!r}: malformed checks column: {exc}') from exc
-            workspace = (self.env.workspace(ep.episode_id) if self.env is not None
-                         else str(traj.get('workspace') or ''))
+                raise EpisodeError(f'episode {ep.episode_id!r}: malformed checks column: {exc}') from exc
+            workspace = (
+                self.env.workspace(ep.episode_id) if self.env is not None else str(traj.get('workspace') or ''))
             report = run_checks(
                 checks,
-                CheckContext(workspace=workspace, final_answer=_final_answer(traj),
-                             env=self.env, episode_id=ep.episode_id))
+                CheckContext(
+                    workspace=workspace, final_answer=_final_answer(traj), env=self.env, episode_id=ep.episode_id))
             check_score = float(report.score)
         env_reward: Optional[float] = None
         if self.env is not None and ep.env_open:
             env_reward = self.env.close(ep.episode_id)
             ep.env_open = False
+        if ep.sandbox_reward is not None:
+            # Scores the sandbox asked for are env rewards too, folded the same way.
+            env_reward = float(env_reward or 0.0) + ep.sandbox_reward
         self._discard(ep.episode_id)
         # rewards.env / rewards.check are the rollout's own keys; rewards.env lands only when
         # close actually scored (None means "no reward", not a zero score).
@@ -822,8 +877,8 @@ class MultiTurnRollout:
 
     def _episode_params(self, traj: Trajectory) -> SamplingParams:
         override = user_data_get(traj.get('user_data'), 'sampling_params')
-        params = (self.sampling_params if not override
-                  else self._params(replace(self.sampling_params, **dict(override))))
+        params = (
+            self.sampling_params if not override else self._params(replace(self.sampling_params, **dict(override))))
         # Derive a per-request seed from the episode's (group_key, sample_index) identity so a
         # group's samples differ; an explicit user_data seed wins, no identity stays unseeded.
         if self._base_seed is not None and not (override and 'seed' in dict(override)):
@@ -833,7 +888,9 @@ class MultiTurnRollout:
         return params
 
     def _derive_seed(self, traj: Trajectory) -> int | None:
-        """A per-(group, sample, attempt) seed: crc32 of the identity; ``group_attempt`` ensures a regenerated group draws different seeds."""
+        """A per-(group, sample, attempt) seed: crc32 of the identity; ``group_attempt`` ensures a regenerated group
+        draws different seeds.
+        """
         import zlib
         group_key = traj.get('group_key')
         sample_index = traj.get('sample_index')
@@ -896,7 +953,9 @@ class MultiTurnRollout:
 
     @staticmethod
     def _run_tools(tool_manager: ToolManager, tool_calls: list[dict[str, Any]]) -> list[str]:
-        """Run one turn's calls together (one Env round trip per session); missing results stay empty rather than shifting onto the wrong call."""
+        """Run one turn's calls together (one Env round trip per session); missing results stay empty rather than
+        shifting onto the wrong call.
+        """
         if hasattr(tool_manager, 'call_many'):
             contents = tool_manager.call_many(tool_calls)
         else:
@@ -1023,7 +1082,8 @@ class MultiTurnRollout:
         return self._finish(ep, stuck_stop=ep.stuck_stop, tool_stop=ep.tool_stop, followups=ep.followups)
 
     def _grant_followup(self, ep: _Episode) -> bool:
-        """Ask for one more stage; True when the episode carries on. Each granted follow-up buys one extra generation."""
+        """Ask for one more stage; True when the episode carries on. Each granted follow-up buys one extra generation.
+        """
         if self.followup_fn is None or ep.followups >= MAX_FOLLOWUPS:
             return False
         ledger = ep.ledger
@@ -1050,10 +1110,30 @@ class MultiTurnRollout:
         # Under a lock: two episodes finding the endpoint down at once would race to bind it.
         with self._endpoint_lock:
             if self._policy_endpoint is None:
-                endpoint = ENDPOINTS[self.harness.protocol]()
+                protocol = self.harness.protocol if self.harness is not None else 'chat'
+                endpoint = ENDPOINTS[protocol](
+                    # ``path``: a name may hold ``/`` (a model id).
+                    routes={
+                        '/v1/rewards/{name:path}': self._score
+                    } if self.scorers else None)
                 endpoint.start()
                 self._policy_endpoint = endpoint
             return self._policy_endpoint
+
+    def _score(self, episode_id: str, path: dict[str, str], payload: dict) -> dict:
+        """One sandbox scoring request: the named scorer over the row it sent; the score joins the episode's reward."""
+        name = path['name']
+        if name not in self.scorers:
+            raise KeyError(f'reward {name!r}')
+        score = self.scorers[name]([payload]).result()[0]
+        if score is None:
+            raise ValueError(f'reward {name!r} returned no score for this request.')
+        with self._lock:
+            episode = self._episodes.get(episode_id)
+            if episode is None:
+                raise KeyError(f'episode {episode_id!r}')
+            episode.sandbox_reward = (episode.sandbox_reward or 0.0) + score
+        return {'score': score}
 
     def _start_agent(self, ep: _Episode) -> None:
         """Start the program in the episode's session; its requests arrive on ``ep.requests``."""
@@ -1073,8 +1153,8 @@ class MultiTurnRollout:
             try:
                 # A full third-party runtime, not a model-written tool script: skip the tool-script
                 # memory cap; containment is the harness timeout passed here.
-                ep.exit = self.env.run_script(ep.episode_id, command, interpreter='shell',
-                                              timeout=self.harness.timeout, cap_memory=False)
+                ep.exit = self.env.run_script(
+                    ep.episode_id, command, interpreter='shell', timeout=self.harness.timeout, cap_memory=False)
             except BaseException as error:  # noqa # reported by the step that reads the exit
                 ep.exit = (None, f'{type(error).__name__}: {error}')
             finally:
@@ -1100,8 +1180,7 @@ class MultiTurnRollout:
             _record_dispatch_probe('harness_served', ep.episode_id)
             return result
         except BaseException as error:
-            _record_dispatch_probe('harness_serve_error', ep.episode_id,
-                                   error=f'{type(error).__name__}: {error}')
+            _record_dispatch_probe('harness_serve_error', ep.episode_id, error=f'{type(error).__name__}: {error}')
             if not item.reply.done():
                 item.reply.set_exception(error)
             raise
@@ -1119,13 +1198,15 @@ class MultiTurnRollout:
         return self._finish(ep, segments=ep.segments, agent_exit_code=code)
 
     def _open_segment(self, ep: _Episode, request: EndpointRequest):
-        """Start a fresh segment from what the agent sent; freeze the old one under collect (a rewritten history admits no append)."""
+        """Start a fresh segment from what the agent sent; freeze the old one under collect (a rewritten history admits
+        no append).
+        """
         if self.segment_policy == 'collect' and ep.ledger is not None:
             # The written-out segment freezes here: merge it into its own row now; the
             # episode's other rows join it when the episode ends.
-            ep.closed_rows.append(ep.ledger.merge(
-                ep.trajectory, turns=ep.ledger.turns, truncated=False,
-                segment_index=len(ep.closed_rows)))
+            ep.closed_rows.append(
+                ep.ledger.merge(
+                    ep.trajectory, turns=ep.ledger.turns, truncated=False, segment_index=len(ep.closed_rows)))
         ledger = self._new_ledger(f'{ep.episode_id}#{ep.segments}')
         ledger.open({'messages': list(request.messages)}, tools=list(request.tools))
         return ledger
@@ -1135,14 +1216,12 @@ class MultiTurnRollout:
         canonical = [_canonical(message) for message in request.messages]
         tools_key = json.dumps(request.tools, sort_keys=True, ensure_ascii=False)
         ledger = ep.ledger
-        if (ep.last_reply is not None and tools_key == ep.tools_key and canonical
-                and canonical == ep.sent[:-1]):
+        if (ep.last_reply is not None and tools_key == ep.tools_key and canonical and canonical == ep.sent[:-1]):
             # A retry re-sending the same request: answer with the reply it never saw,
             # without sampling, recording or swapping the ledger.
             request.reply.set_result(dict(ep.last_reply))
             return self._continue(ep)
-        if (ledger is not None and ep.last_reply is not None
-                and ep.last_reply.get('finish_reason') == 'length'
+        if (ledger is not None and ep.last_reply is not None and ep.last_reply.get('finish_reason') == 'length'
                 and tools_key == ep.tools_key and canonical and canonical == ep.sent):
             # Continue-on-length: detect against the WIRE view (ep.sent), not ledger.messages
             # (the agent echoes marker-stripped content); extend the open turn, never re-encode.
@@ -1151,8 +1230,7 @@ class MultiTurnRollout:
         if ep.merged_content is not None and ledger is not None and tools_key == ep.tools_key and canonical:
             # Reconstruct the agent's merged view of a split turn; canonicalise it with the same
             # whitespace strip _canonical applies, or a merge reads as a rewrite.
-            merged_view = ep.sent[:ep.split_start] + [
-                ('assistant', ep.merged_content.strip(), ep.sent[-1][2], '')]
+            merged_view = ep.sent[:ep.split_start] + [('assistant', ep.merged_content.strip(), ep.sent[-1][2], '')]
             if (ep.last_reply is not None and ep.last_reply.get('finish_reason') == 'length'
                     and canonical == merged_view):
                 # Still truncated after the merge: continue the same turn again.
@@ -1167,9 +1245,8 @@ class MultiTurnRollout:
         noise = None
         if self.harness is not None and not merged_extends:
             noise = self.harness.noise_reply(request.messages, request.tools, request.params)
-        extends = merged_extends or (
-            ledger is not None and tools_key == ep.tools_key and len(canonical) > len(ep.sent)
-            and canonical[:len(ep.sent)] == ep.sent)
+        extends = merged_extends or (ledger is not None and tools_key == ep.tools_key and len(canonical) > len(ep.sent)
+                                     and canonical[:len(ep.sent)] == ep.sent)
         if noise is not None:
             # Housekeeping traffic: the harness's reply answers verbatim, costs no sampling,
             # and rides the account masked.
@@ -1249,7 +1326,9 @@ class MultiTurnRollout:
         return self._continue(ep)
 
     def _fold_merged(self, text: str) -> str:
-        """Fold one piece of a split turn the way the agent folds its merged view (``CliAgent.echo_fold``; raw concatenation without a harness)."""
+        """Fold one piece of a split turn the way the agent folds its merged view (``CliAgent.echo_fold``; raw
+        concatenation without a harness).
+        """
         return self.harness.echo_fold(text) if self.harness is not None else text
 
     def _continue_generation(self, ep: _Episode, request: EndpointRequest, canonical: list,

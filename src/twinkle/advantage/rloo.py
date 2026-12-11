@@ -2,9 +2,8 @@
 from typing import TYPE_CHECKING, List, Literal, Union
 
 from twinkle import remote_class, remote_function
-
-from .base import Advantage
 from ._utils import apply_kl_in_reward, compute_gdpo_advantages, nanstd, reduce_rewards
+from .base import Advantage
 
 if TYPE_CHECKING:
     import torch
@@ -13,7 +12,7 @@ if TYPE_CHECKING:
 @remote_class(execute='first')
 class RLOOAdvantage(Advantage):
 
-    @remote_function(execute='first', collect='first', lazy_collect=False, stash=(0,))
+    @remote_function(execute='first', collect='first', lazy_collect=False, stash=(0, ))
     def __call__(self, trajs, **kwargs):
         """Trajectories and forward lanes in, training-target columns out -- see :class:`Advantage`."""
         return self._call(trajs, **kwargs)

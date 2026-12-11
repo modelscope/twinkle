@@ -1,8 +1,8 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 from __future__ import annotations
-import os
 
 import json
+import os
 from pydantic import BaseModel, ConfigDict, Field
 
 _WORKER_ENV = {
@@ -31,8 +31,8 @@ class TelemetryConfig(BaseModel):
     def to_env_vars(self) -> dict[str, str]:
         """Pass the resolved configuration through Ray's string-valued environment."""
         values = self.model_dump()
-        values.update(enabled=int(self.enabled), debug=int(self.debug),
-                      resource_attributes=json.dumps(self.resource_attributes))
+        values.update(
+            enabled=int(self.enabled), debug=int(self.debug), resource_attributes=json.dumps(self.resource_attributes))
         return {key: str(values[field]) for field, key in _WORKER_ENV.items()}
 
     @classmethod

@@ -2,9 +2,8 @@
 """Blockwise BF16 -> FP8 quantization, ported from verl (which credits slime); the arithmetic is kept
 bit-identical so a synced policy matches an engine loaded from an FP8 checkpoint."""
 import os
-from typing import List, Optional, Sequence, Tuple, Union
-
 import torch
+from typing import List, Optional, Sequence, Tuple, Union
 
 from twinkle import get_logger
 

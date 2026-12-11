@@ -7,6 +7,7 @@ from typing import Union, get_args, get_origin
 
 from twinkle.data_format.encoding import ENCODED_INPUT_KEYS, is_encoded
 from twinkle.processor.base import InputProcessor
+from twinkle.protocol.routed_experts import encode_routed_experts
 from twinkle.protocol.types import data as wire
 
 _INPUTS = TypeAdapter(wire.WireInputBatch)
@@ -104,6 +105,8 @@ def test_position_ids_reject_a_scalar():
 def test_routed_experts_require_exactly_three_dimensions():
     with pytest.raises(ValidationError):
         _parse([{'input_ids': [1, 2], 'routed_experts': [0, 1]}])
+    with pytest.raises(ValidationError):
+        _parse([{'input_ids': [1, 2], 'routed_experts': {'dtype': 'uint8', 'shape': [2, 2], 'data': ''}}])
 
 
 # Extension data and export
@@ -145,7 +148,7 @@ def test_round_trip_is_idempotent():
         {'input_ids': [[1, 2], [3, 4]]},
         {'input_ids': [1, 2], 'position_ids': [[0, 1]]},
         {'input_ids': [1, 2], 'position_ids': [[[0, 1]]]},
-        {'input_ids': [1, 2], 'routed_experts': [[[0, 1]]]},
+        {'input_ids': [1, 2], 'routed_experts': encode_routed_experts([[[0, 1]]])},
         {'input_ids': [1, 2], 'labels': [-100, 4]},
         {'input_embedding': [[0.5]]},
         {'messages': [{'role': 'user', 'content': 'x'}], 'user_data': [['k', '"v"']]},

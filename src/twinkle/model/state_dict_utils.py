@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import copy
-from typing import Any, Callable, Dict, Mapping
-
+import json
+import os
 import torch
+from safetensors import safe_open
+from typing import Any, Callable, Dict, Mapping
 
 LORA_STATE_KEY_MARKERS = ('lora_A', 'lora_B', 'lora_embedding')
 #: PEFT wraps a fully-trained module copy as ``<parent>.modules_to_save.<adapter>.<module>``.
@@ -31,8 +33,7 @@ def is_trainable_tokens_key(name: str) -> bool:
 
 def is_saveable_adapter_key(name: str) -> bool:
     """LoRA deltas, the full trainable copies under ``modules_to_save``, and trainable_tokens deltas."""
-    return (is_lora_state_key(name) or MODULES_TO_SAVE_SEGMENT in name
-            or TRAINABLE_TOKENS_SEGMENT in name)
+    return (is_lora_state_key(name) or MODULES_TO_SAVE_SEGMENT in name or TRAINABLE_TOKENS_SEGMENT in name)
 
 
 def key_belongs_to_adapter(name: str, adapter_name: str) -> bool:
@@ -48,12 +49,12 @@ def key_belongs_to_adapter(name: str, adapter_name: str) -> bool:
     return f'{adapter_segment}.' in name or name.endswith(adapter_segment)
 
 
-def collect_local_state(module: torch.nn.Module, *, include_buffers: bool = False) -> Dict[str, torch.Tensor]:
+def collect_local_state(module: torch.nn.Module, *, include_buffers: bool = False) -> dict[str, torch.Tensor]:
     """Return the module's parameters (and optionally persistent buffers) by qualified name.
 
     Values are the live tensors; converting to a gathered/cpu copy stays with the caller.
     """
-    state: Dict[str, torch.Tensor] = {}
+    state: dict[str, torch.Tensor] = {}
     for name, param in module.named_parameters():
         state[name] = param
     if include_buffers:
@@ -71,7 +72,7 @@ def collect_local_state(module: torch.nn.Module, *, include_buffers: bool = Fals
     return state
 
 
-def normalize_adapter_keys(state: Dict[str, Any], adapter_name: str) -> Dict[str, Any]:
+def normalize_adapter_keys(state: dict[str, Any], adapter_name: str) -> dict[str, Any]:
     """Strip the PEFT wrapper segments adapter checkpoints store their keys without.
 
     ``...modules_to_save.<adapter>.x`` collapses to ``...x``; other ``...<adapter>.x`` keys
@@ -116,8 +117,7 @@ def remap_optimizer_state_names(state_dict: dict[str, Any], name_mapping: Mappin
                 group[field] = _remap_names(values, name_mapping)
 
 
-def transform_optimizer_state_tensors(state_dict: dict[str, Any],
-                                      transform: Callable[[str, Any], Any]) -> None:
+def transform_optimizer_state_tensors(state_dict: dict[str, Any], transform: Callable[[str, Any], Any]) -> None:
     """Reshape every per-parameter state entry of ``state_dict`` through ``transform(name, tensor)``.
 
     Entries are addressed by checkpoint name (torch keys ``state`` by position with names in
@@ -182,12 +182,7 @@ def convert_checkpoint_keys_to_runtime(model, state_dict: dict) -> dict:
     if getattr(model, 'config', None) is None:
         return state_dict
     try:
-        from transformers.core_model_loading import (
-            WeightConverter,
-            WeightRenaming,
-            dot_natural_key,
-            rename_source_key,
-        )
+        from transformers.core_model_loading import WeightConverter, WeightRenaming, dot_natural_key, rename_source_key
     except ImportError:
         return state_dict
     conversions = getattr(model, '_weight_conversions', None)
@@ -231,3 +226,35 @@ def convert_checkpoint_keys_to_runtime(model, state_dict: dict) -> dict:
         for target, param in realized.items():
             expanded[target] = param[0] if isinstance(param, list) else param
     return expanded
+
+
+def checkpoint_weight_keys(output_dir: str) -> set[str] | None:
+    """Weight keys written under ``output_dir``; ``None`` when no safetensors file exists."""
+    index_path = os.path.join(output_dir, 'model.safetensors.index.json')
+    if os.path.isfile(index_path):
+        with open(index_path) as f:
+            return set(json.load(f)['weight_map'])
+    weights_path = os.path.join(output_dir, 'model.safetensors')
+    if not os.path.isfile(weights_path):
+        return None
+    with safe_open(weights_path, framework='pt') as f:
+        return set(f.keys())
+
+
+def _is_prefixed_of(key: str, expected: set[str]) -> bool:
+    parts = key.split('.')
+    return any('.'.join(parts[i:]) in expected for i in range(1, len(parts)))
+
+
+def verify_saved_checkpoint_keys(output_dir: str, expected_keys: set[str]) -> set[str] | None:
+    """Return saved keys that are an expected key plus an extra prefix.
+
+    ``save_pretrained`` may re-apply the model's load-time renaming, so weights can land on disk
+    prefixed while ``config.json`` declares the unwrapped architecture; such a checkpoint is not
+    loadable outside twinkle. Keys the collector adds on purpose (e.g. ``HostEmbedding`` tables)
+    are part of ``expected_keys`` and are never reported.
+    """
+    saved = checkpoint_weight_keys(output_dir)
+    if saved is None:
+        return None
+    return {key for key in saved - expected_keys if _is_prefixed_of(key, expected_keys)} or None

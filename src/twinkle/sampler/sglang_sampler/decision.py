@@ -3,12 +3,11 @@ from __future__ import annotations
 
 from typing import Any, Dict, List
 
-DECISION_META_MISSING = (
-    "the encoded record carries no decision_meta: the template did not see the decision columns "
-    "(kinds / questions / options), so the engine cannot be told which spans to score.")
+DECISION_META_MISSING = ('the encoded record carries no decision_meta: the template did not see the decision columns '
+                         '(kinds / questions / options), so the engine cannot be told which spans to score.')
 
 
-def decision_layout(family: str, input_ids: List[int], meta: Dict[str, Any]) -> List[int]:
+def decision_layout(family: str, input_ids: list[int], meta: dict[str, Any]) -> list[int]:
     """One record's ``decision_meta`` -> SGLang's packed ``decision_layout`` ints.
 
     ``kev`` scores one decision of ``kind`` at a decide position over a set of option positions;
@@ -20,10 +19,10 @@ def decision_layout(family: str, input_ids: List[int], meta: Dict[str, Any]) -> 
         return _kev_layout(input_ids, meta)
     if family == 'clef':
         return _clef_layout(input_ids, meta)
-    raise ValueError(f"unknown decision family {family!r}")
+    raise ValueError(f'unknown decision family {family!r}')
 
 
-def option_counts(family: str, meta: Dict[str, Any]) -> List[int]:
+def option_counts(family: str, meta: dict[str, Any]) -> list[int]:
     """How many options each question of the record has; the engine returns that many logits in total."""
     if meta is None:
         raise ValueError(DECISION_META_MISSING)
@@ -31,32 +30,30 @@ def option_counts(family: str, meta: Dict[str, Any]) -> List[int]:
         return [len(meta['opt_idx'][0])]
     if family == 'clef':
         return [int(n) for n in (meta.get('n_options') or [])]
-    raise ValueError(f"unknown decision family {family!r}")
+    raise ValueError(f'unknown decision family {family!r}')
 
 
-def _kev_layout(input_ids: List[int], meta: Dict[str, Any]) -> List[int]:
+def _kev_layout(input_ids: list[int], meta: dict[str, Any]) -> list[int]:
     kind = int(meta['kinds'][0])
     decide = int(meta['decide_idx'][0])
     positions = [int(p) for p in meta['opt_idx'][0]]
     if decide != len(input_ids) - 1 or any(p >= decide for p in positions):
-        raise ValueError(
-            f"kev decision_meta is inconsistent: decide_idx={decide} for a "
-            f"{len(input_ids)}-token prompt with option positions {positions}.")
-    layout: List[int] = [len(input_ids), 1, kind, decide, decide + 1, len(positions)]
+        raise ValueError(f'kev decision_meta is inconsistent: decide_idx={decide} for a '
+                         f'{len(input_ids)}-token prompt with option positions {positions}.')
+    layout: list[int] = [len(input_ids), 1, kind, decide, decide + 1, len(positions)]
     for position in positions:
         layout += [position, position + 1]
     return layout
 
 
-def _clef_layout(input_ids: List[int], meta: Dict[str, Any]) -> List[int]:
+def _clef_layout(input_ids: list[int], meta: dict[str, Any]) -> list[int]:
     kinds = meta['kinds']
     question_spans = meta['question_spans']
     option_spans = meta['option_spans']
     if not (len(kinds) == len(question_spans) == len(option_spans)):
-        raise ValueError(
-            f"clef decision_meta disagrees in length: kinds={len(kinds)}, "
-            f"question_spans={len(question_spans)}, option_spans={len(option_spans)}.")
-    layout: List[int] = [len(input_ids), len(kinds)]
+        raise ValueError(f'clef decision_meta disagrees in length: kinds={len(kinds)}, '
+                         f'question_spans={len(question_spans)}, option_spans={len(option_spans)}.')
+    layout: list[int] = [len(input_ids), len(kinds)]
     for kind, (start, end), spans in zip(kinds, question_spans, option_spans):
         layout += [int(kind), int(start), int(end), len(spans)]
         for option_start, option_end in spans:

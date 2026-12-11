@@ -18,20 +18,19 @@ from typing import Any, Callable, Dict, List, Literal, Optional, Type, Union
 from twinkle import DeviceMesh, Platform, remote_class, remote_function, requires, template, torch_util
 from twinkle.data_format import InputFeature, Trajectory
 from twinkle.hub import HubOperation
-from twinkle.utils import seed_from_env
 from twinkle.loss import Loss
 from twinkle.metric import Metric
 from twinkle.processor import InputProcessor
-from twinkle.utils import get_logger
+from twinkle.utils import get_logger, seed_from_env
 from twinkle.utils.safetensors import load_state_dict, save_state_dict
 from twinkle.utils.trainer_state import dump_trainer_state, load_trainer_state
 from ..base import ModelLoaderProtocol
 from ..multi_lora import MultiLora, MultiLoraTaskHeadSlots
 from ..tasks import get_task_spec_obj
-from .utils._mindspeed_runtime import ensure_mindspeed_adaptor_patched, finalize_megatron_npu_patches
 from .megatron import MegatronModel, MegatronOptimizerGroup
 from .mtp.mtp import MtpTrainingState
 from .strategy import MegatronStrategy
+from .utils._mindspeed_runtime import ensure_mindspeed_adaptor_patched, finalize_megatron_npu_patches
 
 logger = get_logger()
 
@@ -83,9 +82,9 @@ def _pin_dynamo_static_defaults():
         config.accumulated_cache_size_limit = max(config.accumulated_cache_size_limit, 1024)
         return
     entries = config._config
-    rl = "recompile_limit" if "recompile_limit" in entries else "cache_size_limit"
-    arl = "accumulated_recompile_limit" if "recompile_limit" in entries else "accumulated_cache_size_limit"
-    entries["automatic_dynamic_shapes"].default = False
+    rl = 'recompile_limit' if 'recompile_limit' in entries else 'cache_size_limit'
+    arl = 'accumulated_recompile_limit' if 'recompile_limit' in entries else 'accumulated_cache_size_limit'
+    entries['automatic_dynamic_shapes'].default = False
     entries[rl].default = max(entries[rl].default, 256)
     entries[arl].default = max(entries[arl].default, 1024)
 
@@ -251,23 +250,25 @@ class MultiLoraMegatronModel(MegatronModel):
 
         def place(head):
             return standard.place_megatron_head(head, self.model[-1])
-        builders = {MultiLoraTaskHeadSlots.STANDARD_HEAD: lambda: place(
-            standard.build_head(self.hf_config, self.max_num_labels))}
+
+        builders = {
+            MultiLoraTaskHeadSlots.STANDARD_HEAD:
+            lambda: place(standard.build_head(self.hf_config, self.max_num_labels))
+        }
         if loader is not None:
-            builders[MultiLoraTaskHeadSlots.DECISION_HEAD] = lambda: place(
-                self._build_task_head('decision', loader, None))
+            builders[
+                MultiLoraTaskHeadSlots.DECISION_HEAD] = lambda: place(self._build_task_head('decision', loader, None))
         self.task_head_slots.build(self._task_head_host(), builders)
 
     def _bind_task_head_slot(self, adapter_name: str, task: str, num_labels: Optional[int],
                              task_head_loader: Optional[tuple]) -> None:
         """Bind the lowest free head slot to a tenant of ``task`` (see ``MultiLoraTaskHeadSlots.bind``)."""
-        self.task_head_slots.bind(adapter_name, self._task_head_host(), task, num_labels=num_labels,
-                                  task_head_loader=task_head_loader)
+        self.task_head_slots.bind(
+            adapter_name, self._task_head_host(), task, num_labels=num_labels, task_head_loader=task_head_loader)
 
     def _release_task_head_slot(self, adapter_name: str) -> None:
         """Unbind a tenant's head slot and restore its build-time weights in place."""
-        self.task_head_slots.release(adapter_name, self._task_head_host(),
-                                     self.multi_adapter._write_param_tensor)
+        self.task_head_slots.release(adapter_name, self._task_head_host(), self.multi_adapter._write_param_tensor)
 
     @remote_function(dispatch='slice_dp', collect='tensor_dict')
     def forward_only(self, *, inputs: Union[InputFeature, List[InputFeature], List[Trajectory]], **kwargs):
@@ -287,9 +288,7 @@ class MultiLoraMegatronModel(MegatronModel):
             return super().forward_only(inputs=inputs, **kwargs)
 
     @remote_function(dispatch='slice_dp', collect='tensor_dict')
-    def forward_backward(self,
-                         *,
-                         inputs: Union[InputFeature, List[InputFeature], Trajectory, List[Trajectory]],
+    def forward_backward(self, *, inputs: Union[InputFeature, List[InputFeature], Trajectory, List[Trajectory]],
                          **kwargs):
         adapter_name = kwargs.get('adapter_name')
         self._check_adapter_valid(adapter_name)
@@ -308,13 +307,15 @@ class MultiLoraMegatronModel(MegatronModel):
     @remote_function(dispatch='all')
     def step(self, **kwargs):
         self._check_adapter_valid(kwargs.get('adapter_name'))
-        with self.multi_adapter.adapter(kwargs.get('adapter_name')), self._stashed_gradients(kwargs.get('adapter_name')):
+        with self.multi_adapter.adapter(kwargs.get('adapter_name')), self._stashed_gradients(
+                kwargs.get('adapter_name')):
             return super().step(**kwargs)
 
     @remote_function(dispatch='all')
     def zero_grad(self, **kwargs):
         self._check_adapter_valid(kwargs.get('adapter_name'))
-        with self.multi_adapter.adapter(kwargs.get('adapter_name')), self._stashed_gradients(kwargs.get('adapter_name')):
+        with self.multi_adapter.adapter(kwargs.get('adapter_name')), self._stashed_gradients(
+                kwargs.get('adapter_name')):
             return super().zero_grad(**kwargs)
 
     @remote_function()
@@ -339,8 +340,8 @@ class MultiLoraMegatronModel(MegatronModel):
         """
         physical = self.multi_adapter.find_lora_by_tenant(tenant_adapter_name).adapter_name
         pattern = re.compile(rf'\.lora_\w+\.{re.escape(physical)}\.')
-        head_pattern = (self.task_head_slots.optimizer_pattern(tenant_adapter_name)
-                        if self.task_head_slots is not None else None)
+        head_pattern = (
+            self.task_head_slots.optimizer_pattern(tenant_adapter_name) if self.task_head_slots is not None else None)
         originals = []
         for module in self.model:
             orig = module.named_parameters
@@ -349,8 +350,8 @@ class MultiLoraMegatronModel(MegatronModel):
 
                 def filtered(prefix: str = '', recurse: bool = True, **kwargs):
                     for name, param in orig_fn(prefix=prefix, recurse=recurse, **kwargs):
-                        if param.requires_grad and (pattern.search(name)
-                                                    or (head_pattern is not None and head_pattern.search(name))):
+                        if param.requires_grad and (pattern.search(name) or
+                                                    (head_pattern is not None and head_pattern.search(name))):
                             yield name, param
 
                 return filtered
@@ -388,7 +389,10 @@ class MultiLoraMegatronModel(MegatronModel):
         if stash is None:
             with self.optimizer_context(tenant_adapter_name):
                 stash = self._tenant_grads[tenant_adapter_name] = {
-                    param: None for module in self.model for _, param in module.named_parameters() if hasattr(param, 'main_grad')}
+                    param: None
+                    for module in self.model
+                    for _, param in module.named_parameters() if hasattr(param, 'main_grad')
+                }
         optimizer_config = self.optimizer_group[tenant_adapter_name]
         try:
             with self._tenant_gradient_io(optimizer_config, 'restore'):
@@ -517,8 +521,8 @@ class MultiLoraMegatronModel(MegatronModel):
     def _task_head_state(self, adapter_name: Optional[str]) -> Dict[str, Any]:
         """The bound tenant's head weights out of its slot, under slot-independent
         'task_head.' keys; the LoRA base writes through the bridge and never sees the head."""
-        return self.task_head_slots.export_state(
-            adapter_name, self._task_head_host(), self.multi_adapter._read_param_tensor)
+        return self.task_head_slots.export_state(adapter_name, self._task_head_host(),
+                                                 self.multi_adapter._read_param_tensor)
 
     def _restore_task_head_state(self, adapter_name: Optional[str], state: Dict[str, Any]) -> None:
         """Restore a ``_task_head_state`` snapshot into the tenant's currently bound
@@ -527,8 +531,8 @@ class MultiLoraMegatronModel(MegatronModel):
         checkpoint that would silently lose the trained head -- fail loudly instead."""
         if not state:
             return
-        self.task_head_slots.import_state(
-            adapter_name, self._task_head_host(), state, self.multi_adapter._write_param_tensor)
+        self.task_head_slots.import_state(adapter_name, self._task_head_host(), state,
+                                          self.multi_adapter._write_param_tensor)
 
     # lazy_collect=False: a checkpoint write the caller acts on immediately must block until it lands;
     # the lazy default would return the path while the actors are still inside _save_hf_format.
@@ -601,9 +605,9 @@ class MultiLoraMegatronModel(MegatronModel):
             checkpoint_dir = os.path.join(output_dir, name)
         bridge = self.strategy.bridge
         with (
-            self.multi_adapter.save_context(adapter_name) as real_adapter_name,
-            self.multi_adapter.hf_lora_key_context(real_adapter_name),
-            _seq_cls_head_lora_load_gate(bridge),
+                self.multi_adapter.save_context(adapter_name) as real_adapter_name,
+                self.multi_adapter.hf_lora_key_context(real_adapter_name),
+                _seq_cls_head_lora_load_gate(bridge),
         ):
             model = self.strategy.unwrap_model(self.model)
             bridge.load_weights(
@@ -690,7 +694,7 @@ class MultiLoraMegatronModel(MegatronModel):
         if config_or_dir.modules_to_save:
             raise ValueError('modules_to_save is not supported for a multi-tenant LoRA adapter.')
         self.multi_adapter.validate_tenant_target_modules(config_or_dir.target_modules,
-                                                         getattr(config_or_dir, 'target_parameters', None))
+                                                          getattr(config_or_dir, 'target_parameters', None))
         # Limit the max peft version in pyproject.toml, in case any newer version opens some untested module grad.
         config_or_dir.bias = 'none'
         config_or_dir.init_lora_weights = False

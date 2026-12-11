@@ -130,7 +130,7 @@ class MegatronBridgeBackend:
         # TODO: MLLM
         return False
 
-    def build_model_config(self, hf_config: Any, parallel_kwargs: Dict[str, Any], strategy: Any, **kwargs) -> Any:
+    def build_model_config(self, hf_config: Any, parallel_kwargs: dict[str, Any], strategy: Any, **kwargs) -> Any:
         """HF config -> a finalized GPTModelProvider with a shim attached as ``.bridge``."""
         from megatron.bridge.models.conversion.auto_bridge import AutoBridge
 
@@ -149,7 +149,7 @@ class MegatronBridgeBackend:
                 f'requested model options {unsupported}. Use --bridge_backend mcore-bridge, remove these options, '
                 'or upgrade megatron-bridge/Megatron-LM.')
 
-        overrides: Dict[str, Any] = dict(parallel_kwargs)
+        overrides: dict[str, Any] = dict(parallel_kwargs)
         overrides['sequence_parallel'] = strategy.sequence_parallel
         overrides['variable_seq_lengths'] = strategy.variable_seq_lengths
         # attention_backend is resolved by the caller and arrives through kwargs; both backends
@@ -170,7 +170,7 @@ class MegatronBridgeBackend:
         provider.bridge = _MCoreCompatBridgeShim(bridge, hf_config)
         return provider
 
-    def create_model(self, config: Any, model_dir: str, *, load_weights: bool, move_to_gpu) -> List[Any]:
+    def create_model(self, config: Any, model_dir: str, *, load_weights: bool, move_to_gpu) -> list[Any]:
         """provide_distributed_model(wrap_with_ddp=False) -> bare models, move to GPU, then
         load HF weights; the strategy's wrap_model does the DDP wrap later."""
         import torch.distributed as dist

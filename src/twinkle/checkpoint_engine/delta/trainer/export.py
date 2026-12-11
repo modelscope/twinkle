@@ -18,7 +18,7 @@ def shard_delta_indices(
     es = local_new.element_size()
     int_dtype = _DTYPE_INT.get(es)
     if int_dtype is None:
-        raise ValueError(f"unsupported element size {es}")
+        raise ValueError(f'unsupported element size {es}')
     mask = local_new.view(int_dtype) != local_snap.view(int_dtype)
     local_idx = mask.nonzero(as_tuple=False).view(-1)
     values = local_new[local_idx]
@@ -35,7 +35,7 @@ def _hf_entry_identity(name, spec, place, lidx, lval):
     gidx = (translate_flat_indices(lidx, place) if lidx.numel() else lidx).to(torch.int32)
     counts = torch.zeros(1, dtype=torch.int64)
     counts[0] = int(gidx.numel())
-    return [(name, tuple(spec.full_shape))], str(lval.dtype).replace("torch.", ""), counts, gidx, lval
+    return [(name, tuple(spec.full_shape))], str(lval.dtype).replace('torch.', ''), counts, gidx, lval
 
 
 def hf_delta_export(gen, snaps: dict, entry_fn):
@@ -49,8 +49,7 @@ def hf_delta_export(gen, snaps: dict, entry_fn):
         local = local.detach().contiguous().view(-1)
         snap = snaps.get(name)
         assert snap is not None and snap.numel() == local.numel(), (
-            f"{name}: no seed snapshot for this shard; run the seed export first"
-        )
+            f'{name}: no seed snapshot for this shard; run the seed export first')
         if spec.place is not None:
             # explicit exporter override: the backend declared the whole triple
             # (hybrid geometries are not derivable from DTensor facts alone).
@@ -77,6 +76,6 @@ def prime_delta_snapshots(gen, snaps: dict, pin: bool) -> None:
         local = local.detach().contiguous().view(-1)
         snap = snaps.get(name)
         if snap is None or snap.numel() != local.numel():
-            snap = torch.empty_like(local, device="cpu", pin_memory=pin)
+            snap = torch.empty_like(local, device='cpu', pin_memory=pin)
             snaps[name] = snap
         snap.copy_(local, non_blocking=True)

@@ -1,15 +1,16 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 from __future__ import annotations
+
 import functools
 import hmac
 import time
 from collections.abc import AsyncIterator
+from twinkle_server.exceptions import RequestRejectedError, ResourceNotFoundError
 from typing import Any
 from uuid import uuid4
 
 from twinkle.protocol.types.lifecycle import TERMINAL_STATUSES
 from twinkle.utils.logger import get_logger
-from twinkle_server.exceptions import RequestRejectedError, ResourceNotFoundError
 from .backend.base import AtomicUpdateUnconfirmedError, StateBackend
 from .base import BaseManager
 from .models import FutureFailureRecord, FutureRecord, _now_iso
@@ -137,11 +138,15 @@ class FutureTransitions:
         if existing is None:
             return record
         _validate_submission(
-            FutureRecord.model_validate(existing), record['submission_fingerprint'], record['owner_token']
-        )
+            FutureRecord.model_validate(existing), record['submission_fingerprint'], record['owner_token'])
         if FutureTransitions.awaits_execution_claim(existing):
-            return {**existing, 'status': 'failed', 'failure': record['failure'], 'awaiting_claim': False,
-                    'execution_finished': True, 'updated_at': record['updated_at']}
+            return {
+                **existing, 'status': 'failed',
+                'failure': record['failure'],
+                'awaiting_claim': False,
+                'execution_finished': True,
+                'updated_at': record['updated_at']
+            }
         return None
 
     @staticmethod
@@ -154,12 +159,21 @@ class FutureTransitions:
         if deadline is not None and claim_time >= deadline:
             settled = FutureTransitions.finish_execution(existing, now=now) or existing
             return {
-                **settled, 'status': 'failed', 'result': None, 'updated_at': now, 'awaiting_claim': False,
+                **settled,
+                'status': 'failed',
+                'result': None,
+                'updated_at': now,
+                'awaiting_claim': False,
                 'failure': _deadline_failure().model_dump(),
             }
         return {
-            **existing, 'status': 'running', 'queue_state': 'active', 'updated_at': now,
-            'awaiting_claim': False, 'replica_id': replica_id, 'execution_claim': claim,
+            **existing,
+            'status': 'running',
+            'queue_state': 'active',
+            'updated_at': now,
+            'awaiting_claim': False,
+            'replica_id': replica_id,
+            'execution_claim': claim,
         }
 
     @staticmethod
@@ -238,8 +252,12 @@ class FutureManager(BaseManager[FutureRecord]):
     async def reject_submission(self, request_id: str, fingerprint: str, token: str | None,
                                 failure: FutureFailureRecord) -> None:
         """Publish a pre-dispatch rejection unless another attempt already owns the receipt."""
-        record = FutureRecord(status='failed', owner_token=token, submission_fingerprint=fingerprint,
-                              failure=failure, execution_finished=True)
+        record = FutureRecord(
+            status='failed',
+            owner_token=token,
+            submission_fingerprint=fingerprint,
+            failure=failure,
+            execution_finished=True)
         await self._backend.update_atomic(
             self._make_key(request_id),
             functools.partial(FutureTransitions.reject_submission, record=record.model_dump()),
@@ -316,8 +334,13 @@ class FutureManager(BaseManager[FutureRecord]):
         """Only the claimant identified by this attempt may start the engine."""
         claim = uuid4().hex
         key = self._make_key(request_id)
-        update = functools.partial(FutureTransitions.start_submission, fingerprint=fingerprint,
-                                   replica_id=replica_id, claim=claim, now=_now_iso(), claim_time=time.time())
+        update = functools.partial(
+            FutureTransitions.start_submission,
+            fingerprint=fingerprint,
+            replica_id=replica_id,
+            claim=claim,
+            now=_now_iso(),
+            claim_time=time.time())
         try:
             record = await self._backend.update_atomic(key, update)
         except AtomicUpdateUnconfirmedError:
@@ -330,8 +353,8 @@ class FutureManager(BaseManager[FutureRecord]):
         transform = functools.partial(
             FutureTransitions.fail_replica, replica_id=replica_id, failure=failure.model_dump(), now=_now_iso())
         async for request_id, record in self._iter_records():
-            if record.replica_id == replica_id and (
-                    record.status not in TERMINAL_STATUSES or record.execution_finished is False):
+            if record.replica_id == replica_id and (record.status not in TERMINAL_STATUSES
+                                                    or record.execution_finished is False):
                 await self._backend.update_atomic(self._make_key(request_id), transform)
 
     async def _iter_records(self) -> AsyncIterator[tuple[str, FutureRecord]]:

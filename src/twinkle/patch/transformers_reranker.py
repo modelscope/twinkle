@@ -46,6 +46,7 @@ class TransformersGenerativeRerankerPatch(Patch):
 
         def _reranker_head_forward(self, hidden_states: 'torch.Tensor') -> 'torch.Tensor':
             import torch.nn.functional as F
+
             # Only the two rows we need: score = logit(pos) - logit(neg), computed per token.
             weight = self.weight[[pos_id, neg_id]]
             logits = F.linear(hidden_states, weight)

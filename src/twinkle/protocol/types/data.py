@@ -23,7 +23,21 @@ _LEFT_TO_RIGHT = Field(union_mode='left_to_right')
 
 Ints1to2 = Annotated[Union[list[StrictInt], list[list[StrictInt]]], _LEFT_TO_RIGHT]
 Ints1to3 = Annotated[Union[list[StrictInt], list[list[StrictInt]], list[list[list[StrictInt]]]], _LEFT_TO_RIGHT]
-Ints3 = list[list[list[StrictInt]]]
+
+
+class RoutedExpertsPayload(DataModel):
+    """``{dtype, shape, data}`` envelope for ``[seq_len, num_layers, topk]`` routing rows;
+    ``twinkle.protocol.routed_experts`` owns the encoding."""
+    dtype: str
+    shape: list[StrictInt]
+    data: str
+
+    @model_validator(mode='after')
+    def _exactly_three_dimensions(self):
+        if len(self.shape) != 3:
+            raise ValueError(f'routed_experts must be [seq_len, num_layers, topk], got shape {self.shape}')
+        return self
+
 
 _Number = Union[StrictInt, float]
 Numbers1to2 = Annotated[Union[list[_Number], list[list[_Number]]], _LEFT_TO_RIGHT]
@@ -90,8 +104,8 @@ class WireInputFeature(_WireConversation):
     completion_mask: Ints1to2 | None = None
     # 1-D standard encoding, 2-D Qwen-VL mrope ``[3, T]``, 3-D megatron ``[3, 1, N]``.
     position_ids: Ints1to3 | None = None
-    # Exactly ``[seq_len, num_layers, topk]``.
-    routed_experts: Ints3 | None = None
+    # Exactly ``[seq_len, num_layers, topk]``, carried as a compact envelope.
+    routed_experts: RoutedExpertsPayload | None = None
     # Mirrors input_ids' dimensionality: a multi-document row (reranker training folds one encoded
     # entry per positive/negative) carries one length per document, exactly as Ints1to2 carries 2-D ids.
     length: StrictInt | list[StrictInt] | None = None

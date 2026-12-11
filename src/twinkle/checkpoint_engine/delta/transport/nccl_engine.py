@@ -3,23 +3,15 @@ from __future__ import annotations
 
 import json
 import logging
+import torch
 from collections.abc import Iterator
 
-import torch
-
+from twinkle.utils.network import find_free_port
 from ...nccl_checkpoint_engine import MasterMetadata, NCCLCheckpointEngine
 from ...zmq_auth import recv_auth_pyobj
-from twinkle.utils.network import find_free_port
 # Re-exported for callers that import the pipeline internals from this module.
-from .pipeline import (  # noqa: F401
-    DeltaSyncMixin,
-    _bucket_sliced,
-    _FlushBucket,
-    _FlushPiece,
-    _GatherQueue,
-    _prodshape,
-    _ValuesPiece,
-)
+from .pipeline import _GatherQueue  # noqa: F401
+from .pipeline import DeltaSyncMixin, _bucket_sliced, _FlushBucket, _FlushPiece, _prodshape, _ValuesPiece
 
 logger = logging.getLogger(__name__)
 
@@ -40,7 +32,7 @@ class DeltaShardedCheckpointEngine(DeltaSyncMixin, NCCLCheckpointEngine):
     hooks on NCCLCheckpointEngine's group/zmq machinery and the rollout-side ``receive_weights``.
     """
 
-    wire_format = "delta_flush"
+    wire_format = 'delta_flush'
 
     def prepare(self) -> MasterMetadata | None:
         if not self._prepared:
@@ -50,8 +42,8 @@ class DeltaShardedCheckpointEngine(DeltaSyncMixin, NCCLCheckpointEngine):
                 self._nccl_store_port = find_free_port()
             self._prepared = True
         if self.is_master:
-            return MasterMetadata(self.ip, self.listen_port, self._nccl_store_host, self._nccl_store_port,
-                                  auth_key=self.auth_key)
+            return MasterMetadata(
+                self.ip, self.listen_port, self._nccl_store_host, self._nccl_store_port, auth_key=self.auth_key)
         return None
 
     def close(self):
@@ -64,7 +56,7 @@ class DeltaShardedCheckpointEngine(DeltaSyncMixin, NCCLCheckpointEngine):
     # ---- transport hooks ----
     @property
     def _wire_device(self):
-        return "cuda"
+        return 'cuda'
 
     def _broadcast_flush(self, pos_u8, val_u8) -> None:
         seq = getattr(self, '_delta_fp_send_seq', 0)
@@ -85,7 +77,7 @@ class DeltaShardedCheckpointEngine(DeltaSyncMixin, NCCLCheckpointEngine):
         int32 position bytes, and patch values. The generator keeps at most one
         received GPU flush live at a time.
         """
-        assert self.rank > 0, "Rank 0 should not receive weights."
+        assert self.rank > 0, 'Rank 0 should not receive weights.'
         applied = 0
         fp_recv_seq = 0
         while True:
@@ -93,27 +85,27 @@ class DeltaShardedCheckpointEngine(DeltaSyncMixin, NCCLCheckpointEngine):
             # is always the manifest; its HMAC is verified before the pickle is loaded.
             self.socket.recv_string()
             meta = recv_auth_pyobj(self.socket, self.auth_key, where='delta.recv.manifest')
-            if meta.get("terminal_empty"):
+            if meta.get('terminal_empty'):
                 break
 
-            dense = meta.get("encoding") == "dense"
-            val_dtype = getattr(torch, meta["val_dtype"])
+            dense = meta.get('encoding') == 'dense'
+            val_dtype = getattr(torch, meta['val_dtype'])
             elem = torch.empty(0, dtype=val_dtype).element_size()
-            val_u8 = torch.empty(meta["val_numel"] * elem, dtype=torch.uint8, device=self._wire_device)
+            val_u8 = torch.empty(meta['val_numel'] * elem, dtype=torch.uint8, device=self._wire_device)
             if dense:
                 pos = None
                 self._broadcast(val_u8)
             else:
-                pos = torch.empty(meta["pos_numel"], dtype=torch.uint8, device=self._wire_device)
+                pos = torch.empty(meta['pos_numel'], dtype=torch.uint8, device=self._wire_device)
                 self._broadcast(pos)
                 self._broadcast(val_u8)
             val = val_u8.view(val_dtype)
-            spec_bytes = json.dumps(meta["spec"]).encode()
+            spec_bytes = json.dumps(meta['spec']).encode()
             spec_t = torch.frombuffer(bytearray(spec_bytes), dtype=torch.uint8).to(self._wire_device)
-            named = [("__delta_spec__", spec_t), ("__values__", val)]
+            named = [('__delta_spec__', spec_t), ('__values__', val)]
             if pos is not None:
-                named.insert(1, ("__positions__", pos))
-            is_last = bool(meta["is_last"])
+                named.insert(1, ('__positions__', pos))
+            is_last = bool(meta['is_last'])
             _record_delta_flush_fp('recv', fp_recv_seq, pos, val_u8, self.rank)
             fp_recv_seq += 1
             yield named, is_last
@@ -121,4 +113,4 @@ class DeltaShardedCheckpointEngine(DeltaSyncMixin, NCCLCheckpointEngine):
             del pos, val_u8, val, spec_t
             if is_last:
                 break
-        logger.info("delta recv v=%s flushes=%d (yielded to server adapter)", global_steps, applied)
+        logger.info('delta recv v=%s flushes=%d (yielded to server adapter)', global_steps, applied)

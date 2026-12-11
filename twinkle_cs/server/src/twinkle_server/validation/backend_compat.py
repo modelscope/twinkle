@@ -8,10 +8,10 @@ valid calls; the passthrough region is forwarded as given.
 from __future__ import annotations
 
 from enum import StrEnum
+from twinkle_server.exceptions import EndpointUnavailableError, RequestRejectedError
 from typing import Any, Optional
 
 from twinkle.protocol.types.base import FieldRole, fields_with_role, read_backend_only
-from twinkle_server.exceptions import EndpointUnavailableError, RequestRejectedError
 from twinkle.utils.logger import get_logger
 
 

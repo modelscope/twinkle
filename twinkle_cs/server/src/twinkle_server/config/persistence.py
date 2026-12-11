@@ -1,9 +1,9 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 from __future__ import annotations
-import os
-from typing import Literal
 
+import os
 from pydantic import BaseModel, ConfigDict
+from typing import Literal
 
 
 class PersistenceConfig(BaseModel):

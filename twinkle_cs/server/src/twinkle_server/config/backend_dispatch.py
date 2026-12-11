@@ -4,9 +4,8 @@ app modules so lazy backend imports never pull torch/vllm/megatron on CPU-only h
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Any
-
 from twinkle_server.exceptions import ConfigError
+from typing import Any
 
 
 class BackendSelector:

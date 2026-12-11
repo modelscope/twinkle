@@ -1,23 +1,24 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 from __future__ import annotations
-from collections.abc import Callable
-from functools import partial
-from typing import TYPE_CHECKING
 
+from collections.abc import Callable
 from fastapi import Depends, FastAPI, Request
+from functools import partial
 from tinker import types
+from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from .app import ModelManagement
 
-from twinkle.utils.logger import get_logger
 from twinkle_server.checkpoint import TrainingRunManager, create_checkpoint_manager
 from twinkle_server.exceptions import RequestRejectedError
 from twinkle_server.lifecycle.submit import submit_training_task
 from twinkle_server.validation import assert_sampler_weights_supported
 from twinkle_server.validation.tinker_loss import validate_tinker_loss
+
+from twinkle.utils.logger import get_logger
 from .checkpoint import (allow_checkpoint_peer_compute, resolve_checkpoint_load_path, restore_checkpoint_weights,
-                          save_checkpoint_weights)
+                         save_checkpoint_weights)
 
 logger = get_logger()
 
@@ -41,7 +42,7 @@ def _register_model_tinker_routes(app: FastAPI, self_fn: Callable[[], ModelManag
         request.state.training_id = body.model_id
         token = await self._on_request_start(request)
         training_run_manager = TrainingRunManager(token)
-        metadata = training_run_manager.get(str(body.model_id))
+        metadata = training_run_manager.get_with_permission(str(body.model_id))
         model_name = metadata.base_model if metadata else self.base_model
         lora_rank = None
         is_lora = False
@@ -285,8 +286,13 @@ def _register_model_tinker_routes(app: FastAPI, self_fn: Callable[[], ModelManag
             resolved = await resolve_checkpoint_load_path(checkpoint_manager, body.path)
             model_adapter = self.resolve_model_adapter_name(adapter_name)
             await restore_checkpoint_weights(
-                self, 'load', managed_directory=resolved.managed_directory, name=resolved.checkpoint_name,
-                output_dir=resolved.checkpoint_dir, load_optimizer=body.optimizer, adapter_name=model_adapter)
+                self,
+                'load',
+                managed_directory=resolved.managed_directory,
+                name=resolved.checkpoint_name,
+                output_dir=resolved.checkpoint_dir,
+                load_optimizer=body.optimizer,
+                adapter_name=model_adapter)
             self.get_training_state(adapter_name).grad_ready = False
             return types.LoadWeightsResponse(path=body.path, type='load_weights')
 

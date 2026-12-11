@@ -11,7 +11,7 @@ from typing import TypeVar, Union
 
 from .unsafe import trust_remote_code
 
-T = TypeVar("T")
+T = TypeVar('T')
 
 #: Resolved plugin path (or hub id) -> imported module, so loading the same plugin twice is a no-op
 #: rather than a re-import, and two different plugins never collide on a shared module name.
@@ -19,11 +19,11 @@ _LOADED_MODULES: dict[str, ModuleType] = {}
 
 #: Comma-separated ``module:attr`` worker-startup hooks, inherited by Ray workers via runtime_env
 #: and run once per worker process BEFORE any actor argument is deserialised.
-WORKER_SETUP_HOOK_ENV = "TWINKLE_WORKER_SETUP_HOOK"
+WORKER_SETUP_HOOK_ENV = 'TWINKLE_WORKER_SETUP_HOOK'
 
 #: Dotted import path, not the function itself: Ray serialises runtime_env to JSON and rejects
 #: callables.
-WORKER_SETUP_HOOK = f"{__name__}.run_worker_setup_hook"
+WORKER_SETUP_HOOK = f'{__name__}.run_worker_setup_hook'
 
 
 def run_worker_setup_hook() -> None:
@@ -33,14 +33,14 @@ def run_worker_setup_hook() -> None:
     (and their registration side effects re-run) in the worker. No-op when nothing is registered.
     """
     for target in os.environ.get(WORKER_SETUP_HOOK_ENV, '').split(','):
-        module_name, _, attr = target.strip().partition(":")
+        module_name, _, attr = target.strip().partition(':')
         if module_name:
             getattr(importlib.import_module(module_name), attr)()
 
 
 def _unique_module_name(path: Path) -> str:
     """A unique, path-derived module name so distinct plugins never collide and reloads are idempotent."""
-    return f"twinkle_plugin_{hashlib.sha1(str(path).encode()).hexdigest()[:8]}_{path.stem}"
+    return f'twinkle_plugin_{hashlib.sha1(str(path).encode()).hexdigest()[:8]}_{path.stem}'
 
 
 def _load_local(path: Path) -> ModuleType:
@@ -51,13 +51,13 @@ def _load_local(path: Path) -> ModuleType:
     """
     path = path.expanduser().resolve()
     if path.is_dir():
-        folder, target = path, path / "__init__.py"
+        folder, target = path, path / '__init__.py'
         if not target.is_file():
-            raise FileNotFoundError(f"plugin folder {folder} has no __init__.py.")
+            raise FileNotFoundError(f'plugin folder {folder} has no __init__.py.')
     elif path.is_file():
         folder, target = path.parent, path
     else:
-        raise FileNotFoundError(f"plugin path {path} is neither a file nor a folder.")
+        raise FileNotFoundError(f'plugin path {path} is neither a file nor a folder.')
 
     key = str(target)
     if key in _LOADED_MODULES:
@@ -88,13 +88,13 @@ def _load_hub(plugin_id: str, **kwargs) -> ModuleType:
     from ..hub import HubOperation
 
     if not trust_remote_code():
-        raise ValueError("Twinkle does not support plugin in safe mode.")
-    if plugin_id.startswith(("hf://", "ms://")):
+        raise ValueError('Twinkle does not support plugin in safe mode.')
+    if plugin_id.startswith(('hf://', 'ms://')):
         # Route through the one download entry so the FORBID_HF gate and per-rank download lock
         # apply to plugins exactly as to models.
         plugin_dir = HubOperation.download_model(plugin_id, **kwargs)
     else:
-        raise ValueError(f"Unknown plugin id {plugin_id}, please use hf:// or ms://")
+        raise ValueError(f'Unknown plugin id {plugin_id}, please use hf:// or ms://')
     return _load_local(Path(plugin_dir))
 
 
@@ -105,7 +105,7 @@ def load_module(source: str, **kwargs) -> ModuleType:
     first (refused in safe mode). Idempotent: each resolved path is imported once under a unique,
     path-derived name and cached in ``_LOADED_MODULES``.
     """
-    if source.startswith("hf://") or source.startswith("ms://"):
+    if source.startswith('hf://') or source.startswith('ms://'):
         return _load_hub(source, **kwargs)
     return _load_local(Path(source))
 
@@ -124,12 +124,11 @@ class Plugin:
         for _, plugin_cls in inspect.getmembers(plugin_module, inspect.isclass):
             if plugin_base in plugin_cls.__mro__[1:] and plugin_cls.__module__ == plugin_module.__name__:
                 return plugin_cls
-        raise ValueError(f"Cannot find any subclass of {plugin_base.__name__} in {plugin_id}.")
+        raise ValueError(f'Cannot find any subclass of {plugin_base.__name__} in {plugin_id}.')
 
 
-def construct_class(
-    func: str | type[T] | T, class_T: type[T], module_T: list[ModuleType] | ModuleType, **init_args
-) -> T:
+def construct_class(func: str | type[T] | T, class_T: type[T], module_T: list[ModuleType] | ModuleType,
+                    **init_args) -> T:
     """Try to load a class.
 
     Args:

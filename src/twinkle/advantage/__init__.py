@@ -1,4 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
+# Public so callers gating groups use the same reward fold and NaN-aware std as the estimator.
+from ._utils import nanstd, reduce_rewards
 from .base import Advantage, weighted_score
 from .estimate import ESTIMATORS, SCALINGS, compute_advantages
 from .gae import GAEAdvantage
@@ -11,8 +13,6 @@ from .reinforce_pp_baseline import ReinforcePPBaselineAdvantage
 from .remax import ReMaxAdvantage
 from .rloo import RLOOAdvantage
 from .teacher_signal import TeacherReweight
-# Public so callers gating groups use the same reward fold and NaN-aware std as the estimator.
-from ._utils import nanstd, reduce_rewards
 
 __all__ = [
     'Advantage',

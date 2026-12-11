@@ -28,7 +28,7 @@ _SWITCH_COST_WINDOW = 3
 _SWITCH_COST_FALLBACK_S = 10.0
 
 
-def engine_memory_fraction(rollout_config: Any) -> Optional[float]:
+def engine_memory_fraction(rollout_config: Any) -> float | None:
     """The fraction of a card the rollout engine reserves: vLLM's ``gpu_memory_utilization``, or
     SGLang's ``mem_fraction_static``; ``None`` when the config names neither."""
     if getattr(rollout_config, 'rollout_sampler', None) == 'vllm':
@@ -43,7 +43,7 @@ class RolePlacement:
     role: str
     model_parallel_width: int
     replica_count: int
-    ranks: Tuple[int, ...]
+    ranks: tuple[int, ...]
     gpus_per_worker: int
 
     def __post_init__(self) -> None:
@@ -65,10 +65,10 @@ class RLResourcePlan:
 
     trainer: RolePlacement
     sampler: RolePlacement
-    auxiliaries: Tuple[RolePlacement, ...] = ()
-    flex_ranks: Tuple[int, ...] = ()
-    max_num_seqs: Optional[int] = None
-    explanation: Tuple[str, ...] = ()
+    auxiliaries: tuple[RolePlacement, ...] = ()
+    flex_ranks: tuple[int, ...] = ()
+    max_num_seqs: int | None = None
+    explanation: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         roles = [self.trainer, self.sampler, *self.auxiliaries]
@@ -124,7 +124,7 @@ class RLResourceEstimator:
         self.utilization = utilization
 
     @classmethod
-    def from_rollout_config(cls, rollout_config: Any) -> 'RLResourceEstimator':
+    def from_rollout_config(cls, rollout_config: Any) -> RLResourceEstimator:
         """``resource_gpu_memory_gib`` (the per-card memory) + the engine's memory utilization."""
         memory = getattr(rollout_config, 'resource_gpu_memory_gib', None)
         if memory is None:
@@ -132,7 +132,7 @@ class RLResourceEstimator:
         return cls(gpu_memory_gib=memory, utilization=engine_memory_fraction(rollout_config) or 0.9)
 
     @staticmethod
-    def prompt_length_summary(lengths: Iterable[int]) -> Dict[str, int]:
+    def prompt_length_summary(lengths: Iterable[int]) -> dict[str, int]:
         """Percentile summary of the encoded prompt lengths (the KV / max-seqs sizing input)."""
         values = sorted(int(value) for value in lengths)
         if not values or values[0] < 0:
@@ -140,6 +140,7 @@ class RLResourceEstimator:
 
         def percentile(q: float) -> int:
             return values[min(len(values) - 1, math.ceil(q * len(values)) - 1)]
+
         return {
             'p50': percentile(0.50),
             'p95': percentile(0.95),
@@ -148,7 +149,7 @@ class RLResourceEstimator:
         }
 
     @staticmethod
-    def _dtype_bytes(dtype: Any, *, quantization: Optional[str] = None) -> float:
+    def _dtype_bytes(dtype: Any, *, quantization: str | None = None) -> float:
         if quantization:
             value = quantization.lower()
             if 'int4' in value or 'awq' in value or 'gptq' in value:
@@ -185,8 +186,13 @@ class RLResourceEstimator:
         mlp = 3 * hidden * intermediate * experts + 3 * hidden * intermediate * shared_experts
         return int(vocab * hidden + layers * (attention + mlp + 4 * hidden))
 
-    def model_memory(self, config: Any, *, model_parallel_width: int, quantization: Optional[str] = None,
-                     enforce_eager: bool = False, runtime_reserve_gib: float = 1.0) -> ModelMemoryEstimate:
+    def model_memory(self,
+                     config: Any,
+                     *,
+                     model_parallel_width: int,
+                     quantization: str | None = None,
+                     enforce_eager: bool = False,
+                     runtime_reserve_gib: float = 1.0) -> ModelMemoryEstimate:
         """Weights + KV-per-token + reserves of one model sharded across ``model_parallel_width``."""
         if model_parallel_width < 1:
             raise ValueError('model_parallel_width must be positive.')
@@ -214,8 +220,8 @@ class RLResourceEstimator:
             kv_bytes_per_token=kv_bytes,
             graph_reserve_bytes=graph_reserve)
 
-    def _minimum_width(self, config: Any, candidates: Sequence[int], *, quantization: Optional[str],
-                       enforce_eager: bool) -> Tuple[int, ModelMemoryEstimate]:
+    def _minimum_width(self, config: Any, candidates: Sequence[int], *, quantization: str | None,
+                       enforce_eager: bool) -> tuple[int, ModelMemoryEstimate]:
         """The narrowest candidate width whose weights + reserves fit one card's budget."""
         budget = int(self.card_bytes * self.utilization)
         for width in sorted(set(candidates)):
@@ -230,9 +236,15 @@ class RLResourceEstimator:
         raise ValueError(f'model does not fit at width={largest}; per-card memory deficit is '
                          f'{max(0, deficit) / _GIB:.2f} GiB.')
 
-    def estimate(self, *, hf_config: Any, trainer_gpus: int, auxiliary_widths: Mapping[str, int],
-                 rollout_config: Any, prompt_lengths: Sequence[int], max_completion_length: int,
-                 trainer_parallel_spec: Optional[str] = None) -> RLResourcePlan:
+    def estimate(self,
+                 *,
+                 hf_config: Any,
+                 trainer_gpus: int,
+                 auxiliary_widths: Mapping[str, int],
+                 rollout_config: Any,
+                 prompt_lengths: Sequence[int],
+                 max_completion_length: int,
+                 trainer_parallel_spec: str | None = None) -> RLResourcePlan:
         """One complete plan: trainer / sampler widths, replicas, auxiliaries, and the flex pool.
 
         ``rollout_config`` is read for the backend's knobs (quantization, eager, max_model_len,
@@ -273,13 +285,17 @@ class RLResourceEstimator:
                              f'deficit is {deficit / _GIB:.2f} GiB before optimizer and activation reserves.')
 
         backend = rollout_config.rollout_sampler
-        configured_width = (rollout_config.vllm_tensor_parallel_size * rollout_config.vllm_pipeline_parallel_size
-                            if backend == 'vllm' else rollout_config.sglang_tp_size * rollout_config.sglang_pp_size)
+        configured_width = (
+            rollout_config.vllm_tensor_parallel_size
+            * rollout_config.vllm_pipeline_parallel_size if backend == 'vllm' else rollout_config.sglang_tp_size
+            * rollout_config.sglang_pp_size)
         candidates = sorted(set(factors + [configured_width]))
-        quantization = (getattr(rollout_config, 'vllm_quantization', None) if backend == 'vllm'
-                        else getattr(rollout_config, 'sglang_quantization', None))
-        eager = (getattr(rollout_config, 'vllm_enforce_eager', False) if backend == 'vllm'
-                 else getattr(rollout_config, 'sglang_disable_cuda_graph', False))
+        quantization = (
+            getattr(rollout_config, 'vllm_quantization', None) if backend == 'vllm' else getattr(
+                rollout_config, 'sglang_quantization', None))
+        eager = (
+            getattr(rollout_config, 'vllm_enforce_eager', False) if backend == 'vllm' else getattr(
+                rollout_config, 'sglang_disable_cuda_graph', False))
         sampler_width, memory = self._minimum_width(
             hf_config, candidates, quantization=quantization, enforce_eager=eager)
         sampler_width = int(overrides.get('sampler_model_parallel_width', sampler_width))
@@ -296,8 +312,9 @@ class RLResourceEstimator:
         lengths = self.prompt_length_summary(prompt_lengths)
         total_p95 = lengths['p95'] + int(max_completion_length)
         max_context = lengths['max'] + int(max_completion_length)
-        engine_context = (getattr(rollout_config, 'vllm_max_model_len', None) if backend == 'vllm'
-                          else getattr(rollout_config, 'sglang_context_length', None))
+        engine_context = (
+            getattr(rollout_config, 'vllm_max_model_len', None) if backend == 'vllm' else getattr(
+                rollout_config, 'sglang_context_length', None))
         if engine_context is not None and max_context > engine_context:
             raise ValueError(f'dataset max total length {max_context} exceeds engine context {engine_context}.')
         budget = int(self.card_bytes * self.utilization)
@@ -334,8 +351,8 @@ class RLResourceEstimator:
             sampler_replicas += extra
             auto_filled = extra > 0
         next_rank = trainer_gpus
-        trainer = RolePlacement('trainer', trainer_width, trainer_gpus // trainer_width,
-                                tuple(range(trainer_gpus)), trainer_width)
+        trainer = RolePlacement('trainer', trainer_width, trainer_gpus // trainer_width, tuple(range(trainer_gpus)),
+                                trainer_width)
         sampler_ranks = tuple(range(next_rank, next_rank + sampler_width * sampler_replicas))
         sampler = RolePlacement('sampler', sampler_width, sampler_replicas, sampler_ranks, sampler_width)
         next_rank += len(sampler_ranks)
@@ -364,7 +381,7 @@ class RLResourceEstimator:
                 f'prompt p50/p95/p99/max={lengths["p50"]}/{lengths["p95"]}/{lengths["p99"]}/{lengths["max"]}',
                 f'sampler KV budget={kv_budget / _GIB:.2f} GiB per card',
                 *(() if not auto_filled else
-                  (f'sampler replicas auto-filled to {sampler_replicas} from resource_total_gpus={total_cap}',)),
+                  (f'sampler replicas auto-filled to {sampler_replicas} from resource_total_gpus={total_cap}', )),
             ))
 
 
@@ -388,7 +405,7 @@ def _hf_config(model_config: Any) -> Any:
     return config
 
 
-def _prompt_lengths(template: Any, prompt_rows: Sequence[Mapping[str, Any]], limit: int = 2048) -> List[int]:
+def _prompt_lengths(template: Any, prompt_rows: Sequence[Mapping[str, Any]], limit: int = 2048) -> list[int]:
     """Encoded prompt token counts, sampled down to ``limit`` rows for a large prompt set."""
     if not prompt_rows:
         raise ValueError('resource estimation requires at least one prompt row.')
@@ -407,14 +424,9 @@ def _prompt_lengths(template: Any, prompt_rows: Sequence[Mapping[str, Any]], lim
     return lengths
 
 
-def estimate_plan(*,
-                   model_config: Any,
-                   distributed_config: Any,
-                   rollout_config: Any,
-                   template: Any,
-                   prompt_rows: Sequence[Mapping[str, Any]],
-                   auxiliary_groups: Sequence[Tuple[str, int]],
-                   max_completion_length: int) -> Optional[RLResourcePlan]:
+def estimate_plan(*, model_config: Any, distributed_config: Any, rollout_config: Any, template: Any,
+                  prompt_rows: Sequence[Mapping[str, Any]], auxiliary_groups: Sequence[tuple[str, int]],
+                  max_completion_length: int) -> RLResourcePlan | None:
     """Estimate and APPLY one initial resource plan; ``None`` keeps the manual plan.
 
     ``resource_mode='manual'`` returns None before touching anything; 'estimate'/'adaptive' estimate
@@ -459,7 +471,7 @@ def apply_plan(plan: RLResourcePlan, *, distributed_config: Any, rollout_config:
         rollout_config.sglang_dp_size = sampler.replica_count
 
 
-def resource_device_groups(plan: RLResourcePlan) -> List[Tuple[str, List[int]]]:
+def resource_device_groups(plan: RLResourcePlan) -> list[tuple[str, list[int]]]:
     """The twinkle DeviceGroups a planned run initializes with (trainer, sampler, auxiliaries, flex).
 
     ``resource_flex`` only reserves the flex ranks: no actor is built on it, :class:`ClusterAdapter`
@@ -495,12 +507,12 @@ class ClusterAdapter:
                  roles: Mapping[str, Any],
                  *,
                  model: Any = None,
-                 lend_ranks: Optional[Sequence[int]] = None,
+                 lend_ranks: Sequence[int] | None = None,
                  spare_ranks: Sequence[int] = (),
-                 warmups: Optional[Mapping[str, Callable[[Any], None]]] = None,
+                 warmups: Mapping[str, Callable[[Any], None]] | None = None,
                  before_lend: Mapping[str, Callable[[], None]] | None = None,
                  after_reclaim: Mapping[str, Callable[[], None]] | None = None,
-                 widths: Optional[Mapping[str, int]] = None,
+                 widths: Mapping[str, int] | None = None,
                  window: int = 3,
                  ratio_up: float = 1.5,
                  ratio_down: float = 1.2,
@@ -543,11 +555,11 @@ class ClusterAdapter:
         self._engaged = False
         self._cooldown = 0
         #: the role holding replicas on ``lend_ranks``, until ``reclaim``
-        self._lent: Optional[str] = None
+        self._lent: str | None = None
         # Retain failed rollback state so reclaim cannot hand a merged model back to training.
         self._pending_restore: str | None = None
         #: measured seconds of each lend->reclaim cycle (grow leg + retire/reload leg), most recent last
-        self._switch_overheads: List[float] = []
+        self._switch_overheads: list[float] = []
         #: the grow leg's seconds of the cycle now running; ``reclaim`` folds it into the history
         self._lend_duration = 0.0
         self._lock = threading.Lock()
@@ -581,7 +593,7 @@ class ClusterAdapter:
             if self._engaged and self._move(hot, cold):
                 self._cooldown = self.cooldown
 
-    def lend(self, train_idle_ratio: float, waited: Optional[float] = None) -> None:
+    def lend(self, train_idle_ratio: float, waited: float | None = None) -> None:
         """Offload the trainer and grow the busiest role onto ``lend_ranks``; only while it waits.
 
         ``waited`` is the last wait's sampler-caused seconds; lending is skipped unless it
@@ -611,11 +623,10 @@ class ClusterAdapter:
                 headroom = self._lend_headroom()
                 if headroom is not None and headroom < 0:
                     self._restore_trainer()
-                    logger.warning(
-                        f'ClusterAdapter: lend to {name} skipped on ranks {lend_targets}: after the '
-                        f'trainer offload a reserve of {self.engine_memory_fraction:.0%} of the card '
-                        f'leaves {headroom:.1%} at the tightest rank; lower the engine memory '
-                        'utilization to enable lending.')
+                    logger.warning(f'ClusterAdapter: lend to {name} skipped on ranks {lend_targets}: after the '
+                                   f'trainer offload a reserve of {self.engine_memory_fraction:.0%} of the card '
+                                   f'leaves {headroom:.1%} at the tightest rank; lower the engine memory '
+                                   'utilization to enable lending.')
                     return
                 self.roles[name].add_workers(count, warmup=self.warmups.get(name), ranks=lend_targets)
             except BaseException as exc:
@@ -629,9 +640,8 @@ class ClusterAdapter:
                 except BaseException:
                     logger.warning(f'ClusterAdapter: lend cleanup remove_workers failed on {lend_targets}.')
                 self._restore_trainer()
-                logger.warning(
-                    f'ClusterAdapter: lend skipped on ranks {lend_targets}: insufficient GPU headroom '
-                    f'({exc}); lower --vllm_gpu_memory_utilization to enable lending.')
+                logger.warning(f'ClusterAdapter: lend skipped on ranks {lend_targets}: insufficient GPU headroom '
+                               f'({exc}); lower --vllm_gpu_memory_utilization to enable lending.')
                 return
             self._lend_duration = time.monotonic() - started
             self._lent = name
@@ -675,7 +685,7 @@ class ClusterAdapter:
         recent = self._switch_overheads[-_SWITCH_COST_WINDOW:]
         return sum(recent) / len(recent) if recent else _SWITCH_COST_FALLBACK_S
 
-    def _move(self, hot: str, cold: Optional[str]) -> bool:
+    def _move(self, hot: str, cold: str | None) -> bool:
         """One replica's devices to ``hot``: spare ranks first, else a replica retired from ``cold``."""
         width = self.widths[hot]
         if len(self._spare) < width and cold is not None and len(self._spare) + self.widths[cold] >= width:

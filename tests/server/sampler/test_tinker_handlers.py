@@ -80,8 +80,10 @@ async def test_tinker_asample_allows_base_model_session_without_model_path(tempe
 
     route = next(route for route in app.routes if getattr(route, 'path', None) == '/tinker/asample')
     request = Request({'type': 'http', 'headers': []})
-    response = await route.endpoint(request, body, management)
+    result = await route.endpoint(request, body, management)
 
+    assert result.output_tokens == 2
+    response = result.response
     assert isinstance(response, types.SampleResponse)
     assert response.sequences[0].tokens == [1, 2]
     assert response.sequences[0].logprobs == [-0.1, -0.2]

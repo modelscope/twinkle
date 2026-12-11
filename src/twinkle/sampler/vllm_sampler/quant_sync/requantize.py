@@ -7,11 +7,10 @@ import contextlib
 import json
 import os
 import shutil
-from typing import Any, Dict, Optional, Tuple
-
 import torch
 from safetensors import safe_open
 from safetensors.torch import save_file
+from typing import Any, Dict, Optional, Tuple
 
 from twinkle import get_logger
 
@@ -133,8 +132,8 @@ def requantize_checkpoint(ckpt_dir: str,
                     if audit and (n_fp8 + n_fp4) % 200 == 0:
                         reference = source_tensor(name)
                         same = (packed[name].view(torch.uint8) == reference.view(torch.uint8)).float().mean().item()
-                        same_scale = (packed[scale_name].view(torch.uint8) == source_scale.view(torch.uint8)).float().mean(
-                        ).item()
+                        same_scale = (packed[scale_name].view(torch.uint8) == source_scale.view(
+                            torch.uint8)).float().mean().item()
                         audited += 1
                         exact += int(same == 1.0)
                         logger.info(f'[requantize] audit {name}: weight_bytes_same={same:.4f} '
@@ -152,8 +151,17 @@ def requantize_checkpoint(ckpt_dir: str,
         os.remove(old_index)
     total = sum(t.numel() * t.element_size() for t in packed.values())
     with open(old_index, 'w') as f:
-        json.dump({'metadata': {'total_size': total}, 'weight_map': {name: 'model.safetensors'
-                                                                     for name in packed}}, f, indent=2)
+        json.dump({
+            'metadata': {
+                'total_size': total
+            },
+            'weight_map': {
+                name: 'model.safetensors'
+                for name in packed
+            }
+        },
+                  f,
+                  indent=2)
     del packed
 
     # The source config is the known-good packed config; keep only the fields training can

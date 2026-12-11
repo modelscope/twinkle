@@ -1,9 +1,9 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 from __future__ import annotations
-import uuid
-from typing import Any
 
 import httpx
+import uuid
+from typing import Any
 
 from twinkle.protocol.headers import build_request_headers
 from twinkle.protocol.types.component import DataRef

@@ -1,9 +1,9 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 from pathlib import Path
+from twinkle_server.checkpoint.scratch import pin_checkpoint_scratch
 from typing import Literal
 
 from twinkle import remote_function
-from twinkle_server.checkpoint.scratch import pin_checkpoint_scratch
 
 
 class CheckpointIOMixin:

@@ -31,10 +31,8 @@ class VisionKeepAlive:
             modules.extend(module if isinstance(module, (nn.ModuleList, nn.Sequential)) else [module])
         for module in dict.fromkeys(modules):
             self._handles.append(module.register_forward_hook(self._hook))
-        self._handles.append(forward_model.register_forward_pre_hook(
-            self._pre_hook, with_kwargs=True, prepend=True))
-        self._handles.append(forward_model.register_forward_hook(
-            self._post_hook, with_kwargs=True, always_call=True))
+        self._handles.append(forward_model.register_forward_pre_hook(self._pre_hook, with_kwargs=True, prepend=True))
+        self._handles.append(forward_model.register_forward_hook(self._post_hook, with_kwargs=True, always_call=True))
 
     def _hook(self, module, args, output):
         return _zero(output) if self.active else output

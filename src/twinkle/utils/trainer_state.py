@@ -113,7 +113,6 @@ def _split(value: Any, tensors: Dict[str, Any], path: str) -> Any:
         return value.item()
     if type(value).__module__.startswith('PIL.'):
         from io import BytesIO
-
         from PIL import Image
 
         if isinstance(value, Image.Image):
@@ -168,7 +167,6 @@ def _join(value: Any, tensors: Mapping[str, Any], path: str) -> Any:
             return base64.b64decode(value[BYTES], validate=True)
         if set(value) == {IMAGE, BYTES}:
             from io import BytesIO
-
             from PIL import Image
 
             with Image.open(BytesIO(base64.b64decode(value[BYTES], validate=True))) as image:

@@ -23,8 +23,7 @@ class QGaLoreAdamW8bit(_QGaLoreAdamW8bit):  # type: ignore[misc,valid-type]
 
     def __init__(self, *args, **kwargs):
         if _QGaLoreAdamW8bit is object:
-            raise ImportError(
-                'QGaLoreAdamW8bit (galore_quantization) requires the q_galore_torch package, please '
-                'install it by `pip install q_galore_torch`. If you hit an `absmax2` error, downgrade '
-                'bitsandbytes to 0.40.0. Alternatively drop galore_quantization to use plain GaLore.')
+            raise ImportError('QGaLoreAdamW8bit (galore_quantization) requires the q_galore_torch package, please '
+                              'install it by `pip install q_galore_torch`. If you hit an `absmax2` error, downgrade '
+                              'bitsandbytes to 0.40.0. Alternatively drop galore_quantization to use plain GaLore.')
         super().__init__(*args, **kwargs)

@@ -1,10 +1,10 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 """Gloo backend: tensors over TCP through host memory; non-CPU tensors are staged through a host copy."""
 from __future__ import annotations
-from datetime import timedelta
 
 import torch
 import torch.distributed as dist
+from datetime import timedelta
 
 from ..base import Communicator, ReduceOp, Rendezvous, Work
 

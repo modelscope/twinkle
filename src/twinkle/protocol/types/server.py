@@ -11,6 +11,8 @@ class SupportedModel(BaseModel):
     #: Non-None marks an adapter entry: requests route to ``base_model``'s sampler (the
     #: adapter path rides the sampler's ``adapters`` mapping, not the gateway).
     base_model: str | None = None
+    #: Configured training backend, if known.
+    training_backend: str | None = None
 
 
 class ClientFeatures(ResponseModel):

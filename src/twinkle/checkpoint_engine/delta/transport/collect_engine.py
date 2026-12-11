@@ -10,8 +10,8 @@ from __future__ import annotations
 import json
 import torch
 
-from .pipeline import DeltaSyncMixin
 from ...weight_keys import record_delta_flush_fingerprint
+from .pipeline import DeltaSyncMixin
 
 
 def _spec_tensor(spec: dict, device: str) -> torch.Tensor:
@@ -27,8 +27,7 @@ class DeltaCollectEngine(DeltaSyncMixin):
     as with the NCCL/HCCL wire engines.
     """
 
-    def __init__(self, bucket_size: int = 64 << 20, rollout_dtype: torch.dtype | None = None,
-                 **kwargs) -> None:
+    def __init__(self, bucket_size: int = 64 << 20, rollout_dtype: torch.dtype | None = None, **kwargs) -> None:
         # DeltaSyncMixin takes encoding/batch_gather and forwards anything else to
         # object.__init__, so accept exactly the trainer's two keys here.
         batch_gather = kwargs.pop('batch_gather', 32)
@@ -69,9 +68,13 @@ class DeltaCollectEngine(DeltaSyncMixin):
     # ---- publish overrides: collect instead of broadcasting ----
     def _publish_flush(self, flush, first: bool, is_last: bool) -> None:
         named = [
-            ('__delta_spec__', _spec_tensor(
-                {'encoding': self.encoding, 'params': [vars(p) for p in flush.params],
-                 'checksum': int(flush.checksum)}, 'cpu')),
+            ('__delta_spec__',
+             _spec_tensor(
+                 {
+                     'encoding': self.encoding,
+                     'params': [vars(p) for p in flush.params],
+                     'checksum': int(flush.checksum)
+                 }, 'cpu')),
             ('__positions__', flush.positions_cpu.to('cpu')),
             ('__values__', flush.values_gpu.to('cpu')),
         ]
@@ -86,10 +89,15 @@ class DeltaCollectEngine(DeltaSyncMixin):
 
         empty_pos = torch.empty(0, dtype=torch.uint8)
         named = [
-            ('__delta_spec__', _spec_tensor(
-                {'encoding': 'dense', 'verify': False, 'is_last': is_last,
-                 'params': [vars(p) for p in params],
-                 'checksum': int(_checksum(empty_pos, values))}, 'cpu')),
+            ('__delta_spec__',
+             _spec_tensor(
+                 {
+                     'encoding': 'dense',
+                     'verify': False,
+                     'is_last': is_last,
+                     'params': [vars(p) for p in params],
+                     'checksum': int(_checksum(empty_pos, values))
+                 }, 'cpu')),
             ('__values__', values.to('cpu')),
         ]
         record_delta_flush_fingerprint('send', self._delta_fp_send_seq, named, self.rank)

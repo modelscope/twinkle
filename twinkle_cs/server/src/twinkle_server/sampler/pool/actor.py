@@ -4,9 +4,9 @@ import asyncio
 import logging
 from contextvars import Context
 from copy import deepcopy
-
 from twinkle_server.config.application_spec import SamplerArgs
 from twinkle_server.telemetry.worker_init import ensure_telemetry_initialized, shutdown_telemetry_safely
+
 from .controller import SamplerController
 
 logger = logging.getLogger(__name__.replace('twinkle_server', 'twinkle.server', 1))
@@ -19,6 +19,7 @@ def create_controller_actor():
 
     @ray.remote(num_cpus=0.1, max_restarts=-1, max_task_retries=0)
     class SamplerControllerActor(SamplerController):
+
         def __init__(self, values, namespace, pool_id, options, budgets, base_model):
             ensure_telemetry_initialized()
             args = SamplerArgs.model_validate(values)
@@ -45,22 +46,21 @@ def create_sampler_controller(spec, namespace, budgets, env, *, base_model):
     from .controller import sampler_controller_name, sampling_pool_id
 
     options = deepcopy(spec.deployments[0]) if spec.deployments else {}
-    options.pop("name", None)
-    options.pop("autoscaling_config", None)
-    options["num_replicas"] = 1
-    actor_options = options.setdefault("ray_actor_options", {})
-    actor_options.setdefault("num_cpus", 0.1)
-    runtime_env = actor_options.setdefault("runtime_env", {})
-    runtime_env["env_vars"] = {**env, **runtime_env.get("env_vars", {}), "TWINKLE_STATE_RAY_NAMESPACE": namespace}
+    options.pop('name', None)
+    options.pop('autoscaling_config', None)
+    options['num_replicas'] = 1
+    actor_options = options.setdefault('ray_actor_options', {})
+    actor_options.setdefault('num_cpus', 0.1)
+    runtime_env = actor_options.setdefault('runtime_env', {})
+    runtime_env['env_vars'] = {**env, **runtime_env.get('env_vars', {}), 'TWINKLE_STATE_RAY_NAMESPACE': namespace}
     pool_id = sampling_pool_id(spec.route_prefix)
     name = sampler_controller_name(namespace, pool_id)
     # Detached so the controller outlives a --detach driver job: a named non-detached
     # actor dies with its owner, and get_actor handles cannot keep it alive.
     controller = (
-        create_controller_actor()
-        .options(name=name, namespace=namespace, lifetime="detached", runtime_env=runtime_env)
-        .remote(spec.args.model_dump(), namespace, pool_id, options, budgets, base_model)
-    )
+        create_controller_actor().options(name=name, namespace=namespace, lifetime='detached',
+                                          runtime_env=runtime_env).remote(spec.args.model_dump(), namespace, pool_id,
+                                                                          options, budgets, base_model))
     return controller, options, pool_id
 
 
@@ -86,8 +86,8 @@ def stop_sampler_controller(namespace, route_prefix, *, timeout_s=60):
         pass  # already dead; the kill below is then just name bookkeeping
     except ray.exceptions.GetTimeoutError:
         # Keep the owner alive: a timeout does not prove its devices or deployments were released.
-        logger.warning('Sampler controller %r shutdown timed out after %ss; its owner is retained for retry.',
-                       name, timeout_s)
+        logger.warning('Sampler controller %r shutdown timed out after %ss; its owner is retained for retry.', name,
+                       timeout_s)
         raise
     ray.kill(controller, no_restart=True)
     return True

@@ -191,7 +191,8 @@ def main():
         if optim_step >= MAX_STEPS:
             break
 
-        # Teacher vLLM computes top-k prompt logprobs on the reference sequences
+        # Teacher vLLM computes top-k prompt logprobs on the reference sequences.
+        # Prompt logprobs are fetched at T=1; GKDLoss applies GKD_TEMPERATURE to both distributions.
         # max_tokens=0: don't generate new content, just compute logprobs on input
         teacher_response = teacher_sampler.sample(
             batch,

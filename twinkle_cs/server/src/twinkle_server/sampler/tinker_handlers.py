@@ -10,13 +10,15 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from .app import SamplerManagement
 
-from twinkle.data_format import SamplingParams
-from twinkle.protocol.headers import H_SAMPLE_IDEMPOTENCY_KEY
 from twinkle_server.checkpoint import create_checkpoint_manager
 from twinkle_server.exceptions import RequestRejectedError
 from twinkle_server.lifecycle.sampling_target import resolve_tinker_sampling_target
 from twinkle_server.sampler.submission import existing_sample, sample_submission
 from twinkle_server.sampler.weights import sample_with_checkpoint
+from twinkle_server.task_queue.types import SamplingTaskResult
+
+from twinkle.data_format import SamplingParams
+from twinkle.protocol.headers import H_SAMPLE_IDEMPOTENCY_KEY
 from .runtime import request_execution_scope, validate_prompt_lengths
 
 
@@ -66,7 +68,7 @@ def _register_tinker_sampler_routes(app: FastAPI, self_fn: Callable[[], SamplerM
             return {'request_id': submission.request_id, 'model_id': None}
 
         prompt_tokens = body.prompt.to_ints()
-        validate_prompt_lengths(self, (len(prompt_tokens),))
+        validate_prompt_lengths(self, (len(prompt_tokens), ))
         training_id = None
         if model_path:
             checkpoint_manager = create_checkpoint_manager(token)
@@ -79,8 +81,7 @@ def _register_tinker_sampler_routes(app: FastAPI, self_fn: Callable[[], SamplerM
             sampling_params = None
             if body.sampling_params:
                 sampling_params = SamplingParams(
-                    max_tokens=body.sampling_params.max_tokens
-                    if body.sampling_params.max_tokens is not None else 256,
+                    max_tokens=body.sampling_params.max_tokens if body.sampling_params.max_tokens is not None else 256,
                     temperature=body.sampling_params.temperature
                     if body.sampling_params.temperature is not None else 1.0,
                     top_p=body.sampling_params.top_p,
@@ -124,11 +125,12 @@ def _register_tinker_sampler_routes(app: FastAPI, self_fn: Callable[[], SamplerM
                             tokens=list(seq.tokens),
                             logprobs=logprobs,
                         ))
-            return _sample_response(
+            response = _sample_response(
                 sequences=tinker_sequences,
                 prompt_logprobs=responses[0].prompt_logprobs,
                 topk_prompt_logprobs=responses[0].topk_prompt_logprobs,
             )
+            return SamplingTaskResult.from_samples(response, responses)
 
         # Not the serial compute queue: vLLM batches concurrent requests itself.
         return await self.schedule_concurrent_task(

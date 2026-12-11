@@ -26,9 +26,9 @@ import twinkle.module.optimizer
 import twinkle.module.scheduler
 from twinkle import DeviceMesh, Platform, remote_class, remote_function
 from twinkle.checkpoint_engine import CheckpointEngine
-from twinkle.checkpoint_engine.mixin import CheckpointEngineMixin
 from twinkle.checkpoint_engine.delta.trainer.backends import FSDP2DeltaBackend
 from twinkle.checkpoint_engine.delta.trainer.mixin import DeltaTrainerMixin
+from twinkle.checkpoint_engine.mixin import CheckpointEngineMixin
 from twinkle.checkpoint_engine.weight_keys import (add_base_layer_suffix, is_lora_key, normalize_param_name,
                                                    print_weight_example)
 from twinkle.data_format import InputFeature, ModelOutput, SampleResponse, SamplingParams, Trajectory
@@ -37,16 +37,11 @@ from twinkle.loss import CrossEntropyLoss, Loss
 from twinkle.metric import Accuracy, LossMetric, Metric, TrainMetric
 from twinkle.model.base import (ModelLoaderProtocol, TrainableModel, rotate_checkpoints, stage_checkpoint_args,
                                 write_task_head_checkpoint)
-from twinkle.model.state_dict_utils import (convert_checkpoint_keys_to_runtime, is_trainable_tokens_key,
-                                            normalize_adapter_keys)
-from twinkle.model.micro_batch import (
-    MicroBatchConfig,
-    agree_micro_batch_count,
-    merge_micro_batch_outputs,
-    plan_micro_batches,
-    select_batch,
-)
+from twinkle.model.micro_batch import (MicroBatchConfig, agree_micro_batch_count, merge_micro_batch_outputs,
+                                       plan_micro_batches, select_batch)
 from twinkle.model.optimizer_group import BaseOptimizerGroup, TrainStatus
+from twinkle.model.state_dict_utils import (convert_checkpoint_keys_to_runtime, is_trainable_tokens_key,
+                                            normalize_adapter_keys, verify_saved_checkpoint_keys)
 from twinkle.model.tasks import HEAD_MODULE_NAMES, get_task_spec_obj
 from twinkle.model.transformers.moe import apply_expert_parallel
 from twinkle.model.transformers.strategy import AccelerateStrategy, DeepSpeedStrategy, NativeFSDPStrategy
@@ -100,13 +95,14 @@ def _tied_duplicate_names(config, model) -> set:
 
 
 def _no_sync_context(model, should_sync):
-    partition_gradients = getattr(model, "zero_optimization_partition_gradients", None)
+    partition_gradients = getattr(model, 'zero_optimization_partition_gradients', None)
     if callable(partition_gradients) and partition_gradients():
         return contextlib.nullcontext()  # ZeRO-2/3 does not support no_sync.
     if not should_sync:
-        if hasattr(model, "no_sync"):
+        if hasattr(model, 'no_sync'):
             return model.no_sync()
         from torch.distributed.fsdp import FSDPModule
+
         # The top-level object may wrap the FSDP-managed module; descend to the outermost FSDPModule
         # (modules() yields parents first, so the first hit is the root the setter accepts).
         fsdp_root = None
@@ -130,7 +126,7 @@ def _fsdp2_no_sync_context(model):
             groups = getattr(state, '_fsdp_param_groups', None)
             if groups is None:
                 group = state._fsdp_param_group
-                groups = (group,) if group is not None else ()
+                groups = (group, ) if group is not None else ()
             for group in groups:
                 previous.append((group, group.reduce_grads, group.all_reduce_grads))
     try:
@@ -336,8 +332,7 @@ def _read_hf_state_dict(checkpoint_dir: str) -> Dict[str, torch.Tensor]:
 
 
 @remote_class()
-class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, DeltaTrainerMixin,
-                       FSDP2DeltaBackend):
+class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, DeltaTrainerMixin, FSDP2DeltaBackend):
     """The transformers model wrapper.
 
     Args:
@@ -428,10 +423,12 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             self.hf_config = model_loader.process_config(model_loader.build_config(model_id))
         else:
             from transformers import AutoConfig
+
             # Fallback path (no ModelLoader): this config load may execute the checkpoint's own
             # Python. State it loudly -- the same advisory class as a hardcoded trust_remote_code.
-            logger.warning_once('loading %s with trust_remote_code=True: the checkpoint\'s own Python code '
-                                'will execute inside this process. Only use checkpoints you trust.', model_id)
+            logger.warning_once(
+                'loading %s with trust_remote_code=True: the checkpoint\'s own Python code '
+                'will execute inside this process. Only use checkpoints you trust.', model_id)
             self.hf_config = AutoConfig.from_pretrained(model_id, trust_remote_code=True)
         if model_loader is None or model_id is None:
             if model_cls is None and getattr(self.hf_config, 'architectures', None):
@@ -465,9 +462,8 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         # from_pretrained/from_config may deepcopy the config before applying runtime overrides;
         # keep Twinkle's config reference aligned with the config the model actually uses.
         self.hf_config = self.model.config
-        logger.info_once(
-            f'[TransformersModel] attn_implementation: requested={kwargs.get("attn_implementation")!r}, '
-            f'resolved={getattr(self.model.config, "_attn_implementation", None)!r}')
+        logger.info_once(f'[TransformersModel] attn_implementation: requested={kwargs.get("attn_implementation")!r}, '
+                         f'resolved={getattr(self.model.config, "_attn_implementation", None)!r}')
         # Gated worker-side so the flag is honored under Ray too, where a driver-side post-construction
         # reach into ``model.model`` only touches the proxy stub and silently no-ops.
         if gradient_checkpointing:
@@ -561,8 +557,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         disabled = {op for op, enabled in liger_kernel_config.items() if not enabled}
         return {
             target: choice
-            for target, choice in DEFAULT_KERNEL_CONFIG.items()
-            if getattr(choice, 'op', None) not in disabled
+            for target, choice in DEFAULT_KERNEL_CONFIG.items() if getattr(choice, 'op', None) not in disabled
         }
 
     def _apply_new_special_tokens(self, new_special_tokens: List[str]) -> None:
@@ -633,17 +628,24 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                 nn.init.zeros_(param)
 
         initializers = {
-            'zero': nn.init.zeros_,
-            'uniform': lambda param: nn.init.uniform_(param, -0.1, 0.1),
-            'normal': lambda param: nn.init.normal_(param, 0.0, 0.01),
-            'xavier_uniform': lambda param: high_dim(param, nn.init.xavier_uniform_),
-            'xavier_normal': lambda param: high_dim(param, nn.init.xavier_normal_),
-            'kaiming_uniform': lambda param: high_dim(
-                param, lambda value: nn.init.kaiming_uniform_(value, mode='fan_out', nonlinearity='leaky_relu',
-                                                              a=0.1)),
-            'kaiming_normal': lambda param: high_dim(
-                param, lambda value: nn.init.kaiming_normal_(value, mode='fan_in', nonlinearity='relu')),
-            'orthogonal': lambda param: high_dim(param, nn.init.orthogonal_),
+            'zero':
+            nn.init.zeros_,
+            'uniform':
+            lambda param: nn.init.uniform_(param, -0.1, 0.1),
+            'normal':
+            lambda param: nn.init.normal_(param, 0.0, 0.01),
+            'xavier_uniform':
+            lambda param: high_dim(param, nn.init.xavier_uniform_),
+            'xavier_normal':
+            lambda param: high_dim(param, nn.init.xavier_normal_),
+            'kaiming_uniform':
+            lambda param: high_dim(
+                param, lambda value: nn.init.kaiming_uniform_(value, mode='fan_out', nonlinearity='leaky_relu', a=0.1)),
+            'kaiming_normal':
+            lambda param: high_dim(param, lambda value: nn.init.kaiming_normal_(
+                value, mode='fan_in', nonlinearity='relu')),
+            'orthogonal':
+            lambda param: high_dim(param, nn.init.orthogonal_),
         }
         if init_strategy not in initializers:
             raise ValueError(f'Unknown init_strategy={init_strategy!r}; expected one of {sorted(initializers)}.')
@@ -672,9 +674,8 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             if model_loader is not None:
                 build_from_config = getattr(model_loader, 'build_model_from_config', None)
                 if not callable(build_from_config):
-                    raise ValueError(
-                        f'{type(model_loader).__name__} must implement build_model_from_config() '
-                        'to use memory_efficient_init with native FSDP.')
+                    raise ValueError(f'{type(model_loader).__name__} must implement build_model_from_config() '
+                                     'to use memory_efficient_init with native FSDP.')
                 model = build_from_config(self.hf_config, processor=processor, **config_kwargs)
             elif hasattr(model_cls, 'from_config'):
                 model = model_cls.from_config(self.hf_config, **config_kwargs)
@@ -850,12 +851,14 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         if spec is not None and len(optimizer.param_groups) != len(scheduler.base_lrs):
             scheduler_cls, spec_kwargs = spec
             rebuilt = construct_class(
-                scheduler_cls, LRScheduler, [torch.optim.lr_scheduler, twinkle.module.scheduler],
-                optimizer=optimizer, **spec_kwargs)
+                scheduler_cls,
+                LRScheduler, [torch.optim.lr_scheduler, twinkle.module.scheduler],
+                optimizer=optimizer,
+                **spec_kwargs)
             optimizer_group.lr_scheduler = rebuilt
-            logger.info('rebuilt the lr scheduler on the wrapped optimizer: %s param group(s) survived '
-                        'the wrap (the scheduler was built on %s).', len(optimizer.param_groups),
-                        len(scheduler.base_lrs))
+            logger.info(
+                'rebuilt the lr scheduler on the wrapped optimizer: %s param group(s) survived '
+                'the wrap (the scheduler was built on %s).', len(optimizer.param_groups), len(scheduler.base_lrs))
             return
         scheduler.optimizer = optimizer
         # A group lacking ``initial_lr`` must NOT fall back to its CURRENT lr (on resume that is the
@@ -928,8 +931,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         RouterReplay.apply_router_replay_patch(model)
         self._router_replay_applied = True
 
-    def _router_replay(self, action, *, routed_experts=None, batch_size=1, manual_cleanup=False,
-                       replay_mask=None):
+    def _router_replay(self, action, *, routed_experts=None, batch_size=1, manual_cleanup=False, replay_mask=None):
         """Set up routing replay before a model forward; returns the per-call :class:`RouterReplay`.
 
         A disabled/absent action yields the null object (all methods no-op); call ``finish()``
@@ -981,8 +983,17 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         if completion_mask is not None:
             inputs['completion_mask'] = completion_mask
 
-    def _postprocess_forward_outputs(self, outputs, *, labels, task, temperature, sampling_masks, return_logits,
-                                     loss_instance, replay=None, output_fields=frozenset()):
+    def _postprocess_forward_outputs(self,
+                                     outputs,
+                                     *,
+                                     labels,
+                                     task,
+                                     temperature,
+                                     sampling_masks,
+                                     return_logits,
+                                     loss_instance,
+                                     replay=None,
+                                     output_fields=frozenset()):
         """Shared forward/forward_only tail: derive logps/entropy/values, then reclaim logits memory.
 
         ``replay`` is the ``(loss_mask, masked_labels, metadata)`` tuple from ``_prepare_sampling_replay``
@@ -1038,9 +1049,21 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             outputs['logits'] = None
         return outputs
 
-    def _finalize_forward_outputs(self, inputs, outputs, *, processor, task, optimizer_config, is_training,
-                                  forward_kwargs, loss_instance, return_logits, recorded_routing,
-                                  output_frame='sequence', output_fields=None, response_rows=None):
+    def _finalize_forward_outputs(self,
+                                  inputs,
+                                  outputs,
+                                  *,
+                                  processor,
+                                  task,
+                                  optimizer_config,
+                                  is_training,
+                                  forward_kwargs,
+                                  loss_instance,
+                                  return_logits,
+                                  recorded_routing,
+                                  output_frame='sequence',
+                                  output_fields=None,
+                                  response_rows=None):
         """Shared forward/forward_only tail: SP postprocess, unpack, status recording, and the return copy.
 
         ``output_frame='response'`` projects THE RETURN COPY ONLY onto per-sample response rows
@@ -1048,7 +1071,9 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         untouched full-length tensors recorded in ``status.outputs``.
         """
         inputs, outputs = processor.postprocess_outputs(
-            inputs, outputs, task=task,
+            inputs,
+            outputs,
+            task=task,
             gather_fn=self.sp_strategy.gather_loss_tensors if self.sp_strategy is not None else None,
             reduce_fn=self.sp_strategy.all_reduce if self.sp_strategy is not None else None)
         status = optimizer_config.train_status if is_training else optimizer_config.eval_status
@@ -1075,9 +1100,9 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                 rows=response_rows,
                 tokenizer=optimizer_config.template)
         if output_fields:
-            for field in output_fields:
-                if return_outputs.get(field) is None:
-                    raise ValueError(f'output_fields requested {field!r} but this forward produced none')
+            for name in output_fields:
+                if return_outputs.get(name) is None:
+                    raise ValueError(f'output_fields requested {name!r} but this forward produced none')
         return return_outputs
 
     def _strip_encoder_position_ids(self, model, inputs):
@@ -1111,20 +1136,20 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
 
         No ``bool(tensor)`` before the shape checks: that is a device sync on every micro-batch.
         """
-        pos = inputs.get("position_ids")
+        pos = inputs.get('position_ids')
         if not torch.is_tensor(pos):
             return inputs
-        if any(k in inputs for k in ("cu_seq_lens_q", "cu_seqlens_q", "packed_seq_params")):
+        if any(k in inputs for k in ('cu_seq_lens_q', 'cu_seqlens_q', 'packed_seq_params')):
             return inputs
         ref = pos[0] if pos.dim() == 3 else pos
         if ref.dim() == 2 and ref.shape[0] > 1:
             # One sequence per row: packed / padding-free batches arrive as a single concatenated
             # row, so a multi-row batch is never packed. Clamp without reading the data.
-            return {**inputs, "position_ids": pos.clamp_min(0)}
+            return {**inputs, 'position_ids': pos.clamp_min(0)}
         # A single row may be packed: only here is the data-dependent guard worth a sync.
         if not bool((pos < 0).any()) or bool((ref == 0).sum(dim=-1).max() > 1):
             return inputs
-        return {**inputs, "position_ids": pos.clamp_min(0)}
+        return {**inputs, 'position_ids': pos.clamp_min(0)}
 
     def _compute_precision_autocast(self):
         """Run a full-parameter fp32 actor's forward in the mixed-precision compute dtype.
@@ -1145,8 +1170,10 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             return contextlib.nullcontext()
         if not getattr(self, '_precision_autocast_logged', False):
             self._precision_autocast_logged = True
-            logger.info('compute_precision_autocast: full-param fp32 storage -> %s compute (strategy=%s, mixed_precision=%s)',
-                        amp_dtype, type(self.strategy).__name__, self.mixed_precision)
+            logger.info(
+                'compute_precision_autocast: full-param fp32 storage -> %s compute (strategy=%s, mixed_precision=%s)',
+                amp_dtype,
+                type(self.strategy).__name__, self.mixed_precision)
         return torch.autocast(device_type=param.device.type, dtype=amp_dtype)
 
     def _forward_with_task_readout(self, unwrapped_model, task, inputs, adapter_name=None):
@@ -1176,9 +1203,8 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         head = spec_obj.head_for(unwrapped_model, adapter_name)
         meta = inputs.pop('decision_meta', None)
         if meta is None and task == 'decision':
-            raise ValueError(
-                f'task {task!r} requires decision_meta in the batch (staged by its template _encode / '
-                'collate); got none.')
+            raise ValueError(f'task {task!r} requires decision_meta in the batch (staged by its template _encode / '
+                             'collate); got none.')
         inputs['return_dict'] = True
         if not head.encoder_backbone:
             inputs['output_hidden_states'] = True
@@ -1285,8 +1311,11 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             inputs['input_ids'].shape[0] if 'input_ids' in inputs else 1)
         from .moe.router_replay import RouterReplay
         rr = self._router_replay(
-            RouterReplay.resolve_router_replay_mode(router_replay_mode), routed_experts=routed_experts,
-            batch_size=batch_size, manual_cleanup=router_replay_manual_cleanup, replay_mask=replay_mask)
+            RouterReplay.resolve_router_replay_mode(router_replay_mode),
+            routed_experts=routed_experts,
+            batch_size=batch_size,
+            manual_cleanup=router_replay_manual_cleanup,
+            replay_mask=replay_mask)
 
         # Per-forward task patches probe attributes DDP-wrapped models do not forward -- resolve on
         # the unwrapped module; hooks registered there still fire through the wrapper's forward.
@@ -1327,7 +1356,9 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             task=task,
             optimizer_config=optimizer_config,
             is_training=True,
-            forward_kwargs={**kwargs, '_metric_loss_key': loss_key},
+            forward_kwargs={
+                **kwargs, '_metric_loss_key': loss_key
+            },
             loss_instance=loss_instance,
             return_logits=return_logits,
             recorded_routing=recorded_routing,
@@ -1424,9 +1455,10 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         for indices in plan:
             # Control scalars/tuples never slice with the samples; a field tuple whose length
             # happens to equal the batch size would otherwise be cut by select_batch.
-            micro_kwargs = {key: (value if key in ('output_frame', 'output_fields')
-                                  else select_batch(value, indices, len(inputs)))
-                            for key, value in kwargs.items()}
+            micro_kwargs = {
+                key: (value if key in ('output_frame', 'output_fields') else select_batch(value, indices, len(inputs)))
+                for key, value in kwargs.items()
+            }
             outputs = self._forward_only_single(
                 inputs=[inputs[index] for index in indices],
                 optimizer_config=optimizer_config,
@@ -1508,8 +1540,10 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             from .moe.router_replay import RouterReplay
             rr = self._router_replay(
                 RouterReplay.resolve_router_replay_mode(router_replay_mode, allow_record=True),
-                routed_experts=routed_experts, batch_size=batch_size,
-                manual_cleanup=router_replay_manual_cleanup, replay_mask=replay_mask)
+                routed_experts=routed_experts,
+                batch_size=batch_size,
+                manual_cleanup=router_replay_manual_cleanup,
+                replay_mask=replay_mask)
 
             lora_ctx = (
                 unwrapped_model.disable_adapter()
@@ -1549,7 +1583,9 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                 task=task,
                 optimizer_config=optimizer_config,
                 is_training=False,
-                forward_kwargs={**kwargs, '_metric_loss_key': loss_key},
+                forward_kwargs={
+                    **kwargs, '_metric_loss_key': loss_key
+                },
                 loss_instance=loss_instance,
                 return_logits=return_logits,
                 recorded_routing=recorded_routing,
@@ -1645,8 +1681,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         generation_target = self.model if hasattr(self.model, 'generate') else unwrapped_model
         engine = TransformersEngine(self.tokenizer_id, model=generation_target, tokenizer=template.tokenizer)
 
-        encoded, failures = generation.encode_all(
-            template, inputs_list, logprobs_only=logprobs_only, strict=strict)
+        encoded, failures = generation.encode_all(template, inputs_list, logprobs_only=logprobs_only, strict=strict)
         results: List[Optional[SampleResponse]] = [None] * len(inputs_list)
         for index, response in failures.items():
             results[index] = response
@@ -1665,8 +1700,9 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                 extra_model_inputs=extra or None,
             )
 
-        lora_ctx = (unwrapped_model.disable_adapter()
-                    if use_base_model and isinstance(unwrapped_model, PeftModel) else contextlib.nullcontext())
+        lora_ctx = (
+            unwrapped_model.disable_adapter()
+            if use_base_model and isinstance(unwrapped_model, PeftModel) else contextlib.nullcontext())
         with lora_ctx, self._generate_precision_context(generation_target):
             for chunk in generation.chunks(pending, _GENERATION_MAX_BATCH_SIZE):
                 for index, response in zip(
@@ -1674,9 +1710,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                     results[index] = response
 
         generation.attach_features(template, results, encoded, logprobs_only=logprobs_only)
-        return [
-            r if r is not None else generation.error_response(encoded.get(i, {})) for i, r in enumerate(results)
-        ]
+        return [r if r is not None else generation.error_response(encoded.get(i, {})) for i, r in enumerate(results)]
 
     @contextlib.contextmanager
     def _generate_precision_context(self, model):
@@ -1763,10 +1797,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         return status.loss_value.item()
 
     @remote_function()
-    def backward(self,
-                 increment_step: bool = True,
-                 sync_gradients: Optional[bool] = None,
-                 **kwargs):
+    def backward(self, increment_step: bool = True, sync_gradients: Optional[bool] = None, **kwargs):
         """Backward propagation with explicit step and synchronization controls."""
         adapter_name = kwargs.pop('adapter_name', self._get_default_group())
         optimizer_config = self.optimizer_group[adapter_name]
@@ -1781,12 +1812,13 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
 
         if increment_step:
             optimizer_config.cur_step += 1
-        should_sync = (optimizer_config.do_grad_sync(kwargs.get('gradient_accumulation_steps'))
-                       if sync_gradients is None else bool(sync_gradients))
+        should_sync = (
+            optimizer_config.do_grad_sync(kwargs.get('gradient_accumulation_steps'))
+            if sync_gradients is None else bool(sync_gradients))
         # An engine-owning strategy manages gradient synchronization itself; entering no_sync beside
         # it trips DeepSpeed's reentry assertion at ZeRO-1 (gradients not partitioned there).
-        no_sync_ctx = (contextlib.nullcontext() if self.strategy.owns_update_step() else
-                       _no_sync_context(self.model, should_sync))
+        no_sync_ctx = (
+            contextlib.nullcontext() if self.strategy.owns_update_step() else _no_sync_context(self.model, should_sync))
 
         router_replay_mode = kwargs.pop('router_replay_mode', None)
         rr = None
@@ -1821,7 +1853,9 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         return agree_micro_batch_count(
             lambda min_micro_batches: plan_micro_batches(
                 inputs, config, padding_free=processor.padding_free, min_micro_batches=min_micro_batches),
-            config=config, dp_group=dp_group, input_count=len(inputs))
+            config=config,
+            dp_group=dp_group,
+            input_count=len(inputs))
 
     def _global_loss_normalizer(self, inputs, loss_instance, optimizer_config):
         local_normalizer = loss_instance.batch_normalizer(inputs)
@@ -1851,8 +1885,9 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         **kwargs,
     ):
         # DDP must see no_sync during the forward as well as the backward.
-        no_sync = (contextlib.nullcontext() if self.strategy.owns_update_step() else
-                   _no_sync_context(getattr(self, "model", None), sync_gradients is not False))
+        no_sync = (
+            contextlib.nullcontext() if self.strategy.owns_update_step() else _no_sync_context(
+                getattr(self, 'model', None), sync_gradients is not False))
         with no_sync:
             outputs = self.forward(
                 inputs=inputs,
@@ -2094,8 +2129,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         # A loop-owning strategy has no engine counter, so it is told the step being digested;
         # _probe_step_no counts probes written, one behind the step in flight at these sites.
         probe_step = self.__dict__.get('_probe_step_no', 0) + 1
-        master_pre = self.strategy.engine_master_digest(self.model, stepped=True,
-                                                        step=probe_step) if probe else None
+        master_pre = self.strategy.engine_master_digest(self.model, stepped=True, step=probe_step) if probe else None
         self.clip_grad_norm(max_grad_norm, norm_type, **kwargs)
         grad = self._digest_parameters('grad') if probe else None
         # Capture the lr this update consumes before lr_step advances the schedule, so the metric
@@ -2138,7 +2172,8 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             bits = bits_fingerprint(tensor.detach().flatten())
             flat = tensor.detach().double().flatten()
             out[name] = {
-                'agg': [float(flat.sum()), float(flat.abs().max()), float(flat.norm())],
+                'agg': [float(flat.sum()), float(flat.abs().max()),
+                        float(flat.norm())],
                 # agg can show a difference but never agreement (cancelling/low-magnitude elements);
                 # bits covers every element, so agreement over it establishes identity.
                 'bits': bits,
@@ -2203,17 +2238,22 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         elif engine_step:
             optim_moment_post = {}
         else:
-            optim_moment_post = self.strategy.engine_optim_moment_digest(
-                self.model, optimizer, step=step_no)
+            optim_moment_post = self.strategy.engine_optim_moment_digest(self.model, optimizer, step=step_no)
         inner_opt = self._innermost_optimizer(optimizer)
         record = {
-            'rank': rank,
-            'step_no': step_no,
+            'rank':
+            rank,
+            'step_no':
+            step_no,
             # The storage dtype locates a precision loss: bf16 params mean a narrowing copy at save;
             # fp32 params holding bf16-representable values mean the cast happened inside the load.
-            'param_dtypes': sorted({str(t.dtype) for t in self.model.parameters()}),
-            'param_lane': self.strategy.param_lane_status(),
-            'optimizer_step': optimizer_step,
+            'param_dtypes':
+            sorted({str(t.dtype)
+                    for t in self.model.parameters()}),
+            'param_lane':
+            self.strategy.param_lane_status(),
+            'optimizer_step':
+            optimizer_step,
             'lrs': [float(g.get('lr', 0.0)) for g in optimizer.param_groups],
             'weight_decays': [float(g.get('weight_decay', 0.0)) for g in optimizer.param_groups],
             'group_sizes': [len(g['params']) for g in optimizer.param_groups],
@@ -2239,33 +2279,46 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             } for group in getattr(inner_opt, 'param_groups', []) or []],
             'inner_opt_ids': [getattr(inner_opt, 'opt_id', None)],
             'inner_fp32_states': [getattr(inner_opt, 'fp32_optimizer_states', None)],
-            'inner_optimizer': type(optimizer).__name__,
-            'engine_counters': self.strategy.engine_counters(self.model),
+            'inner_optimizer':
+            type(optimizer).__name__,
+            'engine_counters':
+            self.strategy.engine_counters(self.model),
             # The console rounds grad_norm to four decimals; where the engine owns the update,
             # param.grad is consumed, so the engine's full-precision norm is the only readable form.
-            'engine_grad_norm': (self.strategy.engine_grad_norm(self.model)
-                                 if self.strategy.owns_update_step() else None),
-            'pre': pre,
-            'grad': grad,
-            'post': post,
+            'engine_grad_norm':
+            (self.strategy.engine_grad_norm(self.model) if self.strategy.owns_update_step() else None),
+            'pre':
+            pre,
+            'grad':
+            grad,
+            'post':
+            post,
             # An engine-owning strategy brackets engine.step itself; the pair computed here runs
             # after that step, so on such a tier it reads as an unchanged master over a moved step.
-            'master_pre': engine_step.get('master_pre', master_pre or {}),
-            'master_post': engine_step.get('master_post', master_post),
-            'grad_partition_pre': engine_step.get('grad_partition_pre', {}),
+            'master_pre':
+            engine_step.get('master_pre', master_pre or {}),
+            'master_post':
+            engine_step.get('master_post', master_post),
+            'grad_partition_pre':
+            engine_step.get('grad_partition_pre', {}),
             # The Adam moments the update is about to consume, read before it overwrites them in
             # place; they separate "restore lost them" from "the update is not reproducible".
-            'optim_moment_pre': engine_step.get('optim_moment_pre', {}),
+            'optim_moment_pre':
+            engine_step.get('optim_moment_pre', {}),
             # Loop-owned update: moments already overwritten, so this read is post-update and named
             # so -- post(N) is pre(N+1), tiling the same sequence.
-            'optim_moment_post': optim_moment_post,
+            'optim_moment_post':
+            optim_moment_post,
             # ZeRO-2 hands the CPU optimizer this step's reduced gradient inside step: the pre-step
             # partition read is the PREVIOUS gradient; the post-step read is the one consumed.
-            'grad_partition_post': engine_step.get('grad_partition_post', {}),
-            'grad_partition_layout': engine_step.get('layout', {}),
+            'grad_partition_post':
+            engine_step.get('grad_partition_post', {}),
+            'grad_partition_layout':
+            engine_step.get('layout', {}),
             # The engine's own clip inputs per unscale_and_clip_grads call (fp64, not the bf16
             # print aggregate): the last unmeasured input to the update on the engine-owned path.
-            'clip_coefficients': engine_step.get('clip_coefficients', []),
+            'clip_coefficients':
+            engine_step.get('clip_coefficients', []),
         }
         with open(f'{prefix}.rank{rank}.jsonl', 'a') as handle:
             handle.write(json.dumps(record) + '\n')
@@ -2493,8 +2546,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             lm_head = self.model_arch.get('lm_head')
             if lm_head and lm_head not in muon_config.exclude_keys:
                 muon_config.exclude_keys = list(muon_config.exclude_keys) + [lm_head]
-            params = create_muon_param_groups(
-                params, muon_config, model=self.strategy.unwrap_model(self.model))
+            params = create_muon_param_groups(params, muon_config, model=self.strategy.unwrap_model(self.model))
         if hasattr(self.strategy, 'adjust_optimizer_kwargs'):
             kwargs = self.strategy.adjust_optimizer_kwargs(optimizer_cls, kwargs)
         optimizer_config.optimizer = construct_class(
@@ -2509,8 +2561,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         is_default = adapter_name == _default_adapter_name
         # Match raw nn.Parameter weights (EP LoRA) too; the trailing boundary keeps lora_2 from selecting
         # lora_20..29, and trainable_tokens_delta (a ParameterDict) must match or the optimizer is empty.
-        pattern = re.compile(
-            rf'\.(?:lora_\w+|modules_to_save|trainable_tokens_\w+)\.{re.escape(adapter_name)}(?:\.|$)')
+        pattern = re.compile(rf'\.(?:lora_\w+|modules_to_save|trainable_tokens_\w+)\.{re.escape(adapter_name)}(?:\.|$)')
         params = {}
         model = self.strategy.unwrap_model(self.model)
         for name, param in model.named_parameters():
@@ -2523,8 +2574,8 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             if heads is not None:
                 head = heads.get(adapter_name)
             else:
-                head = next((getattr(model, name) for name in HEAD_MODULE_NAMES
-                             if getattr(model, name, None) is not None), None)
+                head = next((getattr(model, name)
+                             for name in HEAD_MODULE_NAMES if getattr(model, name, None) is not None), None)
             if head is not None:
                 for name, param in head.named_parameters():
                     if param.requires_grad:
@@ -2552,8 +2603,10 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         optimizer_config.lr_scheduler = scheduler
         # The wrap may need to rebuild the scheduler on the optimizer a strategy installs (see
         # _rebind_lr_scheduler): remember the spec exactly as it was constructed.
-        optimizer_config._scheduler_spec = (
-            scheduler_cls, {key: value for key, value in kwargs.items() if key != 'optimizer'})
+        optimizer_config._scheduler_spec = (scheduler_cls, {
+            key: value
+            for key, value in kwargs.items() if key != 'optimizer'
+        })
 
     @remote_function()
     def apply_patch(self, patch_cls: Union[Patch, Type[Patch], str], **kwargs):
@@ -2606,7 +2659,9 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
 
     @remote_function(collect='first', lazy_collect=False)
     @timed
-    def save_converted_adapter(self, converted_dir: str, initial_model_dir: str,
+    def save_converted_adapter(self,
+                               converted_dir: str,
+                               initial_model_dir: str,
                                adapter_name: Optional[str] = None) -> None:
         """Save a *converted* copy of the adapter: its delta re-expressed against the ORIGINAL base.
 
@@ -2668,7 +2723,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         # A local destination leases checkpoint_dir itself (the existing I/O runs in
         # place); a remote one stages locally and flushes into the object store.
         lease = Storage.from_url(checkpoint_dir).write_lease(
-            checkpoint_dir, markers=('trainer_state.json',) if kwargs.get('save_optimizer', False) else ())
+            checkpoint_dir, markers=('trainer_state.json', ) if kwargs.get('save_optimizer', False) else ())
         lease.rotate = lambda: rotate_checkpoints(output_dir, lease.target, save_total_limit)
         checkpoint_dir = lease.path
         if isinstance(self.strategy, NativeFSDPStrategy) and self.strategy.use_rank0_pretrained_broadcast():
@@ -2725,8 +2780,13 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                 # Transformers' is_main_process only guards metadata/cleanup, not weight
                 # shard writes. Gather state on every rank above, but write it only once.
                 model.save_pretrained(
-                    checkpoint_dir, state_dict=processed_state_dict, is_main_process=True,
-                    **save_kwargs)
+                    checkpoint_dir, state_dict=processed_state_dict, is_main_process=True, **save_kwargs)
+                # save_pretrained may re-apply the model's load-time renaming, so compare with what
+                # was handed in rather than with the model: prefixed keys are not loadable elsewhere.
+                prefixed = verify_saved_checkpoint_keys(checkpoint_dir, set(processed_state_dict))
+                if prefixed:
+                    logger.warning(f'{checkpoint_dir} has {len(prefixed)} prefixed key(s) '
+                                   f'(e.g. {sorted(prefixed)[:3]}); native transformers / vLLM may fail to load it.')
             tokenizer.save_pretrained(checkpoint_dir)
             write_task_head_checkpoint(checkpoint_dir, head_state)
             stage_checkpoint_args(output_dir, lease)
@@ -2757,7 +2817,8 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         """Map runtime optimizer parameter names to checkpoint names."""
         return {}
 
-    def _optimizer_state_transform(self, adapter_name: str, for_load: bool) -> Optional[Callable[[str, torch.Tensor], torch.Tensor]]:
+    def _optimizer_state_transform(self, adapter_name: str,
+                                   for_load: bool) -> Optional[Callable[[str, torch.Tensor], torch.Tensor]]:
         """A ``(name, tensor) -> tensor`` reshape of every per-parameter optimizer state entry,
         for parameters whose live shape differs from their checkpoint shape (``for_load=False``
         at save time, ``True`` on the checkpoint entries at load time). None when both match."""
@@ -2766,7 +2827,10 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
     def _optimizer_checkpoint_kwargs(self, adapter_name: str, optimizer: Optimizer, for_load: bool) -> Dict[str, Any]:
         save_mapping = self._optimizer_param_name_mapping(adapter_name, optimizer)
         kwargs: Dict[str, Any] = {
-            'param_name_mapping': {v: k for k, v in save_mapping.items()} if for_load else save_mapping,
+            'param_name_mapping': {
+                v: k
+                for k, v in save_mapping.items()
+            } if for_load else save_mapping,
         }
         transform = self._optimizer_state_transform(adapter_name, for_load)
         if transform is not None:
@@ -2797,9 +2861,9 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         optimizer = optimizer_config.optimizer
         # An engine-owning strategy owns the gradient lifecycle: ZeRO-offload keeps its flat grad
         # buffer non-None after a complete step, so rely on require_finalized / the window check.
-        pending_gradients = (optimizer is not None and not self.strategy.owns_update_step()
-                             and any(parameter.grad is not None
-                                     for group in optimizer.param_groups for parameter in group['params']))
+        pending_gradients = (
+            optimizer is not None and not self.strategy.owns_update_step()
+            and any(parameter.grad is not None for group in optimizer.param_groups for parameter in group['params']))
         if optimizer_config.cur_step % optimizer_config.gradient_accumulation_steps or pending_gradients:
             raise ValueError(
                 'save_optimizer=True requires a complete gradient accumulation window; '
@@ -3002,8 +3066,8 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         numpy_name, numpy_key, numpy_pos, numpy_has_gauss, numpy_cached = np.random.get_state()
         state = {
             'python_rng_state': random.getstate(),
-            'numpy_rng_state': (numpy_name, numpy_key.tolist(), int(numpy_pos), int(numpy_has_gauss),
-                                float(numpy_cached)),
+            'numpy_rng_state':
+            (numpy_name, numpy_key.tolist(), int(numpy_pos), int(numpy_has_gauss), float(numpy_cached)),
             'torch_rng_state': torch.get_rng_state(),
         }
 
@@ -3034,13 +3098,12 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                 device_module.set_rng_state(device_rng_state)
 
     def _restore_training_state(self, checkpoint_dir, *, adapter_name=''):
-        checkpoint_dir = to_local(checkpoint_dir, require=('trainer_state.json',))
+        checkpoint_dir = to_local(checkpoint_dir, require=('trainer_state.json', ))
         trainer_state_path = os.path.join(checkpoint_dir, 'trainer_state.json')
         trainer_state = load_trainer_state(trainer_state_path)
         if trainer_state['cur_step'] % trainer_state['gradient_accumulation_steps']:
-            raise ValueError(
-                'Checkpoint was saved during gradient accumulation without pending gradients; '
-                'use resume_only_model=True to start fresh, or resume a complete accumulation window.')
+            raise ValueError('Checkpoint was saved during gradient accumulation without pending gradients; '
+                             'use resume_only_model=True to start fresh, or resume a complete accumulation window.')
 
         adapter_name = adapter_name or self._get_default_group()
         optimizer_config = self.optimizer_group[adapter_name]
@@ -3081,6 +3144,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
 
         trainer_state = self._restore_training_state(checkpoint_dir, adapter_name=adapter_name)
         from twinkle.model.base import warn_cumulative_metric_state_not_restored
+
         # The full-resume path must resolve its own group: optimizer_config above is bound only in
         # the resume_only_model branch. Resolve it exactly as _restore_training_state does.
         optimizer_config = self.optimizer_group[adapter_name or self._get_default_group()]
@@ -3161,11 +3225,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         else:
             config = config_or_dir
             self._expand_multimodal_lora_target(
-                config,
-                unwrapped_model,
-                freeze_llm=freeze_llm,
-                freeze_vit=freeze_vit,
-                freeze_aligner=freeze_aligner)
+                config, unwrapped_model, freeze_llm=freeze_llm, freeze_vit=freeze_vit, freeze_aligner=freeze_aligner)
             self._expand_modules_to_save(config, unwrapped_model)
             if not isinstance(unwrapped_model, PeftModel):
                 assert unwrapped_model is self.model, 'Cannot wrap model with peft after DDP/FSDP!'
@@ -3242,10 +3302,9 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         if self._model_wrapped:
             # Reducers discover parameters once at wrap time; a head attached afterwards sits outside
             # DDP/FSDP gradient sync (multi-LoRA hosts pre-allocate slots before the wrap).
-            raise RuntimeError(
-                'cannot attach a task head after the model is wrapped; call '
-                'add_adapter_to_model(task=...) before the first forward / save / '
-                'set_optimizer.')
+            raise RuntimeError('cannot attach a task head after the model is wrapped; call '
+                               'add_adapter_to_model(task=...) before the first forward / save / '
+                               'set_optimizer.')
         unwrapped_model = self.strategy.unwrap_model(self.model)
         spec = get_task_spec_obj(task)
         head = self._build_task_head(task, task_head_loader, num_labels)
@@ -3263,7 +3322,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         decoder) is always frozen on a full run.
         """
         prefixes = resolve_tower_prefixes(self.model_arch)
-        prefixes["generator"] = list(self.model_arch.get("generator") or [])
+        prefixes['generator'] = list(self.model_arch.get('generator') or [])
         return prefixes
 
     def _patch_frozen_towers(self, model) -> None:
@@ -3287,12 +3346,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                                        freeze_aligner: bool) -> None:
         from twinkle.model.transformers.target_modules import expand_multimodal_lora_target
         expand_multimodal_lora_target(
-            model,
-            config,
-            self.model_arch,
-            freeze_llm=freeze_llm,
-            freeze_vit=freeze_vit,
-            freeze_aligner=freeze_aligner)
+            model, config, self.model_arch, freeze_llm=freeze_llm, freeze_vit=freeze_vit, freeze_aligner=freeze_aligner)
 
     def _expand_modules_to_save(self, config, model) -> None:
         from twinkle.model.transformers.target_modules import expand_modules_to_save
@@ -3530,7 +3584,8 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                         # LoRA training + full-model sync: merge, skip lora weights (already merged),
                         # trim prefix(base_model.model.) and suffix(.base_layer)
                         def buckets():
-                            merge_here = isinstance(model, PeftModel) and getattr(self, '_lent_merged_model', None) is not model
+                            merge_here = isinstance(model, PeftModel) and getattr(self, '_lent_merged_model',
+                                                                                  None) is not model
                             try:
                                 if merge_here:
                                     model.merge_adapter()
@@ -3548,6 +3603,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                                 # Ordinary exports still own their temporary merge/unmerge pair.
                                 if merge_here:
                                     model.unmerge_adapter()
+
                         yield from buckets()
                     else:
                         # LoRA-only mode: send only adapter weights.
@@ -3563,6 +3619,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                                 names.append(name)
                                 yield name, tensor
                             print_weight_example(names)
+
                         yield from buckets()
 
                 else:
@@ -3585,6 +3642,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                             names.append(name)
                             yield name, tensor
                         print_weight_example(names)
+
                     yield from buckets()
 
         return weight_generator()
@@ -3640,7 +3698,8 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                     lora_a = getattr(module, 'lora_A', None)
                     if lora_a:
                         for adapter in lora_a:
-                            tensor = tensor + (module.lora_B[adapter].weight @ module.lora_A[adapter].weight) * module.scaling[adapter]
+                            tensor = tensor + (module.lora_B[adapter].weight
+                                               @ module.lora_A[adapter].weight) * module.scaling[adapter]
                     deltas = getattr(module, 'trainable_tokens_delta', None)
                     if deltas is not None and len(deltas):
                         if hasattr(tensor, 'full_tensor'):

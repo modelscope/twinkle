@@ -3,10 +3,8 @@ from typing import TYPE_CHECKING
 
 from ._lazy_module import _LazyModule  # noqa
 
-
 if TYPE_CHECKING:
     from .infra import get_device_placement, initialize, remote_class, remote_function, shutdown
-
     from .utils import (GPU, NPU, DeviceGroup, DeviceMesh, Platform, Plugin, check_unsafe, exists, find_free_port,
                         find_node_ip, framework_util, get_logger, requires, torch_util, trust_remote_code)
     from .version import __release_datetime__, __version__

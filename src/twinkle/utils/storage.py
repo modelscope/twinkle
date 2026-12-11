@@ -41,8 +41,7 @@ class WriteLease:
     checkpoint's completion markers; they upload LAST, after every rank's ``flush_files`` landed.
     """
 
-    def __init__(self, path: str, target: str, markers: Sequence[str] = (),
-                 storage: Optional['Storage'] = None):
+    def __init__(self, path: str, target: str, markers: Sequence[str] = (), storage: Optional['Storage'] = None):
         self.path = path
         self.target = target
         self.markers = tuple(markers)
@@ -191,9 +190,8 @@ class LocalDiskStorage(Storage):
     def read_dir(self, path: str, require: Sequence[str] = ()) -> Iterator[str]:
         for marker in require:
             if not os.path.exists(os.path.join(path, marker)):
-                raise FileNotFoundError(
-                    f'{os.path.join(path, marker)} is missing: the checkpoint is incomplete '
-                    '(a save still in flight, or a partial write its markers never sealed).')
+                raise FileNotFoundError(f'{os.path.join(path, marker)} is missing: the checkpoint is incomplete '
+                                        '(a save still in flight, or a partial write its markers never sealed).')
         yield path
 
     def download_file(self, path: str) -> str:
@@ -210,12 +208,13 @@ class LocalDiskStorage(Storage):
         with os.scandir(path) as it:
             for entry in it:
                 if entry.is_dir(follow_symlinks=False) or entry.is_file(follow_symlinks=False):
-                    entries.append(StorageEntry(
-                        name=entry.name,
-                        path=entry.path,
-                        is_dir=entry.is_dir(follow_symlinks=False),
-                        mtime_ns=entry.stat(follow_symlinks=False).st_mtime_ns,
-                    ))
+                    entries.append(
+                        StorageEntry(
+                            name=entry.name,
+                            path=entry.path,
+                            is_dir=entry.is_dir(follow_symlinks=False),
+                            mtime_ns=entry.stat(follow_symlinks=False).st_mtime_ns,
+                        ))
         return entries
 
     def delete_tree(self, path: str) -> None:
@@ -227,6 +226,13 @@ class LocalDiskStorage(Storage):
     def copy_into_local(self, source: str, local_target: str) -> None:
         if os.path.isfile(source) and os.path.realpath(source) != os.path.realpath(local_target):
             shutil.copy2(source, local_target)
+
+
+def remote_cache_root() -> str:
+    """Root of the persistent object-store cache; a media allowlist needs it to keep ``oss://`` / ``s3://`` media
+    readable.
+    """
+    return os.environ.get('TWINKLE_REMOTE_CACHE_DIR') or os.path.expanduser('~/.cache/twinkle-remote-cache')
 
 
 def to_local(path: str, require: Sequence[str] = ()) -> str:
@@ -289,11 +295,9 @@ class _FsspecStorage(Storage):
         try:
             return fsspec.filesystem(self.scheme[:-3])
         except ImportError as e:
-            raise ImportError(
-                f'{self.scheme} paths need the {self.package} filesystem; '
-                f'install it (e.g. `pip install {self.package}`) '
-                'and retry.'
-            ) from e
+            raise ImportError(f'{self.scheme} paths need the {self.package} filesystem; '
+                              f'install it (e.g. `pip install {self.package}`) '
+                              'and retry.') from e
 
     def _fs_path(self, path: str) -> str:
         return path[len(self.scheme):]
@@ -335,7 +339,7 @@ class _FsspecStorage(Storage):
     def _cache_dir(self, path: str, *, leaf: str) -> str:
         # One cache per URL shared by every process on the node: downloads land via temp file +
         # os.replace under a per-URL file lock, so ranks never see torn files.
-        root = os.environ.get('TWINKLE_REMOTE_CACHE_DIR') or os.path.expanduser('~/.cache/twinkle-remote-cache')
+        root = remote_cache_root()
         # The endpoint is part of the key: the same bucket path on two endpoints holds different
         # bytes, and version stamps only compare against what this cache last saw.
         endpoint = self._endpoint()
@@ -352,9 +356,8 @@ class _FsspecStorage(Storage):
         fs = self._fs
         for marker in require:
             if not fs.exists(f'{fs_path}/{marker}'):
-                raise FileNotFoundError(
-                    f'{os.path.join(path, marker)} is missing: the checkpoint is incomplete '
-                    '(a save still in flight, or a partial upload its markers never sealed).')
+                raise FileNotFoundError(f'{os.path.join(path, marker)} is missing: the checkpoint is incomplete '
+                                        '(a save still in flight, or a partial upload its markers never sealed).')
         cache = self._cache_dir(path, leaf='tree')
         with FileLock(f'{cache}.lock'):
             if not fs.isdir(fs_path):

@@ -1,12 +1,14 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Deterministic numpy-only mock sampler; duck-typed against the Sampler surface rather than subclassed to keep the module self-contained."""
+"""Deterministic numpy-only mock sampler; duck-typed against the Sampler surface rather than subclassed to keep the
+module self-contained.
+"""
 
 from __future__ import annotations
+
+import numpy as np
 import time
 from collections.abc import Iterable
 from typing import Any
-
-import numpy as np
 
 from twinkle import remote_class, remote_function
 from twinkle.data_format import SampledSequence, SampleResponse, SamplingParams
@@ -36,7 +38,7 @@ class MockSampler:
         *,
         seed: int = 0,
         vocab_size: int = 32,
-        stop_reason: str = "length",
+        stop_reason: str = 'length',
         tool_call_text: str | None = None,
         tool_call_turns: Iterable[int] | None = None,
         **kwargs: Any,
@@ -55,7 +57,7 @@ class MockSampler:
         # Surface extra ctor kwargs as a DEBUG warning so real-backend signature drift is
         # visible instead of silently discarded.
         if kwargs:
-            logger.debug("MockSampler ignoring unknown ctor kwargs: %s", sorted(kwargs))
+            logger.debug('MockSampler ignoring unknown ctor kwargs: %s', sorted(kwargs))
         # Match the Sampler base attributes so duck-typed callers don't surprise.
         self.engine = None
         self.template = None
@@ -72,7 +74,7 @@ class MockSampler:
         self,
         inputs: Any,
         sampling_params: SamplingParams | None = None,
-        adapter_name: str = "",
+        adapter_name: str = '',
         *,
         num_samples: int = 1,
         **kwargs: Any,
@@ -82,8 +84,7 @@ class MockSampler:
         max_tokens = self._resolve_max_tokens(sampling_params)
         if max_tokens is None or max_tokens < 1:
             raise ValueError(
-                f"max_tokens must be >= 1, got {max_tokens!r} (set sampling_params.max_tokens to a positive integer)"
-            )
+                f'max_tokens must be >= 1, got {max_tokens!r} (set sampling_params.max_tokens to a positive integer)')
 
         # Per-call knobs override ctor defaults; advance the round counter that
         # ``tool_call_turns`` addresses.
@@ -113,8 +114,7 @@ class MockSampler:
                         logprobs=logprobs,
                         decoded=decoded,
                         new_input_feature=self._build_new_input_feature(pif, tokens),
-                    )
-                )
+                    ))
             responses.append(SampleResponse(sequences=sequences))
         return responses
 
@@ -123,13 +123,13 @@ class MockSampler:
         self,
         inputs: Any,
         sampling_params: SamplingParams | None = None,
-        adapter_name: str = "",
+        adapter_name: str = '',
         adapter_path: str | None = None,
     ):
         """Yield (delta_text, finish_reason) tuples one token at a time."""
         max_tokens = self._resolve_max_tokens(sampling_params)
         if max_tokens is None or max_tokens < 1:
-            raise ValueError(f"max_tokens must be >= 1, got {max_tokens!r}")
+            raise ValueError(f'max_tokens must be >= 1, got {max_tokens!r}')
 
         seed = stable_seed(self.model_id, adapter_name, 0, 0)
         rng = np.random.default_rng(seed)
@@ -138,9 +138,9 @@ class MockSampler:
         for i, tok in enumerate(tokens):
             is_last = i == len(tokens) - 1
             time.sleep(0.05)
-            yield str(tok), ("length" if is_last else None)
+            yield str(tok), ('length' if is_last else None)
 
-    def sample_stream_to_queue(self, queue, inputs, sampling_params=None, adapter_name="", adapter_path=None):
+    def sample_stream_to_queue(self, queue, inputs, sampling_params=None, adapter_name='', adapter_path=None):
         """Push streaming deltas to a cross-process Ray queue."""
         from twinkle.utils.streaming import stream_to_queue
 
@@ -188,7 +188,7 @@ class MockSampler:
     def _resolve_max_tokens(params: SamplingParams | None) -> int | None:
         if params is None:
             return None
-        return getattr(params, "max_tokens", None)
+        return getattr(params, 'max_tokens', None)
 
     @staticmethod
     def _normalize_turns(turns: Iterable[int] | None, tool_call_text: str | None) -> frozenset[int]:
@@ -198,13 +198,13 @@ class MockSampler:
         return frozenset(int(t) for t in turns)
 
     def _resolve_stop_reason(self, kwargs: dict[str, Any]) -> str:
-        if "stop_reason" in kwargs and kwargs["stop_reason"] is not None:
-            return str(kwargs["stop_reason"])
+        if 'stop_reason' in kwargs and kwargs['stop_reason'] is not None:
+            return str(kwargs['stop_reason'])
         return self._stop_reason
 
     def _resolve_tool_call_text(self, kwargs: dict[str, Any]) -> str | None:
-        if "tool_call_text" in kwargs:
-            return kwargs["tool_call_text"]
+        if 'tool_call_text' in kwargs:
+            return kwargs['tool_call_text']
         return self._tool_call_text
 
     def _resolve_tool_call_turns(
@@ -212,8 +212,8 @@ class MockSampler:
         kwargs: dict[str, Any],
         tool_call_text: str | None,
     ) -> frozenset[int]:
-        if "tool_call_turns" in kwargs and kwargs["tool_call_turns"] is not None:
-            return self._normalize_turns(kwargs["tool_call_turns"], tool_call_text)
+        if 'tool_call_turns' in kwargs and kwargs['tool_call_turns'] is not None:
+            return self._normalize_turns(kwargs['tool_call_turns'], tool_call_text)
         if tool_call_text is not None and not self._tool_call_turns:
             return frozenset({1})
         return self._tool_call_turns
@@ -224,29 +224,29 @@ class MockSampler:
         mark the positions predicting sampled tokens, no tokenizer or template needed.
         """
         feat: dict[str, Any] = dict(pif) if isinstance(pif, dict) else {}
-        prev_ids = list(feat.get("input_ids") or [])
-        prev_labels = feat.get("labels")
+        prev_ids = list(feat.get('input_ids') or [])
+        prev_labels = feat.get('labels')
         if prev_labels is not None and len(prev_labels) == len(prev_ids):
             labels = list(prev_labels)
         else:
             # No (or misaligned) prior labels: treat the entire prior context as
             # non-trainable so only this round's sampled tokens count.
             labels = [-100] * len(prev_ids)
-        prev_mask = feat.get("completion_mask")
+        prev_mask = feat.get('completion_mask')
         if prev_mask is not None and len(prev_mask) == len(prev_ids):
             completion_mask = list(prev_mask)
         else:
             completion_mask = [0 if label == -100 else 1 for label in labels]
 
-        feat["input_ids"] = prev_ids + list(tokens)
+        feat['input_ids'] = prev_ids + list(tokens)
         # The wire feature is in prediction order. The first new token is
         # predicted at the last prompt position, and the tail remains masked.
         scored_tokens = tokens if prev_ids else tokens[1:]
-        feat["labels"] = labels[:-1] + scored_tokens + [-100]
-        feat["completion_mask"] = completion_mask[:-1] + [1] * len(scored_tokens) + [0]
-        feat["length"] = len(feat["input_ids"])
-        if "attention_mask" in feat:
-            feat["attention_mask"] = list(feat["attention_mask"]) + [1] * len(tokens)
-        if "position_ids" in feat:
-            feat["position_ids"] = list(range(feat["length"]))
+        feat['labels'] = labels[:-1] + scored_tokens + [-100]
+        feat['completion_mask'] = completion_mask[:-1] + [1] * len(scored_tokens) + [0]
+        feat['length'] = len(feat['input_ids'])
+        if 'attention_mask' in feat:
+            feat['attention_mask'] = list(feat['attention_mask']) + [1] * len(tokens)
+        if 'position_ids' in feat:
+            feat['position_ids'] = list(range(feat['length']))
         return feat

@@ -33,7 +33,7 @@ def _parse_log_level(level) -> int:
     return logging.INFO
 
 
-log_level = _parse_log_level(os.getenv("LOG_LEVEL", "INFO"))
+log_level = _parse_log_level(os.getenv('LOG_LEVEL', 'INFO'))
 
 
 # Avoid circular reference
@@ -44,22 +44,22 @@ def _is_local_master():
 
 init_loggers = {}
 
-logger_format = logging.Formatter("[%(asctime)s][%(levelname)s:%(name)s] %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
+logger_format = logging.Formatter('[%(asctime)s][%(levelname)s:%(name)s] %(message)s', datefmt='%Y-%m-%d %H:%M:%S')
 
 info_set = set()
 warning_set = set()
 
 
-def _rank_info(self, msg, *args, ranks="master", **kwargs):
+def _rank_info(self, msg, *args, ranks='master', **kwargs):
     """Log at INFO level with rank control.
 
     Args:
         ranks: 'master' (default) - only local rank 0;
                'all' - every rank (prefixed with rank id).
     """
-    if ranks == "all":
+    if ranks == 'all':
         rank = Platform.get_local_rank()
-        tagged = f"[rank{rank}] {msg}"
+        tagged = f'[rank{rank}] {msg}'
         if _is_local_master():
             self._original_info(tagged, *args, **kwargs)
         else:
@@ -69,16 +69,16 @@ def _rank_info(self, msg, *args, ranks="master", **kwargs):
         self._original_info(msg, *args, **kwargs)
 
 
-def _rank_warning(self, msg, *args, ranks="master", **kwargs):
+def _rank_warning(self, msg, *args, ranks='master', **kwargs):
     """Log at WARNING level with rank control.
 
     Args:
         ranks: 'master' (default) - only local rank 0;
                'all' - every rank (prefixed with rank id).
     """
-    if ranks == "all":
+    if ranks == 'all':
         rank = Platform.get_local_rank()
-        tagged = f"[rank{rank}] {msg}"
+        tagged = f'[rank{rank}] {msg}'
         if _is_local_master():
             self._original_warning(tagged, *args, **kwargs)
         else:
@@ -103,7 +103,7 @@ def warning_if(self, msg, cond, *args, **kwargs):
 def info_once(self, msg, *args, **kwargs):
     # Forward printf-style ``args`` to info; the hash id stays the unformatted template so each
     # call site logs exactly once regardless of its args.
-    hash_id = kwargs.get("hash_id") or msg
+    hash_id = kwargs.get('hash_id') or msg
     if hash_id in info_set:
         return
     info_set.add(hash_id)
@@ -111,16 +111,17 @@ def info_once(self, msg, *args, **kwargs):
 
 
 def warning_once(self, msg, *args, **kwargs):
-    hash_id = kwargs.get("hash_id") or msg
+    hash_id = kwargs.get('hash_id') or msg
     if hash_id in warning_set:
         return
     warning_set.add(hash_id)
     self.warning(msg, *args)
 
 
-def get_logger(
-    log_file: str | None = None, log_level: int | None = None, file_mode: str = "w", only_local_master: bool = True
-) -> logging.Logger:
+def get_logger(log_file: str | None = None,
+               log_level: int | None = None,
+               file_mode: str = 'w',
+               only_local_master: bool = True) -> logging.Logger:
     """Get logging logger
 
     Args:
@@ -132,10 +133,10 @@ def get_logger(
         only_local_master: Output log only when it's local master, default True.
     """
     if log_level is None:
-        log_level = _parse_log_level(os.getenv("LOG_LEVEL", "INFO"))
+        log_level = _parse_log_level(os.getenv('LOG_LEVEL', 'INFO'))
     elif isinstance(log_level, str):
         log_level = _parse_log_level(log_level)
-    logger_name = __name__.split(".")[0]
+    logger_name = __name__.split('.')[0]
     logger = logging.getLogger(logger_name)
     logger.propagate = False
     if logger_name in init_loggers:
@@ -199,8 +200,8 @@ def add_file_handler_if_needed(logger, log_file, file_mode, log_level):
         if isinstance(handler, logging.FileHandler):
             return
 
-    if importlib.util.find_spec("torch") is not None:
-        is_worker0 = int(os.getenv("LOCAL_RANK", -1)) in {-1, 0}
+    if importlib.util.find_spec('torch') is not None:
+        is_worker0 = int(os.getenv('LOCAL_RANK', -1)) in {-1, 0}
     else:
         is_worker0 = True
 

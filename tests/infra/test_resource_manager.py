@@ -61,7 +61,9 @@ def test_worker_device_order_preserves_group_allocation(monkeypatch, device_type
         {'NodeID': 'test-node', 'Alive': True, 'Resources': {device_type: 8, 'CPU': 192}},
     ])
     monkeypatch.setattr(ray.util, 'placement_group', lambda bundles: SimpleNamespace(ready=lambda: True))
-    monkeypatch.setattr(Platform, 'get_platform', lambda platform=None: type(device_type, (), {}))
+    monkeypatch.setattr(
+        Platform, 'get_platform',
+        lambda platform=None: type(device_type, (), {'ray_device_type': staticmethod(lambda: device_type)}))
     monkeypatch.setattr(ResourceManager, '_publish_addresses', _stub_publish_addresses)
     manager = ResourceManager(
         nproc_per_node=8, ncpu_proc_per_node=8,
@@ -120,7 +122,7 @@ def test_worker_visibility_preserves_devices_and_orders_npu_ids(
     monkeypatch.setattr(RayHelper, 'get_master_id_port', lambda placement_group: ('127.0.0.1', 12345))
     monkeypatch.setattr(RayHelper, '_created_actors', [])
     monkeypatch.setattr(Platform, 'get_platform', lambda platform: SimpleNamespace(
-        visible_device_env=lambda: visible_env))
+        visible_device_env=lambda: visible_env, set_extra_envs=lambda env_vars: None))
     monkeypatch.setattr(ray.util.scheduling_strategies, 'PlacementGroupSchedulingStrategy',
                         lambda **kwargs: SimpleNamespace(**kwargs))
     remote = Mock()

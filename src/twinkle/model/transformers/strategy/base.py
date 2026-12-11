@@ -6,9 +6,9 @@ surface ``MegatronModel`` calls (wrap/unwrap, offload/reload, reduce_loss, mcore
 """
 from __future__ import annotations
 
+import os
 from abc import ABC, abstractmethod
 from contextlib import contextmanager, nullcontext
-import os
 from typing import Any, Callable, Dict, Optional
 
 from twinkle.utils import get_logger
@@ -61,7 +61,7 @@ class TransformerStrategyBase(ABC):
         ...
 
     @abstractmethod
-    def get_full_state_dict(self, model) -> Dict[str, Any]:
+    def get_full_state_dict(self, model) -> dict[str, Any]:
         """Collect the full state dict (parameters and persistent buffers)."""
         ...
 
@@ -82,7 +82,6 @@ class TransformerStrategyBase(ABC):
         if not prefix:
             return
         import json
-
         # torch is not a module-level dependency of this base; do not re-import os here -- a
         # function-local binding would shadow the module binding the guard above used.
         import torch
@@ -126,8 +125,10 @@ class TransformerStrategyBase(ABC):
             'phase': 'after' if after else 'before',
             # The destination dtypes that matter are those of the parameters being written; over the
             # whole model they mix the frozen base in and hide which side the load landed on.
-            'dest_dtypes': sorted({str(p.dtype) for _, p in candidates}),
-            'src_dtypes': sorted({str(v.dtype) for v in state_dict.values() if torch.is_tensor(v)}),
+            'dest_dtypes': sorted({str(p.dtype)
+                                   for _, p in candidates}),
+            'src_dtypes': sorted({str(v.dtype)
+                                  for v in state_dict.values() if torch.is_tensor(v)}),
             'targeted': len(candidates),
             'params_sampled': sampled,
             # Report the names and stride the ratio was taken over, so two runs' ratios are
@@ -140,13 +141,18 @@ class TransformerStrategyBase(ABC):
             handle.write(json.dumps(record) + '\n')
 
     @abstractmethod
-    def get_adapter_state_dict(self, model, adapter_name: str) -> Dict[str, Any]:
+    def get_adapter_state_dict(self, model, adapter_name: str) -> dict[str, Any]:
         """Collect LoRA parameters, trained modules_to_save copies and their buffers."""
         ...
 
     @abstractmethod
-    def save_optimizer_checkpoint(self, model, optimizer, output_path: str, *, param_name_mapping: Optional[Dict[str, str]] = None,
-                                  param_state_transform: Optional[Callable[[str, Any], Any]] = None) -> None:
+    def save_optimizer_checkpoint(self,
+                                  model,
+                                  optimizer,
+                                  output_path: str,
+                                  *,
+                                  param_name_mapping: dict[str, str] | None = None,
+                                  param_state_transform: Callable[[str, Any], Any] | None = None) -> None:
         """Persist optimizer state under ``output_path``.
 
         ``param_state_transform(name, tensor)`` receives every per-parameter state entry at
@@ -155,15 +161,20 @@ class TransformerStrategyBase(ABC):
         ...
 
     @abstractmethod
-    def load_optimizer_checkpoint(self, model, optimizer, input_path: str, *, param_name_mapping: Optional[Dict[str, str]] = None,
-                                  param_state_transform: Optional[Callable[[str, Any], Any]] = None) -> None:
+    def load_optimizer_checkpoint(self,
+                                  model,
+                                  optimizer,
+                                  input_path: str,
+                                  *,
+                                  param_name_mapping: dict[str, str] | None = None,
+                                  param_state_transform: Callable[[str, Any], Any] | None = None) -> None:
         """Restore optimizer state from ``input_path`` (same ``param_state_transform`` contract, applied
         to the checkpoint entries before they reach the optimizer)."""
         ...
 
     # ── layer 2: required, with a universal default ────────────────────────
 
-    def init_kwargs(self) -> Dict[str, Any]:
+    def init_kwargs(self) -> dict[str, Any]:
         """Extra kwargs the model construction call needs for this strategy.
 
         Strategies without engine-specific load kwargs return an empty dict.
@@ -182,7 +193,6 @@ class TransformerStrategyBase(ABC):
         are refused; ``lora_dropout`` cannot apply to a parameter and is dropped with a warning.
         """
         from copy import deepcopy
-
         from peft import LoraConfig
         from peft.tuners.tuners_utils import _maybe_include_all_linear_layers
 
@@ -191,10 +201,8 @@ class TransformerStrategyBase(ABC):
         config = config_or_dir
         try:
             from peft.utils import transformers_weight_conversion as _twc
-            from peft.utils.transformers_weight_conversion import (
-                convert_peft_config_for_transformers,
-                get_model_conversion_mapping,
-            )
+            from peft.utils.transformers_weight_conversion import (convert_peft_config_for_transformers,
+                                                                   get_model_conversion_mapping)
         except ImportError:  # peft without the transformers-v5 weight conversion: nothing to probe
             return config
         # Match the installed peft's injection order: peft >= 0.22 resolves the "all-linear" sentinel
@@ -204,6 +212,11 @@ class TransformerStrategyBase(ABC):
         if not string_resolving:
             probe = _maybe_include_all_linear_layers(probe, model)
         convert_peft_config_for_transformers(probe, model, get_model_conversion_mapping(model))
+        # Pre-expand for peft 0.19, whose get_peft_model converter char-splits the 'all-linear'
+        # sentinel; peft >= 0.22 resolves it itself. Every exit needs this: a probe with no
+        # target_parameters returns early below, and the raw sentinel would still reach peft.
+        if not string_resolving:
+            config = _maybe_include_all_linear_layers(config, model)
         target_params = getattr(probe, 'target_parameters', None) or []
         if not target_params:
             return config
@@ -213,14 +226,9 @@ class TransformerStrategyBase(ABC):
         if getattr(config, 'lora_bias', False):
             raise ValueError('PEFT ParamWrapper does not support lora_bias=True with target_parameters.')
         if float(getattr(config, 'lora_dropout', 0.0) or 0.0) > 0.0:
-            logger.warning(
-                f'lora_dropout={config.lora_dropout} is dropped: peft targets the fused expert parameters '
-                f'{sorted(target_params)} through ParamWrapper, which cannot apply dropout.')
+            logger.warning(f'lora_dropout={config.lora_dropout} is dropped: peft targets the fused expert parameters '
+                           f'{sorted(target_params)} through ParamWrapper, which cannot apply dropout.')
             config.lora_dropout = 0.0
-        # Pre-expand the real config only for peft 0.19, whose get_peft_model converter char-splits the
-        # sentinel; peft >= 0.22 resolves the sentinel itself, so leave it intact for that converter.
-        if not string_resolving:
-            config = _maybe_include_all_linear_layers(config, model)
         return config
 
     def pretrained_load_context(self):
@@ -300,7 +308,7 @@ class TransformerStrategyBase(ABC):
         """The gradient norm the engine computed while stepping, in place of clipping a second time."""
         raise NotImplementedError(f'{type(self).__name__} does not own the update step.')
 
-    def engine_counters(self, model) -> Dict[str, int]:
+    def engine_counters(self, model) -> dict[str, int]:
         """The owning engine's own step counters, or an empty dict when no engine owns the update.
 
         The engine's counters determine the accumulation boundary; a resume that restores weights
@@ -389,7 +397,7 @@ class TransformerStrategyBase(ABC):
         """
         return chunks * width >= numel
 
-    def engine_master_digest(self, model, *, stepped: bool = False, step: Optional[int] = None) -> Dict[str, Any]:
+    def engine_master_digest(self, model, *, stepped: bool = False, step: int | None = None) -> dict[str, Any]:
         """Digest of the float32 master this strategy's optimizer actually updates.
 
         Offload tiers keep the trained precision in a flat CPU partition the model's parameters are
@@ -402,7 +410,7 @@ class TransformerStrategyBase(ABC):
         """
         return {}
 
-    def engine_optim_moment_digest(self, model, optimizer=None, *, step: Optional[int] = None) -> Dict[str, Any]:
+    def engine_optim_moment_digest(self, model, optimizer=None, *, step: int | None = None) -> dict[str, Any]:
         """Digest of the Adam moments the next update will read, or an empty dict.
 
         Where the moments live depends on who owns the update: an engine-owning strategy reads them
@@ -412,7 +420,7 @@ class TransformerStrategyBase(ABC):
         """
         return {}
 
-    def engine_grad_partition_digest(self, model) -> Dict[str, Any]:
+    def engine_grad_partition_digest(self, model) -> dict[str, Any]:
         """Digest of the float32 gradient partitions the optimizer consumes, or an empty dict.
 
         On an offload tier the CPU optimizer reads a gradient held alongside its own float32
@@ -421,7 +429,7 @@ class TransformerStrategyBase(ABC):
         """
         return {}
 
-    def engine_grad_partition_layout(self, model) -> Dict[str, Any]:
+    def engine_grad_partition_layout(self, model) -> dict[str, Any]:
         """Where each parameter sits inside the engine's flat gradient partition, or an empty dict.
 
         Turns a digest's differing range into parameter names; only strategies that own a flat
@@ -429,7 +437,7 @@ class TransformerStrategyBase(ABC):
         """
         return {}
 
-    def take_engine_step_probe(self) -> Dict[str, Any]:
+    def take_engine_step_probe(self) -> dict[str, Any]:
         """The digests bracketing the update this strategy last performed, consumed once.
 
         A strategy that owns the update runs it inside its own backward, so it records around the

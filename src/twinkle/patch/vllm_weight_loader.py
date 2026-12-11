@@ -4,7 +4,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import wraps
 
-_pending_alias_checks = ContextVar("twinkle_vllm_weight_alias_checks", default=None)
+_pending_alias_checks = ContextVar('twinkle_vllm_weight_alias_checks', default=None)
 
 
 @contextmanager
@@ -37,23 +37,23 @@ def patch_lora_weight_loader():
 
     # Delegating "base_layer.weight" to the inner loader fails because it expects "weight".
     # Adapt input names, then report internal names so tied-weight validation still works.
-    original_load = getattr(BaseLayerWithLoRA, "load_weights", None)
-    if original_load is not None and not getattr(original_load, "_twinkle_weight_sync_patch", False):
+    original_load = getattr(BaseLayerWithLoRA, 'load_weights', None)
+    if original_load is not None and not getattr(original_load, '_twinkle_weight_sync_patch', False):
 
         @wraps(original_load)
         def load_weights(self, weights):
-            base_weights = ((name.removeprefix("base_layer."), tensor) for name, tensor in weights)
+            base_weights = ((name.removeprefix('base_layer.'), tensor) for name, tensor in weights)
             loaded = original_load(self, base_weights)
             if loaded is None:
                 return None
             internal_names = self.state_dict().keys()
-            return {f"base_layer.{name}" if f"base_layer.{name}" in internal_names else name for name in loaded}
+            return {f'base_layer.{name}' if f'base_layer.{name}' in internal_names else name for name in loaded}
 
         load_weights._twinkle_weight_sync_patch = True
         BaseLayerWithLoRA.load_weights = load_weights
 
-    original_check = getattr(AutoWeightsLoader, "_check_skipped_aliases", None)
-    if original_check is not None and not getattr(original_check, "_twinkle_weight_sync_patch", False):
+    original_check = getattr(AutoWeightsLoader, '_check_skipped_aliases', None)
+    if original_check is not None and not getattr(original_check, '_twinkle_weight_sync_patch', False):
 
         @wraps(original_check)
         def check_skipped_aliases(self, autoloaded_weights):

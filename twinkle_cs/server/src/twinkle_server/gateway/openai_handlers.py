@@ -1,6 +1,8 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 from __future__ import annotations
+
 import asyncio
+import json
 import logging
 import os
 import secrets
@@ -9,48 +11,29 @@ import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AbstractAsyncContextManager, AsyncExitStack
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
-
-import json
 from fastapi import Depends, FastAPI, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.types import Receive, Scope, Send
-
-from twinkle.protocol.headers import (
-    H_AUTH,
-    H_AUTH_TWINKLE,
-    H_CLIENT_ID,
-    H_REQUEST_ID,
-    H_SESSION_ID,
-    build_request_headers,
-)
 from twinkle_server.lifecycle.envelope import envelope_from_record
+from typing import TYPE_CHECKING, Any
+
+from twinkle.protocol.headers import (H_AUTH, H_AUTH_TWINKLE, H_CLIENT_ID, H_REQUEST_ID, H_SESSION_ID,
+                                      build_request_headers)
 
 if TYPE_CHECKING:
     from .app import GatewayServer
 
 import httpx
+from twinkle_server.utils import get_template_for_model
 
 import twinkle.protocol.types as types
-from twinkle_server.utils import get_template_for_model
-from .openai_bridge import (
-    InferModelConflictError,
-    make_error,
-    translate_chat_request,
-    translate_completion_request,
-    translate_completion_response,
-    translate_completion_stream_chunk,
-    translate_embedding_request,
-    translate_embedding_response,
-    translate_infer_request,
-    translate_infer_response,
-    translate_response,
-    translate_stream_chunk,
-)
+from .openai_bridge import (InferModelConflictError, make_error, translate_chat_request, translate_completion_request,
+                            translate_completion_response, translate_completion_stream_chunk,
+                            translate_embedding_request, translate_embedding_response, translate_infer_request,
+                            translate_infer_response, translate_response, translate_stream_chunk)
 from .use_cases import poll_future
 
 logger = logging.getLogger(__name__.replace('twinkle_server', 'twinkle.server', 1))
-
 
 _OPENAI_SAMPLE_TIMEOUT_ENV = 'TWINKLE_OPENAI_SAMPLE_TIMEOUT'
 _DEFAULT_OPENAI_SAMPLE_TIMEOUT = 1800.0
@@ -88,8 +71,8 @@ def _can_wait_for_sampler(gateway: GatewayServer, base_model: str, body: bytes) 
     return True
 
 
-async def _sampler_mount_pending(gateway: GatewayServer, request: Request, base_model: str,
-                                 status_code: int, body: bytes, deadline: float) -> bool:
+async def _sampler_mount_pending(gateway: GatewayServer, request: Request, base_model: str, status_code: int,
+                                 body: bytes, deadline: float) -> bool:
     """Whether a sampler 404 is worth retrying: its pool is still loading, the route wait has time
     left, and the client is still connected. Any other status, or any of these gone, ends the wait."""
     if status_code != 404 or time.monotonic() >= deadline:
@@ -201,7 +184,10 @@ def _register_openai_routes(app: FastAPI, self_fn: Callable[[], GatewayServer]) 
         request_id = f'cmpl-{uuid.uuid4().hex[:24]}'
         if body.get('stream', False):
             return await _streaming_response(
-                self, request, sample_request, model,
+                self,
+                request,
+                sample_request,
+                model,
                 lambda delta, finish, response_model: translate_completion_stream_chunk(
                     delta_text=delta, model=response_model, finish_reason=finish, request_id=request_id),
             )
@@ -294,7 +280,9 @@ class _ModelRoute:
 
 
 async def _resolve_model_route(
-    gateway: GatewayServer, model: str, sample_request: dict[str, Any],
+    gateway: GatewayServer,
+    model: str,
+    sample_request: dict[str, Any],
 ) -> _ModelRoute | None:
     """Resolve the sampler, response identity and adapter from explicit bindings."""
     if model in gateway.supported_model_names:
@@ -317,7 +305,10 @@ async def _resolve_model_route(
 
 
 async def _resolve_sampler_route(
-    gateway: GatewayServer, request: Request, model: str, sample_request: dict[str, Any],
+    gateway: GatewayServer,
+    request: Request,
+    model: str,
+    sample_request: dict[str, Any],
 ) -> tuple[_ModelRoute, dict[str, str]] | JSONResponse:
     """Resolve the sampler behind ``model`` and build its request headers; returns
     the (route, headers) pair or a ready-to-return 404 response."""
@@ -426,8 +417,8 @@ async def _proxy_sample(
             body_override=body_bytes,
             extra_headers=sampler_headers,
         )
-        if not await _sampler_mount_pending(gateway, request, route.base_model, response.status_code,
-                                            response.body, route_deadline):
+        if not await _sampler_mount_pending(gateway, request, route.base_model, response.status_code, response.body,
+                                            route_deadline):
             break
         await asyncio.sleep(_ROUTE_MOUNT_POLL_INTERVAL)
     if response.status_code != 200:
@@ -455,8 +446,10 @@ async def _proxy_sample(
     payload = envelope.result or {}
     expected_key = 'data' if endpoint == 'twinkle/encode' else 'samples'
     if not payload.get(expected_key):
-        return JSONResponse(status_code=502, content=make_error(
-            message=f'Sampler completed without returning any {expected_key}', error_type='server_error'))
+        return JSONResponse(
+            status_code=502,
+            content=make_error(
+                message=f'Sampler completed without returning any {expected_key}', error_type='server_error'))
     result = translate(payload, route.response_model)
     resp_headers = {}
     replica_id = response.headers.get('x-twinkle-replica-id')
@@ -490,7 +483,8 @@ async def _streaming_response(
             extra_headers=sampler_headers,
         )
 
-    return _SamplerStreamingResponse(connect, gateway, request, route.base_model, route.response_model, chunk_translator)
+    return _SamplerStreamingResponse(connect, gateway, request, route.base_model, route.response_model,
+                                     chunk_translator)
 
 
 class _SamplerStreamingResponse(Response):
@@ -536,13 +530,16 @@ class _SamplerStreamingResponse(Response):
                     await asyncio.sleep(_ROUTE_MOUNT_POLL_INTERVAL)
                 if upstream.status_code >= 400:
                     await upstream.aread()
-                    response = _sampler_http_error(
-                        self.model, upstream.status_code, f'Sampler error: {upstream.text[:500]}')
+                    response = _sampler_http_error(self.model, upstream.status_code,
+                                                   f'Sampler error: {upstream.text[:500]}')
                 else:
                     response = StreamingResponse(
                         self._events(upstream.aiter_lines()),
                         media_type=self.media_type,
-                        headers={'Cache-Control': 'no-cache', 'X-Accel-Buffering': 'no'},
+                        headers={
+                            'Cache-Control': 'no-cache',
+                            'X-Accel-Buffering': 'no'
+                        },
                     )
             except httpx.RequestError as error:
                 response = _sampler_http_error(self.model, 502, f'Sampler connection failed: {type(error).__name__}')

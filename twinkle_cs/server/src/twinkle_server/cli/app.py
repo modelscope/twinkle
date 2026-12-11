@@ -8,10 +8,9 @@ import sys
 import typer
 import yaml
 from pathlib import Path
-from typing import Annotated
-
 from twinkle_server.config import ServerConfig
 from twinkle_server.exceptions import ConfigParseError
+from typing import Annotated
 
 app = typer.Typer(
     add_completion=False,
@@ -116,13 +115,13 @@ def clear_persistence_cmd(config: Path = CONFIG_OPTION) -> None:
 
 @app.command('migrate-checkpoints')
 def migrate_checkpoints_cmd(
-    save_roots: Annotated[list[Path] | None, typer.Option(
-        '--save-root', help='Checkpoint save root. Repeat for additional roots.')] = None,
+    save_roots: Annotated[
+        list[Path] | None,
+        typer.Option('--save-root', help='Checkpoint save root. Repeat for additional roots.')] = None,
     apply: Annotated[bool, typer.Option('--apply', help='Write changes with the server stopped.')] = False,
 ) -> None:
     """Plan an offline migration to versioned checkpoint storage."""
     from filelock import Timeout
-
     from twinkle_server.checkpoint.migration import migrate_checkpoints
     from twinkle_server.checkpoint.paths import TWINKLE_DEFAULT_SAVE_DIR
 
@@ -132,13 +131,11 @@ def migrate_checkpoints_cmd(
         typer.echo(f'error: {exc}', err=True)
         raise typer.Exit(code=2) from None
     if apply:
-        typer.echo(
-            f'Migrated {moved} checkpoint directories and updated {updated} metadata files; '
-            f'converted {aliases} legacy sampler aliases.')
+        typer.echo(f'Migrated {moved} checkpoint directories and updated {updated} metadata files; '
+                   f'converted {aliases} legacy sampler aliases.')
     else:
-        typer.echo(
-            f'Dry run: {moved} checkpoint directories and {updated} metadata files to migrate; '
-            f'{aliases} legacy sampler aliases to convert.')
+        typer.echo(f'Dry run: {moved} checkpoint directories and {updated} metadata files to migrate; '
+                   f'{aliases} legacy sampler aliases to convert.')
 
 
 def main(argv: list[str] | None = None) -> int:

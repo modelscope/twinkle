@@ -1,22 +1,23 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 from __future__ import annotations
+
 import asyncio
 import importlib
 import uuid
 from collections.abc import Callable
-from typing import TYPE_CHECKING
-
 from fastapi import Depends, FastAPI, HTTPException, Request
+from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from .app import ProcessorManagement
 
-import twinkle.protocol.types as types
-from twinkle.protocol.serialize import deserialize_object
 from twinkle_server.exceptions import RequestRejectedError
 from twinkle_server.middleware.auth import get_session_id_from_request, get_token_from_request
 from twinkle_server.telemetry.correlation import SESSION_ID, TENANT_FINGERPRINT
 from twinkle_server.telemetry.tracing import traced_operation
+
+import twinkle.protocol.types as types
+from twinkle.protocol.serialize import deserialize_object
 from twinkle.utils.logger import get_logger
 
 logger = get_logger()
@@ -147,15 +148,15 @@ def _register_processor_routes(app: FastAPI, self_fn: Callable[[], ProcessorMana
                 # The HTTP wire carries plain values only: materialise nested remote handles
                 # (ObjectRef / LazyCollect) here, at the serialization boundary.
                 from twinkle.infra._ray import RayHelper
-                (result,), _ = RayHelper.do_get_and_collect([result], {})
+                (result, ), _ = RayHelper.do_get_and_collect([result], {})
                 return False, result
             except StopIteration:
                 return True, None
 
         # Span the primary processor.call op so each invocation is observable.
         with traced_operation(
-            f'processor.call.{function_name}',
-            attrs={TENANT_FINGERPRINT: getattr(request.state, 'tenant_fingerprint', None)},
+                f'processor.call.{function_name}',
+                attrs={TENANT_FINGERPRINT: getattr(request.state, 'tenant_fingerprint', None)},
         ):
             is_exhausted, result = await asyncio.get_running_loop().run_in_executor(None, _do_call)
 

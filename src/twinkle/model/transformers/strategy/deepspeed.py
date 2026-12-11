@@ -1,10 +1,9 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 import os
+import torch.nn as nn
 from contextlib import contextmanager, nullcontext
 from datetime import timedelta
 from typing import Any, Dict, Literal, Mapping, Optional
-
-import torch.nn as nn
 
 from twinkle.model.state_dict_utils import collect_local_state, key_belongs_to_adapter
 from twinkle.patch import apply_context, apply_patch
@@ -49,9 +48,8 @@ def _resolve_engine(model):
         if isinstance(candidate, DeepSpeedEngine):
             return candidate
         candidate = getattr(candidate, 'module', None)
-    raise ValueError(
-        f'DeepSpeed engine checkpointing needs the DeepSpeedEngine, got {type(model).__name__} -- the '
-        'model was not prepared by the DeepSpeed strategy.')
+    raise ValueError(f'DeepSpeed engine checkpointing needs the DeepSpeedEngine, got {type(model).__name__} -- the '
+                     'model was not prepared by the DeepSpeed strategy.')
 
 
 def _resident_device(module):
@@ -337,8 +335,7 @@ class DeepSpeedStrategy(TransformerStrategyBase):
         zero = cfg.get('zero_optimization') or {}
         # Presets keep offload_* present with device 'none' when offload is off; a truthy
         # dict alone does not mean CPU offload (same reading as swift's deepspeed_cpu_offload).
-        offload = any(
-            (zero.get(key) or {}).get('device') == 'cpu' for key in ('offload_param', 'offload_optimizer'))
+        offload = any((zero.get(key) or {}).get('device') == 'cpu' for key in ('offload_param', 'offload_optimizer'))
         if offload:
             return 'stale_view'
         if zero.get('stage', 0) == 3:
@@ -509,8 +506,8 @@ class DeepSpeedStrategy(TransformerStrategyBase):
             if not isinstance(entry, dict):
                 continue
             step = entry.get('step')
-            out[f'adam_step[{index}]'] = int(step.item()) if hasattr(step, 'item') else (
-                int(step) if step is not None else None)
+            out[f'adam_step[{index}]'] = int(step.item()) if hasattr(
+                step, 'item') else (int(step) if step is not None else None)
             # cpu_adam hands state['step'] directly to C++: a tensor restored where a fresh run holds
             # an int reaches the binding as a different type; record the type beside the value.
             out[f'adam_step_type[{index}]'] = type(step).__name__
@@ -661,7 +658,8 @@ class DeepSpeedStrategy(TransformerStrategyBase):
             return None
         return float(norm) if hasattr(norm, 'item') else norm
 
-    def unwrap_model(self, model):        return self.accelerator.unwrap_model(model, keep_torch_compile=False)
+    def unwrap_model(self, model):
+        return self.accelerator.unwrap_model(model, keep_torch_compile=False)
 
     def offload_to_cpu(self, model, optimizer=None, *, offload_model: bool = True) -> None:
         """Move this rank's ZeRO parameters and/or Adam state to CPU for colocation.
@@ -725,9 +723,8 @@ class DeepSpeedStrategy(TransformerStrategyBase):
 
         record_offload(self, model=moved_model, optimizer=moved_optim)
         names = sorted(getattr(kind, 'value', str(kind)) for kind in include)
-        get_logger().info(
-            'DeepSpeed colocate offload model=%s optimizer=%s via=%s manual_optim=%s',
-            moved_model, moved_optim, names or 'parameter-storage', manual)
+        get_logger().info('DeepSpeed colocate offload model=%s optimizer=%s via=%s manual_optim=%s', moved_model,
+                          moved_optim, names or 'parameter-storage', manual)
         Torch.empty_cache()
 
     def reload_to_gpu(self, model, optimizer=None) -> None:
@@ -788,8 +785,7 @@ class DeepSpeedStrategy(TransformerStrategyBase):
         # Engine checkpoints round-trip optimizer state under DeepSpeed's internal
         # parameter names, so a caller-side renaming map has no meaning here.
         if param_name_mapping or param_state_transform is not None:
-            raise ValueError(
-                'DeepSpeed engine checkpoints do not support param_name_mapping or param_state_transform.')
+            raise ValueError('DeepSpeed engine checkpoints do not support param_name_mapping or param_state_transform.')
         engine = _resolve_engine(model)
         save_dir = os.path.dirname(output_path)
         engine.save_checkpoint(save_dir)
@@ -807,7 +803,6 @@ class DeepSpeedStrategy(TransformerStrategyBase):
             return
         import glob
         import json
-
         import torch
 
         rank = int(os.environ.get('RANK') or os.environ.get('LOCAL_RANK') or 0)
@@ -819,8 +814,9 @@ class DeepSpeedStrategy(TransformerStrategyBase):
             if candidate:
                 live, live_attr = candidate, attr
                 break
-        paths = (sorted(glob.glob(os.path.join(load_dir, 'global_step*', f'*rank_{rank}_*optim_states.pt')))
-                 or sorted(glob.glob(os.path.join(load_dir, f'*rank_{rank}_*optim_states.pt'))))
+        paths = (
+            sorted(glob.glob(os.path.join(load_dir, 'global_step*', f'*rank_{rank}_*optim_states.pt')))
+            or sorted(glob.glob(os.path.join(load_dir, f'*rank_{rank}_*optim_states.pt'))))
         record = {
             'rank': rank,
             'live_attr': live_attr,
@@ -973,8 +969,7 @@ class DeepSpeedStrategy(TransformerStrategyBase):
 
         logger = get_logger()
         if param_name_mapping or param_state_transform is not None:
-            raise ValueError(
-                'DeepSpeed engine checkpoints do not support param_name_mapping or param_state_transform.')
+            raise ValueError('DeepSpeed engine checkpoints do not support param_name_mapping or param_state_transform.')
         engine = _resolve_engine(model)
         load_dir = os.path.dirname(input_path)
         try:

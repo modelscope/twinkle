@@ -1,8 +1,7 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 import multiprocessing as mp
-from typing import Any, Iterator, NamedTuple, Optional
-
 from torch.utils.data import IterableDataset, get_worker_info
+from typing import Any, Iterator, NamedTuple, Optional
 
 from twinkle.utils import get_logger
 from .random_state import isolated_random_state

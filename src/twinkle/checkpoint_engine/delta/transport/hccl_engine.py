@@ -11,9 +11,8 @@ broadcast (HCCL, src=0).
 from __future__ import annotations
 
 import logging
-from typing import Any
-
 import torch
+from typing import Any
 
 from twinkle.utils import find_free_port, find_node_ip, stateless_init_process_group
 from twinkle.utils.platforms import ensure_hccl_socket_env, hccl_socket_env
@@ -80,8 +79,8 @@ class DeltaHCCLCheckpointEngine(DeltaSyncMixin, CheckpointEngine):
             # the FSDP group may already have pinned ports from MASTER_PORT and workers must match.
             ensure_hccl_socket_env(self.dist_port)
             self.hccl_env = hccl_socket_env(self.dist_port)
-        return MasterMetadata(zmq_ip=self.ip, zmq_port=self.zmq_port, dist_ip=self.ip, dist_port=self.dist_port,
-                              auth_key=self.auth_key)
+        return MasterMetadata(
+            zmq_ip=self.ip, zmq_port=self.zmq_port, dist_ip=self.ip, dist_port=self.dist_port, auth_key=self.auth_key)
 
     def init_process_group(self, rank: int, world_size: int, master_metadata: MasterMetadata):
         """Record only; the communicator is built lazily by rank 0 (see module docstring)."""

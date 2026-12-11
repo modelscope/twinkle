@@ -9,7 +9,9 @@ if TYPE_CHECKING:
 
 
 def default_task_text(trajectory: Trajectory) -> str:
-    """The prompt flattened to one string; keeps system and user messages in order, since CLI agents bring their own system prompt."""
+    """The prompt flattened to one string; keeps system and user messages in order, since CLI agents bring their own
+    system prompt.
+    """
     parts = [
         str(message['content']) for message in (trajectory.get('messages') or [])
         if message.get('role') in ('system', 'user') and message.get('content')

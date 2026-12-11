@@ -41,7 +41,6 @@ test = [
   "pytest-asyncio",
   "pytest-xdist",
   "rouge",
-  "ruff==0.13.0",
   "grimp>=3.0"
 ]
 docs = [
@@ -80,25 +79,3 @@ include = ["twinkle", "twinkle.*", "twinkle_agentic", "twinkle_agentic.*"]
 
 [tool.setuptools.dynamic]
 version = {file = "VERSION"}
-
-[tool.ruff]
-line-length = 120
-target-version = "py311"
-exclude = ["*.pyi", ".git", "peft.py", "cookbook", "twinkle_cs/client/src/twinkle_client", "tests"]
-
-[tool.ruff.lint]
-select = ["B", "E", "F", "W", "I", "UP", "T"]
-ignore = ["F401", "F403", "F405", "F821", "E251"]
-
-[tool.ruff.lint.isort]
-known-first-party = ["twinkle"]
-known-third-party = ["json", "yaml"]
-extra-standard-library = ["setuptools"]
-no-lines-before = ["standard-library", "local-folder"]
-default-section = "third-party"
-
-[tool.ruff.lint.flake8-bugbear]
-extend-immutable-calls = ["fastapi.Depends"]
-
-[tool.ruff.format]
-quote-style = "double"

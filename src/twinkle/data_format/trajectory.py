@@ -49,11 +49,9 @@ class Trajectory(InputFeature, total=False):
     old_logps: List[float]
     ref_logps: List[float]
     old_values: List[float]
-    # Teacher signals: single-teacher logps response-framed; multi-teacher is K x T_i per trajectory.
+    # Teacher signals: single-teacher logps response-framed.
     teacher_logps: List[float]
-    multi_teacher_logps: List[List[float]]
     teacher_ids: List[str]
-    teacher_weights: List[float]
     # Episode facts.
     truncated: bool
     stop_reason: Any
@@ -65,15 +63,24 @@ CONVERSATION_FIELDS = ('messages', 'tools', 'user_data', 'images', 'videos', 'au
 
 # Token-level fields that always share the response frame; length is asserted, never inferred.
 RESPONSE_FRAME_FIELDS = frozenset({
-    'response_token_ids', 'rollout_logps', 'rollout_topk_ids', 'rollout_topk_logps',
-    'ref_logps', 'old_logps', 'teacher_logps',
-    'advantages', 'returns', 'old_values', 'sampling_masks',
+    'response_token_ids',
+    'rollout_logps',
+    'rollout_topk_ids',
+    'rollout_topk_logps',
+    'ref_logps',
+    'old_logps',
+    'teacher_logps',
+    'advantages',
+    'returns',
+    'old_values',
+    'sampling_masks',
 })
 
 
 def copy_trajectory(trajectory: Mapping[str, Any]) -> Trajectory:
     """Copy mutable containers while sharing media and tensors across independent candidates."""
     from .sampling import SamplingMask
+
     def copy_value(value):
         if isinstance(value, SamplingMask):
             return SamplingMask(token_ids=list(value.token_ids), offsets=list(value.offsets))

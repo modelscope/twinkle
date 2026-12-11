@@ -43,6 +43,7 @@ def align_per_token_values(
     import torch
 
     from twinkle.utils import collect
+
     # Materialise the LazyCollect Future first: torch.as_tensor would recurse into its 0-d
     # scalar leaves, where len() raises.
     values = flatten_row_groups(collect(values))

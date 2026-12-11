@@ -191,8 +191,8 @@ def _half_seq_params(seqlen_q, seqlen_kv, cu_seqlens, max_seqlen, block_seq_len)
     return cu_seqlens_q, cu_seqlens_kv, max_seqlen_q, max_seqlen_kv
 
 
-def _fa3_varlen_forward(fwd_op, q, k, v, causal, cu_seqlens_q, cu_seqlens_kv, max_seqlen_q, max_seqlen_kv,
-                        dropout_p, softmax_scale, alibi_slopes, window_size):
+def _fa3_varlen_forward(fwd_op, q, k, v, causal, cu_seqlens_q, cu_seqlens_kv, max_seqlen_q, max_seqlen_kv, dropout_p,
+                        softmax_scale, alibi_slopes, window_size):
     # fa3 has no dropout / alibi support; lse is always returned.
     assert dropout_p == 0, 'flash_attention_3 does not support dropout'
     assert alibi_slopes is None, 'flash_attention_3 does not support alibi_slopes'
@@ -218,8 +218,8 @@ def _fa3_varlen_forward(fwd_op, q, k, v, causal, cu_seqlens_q, cu_seqlens_kv, ma
     return block_out, block_lse
 
 
-def _fa2_varlen_forward(fwd_op, q, k, v, causal, cu_seqlens_q, cu_seqlens_kv, max_seqlen_q, max_seqlen_kv,
-                        dropout_p, softmax_scale, alibi_slopes, window_size):
+def _fa2_varlen_forward(fwd_op, q, k, v, causal, cu_seqlens_q, cu_seqlens_kv, max_seqlen_q, max_seqlen_kv, dropout_p,
+                        softmax_scale, alibi_slopes, window_size):
     # Seed params from the installed fa2 version's signature defaults to tolerate signature drift
     # across flash-attn 2.x releases (window_size forms, extra knobs left at their defaults).
     params = get_default_args(fwd_op).copy()
@@ -271,17 +271,17 @@ def forward(
     window_size,
     backend='flash_attention_2',
 ):
-    cu_seqlens_q, cu_seqlens_kv, max_seqlen_q, max_seqlen_kv = _half_seq_params(
-        q.shape[0], k.shape[0], cu_seqlens, max_seqlen, block_seq_len)
+    cu_seqlens_q, cu_seqlens_kv, max_seqlen_q, max_seqlen_kv = _half_seq_params(q.shape[0], k.shape[0], cu_seqlens,
+                                                                                max_seqlen, block_seq_len)
     kind, fwd_op, _ = _resolve_backend(backend)
     fwd_fn = _fa3_varlen_forward if kind == 'fa3' else _fa2_varlen_forward
     return fwd_fn(fwd_op, q, k, v, causal, cu_seqlens_q, cu_seqlens_kv, max_seqlen_q, max_seqlen_kv, dropout_p,
                   softmax_scale, alibi_slopes, window_size)
 
 
-def _fa3_varlen_backward(bwd_op, dout, q, k, v, out, softmax_lse, causal, cu_seqlens_q, cu_seqlens_kv,
-                         max_seqlen_q, max_seqlen_kv, dq_buffer, dk_buffer, dv_buffer, dropout_p, softmax_scale,
-                         alibi_slopes, deterministic, window_size):
+def _fa3_varlen_backward(bwd_op, dout, q, k, v, out, softmax_lse, causal, cu_seqlens_q, cu_seqlens_kv, max_seqlen_q,
+                         max_seqlen_kv, dq_buffer, dk_buffer, dv_buffer, dropout_p, softmax_scale, alibi_slopes,
+                         deterministic, window_size):
     assert dropout_p == 0, 'flash_attention_3 does not support dropout'
     assert alibi_slopes is None, 'flash_attention_3 does not support alibi_slopes'
     assert softmax_lse.shape[1] == q.shape[0]
@@ -309,9 +309,9 @@ def _fa3_varlen_backward(bwd_op, dout, q, k, v, out, softmax_lse, causal, cu_seq
     )
 
 
-def _fa2_varlen_backward(bwd_op, dout, q, k, v, out, softmax_lse, causal, cu_seqlens_q, cu_seqlens_kv,
-                         max_seqlen_q, max_seqlen_kv, dq_buffer, dk_buffer, dv_buffer, dropout_p, softmax_scale,
-                         alibi_slopes, deterministic, window_size):
+def _fa2_varlen_backward(bwd_op, dout, q, k, v, out, softmax_lse, causal, cu_seqlens_q, cu_seqlens_kv, max_seqlen_q,
+                         max_seqlen_kv, dq_buffer, dk_buffer, dv_buffer, dropout_p, softmax_scale, alibi_slopes,
+                         deterministic, window_size):
     # Same defaults-seeding trick as _fa2_varlen_forward for 2.x signature drift.
     params = get_default_args(bwd_op).copy()
     params.update({
@@ -372,13 +372,12 @@ def backward(
     window_size,
     backend='flash_attention_2',
 ):
-    cu_seqlens_q, cu_seqlens_kv, max_seqlen_q, max_seqlen_kv = _half_seq_params(
-        q.shape[0], k.shape[0], cu_seqlens, max_seqlen, block_seq_len)
+    cu_seqlens_q, cu_seqlens_kv, max_seqlen_q, max_seqlen_kv = _half_seq_params(q.shape[0], k.shape[0], cu_seqlens,
+                                                                                max_seqlen, block_seq_len)
     kind, _, bwd_op = _resolve_backend(backend)
     bwd_fn = _fa3_varlen_backward if kind == 'fa3' else _fa2_varlen_backward
-    bwd_fn(bwd_op, dout, q, k, v, out, softmax_lse, causal, cu_seqlens_q, cu_seqlens_kv, max_seqlen_q,
-           max_seqlen_kv, dq_buffer, dk_buffer, dv_buffer, dropout_p, softmax_scale, alibi_slopes, deterministic,
-           window_size)
+    bwd_fn(bwd_op, dout, q, k, v, out, softmax_lse, causal, cu_seqlens_q, cu_seqlens_kv, max_seqlen_q, max_seqlen_kv,
+           dq_buffer, dk_buffer, dv_buffer, dropout_p, softmax_scale, alibi_slopes, deterministic, window_size)
 
 
 def lse_grad(out, lse, block_out, block_lse, sig, grad_out, grad_lse):
@@ -563,9 +562,9 @@ def zigzag_ring_flash_attn_varlen_backward(
 
         if step == 0:
             backward(
-                block_dout.to(dout.dtype), q, k, v, block_out, block_lse, True, cu_seqlens, max_seqlen,
-                block_seq_len, dq_buffer, dk_buffer, dv_buffer, dropout_p, softmax_scale, alibi_slopes,
-                deterministic, window_size, backend)
+                block_dout.to(dout.dtype), q, k, v, block_out, block_lse, True, cu_seqlens, max_seqlen, block_seq_len,
+                dq_buffer, dk_buffer, dv_buffer, dropout_p, softmax_scale, alibi_slopes, deterministic, window_size,
+                backend)
             dq = dq_buffer.to(torch.float32)
             dk = dk_buffer.to(torch.float32)
             dv = dv_buffer.to(torch.float32)
@@ -709,20 +708,20 @@ class ZigZagRingFlashAttnVarlenFunc(torch.autograd.Function):
 
 
 def zigzag_ring_flash_attn_varlen_func(
-        q,
-        k,
-        v,
-        cu_seqlens,
-        max_seqlen,
-        dropout_p=0.0,
-        softmax_scale=None,
-        causal=False,
-        window_size=(-1, -1),
-        alibi_slopes=None,
-        deterministic=False,
-        return_attn_probs=False,
-        group=None,
-        backend='flash_attention_2',
+    q,
+    k,
+    v,
+    cu_seqlens,
+    max_seqlen,
+    dropout_p=0.0,
+    softmax_scale=None,
+    causal=False,
+    window_size=(-1, -1),
+    alibi_slopes=None,
+    deterministic=False,
+    return_attn_probs=False,
+    group=None,
+    backend='flash_attention_2',
 ):
     return ZigZagRingFlashAttnVarlenFunc.apply(
         q,

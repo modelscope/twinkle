@@ -1,7 +1,7 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 from __future__ import annotations
-import asyncio
 
+import asyncio
 from collections.abc import Callable
 from fastapi import Depends, FastAPI, Request
 from typing import TYPE_CHECKING
@@ -9,12 +9,13 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from .app import GatewayServer
 
-import twinkle.protocol.types as types
-from twinkle_server.checkpoint import create_checkpoint_manager, TrainingRunManager, validate_user_path
+from twinkle_server.checkpoint import TrainingRunManager, create_checkpoint_manager, validate_user_path
 from twinkle_server.exceptions import RequestRejectedError, ResourceNotFoundError
 from twinkle_server.lifecycle.envelope import envelope_from_record
 from twinkle_server.lifecycle.poll_config import long_poll_window
 from twinkle_server.middleware.auth import get_token_from_request
+
+import twinkle.protocol.types as types
 from twinkle.utils.logger import get_logger
 from .use_cases import delete_checkpoint, poll_future
 
@@ -169,7 +170,9 @@ def _register_gateway_twinkle_routes(app: FastAPI, self_fn: Callable[[], Gateway
     @app.delete(
         '/twinkle/training_runs/{run_id}/checkpoints/{checkpoint_id:path}',
         response_model=types.DeleteCheckpointResponse)
-    async def delete_run_checkpoint(request: Request, run_id: str, checkpoint_id: str,
+    async def delete_run_checkpoint(request: Request,
+                                    run_id: str,
+                                    checkpoint_id: str,
                                     missing_ok: bool = False) -> types.DeleteCheckpointResponse:
         """Delete a checkpoint, accepting an absent path only for an authorized training run."""
         token = get_token_from_request(request)
@@ -177,8 +180,7 @@ def _register_gateway_twinkle_routes(app: FastAPI, self_fn: Callable[[], Gateway
         if not validate_user_path(token, checkpoint_id):
             raise RequestRejectedError('Invalid checkpoint path: path traversal not allowed')
 
-        success = await asyncio.to_thread(
-            delete_checkpoint, token, run_id, checkpoint_id, missing_ok=missing_ok)
+        success = await asyncio.to_thread(delete_checkpoint, token, run_id, checkpoint_id, missing_ok=missing_ok)
         if not success:
             raise ResourceNotFoundError(f'Checkpoint {checkpoint_id} not found or access denied')
 
@@ -207,7 +209,7 @@ def _register_gateway_twinkle_routes(app: FastAPI, self_fn: Callable[[], Gateway
         training_run_manager = TrainingRunManager(token)
         checkpoint_manager = create_checkpoint_manager(token)
 
-        run = training_run_manager.get(run_id)
+        run = training_run_manager.get_with_permission(run_id)
         if not run:
             raise ResourceNotFoundError(f'Training run {run_id} not found or access denied')
 

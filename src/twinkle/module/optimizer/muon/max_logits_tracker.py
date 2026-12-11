@@ -107,8 +107,7 @@ class MaxLogitsTracker:
 
     #: Every FlashAttention entry starting with ``(q, k, v)``: dense, varlen, the shared forward
     #: (FA2 and FA3 name the varlen entries differently; wrap them all).
-    _FLASH_ENTRIES = ('flash_attn_func', 'flash_attn_varlen_func', '_flash_attn_forward',
-                      '_flash_attn_varlen_forward')
+    _FLASH_ENTRIES = ('flash_attn_func', 'flash_attn_varlen_func', '_flash_attn_forward', '_flash_attn_varlen_forward')
 
     @classmethod
     def _install_flash_attn(cls) -> None:
@@ -137,6 +136,7 @@ class MaxLogitsTracker:
 
     @classmethod
     def _wrap_flash(cls, original):
+
         def flash_attn(q, k, v, *args, **kwargs):
             with suppress(Exception):
                 # ``softmax_scale`` is read by keyword only; a positional one falls back to the

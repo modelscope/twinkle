@@ -42,8 +42,15 @@ class RouterReplay:
 
     _registry: dict[str, _RouterReplayState] = {}
 
-    def __init__(self, *, action, routed_experts=None, batch_size=1, manual_cleanup=False,
-                 replay_mask=None, model=None, apply_patch=None) -> None:
+    def __init__(self,
+                 *,
+                 action,
+                 routed_experts=None,
+                 batch_size=1,
+                 manual_cleanup=False,
+                 replay_mask=None,
+                 model=None,
+                 apply_patch=None) -> None:
         self._model = model
         self._unwrapped = None
         self._batch_size = batch_size
@@ -112,7 +119,7 @@ class RouterReplay:
         return RouterReplay._registry.get(block_name)
 
     @staticmethod
-    def resolve_router_replay_action(action: Any) -> Optional[RouterReplayAction]:
+    def resolve_router_replay_action(action: Any) -> RouterReplayAction | None:
         """Resolve a backend-neutral action token to this backend's ``RouterReplayAction`` enum.
 
         Callers MUST pass a plain string ('record' / 'replay_forward' / 'replay_backward'):
@@ -130,7 +137,7 @@ class RouterReplay:
         raise TypeError(f'router_replay_action must be a str, RouterReplayAction or None, got {type(action).__name__}.')
 
     @staticmethod
-    def resolve_router_replay_mode(mode: Any, *, allow_record: bool = False) -> Optional[RouterReplayAction]:
+    def resolve_router_replay_mode(mode: Any, *, allow_record: bool = False) -> RouterReplayAction | None:
         """Resolve the dev-side mode scalar (``'R2'`` / ``'R3'``) to this backend's replay action.
 
         ``'R3'`` always REPLAYS; ``'R2'`` RECORDS when *allow_record* (the capture pass) else

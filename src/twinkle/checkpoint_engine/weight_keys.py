@@ -25,7 +25,7 @@ def normalize_param_name(name: str, keep_base_layer: bool) -> str:
     return name
 
 
-def add_base_layer_suffix(name: str, model_keys: Optional[List[str]]) -> str:
+def add_base_layer_suffix(name: str, model_keys: list[str] | None) -> str:
     """Rename to the ``.base_layer.*`` variant whenever the sampler exposes it.
 
     vLLM (enable_lora) exposes only the ``.base_layer.*`` param for some LoRA-wrapped modules.
@@ -69,16 +69,17 @@ def record_weight_fingerprint(via: str, side: str, seq: int, name: str, tensor, 
     safe_tag = ''.join(ch if ch.isalnum() or ch in '-_' else '.' for ch in str(tag))
     path = os.path.join(root, f'weightsync.{via}.{side}{("." + safe_tag) if safe_tag else ""}.jsonl')
     with open(path, 'a') as handle:
-        handle.write(json.dumps({
-            'via': via,
-            'side': side,
-            'tag': str(tag),
-            'seq': seq,
-            'name': name,
-            'shape': list(tensor.shape),
-            'dtype': str(tensor.dtype),
-            'bits': bits_fingerprint(tensor),
-        }) + '\n')
+        handle.write(
+            json.dumps({
+                'via': via,
+                'side': side,
+                'tag': str(tag),
+                'seq': seq,
+                'name': name,
+                'shape': list(tensor.shape),
+                'dtype': str(tensor.dtype),
+                'bits': bits_fingerprint(tensor),
+            }) + '\n')
 
 
 def record_delta_flush_fingerprint(side: str, seq: int, named, rank) -> None:

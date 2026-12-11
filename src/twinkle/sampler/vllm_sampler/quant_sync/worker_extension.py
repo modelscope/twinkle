@@ -4,18 +4,13 @@ unchanged, only the load is bracketed with the scheme's stage/process pair (``__
 post-load patches before the model builds). A merged LoRA adapter rides the quantized base path;
 the incremental adapter channel never touches the quantized base."""
 from __future__ import annotations
+
 from typing import Any, Dict, List, Optional, Tuple
 
-from twinkle.sampler.vllm_sampler.vllm_worker_extension import TwinkleWorkerExtension
-
 from twinkle import get_logger
-from .manager import (
-    apply_vllm_quant_patches,
-    is_quantized_sync_model,
-    load_quanted_weights,
-    prepare_quanted_weights_for_loading,
-    process_quanted_weights_after_loading,
-)
+from twinkle.sampler.vllm_sampler.vllm_worker_extension import TwinkleWorkerExtension
+from .manager import (apply_vllm_quant_patches, is_quantized_sync_model, load_quanted_weights,
+                      prepare_quanted_weights_for_loading, process_quanted_weights_after_loading)
 
 logger = get_logger()
 
@@ -24,13 +19,13 @@ logger = get_logger()
 _LORA_NAME_MARKERS = ('lora_A', 'lora_B', 'lora_embedding')
 
 
-def _base_sync(peft_config: Optional[Dict], base_sync_done: bool) -> bool:
+def _base_sync(peft_config: dict | None, base_sync_done: bool) -> bool:
     """Whether this call transfers base weights rather than an adapter (``peft_config`` plus
     ``base_sync_done`` means only the adapter moved)."""
     return not (peft_config and base_sync_done)
 
 
-def _strip_adapter_weights(weights: List[Tuple[str, Any]]) -> List[Tuple[str, Any]]:
+def _strip_adapter_weights(weights: list[tuple[str, Any]]) -> list[tuple[str, Any]]:
     """Drop adapter tensors, mirroring twinkle's base-model filter."""
     return [(name, tensor) for name, tensor in weights if not any(marker in name for marker in _LORA_NAME_MARKERS)]
 
@@ -45,7 +40,7 @@ class QuantSyncWorkerExtension(TwinkleWorkerExtension):
 
     #: Opaque per-refit state returned by ``prepare_quanted_weights_for_loading``;
     #: None means no quantized refit is open (non-quantized engine, LoRA sync).
-    _quant_reload_state: Optional[Dict[str, Any]] = None
+    _quant_reload_state: dict[str, Any] | None = None
 
     def __new__(cls, *args, **kwargs):
         # The patched hooks run during the engine's initial weight load; this is the earliest
@@ -57,7 +52,7 @@ class QuantSyncWorkerExtension(TwinkleWorkerExtension):
 
     # Quantized-refit plumbing
 
-    def _quantized_base_sync(self, peft_config: Optional[Dict], base_sync_done: bool) -> bool:
+    def _quantized_base_sync(self, peft_config: dict | None, base_sync_done: bool) -> bool:
         """Whether this transfer has to be quantized on the way in."""
         if not _base_sync(peft_config, base_sync_done):
             return False
@@ -70,7 +65,7 @@ class QuantSyncWorkerExtension(TwinkleWorkerExtension):
                 logger.info('Detected a quantized rollout engine; base weight sync will quantize on the fly.')
         return cached
 
-    def _open_quant_reload(self, peft_config: Optional[Dict], base_sync_done: bool) -> bool:
+    def _open_quant_reload(self, peft_config: dict | None, base_sync_done: bool) -> bool:
         """Stage checkpoint-layout buffers for one base sync; returns whether it opened."""
         if not self._quantized_base_sync(peft_config, base_sync_done):
             return False
@@ -91,37 +86,39 @@ class QuantSyncWorkerExtension(TwinkleWorkerExtension):
     # Public API overrides
 
     def update_weights_from_ipc(self,
-                                peft_config: Optional[Dict] = None,
+                                peft_config: dict | None = None,
                                 base_sync_done: bool = False,
                                 use_shm: bool = False,
-                                zmq_handle: Optional[str] = None,
+                                zmq_handle: str | None = None,
                                 auth_key: str = '',
                                 independent: bool = False) -> None:
         """Load one bucketed transfer, quantizing a base sync before it lands."""
         opened = self._open_quant_reload(peft_config, base_sync_done)
         try:
             return super().update_weights_from_ipc(
-                peft_config=peft_config, base_sync_done=base_sync_done, use_shm=use_shm,
-                zmq_handle=zmq_handle, auth_key=auth_key, independent=independent)
+                peft_config=peft_config,
+                base_sync_done=base_sync_done,
+                use_shm=use_shm,
+                zmq_handle=zmq_handle,
+                auth_key=auth_key,
+                independent=independent)
         finally:
             if opened:
                 self._close_quant_reload()
 
     def load_synced_weights(self,
-                            weights: Dict[str, Any],
-                            peft_config: Optional[Dict] = None,
+                            weights: dict[str, Any],
+                            peft_config: dict | None = None,
                             base_sync_done: bool = False) -> None:
         """Dict-shaped sync path (older callers); same quantized bracket."""
         opened = self._open_quant_reload(peft_config, base_sync_done)
         try:
-            return super().load_synced_weights(
-                weights, peft_config=peft_config, base_sync_done=base_sync_done)
+            return super().load_synced_weights(weights, peft_config=peft_config, base_sync_done=base_sync_done)
         finally:
             if opened:
                 self._close_quant_reload()
 
-    def _load_weights(self, weights: List[Tuple[str, Any]], peft_config: Optional[Dict],
-                      base_sync_done: bool) -> None:
+    def _load_weights(self, weights: list[tuple[str, Any]], peft_config: dict | None, base_sync_done: bool) -> None:
         """Load one bucket; quantize it when a quantized base sync is open."""
         base = _strip_adapter_weights(weights)
         if not base:

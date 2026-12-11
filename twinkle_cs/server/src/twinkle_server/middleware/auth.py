@@ -1,12 +1,11 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 import secrets
-from typing import Any
-
 from fastapi import Request
 from fastapi.responses import JSONResponse
+from twinkle_server.identity import current_tenant_fingerprint, tenant_fingerprint
+from typing import Any
 
 from twinkle.protocol.headers import H_AUTH, H_AUTH_TWINKLE, H_CLIENT_ID, H_REQUEST_ID, H_SESSION_ID
-from twinkle_server.identity import current_tenant_fingerprint, tenant_fingerprint
 
 _OPENAI_COMPAT_SUFFIXES = ('/chat/completions', '/models')
 
@@ -33,7 +32,7 @@ def deny_without_api_key(request: Request, api_key: str | None) -> JSONResponse 
     return None
 
 
-def install_api_key_gate(app, api_key: str | None, *, open_suffixes: tuple[str, ...] = ('/healthz',)) -> None:
+def install_api_key_gate(app, api_key: str | None, *, open_suffixes: tuple[str, ...] = ('/healthz', )) -> None:
     """Register the Bearer gate as the OUTERMOST middleware of a deployment app.
 
     Registered after ``build_deployment_app``'s stack so a rejected request short-circuits

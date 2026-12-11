@@ -2,9 +2,8 @@
 from typing import TYPE_CHECKING, List, Literal, Union
 
 from twinkle import remote_class, remote_function
-
-from .base import Advantage
 from ._utils import apply_kl_in_reward, nanstd, reduce_rewards
+from .base import Advantage
 
 if TYPE_CHECKING:
     import torch
@@ -13,7 +12,7 @@ if TYPE_CHECKING:
 @remote_class(execute='first')
 class ReinforcePlusPlusAdvantage(Advantage):
 
-    @remote_function(execute='first', collect='first', lazy_collect=False, stash=(0,))
+    @remote_function(execute='first', collect='first', lazy_collect=False, stash=(0, ))
     def __call__(self, trajs, **kwargs):
         """Trajectories and forward lanes in, training-target columns out -- see :class:`Advantage`."""
         return self._call(trajs, **kwargs)
@@ -63,8 +62,8 @@ class ReinforcePlusPlusAdvantage(Advantage):
             std = nanstd(advantages).expand_as(advantages) if advantages.numel() > 1 else torch.zeros_like(advantages)
             advantages = advantages / (std + 1e-8)
         elif scale == 'group':
-            std = (nanstd(advantages.view(-1, K), dim=1).repeat_interleave(K) if K > 1
-                   else torch.zeros_like(advantages))
+            std = (
+                nanstd(advantages.view(-1, K), dim=1).repeat_interleave(K) if K > 1 else torch.zeros_like(advantages))
             advantages = advantages / (std + 1e-8)
 
         return torch.nan_to_num(advantages, nan=0.0).view(-1)

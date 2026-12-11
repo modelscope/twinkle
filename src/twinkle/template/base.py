@@ -1,53 +1,45 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 import inspect
+import json
+import numpy as np
 import os
 from collections.abc import Callable, Mapping
 from copy import copy, deepcopy
 from typing import TYPE_CHECKING, Any, Literal, Optional, Union
 
-import json
-import numpy as np
-from .contract.encoding import engine_input_ids, render_delta as render_delta_tokens
-from .contract.output import _reasoning_is_open, decode_output
-from twinkle.data_format import copy_trajectory
-
 from twinkle import remote_class
-from twinkle.data_format import InputFeature, Message, Trajectory
+from twinkle.data_format import InputFeature, Message, Trajectory, copy_trajectory
 from twinkle.hub import HubOperation
 from twinkle.utils import get_logger, load_image, to_device, trust_remote_code
-from .contract import EncodeIntent, EngineBackend, MaxLengthError, check_backend, resolve_intent
-from .contract.encoding import check_generation_prompt, normalize_token_fields, truncate_rows
-
-logger = get_logger()
-from .contract import (
-    DecodeContext,
-    DecodedResponse,
-    MediaBundle,
-    SHIFTED_FIELDS,
-    append_and_finalize,
-    feature_has_media,
-    shift_values,
-    split_reasoning,
-)
-from .contract.encoding import preserve_trajectory, project_sliced_messages
+from .contract import (SHIFTED_FIELDS, DecodeContext, DecodedResponse, EncodeIntent, EngineBackend, MaxLengthError,
+                       MediaBundle, append_and_finalize, check_backend, feature_has_media, resolve_intent, shift_values,
+                       split_reasoning)
+from .contract.encoding import (check_generation_prompt, engine_input_ids, normalize_token_fields, preserve_trajectory,
+                                project_sliced_messages)
+from .contract.encoding import render_delta as render_delta_tokens
+from .contract.encoding import truncate_rows
+from .contract.output import _reasoning_is_open, decode_output
 from .tools import ToolCallRegistry
 from .utils import TokenizeByRound, transfer_to_standard_message
+
+logger = get_logger()
 
 if TYPE_CHECKING:
     import torch
     from PIL import Image
 
 # Type aliases for multimodal data
-ImageInput = Union[str, "Image.Image", "torch.Tensor"]
-VideoInput = Union[str, list["Image.Image"], "torch.Tensor"]
-AudioInput = Union[str, np.ndarray, "torch.Tensor"]
+ImageInput = Union[str, 'Image.Image', 'torch.Tensor']
+VideoInput = Union[str, list['Image.Image'], 'torch.Tensor']
+AudioInput = Union[str, np.ndarray, 'torch.Tensor']
 
 # What an appended turn is to a trainer: the policy's own completion (scored, with log-probs),
 # a demonstration (scored, no log-prob -- SFT only), or context that no loss may touch.
-_APPEND_ROLES = ("completion", "demonstration", "context")
+_APPEND_ROLES = ('completion', 'demonstration', 'context')
 
 
 class _RegistryParser:
+
     def __init__(self, template):
         self.template = template
 
@@ -64,25 +56,25 @@ class _RegistryParser:
 @remote_class()
 class Template:
     media_types = frozenset()
-    reasoning_open_marker = "<think>"
-    reasoning_close_marker = "</think>"
+    reasoning_open_marker = '<think>'
+    reasoning_close_marker = '</think>'
 
     # Placeholder tokens in user text
-    image_placeholder: str = "<image>"
-    video_placeholder: str = "<video>"
-    audio_placeholder: str = "<audio>"
+    image_placeholder: str = '<image>'
+    video_placeholder: str = '<video>'
+    audio_placeholder: str = '<audio>'
 
     # Encode pipeline stages — class-level so deepcopy/dill fingerprints stay stable
     # and subclasses can override at class scope rather than re-assigning per instance.
     pre_pipeline_names: list[str] = [
-        "_add_default_system",
-        "_to_standard_reasoning_content",
-        "_build_standard_messages",
+        '_add_default_system',
+        '_to_standard_reasoning_content',
+        '_build_standard_messages',
     ]
     post_pipeline_names: list[str] = [
-        "_check_max_length",
-        "_add_attention_fields",
-        "_roll_labels",
+        '_check_max_length',
+        '_add_attention_fields',
+        '_roll_labels',
     ]
 
     placeholder_tokens = ()
@@ -101,7 +93,11 @@ class Template:
         default_system: str | None = None,
         enable_thinking: bool | None = None,
         media_types: set[Literal['image', 'video', 'audio']] | None = None,
-        *, processor=None, preserve_thinking=None, padding_side='right', **kwargs,
+        *,
+        processor=None,
+        preserve_thinking=None,
+        padding_side='right',
+        **kwargs,
     ):
         self.model_id = model_id or getattr(processor, 'name_or_path', None)
         self._processor_kwargs = dict(kwargs)
@@ -113,8 +109,9 @@ class Template:
                 raise ValueError('model_id or processor is required to construct a template')
             model_dir = HubOperation.download_model(model_id, ignore_model=True)
             from transformers import AutoConfig, AutoProcessor, AutoTokenizer
-            cls = AutoProcessor if any(os.path.exists(os.path.join(model_dir, name)) for name in
-                                       ('preprocessor_config.json', 'processor_config.json')) else AutoTokenizer
+            cls = AutoProcessor if any(
+                os.path.exists(os.path.join(model_dir, name))
+                for name in ('preprocessor_config.json', 'processor_config.json')) else AutoTokenizer
             processor = cls.from_pretrained(model_dir, **kwargs)
             self.config = AutoConfig.from_pretrained(model_dir, **kwargs)
         else:
@@ -126,18 +123,32 @@ class Template:
                     raise ValueError('processor must provide config or a model_id')
                 self.config = AutoConfig.from_pretrained(self.model_id, **kwargs)
         self.processor = processor
-        self._init_common(model_id=self.model_id, max_length=max_length, truncation_strategy=truncation_strategy,
-                          use_chat_template=use_chat_template, enable_thinking=enable_thinking,
-                          preserve_thinking=preserve_thinking, media_types=media_types, padding_side=padding_side)
+        self._init_common(
+            model_id=self.model_id,
+            max_length=max_length,
+            truncation_strategy=truncation_strategy,
+            use_chat_template=use_chat_template,
+            enable_thinking=enable_thinking,
+            preserve_thinking=preserve_thinking,
+            media_types=media_types,
+            padding_side=padding_side)
         self.default_system = default_system
         logger.info(f'default_system: {self.default_system!r}')
         logger.info(f'max_length: {self.max_length}')
         self._test_support_assistant_tokens_mask()
 
-    def _init_common(self, *, model_id=None, max_length=None, truncation_strategy='raise',
-                     use_chat_template=True, enable_thinking=None, preserve_thinking=None,
-                     media_types=None, padding_side='right'):
-        if max_length is not None and (isinstance(max_length, bool) or not isinstance(max_length, int) or max_length <= 0):
+    def _init_common(self,
+                     *,
+                     model_id=None,
+                     max_length=None,
+                     truncation_strategy='raise',
+                     use_chat_template=True,
+                     enable_thinking=None,
+                     preserve_thinking=None,
+                     media_types=None,
+                     padding_side='right'):
+        if max_length is not None and (isinstance(max_length, bool) or not isinstance(max_length, int)
+                                       or max_length <= 0):
             raise ValueError('max_length must be a positive integer or None')
         if truncation_strategy not in ('raise', 'left', 'right', 'split', 'delete'):
             raise ValueError(f'Invalid truncation_strategy: {truncation_strategy}')
@@ -158,22 +169,21 @@ class Template:
         self.padding_side = padding_side
         self.media_types = frozenset(media_types) if media_types is not None else self._infer_media_types()
 
-
     def parse_tool_call(self, decoded: str) -> list[dict[str, Any]]:
         """Parse tool calls from the assistant's decoded output; the first registered parser whose
         ``detect`` matches takes ownership (no nested re-extraction by other parsers)."""
-        parser = ToolCallRegistry.detect_first(decoded or "")
+        parser = ToolCallRegistry.detect_first(decoded or '')
         return parser.parse(decoded) if parser else []
 
     def clean_tool_call(self, decoded: str) -> str:
         """Strip tool-call markup using the same parser that ``parse_tool_call`` would pick."""
-        parser = ToolCallRegistry.detect_first(decoded or "")
-        return parser.clean(decoded) if parser else (decoded or "").rstrip()
+        parser = ToolCallRegistry.detect_first(decoded or '')
+        return parser.clean(decoded) if parser else (decoded or '').rstrip()
 
     def tool_call_errors(self, decoded: str) -> list[str]:
         """Why ``parse_tool_call`` returned fewer calls than the text asked for (same parser choice);
         empty when the reply carries no tool-call markup at all."""
-        parser = ToolCallRegistry.detect_first(decoded or "")
+        parser = ToolCallRegistry.detect_first(decoded or '')
         return parser.parse_errors(decoded) if parser else []
 
     @property
@@ -184,21 +194,21 @@ class Template:
 
     def _infer_media_types(self):
         media_types = set()
-        for media_type in ("image", "video", "audio"):
-            if getattr(self.config, f"{media_type}_token_id", None) is not None:
+        for media_type in ('image', 'video', 'audio'):
+            if getattr(self.config, f'{media_type}_token_id', None) is not None:
                 media_types.add(media_type)
-        if hasattr(self.processor, "image_processor"):
-            media_types.add("image")
-        if hasattr(self.processor, "video_processor"):
-            media_types.add("video")
-        if hasattr(self.processor, "audio_processor") or hasattr(self.processor, "feature_extractor"):
-            media_types.add("audio")
+        if hasattr(self.processor, 'image_processor'):
+            media_types.add('image')
+        if hasattr(self.processor, 'video_processor'):
+            media_types.add('video')
+        if hasattr(self.processor, 'audio_processor') or hasattr(self.processor, 'feature_extractor'):
+            media_types.add('audio')
         return frozenset(media_types)
 
     @property
     def tokenizer(self):
         tokenizer = self.processor
-        if hasattr(tokenizer, "tokenizer"):
+        if hasattr(tokenizer, 'tokenizer'):
             tokenizer = tokenizer.tokenizer
         return tokenizer
 
@@ -210,24 +220,34 @@ class Template:
         # Multimodal processors require standard content blocks.
         if self.is_multimodal:
             dummy_inputs = [
-                {"role": "user", "content": [{"type": "text", "text": "How are you?"}]},
-                {"role": "assistant", "content": [{"type": "text", "text": "Fine."}]},
+                {
+                    'role': 'user',
+                    'content': [{
+                        'type': 'text',
+                        'text': 'How are you?'
+                    }]
+                },
+                {
+                    'role': 'assistant',
+                    'content': [{
+                        'type': 'text',
+                        'text': 'Fine.'
+                    }]
+                },
             ]
         else:
             dummy_inputs = [
-                Message(role="user", content="How are you?"),
-                Message(role="assistant", content="Fine."),
+                Message(role='user', content='How are you?'),
+                Message(role='assistant', content='Fine.'),
             ]
         try:
             outputs = self.processor.apply_chat_template(
-                dummy_inputs, return_assistant_tokens_mask=True, return_dict=True, tokenize=True
-            )
+                dummy_inputs, return_assistant_tokens_mask=True, return_dict=True, tokenize=True)
             # Check if outputs is a dict (not all processors return dict even with return_dict=True)
-            if isinstance(outputs, dict) and "assistant_masks" in outputs:
-                assistant_masks = outputs["assistant_masks"]
-                self._template_support_assistant_tokens_mask = (
-                    0 < np.array(assistant_masks).sum() < len(assistant_masks)
-                )
+            if isinstance(outputs, dict) and 'assistant_masks' in outputs:
+                assistant_masks = outputs['assistant_masks']
+                self._template_support_assistant_tokens_mask = (0 < np.array(assistant_masks).sum() <
+                                                                len(assistant_masks))
             else:
                 # Processor doesn't support return_dict properly
                 self._template_support_assistant_tokens_mask = False
@@ -235,22 +255,22 @@ class Template:
             # If any error occurs during testing, fall back to not supporting
             self._template_support_assistant_tokens_mask = False
 
-    def preprocess_image(self, image: ImageInput) -> "Image.Image":
+    def preprocess_image(self, image: ImageInput) -> 'Image.Image':
         if isinstance(image, dict):
-            image = image.get("bytes") or image.get("path")
+            image = image.get('bytes') or image.get('path')
         return load_image(image)
 
-    def preprocess_video(self, video: VideoInput) -> list["Image.Image"]:
+    def preprocess_video(self, video: VideoInput) -> list['Image.Image']:
         return video
 
     def preprocess_audio(self, audio: AudioInput) -> np.ndarray:
         return audio
 
-    def preprocess_images(self, images: list[ImageInput]) -> list["Image.Image"]:
+    def preprocess_images(self, images: list[ImageInput]) -> list['Image.Image']:
         """Preprocess a list of images."""
         return [self.preprocess_image(img) for img in images]
 
-    def preprocess_videos(self, videos: list[VideoInput]) -> list[list["Image.Image"]]:
+    def preprocess_videos(self, videos: list[VideoInput]) -> list[list['Image.Image']]:
         """Preprocess a list of videos."""
         return [self.preprocess_video(video) for video in videos]
 
@@ -258,9 +278,9 @@ class Template:
         """Preprocess a list of audio clips."""
         return [self.preprocess_audio(audio) for audio in audios]
 
-    def _invoke_pre_pipeline(
-        self, trajectories: list[Trajectory], skip_stages: set[str] | None = None
-    ) -> list[Trajectory]:
+    def _invoke_pre_pipeline(self,
+                             trajectories: list[Trajectory],
+                             skip_stages: set[str] | None = None) -> list[Trajectory]:
         skip_stages = skip_stages or set()
         current = trajectories
         for pipeline_name in self.pre_pipeline_names:
@@ -298,7 +318,7 @@ class Template:
         prompt_input_feature: InputFeature,
         new_tokens: list[int],
         *,
-        appended_as: Literal["completion", "demonstration", "context"] = "completion",
+        appended_as: Literal['completion', 'demonstration', 'context'] = 'completion',
         tool_calls: list[dict[str, Any]] | None = None,
     ) -> InputFeature | None:
         if appended_as not in _APPEND_ROLES:
@@ -306,8 +326,8 @@ class Template:
         return append_and_finalize(
             prompt_input_feature,
             new_tokens,
-            scored=appended_as != "context",
-            sampled=appended_as == "completion",
+            scored=appended_as != 'context',
+            sampled=appended_as == 'completion',
             finalize=self.finalize_appended_features,
         )
 
@@ -316,11 +336,12 @@ class Template:
         if system is not None and trajectory['messages'][0].get('role') != 'system':
             trajectory['messages'].insert(0, Message(role='system', content=system))
         if self.use_chat_template and self.default_system:
-            if trajectory["messages"][0]["role"] == "user":
-                trajectory["messages"].insert(0, Message(role="system", content=self.default_system))
+            if trajectory['messages'][0]['role'] == 'user':
+                trajectory['messages'].insert(0, Message(role='system', content=self.default_system))
         return [trajectory]
 
     def _to_standard_reasoning_content(self, trajectory: Trajectory) -> list[Trajectory]:
+
         def _extract_reasoning_content(messages: list[Message]) -> list[Message]:
             result = []
             for message in messages:
@@ -328,31 +349,31 @@ class Template:
                     result.append(message)
                     continue
                 message = message.copy()
-                if message.get("role") == "assistant":
-                    content = message.get("content", "")
-                    if "reasoning_content" not in message and isinstance(content, str):
+                if message.get('role') == 'assistant':
+                    content = message.get('content', '')
+                    if 'reasoning_content' not in message and isinstance(content, str):
                         reasoning_content, new_content = split_reasoning(
                             content,
                             open_marker=self.reasoning_open_marker,
                             close_marker=self.reasoning_close_marker,
                         )
                         if reasoning_content is not None:
-                            message["reasoning_content"] = reasoning_content
-                            message["content"] = new_content
+                            message['reasoning_content'] = reasoning_content
+                            message['content'] = new_content
                     # Always emit string (never None/missing) — keeps PyArrow struct schema
                     # stable across shards; empty string renders identically to None in jinja.
-                    if not isinstance(message.get("reasoning_content"), str):
-                        message["reasoning_content"] = ""
+                    if not isinstance(message.get('reasoning_content'), str):
+                        message['reasoning_content'] = ''
 
                 result.append(message)
 
             return result
 
-        trajectory["messages"] = _extract_reasoning_content(trajectory["messages"])
+        trajectory['messages'] = _extract_reasoning_content(trajectory['messages'])
         return [trajectory]
 
     def set_mm_position_ids(self, input_feature: InputFeature):
-        return np.arange(len(input_feature["input_ids"]))
+        return np.arange(len(input_feature['input_ids']))
 
     def _engine_input_ids(self, input_ids):
         return input_ids
@@ -363,19 +384,23 @@ class Template:
         return tuple(int(token) for token in input_ids)
 
     def _check_max_length(self, input_feature: InputFeature) -> list[InputFeature]:
-        return truncate_rows(input_feature, self.max_length, self.truncation_strategy,
-                             placeholder_tokens=self.placeholder_tokens, multimodal=self.is_multimodal,
-                             supervised=self.task_type == 'causal_lm')
+        return truncate_rows(
+            input_feature,
+            self.max_length,
+            self.truncation_strategy,
+            placeholder_tokens=self.placeholder_tokens,
+            multimodal=self.is_multimodal,
+            supervised=self.task_type == 'causal_lm')
 
     def _add_attention_fields(self, input_feature: InputFeature) -> list[InputFeature]:
-        if "input_ids" not in input_feature:
+        if 'input_ids' not in input_feature:
             return [input_feature]
         input_feature['attention_mask'] = [1] * len(input_feature['input_ids'])
         input_feature['length'] = len(input_feature['input_ids'])
         return [normalize_token_fields(self.prepare_row(input_feature))]
 
     def _roll_labels(self, input_feature: InputFeature) -> list[InputFeature]:
-        if "input_ids" not in input_feature:
+        if 'input_ids' not in input_feature:
             return [input_feature]
         if self.task_type != 'causal_lm':
             return [input_feature]
@@ -394,7 +419,7 @@ class Template:
             audios: Trajectory-level audios
         """
         # Determine format: list or string (check first non-system message)
-        is_list_format = any(isinstance(m.get("content"), list) for m in messages if m.get("role") != "system")
+        is_list_format = any(isinstance(m.get('content'), list) for m in messages if m.get('role') != 'system')
 
         if is_list_format:
             return self._process_mm_list_format(messages, images, videos, audios)
@@ -409,15 +434,15 @@ class Template:
 
         for idx, message in enumerate(messages):
             message = copy(message)
-            content = message.get("content")
+            content = message.get('content')
 
-            if message.get("role") == "user" and first_user_idx is None:
+            if message.get('role') == 'user' and first_user_idx is None:
                 first_user_idx = idx
 
             # Non-user messages: convert to list format but don't consume iterator
-            if message.get("role") != "user":
+            if message.get('role') != 'user':
                 if isinstance(content, str):
-                    message["content"] = [{"type": "text", "text": content}] if content else []
+                    message['content'] = [{'type': 'text', 'text': content}] if content else []
                 new_messages.append(message)
                 continue
 
@@ -426,93 +451,87 @@ class Template:
                 for block in content:
                     if not isinstance(block, dict):
                         continue
-                    btype = block.get("type")
+                    btype = block.get('type')
                     # Unwrap OpenAI vision/audio parts ({"type": "image_url", "image_url": {"url": ...}})
                     # to twinkle's {"type": <media>, "url": ...}, or the media is silently dropped.
-                    if btype in ("image_url", "video_url", "audio_url"):
+                    if btype in ('image_url', 'video_url', 'audio_url'):
                         payload = block.pop(btype, None) or {}
-                        block["url"] = payload.get("url") if isinstance(payload, dict) else payload
-                        btype = block["type"] = btype[:-4]
+                        block['url'] = payload.get('url') if isinstance(payload, dict) else payload
+                        btype = block['type'] = btype[:-4]
                     # Check if block has inline data
-                    has_data = any(block.get(k) for k in (btype, "url", "path"))
+                    has_data = any(block.get(k) for k in (btype, 'url', 'path'))
                     if has_data:
                         # Preprocess inline URL
-                        for key in (btype, "url", "path"):
+                        for key in (btype, 'url', 'path'):
                             if key and block.get(key) is not None:
-                                block[key] = getattr(self, f"preprocess_{btype}", lambda x: x)(block[key])
+                                block[key] = getattr(self, f'preprocess_{btype}', lambda x: x)(block[key])
                                 break
-                    elif btype == "image":
+                    elif btype == 'image':
                         url = next(img_iter, None)
                         if url:
-                            block["url"] = url
-                    elif btype == "video":
+                            block['url'] = url
+                    elif btype == 'video':
                         url = next(vid_iter, None)
                         if url:
-                            block["url"] = url
-                    elif btype == "audio":
+                            block['url'] = url
+                    elif btype == 'audio':
                         url = next(aud_iter, None)
                         if url:
-                            block["url"] = url
+                            block['url'] = url
             elif isinstance(content, str):
                 # Convert string content to list format
-                message["content"] = [{"type": "text", "text": content}] if content else []
+                message['content'] = [{'type': 'text', 'text': content}] if content else []
 
             new_messages.append(message)
 
         # Prepend remaining media to first user message
         if first_user_idx is not None:
-            prepend = [{"type": "image", "url": u} for u in img_iter]
-            prepend += [{"type": "video", "url": u} for u in vid_iter]
-            prepend += [{"type": "audio", "url": u} for u in aud_iter]
+            prepend = [{'type': 'image', 'url': u} for u in img_iter]
+            prepend += [{'type': 'video', 'url': u} for u in vid_iter]
+            prepend += [{'type': 'audio', 'url': u} for u in aud_iter]
             if prepend:
                 msg = new_messages[first_user_idx]
-                content = msg.get("content", [])
+                content = msg.get('content', [])
                 if not isinstance(content, list):
-                    content = [{"type": "text", "text": content}] if content else []
-                msg["content"] = prepend + content
+                    content = [{'type': 'text', 'text': content}] if content else []
+                msg['content'] = prepend + content
 
         return new_messages
 
     def _process_mm_string_format(self, messages: list, images: list, videos: list, audios: list) -> list:
         """Process string format content with trajectory-level media."""
         placeholders = [getattr(self, f'{kind}_placeholder') for kind in ('image', 'video', 'audio')]
-        image_placeholder, video_placeholder, audio_placeholder = [
-            value[0] if isinstance(value, (list, tuple)) else value for value in placeholders]
+        image_placeholder, video_placeholder, audio_placeholder = (
+            value[0] if isinstance(value, (list, tuple)) else value for value in placeholders)
         # Count total placeholders across all messages
         total_img = sum(
-            m.get("content", "").count(image_placeholder)
-            for m in messages
-            if isinstance(m.get("content"), str) and m.get("role") != "system"
-        )
+            m.get('content', '').count(image_placeholder) for m in messages
+            if isinstance(m.get('content'), str) and m.get('role') != 'system')
         total_vid = sum(
-            m.get("content", "").count(video_placeholder)
-            for m in messages
-            if isinstance(m.get("content"), str) and m.get("role") != "system"
-        )
+            m.get('content', '').count(video_placeholder) for m in messages
+            if isinstance(m.get('content'), str) and m.get('role') != 'system')
         total_aud = sum(
-            m.get("content", "").count(audio_placeholder)
-            for m in messages
-            if isinstance(m.get("content"), str) and m.get("role") != "system"
-        )
+            m.get('content', '').count(audio_placeholder) for m in messages
+            if isinstance(m.get('content'), str) and m.get('role') != 'system')
 
         img_missing = len(images) - total_img
         vid_missing = len(videos) - total_vid
         aud_missing = len(audios) - total_aud
 
         # Find first user message index
-        first_user_idx = next((i for i, m in enumerate(messages) if m.get("role") == "user"), None)
+        first_user_idx = next((i for i, m in enumerate(messages) if m.get('role') == 'user'), None)
 
         new_messages = []
         img_iter, vid_iter, aud_iter = iter(images), iter(videos), iter(audios)
 
         for idx, message in enumerate(messages):
             message = copy(message)
-            content = message.get("content", "")
+            content = message.get('content', '')
 
             # Non-user messages: convert to list format but don't consume iterator
-            if message.get("role") != "user":
+            if message.get('role') != 'user':
                 if isinstance(content, str):
-                    message["content"] = [{"type": "text", "text": content}] if content else []
+                    message['content'] = [{'type': 'text', 'text': content}] if content else []
                 new_messages.append(message)
                 continue
 
@@ -539,14 +558,13 @@ class Template:
             msg_videos = [next(vid_iter, None) for _ in range(msg_vid_count)]
             msg_audios = [next(aud_iter, None) for _ in range(msg_aud_count)]
 
-            message["content"] = content
-            message["images"] = [i for i in msg_images if i is not None]
-            message["videos"] = [v for v in msg_videos if v is not None]
-            message["audios"] = [a for a in msg_audios if a is not None]
+            message['content'] = content
+            message['images'] = [i for i in msg_images if i is not None]
+            message['videos'] = [v for v in msg_videos if v is not None]
+            message['audios'] = [a for a in msg_audios if a is not None]
 
-            message = transfer_to_standard_message(
-                message, image_placeholder, video_placeholder, audio_placeholder, self.is_multimodal
-            )
+            message = transfer_to_standard_message(message, image_placeholder, video_placeholder, audio_placeholder,
+                                                   self.is_multimodal)
 
             new_messages.append(message)
 
@@ -554,68 +572,65 @@ class Template:
 
     def _build_standard_messages(self, trajectory: Trajectory) -> list[Trajectory]:
         # Extract trajectory-level media
-        extracted_images = trajectory.pop("images", None) or [
-            img for msg in trajectory["messages"] for img in msg.get("images", []) or []
-        ]
-        extracted_videos = trajectory.pop("videos", None) or [
-            video for msg in trajectory["messages"] for video in msg.get("videos", []) or []
-        ]
-        extracted_audios = trajectory.pop("audios", None) or [
-            audio for msg in trajectory["messages"] for audio in msg.get("audios", []) or []
-        ]
+        extracted_images = trajectory.pop(
+            'images', None) or [img for msg in trajectory['messages'] for img in msg.get('images', []) or []]
+        extracted_videos = trajectory.pop(
+            'videos', None) or [video for msg in trajectory['messages'] for video in msg.get('videos', []) or []]
+        extracted_audios = trajectory.pop(
+            'audios', None) or [audio for msg in trajectory['messages'] for audio in msg.get('audios', []) or []]
         images = self.preprocess_images(extracted_images)
         videos = self.preprocess_videos(extracted_videos)
         audios = self.preprocess_audios(extracted_audios)
 
-        trajectory["messages"] = self._process_mm_messages(trajectory["messages"], images, videos, audios)
+        trajectory['messages'] = self._process_mm_messages(trajectory['messages'], images, videos, audios)
         if not self.is_multimodal:
-            for message in trajectory["messages"]:
-                c = message.get("content")
+            for message in trajectory['messages']:
+                c = message.get('content')
                 if isinstance(c, list):
-                    message['content'] = ''.join(block.get('text', '') for block in c
-                                                if isinstance(block, dict) and block.get('type') == 'text')
+                    message['content'] = ''.join(
+                        block.get('text', '') for block in c if isinstance(block, dict) and block.get('type') == 'text')
         return [trajectory]
 
     @staticmethod
     def decode_tool_calls(message: dict[str, Any]) -> dict[str, Any]:
         """Return ``message`` with ``tool_calls`` in the shape a chat template renders: JSON-string
         arguments become objects (unparseable ones become ``{}``); messages without calls pass through."""
-        tool_calls = message.get("tool_calls")
+        tool_calls = message.get('tool_calls')
         if isinstance(tool_calls, str):
             tool_calls = json.loads(tool_calls) if tool_calls else []
         elif not tool_calls:
             return message
         decoded = []
         for tool_call in tool_calls:
-            fn = tool_call["function"]
-            args = fn["arguments"]
+            fn = tool_call['function']
+            args = fn['arguments']
             if isinstance(args, dict):
                 value = args
             elif isinstance(args, str):
                 value = json.loads(args) if args.strip() else {}
             else:
                 value = {}
-            decoded.append({**tool_call, "function": {**fn, "arguments": value}})
-        return {**message, "tool_calls": decoded}
+            decoded.append({**tool_call, 'function': {**fn, 'arguments': value}})
+        return {**message, 'tool_calls': decoded}
 
     @staticmethod
     def _collapse_system_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Merge every system message into one leading message (blank-line-joined): most chat
         templates accept exactly one system message at the beginning. Non-system messages keep
         their relative order."""
-        system_msgs = [m for m in messages if m.get("role") == "system"]
+        system_msgs = [m for m in messages if m.get('role') == 'system']
         if not system_msgs:
             return messages
         if len(system_msgs) == 1 and messages[0] is system_msgs[0]:
             return messages
-        contents = [m.get("content") for m in system_msgs]
+        contents = [m.get('content') for m in system_msgs]
         if all(isinstance(c, str) for c in contents):
-            merged_content = "\n\n".join(c for c in contents if c)
+            merged_content = '\n\n'.join(c for c in contents if c)
         else:
             blocks: list[dict[str, Any]] = []
             for c in contents:
                 if isinstance(c, str):
-                    new = [{"type": "text", "text": c}] if c else []
+                    new = [{'type': 'text', 'text': c}] if c else []
                 elif isinstance(c, list):
                     new = [b for b in c if isinstance(b, dict)]
                 else:
@@ -623,12 +638,12 @@ class Template:
                 # Blank-line-join the system messages, mirroring the string path above and the
                 # swift encoder's "\n\n" join.
                 if blocks and new:
-                    blocks.append({"type": "text", "text": "\n\n"})
+                    blocks.append({'type': 'text', 'text': '\n\n'})
                 blocks.extend(new)
             merged_content = blocks
         merged = dict(system_msgs[0])
-        merged["content"] = merged_content
-        rest = [m for m in messages if m.get("role") != "system"]
+        merged['content'] = merged_content
+        rest = [m for m in messages if m.get('role') != 'system']
         return [merged, *rest]
 
     def render_delta(
@@ -640,7 +655,7 @@ class Template:
         gen_prompt_after: bool,
         tools: list[dict[str, Any]] | None = None,
         engine: bool = False,
-        backend: str = "vllm",
+        backend: str = 'vllm',
     ) -> list[int]:
         check_backend(backend)
         messages_before = [self.decode_tool_calls(message) for message in messages_before]
@@ -660,7 +675,9 @@ class Template:
                 tokenize=False,
                 add_generation_prompt=add_generation_prompt,
                 preserve_thinking=True,
-                **({'enable_thinking': self.enable_thinking} if self._explicit_enable_thinking else {}),
+                **({
+                    'enable_thinking': self.enable_thinking
+                } if self._explicit_enable_thinking else {}),
             )
 
         def encode(text: str) -> list[int]:
@@ -682,16 +699,17 @@ class Template:
             kwargs.setdefault('enable_thinking', self.enable_thinking)
         if self.preserve_thinking is not None:
             kwargs.setdefault('preserve_thinking', self.preserve_thinking)
-        messages = [dict(message) for message in trajectory["messages"]]
+        messages = [dict(message) for message in trajectory['messages']]
         messages = self._collapse_system_messages(messages)
         # Arrow serialization may pad content blocks with null keys; Jinja checks key presence,
         # so strip the phantom keys to keep token counts right.
         for msg in messages:
-            if not isinstance(msg.get("content"), list):
+            if not isinstance(msg.get('content'), list):
                 continue
-            msg["content"] = [
-                {k: v for k, v in b.items() if v is not None} for b in msg["content"] if isinstance(b, dict)
-            ]
+            msg['content'] = [{
+                k: v
+                for k, v in b.items() if v is not None
+            } for b in msg['content'] if isinstance(b, dict)]
         messages = [self.decode_tool_calls(msg) for msg in messages]
         return messages, kwargs
 
@@ -699,12 +717,14 @@ class Template:
         messages, kwargs = self._prepare_chat_template(trajectory, **kwargs)
         # ``tool_calls`` / ``tools`` are already OpenAI-shaped (see
         # :mod:`twinkle.data_format.message`); pass them through verbatim.
-        tools = list(trajectory.get("tools") or [])
+        tools = list(trajectory.get('tools') or [])
 
         # Processor knobs go through ``processor_kwargs``: transformers < 5.23 REPLACES the processor's
         # kwargs with top-level non-template kwargs. tokenize/return_dict/return_tensors stay top level.
-        processor_kwargs = {**(trajectory.get('mm_processor_kwargs') or {}),
-                            **(kwargs.pop('processor_kwargs', None) or {})}
+        processor_kwargs = {
+            **(trajectory.get('mm_processor_kwargs') or {}),
+            **(kwargs.pop('processor_kwargs', None) or {})
+        }
         processor_kwargs.setdefault('padding', False)
         kwargs.setdefault('tokenize', True)
         kwargs.setdefault('return_dict', True)
@@ -718,8 +738,12 @@ class Template:
         return self.processor.apply_chat_template(
             messages, tools=tools or None, add_generation_prompt=add_generation_prompt, **kwargs)
 
-    def _encode_messages(self, trajectory: Trajectory, add_generation_prompt: bool = False,
-                         *, with_labels: bool = True, **kwargs) -> InputFeature:
+    def _encode_messages(self,
+                         trajectory: Trajectory,
+                         add_generation_prompt: bool = False,
+                         *,
+                         with_labels: bool = True,
+                         **kwargs) -> InputFeature:
         """Encode a single trajectory's messages into InputFeature."""
         # Collapse system messages BEFORE labeling: TokenizeByRound locates assistant boundaries by
         # prefix-encode length, so full and prefix encodes must see the same message sequence.
@@ -732,43 +756,41 @@ class Template:
         if self.use_chat_template:
             if add_generation_prompt or not with_labels:
                 encoded = self._apply_chat_template(trajectory, add_generation_prompt=add_generation_prompt, **kwargs)
-                if "input_ids" in encoded:
-                    input_ids = encoded.pop("input_ids")
-                    if hasattr(input_ids, "squeeze"):
+                if 'input_ids' in encoded:
+                    input_ids = encoded.pop('input_ids')
+                    if hasattr(input_ids, 'squeeze'):
                         input_ids = input_ids.squeeze(0)
                     labels = None
             elif self._template_support_assistant_tokens_mask:
                 encoded = self._apply_chat_template(
-                    trajectory, return_assistant_tokens_mask=kwargs.get("tokenize", True), **kwargs
-                )
-                if "input_ids" in encoded:
-                    input_ids = encoded.pop("input_ids")
-                    assistant_masks = encoded.pop("assistant_masks")
+                    trajectory, return_assistant_tokens_mask=kwargs.get('tokenize', True), **kwargs)
+                if 'input_ids' in encoded:
+                    input_ids = encoded.pop('input_ids')
+                    assistant_masks = encoded.pop('assistant_masks')
                     # _apply_chat_template returns batched tensors ([1, T]); strip the batch dim
                     # so downstream `len(input_ids)` reflects sequence length, not 1.
-                    if hasattr(input_ids, "squeeze"):
+                    if hasattr(input_ids, 'squeeze'):
                         input_ids = input_ids.squeeze(0)
-                    if hasattr(assistant_masks, "squeeze"):
+                    if hasattr(assistant_masks, 'squeeze'):
                         assistant_masks = assistant_masks.squeeze(0)
                     labels = np.where(assistant_masks, input_ids, -100)
             else:
-                if kwargs.get("tokenize", True):
+                if kwargs.get('tokenize', True):
                     input_ids, labels, encoded = TokenizeByRound.tokenize_with_assistant_labels(
-                        self.tokenizer, self._apply_chat_template, trajectory, **kwargs
-                    )
+                        self.tokenizer, self._apply_chat_template, trajectory, **kwargs)
                 else:
                     encoded = self._apply_chat_template(trajectory, **kwargs)
         else:
-            assert len(trajectory["messages"]) == 1 and trajectory["messages"][0]["role"] == "user"
-            text = trajectory["messages"][0]["content"]
+            assert len(trajectory['messages']) == 1 and trajectory['messages'][0]['role'] == 'user'
+            text = trajectory['messages'][0]['content']
             if isinstance(text, list):
                 # A multimodal-family checkpoint reaches this branch with a block list; a raw
                 # tokenizer consumes text only: join text blocks and fail loudly on media.
-                media_types = [block.get("type") for block in text if block.get("type") != "text"]
+                media_types = [block.get('type') for block in text if block.get('type') != 'text']
                 if media_types:
-                    raise ValueError(f"use_chat_template=False cannot encode media content blocks: {media_types}. "
-                                     "Use a chat template to encode multimodal inputs.")
-                text = "".join(block.get("text") or "" for block in text)
+                    raise ValueError(f'use_chat_template=False cannot encode media content blocks: {media_types}. '
+                                     'Use a chat template to encode multimodal inputs.')
+                text = ''.join(block.get('text') or '' for block in text)
             if kwargs.pop('tokenize', True):
                 input_ids = self.tokenizer.encode(text, **kwargs)
                 encoded = {}
@@ -794,8 +816,14 @@ class Template:
         return input_feature
 
     def encode(
-        self, sample=None, add_generation_prompt=None, *, intent=None,
-        engine='vllm', return_length=False, **kwargs,
+        self,
+        sample=None,
+        add_generation_prompt=None,
+        *,
+        intent=None,
+        engine='vllm',
+        return_length=False,
+        **kwargs,
     ):
         sample = self._encode_argument(sample, kwargs)
         check_backend(engine)
@@ -808,21 +836,36 @@ class Template:
             chosen = copy_trajectory(sample.chosen)
             if sample.margin is not None:
                 chosen['margin'] = sample.margin
-            sample = {'chosen': chosen, 'rejected': sample.rejected,
-                      **({'margin': float(sample.margin)} if sample.margin is not None else {})}
+            sample = {
+                'chosen': chosen,
+                'rejected': sample.rejected,
+                **({
+                    'margin': float(sample.margin)
+                } if sample.margin is not None else {})
+            }
         elif isinstance(sample, KTOSample):
             if not intent.with_labels:
                 raise ValueError(f'A preference sample encodes only under a labelled intent, got {intent}.')
-            sample = {'chosen': {**sample.conversation, 'label': sample.label},
-                      'rejected': sample.rejected, 'label': bool(sample.label)}
+            sample = {
+                'chosen': {
+                    **sample.conversation, 'label': sample.label
+                },
+                'rejected': sample.rejected,
+                'label': bool(sample.label)
+            }
         nested = self._get_trajectory_keys(sample, False) if isinstance(sample, Mapping) else []
         if nested:
             if self.truncation_strategy == 'split':
                 raise ValueError('preference encoding does not support truncation_strategy="split".')
             result = copy_trajectory(sample)
             for key in nested:
-                result[key] = self.encode(sample[key], add_generation_prompt, intent=intent,
-                                          engine=engine, return_length=return_length, **kwargs)
+                result[key] = self.encode(
+                    sample[key],
+                    add_generation_prompt,
+                    intent=intent,
+                    engine=engine,
+                    return_length=return_length,
+                    **kwargs)
                 if not isinstance(result[key], Mapping):
                     raise ValueError('paired trajectory encoding requires exactly one result per side')
             if return_length:
@@ -848,11 +891,11 @@ class Template:
         output = []
         options = {**(source.get('chat_template_kwargs') or {}), **kwargs}
         if self.use_chat_template:
-            options.setdefault('preserve_thinking', self.preserve_thinking
-                               if self.preserve_thinking is not None else intent.with_labels)
+            options.setdefault('preserve_thinking',
+                               self.preserve_thinking if self.preserve_thinking is not None else intent.with_labels)
         for rendered in self._invoke_pre_pipeline([copy_trajectory(source)]):
-            encoded = self._encode_messages(rendered, add_generation_prompt=intent.add_generation_prompt,
-                                            with_labels=intent.with_labels, **options)
+            encoded = self._encode_messages(
+                rendered, add_generation_prompt=intent.add_generation_prompt, with_labels=intent.with_labels, **options)
             original_ids = list(encoded.get('input_ids', ()))
             if not intent.with_labels:
                 for key in SHIFTED_FIELDS:
@@ -868,16 +911,21 @@ class Template:
                     kept = result.pop('_kept_token_indices', None)
                     result.pop('_original_input_ids', None)
                     if kept is not None:
+
                         def render_prefix(messages):
                             row = copy_trajectory(source)
                             row['messages'] = messages
                             renderer = self.replace(max_length=None)
                             row = renderer._invoke_pre_pipeline([row])[0]
                             return renderer._encode_messages(row, add_generation_prompt=False, **options)['input_ids']
+
                         # Project onto the COLLAPSED messages: original_ids and render_prefix are
                         # renders of the collapsed sequence, so spans must be recovered against it.
                         result['messages'] = project_sliced_messages(
-                            rendered['messages'], original_ids, kept, render_prefix=render_prefix,
+                            rendered['messages'],
+                            original_ids,
+                            kept,
+                            render_prefix=render_prefix,
                             span_cache=span_cache,
                             decode=lambda values: self.tokenizer.decode(values, skip_special_tokens=True))
                     engine_ids = list(self._engine_ids_tuple(self._engine_input_ids(ids)))
@@ -931,7 +979,7 @@ class Template:
 
     def _is_trajectory(self, obj: Any) -> bool:
         """Check if an object is a Trajectory (has 'messages' key)."""
-        return isinstance(obj, Mapping) and "messages" in obj
+        return isinstance(obj, Mapping) and 'messages' in obj
 
     def _get_trajectory_keys(self, trajectories: Mapping, is_columnar: bool) -> list[str]:
         """Get keys whose values are lists of Trajectories."""
@@ -949,8 +997,14 @@ class Template:
         return keys
 
     def batch_encode(
-        self, trajectories, add_generation_prompt=None, *, intent=None,
-        engine='vllm', return_length=False, **kwargs,
+        self,
+        trajectories,
+        add_generation_prompt=None,
+        *,
+        intent=None,
+        engine='vllm',
+        return_length=False,
+        **kwargs,
     ):
         check_backend(engine)
         resolve_intent(intent, add_generation_prompt)
@@ -959,8 +1013,8 @@ class Template:
         output = []
         for row in rows:
             try:
-                result = self.encode(row, add_generation_prompt, intent=intent,
-                                     engine=engine, return_length=return_length, **kwargs)
+                result = self.encode(
+                    row, add_generation_prompt, intent=intent, engine=engine, return_length=return_length, **kwargs)
                 output.extend(result if isinstance(result, list) else [result])
             except MaxLengthError:
                 if self.truncation_strategy != 'delete':
@@ -972,7 +1026,7 @@ class Template:
         return output
 
     def format_trajectory(self, trajectory: Trajectory, add_default_system: bool = False) -> Trajectory:
-        skip = set() if add_default_system else {"_add_default_system"}
+        skip = set() if add_default_system else {'_add_default_system'}
         return self._invoke_pre_pipeline([copy_trajectory(trajectory)], skip_stages=skip)[0]
 
     def check(self, trajectory: Trajectory) -> Trajectory | None:
@@ -996,9 +1050,11 @@ class Template:
             output.append(self.check(trajectory))
         return output
 
-    def encode_prompt(
-        self, sample: Trajectory, *, backend: str = 'vllm', add_generation_prompt: bool = True
-    ) -> Trajectory:
+    def encode_prompt(self,
+                      sample: Trajectory,
+                      *,
+                      backend: str = 'vllm',
+                      add_generation_prompt: bool = True) -> Trajectory:
         intent = EncodeIntent(add_generation_prompt, False, True)
         feature = self.encode(sample, intent=intent, engine=backend)
         if not isinstance(feature, dict):
@@ -1008,8 +1064,13 @@ class Template:
         return feature
 
     def append_completion(
-        self, prompt: Trajectory, tokens: list[int], *, appended_as: str = 'completion',
-        tool_calls: list[dict[str, Any]] | None = None, message: Message | None = None,
+        self,
+        prompt: Trajectory,
+        tokens: list[int],
+        *,
+        appended_as: str = 'completion',
+        tool_calls: list[dict[str, Any]] | None = None,
+        message: Message | None = None,
     ) -> Trajectory:
         """Grow ``prompt`` by one assistant turn of ``tokens``.
 
@@ -1028,10 +1089,12 @@ class Template:
             raise MaxLengthError('appended completion exceeds max_length under delete truncation strategy')
         if message is None:
             response = self.decode_message(
-                tokens, parse_tool_calls=tool_calls is None,
-                reasoning_started=(prefix['reasoning_started'] if 'reasoning_started' in prefix
-                                   else self._reasoning_started(prefix['input_ids'])),
-                tools=list(prefix.get('tools') or ()), structured_calls=tool_calls,
+                tokens,
+                parse_tool_calls=tool_calls is None,
+                reasoning_started=(prefix['reasoning_started']
+                                   if 'reasoning_started' in prefix else self._reasoning_started(prefix['input_ids'])),
+                tools=list(prefix.get('tools') or ()),
+                structured_calls=tool_calls,
             )
             message = Message(role='assistant', content=response.content)
             if response.reasoning_content is not None:
@@ -1056,15 +1119,18 @@ class Template:
     def _reasoning_started(self, input_ids) -> bool:
         return _reasoning_is_open(input_ids, self.tokenizer, self.reasoning_open_marker, self.reasoning_close_marker)
 
-    def decode_message(
-        self, token_ids: list[int], *, context: DecodeContext | None = None, structured_calls=None, **kwargs
-    ) -> DecodedResponse:
+    def decode_message(self,
+                       token_ids: list[int],
+                       *,
+                       context: DecodeContext | None = None,
+                       structured_calls=None,
+                       **kwargs) -> DecodedResponse:
         if context is None:
             context = DecodeContext(
-                parse_tool_calls=kwargs.pop("parse_tool_calls", True),
-                reasoning_started=kwargs.pop("reasoning_started", None),
-                tools=tuple(kwargs.pop("tools", ()) or ()),
-                skip_special_tokens=kwargs.pop("skip_special_tokens", True),
+                parse_tool_calls=kwargs.pop('parse_tool_calls', True),
+                reasoning_started=kwargs.pop('reasoning_started', None),
+                tools=tuple(kwargs.pop('tools', ()) or ()),
+                skip_special_tokens=kwargs.pop('skip_special_tokens', True),
             )
         if kwargs:
             raise TypeError(f'Unsupported decode_message kwargs: {sorted(kwargs)}')
@@ -1081,15 +1147,16 @@ class Template:
             reasoning_started=reasoning_started,
             tool_parser=_RegistryParser(self) if context.parse_tool_calls and structured_calls is None else None,
             tools=context.tools,
-            special_tokens=tuple(getattr(self.tokenizer, "all_special_tokens", ()))
-            if context.skip_special_tokens
-            else (),
+            special_tokens=tuple(getattr(self.tokenizer, 'all_special_tokens', ())) if context.skip_special_tokens else
+            (),
             structured_calls=structured_calls,
         )
 
-    def decode_response(
-        self, token_ids: list[int], *, context: DecodeContext | None = None, **kwargs
-    ) -> DecodedResponse:
+    def decode_response(self,
+                        token_ids: list[int],
+                        *,
+                        context: DecodeContext | None = None,
+                        **kwargs) -> DecodedResponse:
         return self.decode_message(token_ids, context=context or DecodeContext(first_token=True), **kwargs)
 
     def decode(self, token_ids, *, context=None, **kwargs):
@@ -1149,42 +1216,38 @@ class Template:
 
     def _get_vision_token_id(self) -> int | None:
         if self.config is not None:
-            return getattr(self.config, "image_token_id", None)
+            return getattr(self.config, 'image_token_id', None)
         else:
             return self.processor.encode(self.image_placeholder)
 
-    def _post_encode(self, model: "torch.nn.Module", inputs: dict[str, Any]) -> dict[str, Any]:
+    def _post_encode(self, model: 'torch.nn.Module', inputs: dict[str, Any]) -> dict[str, Any]:
         return inputs
 
-    def pre_forward_hook(self, model: "torch.nn.Module", args, kwargs):
+    def pre_forward_hook(self, model: 'torch.nn.Module', args, kwargs):
         if not self.is_multimodal:
             return args, kwargs
         device = next(model.parameters()).device
         old_kwargs = to_device(kwargs, device)
         kwargs = to_device(self._post_encode(model, old_kwargs), device)
         for k, v in old_kwargs.items():
-            if (
-                k
-                in {
-                    "input_ids",
-                    "attention_mask",
-                    "labels",
-                    "position_ids",
-                    "output_hidden_states",
-                    "logits_to_keep",
-                    "max_length_q",
-                    "max_length_k",
-                    "cu_seq_lens_q",
-                    "cu_seq_lens_k",
-                    "cu_seqlens_q",
-                    "cu_seqlens_kv",
-                    "packed_seq_params",
-                }
-                and k not in kwargs
-            ):
+            if (k in {
+                    'input_ids',
+                    'attention_mask',
+                    'labels',
+                    'position_ids',
+                    'output_hidden_states',
+                    'logits_to_keep',
+                    'max_length_q',
+                    'max_length_k',
+                    'cu_seq_lens_q',
+                    'cu_seq_lens_k',
+                    'cu_seqlens_q',
+                    'cu_seqlens_kv',
+                    'packed_seq_params',
+            } and k not in kwargs):
                 kwargs[k] = v
-        if "inputs_embeds" in kwargs:
-            kwargs.pop("input_ids", None)
+        if 'inputs_embeds' in kwargs:
+            kwargs.pop('input_ids', None)
 
         from peft import PeftModel
 
@@ -1193,6 +1256,6 @@ class Template:
         else:
             base_model = model
         parameters = inspect.signature(base_model.forward).parameters
-        if "position_ids" not in parameters:
-            kwargs.pop("position_ids", None)
+        if 'position_ids' not in parameters:
+            kwargs.pop('position_ids', None)
         return args, kwargs

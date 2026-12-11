@@ -459,9 +459,12 @@ def translate_infer_response(sampler_response: dict[str, Any]) -> list[dict[str,
     records = []
     for sample in sampler_response.get('samples', []):
         records.append({
-            'prompt_token_ids': sample.get('prompt_token_ids'),
-            'prompt_logprobs': sample.get('prompt_logprobs'),
-            'topk_prompt_logprobs': sample.get('topk_prompt_logprobs'),
+            'prompt_token_ids':
+            sample.get('prompt_token_ids'),
+            'prompt_logprobs':
+            sample.get('prompt_logprobs'),
+            'topk_prompt_logprobs':
+            sample.get('topk_prompt_logprobs'),
             'sequences': [{
                 'tokens': seq.get('tokens'),
                 'logprobs': seq.get('logprobs'),

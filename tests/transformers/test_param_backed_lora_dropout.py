@@ -88,6 +88,18 @@ def test_dense_model_keeps_requested_dropout():
     assert config.lora_dropout == 0.05
 
 
+def test_dense_early_return_still_pre_expands_all_linear():
+    """The no-target_parameters exit returns before the dropout guard; peft 0.19 char-splits the
+    raw 'all-linear' sentinel, so the expansion must happen on every exit, not only the last one."""
+    from peft.utils import transformers_weight_conversion as _twc
+    if hasattr(_twc, "_resolve_string_target_modules"):
+        pytest.skip("peft >= 0.22 resolves the sentinel itself")
+    config = _config()
+    _prepare(config, _dense_model())
+    assert config.target_modules != "all-linear"
+    assert isinstance(config.target_modules, (set, list)) and config.target_modules
+
+
 def test_explicit_target_parameters_follow_the_same_rule():
     """User-written target_parameters get the same policy as peft's implicit ones: dropped, not refused."""
     config = LoraConfig(r=8, lora_alpha=32, lora_dropout=0.05, target_parameters=["model.layers.0.mlp.experts.weight"])

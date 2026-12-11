@@ -202,11 +202,13 @@ class TwinkleWorkerExtension:
         return self._weight_sync_target
 
     def update_weights_direct(self, targets, auth_key='', base_sync_done=False, peft_config=None):
-        target = next(row for row in targets
-                      if row['device_uuid'] == self.weight_sync_metadata()['device_uuid'])
+        target = next(row for row in targets if row['device_uuid'] == self.weight_sync_metadata()['device_uuid'])
         return self.update_weights_from_ipc(
-            peft_config=peft_config, zmq_handle=target['endpoint'], auth_key=auth_key,
-            base_sync_done=base_sync_done, independent=True,
+            peft_config=peft_config,
+            zmq_handle=target['endpoint'],
+            auth_key=auth_key,
+            base_sync_done=base_sync_done,
+            independent=True,
             use_shm=not Platform.get_platform().supports_device_ipc())
 
     @streaming_weight_sync()
@@ -222,8 +224,12 @@ class TwinkleWorkerExtension:
         """Receive one complete bucketed sync, including expert layout restoration."""
         with self._reload_moe_weights(peft_config, base_sync_done):
             self._receive_weights_from_ipc(
-                peft_config=peft_config, base_sync_done=base_sync_done, use_shm=use_shm,
-                zmq_handle=zmq_handle, auth_key=auth_key, independent=independent)
+                peft_config=peft_config,
+                base_sync_done=base_sync_done,
+                use_shm=use_shm,
+                zmq_handle=zmq_handle,
+                auth_key=auth_key,
+                independent=independent)
 
     def _receive_weights_from_ipc(
         self,
@@ -583,18 +589,18 @@ class TwinkleWorkerExtension:
 
     @contextmanager
     def _reload_moe_weights(self, peft_config, base_sync_done):
-        """Reload Ascend experts in checkpoint layout, then restore their live kernel storage."""
-        device = getattr(self, 'device', None)
-        device_type = device.type if device is not None else Platform.device_prefix()
-        if (device_type != 'npu' or (peft_config and base_sync_done)
-                or getattr(self, '_quant_reload_state', None) is not None):
+        """Reload fused MoE experts in checkpoint layout, then restore their live kernel storage."""
+        if (peft_config and base_sync_done) or getattr(self, '_quant_reload_state', None) is not None:
             yield
             return
 
-        # Ascend transposes even unquantized experts after the initial load. Feeding HF
-        # tensors directly to those parameters makes the TP loader slice the wrong axes.
-        experts = [module for module in self.model_runner.model.modules()
-                   if 'w13_weight' in module._parameters and 'w2_weight' in module._parameters]
+        # process_weights_after_loading rewrites the expert layout after the initial load (Ascend
+        # transposes, FlashInfer permutes into its block layout in place), so feeding HF tensors
+        # directly to those parameters writes them into the wrong layout.
+        experts = [
+            module for module in self.model_runner.model.modules()
+            if 'w13_weight' in module._parameters and 'w2_weight' in module._parameters
+        ]
         if not experts:
             yield
             return
@@ -603,8 +609,10 @@ class TwinkleWorkerExtension:
         from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import UnquantizedFusedMoEMethod
         from vllm.model_executor.model_loader.reload import finalize_layerwise_reload, initialize_layerwise_reload
 
-        experts = [module for module in experts
-                   if isinstance(getattr(module, 'quant_method', None), UnquantizedFusedMoEMethod)]
+        experts = [
+            module for module in experts
+            if isinstance(getattr(module, 'quant_method', None), UnquantizedFusedMoEMethod)
+        ]
         self._moe_reload_active = bool(experts)
         try:
             with set_current_vllm_config(self.model_runner.vllm_config):
@@ -640,8 +648,8 @@ class TwinkleWorkerExtension:
         # site funnels through here. Recorded before the LoRA name conversion, tagged with the rank.
         from twinkle.checkpoint_engine.weight_keys import record_weight_fingerprint
         for _seq, (_name, _tensor) in enumerate(weights):
-            record_weight_fingerprint('vllm_worker', 'recv', _seq, _name, _tensor,
-                                      tag=f'rank{getattr(self, "local_rank", 0)}')
+            record_weight_fingerprint(
+                'vllm_worker', 'recv', _seq, _name, _tensor, tag=f'rank{getattr(self, "local_rank", 0)}')
 
         if peft_config and base_sync_done:
             from twinkle.patch.vllm_lora_weights import TensorLoRARequest
@@ -683,8 +691,7 @@ class TwinkleWorkerExtension:
             return weights
         wrapped = {
             name: module
-            for name, module in self.model_runner.model.named_modules()
-            if isinstance(module, FusedMoEWithLoRA)
+            for name, module in self.model_runner.model.named_modules() if isinstance(module, FusedMoEWithLoRA)
         }
         if not wrapped:
             return weights

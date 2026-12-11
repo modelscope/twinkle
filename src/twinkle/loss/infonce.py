@@ -1,5 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Embedding / contrastive losses; all classes return :class:`LossOutput` with ``num_tokens=0`` (no per-token normalization).
+"""Embedding / contrastive losses; all classes return :class:`LossOutput` with ``num_tokens=0`` (no per-token
+normalization).
 """
 import numpy as np
 import torch

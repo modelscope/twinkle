@@ -73,11 +73,10 @@ class SGLangSamplerTQ(SGLangSampler, GenerationSubmissionMixin):
         if not use_base_model:
             lora_name = await self._aregister_lora(adapter_path, adapter_name)
 
-        return await asyncio.gather(*(
-            self._sample_single(
-                feat,
-                sampling_params,
-                image_data=image_data,
-                lora_name=lora_name,
-                logprobs_only=logprobs_only,
-            ) for feat, image_data in zip(encoded_inputs, image_data_list)))
+        return await asyncio.gather(*(self._sample_single(
+            feat,
+            sampling_params,
+            image_data=image_data,
+            lora_name=lora_name,
+            logprobs_only=logprobs_only,
+        ) for feat, image_data in zip(encoded_inputs, image_data_list)))

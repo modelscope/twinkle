@@ -1,5 +1,7 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Deterministic GPU-free mock backend; duck-typed against ``TwinkleCompatModelBase`` rather than subclassing it, since the base lives in a torch-importing module."""
+"""Deterministic GPU-free mock backend; duck-typed against ``TwinkleCompatModelBase`` rather than subclassing it, since
+the base lives in a torch-importing module.
+"""
 from __future__ import annotations
 
 import numpy as np

@@ -50,7 +50,7 @@ class OPSDLoss(GRPOLoss):
         ``logps`` from ``outputs['logps']`` when already harvested, else recomputed from logits
         via the no-shift selective log-softmax (labels are pre-shifted at encode time).
         ``loss_mask`` is ``(labels != ignore_index)`` — the exact frame the k3 estimator and any
-        teacher alignment must share (shared with MOPD instead of recomputing per teacher).
+        teacher alignment must share.
         """
         import torch
 
@@ -74,7 +74,7 @@ class OPSDLoss(GRPOLoss):
         return logps, loss_mask
 
     def _per_token_distill_loss(self, teacher: 'torch.Tensor', logps: 'torch.Tensor') -> 'torch.Tensor':
-        """The sampled-token k3 distillation surrogate shared by OPSD and MOPD.
+        """The sampled-token k3 distillation surrogate.
 
         ``teacher`` must already be aligned to ``logps``' frame and detached. ``r = teacher - logps``
         (reverse=True), clamped to guard ``exp`` overflow, then ``exp(r) - r - 1 >= 0``. Its gradient

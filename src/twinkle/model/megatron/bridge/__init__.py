@@ -7,7 +7,7 @@ from .mcore import MCoreBridgeBackend
 from .megatron_bridge import MegatronBridgeBackend
 from .protocol import BridgeBackend
 
-_BACKENDS: Dict[str, Type] = {
+_BACKENDS: dict[str, type] = {
     MCoreBridgeBackend.backend_name: MCoreBridgeBackend,
     MegatronBridgeBackend.backend_name: MegatronBridgeBackend,
 }

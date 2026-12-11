@@ -1,14 +1,10 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 from __future__ import annotations
+
 import asyncio
 import os
 import uuid
 from dataclasses import dataclass
-
-from twinkle.protocol.serialize import deserialize_object
-from twinkle.protocol.types import model as native
-from twinkle.protocol.types.training import CreateModelRequest
-from twinkle.protocol.types.training import LoraConfig as RunLoraConfig
 from twinkle_server.checkpoint import TrainingRunManager
 from twinkle_server.exceptions import BackendBusyError, ResourceNotFoundError
 from twinkle_server.lifecycle.submit import backend_kwargs
@@ -16,6 +12,11 @@ from twinkle_server.middleware.auth import get_session_id_from_request, get_toke
 from twinkle_server.state.models import FutureFailureRecord
 from twinkle_server.state.training_records import CreateTraining, TrainingRecord, TrainingRuntimeContext
 from twinkle_server.utils import get_template_for_model
+
+from twinkle.protocol.serialize import deserialize_object
+from twinkle.protocol.types import model as native
+from twinkle.protocol.types.training import CreateModelRequest
+from twinkle.protocol.types.training import LoraConfig as RunLoraConfig
 from twinkle.utils.logger import get_logger
 
 logger = get_logger()
@@ -39,7 +40,7 @@ class TrainingRuntime:
     def get_training_state(self, training_id: str) -> TrainingExecutionState:
         state = self._training_states.get(training_id)
         if state is None:
-            raise ResourceNotFoundError("Training is not registered on this runtime")
+            raise ResourceNotFoundError('Training is not registered on this runtime')
         return state
 
     def assert_resource_exists(self, training_id: str) -> None:
@@ -50,7 +51,7 @@ class TrainingRuntime:
         self._model_unhealthy = True
 
     async def wait_for_training_workers(self):
-        actors = getattr(self.model, "_actors", None) or []
+        actors = getattr(self.model, '_actors', None) or []
         await asyncio.gather(*(actor.__ray_ready__.remote() for actor in actors))
 
     async def initialize_training_runtime(self, context, placement_group, devices):
@@ -66,15 +67,15 @@ class TrainingRuntime:
     async def training_request_start(self, request):
         token = get_token_from_request(request)
         if self._model_unhealthy:
-            raise ResourceNotFoundError("Training runtime is unavailable")
+            raise ResourceNotFoundError('Training runtime is unavailable')
         body = await request.json()
-        training_id = body.get("training_id") or body.get("model_id")
-        session = get_session_id_from_request(request) if "/twinkle/" in request.url.path else None
-        if "/twinkle/" in request.url.path and not session:
-            raise ResourceNotFoundError("Training requests require the creating session")
+        training_id = body.get('training_id') or body.get('model_id')
+        session = get_session_id_from_request(request) if '/twinkle/' in request.url.path else None
+        if '/twinkle/' in request.url.path and not session:
+            raise ResourceNotFoundError('Training requests require the creating session')
         route = await self._training_controller.route.remote(training_id, token, session)
-        if route["instance_id"] != self.training_context.instance_id or route["epoch"] != self.training_context.epoch:
-            raise ResourceNotFoundError("Runtime does not own this training handle")
+        if route['instance_id'] != self.training_context.instance_id or route['epoch'] != self.training_context.epoch:
+            raise ResourceNotFoundError('Runtime does not own this training handle')
         return token
 
     async def _prepare_queued_task(self, task):
@@ -86,19 +87,19 @@ class TrainingRuntime:
             task.token,
             None,
             task.request_id,
-            renew=task.task_type not in ("get_info", "get_train_configs"),
+            renew=task.task_type not in ('get_info', 'get_train_configs'),
         )
 
         async def finished(executed, unsafe):
             if unsafe:
                 self._model_unhealthy = True
-                reason = "backend_state_unknown" if task.checkpoint_kind == "restore" else "execution_timeout"
+                reason = 'backend_state_unknown' if task.checkpoint_kind == 'restore' else 'execution_timeout'
                 self._training_controller.fail_instance.remote(
                     context.instance_id,
                     FutureFailureRecord(
                         reason_code=reason,
-                        attribution="server",
-                        message="Backend state is uncertain; runtime is being terminated.",
+                        attribution='server',
+                        message='Backend state is uncertain; runtime is being terminated.',
                     ),
                 )
             else:
@@ -109,29 +110,29 @@ class TrainingRuntime:
                         task.request_id,
                         context.epoch,
                         executed=executed,
-                        finished_at=outcome["finished_at"],
+                        finished_at=outcome['finished_at'],
                     )
                     return True
                 except Exception:
-                    logger.exception("Training completion notification failed for %s", task.request_id)
+                    logger.exception('Training completion notification failed for %s', task.request_id)
 
         task.on_finished = finished
-        if task.task_type == "apply_patch":
+        if task.task_type == 'apply_patch':
             await self._training_controller.mark_dirty.remote(context.instance_id, context.epoch)
 
     async def _run_lifecycle_operation(self, factory, task_type):
         if self._model_unhealthy:
-            raise BackendBusyError("Training runtime is unavailable")
+            raise BackendBusyError('Training runtime is unavailable')
         ref = await self.schedule_task(factory, task_type=task_type)
         deadline = asyncio.get_running_loop().time() + self.task_queue_config.absolute_future_ttl(1)
         while True:
-            future = await self.state.get_future(ref["request_id"])
-            if future and future["status"] in ("failed", "cancelled"):
-                raise RuntimeError(future["failure"]["message"])
-            if future and future["status"] == "completed":
-                return future["result"]
+            future = await self.state.get_future(ref['request_id'])
+            if future and future['status'] in ('failed', 'cancelled'):
+                raise RuntimeError(future['failure']['message'])
+            if future and future['status'] == 'completed':
+                return future['result']
             if asyncio.get_running_loop().time() >= deadline:
-                raise TimeoutError("Training lifecycle operation has not finished")
+                raise TimeoutError('Training lifecycle operation has not finished')
             await asyncio.sleep(self.task_queue_config.inline_fast_path_timeout)
 
     async def initialize_training(self, training_data, request_data):
@@ -142,22 +143,19 @@ class TrainingRuntime:
             adapter = training.training_id
             backend_adapter = self.resolve_model_adapter_name(adapter)
             self._training_states[adapter] = TrainingExecutionState()
-            if request.client_type == "twinkle":
+            if request.client_type == 'twinkle':
                 body = native.AddAdapterRequest.model_validate(request.payload)
                 # Dynamic imports (e.g. PEFT) and deserialization must not block the health-probe event loop.
                 config = await asyncio.to_thread(deserialize_object, body.config)
                 if not self.is_full_mode:
                     await self.call_backend(self.model.add_adapter_to_model, adapter, config, **backend_kwargs(body))
-                lora = (
-                    None
-                    if config is None
-                    else RunLoraConfig(rank=config.r, train_unembed=False, train_mlp=True, train_attn=True)
-                )
+                lora = (None if config is None else RunLoraConfig(
+                    rank=config.r, train_unembed=False, train_mlp=True, train_attn=True))
                 run_config = CreateModelRequest(
                     base_model=training.base_model,
                     lora_config=lora,
                     save_dir=body.save_dir,
-                    user_metadata={"adapter_name": training.adapter_label},
+                    user_metadata={'adapter_name': training.adapter_label},
                 )
             else:
                 from tinker import types
@@ -168,27 +166,27 @@ class TrainingRuntime:
                     def build_lora_config():
                         from peft import LoraConfig
 
-                        return LoraConfig(r=run_config.lora_config.rank, target_modules="all-linear")
+                        return LoraConfig(r=run_config.lora_config.rank, target_modules='all-linear')
 
                     config = await asyncio.to_thread(build_lora_config)
                     await self.call_backend(self.model.add_adapter_to_model, adapter_name=adapter, config_or_dir=config)
-            if self._startup_template is not None or request.client_type != "twinkle":
+            if self._startup_template is not None or request.client_type != 'twinkle':
                 template = dict(self._startup_template) if self._startup_template is not None else {
-                    "template_cls": get_template_for_model(self.base_model),
-                    "model_id": self.base_model,
+                    'template_cls': get_template_for_model(self.base_model),
+                    'model_id': self.base_model,
                 }
-                template_cls = template.pop("template_cls")
+                template_cls = template.pop('template_cls')
                 await self.call_backend(self.model.set_template, template_cls, adapter_name=backend_adapter, **template)
-            if request.client_type != "twinkle":
-                await self.call_backend(self.model.set_processor, "InputProcessor", adapter_name=backend_adapter)
-                await self.call_backend(self.model.set_optimizer, "Adam", adapter_name=backend_adapter)
+            if request.client_type != 'twinkle':
+                await self.call_backend(self.model.set_processor, 'InputProcessor', adapter_name=backend_adapter)
+                await self.call_backend(self.model.set_optimizer, 'Adam', adapter_name=backend_adapter)
 
             def save_training_metadata():
                 TrainingRunManager(training.token).save(adapter, run_config)
 
             await asyncio.to_thread(save_training_metadata)
 
-        await self._run_lifecycle_operation(initialize, "initialize_training")
+        await self._run_lifecycle_operation(initialize, 'initialize_training')
 
     async def release_training(self, training_data, reset_full):
         training = TrainingRecord.model_validate(training_data)
@@ -204,27 +202,25 @@ class TrainingRuntime:
                 await self.call_backend(self.model.remove_adapter, adapter)
             self._training_states.pop(adapter)
 
-        await self._run_lifecycle_operation(release, "release_training")
+        await self._run_lifecycle_operation(release, 'release_training')
 
     async def runtime_identity(self):
         import ray
 
         unhealthy = self._model_unhealthy
         if not unhealthy:
-            actors = getattr(self.model, "_actors", None) or []
-            unhealthy = await asyncio.to_thread(
-                lambda: any(ray._private.state.actors(actor._actor_id.hex()).get("State") != "ALIVE"
-                            for actor in actors)
-            )
+            actors = getattr(self.model, '_actors', None) or []
+            unhealthy = await asyncio.to_thread(lambda: any(
+                ray._private.state.actors(actor._actor_id.hex()).get('State') != 'ALIVE' for actor in actors))
         return {
-            "pid": os.getpid(),
-            "instance_id": self.training_context.instance_id,
-            "unhealthy": unhealthy or self._model_unhealthy,
+            'pid': os.getpid(),
+            'instance_id': self.training_context.instance_id,
+            'unhealthy': unhealthy or self._model_unhealthy,
         }
 
     async def verify_operation(self, request_id):
         if self._model_unhealthy:
-            return {"state": "unsafe"}
+            return {'state': 'unsafe'}
         if request_id in self._submitting_request_ids or self._compute_worker.has_task(request_id):
-            return {"state": "pending"}
-        return self._compute_worker.get_task_outcome(request_id) or {"state": "missing"}
+            return {'state': 'pending'}
+        return self._compute_worker.get_task_outcome(request_id) or {'state': 'missing'}

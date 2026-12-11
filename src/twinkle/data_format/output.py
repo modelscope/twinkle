@@ -15,8 +15,16 @@ OutputType = Union[np.ndarray, 'torch.Tensor', List[Any], float]
 # response_token_ids; 'sequence' fields keep full-input tensors; 'row' fields keep task outputs.
 FIELD_FRAMES = ('response', 'sequence', 'row')
 MODEL_OUTPUT_META_FIELDS = frozenset({
-    'field_frames', 'episode_ids', 'response_token_ids', 'tokenizer_fingerprint',
-    'model_id', 'parameter_version', 'loss', 'num_tokens', 'aux_loss', 'channel_loss',
+    'field_frames',
+    'episode_ids',
+    'response_token_ids',
+    'tokenizer_fingerprint',
+    'model_id',
+    'parameter_version',
+    'loss',
+    'num_tokens',
+    'aux_loss',
+    'channel_loss',
 })
 
 

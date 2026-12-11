@@ -22,7 +22,7 @@ Event = Tuple[Optional[int], Optional[int], str, int, int, int, int, int]
 _NEST, _SEQ = 'nest', 'seq'
 
 
-def _nodes(events: Iterable[Event]) -> Dict[int, Dict[str, Any]]:
+def _nodes(events: Iterable[Event]) -> dict[int, dict[str, Any]]:
     """Re-key the event stream as ``sid -> node`` dicts (the shared input shape)."""
     return {
         sid: {
@@ -39,7 +39,7 @@ def _nodes(events: Iterable[Event]) -> Dict[int, Dict[str, Any]]:
     }
 
 
-def _subtree_self(nodes: Dict[int, Dict[str, Any]]) -> Dict[int, int]:
+def _subtree_self(nodes: dict[int, dict[str, Any]]) -> dict[int, int]:
     """Self-time summed over each node's whole nesting subtree.
 
     Folding in DESCENDING sid order works because a parent's sid is always smaller than its
@@ -53,9 +53,9 @@ def _subtree_self(nodes: Dict[int, Dict[str, Any]]) -> Dict[int, int]:
     return acc
 
 
-def _lanes(nodes: Dict[int, Dict[str, Any]]) -> Dict[int, List[Dict[str, Any]]]:
+def _lanes(nodes: dict[int, dict[str, Any]]) -> dict[int, list[dict[str, Any]]]:
     """Root spans grouped by thread id, each lane sorted by start time."""
-    lanes: Dict[int, List[Dict[str, Any]]] = {}
+    lanes: dict[int, list[dict[str, Any]]] = {}
     for node in nodes.values():
         if node['parent_sid'] is None:
             lanes.setdefault(node['tid'], []).append(node)
@@ -64,7 +64,7 @@ def _lanes(nodes: Dict[int, Dict[str, Any]]) -> Dict[int, List[Dict[str, Any]]]:
     return lanes
 
 
-def _lane_chain_ns(lane: List[Dict[str, Any]], subtree: Dict[int, int]) -> int:
+def _lane_chain_ns(lane: list[dict[str, Any]], subtree: dict[int, int]) -> int:
     """A lane's serial cost: Σ station subtree-self plus Σ positive gaps.
 
     Negative gaps (overlapping root spans on one thread) contribute zero so overlapped wall
@@ -88,27 +88,27 @@ def _fmt_pct(ns: int, wall_ns: int) -> str:
     return f'{(100.0 * ns / wall_ns):.0f}%' if wall_ns > 0 else '-'
 
 
-def chrome_trace(events: Iterable[Event], *, pid: int = 0) -> List[Dict[str, Any]]:
+def chrome_trace(events: Iterable[Event], *, pid: int = 0) -> list[dict[str, Any]]:
     """Convert the event stream to Chrome Trace Event Format dicts (µs units).
 
     One complete event (``ph='X'``) per span; wrap as ``{'traceEvents': [...]}`` for chrome://tracing
     or Perfetto. ``sid`` rides in ``args`` to correlate with :func:`span_dag` nodes.
     """
-    return [
-        {
-            'name': name,
-            'ph': 'X',
-            'pid': pid,
-            'tid': tid,
-            'ts': start_ns / _NS_PER_US,
-            'dur': (end_ns - start_ns) / _NS_PER_US,
-            'args': {'sid': sid, 'self_ns': self_ns},
-        }
-        for sid, parent_sid, name, tid, start_ns, end_ns, self_ns, total_ns in events
-    ]
+    return [{
+        'name': name,
+        'ph': 'X',
+        'pid': pid,
+        'tid': tid,
+        'ts': start_ns / _NS_PER_US,
+        'dur': (end_ns - start_ns) / _NS_PER_US,
+        'args': {
+            'sid': sid,
+            'self_ns': self_ns
+        },
+    } for sid, parent_sid, name, tid, start_ns, end_ns, self_ns, total_ns in events]
 
 
-def span_dag(events: Iterable[Event]) -> Tuple[Dict[int, Dict[str, Any]], List[Tuple[int, int, str]]]:
+def span_dag(events: Iterable[Event]) -> tuple[dict[int, dict[str, Any]], list[tuple[int, int, str]]]:
     """The span DAG: ``nodes`` (``sid -> node``) and ``edges`` (from, to, kind).
 
     Edge kinds: ``'nest'`` (parent -> child) and ``'seq'`` (same-lane root spans in start order).
@@ -118,9 +118,9 @@ def span_dag(events: Iterable[Event]) -> Tuple[Dict[int, Dict[str, Any]], List[T
     return nodes, _edges(nodes, _lanes(nodes))
 
 
-def _edges(nodes: Dict[int, Dict[str, Any]], lanes: Dict[int, List[Dict[str, Any]]]) -> List[Tuple[int, int, str]]:
+def _edges(nodes: dict[int, dict[str, Any]], lanes: dict[int, list[dict[str, Any]]]) -> list[tuple[int, int, str]]:
     """DAG edges from nodes and their lanes: nesting edges plus lane-order edges."""
-    edges: List[Tuple[int, int, str]] = []
+    edges: list[tuple[int, int, str]] = []
     for node in nodes.values():
         if node['parent_sid'] is not None:
             edges.append((node['parent_sid'], node['sid'], _NEST))
@@ -130,7 +130,7 @@ def _edges(nodes: Dict[int, Dict[str, Any]], lanes: Dict[int, List[Dict[str, Any
     return edges
 
 
-def critical_lane(events: Iterable[Event]) -> List[Dict[str, Any]]:
+def critical_lane(events: Iterable[Event]) -> list[dict[str, Any]]:
     """The longest serial chain: the lane with maximal ``Σ subtree-self + Σ gaps``; ``[]`` if empty.
 
     This is the longest lane, not a proven critical path: concurrent lanes have no causal edges,
@@ -140,14 +140,14 @@ def critical_lane(events: Iterable[Event]) -> List[Dict[str, Any]]:
     if not nodes:
         return []
     subtree = _subtree_self(nodes)
-    best_lane: List[Dict[str, Any]] = []
+    best_lane: list[dict[str, Any]] = []
     best_chain_ns = -1
     for lane in _lanes(nodes).values():
         chain_ns = _lane_chain_ns(lane, subtree)
         if chain_ns > best_chain_ns:
             best_lane, best_chain_ns = lane, chain_ns
-    stations: List[Dict[str, Any]] = []
-    prev: Optional[Dict[str, Any]] = None
+    stations: list[dict[str, Any]] = []
+    prev: dict[str, Any] | None = None
     for station in best_lane:
         # Negative gap_before_ns = overlap (interleaved coroutines on one thread).
         gap_ns = 0 if prev is None else station['start_ns'] - prev['end_ns']
@@ -169,7 +169,7 @@ def _mermaid_label(name: str) -> str:
     return name.replace('"', '#quot;')
 
 
-def _mermaid(nodes: Dict[int, Dict[str, Any]], edges: List[Tuple[int, int, str]]) -> str:
+def _mermaid(nodes: dict[int, dict[str, Any]], edges: list[tuple[int, int, str]]) -> str:
     """The DAG as mermaid flowchart text: nesting as solid, lane order as dotted."""
     lines = ['flowchart TD']
     for sid in sorted(nodes):
@@ -180,7 +180,7 @@ def _mermaid(nodes: Dict[int, Dict[str, Any]], edges: List[Tuple[int, int, str]]
     return '\n'.join(lines)
 
 
-def _station_line(station: Dict[str, Any], subtree_self_ns: int, wall_ns: int, window_start_ns: int) -> str:
+def _station_line(station: dict[str, Any], subtree_self_ns: int, wall_ns: int, window_start_ns: int) -> str:
     """One report row for a lane station: subtree self-time, share, wall window."""
     offset = station['start_ns'] - window_start_ns
     return (f'  {station["name"]}  subtree-self {_fmt_ns(subtree_self_ns)}'
@@ -212,7 +212,8 @@ def dag_report(events: Iterable[Event]) -> str:
     for tid in sorted(lanes):
         lane = lanes[tid]
         marker = ' [critical]' if lane[0]['sid'] in critical_sids else ''
-        lines.append(f'lane tid={tid}{marker} ({len(lane)} station(s), chain {_fmt_ns(_lane_chain_ns(lane, subtree))}):')
+        lines.append(
+            f'lane tid={tid}{marker} ({len(lane)} station(s), chain {_fmt_ns(_lane_chain_ns(lane, subtree))}):')
         lines.append(_station_line(lane[0], subtree[lane[0]['sid']], wall_ns, window_start_ns))
         for prev, nxt in zip(lane, lane[1:]):
             lines.append(_gap_line(nxt['start_ns'] - prev['end_ns']))
@@ -223,7 +224,7 @@ def dag_report(events: Iterable[Event]) -> str:
     lines.append('bottlenecks:')
     lines.append(f'  largest self: {largest_self["name"]!r} (sid {largest_self["sid"]}) '
                  f'{_fmt_ns(largest_self["self_ns"])} ({_fmt_pct(largest_self["self_ns"], wall_ns)} of wall)')
-    largest_gap: Optional[Tuple[int, Dict[str, Any], Dict[str, Any]]] = None
+    largest_gap: tuple[int, dict[str, Any], dict[str, Any]] | None = None
     for lane in lanes.values():
         for prev, nxt in zip(lane, lane[1:]):
             gap_ns = nxt['start_ns'] - prev['end_ns']

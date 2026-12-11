@@ -5,6 +5,8 @@ from twinkle.data_format import InputFeature, LossOutput, ModelOutput
 class Loss:
 
     require_logits = False
+    #: True when the objective normalizes over the whole vocabulary rather than a TP shard.
+    requires_full_vocab_logits = False
     require_entropy = False
     require_logps = True
     require_values = False

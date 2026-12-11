@@ -1,7 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-from typing import List, Literal, Optional, Sequence
-
 import torch
+from typing import List, Literal, Optional, Sequence
 
 
 def compute_teacher_logratio(
@@ -142,8 +141,8 @@ class TeacherReweight:
         base = torch.tensor([float(value) for value in advantages], dtype=torch.float32)
         old, teacher = _pad(old_logps), _pad(teacher_logps)
         if mode == 'rlsd':
-            out = apply_rlsd_reweight(base, mask, teacher, old, lam=lam, clip_range=clip_range,
-                                      negative_only=negative_only)
+            out = apply_rlsd_reweight(
+                base, mask, teacher, old, lam=lam, clip_range=clip_range, negative_only=negative_only)
         else:
             out = expand_advantage_to_per_token(base, mask, teacher, old, teacher_kl_coef=teacher_kl_coef)
         return [out[i, :length].tolist() for i, length in enumerate(lengths)]

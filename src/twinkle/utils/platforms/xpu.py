@@ -66,8 +66,10 @@ def ensure_xpu_compat() -> None:
     except Exception:
         return
     if not getattr(xp.get_device_name, '_twinkle_xpu_stub', False):
+
         def _get_device_name(*args, **kwargs):  # noqa: E306
             return 'Kunlunxin XPU'
+
         _get_device_name._twinkle_xpu_stub = True
         xp.get_device_name = _get_device_name
 

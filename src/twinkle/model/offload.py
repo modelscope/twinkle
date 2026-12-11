@@ -1,8 +1,7 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 
-from typing import Tuple
-
 import torch
+from typing import Tuple
 
 _CACHE_RELEASE_COUNT = 0
 

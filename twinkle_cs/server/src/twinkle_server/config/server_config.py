@@ -1,12 +1,12 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 """Aggregate-root server configuration; ``extra='forbid'`` rejects unknown or legacy field names."""
 from __future__ import annotations
+
 from pathlib import Path
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+from twinkle_server.exceptions import ConfigParseError
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
-
-from twinkle_server.exceptions import ConfigParseError
 from .application_spec import ApplicationSpec, HttpOptions
 from .env_propagation import CHECKPOINT_SCRATCH_SAVE_RESERVE_DEFAULT_GB
 from .persistence import PersistenceConfig
@@ -31,7 +31,9 @@ class ServerConfig(BaseModel):
     checkpoint_storage_limit_gb: int | None = Field(
         default=None, gt=0, strict=True, description='Persistent checkpoint quota per token in decimal GB.')
     checkpoint_scratch_save_reserve_gb: int = Field(
-        default=CHECKPOINT_SCRATCH_SAVE_RESERVE_DEFAULT_GB, gt=0, strict=True,
+        default=CHECKPOINT_SCRATCH_SAVE_RESERVE_DEFAULT_GB,
+        gt=0,
+        strict=True,
         description='Estimated local disk space reserved per in-progress training checkpoint write, in decimal GB.')
     task_queue: TaskQueueConfig = Field(default_factory=TaskQueueConfig)
     resources: ResourceOptions = Field(default_factory=ResourceOptions)
@@ -66,7 +68,7 @@ class ServerConfig(BaseModel):
             raise ConfigParseError(
                 "top-level 'training_config' is a derived read-only view, not an input: declare model "
                 "applications (import_path: 'model') under 'applications' instead — training_config "
-                "is built from those entries at load time.")
+                'is built from those entries at load time.')
         return cls.model_validate(raw)
 
     # ---- cross-field validation ------------------------------------------ #

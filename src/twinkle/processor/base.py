@@ -1,20 +1,19 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 import math
+import numpy as np
 import sys
+import torch
+import torch.distributed as dist
+import torch.nn.functional as F
 from copy import copy
 from dataclasses import dataclass
 from typing import Any, Literal, Optional, Union
 
-import numpy as np
-import torch
-import torch.distributed as dist
-import torch.nn.functional as F
-
 from twinkle import DeviceMesh, Platform, remote_class, remote_function, torch_util
 from twinkle.data_format import InputFeature, Trajectory
 from twinkle.perf import timed
+from twinkle.protocol.routed_experts import decode_routed_experts
 from twinkle.utils.transformers_utils import is_flash_attention_implementation
-
 from .tasks import get_task_spec
 
 
@@ -76,79 +75,92 @@ def _record_collated(inputs, padding_side: str) -> None:
         return
     index = len([n for n in os.listdir(root) if n.startswith('collated.')])
     ids = tensors.get('input_ids')
-    torch.save({'tensors': tensors,
-                'scalars': {'rows': int(ids.shape[0]) if ids is not None and ids.dim() >= 1 else len(rows),
-                            'padding_side': padding_side,
-                            'keys': {key: type(value).__name__ for key, value in row.items()}}},
-               os.path.join(root, f'collated.{os.getpid()}.{index:05d}.pt'))
+    torch.save(
+        {
+            'tensors': tensors,
+            'scalars': {
+                'rows': int(ids.shape[0]) if ids is not None and ids.dim() >= 1 else len(rows),
+                'padding_side': padding_side,
+                'keys': {
+                    key: type(value).__name__
+                    for key, value in row.items()
+                }
+            }
+        }, os.path.join(root, f'collated.{os.getpid()}.{index:05d}.pt'))
 
 
 @remote_class()
 class InputProcessor:
     padding_map = {
-        "input_ids": 0,
-        "mm_token_type_ids": 0,
-        "inputs_embeds": 0.0,
-        "attention_mask": 0,
-        "labels": -100,
-        "completion_mask": 0,
-        "loss_scale": 0.0,
-        "position_ids": -1,
-        "length": -1,
-        "pixel_values": 0.0,
-        "image_grid_thw": 0,
-        "pixel_values_videos": 0.0,
-        "video_grid_thw": 0,
-        "input_features": 0.0,
-        "feature_attention_mask": 0,
-        "routed_experts": 0,
-        "replay_mask": 0,
+        'input_ids': 0,
+        'mm_token_type_ids': 0,
+        'inputs_embeds': 0.0,
+        'attention_mask': 0,
+        'labels': -100,
+        'completion_mask': 0,
+        'loss_scale': 0.0,
+        'position_ids': -1,
+        'length': -1,
+        'pixel_values': 0.0,
+        'image_grid_thw': 0,
+        'pixel_values_videos': 0.0,
+        'video_grid_thw': 0,
+        'input_features': 0.0,
+        'feature_attention_mask': 0,
+        'routed_experts': 0,
+        'replay_mask': 0,
     }
 
     # VLM fields to concatenate (not pad) in batch
     VLM_CONCAT_FIELDS = {
-        "pixel_values",
-        "image_grid_thw",
-        "pixel_values_videos",
-        "video_grid_thw",
-        "input_features",
-        "input_features_mask",
-        "feature_attention_mask",
-        "grid_thws",
+        'pixel_values',
+        'image_grid_thw',
+        'pixel_values_videos',
+        'video_grid_thw',
+        'input_features',
+        'input_features_mask',
+        'feature_attention_mask',
+        'grid_thws',
     }
     #: Every key the model reads off a processed row; anything else on an input row is dropped.
     FEATURE_KEYS = frozenset({
-        "input_ids",
-        "inputs_embeds",
-        "attention_mask",
-        "position_ids",
-        "labels",
-        "completion_mask",
-        "loss_scale",
-        "channel",
-        "cu_seq_lens_q",
-        "cu_seq_lens_k",
-        "cu_seqlens_q",
-        "cu_seqlens_kv",
-        "max_length_q",
-        "max_length_k",
-        "packed_seq_params",
-        "routed_experts",
-        "replay_mask",
-        "mm_token_type_ids",
-        "second_per_grid_ts",
+        'input_ids',
+        'inputs_embeds',
+        'attention_mask',
+        'position_ids',
+        'labels',
+        'completion_mask',
+        'loss_scale',
+        'channel',
+        'cu_seq_lens_q',
+        'cu_seq_lens_k',
+        'cu_seqlens_q',
+        'cu_seqlens_kv',
+        'max_length_q',
+        'max_length_k',
+        'packed_seq_params',
+        'routed_experts',
+        'replay_mask',
+        'mm_token_type_ids',
+        'second_per_grid_ts',
     } | VLM_CONCAT_FIELDS)
     # Token columns ``pad_cp`` right-pads to the sequence alignment; pad values from
     # ``padding_map`` are loss-neutral (labels -100, loss_scale 0, position_ids -1).
     _SEQ_ALIGN_FIELDS = (
-        "input_ids", "position_ids", "attention_mask", "labels", "completion_mask", "loss_scale", "mm_token_type_ids",
+        'input_ids',
+        'position_ids',
+        'attention_mask',
+        'labels',
+        'completion_mask',
+        'loss_scale',
+        'mm_token_type_ids',
     )
 
     def __init__(
         self,
         device_mesh: DeviceMesh | None = None,
         padding_free: bool = False,
-        framework: Literal["transformers", "megatron"] = "transformers",
+        framework: Literal['transformers', 'megatron'] = 'transformers',
         seq_align_to: int | None = None,
         **kwargs,
     ):
@@ -158,7 +170,7 @@ class InputProcessor:
         #: ``pad_cp`` combines it with CP / SP. None or 1 disables it.
         self.seq_align_to = int(seq_align_to) if seq_align_to and seq_align_to > 1 else None
         # right is always used in training, and is fit for megatron
-        self.padding_side = kwargs.get("padding_side", "right")
+        self.padding_side = kwargs.get('padding_side', 'right')
         self.padding_free = padding_free
         self.framework = framework
         self.process_pipeline = [
@@ -184,13 +196,13 @@ class InputProcessor:
         return inputs
 
     def prepare_outputs(self, inputs: list[InputFeature], **kwargs) -> list[InputFeature] | InputFeature:
-        if self.framework == "transformers":
+        if self.framework == 'transformers':
             return inputs[0]
         else:
             for _input in inputs:
-                if "position_ids" in _input and _input["position_ids"] is not None and _input["position_ids"].dim() > 2:
+                if 'position_ids' in _input and _input['position_ids'] is not None and _input['position_ids'].dim() > 2:
                     # megatron needs 3, 1, N
-                    _input["position_ids"] = _input["position_ids"][1:]
+                    _input['position_ids'] = _input['position_ids'][1:]
             return inputs
 
     def prepare_inputs(self, inputs: list[InputFeature] | InputFeature, **kwargs) -> list[InputFeature]:
@@ -202,25 +214,25 @@ class InputProcessor:
             _input = {key: value for key, value in _input.items() if key not in metadata and not key.startswith('_')}
             for key in list(_input.keys()):
                 value = _input[key]
+                if key == 'routed_experts' and not isinstance(value, (np.ndarray, torch.Tensor, list)):
+                    # A sampler on the wire hands the compact envelope; widen it here.
+                    value = decode_routed_experts(value)
                 # Ray/pyarrow/datasets.map can yield numpy or list scalars; normalize to tensors
                 # so tensor ops like labels != ignore_index or .to(device) work.
                 if isinstance(value, np.ndarray):
                     value = torch.from_numpy(value)
                 elif isinstance(value, list) and len(value) > 0 and isinstance(value[0], (int, float, np.number)):
                     value = torch.tensor(value)
-                elif (
-                    key == "labels"
-                    and isinstance(value, (int, float, np.number))
-                    and not isinstance(value, (bool, np.bool_))
-                ):
+                elif (key == 'labels' and isinstance(value, (int, float, np.number))
+                      and not isinstance(value, (bool, np.bool_))):
                     # seq_cls/regression/reranker emit ONE scalar label per sequence; wrap it as a
                     # 1-element tensor so it rides the tensor path (bool excluded: subclasses int).
                     value = torch.tensor([value])
-                elif key == "position_ids" and not isinstance(value, torch.Tensor):
+                elif key == 'position_ids' and not isinstance(value, torch.Tensor):
                     if value is None:
                         continue
                     value = torch.tensor(value)
-                elif (isinstance(value, list)) and key in ("completion_mask", "mm_token_type_ids", "routed_experts"):
+                elif (isinstance(value, list)) and key in ('completion_mask', 'mm_token_type_ids', 'routed_experts'):
                     value = torch.tensor(value)
                 elif key in self.VLM_CONCAT_FIELDS:
                     if value is None:
@@ -236,8 +248,7 @@ class InputProcessor:
             if self.framework == 'megatron' and _input.get('position_ids') is None:
                 input_ids = _input.get('input_ids')
                 if input_ids is not None:
-                    _input['position_ids'] = torch.arange(
-                        input_ids.shape[-1], device=input_ids.device).unsqueeze(0)
+                    _input['position_ids'] = torch.arange(input_ids.shape[-1], device=input_ids.device).unsqueeze(0)
             return _input
 
         return [to_tensor(_input) for _input in inputs]
@@ -269,18 +280,18 @@ class InputProcessor:
         boundaries = torch.cat([starts, end_anchor])
         return (boundaries[1:] - 1).long()
 
-    def _postprocess_embedding(
-        self, inputs: dict[str, Any], outputs: dict[str, Any], reduce_fn=None
-    ) -> tuple[dict[str, Any], dict[str, Any]]:
+    def _postprocess_embedding(self,
+                               inputs: dict[str, Any],
+                               outputs: dict[str, Any],
+                               reduce_fn=None) -> tuple[dict[str, Any], dict[str, Any]]:
         """Pool per-token features to per-sequence embeddings (last-valid-token).
 
         The end-token mask rides the same pad+split as ``input_ids``; only the pooled
         ``[n_seqs, H]`` tensor is all-reduced across SP × RP (no feature gather).
         """
-        features = outputs.get("features")
+        features = outputs.get('features')
         assert features is not None, (
-            "outputs['features'] missing; ensure TransformersEmbeddingPatch is applied for task='embedding'."
-        )
+            "outputs['features'] missing; ensure TransformersEmbeddingPatch is applied for task='embedding'.")
 
         pooled, is_packed = self._pool_last_valid_token(features, inputs, reduce_fn=reduce_fn)
 
@@ -288,40 +299,40 @@ class InputProcessor:
         embeddings = F.normalize(pooled, p=2, dim=-1)
 
         outputs = copy(outputs)
-        outputs.pop("features", None)
-        outputs["embeddings"] = embeddings.contiguous()
+        outputs.pop('features', None)
+        outputs['embeddings'] = embeddings.contiguous()
         return inputs, outputs
 
-    def _postprocess_generative_reranker(
-        self, inputs: dict[str, Any], outputs: dict[str, Any], reduce_fn=None
-    ) -> tuple[dict[str, Any], dict[str, Any]]:
+    def _postprocess_generative_reranker(self,
+                                         inputs: dict[str, Any],
+                                         outputs: dict[str, Any],
+                                         reduce_fn=None) -> tuple[dict[str, Any], dict[str, Any]]:
         """Reduce per-token generative-reranker scores ``[B, T, 1]`` to ``[n_seqs, 1]``.
 
         Same last-valid-token gather as embedding pooling (SP/packed-aware), but NO L2 normalize:
         a relevance score is a scalar, not a direction.
         """
-        logits = outputs.get("logits")
+        logits = outputs.get('logits')
         assert logits is not None, (
             "outputs['logits'] missing; ensure TransformersGenerativeRerankerPatch is applied and the "
-            "reranker loss sets require_logits=True."
-        )
+            'reranker loss sets require_logits=True.')
         pooled, _ = self._pool_last_valid_token(logits, inputs, reduce_fn=reduce_fn)
         outputs = copy(outputs)
-        outputs["logits"] = pooled.contiguous()
+        outputs['logits'] = pooled.contiguous()
         return inputs, outputs
 
-    def _postprocess_seq_cls(
-        self, inputs: dict[str, Any], outputs: dict[str, Any], reduce_fn=None
-    ) -> tuple[dict[str, Any], dict[str, Any]]:
+    def _postprocess_seq_cls(self,
+                             inputs: dict[str, Any],
+                             outputs: dict[str, Any],
+                             reduce_fn=None) -> tuple[dict[str, Any], dict[str, Any]]:
         """Pool per-token seq_cls/reranker scores ``[B, T, num_labels]`` to ``[n_seqs, num_labels]``.
 
         Same last-valid-token logic as embedding, packed-aware; TransformersValuePatch(squeeze_single=False)
         surfaces the per-token scores this method reduces.
         """
-        logits = outputs.get("logits")
+        logits = outputs.get('logits')
         assert logits is not None, (
-            "outputs['logits'] missing; ensure TransformersValuePatch is applied for task='seq_cls'/'reranker'."
-        )
+            "outputs['logits'] missing; ensure TransformersValuePatch is applied for task='seq_cls'/'reranker'.")
         if logits.dim() == 2:
             if reduce_fn is not None and inputs.get('_sequence_layout') is not None:
                 raise NotImplementedError('Sequence-parallel scoring requires a per-token score head')
@@ -330,12 +341,13 @@ class InputProcessor:
             return inputs, outputs
         pooled, _ = self._pool_last_valid_token(logits, inputs, reduce_fn=reduce_fn)
         outputs = copy(outputs)
-        outputs["logits"] = pooled.contiguous()
+        outputs['logits'] = pooled.contiguous()
         return inputs, outputs
 
-    def _pool_last_valid_token(
-        self, features: torch.Tensor, inputs: dict[str, Any], reduce_fn=None
-    ) -> tuple[torch.Tensor, bool]:
+    def _pool_last_valid_token(self,
+                               features: torch.Tensor,
+                               inputs: dict[str, Any],
+                               reduce_fn=None) -> tuple[torch.Tensor, bool]:
         """Gather the last valid token per sequence from ``[B, T, C]`` -> ``[n_seqs, C]``.
 
         Endpoints are selected in the unpadded global frame, then aligned to local features;
@@ -344,14 +356,14 @@ class InputProcessor:
         layout = inputs.get('_sequence_layout')
         if layout is not None:
             ref_pos = layout['position_ids']
-        elif inputs.get("position_ids") is not None:
-            ref_pos = inputs["position_ids"]
+        elif inputs.get('position_ids') is not None:
+            ref_pos = inputs['position_ids']
         else:
             # HF omits position_ids on standard padded batches; rebuild a reference (valid token
             # -> its index, padding -> -1) so pooling's ``>= 0`` validity / ``== 0`` packing checks work.
             T = features.shape[1]
             arange = torch.arange(T, device=features.device)
-            am = inputs.get("attention_mask")
+            am = inputs.get('attention_mask')
             if am is None:
                 ref_pos = arange.expand(features.shape[0], T)
             else:
@@ -364,7 +376,7 @@ class InputProcessor:
         if torch.is_tensor(attention_mask) and attention_mask.shape == ref_pos.shape:
             ref_pos = ref_pos.masked_fill(~attention_mask.bool(), -1)
         # Accept both flash-attn (cu_seq_lens_q) and Megatron (cu_seqlens_q) conventions.
-        cu_seq_lens_q = inputs.get("cu_seq_lens_q", inputs.get("cu_seqlens_q"))
+        cu_seq_lens_q = inputs.get('cu_seq_lens_q', inputs.get('cu_seqlens_q'))
 
         is_packed = features.shape[0] == 1 and (cu_seq_lens_q is not None or int((ref_pos.reshape(-1) == 0).sum()) > 1)
 
@@ -398,11 +410,10 @@ class InputProcessor:
             mask = mask * (indices >= 0).unsqueeze(-1)
 
         assert mask.shape[1] == features.shape[1], (
-            f"mask seq-dim {mask.shape[1]} != features seq-dim {features.shape[1]}; "
-            "sequence layout does not match local features."
-        )
+            f'mask seq-dim {mask.shape[1]} != features seq-dim {features.shape[1]}; '
+            'sequence layout does not match local features.')
 
-        pooled = torch.einsum("bth,btn->bnh", features, mask)
+        pooled = torch.einsum('bth,btn->bnh', features, mask)
         pooled = pooled.squeeze(0) if is_packed else pooled.squeeze(1)
 
         if reduce_fn is not None:
@@ -417,7 +428,7 @@ class InputProcessor:
         TP size; fp8/fp4 kernels need ``seq_align_to``. Runs before cu_seqlens are derived;
         padded tokens carry labels -100 / loss_scale 0 and contribute no loss.
         """
-        if self.framework != "megatron":
+        if self.framework != 'megatron':
             return inputs
         divisor = self._seq_pad_divisor()
         if divisor <= 1:
@@ -430,13 +441,13 @@ class InputProcessor:
         ``pad_cp`` runs pre-collate when RL rows (prompt+response ids) have no ``input_ids`` yet;
         extend every token column here, before ``add_extra_padding_free_args`` derives ``cu_seqlens``.
         """
-        if self.framework != "megatron":
+        if self.framework != 'megatron':
             return inputs
         divisor = self._seq_pad_divisor()
         if divisor <= 1:
             return inputs
         for batch in inputs:
-            ref = batch.get("input_ids")
+            ref = batch.get('input_ids')
             if not torch.is_tensor(ref) or ref.ndim < 1:
                 continue
             seq_len = ref.shape[-1]
@@ -446,14 +457,15 @@ class InputProcessor:
             for key, value in list(batch.items()):
                 if not torch.is_tensor(value) or value.shape[-1] != seq_len:
                     continue
-                if key == "labels":
+                if key == 'labels':
                     batch[key] = F.pad(value, (0, pad), value=-100)
-                elif key == "position_ids":
+                elif key == 'position_ids':
                     # v4's collate parity: continue the 2*cp position cycle for the pad tokens.
-                    tail = torch.arange(divisor, dtype=value.dtype, device=value.device).repeat(pad // divisor + 1)[:pad]
+                    tail = torch.arange(
+                        divisor, dtype=value.dtype, device=value.device).repeat(pad // divisor + 1)[:pad]
                     tail = tail.view(*([1] * (value.ndim - 1)), -1).expand(*value.shape[:-1], pad)
                     batch[key] = torch.cat([value, tail], dim=-1)
-                elif key == "attention_mask":
+                elif key == 'attention_mask':
                     batch[key] = F.pad(value, (0, pad), value=0)
                 else:
                     batch[key] = F.pad(value, (0, pad), value=0)
@@ -475,7 +487,7 @@ class InputProcessor:
     def _seq_align_segments(self, row: InputFeature, seq_len: int) -> list[tuple]:
         """(start, end) token segments of a row: the cu_seqlens segments under CP, else the whole row."""
         cp_size = self.device_mesh.cp_world_size if self.device_mesh is not None else 1
-        position_ids = row.get("position_ids")
+        position_ids = row.get('position_ids')
         if cp_size <= 1 or position_ids is None:
             return [(0, seq_len)]
         pos = position_ids[:1] if position_ids.dim() >= 2 and position_ids.shape[0] > 1 else position_ids
@@ -515,9 +527,9 @@ class InputProcessor:
         return value
 
     def _pad_row_to_seq_align(self, row: InputFeature, divisor: int) -> InputFeature:
-        ref = row.get("input_ids")
+        ref = row.get('input_ids')
         if ref is None:
-            ref = row.get("position_ids")
+            ref = row.get('position_ids')
         if ref is None or not torch.is_tensor(ref):
             return row
         seq_len = ref.shape[-1]
@@ -528,7 +540,7 @@ class InputProcessor:
             if value is None or not torch.is_tensor(value) or value.shape[-1] != seq_len:
                 continue
             pad_value = self.padding_map.get(key, 0)
-            if key == "attention_mask" and value.dim() == 4:
+            if key == 'attention_mask' and value.dim() == 4:
                 row[key] = self._pad_4d_mask_to_seq_align(value, segments, divisor, pad_value)
             else:
                 row[key] = self._pad_token_column(value, segments, divisor, pad_value)
@@ -537,19 +549,19 @@ class InputProcessor:
     def split_cp(self, inputs: list[dict[str, Any]], **kwargs) -> list[dict[str, Any]]:
         if self.device_mesh is None:
             return inputs
-        if self.framework == "transformers":
+        if self.framework == 'transformers':
             return inputs
 
         def _split_cp(inputs: dict[str, Any]) -> dict[str, Any]:
             cp_size = self.device_mesh.cp_world_size
             cp_rank = self.device_mesh.cp_rank
-            input_ids = inputs.get("input_ids")
-            position_ids = inputs.get("position_ids")
-            attention_mask = inputs.get("attention_mask")
-            batch_labels = inputs.get("labels")
-            packed_seq_params: PackedSeqParams = inputs.get("packed_seq_params")
+            input_ids = inputs.get('input_ids')
+            position_ids = inputs.get('position_ids')
+            attention_mask = inputs.get('attention_mask')
+            batch_labels = inputs.get('labels')
+            packed_seq_params: PackedSeqParams = inputs.get('packed_seq_params')
             if packed_seq_params is not None:
-                cu_seqlens_q = getattr(packed_seq_params, "cu_seqlens_q", None)
+                cu_seqlens_q = getattr(packed_seq_params, 'cu_seqlens_q', None)
             else:
                 cu_seqlens_q = None
 
@@ -570,7 +582,7 @@ class InputProcessor:
                         *inputs.shape[:dim],
                         2 * cp_size,
                         val.shape[dim] // (2 * cp_size),
-                        *inputs.shape[dim + 1 :],
+                        *inputs.shape[dim + 1:],
                     )
                     val = val.view(view_shape)
                     index = torch.tensor(
@@ -579,7 +591,7 @@ class InputProcessor:
                         dtype=torch.long,
                     )
                     val = val.index_select(dim, index)
-                    view_shape = (*inputs.shape[:dim], -1, *inputs.shape[dim + 1 :])
+                    view_shape = (*inputs.shape[:dim], -1, *inputs.shape[dim + 1:])
                     new_inputs.append(val.view(view_shape))
                 return torch.cat(new_inputs, dim=dim)
 
@@ -590,29 +602,28 @@ class InputProcessor:
                     # The dense 4D mask must ride the SAME zigzag cut on query and key axes; packed
                     # batches never carry a 4D mask (the collator drops it) -- fail loudly if that breaks.
                     if cu_seqlens_q is not None:
-                        raise ValueError(
-                            'a 4D attention_mask cannot ride the packed CP split; the '
-                            'collator should have dropped it for the packed batch.')
+                        raise ValueError('a 4D attention_mask cannot ride the packed CP split; the '
+                                         'collator should have dropped it for the packed batch.')
                     attention_mask = split_cp_inputs(attention_mask, None, dim=2)
                     attention_mask = split_cp_inputs(attention_mask, None, dim=3)
                 batch_labels = split_cp_inputs(batch_labels, cu_seqlens_q, dim=1)
 
-                completion_mask = inputs.get("completion_mask")
+                completion_mask = inputs.get('completion_mask')
                 if completion_mask is not None:
-                    inputs["completion_mask"] = split_cp_inputs(completion_mask, cu_seqlens_q, dim=-1)
+                    inputs['completion_mask'] = split_cp_inputs(completion_mask, cu_seqlens_q, dim=-1)
 
-                loss_scale = inputs.get("loss_scale")
+                loss_scale = inputs.get('loss_scale')
                 if loss_scale is not None:
-                    inputs["loss_scale"] = split_cp_inputs(loss_scale, cu_seqlens_q, dim=-1)
+                    inputs['loss_scale'] = split_cp_inputs(loss_scale, cu_seqlens_q, dim=-1)
 
-                mm_token_type_ids = inputs.get("mm_token_type_ids")
+                mm_token_type_ids = inputs.get('mm_token_type_ids')
                 if mm_token_type_ids is not None:
-                    inputs["mm_token_type_ids"] = split_cp_inputs(mm_token_type_ids, cu_seqlens_q, dim=-1)
+                    inputs['mm_token_type_ids'] = split_cp_inputs(mm_token_type_ids, cu_seqlens_q, dim=-1)
 
-            inputs["input_ids"] = input_ids
-            inputs["position_ids"] = position_ids
-            inputs["attention_mask"] = attention_mask
-            inputs["labels"] = batch_labels
+            inputs['input_ids'] = input_ids
+            inputs['position_ids'] = position_ids
+            inputs['attention_mask'] = attention_mask
+            inputs['labels'] = batch_labels
             return inputs
 
         return [_split_cp(input) for input in inputs]
@@ -620,59 +631,56 @@ class InputProcessor:
     def add_extra_padding_free_args(self, inputs: list[InputFeature], **kwargs) -> list[InputFeature]:
         for _inp in inputs:
             padding_free = bool(self.padding_free or self._any_packing([_inp]))
-            if padding_free and self.framework == "megatron":
-                _inp["packed_seq_params"] = self._get_packed_seq_params(_inp["position_ids"])
+            if padding_free and self.framework == 'megatron':
+                _inp['packed_seq_params'] = self._get_packed_seq_params(_inp['position_ids'])
         return inputs
 
     def prepare_gdn_padding_free_args(self, inputs: list[InputFeature], **kwargs) -> list[InputFeature]:
-        if self.framework != "transformers" or not kwargs.get("gdn_padding_free_enabled", False):
+        if self.framework != 'transformers' or not kwargs.get('gdn_padding_free_enabled', False):
             return inputs
         padding_free = bool(self.padding_free or self._any_packing(inputs))
-        if not padding_free or bool(kwargs.get("enable_sp", False)):
+        if not padding_free or bool(kwargs.get('enable_sp', False)):
             return inputs
 
-        hf_config = kwargs.get("hf_config")
-        attn_implementation = getattr(hf_config, "_attn_implementation", None)
+        hf_config = kwargs.get('hf_config')
+        attn_implementation = getattr(hf_config, '_attn_implementation', None)
         if not is_flash_attention_implementation(attn_implementation):
-            raise RuntimeError(
-                "Transformers padding_free/packed batches require a FlashAttention backend; "
-                f"got attn_implementation={attn_implementation!r}. SDPA/eager attention cannot isolate "
-                "logical sequences after they are concatenated into one physical row."
-            )
+            raise RuntimeError('Transformers padding_free/packed batches require a FlashAttention backend; '
+                               f'got attn_implementation={attn_implementation!r}. SDPA/eager attention cannot isolate '
+                               'logical sequences after they are concatenated into one physical row.')
 
         for _inp in inputs:
-            position_ids = _inp.get("position_ids")
+            position_ids = _inp.get('position_ids')
             if position_ids is None or not torch.is_tensor(position_ids):
                 continue
             packed_seq_params = self._get_packed_seq_params(position_ids)
-            _inp["cu_seq_lens_q"] = packed_seq_params.cu_seqlens_q.to(dtype=torch.int32, device=position_ids.device)
-            _inp["cu_seq_lens_k"] = packed_seq_params.cu_seqlens_kv.to(dtype=torch.int32, device=position_ids.device)
-            _inp["max_length_q"] = int(packed_seq_params.max_seqlen_q)
-            _inp["max_length_k"] = int(packed_seq_params.max_seqlen_kv)
+            _inp['cu_seq_lens_q'] = packed_seq_params.cu_seqlens_q.to(dtype=torch.int32, device=position_ids.device)
+            _inp['cu_seq_lens_k'] = packed_seq_params.cu_seqlens_kv.to(dtype=torch.int32, device=position_ids.device)
+            _inp['max_length_q'] = int(packed_seq_params.max_seqlen_q)
+            _inp['max_length_k'] = int(packed_seq_params.max_seqlen_kv)
         return inputs
 
     @staticmethod
     def _backend_builds_causal_mask(attention_mask_type: str | None) -> bool:
-        return attention_mask_type == "causal" and Platform.get_platform().synthesizes_causal_mask()
+        return attention_mask_type == 'causal' and Platform.get_platform().synthesizes_causal_mask()
 
     def drop_causal_4d_mask(self, inputs: list[InputFeature], **kwargs) -> list[InputFeature]:
         """Drop a dense mask when the accelerator synthesizes its causal mask."""
-        if not self._backend_builds_causal_mask(kwargs.get("attention_mask_type")):
+        if not self._backend_builds_causal_mask(kwargs.get('attention_mask_type')):
             return inputs
         for _inp in inputs:
-            attention_mask = _inp.get("attention_mask")
+            attention_mask = _inp.get('attention_mask')
             if isinstance(attention_mask, torch.Tensor) and attention_mask.dim() == 4:
-                _inp["attention_mask"] = None
+                _inp['attention_mask'] = None
         return inputs
 
     @staticmethod
     def _pad_sequence(sequences, padding_value, padding_side, concat=None):
-        if padding_side == "right":
+        if padding_side == 'right':
             from twinkle.utils import pad_and_stack_tensors
 
             return pad_and_stack_tensors(
-                sequences, pad_value=padding_value, concat=concat if concat is not None else (sequences[0].dim() >= 2)
-            )
+                sequences, pad_value=padding_value, concat=concat if concat is not None else (sequences[0].dim() >= 2))
         else:
             # left padding
             max_len = max([s.shape[0] for s in sequences])
@@ -681,7 +689,7 @@ class InputProcessor:
             for seq in sequences:
                 pad_length = max_len - seq.shape[0]
                 pad_tuple = [0] * ((seq.dim() - 1) * 2) + [pad_length, 0]
-                padded_seq = torch.nn.functional.pad(seq, tuple(pad_tuple), "constant", padding_value)
+                padded_seq = torch.nn.functional.pad(seq, tuple(pad_tuple), 'constant', padding_value)
                 padded_sequences.append(padded_seq)
             return torch.stack(padded_sequences)
 
@@ -690,10 +698,9 @@ class InputProcessor:
         seq_lens = [s.shape[0] for s in attention_mask]
         max_len = max(seq_lens)
         device = attention_mask[0].device
-        attention_mask = torch.tril(
-            torch.ones((len(seq_lens), max_len, max_len), dtype=torch.bool, device=device)
-        ).view(len(seq_lens), 1, max_len, max_len)
-        assert attention_mask.dtype is torch.bool, f"attention_mask.dtype: {attention_mask.dtype}"
+        attention_mask = torch.tril(torch.ones((len(seq_lens), max_len, max_len), dtype=torch.bool,
+                                               device=device)).view(len(seq_lens), 1, max_len, max_len)
+        assert attention_mask.dtype is torch.bool, f'attention_mask.dtype: {attention_mask.dtype}'
         for i, seq_len in enumerate(seq_lens):
             attention_mask[i, :, :, seq_len:] = 0
         attention_mask = ~attention_mask
@@ -706,12 +713,10 @@ class InputProcessor:
         position_ids_f = position_ids.flatten()
         indices_q = torch.arange(position_ids_f.shape[0], device=position_ids_f.device, dtype=torch.int32)
 
-        cu_seqlens = torch.cat(
-            [
-                indices_q[position_ids_f == 0],
-                torch.tensor(position_ids_f.shape, device=position_ids_f.device, dtype=torch.int32),
-            ]
-        )
+        cu_seqlens = torch.cat([
+            indices_q[position_ids_f == 0],
+            torch.tensor(position_ids_f.shape, device=position_ids_f.device, dtype=torch.int32),
+        ])
 
         max_length = cu_seqlens.diff().max()  # position_ids_f.max() + 1
         if 'megatron.core' in sys.modules:
@@ -723,7 +728,7 @@ class InputProcessor:
             cu_seqlens_kv=cu_seqlens,
             max_seqlen_q=max_length,
             max_seqlen_kv=max_length,
-            qkv_format="thd",
+            qkv_format='thd',
         )
         if Platform.get_platform().packs_padded_cu_seqlens():
             packed.cu_seqlens_q_padded = cu_seqlens
@@ -732,7 +737,7 @@ class InputProcessor:
         return packed
 
     @staticmethod
-    def _is_packed_position_ids(position_ids: "torch.Tensor") -> bool:
+    def _is_packed_position_ids(position_ids: 'torch.Tensor') -> bool:
         """Detect packed sequences by multiple (0, 1, ...) resets in position_ids."""
         if position_ids is None or not isinstance(position_ids, torch.Tensor):
             return False
@@ -752,16 +757,16 @@ class InputProcessor:
     @staticmethod
     def _any_packing(inputs: list[InputFeature]):
         for _input in inputs:
-            if InputProcessor._is_packed_position_ids(_input.get("position_ids")):
+            if InputProcessor._is_packed_position_ids(_input.get('position_ids')):
                 return True
         return False
 
     @staticmethod
     def _unpack_by_position_ids(
-        position_ids: "torch.Tensor",
-        *tensors: "torch.Tensor",
+        position_ids: 'torch.Tensor',
+        *tensors: 'torch.Tensor',
         padding_values: list | None = None,
-    ) -> "list[torch.Tensor]":
+    ) -> 'list[torch.Tensor]':
         """Split packed tensors into ``[num_seqs, max_seq_len, ...]`` at ``position_ids`` resets to 0.
 
         Args:
@@ -790,11 +795,11 @@ class InputProcessor:
             # Normalize to [T, ...] (squeeze batch-1 dim if present)
             t = tensor.squeeze(0) if tensor.dim() >= 2 and tensor.shape[0] == 1 else tensor
             trailing = t.shape[1:]
-            seqs = [t[boundaries[i] : boundaries[i + 1]] for i in range(n_seqs)]
+            seqs = [t[boundaries[i]:boundaries[i + 1]] for i in range(n_seqs)]
             max_len = max(s.shape[0] for s in seqs)
             out = t.new_full((n_seqs, max_len, *trailing), pad_val)
             for i, s in enumerate(seqs):
-                out[i, : s.shape[0]] = s
+                out[i, :s.shape[0]] = s
             results.append(out)
         return results
 
@@ -802,7 +807,7 @@ class InputProcessor:
         self,
         inputs: dict[str, Any],
         outputs: dict[str, Any] | None = None,
-        task: str = "causal_lm",
+        task: str = 'causal_lm',
     ) -> tuple[dict[str, Any], dict[str, Any] | None]:
         """Unpack packed (padding_free) sequences into per-sequence batch format.
 
@@ -813,8 +818,8 @@ class InputProcessor:
         """
         if not get_task_spec(task).token_level_labels:
             return inputs, outputs
-        labels = inputs.get("labels")
-        position_ids = inputs.get("position_ids")
+        labels = inputs.get('labels')
+        position_ids = inputs.get('position_ids')
 
         if labels is None or position_ids is None:
             return inputs, outputs
@@ -825,23 +830,18 @@ class InputProcessor:
 
         # ``loss_scale``/``completion_mask`` share the labels' index space and must unpack with
         # them; ``channel`` stays sample-level metadata.
-        input_specs = [("labels", labels, -100)]
-        if inputs.get("loss_scale") is not None:
-            input_specs.append(("loss_scale", inputs["loss_scale"], self.padding_map["loss_scale"]))
-        if inputs.get("completion_mask") is not None:
-            input_specs.append(("completion_mask", inputs["completion_mask"], self.padding_map["completion_mask"]))
-        output_specs = [
-            (key, outputs[key], 0)
-            for key in ("logps", "values", "entropies", "logits")
-            if outputs and outputs.get(key) is not None
-        ]
+        input_specs = [('labels', labels, -100)]
+        if inputs.get('loss_scale') is not None:
+            input_specs.append(('loss_scale', inputs['loss_scale'], self.padding_map['loss_scale']))
+        if inputs.get('completion_mask') is not None:
+            input_specs.append(('completion_mask', inputs['completion_mask'], self.padding_map['completion_mask']))
+        output_specs = [(key, outputs[key], 0) for key in ('logps', 'values', 'entropies', 'logits')
+                        if outputs and outputs.get(key) is not None]
 
         specs = input_specs + output_specs
         unpacked = iter(
             self._unpack_by_position_ids(
-                position_ids, *[tensor for _, tensor, _ in specs], padding_values=[pad for _, _, pad in specs]
-            )
-        )
+                position_ids, *[tensor for _, tensor, _ in specs], padding_values=[pad for _, _, pad in specs]))
 
         inputs = copy(inputs)
         for key, _, _ in input_specs:
@@ -854,7 +854,7 @@ class InputProcessor:
 
         return inputs, outputs
 
-    def unpack_inputs(self, inputs: list[dict[str, Any]], task: str = "causal_lm") -> list[dict[str, Any]]:
+    def unpack_inputs(self, inputs: list[dict[str, Any]], task: str = 'causal_lm') -> list[dict[str, Any]]:
         """Unpack a list of packed microbatch inputs into per-sequence format (no-op for pooled tasks)."""
         return [self.unpack_packed_sequences(inp, task=task)[0] for inp in inputs]
 
@@ -867,7 +867,7 @@ class InputProcessor:
                 if key not in InputProcessor.FEATURE_KEYS:
                     continue
                 value = _input[key]
-                if key == "channel" or isinstance(value, torch.Tensor) or not isinstance(value, (list, np.ndarray)):
+                if key == 'channel' or isinstance(value, torch.Tensor) or not isinstance(value, (list, np.ndarray)):
                     output[key] = value
                 else:
                     output[key] = np.array(value)
@@ -887,7 +887,7 @@ class InputProcessor:
                 continue  # all-present (no gap) or all-absent (nothing to align to) -> leave as is
             pad_value = self.padding_map[key]
             for feat in missing:
-                input_ids = feat.get("input_ids")
+                input_ids = feat.get('input_ids')
                 if input_ids is None:
                     continue
                 # Match the row's device/dtype: prepare_inputs may already have moved rows to the
@@ -895,10 +895,10 @@ class InputProcessor:
                 reference = input_ids if isinstance(input_ids, torch.Tensor) else None
                 length = reference.shape[-1] if reference is not None else len(input_ids)
                 device = reference.device if reference is not None else None
-                shape = reference.shape if reference is not None else (length,)
+                shape = reference.shape if reference is not None else (length, )
                 # completion_mask must derive from labels: other layers read "absent" as "score the
                 # whole completion", so a zero fill would silently drop the row from the loss.
-                labels = feat.get("labels") if key == "completion_mask" else None
+                labels = feat.get('labels') if key == 'completion_mask' else None
                 if labels is not None:
                     labels = labels if isinstance(labels, torch.Tensor) else torch.as_tensor(np.asarray(labels))
                     if labels.shape[-1] == length:
@@ -922,16 +922,17 @@ class InputProcessor:
     #: keeping only "audio fields skip the blanket squeeze and concat on dim 0". Land it with
     #: the template migration: the legacy gemma collator and test_multimodal assertions consume
     #: these fields and must change in the same commit.
-    _PER_AUDIO_BATCHED_FIELDS = ("input_features", "feature_attention_mask")
+    _PER_AUDIO_BATCHED_FIELDS = ('input_features', 'feature_attention_mask')
 
-    def _collate_macro_batch(
-        self, inputs: list[InputFeature], *, omit_megatron_attention_mask: bool = False
-    ) -> InputFeature:
+    def _collate_macro_batch(self,
+                             inputs: list[InputFeature],
+                             *,
+                             omit_megatron_attention_mask: bool = False) -> InputFeature:
         # Two audio contracts share `input_features`, told apart by the mask field name; detect
         # before the squeeze, which would strip the per-audio-batched audio-count leading dim.
         # TODO: this probe is a model-family check in disguise -- see _PER_AUDIO_BATCHED_FIELDS
         # for the cleanup plan.
-        per_audio_batched = any("feature_attention_mask" in _input for _input in inputs)
+        per_audio_batched = any('feature_attention_mask' in _input for _input in inputs)
         # Work on local copies so squeezing doesn't mutate the caller's original samples.
         squeezed = []
         for _input in inputs:
@@ -969,10 +970,10 @@ class InputProcessor:
         if padding_free:
             for key in text_keys:
                 values = [item[key] for item in text_inputs]
-                if key == "attention_mask":
+                if key == 'attention_mask':
                     # attention_mask is not needed
                     continue
-                if key == "position_ids" and is_mm_position_ids(values[0]):
+                if key == 'position_ids' and is_mm_position_ids(values[0]):
                     # mrope needs to cat the sequence and unsequeeze the middle dim
                     value = torch.cat(values, dim=-1).unsqueeze(1)
                 elif isinstance(values[0], torch.Tensor):
@@ -984,17 +985,16 @@ class InputProcessor:
         else:
             for key in text_keys:
                 values = [item[key] for item in text_inputs]
-                if self.framework == "megatron" and key == "attention_mask":
+                if self.framework == 'megatron' and key == 'attention_mask':
                     result[key] = None if omit_megatron_attention_mask else self._create_4d_attention_mask(values)
-                elif key == "position_ids" and is_mm_position_ids(values[0]):
+                elif key == 'position_ids' and is_mm_position_ids(values[0]):
                     result[key] = InputProcessor._pad_sequence(values, self.padding_map[key], self.padding_side)
                     num_axes = values[0].shape[0]
                     result[key] = result[key].reshape(len(values), num_axes, -1).permute(1, 0, 2).contiguous()
                 elif isinstance(values[0], torch.Tensor):
-                    concat = False if (key == "routed_experts") else None
-                    result[key] = InputProcessor._pad_sequence(
-                        values, self.padding_map.get(key, 0), self.padding_side, concat
-                    )
+                    concat = False if (key == 'routed_experts') else None
+                    result[key] = InputProcessor._pad_sequence(values, self.padding_map.get(key, 0), self.padding_side,
+                                                               concat)
                     if result[key].dim() == 1:
                         result[key] = result[key].unsqueeze(0)
                 else:
@@ -1007,14 +1007,13 @@ class InputProcessor:
                     if not per_audio_batched:
                         # Plane-masked audio: 2-D features get a trailing singleton; the 1-D mask
                         # expands to the feature plane; the concat below folds the batch into dim 0.
-                        if (
-                            field == "input_features"
-                        ):  # [freq_bins, time_steps] -> [freq_bins, time_steps, num_features]
+                        if (field == 'input_features'
+                            ):  # [freq_bins, time_steps] -> [freq_bins, time_steps, num_features]
                             assert len(value.shape) == 2
                             value = value.unsqueeze(-1)
-                        if field == "input_features_mask":  # [freq_bins,] -> [freq_bins, time_steps]
+                        if field == 'input_features_mask':  # [freq_bins,] -> [freq_bins, time_steps]
                             assert len(value.shape) == 1
-                            input_features_shape = vlm_fields["input_features"][i].shape
+                            input_features_shape = vlm_fields['input_features'][i].shape
                             assert value.shape[0] == input_features_shape[0]
                             value = value.unsqueeze(1).expand(input_features_shape[:2])
                     # Per-audio-batched: features [n, freq, time] and mask [n, time] kept un-squeezed;
@@ -1026,15 +1025,16 @@ class InputProcessor:
                 result[field] = _values
         return result
 
-    def collate_fn(
-        self, inputs: list[InputFeature], micro_batch_size: int | None = None, variable_seq_lengths=False,
-        micro_batch_plan: list[list[int]] | None = None, **kwargs
-    ) -> list[InputFeature]:
-        if len(inputs) == 1 and self.framework != "megatron":
+    def collate_fn(self,
+                   inputs: list[InputFeature],
+                   micro_batch_size: int | None = None,
+                   variable_seq_lengths=False,
+                   micro_batch_plan: list[list[int]] | None = None,
+                   **kwargs) -> list[InputFeature]:
+        if len(inputs) == 1 and self.framework != 'megatron':
             return inputs
         omit_megatron_attention_mask = (
-            self.framework == "megatron" and self._backend_builds_causal_mask(kwargs.get("attention_mask_type"))
-        )
+            self.framework == 'megatron' and self._backend_builds_causal_mask(kwargs.get('attention_mask_type')))
         if micro_batch_size is None:
             # normal collate
             outputs = self._collate_macro_batch(inputs, omit_megatron_attention_mask=omit_megatron_attention_mask)
@@ -1048,9 +1048,8 @@ class InputProcessor:
             # and pads to its own max length, so every group collates independently.
             outputs = []
             for indices in micro_batch_plan:
-                _output = self._collate_macro_batch(
-                    [inputs[index] for index in indices], omit_megatron_attention_mask=omit_megatron_attention_mask
-                )
+                _output = self._collate_macro_batch([inputs[index] for index in indices],
+                                                    omit_megatron_attention_mask=omit_megatron_attention_mask)
                 for key in _output:
                     if key in self.VLM_CONCAT_FIELDS:
                         _output[key] = torch.cat(_output[key], dim=0)
@@ -1063,8 +1062,7 @@ class InputProcessor:
             outputs = []
             for i in range(0, len(inputs), micro_batch_size):
                 _output = self._collate_macro_batch(
-                    inputs[i : i + micro_batch_size], omit_megatron_attention_mask=omit_megatron_attention_mask
-                )
+                    inputs[i:i + micro_batch_size], omit_megatron_attention_mask=omit_megatron_attention_mask)
                 for key in _output:
                     if key in self.VLM_CONCAT_FIELDS:
                         _output[key] = torch.cat(_output[key], dim=0)
@@ -1081,7 +1079,7 @@ class InputProcessor:
                 for key in keys:
                     if res[key] is None:
                         output[key] = None
-                    elif key == "position_ids" and res[key].dim() > 2:
+                    elif key == 'position_ids' and res[key].dim() > 2:
                         output[key] = res[key][:, i:end, :]
                     elif key in self.VLM_CONCAT_FIELDS:
                         output[key] = torch.cat(res[key][i:end], dim=0)
@@ -1113,14 +1111,15 @@ class InputProcessor:
         return seq_len - 1 - torch.fliplr(attention_mask).argmax(dim=1)
 
     def align_routed_experts(self, inputs: list[InputFeature] | InputFeature, **kwargs) -> list[InputFeature]:
+
         def align_to(_input):
-            routed_experts = _input.get("routed_experts", None)
-            input_ids = _input.get("input_ids", None)
+            routed_experts = _input.get('routed_experts', None)
+            input_ids = _input.get('input_ids', None)
             input_seq_len = input_ids.shape[-1] if input_ids is not None else 0
             if routed_experts is None:
                 # No reference routing to replay, so a stray mask is meaningless (and would reach the model
                 # as an unexpected column) -- drop it.
-                _input.pop("replay_mask", None)
+                _input.pop('replay_mask', None)
                 return _input
             # routed_experts may be 1 token shorter than prompt+response (expected vLLM tail gap).
             experts_seq_len = routed_experts.shape[0]
@@ -1128,22 +1127,20 @@ class InputProcessor:
             padding_routed_experts = routed_experts
             padding_len = input_seq_len - experts_seq_len
             if padding_len > 0:
-                padding_routed_experts = torch.nn.functional.pad(
-                    routed_experts, (0, 0, 0, 0, 0, padding_len), "constant", self.padding_map.get("routed_experts", 0)
-                )
-            _input["routed_experts"] = padding_routed_experts.unsqueeze(0)
+                padding_routed_experts = torch.nn.functional.pad(routed_experts, (0, 0, 0, 0, 0, padding_len),
+                                                                 'constant', self.padding_map.get('routed_experts', 0))
+            _input['routed_experts'] = padding_routed_experts.unsqueeze(0)
 
             # replay_mask must stay token-aligned with routed_experts: pad to input_seq_len and clamp
             # rows without reference routing; keep long (0/1) with a leading batch dim ([1, seq]).
-            replay_mask = _input.get("replay_mask", None)
+            replay_mask = _input.get('replay_mask', None)
             if replay_mask is not None:
                 mask = replay_mask.reshape(-1)[:experts_seq_len]
                 mask_pad_len = input_seq_len - mask.shape[0]
                 if mask_pad_len > 0:
-                    mask = torch.nn.functional.pad(
-                        mask, (0, mask_pad_len), "constant", self.padding_map.get("replay_mask", 0)
-                    )
-                _input["replay_mask"] = mask.to(torch.long).unsqueeze(0)
+                    mask = torch.nn.functional.pad(mask, (0, mask_pad_len), 'constant',
+                                                   self.padding_map.get('replay_mask', 0))
+                _input['replay_mask'] = mask.to(torch.long).unsqueeze(0)
 
             return _input
 

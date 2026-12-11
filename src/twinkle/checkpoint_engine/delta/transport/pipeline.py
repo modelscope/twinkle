@@ -10,16 +10,15 @@ from __future__ import annotations
 
 import logging
 import time
+import torch
+import zmq
 from collections.abc import Generator
 from dataclasses import dataclass
 
-import torch
-import zmq
-
-from .gather import gather_slot_entries_to_rank0
+from ...zmq_auth import send_auth_pyobj
 from ..protocol.wire import DeltaFlush, DeltaParam
 from ..protocol.wire import checksum as _checksum
-from ...zmq_auth import send_auth_pyobj
+from .gather import gather_slot_entries_to_rank0
 
 logger = logging.getLogger(__name__)
 
@@ -57,7 +56,7 @@ class _FlushBucket:
     assembles the pending flush, first emitting the previous one with ``is_last=False`` (only
     the caller's finale knows which flush is last)."""
 
-    __slots__ = ("cap", "pieces", "nbytes", "pending", "_assemble", "_publish")
+    __slots__ = ('cap', 'pieces', 'nbytes', 'pending', '_assemble', '_publish')
 
     def __init__(self, cap: int, assemble, publish):
         self.cap = int(cap)
@@ -107,7 +106,7 @@ class _GatherQueue:
     every rank while byte totals are not, so a byte trigger would desync the gathers and
     deadlock NCCL; byte bounding happens inside the gather via ``max_round_bytes``."""
 
-    __slots__ = ("batch_k", "max_round_bytes", "is_r0", "_consume", "_queues")
+    __slots__ = ('batch_k', 'max_round_bytes', 'is_r0', '_consume', '_queues')
 
     def __init__(self, batch_k: int, max_round_bytes: int, is_r0: bool, consume):
         self.batch_k = max(int(batch_k), 1)
@@ -138,9 +137,8 @@ class _GatherQueue:
                 for slots, dtype_str, counts, idx, val in batch:
                     off = 0
                     for (name, shape), c in zip(slots, counts.tolist(), strict=True):
-                        self._consume(
-                            name, dtype_str, tuple(shape), _prodshape(shape), idx[off : off + c], val[off : off + c]
-                        )
+                        self._consume(name, dtype_str, tuple(shape), _prodshape(shape), idx[off:off + c],
+                                      val[off:off + c])
                         off += c
             return
         dev = batch[0][3].device
@@ -148,8 +146,7 @@ class _GatherQueue:
         idx_concat = torch.cat([i for _, _, _, i, _ in batch])
         val_concat = torch.cat([v for _, _, _, _, v in batch])
         gathered = gather_slot_entries_to_rank0(
-            idx_concat, val_concat, counts_concat, group=pg, max_round_bytes=self.max_round_bytes
-        )
+            idx_concat, val_concat, counts_concat, group=pg, max_round_bytes=self.max_round_bytes)
         if self.is_r0 and gathered is not None:
             slot_i = 0
             for slots, dtype_str, _counts, _i, _v in batch:
@@ -197,17 +194,17 @@ class DeltaSyncMixin:
     # each manifest + broadcast carries ``is_last`` for the rollout adapters.
     def _publish_flush(self, flush: DeltaFlush, first: bool, is_last: bool) -> None:
         meta = {
-            "is_full": first,
-            "encoding": self.encoding,
-            "is_last": is_last,
-            "terminal_empty": False,
-            "pos_numel": int(flush.positions_cpu.numel()),
-            "val_numel": int(flush.values_gpu.numel()),
-            "val_dtype": str(flush.values_gpu.dtype).replace("torch.", ""),
-            "spec": {
-                "encoding": self.encoding,
-                "params": [vars(p) for p in flush.params],
-                "checksum": int(flush.checksum),
+            'is_full': first,
+            'encoding': self.encoding,
+            'is_last': is_last,
+            'terminal_empty': False,
+            'pos_numel': int(flush.positions_cpu.numel()),
+            'val_numel': int(flush.values_gpu.numel()),
+            'val_dtype': str(flush.values_gpu.dtype).replace('torch.', ''),
+            'spec': {
+                'encoding': self.encoding,
+                'params': [vars(p) for p in flush.params],
+                'checksum': int(flush.checksum),
             },
         }
         self._ensure_wire()
@@ -217,28 +214,26 @@ class DeltaSyncMixin:
         val_u8 = flush.values_gpu.contiguous().view(torch.uint8)
         self._broadcast_flush(pos_u8, val_u8)
 
-    def _publish_values_flush(
-        self, params: list[DeltaParam], values: torch.Tensor, is_last: bool
-    ) -> None:
+    def _publish_values_flush(self, params: list[DeltaParam], values: torch.Tensor, is_last: bool) -> None:
         """Publish a values-only (full-coverage, positions-free) flush -- used by the first
         sync. The wire encoding tag stays ``"dense"`` -- it is protocol, shared with the
         receiver's delta_loader decode."""
         values = values.contiguous()
         empty_pos = torch.empty(0, dtype=torch.uint8, device=values.device)
         meta = {
-            "is_full": True,
-            "encoding": "dense",
-            "is_last": is_last,
-            "terminal_empty": False,
-            "pos_numel": 0,
-            "val_numel": int(values.numel()),
-            "val_dtype": str(values.dtype).replace("torch.", ""),
-            "spec": {
-                "encoding": "dense",
-                "verify": False,
-                "is_last": is_last,
-                "params": [vars(p) for p in params],
-                "checksum": int(_checksum(empty_pos, values)),
+            'is_full': True,
+            'encoding': 'dense',
+            'is_last': is_last,
+            'terminal_empty': False,
+            'pos_numel': 0,
+            'val_numel': int(values.numel()),
+            'val_dtype': str(values.dtype).replace('torch.', ''),
+            'spec': {
+                'encoding': 'dense',
+                'verify': False,
+                'is_last': is_last,
+                'params': [vars(p) for p in params],
+                'checksum': int(_checksum(empty_pos, values)),
             },
         }
         self._ensure_wire()
@@ -248,16 +243,14 @@ class DeltaSyncMixin:
 
     def _publish_terminal(self, first: bool) -> None:
         """End-of-stream marker when zero flushes were produced (no broadcast, just a signal)."""
-        meta = {"is_full": first, "encoding": self.encoding, "is_last": True, "terminal_empty": True}
+        meta = {'is_full': first, 'encoding': self.encoding, 'is_last': True, 'terminal_empty': True}
         self._ensure_wire()
         self.socket.send_string(self.topic, flags=zmq.SNDMORE)
         send_auth_pyobj(self.socket, meta, self.auth_key, where='delta.send.terminal')
 
-    def __init__(
-        self, *args, encoding: str = "indices", batch_gather: int = 32, **kwargs
-    ) -> None:
+    def __init__(self, *args, encoding: str = 'indices', batch_gather: int = 32, **kwargs) -> None:
         super().__init__(*args, **kwargs)
-        assert encoding == "indices", f"delta_sharded ships only the 'indices' position encoding; got {encoding!r}"
+        assert encoding == 'indices', f"delta_sharded ships only the 'indices' position encoding; got {encoding!r}"
         self.encoding = encoding
         self._shard_seeded = False
         # Gather per-param deltas in groups of this many parameters (one count-matrix all_gather
@@ -279,8 +272,7 @@ class DeltaSyncMixin:
             # Positions ride the wire as int32 (pos_width=4); a parameter >= 2^31 elements would
             # silently wrap, so fail loud. pos_width allows a future 8-byte escalation.
             assert _prodshape(piece.shape) < (1 << 31), (
-                f"{piece.name}: {_prodshape(piece.shape)} elements exceeds the int32 position encoding"
-            )
+                f'{piece.name}: {_prodshape(piece.shape)} elements exceeds the int32 position encoding')
             idx_pieces.append(piece.idx.to(torch.int32))
             val_pieces.append(piece.val)
             params.append(
@@ -293,25 +285,22 @@ class DeltaSyncMixin:
                     pos_width=4,
                     val_start=val_off,
                     val_end=val_off + nnz,
-                )
-            )
+                ))
             pos_off += nnz * 4
             val_off += nnz
 
-        values_gpu = torch.cat(val_pieces) if val_pieces else torch.empty(0, dtype=self.rollout_dtype, device=self._wire_device)
+        values_gpu = torch.cat(val_pieces) if val_pieces else torch.empty(
+            0, dtype=self.rollout_dtype, device=self._wire_device)
         positions_u8 = (
-            torch.cat(idx_pieces).contiguous().view(torch.uint8)
-            if idx_pieces
-            else torch.empty(0, dtype=torch.uint8, device=values_gpu.device)
-        )
+            torch.cat(idx_pieces).contiguous().view(torch.uint8) if idx_pieces else torch.empty(
+                0, dtype=torch.uint8, device=values_gpu.device))
         cks = _checksum(positions_u8, values_gpu)
         return DeltaFlush(
-            encoding=self.encoding, params=params, positions_cpu=positions_u8, values_gpu=values_gpu, checksum=cks
-        )
+            encoding=self.encoding, params=params, positions_cpu=positions_u8, values_gpu=values_gpu, checksum=cks)
 
     def _send_full_seed(
         self,
-        weights: Generator[tuple[str, torch.Tensor], None, None],
+        weights: Generator[tuple[str, torch.Tensor]],
         global_steps: int | None = None,
     ) -> dict[str, float] | None:
         """First sync: stream the backend's FULL HF export over the values-only wire.
@@ -339,8 +328,7 @@ class DeltaSyncMixin:
                         pos_width=4,
                         val_start=val_off,
                         val_end=val_off + n,
-                    )
-                )
+                    ))
                 val_off += n
             return params, torch.cat([piece.flat for piece in pieces])
 
@@ -357,7 +345,7 @@ class DeltaSyncMixin:
         for name, tensor in weights:
             # Duplicate names mean two source params mapped to the same HF tensor; the receiver
             # would apply whichever came last and the diff base would disagree. Fail loud.
-            assert name not in seen_names, f"full export yields duplicate HF tensor {name!r}"
+            assert name not in seen_names, f'full export yields duplicate HF tensor {name!r}'
             seen_names.add(name)
             tensor = tensor.detach()
             if tensor.is_floating_point() and tensor.dtype != self.rollout_dtype:
@@ -367,7 +355,7 @@ class DeltaSyncMixin:
                 continue
             flat = tensor.contiguous().reshape(-1)
             total_elems += int(flat.numel())
-            bkt.add(_ValuesPiece(name, str(flat.dtype).replace("torch.", ""), list(tensor.shape), flat), flat.nbytes)
+            bkt.add(_ValuesPiece(name, str(flat.dtype).replace('torch.', ''), list(tensor.shape), flat), flat.nbytes)
 
         if not is_r0:
             return
@@ -376,11 +364,11 @@ class DeltaSyncMixin:
             bkt.emit(is_last=True)
         else:
             self._publish_terminal(True)
-        self._release_after_round("seed")
+        self._release_after_round('seed')
         # warning level on purpose: worker default log level swallows info, and the
         # one-off seed cost is the number people ask for when sizing a run.
         logger.warning(
-            "delta-sharded FULL-SEED v=%s done in %.1fs (flushes=%d elems=%d wire=%.1fGB)",
+            'delta-sharded FULL-SEED v=%s done in %.1fs (flushes=%d elems=%d wire=%.1fGB)',
             global_steps,
             time.time() - t0,
             n_flushes,
@@ -390,10 +378,10 @@ class DeltaSyncMixin:
         if not total_elems:
             return None
         return {
-            "checkpoint_engine/changed_ratio": 1.0,
-            "checkpoint_engine/changed_elems": float(total_elems),
-            "checkpoint_engine/payload_mbytes": wire_bytes / (1 << 20),
-            "checkpoint_engine/flushes": float(n_flushes),
+            'checkpoint_engine/changed_ratio': 1.0,
+            'checkpoint_engine/changed_elems': float(total_elems),
+            'checkpoint_engine/payload_mbytes': wire_bytes / (1 << 20),
+            'checkpoint_engine/flushes': float(n_flushes),
         }
 
     async def send_weights(
@@ -408,7 +396,7 @@ class DeltaSyncMixin:
         """
         # All actor ranks participate (gather-v is collective); only rank 0 buckets and streams
         # each flush as it fills, so peak memory is ~2 buckets rather than the whole model.
-        assert self.rank <= 0, "Trainer workers other than rank 0 should not send weights."
+        assert self.rank <= 0, 'Trainer workers other than rank 0 should not send weights.'
         if not self._shard_seeded:
             full, _ = engine.get_per_tensor_param()
             metrics = self._send_full_seed(full, global_steps)
@@ -467,21 +455,24 @@ class DeltaSyncMixin:
                 self._publish_terminal(False)
         if not is_r0:
             return
-        self._release_after_round("steady")
+        self._release_after_round('steady')
         elapsed = time.time() - t0
         mb = wire_bytes / (1 << 20)
         logger.info(
-            "delta-sharded steady send v=%s: changed_ratio=%.4f wire_payload=%.1fMB wire_time=%.2fs "
-            "throughput=%.1fMB/s flushes=%d",
+            'delta-sharded steady send v=%s: changed_ratio=%.4f wire_payload=%.1fMB wire_time=%.2fs '
+            'throughput=%.1fMB/s flushes=%d',
             global_steps,
             (changed_elems / total_elems) if total_elems else 0.0,
-            mb, elapsed, (mb / elapsed) if elapsed > 0 else 0.0, n_flushes,
+            mb,
+            elapsed,
+            (mb / elapsed) if elapsed > 0 else 0.0,
+            n_flushes,
         )
         if not total_elems:
             return None
         return {
-            "checkpoint_engine/changed_ratio": changed_elems / total_elems,
-            "checkpoint_engine/changed_elems": float(changed_elems),
-            "checkpoint_engine/payload_mbytes": wire_bytes / (1 << 20),
-            "checkpoint_engine/flushes": float(n_flushes),
+            'checkpoint_engine/changed_ratio': changed_elems / total_elems,
+            'checkpoint_engine/changed_elems': float(changed_elems),
+            'checkpoint_engine/payload_mbytes': wire_bytes / (1 << 20),
+            'checkpoint_engine/flushes': float(n_flushes),
         }

@@ -83,9 +83,8 @@ class ResourceManager:
             default=0,
         )
         if per_node <= 0:
-            raise ValueError(
-                f'the device plan spans {rank_span} physical ranks, but no alive node of the Ray cluster '
-                f'reports a {device_type}; start Ray on the run\'s nodes with their devices visible.')
+            raise ValueError(f'the device plan spans {rank_span} physical ranks, but no alive node of the Ray cluster '
+                             f'reports a {device_type}; start Ray on the run\'s nodes with their devices visible.')
         return min(rank_span, per_node)
 
     def __init__(self, nproc_per_node: Optional[int], ncpu_proc_per_node: int, groups: List[DeviceGroup]):
@@ -111,7 +110,7 @@ class ResourceManager:
             device_type = 'CPU'
         else:
             device_type = next(iter(device_types))
-            device_type = Platform.get_platform(device_type).__name__
+            device_type = Platform.get_platform(device_type).ray_device_type()
 
         for group in groups:
             ranks = group.ranks
@@ -143,9 +142,8 @@ class ResourceManager:
         for group in shared_groups:
             missing = sorted(set(group.ranks) - allocated_ranks)
             if missing:
-                raise ValueError(
-                    f"Shared DeviceGroup '{group.name}' references unallocated physical ranks {missing}; "
-                    'shared ranks must be a subset of non-shared DeviceGroup ranks.')
+                raise ValueError(f"Shared DeviceGroup '{group.name}' references unallocated physical ranks {missing}; "
+                                 'shared ranks must be a subset of non-shared DeviceGroup ranks.')
         if device_type != 'CPU':
             if nproc_per_node is None:
                 nproc_per_node = self.infer_nproc_per_node(device_type, max(all_ranks) + 1)
@@ -184,7 +182,8 @@ class ResourceManager:
             f'The device plan allocates physical ranks {sorted(all_ranks)}, which at {nproc_per_node} '
             f'{device_type}(s) per node spans {self.nnodes} node(s); only {len(self.nodes)} alive node(s) '
             f'have at least {nproc_per_node} {device_type}(s) '
-            f'(per-node counts: {[int(n["Resources"].get(device_type, 0)) for n in ray.nodes() if n.get("Alive", True)]}). '
+            f'(per-node counts: '
+            f'{[int(n["Resources"].get(device_type, 0)) for n in ray.nodes() if n.get("Alive", True)]}). '
             'Give the run more devices, or shrink the group widths -- auxiliary models (reference/teacher/'
             'reward) plan disjoint devices on top of the trainer and sampler.')
 
@@ -347,8 +346,11 @@ class ResourceManager:
                         node_rank = alloc_rank // nproc_per_node
                         gpu_rank = self.visible_devices[node_rank - self.min_node_idx][alloc_rank % nproc_per_node]
                         local_device_groups.append(
-                            dict(gpu_rank=[gpu_rank], placement_group=self.node2pg[node_rank], ray_address=ray_address,
-                                 ranks=[alloc_rank]))
+                            dict(
+                                gpu_rank=[gpu_rank],
+                                placement_group=self.node2pg[node_rank],
+                                ray_address=ray_address,
+                                ranks=[alloc_rank]))
 
                 self.device_groups[group.name] = local_device_groups
 
@@ -381,8 +383,11 @@ class ResourceManager:
 
         groups = list(dict.fromkeys(self.placement_groups + self.cpu_placement_groups))
         probe = ray.remote(_allocation_address)
-        refs = [probe.options(num_cpus=0, scheduling_strategy=PlacementGroupSchedulingStrategy(
-            placement_group=group)).remote() for group in groups]
+        refs = [
+            probe.options(num_cpus=0,
+                          scheduling_strategy=PlacementGroupSchedulingStrategy(placement_group=group)).remote()
+            for group in groups
+        ]
         addresses = dict(zip(groups, ray.get(refs)))
         for placements in self.device_groups.values():
             for placement in placements:

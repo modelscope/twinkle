@@ -22,8 +22,8 @@ class RewardShape:
             raise ValueError(f"reward_shape profile {profile!r} not in ('outcome', 'token').")
         shaped = [float(reward) for reward in rewards]
         if baseline is not None:
-            baselines = ([float(baseline)] * len(shaped) if isinstance(baseline, (int, float))
-                         else [float(value) for value in baseline])
+            baselines = ([float(baseline)]
+                         * len(shaped) if isinstance(baseline, (int, float)) else [float(value) for value in baseline])
             if len(baselines) != len(shaped):
                 raise ValueError(f'{len(baselines)} baselines for {len(shaped)} rewards.')
             shaped = [reward - value for reward, value in zip(shaped, baselines)]

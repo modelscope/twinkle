@@ -5,8 +5,10 @@ from __future__ import annotations
 import httpx
 import os
 import pytest
+import tempfile
 import time
 from contextlib import closing
+from pathlib import Path
 
 from tests.server.fixtures import MOCK_SERVER_CONFIG, MOCK_SERVER_CONFIG_REDIS
 from twinkle_server.config import ServerConfig
@@ -193,6 +195,10 @@ def _exercise_twinkle_session(client, model) -> None:
     # Mock save creates an empty directory; identify it as the LoRA checkpoint
     # expected by the sampler's checkpoint classification.
     assert save_resp.checkpoint_dir
+    metadata_path = next(
+        parent / 'twinkle_metadata.json' for parent in Path(save_resp.checkpoint_dir).parents
+        if (parent / 'twinkle_metadata.json').is_file())
+    assert 'EMPTY_TOKEN' not in metadata_path.read_text()
     lora_cfg.save_pretrained(save_resp.checkpoint_dir)
     model.load(name=save_resp.twinkle_path)
     model.resume_from_checkpoint(name=save_resp.twinkle_path)
@@ -232,6 +238,16 @@ def _exercise_twinkle_session(client, model) -> None:
     )
 
     sampler.apply_patch('NoopPatch')
+    with tempfile.TemporaryDirectory() as checkpoint_dir:
+        full_checkpoint = Path(checkpoint_dir)
+        (full_checkpoint / 'model.safetensors').touch()
+        with pytest.raises(Exception, match='400 Error'):
+            sampler.sample(
+                inputs=[{'input_ids': [1, 2, 3]}],
+                sampling_params={'max_tokens': 1},
+                adapter_name='a',
+                adapter_uri=str(full_checkpoint),
+            )
     sampler_transport.close()
 
 

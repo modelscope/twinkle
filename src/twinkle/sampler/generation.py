@@ -1,8 +1,8 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 from __future__ import annotations
-from typing import Any, Optional
 
 import torch
+from typing import Any, Optional
 
 from twinkle import get_logger
 from twinkle.data_format import InputFeature, SampledSequence, SampleResponse, Trajectory, copy_trajectory, is_encoded
@@ -17,7 +17,6 @@ def full_weight_shards(model_dir: str) -> list[str]:
     import glob
     import json
     import os
-
     from safetensors import safe_open
 
     index_path = os.path.join(model_dir, 'model.safetensors.index.json')
@@ -49,7 +48,7 @@ def iter_shard_tensors(shards: list[str]):
 def not_encoded(inputs: Any) -> bool:
     """Whether ``inputs`` is still a raw ``Trajectory`` (``messages``) rather than an encoded
     ``InputFeature`` (``input_ids`` or ``input_embedding``)."""
-    assert isinstance(inputs, dict), f"Expected dict, got {type(inputs)}"
+    assert isinstance(inputs, dict), f'Expected dict, got {type(inputs)}'
     return not is_encoded(inputs)
 
 
@@ -67,10 +66,12 @@ def error_response(feat: dict[str, Any]) -> SampleResponse:
     """Placeholder for an input dropped under ``strict=False``: empty tokens and ``stop_reason='error'``,
     keeping the caller's positional zip against its inputs aligned."""
     return SampleResponse(
-        sequences=[SampledSequence(stop_reason="error", tokens=[], decoded="", new_input_feature=copy_trajectory(feat))],
+        sequences=[
+            SampledSequence(stop_reason='error', tokens=[], decoded='', new_input_feature=copy_trajectory(feat))
+        ],
         # ``is_encoded`` classifies by key presence; tolerate ``input_ids=None`` like a missing key --
         # the placeholder must never raise, or one bad row ends the whole run.
-        prompt_token_ids=list(feat.get("input_ids") or []),
+        prompt_token_ids=list(feat.get('input_ids') or []),
     )
 
 
@@ -104,8 +105,10 @@ def collate_extra_model_inputs(chunk: list[int], encoded: dict[int, dict[str, An
     ``attention_mask`` / ``labels`` are excluded: the engine rebuilds the first two from the left-padded
     prompt ids. Text-only rows contribute no tensor keys, so a plain batch returns ``{}``.
     """
-    engine_fields = {'input_ids', 'attention_mask', 'labels', 'completion_mask', 'loss_scale',
-                     'routed_experts', 'replay_mask', 'engine_input_ids'}
+    engine_fields = {
+        'input_ids', 'attention_mask', 'labels', 'completion_mask', 'loss_scale', 'routed_experts', 'replay_mask',
+        'engine_input_ids'
+    }
     blocked = engine_fields | (Trajectory.__annotations__.keys() - InputFeature.__annotations__.keys())
     result, consumed = {}, set()
     if template is not None and hasattr(template, 'pop_media') and hasattr(template, 'collate_media'):
@@ -113,9 +116,8 @@ def collate_extra_model_inputs(chunk: list[int], encoded: dict[int, dict[str, An
         for index in chunk:
             row = copy_trajectory(encoded[index])
             if '_trajectory_columns' not in row:
-                row["_trajectory_columns"] = [
-                    key
-                    for key, value in row.items()
+                row['_trajectory_columns'] = [
+                    key for key, value in row.items()
                     if key not in InputFeature.__annotations__ and isinstance(value, (str, int, float, bool))
                 ]
             media.append(template.pop_media(row))
@@ -148,8 +150,9 @@ def collate_extra_model_inputs(chunk: list[int], encoded: dict[int, dict[str, An
             length = len(encoded[index]['input_ids'])
             value = encoded[index].get(key)
             if value is None:
-                value = (torch.arange(length, device=prototype.device).expand(*leading, length)
-                         if key == 'position_ids' else prototype.new_zeros(length))
+                value = (
+                    torch.arange(length, device=prototype.device).expand(*leading, length)
+                    if key == 'position_ids' else prototype.new_zeros(length))
             else:
                 value = torch.as_tensor(value, device=prototype.device)
                 if key == 'position_ids' and value.ndim == 3 and value.shape[1] == 1:
@@ -200,9 +203,8 @@ def attach_features(template, results, encoded, *, logprobs_only=False, token_on
                 seq.new_input_feature['routed_experts'] = seq.routed_experts
 
 
-def group_by_adapter(
-    pending: list[int], adapter_paths: list[str | None] | None, adapter_path: str | None
-) -> dict[str | None, list[int]]:
+def group_by_adapter(pending: list[int], adapter_paths: list[str | None] | None,
+                     adapter_path: str | None) -> dict[str | None, list[int]]:
     """Bucket the pending input indices by which adapter they need.
 
     Insertion order is preserved per bucket; peft activates one adapter at a time, so a batch cannot
@@ -233,7 +235,7 @@ def check_adapter_arguments(adapter_paths: list[str | None] | None, adapter_path
 def chunks(items: list[int], size: int):
     """Yield consecutive sublists of at most ``size`` items."""
     for start in range(0, len(items), size):
-        yield items[start : start + size]
+        yield items[start:start + size]
 
 
 def run_chunk(
@@ -261,14 +263,14 @@ def run_chunk(
         if len(chunk) == 1:
             # Nothing to isolate, but the non-strict contract still holds: drop the bad row with an
             # error placeholder regardless of how the inputs were chunked.
-            logger.warning(f"Input {chunk[0]} dropped, generate failed: {exc}")
+            logger.warning(f'Input {chunk[0]} dropped, generate failed: {exc}')
             return [error_response(encoded[chunk[0]])]
-        logger.warning(f"Batch of {len(chunk)} failed ({exc}); retrying individually to isolate the input")
+        logger.warning(f'Batch of {len(chunk)} failed ({exc}); retrying individually to isolate the input')
         out: list[SampleResponse] = []
         for position, index in enumerate(chunk):
             try:
                 out.append(call_batch([prompts[position]], collate_extra_model_inputs([index], encoded, template))[0])
             except Exception as inner:
-                logger.warning(f"Input dropped, generate failed: {inner}")
+                logger.warning(f'Input dropped, generate failed: {inner}')
                 out.append(error_response(encoded.get(index) or {}))
         return out

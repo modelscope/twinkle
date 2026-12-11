@@ -6,6 +6,7 @@ from typing import Any, Dict, List, Literal, Optional, Tuple
 from typing_extensions import Required, TypedDict
 
 from twinkle.data_format import Message, Tool, Trajectory
+
 EngineBackend = Literal['vllm', 'sglang', 'lmdeploy', 'transformers']
 
 
@@ -21,13 +22,11 @@ class EncodeIntent:
 
     def __post_init__(self):
         if self.with_labels and self.add_generation_prompt:
-            raise ValueError(
-                'EncodeIntent(with_labels=True, add_generation_prompt=True) is contradictory: an open '
-                'generation prompt has no response to supervise.')
+            raise ValueError('EncodeIntent(with_labels=True, add_generation_prompt=True) is contradictory: an open '
+                             'generation prompt has no response to supervise.')
         if not self.expand_media and self.with_labels:
-            raise ValueError(
-                'EncodeIntent(expand_media=False, with_labels=True) is contradictory: labels are aligned '
-                'with the expanded sequence the model forward consumes.')
+            raise ValueError('EncodeIntent(expand_media=False, with_labels=True) is contradictory: labels are aligned '
+                             'with the expanded sequence the model forward consumes.')
 
     def render_mode(self, engine: EngineBackend = 'vllm') -> str:
         check_backend(engine)
@@ -58,20 +57,20 @@ def resolve_intent(intent, add_generation_prompt):
 
 
 class ConversationSample(Trajectory, total=False):
-    messages: Required[List[Message]]
-    system: Optional[str]
+    messages: Required[list[Message]]
+    system: str | None
     label: bool
-    objects: Dict[str, Any]
-    chat_template_kwargs: Dict[str, Any]
-    extra_kwargs: Dict[str, Any]
-    mm_processor_kwargs: Dict[str, Any]
+    objects: dict[str, Any]
+    chat_template_kwargs: dict[str, Any]
+    extra_kwargs: dict[str, Any]
+    mm_processor_kwargs: dict[str, Any]
 
 
 @dataclass(frozen=True)
 class PreferenceSample:
     chosen: ConversationSample
     rejected: ConversationSample
-    margin: Optional[float] = None
+    margin: float | None = None
 
 
 @dataclass(frozen=True)
@@ -79,7 +78,7 @@ class KTOSample:
     conversation: ConversationSample
     label: bool
     #: Optional KTO KL counterpart; without it, encode only the conversation.
-    rejected: Optional[ConversationSample] = None
+    rejected: ConversationSample | None = None
 
 
 #: One row before (``InputOrderRow``) and after (``EncodedRow``) the labels shift; both are trajectories.
@@ -88,9 +87,9 @@ InputOrderRow = EncodedRow = Trajectory
 
 @dataclass(frozen=True)
 class MediaBundle:
-    images: Tuple[Any, ...] = ()
-    videos: Tuple[Any, ...] = ()
-    audios: Tuple[Any, ...] = ()
+    images: tuple[Any, ...] = ()
+    videos: tuple[Any, ...] = ()
+    audios: tuple[Any, ...] = ()
 
     @classmethod
     def from_sources(cls, *sources):
@@ -146,14 +145,14 @@ class DecodeContext:
     template_inputs: Any = None
     skip_special_tokens: bool = True
     parse_tool_calls: bool = True
-    reasoning_started: Optional[bool] = None
-    tools: Optional[Tuple[Dict[str, Any], ...]] = None
+    reasoning_started: bool | None = None
+    tools: tuple[dict[str, Any], ...] | None = None
 
 
 @dataclass(frozen=True)
 class DecodedResponse:
     content: Any
-    tool_calls: Tuple[Dict[str, Any], ...] = ()
-    errors: Tuple[str, ...] = ()
-    reasoning_content: Optional[str] = None
-    reasoning_started: Optional[bool] = None
+    tool_calls: tuple[dict[str, Any], ...] = ()
+    errors: tuple[str, ...] = ()
+    reasoning_content: str | None = None
+    reasoning_started: bool | None = None
