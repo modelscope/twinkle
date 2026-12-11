@@ -477,15 +477,13 @@ class NCCLCheckpointEngine(CheckpointEngine):
                         detail = store.get(fail_key).decode('utf-8', 'replace')
                     except Exception:  # noqa: BLE001 - the marker value is best-effort context
                         detail = '(peer error text unavailable)'
-                    raise RuntimeError(
-                        f'checkpoint comm init aborted: a peer failed while establishing the NCCL group '
-                        f'(world_size={self.world_size}, store={master_metadata.nccl_store_host}:'
-                        f'{master_metadata.nccl_store_port}). Peer error: {detail}')
+                    raise RuntimeError(f'checkpoint comm init aborted: a peer failed while establishing the NCCL group '
+                                       f'(world_size={self.world_size}, store={master_metadata.nccl_store_host}:'
+                                       f'{master_metadata.nccl_store_port}). Peer error: {detail}')
             if time.monotonic() > deadline:
                 self._comm_init_stuck = True
-                raise TimeoutError(
-                    f'checkpoint comm init barrier timed out after {timeout:.0f}s '
-                    f'(world_size={self.world_size}); a participant never joined the NCCL bootstrap.')
+                raise TimeoutError(f'checkpoint comm init barrier timed out after {timeout:.0f}s '
+                                   f'(world_size={self.world_size}); a participant never joined the NCCL bootstrap.')
             time.sleep(0.1)
         if 'error' in outcome:
             raise outcome['error']
@@ -559,8 +557,7 @@ class NCCLCheckpointEngine(CheckpointEngine):
                 chunk_offset = 0
                 while chunk_offset < total_nbytes:
                     chunk_nbytes = min(self.bucket_size, total_nbytes - chunk_offset)
-                    send_buf[:chunk_nbytes].copy_(
-                        flat[chunk_offset:chunk_offset + chunk_nbytes], non_blocking=True)
+                    send_buf[:chunk_nbytes].copy_(flat[chunk_offset:chunk_offset + chunk_nbytes], non_blocking=True)
                     bucket_meta = {
                         name: {
                             'name': name,
@@ -638,8 +635,8 @@ class NCCLCheckpointEngine(CheckpointEngine):
                             'buf': torch.empty(total_nbytes, dtype=torch.uint8, device='cpu'),
                             'received': 0,
                         }
-                    part['buf'][chunk_offset:chunk_offset + nbytes].copy_(
-                        send_buf[meta['offset']:meta['offset'] + nbytes])
+                    part['buf'][chunk_offset:chunk_offset + nbytes].copy_(send_buf[meta['offset']:meta['offset']
+                                                                                   + nbytes])
                     part['received'] += nbytes
                     if part['received'] < total_nbytes:
                         continue

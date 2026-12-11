@@ -115,12 +115,11 @@ class SamplerManagement(LazyCleanupMixin, TaskQueueMixin):
             config = AutoConfig.from_pretrained(path, trust_remote_code=trust_remote_code())
             text_config = getattr(config, 'text_config', config)
             return any(
-                getattr(text_config, key, None)
-                for key in ('num_experts', 'n_routed_experts', 'num_local_experts', 'num_experts_per_tok',
-                            'top_k_experts'))
+                getattr(text_config, key, None) for key in ('num_experts', 'n_routed_experts', 'num_local_experts',
+                                                            'num_experts_per_tok', 'top_k_experts'))
         except Exception as exc:  # noqa: BLE001 - config probe must not mask the engine's own load error
-            logger.warning('router-replay capture default skipped: cannot read experts config for %s (%s)',
-                           model_id, exc)
+            logger.warning('router-replay capture default skipped: cannot read experts config for %s (%s)', model_id,
+                           exc)
             return False
 
     def __init__(self,
@@ -369,8 +368,8 @@ def build_sampler_app(model_id: str,
         SamplerManagement,
         deploy_options,
         deployment_name='SamplerManagement',
-        bind_args=(model_id, nproc_per_node, device_group, device_mesh, sampler_type, engine_args,
-                   enable_router_replay, queue_config, data_plane_url),
+        bind_args=(model_id, nproc_per_node, device_group, device_mesh, sampler_type, engine_args, enable_router_replay,
+                   queue_config, data_plane_url),
         # ``template`` / ``adapters`` are named parameters, not in ``kwargs``; forward them
         # explicitly or the pinned-template / deployed-adapter branches never run.
         bind_kwargs={

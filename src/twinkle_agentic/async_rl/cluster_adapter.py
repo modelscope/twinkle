@@ -285,7 +285,10 @@ class RLResourceEstimator:
             raise ValueError('sampler_model_parallel_width must be positive.')
         # An override changes per-card weight/KV memory, so all downstream limits use the overridden width.
         memory = self.model_memory(
-            hf_config, model_parallel_width=sampler_width, quantization=sampler_quantization, enforce_eager=sampler_eager)
+            hf_config,
+            model_parallel_width=sampler_width,
+            quantization=sampler_quantization,
+            enforce_eager=sampler_eager)
         required = memory.weight_bytes + memory.runtime_reserve_bytes + memory.graph_reserve_bytes
         if required >= int(self.card_bytes * self.utilization):
             deficit = required - int(self.card_bytes * self.utilization)

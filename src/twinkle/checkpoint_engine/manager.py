@@ -295,8 +295,7 @@ class CheckpointEngineManager:
         if not finished:
             logger.warning(
                 'checkpoint channel %s close: %d peer reset(s) did not finish within %.0fs; '
-                'abandoning teardown so the driver does not block on a stuck peer.',
-                channel, len(pending), timeout)
+                'abandoning teardown so the driver does not block on a stuck peer.', channel, len(pending), timeout)
 
     @remote_function(collect='first', lazy_collect=False)
     def close(self) -> None:
