@@ -102,8 +102,8 @@ sh INSTALL_MEGATRON.sh
 | 训练类型                            | 模型框架              | Cookbook 路径                                          |
 | ----------------------------------- | --------------------- | ----------------------------------------------------- |
 | FSDP 微调                           | transformers          | [脚本](cookbook/transformers/fsdp2.py)                 |
-| FSDP MoE 微调                       | transformers          | [脚本](cookbook/transformers/fsdp2_moe.py)             |
-| EP FSDP MoE 微调                    | transformers          | [脚本](cookbook/transformers/ep_fsdp_qwen3_moe.py)    |
+| FSDP MoE 微调                       | transformers          | [脚本](cookbook/transformers/fsdp2.py)             |
+| EP FSDP MoE 微调                    | transformers          | [脚本](cookbook/transformers/ep_fsdp2_lora_qwen3_5_moe.py)    |
 | SP FSDP 微调                        | transformers          | [脚本](cookbook/transformers/sp_fsdp_dense.py)        |
 | pp/tp/cp 微调                       | megatron              | [脚本](cookbook/megatron/tp.py)                        |
 | pp/tp/cp MoE 微调                   | megatron              | [脚本](cookbook/megatron/tp_moe.py)                    |
