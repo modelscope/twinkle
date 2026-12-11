@@ -35,8 +35,11 @@ import threading
 import torch
 import torch.nn.functional as F
 
+from twinkle import get_logger
 from twinkle.data_format import LossOutput
 from twinkle.loss.base import Loss
+
+logger = get_logger()
 
 
 # ------------------------------------------------------------------
@@ -205,6 +208,8 @@ class CrossTokenLoss(Loss):
         # 复用,避免对全词表二次 decode(原实现重复解码 ~41 万 token)。
         self._student_texts: list = []
         self._teacher_text_maps_list: list = [None] * self.num_teachers
+        self._teacher_texts_list: list = [None] * self.num_teachers
+        self.last_metrics: dict = {}
 
     # ------------------------------------------------------------------
     # Projection matrix building (same as CTKDLoss)
@@ -292,15 +297,18 @@ class CrossTokenLoss(Loss):
         teacher_tok = self.teacher_tokenizer_group[teacher_index]
         teacher_exact_text_to_id = {}
         teacher_stripped_text_to_id = {}
+        teacher_texts = []
         for token_id in range(len(teacher_tok)):
             token_text = teacher_tok.decode(
                 [token_id], skip_special_tokens=False
             )
-            teacher_exact_text_to_id[token_text] = token_id
-            teacher_stripped_text_to_id[token_text.strip()] = token_id
+            teacher_texts.append(token_text)
+            teacher_exact_text_to_id.setdefault(token_text, token_id)
+            teacher_stripped_text_to_id.setdefault(token_text.strip(), token_id)
         self._teacher_text_maps_list[teacher_index] = (
             teacher_exact_text_to_id, teacher_stripped_text_to_id
         )
+        self._teacher_texts_list[teacher_index] = teacher_texts
 
 
     def _build_exact_token_maps(self):
@@ -343,51 +351,42 @@ class CrossTokenLoss(Loss):
         self._ensure_student_texts()
         student_texts = self._student_texts
 
+        student_eos_id = getattr(self.student_tokenizer, 'eos_token_id', None)
         for i, teacher_tok in enumerate(self.teacher_tokenizer_group):
             self._ensure_teacher_text_maps(i)
-            teacher_exact_text_to_id, teacher_stripped_text_to_id = (
-                self._teacher_text_maps_list[i]
-            )
+            teacher_exact_text_to_id, _ = self._teacher_text_maps_list[i]
+            teacher_texts = self._teacher_texts_list[i]
+            teacher_vocab_size = len(teacher_tok)
+            teacher_eos_id = getattr(teacher_tok, 'eos_token_id', None)
 
-
-
-            # Find common tokens
+            # Find common tokens using strict exact matching + EOS alignment.
             common_s = []
             common_t = []
             uncommon_s = []
-            # 投影行最大值(NeMo relaxed 规则):投影矩阵在本函数前段已构建,
-            # 按学生行聚合 max 权重与 argmax 教师 token。H-KL 模式下 common
-            # 集 = 文本精确匹配(优先) ∪ 投影 top 权重 ≥ 0.6(含多 token
-            # 投影首目标 β=0.95,KL 信号面更宽,与 NeMo 一致)。
-            proj_s = self.projection_student_indices_list[i].cpu()
-            proj_t = self.projection_teacher_indices_list[i].cpu()
-            proj_v = self.projection_values_list[i].cpu().float()
-            proj_row_max = {}  # s_id -> (max_value, argmax_teacher)
-            for s_, t_, v_ in zip(
-                    proj_s.tolist(), proj_t.tolist(), proj_v.tolist()
-            ):
-                cur = proj_row_max.get(s_)
-                if cur is None or v_ > cur[0]:
-                    proj_row_max[s_] = (v_, t_)
-                elif v_ == cur[0] and t_ < cur[1]:
-                    proj_row_max[s_] = (v_, t_)  # 同权 → 最低教师 index
             for s_id in range(self.student_vocab_size):
-
                 s_text = student_texts[s_id]
-                teacher_id = teacher_exact_text_to_id.get(s_text)
-                if teacher_id is None:
-                    teacher_id = teacher_stripped_text_to_id.get(
-                        s_text.strip()
+                teacher_id = None
+                if s_id < teacher_vocab_size:
+                    t_same_text = (
+                        teacher_texts[s_id]
+                        if teacher_texts is not None and s_id < len(teacher_texts)
+                        else teacher_tok.decode([s_id], skip_special_tokens=False)
                     )
+                    if t_same_text == s_text:
+                        teacher_id = s_id
+                if teacher_id is None:
+                    teacher_id = teacher_exact_text_to_id.get(s_text)
+                if (
+                    teacher_id is None
+                    and student_eos_id is not None
+                    and s_id == student_eos_id
+                    and teacher_eos_id is not None
+                ):
+                    teacher_id = teacher_eos_id
+
                 if teacher_id is not None:
                     common_s.append(s_id)
                     common_t.append(teacher_id)
-                    continue
-                # NeMo H-KL relaxed 规则:投影 top 权重 ≥ 0.6 计入 common
-                row = proj_row_max.get(s_id)
-                if row is not None and row[0] >= 0.6:
-                    common_s.append(s_id)
-                    common_t.append(row[1])
                 else:
                     uncommon_s.append(s_id)
 
@@ -429,6 +428,7 @@ class CrossTokenLoss(Loss):
             'beta': self.beta,
             'gamma': self.gamma,
             'projection_topk': self.projection_topk,
+            'exact_map_version': 2,
         }
         config_bytes = pickle.dumps(config_data)
         return hashlib.md5(config_bytes).hexdigest()
@@ -472,16 +472,19 @@ class CrossTokenLoss(Loss):
         # 解码全词表;旧实现此处还维护了只写不读的 teacher_texts,已删除)
         teacher_exact_text_to_id = {}
         teacher_stripped_text_to_id = {}
+        teacher_texts = []
         for token_id in range(teacher_vocab_size):
             token_text = teacher_tokenizer.decode(
                 [token_id], skip_special_tokens=False
             )
-            teacher_exact_text_to_id[token_text] = token_id
-            teacher_stripped_text_to_id[token_text.strip()] = token_id
+            teacher_texts.append(token_text)
+            teacher_exact_text_to_id.setdefault(token_text, token_id)
+            teacher_stripped_text_to_id.setdefault(token_text.strip(), token_id)
         if self.loss_type == 'hkl' and self._teacher_text_maps_list[teacher_index] is None:
             self._teacher_text_maps_list[teacher_index] = (
                 teacher_exact_text_to_id, teacher_stripped_text_to_id
             )
+            self._teacher_texts_list[teacher_index] = teacher_texts
 
         # ── phase2: 学生精确匹配(同 id / 精确文本 / 去空白文本),权重 1.0 ──
         student_texts = []
@@ -610,6 +613,10 @@ class CrossTokenLoss(Loss):
         teacher_input_lengths_group = kwargs.get(
             'teacher_input_lengths_group'
         )
+        teacher_prompt_lengths_group = kwargs.get(
+            'teacher_prompt_lengths_group'
+        )
+        student_prompt_lengths = kwargs.get('student_prompt_lengths')
         student_ids_for_align = inputs.get('input_ids')  # list or tensor
 
         # Compute loss per teacher
@@ -627,6 +634,15 @@ class CrossTokenLoss(Loss):
                 if teacher_input_lengths_group is not None
                 else None,
             )
+            teacher_prompt_lengths = self._resolve_alignment_ids(
+                teacher_prompt_lengths_group,
+                i
+                if teacher_prompt_lengths_group is not None
+                else None,
+            )
+            s_prompt_lengths = self._resolve_alignment_ids(
+                student_prompt_lengths, 'student'
+            )
 
             if self.loss_type == 'pkl':
                 # Resolve per-teacher chunk-alignment input_ids.
@@ -643,6 +659,8 @@ class CrossTokenLoss(Loss):
                     student_input_ids=s_ids,
                     teacher_input_ids=t_ids,
                     teacher_input_lengths=teacher_lengths,
+                    student_prompt_lengths=s_prompt_lengths,
+                    teacher_prompt_lengths=teacher_prompt_lengths,
                 )
             elif self.loss_type == 'hkl':
                 # 与 pkl 相同的 chunk 对齐输入(common-KL 用字符跨度对齐)
@@ -659,6 +677,8 @@ class CrossTokenLoss(Loss):
                     student_input_ids=s_ids,
                     teacher_input_ids=t_ids,
                     teacher_input_lengths=teacher_lengths,
+                    student_prompt_lengths=s_prompt_lengths,
+                    teacher_prompt_lengths=teacher_prompt_lengths,
                 )
             else:
                 raise ValueError(f"Unknown loss_type: {self.loss_type}")
@@ -678,13 +698,28 @@ class CrossTokenLoss(Loss):
         else:
             loss = self.kl_loss_weight * total_kd + self.ce_loss_weight * ce_loss
 
-        # Compute number of valid tokens. Return as a tensor (not an int) to
-        # match the LossOutput convention: calculate_loss divides num_tokens by
-        # dp_world_size and calls .item() on it (see CrossEntropyLoss).
-        loss_mask = (labels != -100).float()
-        num_tokens = loss_mask.sum().clamp(min=1)
+        t_parts = ' | '.join(
+            f"T{m['index']}(w={m['weight']:.2f}, kd={m['kd_loss']:.4f}, "
+            f"kl={m.get('kl_common', 0.0):.4f}, l1={m.get('l1_uncommon', 0.0):.4f}, "
+            f"acc={m.get('proj_accuracy', 0.0):.3f})"
+            for m in teacher_metrics
+        )
+        self.last_metrics = {
+            'total_loss': float(loss.detach().item()),
+            'ce_loss': float(ce_loss.detach().item()),
+            'total_kd': float(total_kd.detach().item()),
+            'teachers': teacher_metrics,
+        }
+        logger.info(
+            f"[CrossToken] total={loss.detach().item():.5f} "
+            f"ce={ce_loss.detach().item():.5f} "
+            f"kd={total_kd.detach().item():.5f} | {t_parts}"
+        )
 
-        return LossOutput(loss=loss, num_tokens=num_tokens)
+        # CrossTokenLoss already normalizes all loss terms to per-token means.
+        # Returning num_tokens=0 prevents calculate_loss / normalize_and_clip_grad_norm
+        # from dividing gradients by token count a second time.
+        return LossOutput(loss=loss, num_tokens=0)
 
     def _topk_to_full(self, topk_logprobs_group, topk_indices_group):
         """Convert vLLM top-k logprobs to full-vocab probability tensors."""
@@ -732,6 +767,8 @@ class CrossTokenLoss(Loss):
             student_input_ids: Optional[torch.Tensor] = None,
             teacher_input_ids: Optional[torch.Tensor] = None,
             teacher_input_lengths: Optional[torch.Tensor] = None,
+            student_prompt_lengths: Optional[torch.Tensor] = None,
+            teacher_prompt_lengths: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Dict]:
         """NeMo-style projection-KL loss with chunk alignment.
 
@@ -786,6 +823,8 @@ class CrossTokenLoss(Loss):
                 teacher_input_ids,
                 teacher_index,
                 teacher_input_lengths,
+                student_prompt_lengths=student_prompt_lengths,
+                teacher_prompt_lengths=teacher_prompt_lengths,
             )
             # Trim seq dims to match the shifted logits
             s_clen = shift_student_logits.shape[1]
@@ -1058,6 +1097,8 @@ class CrossTokenLoss(Loss):
             teacher_input_ids: torch.Tensor,
             teacher_index: int,
             teacher_input_lengths: Optional[torch.Tensor] = None,
+            student_prompt_lengths: Optional[torch.Tensor] = None,
+            teacher_prompt_lengths: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, int]:
         """Build chunk-id tensors via character-span overlap.
 
@@ -1116,23 +1157,53 @@ class CrossTokenLoss(Loss):
 
             t_spans = t_spans_full[b][1:real_t_len + 1]  # token t_pos+1 的跨度
 
-            # Each student chunk = its own index
-            for s_pos in range(s_len):
-                s_chunk_id[b, s_pos] = s_pos
+            use_resp_relative = False
+            if (
+                student_prompt_lengths is not None
+                and teacher_prompt_lengths is not None
+            ):
+                s_p = int(student_prompt_lengths[b].item())
+                t_p = int(teacher_prompt_lengths[b].item())
+                if 1 <= s_p <= s_len and 1 <= t_p <= real_t_len:
+                    use_resp_relative = True
+                    s_char_off = s_spans_full[b][s_p][0]
+                    t_char_off = t_spans_full[b][t_p][0]
 
-            # Assign each real teacher position to best-overlap student chunk.
-            # Padding positions remain -1 in t_chunk_id.
-            for t_pos in range(real_t_len):
-                t_start, t_end = t_spans[t_pos]
-                best_s = -1
-                best_overlap = 0
+                    for s_pos in range(s_p - 1, s_len):
+                        s_chunk_id[b, s_pos] = s_pos
+
+                    for t_pos in range(t_p - 1, real_t_len):
+                        t_start = t_spans[t_pos][0] - t_char_off
+                        t_end = t_spans[t_pos][1] - t_char_off
+                        best_s = -1
+                        best_overlap = 0
+                        for s_pos in range(s_p - 1, s_len):
+                            s_start = s_spans[s_pos][0] - s_char_off
+                            s_end = s_spans[s_pos][1] - s_char_off
+                            overlap = max(0, min(s_end, t_end) - max(s_start, t_start))
+                            if overlap > best_overlap:
+                                best_overlap = overlap
+                                best_s = s_pos
+                        t_chunk_id[b, t_pos] = best_s
+
+            if not use_resp_relative:
+                # Each student chunk = its own index
                 for s_pos in range(s_len):
-                    s_start, s_end = s_spans[s_pos]
-                    overlap = max(0, min(s_end, t_end) - max(s_start, t_start))
-                    if overlap > best_overlap:
-                        best_overlap = overlap
-                        best_s = s_pos
-                t_chunk_id[b, t_pos] = best_s
+                    s_chunk_id[b, s_pos] = s_pos
+
+                # Assign each real teacher position to best-overlap student chunk.
+                # Padding positions remain -1 in t_chunk_id.
+                for t_pos in range(real_t_len):
+                    t_start, t_end = t_spans[t_pos]
+                    best_s = -1
+                    best_overlap = 0
+                    for s_pos in range(s_len):
+                        s_start, s_end = s_spans[s_pos]
+                        overlap = max(0, min(s_end, t_end) - max(s_start, t_start))
+                        if overlap > best_overlap:
+                            best_overlap = overlap
+                            best_s = s_pos
+                    t_chunk_id[b, t_pos] = best_s
 
         return s_chunk_id, t_chunk_id, max_chunks
 
@@ -1195,6 +1266,8 @@ class CrossTokenLoss(Loss):
             student_input_ids: Optional[torch.Tensor] = None,
             teacher_input_ids: Optional[torch.Tensor] = None,
             teacher_input_lengths: Optional[torch.Tensor] = None,
+            student_prompt_lengths: Optional[torch.Tensor] = None,
+            teacher_prompt_lengths: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Dict]:
         """H-KL loss: common-KL + uncommon-L1 + ULD.
 
@@ -1236,6 +1309,8 @@ class CrossTokenLoss(Loss):
                 teacher_input_ids,
                 teacher_index,
                 teacher_input_lengths,
+                student_prompt_lengths=student_prompt_lengths,
+                teacher_prompt_lengths=teacher_prompt_lengths,
             )
             s_chunk_id = s_chunk_id.to(shift_student_logits.device)
             t_chunk_id = t_chunk_id.to(shift_student_logits.device)
@@ -1246,8 +1321,12 @@ class CrossTokenLoss(Loss):
                 .view(1, 1, -1)
             ).sum(dim=1).float()  # [B, C]
             valid = (t_sizes > 0) & (shift_labels != -100)  # [B, C]
+            valid_kl = (t_sizes == 1) & (shift_labels != -100)
+            if valid_kl.sum() == 0:
+                valid_kl = valid
         else:
             valid = (shift_labels != -100).float()  # [B, S-1]
+            valid_kl = valid
 
         # Student log-probs on full vocab
         student_log_probs = F.log_softmax(shift_student_logits / T, dim=-1)
@@ -1274,6 +1353,7 @@ class CrossTokenLoss(Loss):
             student_probs = student_probs[:, :min_seq_len]
             teacher_log_probs = teacher_log_probs[:, :min_seq_len]
             valid = valid[:, :min_seq_len]
+            valid_kl = valid
 
         # --- Common KL (teacher side chunk-averaged when aligned) ---
         common_kl = torch.tensor(
@@ -1291,19 +1371,23 @@ class CrossTokenLoss(Loss):
                     t_common, t_chunk_id, max_chunks
                 )  # [B, C, N_c]
 
+            s_common_norm = F.log_softmax(s_common, dim=-1)
+            t_common_norm = F.log_softmax(t_common, dim=-1)
+
             if self.reverse_kl:
                 kl_elem = F.kl_div(
-                    t_common, s_common, reduction='none', log_target=True
+                    t_common_norm, s_common_norm, reduction='none', log_target=True
                 )
             else:
                 kl_elem = F.kl_div(
-                    s_common, t_common, reduction='none', log_target=True
+                    s_common_norm, t_common_norm, reduction='none', log_target=True
                 )
 
             kl_per_pos = kl_elem.sum(dim=-1)  # [B, C]
+            valid_kl_f = valid_kl.float()
             common_kl = (
-                (kl_per_pos * valid).sum() / valid.sum().clamp(min=1.0)
-            )
+                (kl_per_pos * valid_kl_f).sum() / valid_kl_f.sum().clamp(min=1.0)
+            ).clamp(min=0.0)
 
         # --- Uncommon L1 (teacher side chunk-averaged when aligned) ---
         l1_uncommon = torch.tensor(
@@ -1373,9 +1457,10 @@ class CrossTokenLoss(Loss):
                     )
                 s_top1 = s_c.argmax(dim=-1)
                 t_top1 = t_c.argmax(dim=-1)
-                matches = (s_top1 == t_top1) & valid.bool()
+                valid_kl_b = valid_kl.bool()
+                matches = (s_top1 == t_top1) & valid_kl_b
                 common_acc = (
-                    matches.sum().float() / valid.sum().clamp(min=1.0)
+                    matches.sum().float() / valid_kl_b.float().sum().clamp(min=1.0)
                 )
             else:
                 common_acc = torch.tensor(0.0)

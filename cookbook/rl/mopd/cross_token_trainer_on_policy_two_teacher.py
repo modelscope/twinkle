@@ -80,6 +80,8 @@ Environment variables (all optional):
 """
 
 import os
+import time
+import json
 
 import torch
 import torch.nn.utils.rnn as rnn_utils
@@ -192,8 +194,12 @@ GAMMA_ULD = float(os.environ.get('GAMMA_ULD', 0.0))
 VOCAB_TOPK = int(os.environ.get('VOCAB_TOPK', 512))
 UNCOMMON_TOPK = int(os.environ.get('UNCOMMON_TOPK', 8192))
 MAX_LENGTH_SEQ = int(os.environ.get('MAX_LENGTH_SEQ', 2048))
+MAX_TEACHER_LENGTH_SEQ = int(os.environ.get('MAX_TEACHER_LENGTH_SEQ', 4096))
 MAX_NEW_TOKENS = int(os.environ.get('MAX_NEW_TOKENS', 2048))
+GEN_TEMPERATURE = float(os.environ.get('GEN_TEMPERATURE', 1.0))
 N_SAMPLES = int(os.environ.get('N_SAMPLES', 1))
+
+_PROMPT_IDS_TO_MESSAGES: dict = {}
 # KD 权重 1.0 → 0.5:CE 项(学生对自己生成 token 的 CE,weight=1)锚定
 # 学生自身分布;KD 权重减半以减缓被教师公式化区域(拒绝/模板文本)劫持
 # 的漂移速度。与 TEMPERATURE=1.2 组合后有效 KD 强度基本不变(见上)。
@@ -300,6 +306,10 @@ def create_dataset():
         load_from_cache_file=False,
     )
 
+    for idx in range(min(len(dataset), len(prompt_data))):
+        p_ids = tuple(int(x) for x in dataset[idx]['input_ids'])
+        _PROMPT_IDS_TO_MESSAGES[p_ids] = prompt_data[idx]['messages']
+
     logger.info(
         f'Encoded on-policy dataset: {len(dataset)} samples'
     )
@@ -311,35 +321,99 @@ def prepare_teacher_inputs_from_student_gen(
         sample_response: list,
         student_tokenizer,
         teacher_tokenizer,
-) -> list:
+        prompt_ids_to_messages: dict = None,
+) -> tuple:
     """Decode student-generated sequences and re-encode for a teacher.
 
-    Args:
-        sample_response: List of vLLM response objects from student_sampler.sample().
-        student_tokenizer: Student model tokenizer (for decoding).
-        teacher_tokenizer: One teacher model tokenizer (for re-encoding).
-
-    Returns:
-        List of new_input_feature dicts with teacher-tokenized 'input_ids'.
+    When ``prompt_ids_to_messages`` is provided and matches ``resp.prompt_token_ids``,
+    formats the prompt with the teacher's native chat template and re-encodes only
+    the student response, returning ``(teacher_inputs, teacher_prompt_lengths)`` so
+    chunk alignment can align response spans relative to each model's prompt end.
     """
     teacher_inputs = []
-    for resp in sample_response:
-        for seq in resp.sequences:
-            full_ids = seq.new_input_feature['input_ids']
-            text = student_tokenizer.decode(full_ids, skip_special_tokens=False)
+    teacher_prompt_lengths = []
+    decode_args = {
+        'skip_special_tokens': False,
+        'clean_up_tokenization_spaces': False,
+    }
+    student_eos_id = getattr(student_tokenizer, 'eos_token_id', None)
+    teacher_eos_id = getattr(teacher_tokenizer, 'eos_token_id', None)
 
-            # 不加特殊 token:教师序列必须与学生的字符跨度一一对应。
-            # add_special_tokens=True 会给 Llama 加 <|begin_of_text|>(15 字符),
-            # 教师所有字符跨度整体偏移 → chunk 对齐系统性错位
-            # (学生响应区对齐到教师模板区,KL 触底)。
-            teacher_ids = teacher_tokenizer.encode(text, add_special_tokens=False)
-            teacher_ids = teacher_ids[:MAX_LENGTH_SEQ]
+    for resp in sample_response:
+        prompt_ids = [int(x) for x in _as_list(resp.prompt_token_ids)]
+        messages = (
+            prompt_ids_to_messages.get(tuple(prompt_ids))
+            if prompt_ids_to_messages is not None
+            else None
+        )
+        for seq in resp.sequences:
+            full_ids = [int(x) for x in _as_list(seq.new_input_feature['input_ids'])]
+            if messages is not None:
+                try:
+                    t_prompt_text = teacher_tokenizer.apply_chat_template(
+                        messages,
+                        tokenize=False,
+                        add_generation_prompt=True,
+                        enable_thinking=False,
+                    )
+                except TypeError:
+                    t_prompt_text = teacher_tokenizer.apply_chat_template(
+                        messages,
+                        tokenize=False,
+                        add_generation_prompt=True,
+                    )
+                t_prompt_ids = teacher_tokenizer.encode(
+                    t_prompt_text, add_special_tokens=False
+                )
+                resp_ids = full_ids[len(prompt_ids):]
+                has_eos = (
+                    student_eos_id is not None
+                    and len(resp_ids) > 0
+                    and resp_ids[-1] == student_eos_id
+                )
+                if has_eos:
+                    resp_text = student_tokenizer.decode(
+                        resp_ids[:-1], **decode_args
+                    )
+                    t_resp_ids = teacher_tokenizer.encode(
+                        resp_text, add_special_tokens=False
+                    )
+                    if teacher_eos_id is not None:
+                        t_resp_ids = t_resp_ids + [teacher_eos_id]
+                else:
+                    resp_text = student_tokenizer.decode(
+                        resp_ids, **decode_args
+                    )
+                    t_resp_ids = teacher_tokenizer.encode(
+                        resp_text, add_special_tokens=False
+                    )
+                teacher_ids = t_prompt_ids + t_resp_ids
+                raw_teacher_length = len(teacher_ids)
+                if raw_teacher_length > MAX_TEACHER_LENGTH_SEQ:
+                    logger.warning(
+                        f'Teacher input truncation: '
+                        f'{raw_teacher_length} -> {MAX_TEACHER_LENGTH_SEQ}'
+                    )
+                teacher_ids = teacher_ids[:MAX_TEACHER_LENGTH_SEQ]
+                t_prompt_len = min(len(t_prompt_ids), len(teacher_ids))
+            else:
+                text = student_tokenizer.decode(full_ids, **decode_args)
+                teacher_ids = teacher_tokenizer.encode(text, add_special_tokens=False)
+                raw_teacher_length = len(teacher_ids)
+                if raw_teacher_length > MAX_TEACHER_LENGTH_SEQ:
+                    logger.warning(
+                        f'Teacher input truncation: '
+                        f'{raw_teacher_length} -> {MAX_TEACHER_LENGTH_SEQ}'
+                    )
+                teacher_ids = teacher_ids[:MAX_TEACHER_LENGTH_SEQ]
+                t_prompt_len = 0
 
             teacher_inputs.append({
                 'input_ids': teacher_ids,
                 'labels': teacher_ids[:],
             })
-    return teacher_inputs
+            teacher_prompt_lengths.append(t_prompt_len)
+    return teacher_inputs, teacher_prompt_lengths
 
 
 def _as_list(ids):
@@ -647,10 +721,150 @@ def train():
             SamplingParams(
                 max_tokens=MAX_NEW_TOKENS,
                 min_tokens=MIN_NEW_TOKENS,
-                temperature=1.0,
+                temperature=GEN_TEMPERATURE,
                 num_samples=N_SAMPLES,
             ),
         )
+
+        # Persist complete student rollouts before teacher processing.
+        rollout_dir = os.path.join(output_dir, "rollout")
+        os.makedirs(rollout_dir, exist_ok=True)
+        rollout_path = os.path.join(
+            rollout_dir, "student_inference.jsonl"
+        )
+
+        def _rollout_ids(value):
+            if value is None:
+                return []
+            if hasattr(value, "detach"):
+                value = value.detach().cpu().tolist()
+            elif hasattr(value, "tolist"):
+                value = value.tolist()
+            else:
+                value = list(value)
+
+            while (
+                isinstance(value, list)
+                and len(value) == 1
+                and isinstance(value[0], (list, tuple))
+            ):
+                value = list(value[0])
+
+            return [int(x) for x in value]
+
+        rollout_count = 0
+        prefix_mismatch_count = 0
+
+        with open(rollout_path, "a", encoding="utf-8") as wf:
+            for sample_idx, resp in enumerate(sample_response):
+                prompt_ids = _rollout_ids(
+                    getattr(resp, "prompt_token_ids", None)
+                )
+
+                for seq_idx, seq in enumerate(resp.sequences):
+                    # Use the original vLLM sampled response tokens.
+                    raw_response = getattr(seq, "tokens", None)
+
+                    if raw_response is None:
+                        raise RuntimeError(
+                            "SampledSequence.tokens is missing."
+                        )
+
+                    response_ids = _rollout_ids(raw_response)
+
+                    # Keep training feature IDs separately for diagnostics.
+                    feature = getattr(seq, "new_input_feature", None) or {}
+                    feature_ids = _rollout_ids(
+                        feature.get("input_ids")
+                    )
+
+                    prefix_match = (
+                        bool(prompt_ids)
+                        and len(feature_ids) >= len(prompt_ids)
+                        and feature_ids[:len(prompt_ids)] == prompt_ids
+                    )
+
+                    if not prefix_match:
+                        prefix_mismatch_count += 1
+
+                    # Reconstruct the original prompt + sampled response.
+                    full_ids = prompt_ids + response_ids
+
+                    decode_args = {
+                        "skip_special_tokens": False,
+                        "clean_up_tokenization_spaces": False,
+                    }
+
+                    prompt_text = student_tokenizer.decode(
+                        prompt_ids, **decode_args
+                    )
+
+                    response_text = student_tokenizer.decode(
+                        response_ids, **decode_args
+                    )
+
+                    full_text = student_tokenizer.decode(
+                        full_ids, **decode_args
+                    )
+
+                    feature_text = student_tokenizer.decode(
+                        feature_ids, **decode_args
+                    ) if feature_ids else ""
+
+                    stop_reason = getattr(seq, "stop_reason", None)
+
+                    record = {
+                        "step": optim_step,
+                        "sample_index": sample_idx,
+                        "sequence_index": seq_idx,
+                        "sample_id": f"{optim_step}_{sample_idx}_{seq_idx}",
+
+                        "student_model": STUDENT_MODEL_ID,
+                        "max_new_tokens": MAX_NEW_TOKENS,
+
+                        "prompt_token_count": len(prompt_ids),
+                        "actual_response_token_count": len(response_ids),
+                        "reported_generated_tokens": len(response_ids),
+
+                        "prompt_prefix_match": prefix_match,
+                        "response_extraction": "seq.tokens",
+
+                        "length_cap_reached": (
+                            len(response_ids) >= MAX_NEW_TOKENS
+                        ),
+
+                        "stop_reason": (
+                            str(stop_reason)
+                            if stop_reason is not None else None
+                        ),
+
+                        "prompt_text": prompt_text,
+                        "response_text": response_text,
+                        "full_sequence_text": full_text,
+                        "training_feature_text": feature_text,
+
+                        "prompt_token_ids": prompt_ids,
+                        "response_token_ids": response_ids,
+                        "vllm_full_sequence_token_ids": full_ids,
+                        "full_input_ids": feature_ids,
+
+                        "timestamp": time.time(),
+                    }
+
+                    wf.write(
+                        json.dumps(record, ensure_ascii=False) + "\n"
+                    )
+                    rollout_count += 1
+
+            wf.flush()
+            os.fsync(wf.fileno())
+
+        logger.info(
+            f"[Step {optim_step}] student_rollout_saved={rollout_count} "
+            f"prefix_mismatches={prefix_mismatch_count} "
+            f"path={rollout_path}"
+        )
+
 
         # ── Step 2.5: 过滤短生成样本 ────────────────────────────────────
         # 生成 < MIN_GEN_TOKENS 的样本跳过(噪声步 + 阻止学生"提前停止"
@@ -663,10 +877,15 @@ def train():
         generated_lengths = []
         valid_pairs = []
         for resp, seq in pairs:
-            gen_len = (
-                    len(seq.new_input_feature['input_ids'])
-                    - len(resp.prompt_token_ids)
-            )
+            response_tokens = getattr(seq, "tokens", None)
+
+            if response_tokens is None:
+                raise RuntimeError(
+                    "SampledSequence.tokens is missing; "
+                    "cannot calculate actual student generation length."
+                )
+
+            gen_len = len(response_tokens)
             generated_lengths.append(gen_len)
             valid_pairs.append(gen_len >= MIN_GEN_TOKENS)
 
@@ -692,12 +911,22 @@ def train():
         # 每个教师各自重编码(不同 tokenizer/词表),与 valid_pairs 同序
         # (resp→seq 遍历),过滤短生成样本
         teacher_inputs_list = []
+        teacher_prompt_lengths_group = []
         for teacher_tokenizer in teacher_tokenizers:
-            t_inputs = prepare_teacher_inputs_from_student_gen(
-                sample_response, student_tokenizer, teacher_tokenizer,
+            t_inputs, t_p_lens = prepare_teacher_inputs_from_student_gen(
+                sample_response,
+                student_tokenizer,
+                teacher_tokenizer,
+                prompt_ids_to_messages=_PROMPT_IDS_TO_MESSAGES,
             )
             teacher_inputs_list.append(
                 [t for t, v in zip(t_inputs, valid_pairs) if v]
+            )
+            teacher_prompt_lengths_group.append(
+                torch.tensor(
+                    [pl for pl, v in zip(t_p_lens, valid_pairs) if v],
+                    dtype=torch.long,
+                )
             )
 
         # ── Step 4: Submit all teacher forwards before collecting any result ───────
@@ -761,10 +990,21 @@ def train():
             student_labels_list, batch_first=True, padding_value=-100,
         )
 
+        student_prompt_lengths = torch.tensor(
+            [
+                len(resp.prompt_token_ids)
+                for (resp, seq), v in zip(pairs, valid_pairs)
+                if v
+            ],
+            dtype=torch.long,
+        )
+
         teacher_output = {
             'teacher_logits_group': teacher_logits_list,
             'teacher_input_ids_group': teacher_input_ids_list,
             'teacher_input_lengths_group': teacher_input_lengths_list,
+            'student_prompt_lengths': student_prompt_lengths,
+            'teacher_prompt_lengths_group': teacher_prompt_lengths_group,
             'teacher_labels': [student_labels] * NUM_TEACHERS,
         }
 
