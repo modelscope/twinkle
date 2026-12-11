@@ -275,6 +275,32 @@ class TestMultimodalMode:
         assert b['pixel_values'].shape[0] == 6
         assert b['image_grid_thw'].shape == (2, 3)
 
+    def test_image_patches_keep_their_coordinates_and_sample_order(self, monkeypatch):
+        monkeypatch.setattr(Platform, 'get_local_device', staticmethod(lambda: 'cpu'))
+        processor = InputProcessor()
+        rows = processor.prepare_inputs([
+            {
+                'input_ids': [1, 2],
+                'pixel_values': [[[1.0], [2.0]], [[3.0], [4.0]]],
+                'image_position_ids': [[[0, 0], [0, 1]], [[0, 0], [1, 0]]],
+            },
+            {'input_ids': [3, 4]},
+            {
+                'input_ids': [5, 6],
+                'pixel_values': [[[5.0]]],
+                'image_position_ids': [[[0, 0]]],
+            },
+        ])
+        (batch, ) = processor.to_transformers_dict(processor.collate_fn(rows))
+        assert batch['pixel_values'].tolist() == [[[1.0], [2.0]], [[3.0], [4.0]], [[5.0], [0.0]]]
+        assert batch['image_position_ids'].tolist() == [[[0, 0], [0, 1]], [[0, 0], [1, 0]], [[0, 0], [-1, -1]]]
+        assert batch['image_position_ids'].dtype == torch.long
+
+        first, text, last = processor.collate_fn(rows, micro_batch_size=1)
+        assert first['pixel_values'].shape == (2, 2, 1)
+        assert 'pixel_values' not in text and 'image_position_ids' not in text
+        assert last['pixel_values'].tolist() == [[[5.0], [0.0]]]
+
 
 class TestGRPOMode:
     """GRPO: input_ids + labels."""

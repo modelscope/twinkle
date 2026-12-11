@@ -191,5 +191,13 @@ def test_vlm_field_set_matches_the_processor():
     assert wire.VLM_TENSOR_FIELDS == frozenset(InputProcessor.VLM_CONCAT_FIELDS)
 
 
+def test_encoded_image_coordinates_are_integers_and_exported():
+    row = {'input_ids': [1], 'pixel_values': [[[0.5], [0.0]]], 'image_position_ids': [[[0, 0], [-1, -1]]]}
+    (entry, ) = _parse([row])
+    assert wire.export(entry) == row
+    with pytest.raises(ValidationError):
+        _parse([{**row, 'image_position_ids': [[[0.5, 0], [-1, -1]]]}])
+
+
 if __name__ == '__main__':
     raise SystemExit(pytest.main([__file__, '-v']))
