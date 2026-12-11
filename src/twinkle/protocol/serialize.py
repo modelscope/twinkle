@@ -108,7 +108,11 @@ def deserialize_object(data: str) -> Any:
             data['data_slice'] = _deserialize_data_slice(data.get('data_slice'))
             return _dataset_meta_cls()(**data)
         elif _type == 'LoraConfig':
-            return _lora_config_cls()(**data)
+            config_cls = _lora_config_cls()
+            accepted_fields = {field.name for field in fields(config_cls) if field.init}
+            # Newer PEFT versions may send unset options older versions do not recognize.
+            data = {key: value for key, value in data.items() if key in accepted_fields or value is not None}
+            return config_cls(**data)
         else:
             raise ValueError(f'Unsupported type: {_type}')
     else:

@@ -6,7 +6,7 @@ from pydantic import JsonValue, ValidationError
 from typing import Dict
 
 from twinkle_client._request_builder import build_request, request_json, to_wire_value
-from twinkle.protocol.serialize import serialize_object
+from twinkle.protocol.serialize import deserialize_object, serialize_object
 from twinkle_client.exceptions import TwinkleClientValidationError
 from twinkle.protocol.types import model as model_types
 from twinkle.protocol.types.base import StrictRequest, passthrough
@@ -141,6 +141,32 @@ def test_a_lora_config_is_serialized_to_the_form_the_server_decodes(monkeypatch)
     monkeypatch.setattr(builtins, '__import__', without_dataset)
     wire = to_wire_value(LoraConfig(target_modules='all-linear'))
     assert isinstance(wire, str) and 'LoraConfig' in wire
+
+
+def test_lora_deserialization_ignores_an_unknown_null_field():
+    import json
+
+    wire = json.dumps({
+        '_TWINKLE_TYPE_': 'LoraConfig',
+        'r': 16,
+        'init_lora_weights': False,
+        'future_peft_option': None,
+    })
+
+    config = deserialize_object(wire)
+
+    assert config.r == 16
+    assert config.init_lora_weights is False
+
+
+@pytest.mark.parametrize('value', [{'enabled': True}, False, 0])
+def test_lora_deserialization_rejects_an_unknown_non_null_field(value):
+    import json
+
+    wire = json.dumps({'_TWINKLE_TYPE_': 'LoraConfig', 'future_peft_option': value})
+
+    with pytest.raises(TypeError, match='future_peft_option'):
+        deserialize_object(wire)
 
 
 def test_binary_values_are_rejected_by_legacy_serializer():

@@ -30,6 +30,13 @@ def _gpu_placement_group_cpus(node_cpu: int, nproc_per_node: int) -> int:
     return min(required_cpus, node_cap)
 
 
+def _cpu_placement_group_cap(node_cpu: int) -> int:
+    # Leave room for Ray actors outside the placement group, including the registry.
+    if node_cpu < 2:
+        return 0
+    return max(node_cpu // 4, 1)
+
+
 class ResourceManager:
 
     @classmethod
@@ -88,7 +95,7 @@ class ResourceManager:
         return min(rank_span, per_node)
 
     def __init__(self, nproc_per_node: Optional[int], ncpu_proc_per_node: int, groups: List[DeviceGroup]):
-        # CPU PG sizing: request actual processes * CPUs per process, capped at node_cpu//4;
+        # CPU PG sizing: request actual processes * CPUs per process, capped by the node budget;
         # oversized PACK-scheduled CPU PGs can stay pending forever on a scattered cluster.
         cpu_pg_cpus_per_proc = int(os.environ.get('TWINKLE_CPU_PG_CPUS_PER_PROC', 1))
         cpu_pg_cpus_per_proc = max(cpu_pg_cpus_per_proc, 1)
@@ -159,33 +166,31 @@ class ResourceManager:
             self.min_node_idx = 0
             self.nnodes = math.ceil(cpu_proc_count / ncpu_proc_per_node)
 
+        cpu_workers_per_bundle = min(cpu_proc_count, ncpu_proc_per_node)
+        alive_nodes = [node for node in ray.nodes() if node.get('Alive', True)]
         self.nodes = []
         self.cpu_nodes = []
-        for node in ray.nodes():
-            if not node.get('Alive', True):
-                continue
+        for node in alive_nodes:
             resource = node['Resources']
             if device_type != 'CPU':
                 node_device_num = int(resource.get(device_type, 0))
                 if node_device_num >= nproc_per_node:
                     self.nodes.append(node)
-            else:
-                if int(resource.get('CPU', 0)) // 4 >= ncpu_proc_per_node:
-                    self.nodes.append(node)
-            # Independent CPU node pool: any alive node with enough CPU
             node_cpu = int(resource.get('CPU', 0))
-            if node_cpu // 4 >= ncpu_proc_per_node:
+            if 0 < cpu_workers_per_bundle <= _cpu_placement_group_cap(node_cpu):
                 self.cpu_nodes.append(node)
 
-        assert self.nnodes <= len(self.nodes), (
-            f'Not enough resources, required nodes: {self.nnodes}, available: {len(self.nodes)}. '
-            f'The device plan allocates physical ranks {sorted(all_ranks)}, which at {nproc_per_node} '
-            f'{device_type}(s) per node spans {self.nnodes} node(s); only {len(self.nodes)} alive node(s) '
-            f'have at least {nproc_per_node} {device_type}(s) '
-            f'(per-node counts: '
-            f'{[int(n["Resources"].get(device_type, 0)) for n in ray.nodes() if n.get("Alive", True)]}). '
-            'Give the run more devices, or shrink the group widths -- auxiliary models (reference/teacher/'
-            'reward) plan disjoint devices on top of the trainer and sampler.')
+        if device_type == 'CPU':
+            self.nodes = self.cpu_nodes
+        else:
+            assert self.nnodes <= len(self.nodes), (
+                f'Not enough resources, required nodes: {self.nnodes}, available: {len(self.nodes)}. '
+                f'The device plan allocates physical ranks {sorted(all_ranks)}, which at {nproc_per_node} '
+                f'{device_type}(s) per node spans {self.nnodes} node(s); only {len(self.nodes)} alive node(s) '
+                f'have at least {nproc_per_node} {device_type}(s) '
+                f'(per-node counts: {[int(node["Resources"].get(device_type, 0)) for node in alive_nodes]}). '
+                'Give the run more devices, or shrink the group widths -- auxiliary models (reference/teacher/'
+                'reward) plan disjoint devices on top of the trainer and sampler.')
 
         bundles = []
         cpu_bundles = []
@@ -207,10 +212,18 @@ class ResourceManager:
         # CPU placement groups: only create when there are actual CPU processes to allocate.
         if cpu_proc_count > 0:
             cpu_nnodes = math.ceil(cpu_proc_count / ncpu_proc_per_node)
-            assert cpu_nnodes <= len(
-                self.cpu_nodes), (f'Not enough nodes for CPU processes, required nodes: {cpu_nnodes}, '
-                                  f'available CPU nodes: {len(self.cpu_nodes)}, ensure your ray cluster '
-                                  f'has enough nodes with sufficient CPU resources.')
+            assert cpu_nnodes <= len(self.cpu_nodes), (
+                f'Not enough nodes for CPU processes, required nodes: {cpu_nnodes}, '
+                f'available CPU nodes: {len(self.cpu_nodes)}. '
+                f'The largest bundle needs a CPU budget of at least {cpu_workers_per_bundle} '
+                'with at least one CPU left outside the placement group; '
+                f'Ray per-node CPU counts: {[int(node["Resources"].get("CPU", 0)) for node in alive_nodes]}.')
+            # Prefer nodes that can satisfy the configured reservation over smaller fallbacks.
+            largest_cpu_request = cpu_workers_per_bundle * cpu_pg_cpus_per_proc
+            self.cpu_nodes.sort(
+                key=lambda node: min(_cpu_placement_group_cap(int(node['Resources']['CPU'])), largest_cpu_request),
+                reverse=True,
+            )
             for i in range(cpu_nnodes):
                 node = self.cpu_nodes[i]
                 node_cpu = int(node['Resources']['CPU'])
@@ -222,7 +235,7 @@ class ResourceManager:
                 )
                 # Use node_cpu//4 as the upper bound of "at most 1/4 CPU usage",
                 # but don't request 160 CPU for just 1~2 processes.
-                node_cap = max(node_cpu // 4, 1)
+                node_cap = _cpu_placement_group_cap(node_cpu)
                 need = max(procs_on_node * cpu_pg_cpus_per_proc, 1)
                 cpu_bundles.append({'CPU': min(node_cap, need)})
 
