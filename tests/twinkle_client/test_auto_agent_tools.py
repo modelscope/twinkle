@@ -79,10 +79,7 @@ def test_generated_server_config_matches_launcher_schema(tmp_path, monkeypatch, 
     config = ServerConfig.from_yaml(path)
     gateway = next(app for app in config.applications if app.import_path == 'server')
     assert gateway.deployments[0]['name'] == 'GatewayServer'
-    assert gateway.args.supported_models == [{
-        'model_name': 'Qwen/student',
-        'training_backend': backend
-    }] + [s['model_id'] for s in samplers]
+    assert gateway.args.supported_models == ['Qwen/student'] + [s['model_id'] for s in samplers]
     application = next(app for app in config.applications if app.import_path == 'model')
     assert application.name == 'models-student'
     assert application.args.train_mode == 'lora'

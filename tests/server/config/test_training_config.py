@@ -264,7 +264,10 @@ def test_launcher_keeps_training_and_sampling_capabilities_separate(monkeypatch,
     monkeypatch.setattr(launcher, '_resolve_builder', lambda path: builder)
     monkeypatch.setattr(serve, 'run', lambda *args, **kwargs: None)
     launcher._deploy_application(config.applications[0])
-    assert captured['training_models'] == (['Qwen/small'] if with_training else [])
+    assert captured['training_models'] == ([{
+        'model_name': 'Qwen/small',
+        'training_backend': 'transformers'
+    }] if with_training else [])
     assert captured['supported_models'] == ['teacher']
     assert captured['openai_model_aliases'] == {'default': 'teacher'}
 

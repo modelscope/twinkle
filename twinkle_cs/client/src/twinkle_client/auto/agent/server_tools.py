@@ -485,13 +485,8 @@ class _ServerTools:
 
         model_short = _short(model_id)
 
-        # Collect all model IDs for supported_models. The training entry also advertises the engine
-        # its model app runs, so a client can auto-detect the backend instead of assuming its own
-        # default; sampler-only entries are not trainable and carry no backend.
-        all_model_ids = [{
-            'model_name': model_id,
-            'training_backend': backend
-        }] + [s['model_id'] for s in sampler_list]
+        # Collect all model IDs for supported_models
+        all_model_ids = [model_id] + [s['model_id'] for s in sampler_list]
 
         # === Build applications list ===
         applications = []
