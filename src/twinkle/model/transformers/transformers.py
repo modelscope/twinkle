@@ -3556,10 +3556,11 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         model_keys: List[str] = None,
         **kwargs,
     ):
-        if isinstance(self.strategy, NativeFSDPStrategy) and self.strategy.use_rank0_pretrained_broadcast():
-            # Initial publication can precede the first forward. Every rank must finish
-            # FSDP sharding/broadcast before reading weights: non-source ranks are on meta.
-            self._lazy_wrap_model()
+        # Initial publication can precede the first forward (GRPO syncs weights before any training
+        # step), so prepare_model_for_training must run here regardless of memory_efficient_init: it
+        # pins the frozen PLE n-gram table on host CPU and establishes requires_grad/placement before
+        # the export reads state_dict. _lazy_wrap_model is idempotent (_model_wrapped guard).
+        self._lazy_wrap_model()
         if adapter_name is None:
             adapter_name = self._get_default_group()
         # Get state dict from unwrapped model. Key shaping (PEFT segment stripping,
