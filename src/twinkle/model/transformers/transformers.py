@@ -3249,7 +3249,11 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             # expand_multimodal_lora_target no longer recognizes as all-linear. Dense/EP stays post-EP.
             if self.model_arch.get('vision_tower') or self.model_arch.get('aligner'):
                 self._expand_multimodal_lora_target(
-                    config_or_dir, unwrapped_model, freeze_llm=freeze_llm, freeze_vit=freeze_vit, freeze_aligner=freeze_aligner)
+                    config_or_dir,
+                    unwrapped_model,
+                    freeze_llm=freeze_llm,
+                    freeze_vit=freeze_vit,
+                    freeze_aligner=freeze_aligner)
             config_or_dir = self.strategy.prepare_adapter_config(config_or_dir, unwrapped_model)
 
         if getattr(self, '_enable_expert_parallel', False):
