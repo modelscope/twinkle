@@ -623,7 +623,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             # at 92548/92549, so assistant labels index past the logits. The fused triton CE does
             # not bounds-check and yields a silent NaN loss; the portable gather asserts instead.
             new_head = nn.Linear(
-                new_vocab, head_weight.shape[1], bias=head.bias is not None, dtype=head_weight.dtype,
+                head_weight.shape[1], new_vocab, bias=head.bias is not None, dtype=head_weight.dtype,
                 device=head_weight.device)
             if head_weight.device.type != 'meta':
                 with torch.no_grad():
@@ -633,6 +633,14 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                         new_head.bias[:old_vocab] = head.bias
                         new_head.bias[old_vocab:] = 0
             self.model.set_output_embeddings(new_head)
+        if head_is_vocab:
+            # Remote code reshapes logits by model.vocab_size and save/reload sizes the head from
+            # config.vocab_size, so both must follow the widened head or the checkpoint round-trips
+            # into a shape mismatch.
+            self.model.vocab_size = new_vocab
+            config = getattr(self.model, 'config', None)
+            if config is not None:
+                config.vocab_size = new_vocab
         logger.info_once(
             '[TransformersModel] widened input embedding %d -> %d to cover the tokenizer vocab '
             '(output head: %s).', old_vocab, new_vocab,
