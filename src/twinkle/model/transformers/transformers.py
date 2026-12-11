@@ -3199,6 +3199,12 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         freeze_aligner = kwargs.pop('freeze_aligner', True)
         unwrapped_model = self.strategy.unwrap_model(self.model)
         if not isinstance(config_or_dir, str):
+            # Multimodal all-linear must be narrowed to unfrozen towers before peft's generic expansion
+            # in prepare_adapter_config bakes frozen-tower linears into an explicit target set that
+            # expand_multimodal_lora_target no longer recognizes as all-linear. Dense/EP stays post-EP.
+            if self.model_arch.get('vision_tower') or self.model_arch.get('aligner'):
+                self._expand_multimodal_lora_target(
+                    config_or_dir, unwrapped_model, freeze_llm=freeze_llm, freeze_vit=freeze_vit, freeze_aligner=freeze_aligner)
             config_or_dir = self.strategy.prepare_adapter_config(config_or_dir, unwrapped_model)
 
         if getattr(self, '_enable_expert_parallel', False):
