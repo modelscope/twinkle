@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import time
@@ -37,7 +38,9 @@ class RayRuntime:
         env.update(env_vars or {})
         # Install bootstrap values before Ray starts native threads in the replica.
         env.setdefault('TWINKLE_SESSION_ID', os.environ.get('TWINKLE_SESSION_ID') or name)
-        env[_torch_setup.EXTRA_TORCH_KWARGS_ENV] = _torch_setup.to_env_value(None)
+        torch_kwargs_key = _torch_setup.EXTRA_TORCH_KWARGS_ENV
+        torch_kwargs = env.get(torch_kwargs_key)
+        env[torch_kwargs_key] = _torch_setup.to_env_value(json.loads(torch_kwargs) if torch_kwargs else None)
         env.update(TWINKLE_RAY_NAMESPACE=self.namespace, TWINKLE_RAY_REGISTRY_NAME=name + '-registry')
         runtime_env['env_vars'] = env
         return options
