@@ -114,6 +114,7 @@ class InputProcessor:
     # VLM fields to concatenate (not pad) in batch
     VLM_CONCAT_FIELDS = {
         'pixel_values',
+        'image_position_ids',
         'image_grid_thw',
         'pixel_values_videos',
         'video_grid_thw',
@@ -122,6 +123,7 @@ class InputProcessor:
         'feature_attention_mask',
         'grid_thws',
     }
+    _IMAGE_PATCH_FIELDS = ('pixel_values', 'image_position_ids')
     #: Every key the model reads off a processed row; anything else on an input row is dropped.
     FEATURE_KEYS = frozenset({
         'input_ids',
@@ -212,6 +214,7 @@ class InputProcessor:
             metadata = metadata_keys | set(_input.get('_trajectory_columns', ()))
             # Project only the model view; the caller retains the complete trajectory.
             _input = {key: value for key, value in _input.items() if key not in metadata and not key.startswith('_')}
+            has_image_positions = _input.get('image_position_ids') is not None
             for key in list(_input.keys()):
                 value = _input[key]
                 if key == 'routed_experts' and not isinstance(value, (np.ndarray, torch.Tensor, list)):
@@ -219,7 +222,14 @@ class InputProcessor:
                     value = decode_routed_experts(value)
                 # Ray/pyarrow/datasets.map can yield numpy or list scalars; normalize to tensors
                 # so tensor ops like labels != ignore_index or .to(device) work.
-                if isinstance(value, np.ndarray):
+                if has_image_positions and key in self._IMAGE_PATCH_FIELDS:
+                    if value is None:
+                        continue
+                    dtype = torch.long if key == 'image_position_ids' else None
+                    value = torch.as_tensor(value, dtype=dtype)
+                    if value.ndim == 2:
+                        value = value.unsqueeze(0)
+                elif isinstance(value, np.ndarray):
                     value = torch.from_numpy(value)
                 elif isinstance(value, list) and len(value) > 0 and isinstance(value[0], (int, float, np.number)):
                     value = torch.tensor(value)
@@ -245,6 +255,13 @@ class InputProcessor:
                     if value.dim() == 1:
                         value = value.unsqueeze(0)
                 _input[key] = value
+            if has_image_positions:
+                pixels = _input.get('pixel_values')
+                coords = _input['image_position_ids']
+                if (pixels is None or pixels.ndim != 3 or coords.ndim != 3 or pixels.shape[:2] != coords.shape[:2]
+                        or coords.shape[-1] != 2):
+                    raise ValueError('pixel_values and image_position_ids must align as [images, patches, features] '
+                                     'and [images, patches, 2].')
             if self.framework == 'megatron' and _input.get('position_ids') is None:
                 input_ids = _input.get('input_ids')
                 if input_ids is not None:
@@ -933,6 +950,8 @@ class InputProcessor:
         # TODO: this probe is a model-family check in disguise -- see _PER_AUDIO_BATCHED_FIELDS
         # for the cleanup plan.
         per_audio_batched = any('feature_attention_mask' in _input for _input in inputs)
+        # Image coordinates distinguish per-image patch batches from flat patch streams (e.g. Qwen-VL).
+        per_image_batched = any(row.get('image_position_ids') is not None for row in inputs)
         # Work on local copies so squeezing doesn't mutate the caller's original samples.
         squeezed = []
         for _input in inputs:
@@ -941,6 +960,8 @@ class InputProcessor:
                 if isinstance(_input[key], torch.Tensor):
                     if per_audio_batched and key in self._PER_AUDIO_BATCHED_FIELDS:
                         continue  # keep the audio-count leading dim intact
+                    if per_image_batched and key in self._IMAGE_PATCH_FIELDS:
+                        continue
                     _input[key] = _input[key].squeeze()
             squeezed.append(_input)
         inputs = squeezed
@@ -951,7 +972,10 @@ class InputProcessor:
         for inp in inputs:
             inp = dict(inp)
             for field in self.VLM_CONCAT_FIELDS:
-                if field in inp:
+                if per_image_batched and field in self._IMAGE_PATCH_FIELDS:
+                    # Keep text-only rows in the list so macro-batch slicing still tracks samples.
+                    vlm_fields[field].append(inp.pop(field, None))
+                elif field in inp:
                     vlm_fields[field].append(inp.pop(field))
             text_inputs.append(inp)
 
@@ -1002,6 +1026,15 @@ class InputProcessor:
             result = InputFeature(**result)
         for field, values in vlm_fields.items():
             if values:
+                if per_image_batched and field in self._IMAGE_PATCH_FIELDS:
+                    exemplar = next(value for value in values if value is not None)
+                    max_patches = max(value.shape[1] for value in values if value is not None)
+                    pad = -1 if field == 'image_position_ids' else 0
+                    result[field] = [
+                        exemplar.new_empty((0, max_patches, exemplar.shape[-1])) if value is None else F.pad(
+                            value, (0, 0, 0, max_patches - value.shape[1]), value=pad) for value in values
+                    ]
+                    continue
                 _values = []
                 for i, value in enumerate(values):
                     if not per_audio_batched:
@@ -1082,7 +1115,9 @@ class InputProcessor:
                     elif key == 'position_ids' and res[key].dim() > 2:
                         output[key] = res[key][:, i:end, :]
                     elif key in self.VLM_CONCAT_FIELDS:
-                        output[key] = torch.cat(res[key][i:end], dim=0)
+                        value = torch.cat(res[key][i:end], dim=0)
+                        if 'image_position_ids' not in res or key not in self._IMAGE_PATCH_FIELDS or value.shape[0]:
+                            output[key] = value
                     else:
                         output[key] = res[key][i:end]
                 outputs.append(output)

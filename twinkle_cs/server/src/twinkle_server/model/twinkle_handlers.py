@@ -20,10 +20,11 @@ from twinkle_server.model.data_plane_inputs import (data_plane_request_shape, me
 from twinkle_server.validation import BackendCapability, assert_sampler_weights_supported
 
 import twinkle.protocol.types as types
-from twinkle.hub import HubOperation
+from twinkle.hub import HubOperation, resolve_model_id_alias
 from twinkle.processor.trajectory import response_positions
 from twinkle.protocol.serialize import deserialize_object
 from twinkle.utils.logger import get_logger
+from twinkle.utils.unsafe import trust_remote_code
 from .checkpoint import (allow_checkpoint_peer_compute, resolve_checkpoint_load_path, restore_checkpoint_weights,
                          save_checkpoint_weights)
 
@@ -31,6 +32,33 @@ logger = get_logger()
 
 #: Keys ``InputProcessor.to_tensor`` tensorizes unconditionally, so they keep riding tensors here.
 _TENSOR_LIST_KEYS = ('position_ids', 'completion_mask', 'mm_token_type_ids', 'routed_experts')
+
+
+def _bind_swift_template_spec(service, kwargs: dict, *, processor: bool = False) -> dict:
+    allowed = {'template_spec', 'padding_free', 'padding_side', 'cp_partition_mode'} if processor else {'template_spec'}
+    spec = kwargs.get('template_spec')
+    model = spec.get('model') if isinstance(spec, dict) else None
+    info = spec.get('model_info') if isinstance(spec, dict) else None
+    model_id = model.get('model_id_or_dir') if isinstance(model, dict) else None
+    if (kwargs.keys() - allowed or not isinstance(info, dict) or not isinstance(model_id, str)
+            or resolve_model_id_alias(model_id) != service.base_model):
+        raise RequestRejectedError('Swift template spec must use the deployed model and supported arguments')
+
+    # ModelRef and model_type otherwise select which snapshot and Python loader the worker opens.
+    from swift.dev.model.loader.base import match_model_type
+
+    model_type = match_model_type(service._telemetry_base_model) or match_model_type(service.base_model)
+    bound_spec = {
+        **spec,
+        'model': {
+            'model_id_or_dir': service.base_model,
+            'trust_remote_code': (service._startup_template or {}).get('trust_remote_code', trust_remote_code()),
+        },
+        'model_info': {
+            **info, 'model_type': model_type
+        },
+    }
+    return {**kwargs, 'template_spec': bound_spec}
 
 
 def tensorize_flat_lists(inputs: dict) -> None:
@@ -486,12 +514,16 @@ def _register_model_twinkle_routes(app: FastAPI, self_fn: Callable[[], ModelMana
         request: Request, body: types.SetTemplateRequest,
         self: ModelManagement = Depends(self_fn)) -> types.TaskEnvelope:
 
+        kwargs = backend_kwargs(body)
+        if body.template_cls == 'SwiftTemplate':
+            kwargs = _bind_swift_template_spec(self, kwargs)
+
         async def _call(self, body, adapter_name, token):
             await self.call_backend(
                 self.model.set_template,
                 body.template_cls,
                 adapter_name=self.resolve_model_adapter_name(adapter_name),
-                **backend_kwargs(body))
+                **kwargs)
 
         return await run_submit(self, request, body, task_type='set_template', backend_call=_call)
 
@@ -500,12 +532,16 @@ def _register_model_twinkle_routes(app: FastAPI, self_fn: Callable[[], ModelMana
         request: Request, body: types.SetProcessorRequest,
         self: ModelManagement = Depends(self_fn)) -> types.TaskEnvelope:
 
+        kwargs = backend_kwargs(body)
+        if body.processor_cls == 'DevInputProcessor':
+            kwargs = _bind_swift_template_spec(self, kwargs, processor=True)
+
         async def _call(self, body, adapter_name, token):
             await self.call_backend(
                 self.model.set_processor,
                 body.processor_cls,
                 adapter_name=self.resolve_model_adapter_name(adapter_name),
-                **backend_kwargs(body))
+                **kwargs)
 
         return await run_submit(self, request, body, task_type='set_processor', backend_call=_call)
 

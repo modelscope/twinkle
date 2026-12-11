@@ -13,13 +13,14 @@ from twinkle_server.runtime import init_twinkle_runtime
 from twinkle_server.state import ServerState, get_server_state
 from twinkle_server.state.models import RuntimeContext
 from twinkle_server.task_queue.mixin import TaskQueueMixin
-from twinkle_server.utils import get_template_for_model, wrap_builder_with_device_group_env
+from twinkle_server.utils import wrap_builder_with_device_group_env
 from typing import Any
 
 from twinkle import DeviceGroup
 from twinkle.utils.logger import get_logger
 from .concurrency import SamplerConcurrency
 from .runtime import SamplerRuntime
+from .template import sampler_template_config
 from .tinker_handlers import _register_tinker_sampler_routes
 from .twinkle_handlers import _register_twinkle_sampler_routes
 
@@ -171,6 +172,7 @@ class SamplerManagement(LazyCleanupMixin, TaskQueueMixin):
             limit = (engine_args or {}).get('max_model_len')
             if isinstance(limit, int) and limit > 0:
                 self.max_model_len = limit
+        self._default_template = sampler_template_config(model_id, sampler_type, None, engine_args)
         # Deployed LoRA name->path mapping: /twinkle/sample* fall back to it when the request has
         # no adapter_uri (OpenAI-gateway shape: clients pass the adapter's public name as ``model``).
         self.deploy_adapters: dict[str, Any] = adapters or {}
@@ -231,17 +233,16 @@ class SamplerManagement(LazyCleanupMixin, TaskQueueMixin):
         # Pin the configured chat template so the replica serves Trajectory inputs from its first
         # request; a pinned template also wins over any later /twinkle/set_template call.
         template = self._startup_template
-        if template and hasattr(self.sampler, 'set_template'):
-            template_kwargs = dict(template)
-            template_cls = template_kwargs.pop('template_cls', None)
-            if template_cls is None:
-                raise ValueError("template must carry a 'template_cls' key naming the template class; got keys: "
-                                 f'{sorted(template_kwargs) or "none"}')
-            await self.call_backend(self.sampler.set_template, template_cls, **template_kwargs)
-            self._template_pinned = True
-        if self.sampler_type != 'mock' and not self._template_pinned:
-            await self.call_backend(
-                self.sampler.set_template, get_template_for_model(self.model_id), model_id=self.model_id)
+        pin_template = bool(template) and hasattr(self.sampler, 'set_template')
+        if not pin_template and self.sampler_type == 'mock':
+            return
+        template_kwargs = dict(template if pin_template else self._default_template)
+        template_cls = template_kwargs.pop('template_cls', None)
+        if template_cls is None:
+            raise ValueError("template must carry a 'template_cls' key naming the template class; got keys: "
+                             f'{sorted(template_kwargs) or "none"}')
+        await self.call_backend(self.sampler.set_template, template_cls, **template_kwargs)
+        self._template_pinned = pin_template
 
     async def shutdown(self) -> None:
         self.sampling_guard.close()
@@ -356,25 +357,24 @@ def build_sampler_app(model_id: str,
     from twinkle_server.middleware.auth import install_api_key_gate
     install_api_key_gate(app, kwargs.pop('api_key', None))
 
-    # ``SamplerManagement.__init__`` takes ``enable_router_replay`` BETWEEN ``engine_args`` and
-    # ``queue_config``. Binding positionally without it shifts ``queue_config`` / ``data_plane_url``
-    # into the wrong slots, and the managed pool path (SamplerArgs.model_dump always carries
-    # ``enable_router_replay``) then dies with "got multiple values for argument
-    # 'enable_router_replay'". Pop it and bind it at its declared position.
-    enable_router_replay = kwargs.pop('enable_router_replay', False)
-
+    # ``engine_args`` / ``queue_config`` / ``data_plane_url`` bind by name: they sit on either side
+    # of ``enable_router_replay`` in ``SamplerManagement.__init__``, so a positional bind that
+    # skips it shifts them into the wrong slots.
     return bind_deployment(
         app,
         SamplerManagement,
         deploy_options,
         deployment_name='SamplerManagement',
-        bind_args=(model_id, nproc_per_node, device_group, device_mesh, sampler_type, engine_args, enable_router_replay,
-                   queue_config, data_plane_url),
+        bind_args=(model_id, nproc_per_node, device_group, device_mesh, sampler_type),
         # ``template`` / ``adapters`` are named parameters, not in ``kwargs``; forward them
         # explicitly or the pinned-template / deployed-adapter branches never run.
         bind_kwargs={
-            **kwargs, 'template': template,
-            'adapters': adapters
+            **kwargs,
+            'engine_args': engine_args,
+            'queue_config': queue_config,
+            'data_plane_url': data_plane_url,
+            'template': template,
+            'adapters': adapters,
         },
     )
 

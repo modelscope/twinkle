@@ -254,7 +254,10 @@ def test_launcher_keeps_training_and_sampling_capabilities_separate(monkeypatch,
         'args': {'model_id': 'teacher', 'device_group': {}, 'device_mesh': {}, 'sampler_type': 'mock'},
     }]
     if with_training:
-        applications.append(model_application())
+        megatron = model_application()
+        megatron.update(name='model-large', route_prefix='/api/v1/model/Qwen/large')
+        megatron['args'].update(model_id='ms://Qwen/large', backend='megatron', device_mesh={'tp_size': 2})
+        applications.extend([model_application(), megatron])
     config = ServerConfig(applications=applications)
     captured = {}
     def builder(**kwargs):
@@ -264,10 +267,11 @@ def test_launcher_keeps_training_and_sampling_capabilities_separate(monkeypatch,
     monkeypatch.setattr(launcher, '_resolve_builder', lambda path: builder)
     monkeypatch.setattr(serve, 'run', lambda *args, **kwargs: None)
     launcher._deploy_application(config.applications[0])
-    assert captured['training_models'] == ([{
-        'model_name': 'Qwen/small',
-        'training_backend': 'transformers'
-    }] if with_training else [])
+    expected_training_models = [
+        {'model_name': 'Qwen/small', 'training_backend': 'transformers'},
+        {'model_name': 'Qwen/large', 'training_backend': 'megatron'},
+    ] if with_training else []
+    assert captured['training_models'] == expected_training_models
     assert captured['supported_models'] == ['teacher']
     assert captured['openai_model_aliases'] == {'default': 'teacher'}
 
