@@ -116,7 +116,8 @@ public final class ModelClient implements AutoCloseable {
     public int completedStepCalls() {
         return completedStepCalls.get();
     }
-      /**
+
+    /**
      * The last successful save response, retained even if a later wait was interrupted.
      */
     public SaveResponse lastCheckpoint() {
@@ -294,7 +295,7 @@ public final class ModelClient implements AutoCloseable {
     // ------------------------------------------------------------------ //
     // Forward family
     // ------------------------------------------------------------------ //
-     public JsonElement forward(JsonElement inputs) {
+    public JsonElement forward(JsonElement inputs) {
         return forward(inputs, Map.of());
     }
 
@@ -519,7 +520,7 @@ public final class ModelClient implements AutoCloseable {
     // ------------------------------------------------------------------ //
     // Request plumbing
     // ------------------------------------------------------------------ //
-     private void ensureCreated() {
+    private void ensureCreated() {
         if (created) {
             return;
         }

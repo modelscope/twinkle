@@ -3,7 +3,7 @@
   <modelVersion>4.0.0</modelVersion>
   <groupId>io.github.modelscope</groupId>
   <artifactId>twinkle-client-java</artifactId>
-  <version>1.0.0.dev</version>
+  <version>${revision}</version>
   <name>Twinkle Java Client</name>
   <description>Java 17 Client for Twinkle 5.0 Training Service</description>
   <url>https://github.com/modelscope/twinkle</url>
@@ -14,6 +14,7 @@
     </license>
   </licenses>
   <properties>
+    <revision>1.0.0.dev</revision>
     <maven.compiler.release>17</maven.compiler.release>
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
     <okhttp.version>4.12.0</okhttp.version>

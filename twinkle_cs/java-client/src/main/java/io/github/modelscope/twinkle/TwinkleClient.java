@@ -42,12 +42,19 @@ public final class TwinkleClient implements AutoCloseable {
         ClientConfig config = builder.config.build();
         this.transport = new OkHttpTransport(config);
         this.configRoutePrefix = config.routePrefix();
-        this.session = new SessionManager(
-                transport,
-                config.routePrefix(),
-                config.heartbeatInterval(),
-                builder.metadata,
-                builder.existingSessionId);
+        SessionManager created;
+        try {
+            created = new SessionManager(
+                    transport,
+                    config.routePrefix(),
+                    config.heartbeatInterval(),
+                    builder.metadata,
+                    builder.existingSessionId);
+        } catch (RuntimeException | Error error) {
+            transport.close();
+            throw error;
+        }
+        this.session = created;
         TaskFuture future = new TaskFuture(transport, config.routePrefix(),
                 TaskFuture.DEFAULT_TOTAL_TIMEOUT, config.retrieveTimeout());
         this.trainingRuns = new TrainingRunsClient(transport, config.routePrefix());
@@ -131,7 +138,7 @@ public final class TwinkleClient implements AutoCloseable {
         }
         RuntimeException failure = null;
         try {
-            models.close();                 // 先释放所有 LoRA 槽位（≤5s），再关 session/连接
+            models.close();                 // release LoRA slots (<=5s) before closing session/transport
         } catch (RuntimeException error) {
             failure = error;
         } finally {

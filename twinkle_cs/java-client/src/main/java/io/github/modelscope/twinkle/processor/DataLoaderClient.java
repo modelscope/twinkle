@@ -39,10 +39,6 @@ public final class DataLoaderClient extends RemoteProcessor implements Iterable<
             private boolean fetched;
             private JsonElement next;
 
-            /**
-             * 预取下一个 batch：服务端数据耗尽时返回 StopIteration，
-             * 这里将其转换为 {@code hasNext() == false}，使 for-each 正常结束。
-             */
             private void fetchIfNeeded() {
                 if (fetched || exhausted) {
                     return;

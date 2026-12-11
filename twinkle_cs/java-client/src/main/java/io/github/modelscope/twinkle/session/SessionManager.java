@@ -51,7 +51,8 @@ public final class SessionManager implements AutoCloseable {
             return thread;
         });
         long delay = Math.max(1L, interval.toMillis());
-        executor.scheduleAtFixedRate(this::heartbeat, delay, delay, TimeUnit.MILLISECONDS);
+        // Python touches the session immediately, then waits; a zero initial delay matches that.
+        executor.scheduleAtFixedRate(this::heartbeat, 0L, delay, TimeUnit.MILLISECONDS);
     }
 
     public String sessionId() {
@@ -93,6 +94,7 @@ public final class SessionManager implements AutoCloseable {
             if (error.statusCode() == 404) {
                 expired = true;
                 LOG.warning(() -> "Twinkle session expired: " + sessionId);
+                executor.shutdown();        // session is gone: stop all further heartbeats
             } else {
                 LOG.log(Level.WARNING, "Twinkle session heartbeat failed", error);
             }

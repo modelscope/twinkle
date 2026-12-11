@@ -27,7 +27,7 @@ public record DatasetMeta(
         if (
             (datasetId == null || datasetId.isBlank()) && data == null
         ) {
-            throw new IllegalArgumentException("datasetId 和 data 不能同时为空");
+            throw new IllegalArgumentException("datasetId and data must not both be empty");
         }
     }
 
@@ -35,10 +35,10 @@ public record DatasetMeta(
         return new DatasetMeta(datasetId, "default", "train", null, null);
     }
 
-    /** 创建与 Python range 等价的数据切片。 */
+    /** Creates a data slice equivalent to Python's {@code range}. */
     public static JsonObject range(int start, int stop, int step) {
         if (step == 0) {
-            throw new IllegalArgumentException("step 不能为 0");
+            throw new IllegalArgumentException("step must not be zero");
         }
         JsonObject value = new JsonObject();
         value.addProperty("_slice_type_", "range");
@@ -48,7 +48,7 @@ public record DatasetMeta(
         return value;
     }
 
-    /** 创建由下标列表构成的数据切片。 */
+    /** Creates a data slice from a list of indices. */
     public static JsonObject indices(List<Integer> values) {
         JsonObject value = new JsonObject();
         value.addProperty("_slice_type_", "list");

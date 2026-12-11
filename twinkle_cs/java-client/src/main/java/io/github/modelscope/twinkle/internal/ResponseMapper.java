@@ -39,6 +39,7 @@ public final class ResponseMapper {
             models.add(new SupportedModel(
                     requiredString(model, "model_name"),
                     optionalString(model, "base_model"),
+                    optionalString(model, "training_backend"),
                     model));
         }
         int protocolVersion = copy.has("protocol_version") && !copy.get("protocol_version").isJsonNull()

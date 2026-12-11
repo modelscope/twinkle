@@ -342,7 +342,6 @@ public final class OkHttpTransport implements HttpTransport {
         if (error == null || error.isBlank()) {
             error = text == null || text.isBlank() ? "Server did not provide error details" : text;
         }
-        String message = status + " Error for url: " + endpoint + "\nServer detail:\n" + error;
         return new TwinkleServiceException(status, endpoint, bodyRequestId, error, errorCode, category, details,
                 traceback);
     }

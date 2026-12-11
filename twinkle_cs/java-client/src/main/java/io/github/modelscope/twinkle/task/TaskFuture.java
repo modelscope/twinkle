@@ -58,7 +58,7 @@ public final class TaskFuture {
 
     /** Waits for the task in {@code submit}, returning its {@code result} (may be null). */
     public JsonElement await(TransportResponse submit) {
-        return await(submit, null);
+        return await(submit, null, totalTimeout, false);
     }
 
     /**
@@ -69,10 +69,22 @@ public final class TaskFuture {
      *                   {@code after_progress} and only newer snapshots are reported
      * @return the terminal {@code result}, possibly {@code null} for void operations
      */
-     public JsonElement await(TransportResponse submit, Consumer<UploadProgress> onProgress) {
+    public JsonElement await(TransportResponse submit, Consumer<UploadProgress> onProgress) {
+        return await(submit, onProgress, totalTimeout, false);
+    }
+
+    public JsonElement await(TransportResponse submit, Consumer<UploadProgress> onProgress, Duration budget) {
+        return await(submit, onProgress, budget, true);
+    }
+
+    private JsonElement await(TransportResponse submit, Consumer<UploadProgress> onProgress,
+                              Duration budget, boolean bounded) {
         TaskEnvelope envelope = TaskEnvelope.parse(submit.body());
 
-        Consumer<UploadProgress> progressSink = envelope.progress() == null ? null : onProgress;
+        boolean sendsProgress = submit.body() != null
+                && submit.body().isJsonObject()
+                && submit.body().getAsJsonObject().has("progress");
+        Consumer<UploadProgress> progressSink = sendsProgress ? onProgress : null;
         int cursor = report(envelope, 0, progressSink);
 
         if (envelope.terminal()) {
@@ -80,14 +92,15 @@ public final class TaskFuture {
         }
 
         String requestId = envelope.requestId();
-        long deadline = System.nanoTime() + totalTimeout.toNanos();
+        long deadline = System.nanoTime() + budget.toNanos();
         int transportFailures = 0;
         int notFound = 0;
         String pollRequestId = randomId();
         try {
             while (true) {
-                if (System.nanoTime() >= deadline) {
-                    throw new TaskWaitTimeoutException(requestId, totalTimeout.toMillis());
+                long remaining = deadline - System.nanoTime();
+                if (remaining <= 0) {
+                    throw new TaskWaitTimeoutException(requestId, budget.toMillis());
                 }
                 if (Thread.currentThread().isInterrupted()) {
                     throw new ThreadInterrupt(new InterruptedException());
@@ -98,13 +111,17 @@ public final class TaskFuture {
                     body.put("after_progress", cursor);
                 }
                 try {
+                    Duration pollTimeout = Duration.ofNanos(Math.min(retrieveTimeout.toNanos(), remaining));
                     TransportResponse response = transport.post(
                             routePrefix + "/retrieve_future", body, Map.of("x-request-id", pollRequestId),
-                            retrieveTimeout);
+                            pollTimeout);
                     envelope = TaskEnvelope.parse(response.body());
                     transportFailures = 0;
                     notFound = 0;
                 } catch (TwinkleServiceException error) {
+                    if (bounded) {
+                        throw error;
+                    }
                     int status = error.statusCode();
                     if (status == 404) {
                         notFound++;
@@ -123,6 +140,9 @@ public final class TaskFuture {
                     }
                     throw error;
                 } catch (TwinkleTransportException error) {
+                    if (bounded) {
+                        throw error;
+                    }
                     transportFailures++;
                     if (transportFailures > TRANSPORT_RETRY_MAX) {
                         throw error;

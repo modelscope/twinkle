@@ -41,11 +41,6 @@ twinkle-server launch --config tests/server/fixtures/server_config_mock.yaml
 
 Its model id is `mock-model` and the HTTP endpoint is `http://127.0.0.1:8000`.
 
-> If sampler startup fails with `SamplerManagement.__init__() got multiple values for
-> argument 'enable_router_replay'`, the base branch has a known server bug
-> (`sampler/app.py` passes `queue_config` positionally); patch it or use a server build
-> that includes the fix.
-
 ### 2. Connect
 
 ```java

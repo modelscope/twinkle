@@ -66,14 +66,6 @@ public final class SamplerClient implements AutoCloseable {
         return idempotencySupported;
     }
 
-    public SamplerClient useAdapter(String value) {
-        if (value == null || value.isBlank()) {
-            throw new IllegalArgumentException("adapterName must not be blank");
-        }
-        adapterName = value;
-        return this;
-    }
-
     /** Adds a LoRA adapter to the sampler programmatically. */
     public JsonObject addAdapter(String name, LoraConfig config) {
         if (name == null || name.isBlank()) {
@@ -113,8 +105,7 @@ public final class SamplerClient implements AutoCloseable {
         if (!samplingParams.isEmpty()) {
             body.put("sampling_params", samplingParams);
         }
-        String effectiveAdapter = request.adapterName().isBlank() ? adapterName : request.adapterName();
-        body.put("adapter_name", effectiveAdapter == null ? "" : effectiveAdapter);
+        body.put("adapter_name", request.adapterName() == null ? "" : request.adapterName());
         if (request.adapterUri() != null) {
             body.put("adapter_uri", request.adapterUri());
         }
