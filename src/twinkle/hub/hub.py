@@ -238,11 +238,22 @@ def _is_cache_miss(exc: BaseException) -> bool:
             and os.path.basename(getattr(exc, 'filename', '') or '') == 'dataset_info.json')
 
 
-def _resolve_hashed_cache_config(dataset_id: str, subset_name: Optional[str]):
-    """Find a complete cached build whose config_name matches, under a hashed config directory.
+def _resolve_hashed_cache_config(dataset_id: str,
+                                 subset_name: Optional[str],
+                                 version: Optional[str] = None,
+                                 fallback_to_named: bool = True):
+    """Find a complete cached build whose config_name matches.
 
     modelscope sometimes writes ``<config>-<hash>`` instead of the plain config name, which the
-    datasets Cache reader then refuses to name. Returns (config_dir, version, hash) or None.
+    datasets Cache reader then refuses to name; any complete build of the config is accepted.
+    Returns (config_dir, version, hash) or None.
+
+    Args:
+        version: Only builds stored under this dataset version are candidates; the hub's default
+            revision ('master' / 'main') leaves every version eligible.
+        fallback_to_named: False when the datasets reader failed on a half-built directory even
+            though the plain config directory holds a complete build; that build then has to be
+            loaded explicitly instead of being left to the reader, which just failed on it.
     """
     import glob
     import json
@@ -251,20 +262,24 @@ def _resolve_hashed_cache_config(dataset_id: str, subset_name: Optional[str]):
     parts = dataset_id.split('/')
     parts[-1] = camelcase_to_snakecase(parts[-1])
     root = os.path.join(MS_DATASETS_CACHE, '___'.join(parts))
+    # The hub's default revision names a branch, not a cached dataset version.
+    if version in (None, 'master', 'main'):
+        version = None
     wanted = subset_name or 'default'
     plain = os.path.join(root, wanted)
-    # A complete plain-name build wins; a half-built residue must not block the rescue.
-    if os.path.isdir(plain) and glob.glob(os.path.join(plain, '*', '*', 'dataset_info.json')):
+    # A complete plain-name build needs no rescue: upstream names and loads it itself.
+    if fallback_to_named and os.path.isdir(plain) and glob.glob(os.path.join(plain, '*', '*', 'dataset_info.json')):
         return None
     candidates = {}
     for info_path in glob.glob(os.path.join(root, '*', '*', '*', 'dataset_info.json')):
         leaf = Path(info_path).parent
         try:
             with open(info_path, encoding='utf-8') as f:
-                config_name = json.load(f).get('config_name')
+                info = json.load(f)
         except (OSError, ValueError):
             continue
-        if config_name == wanted:
+        config_name = info.get('config_name') if isinstance(info, dict) else None
+        if config_name == wanted and (version is None or leaf.parent.name == version):
             candidates.setdefault(leaf.parent.parent.name, []).append(leaf)
     if not candidates:
         return None
@@ -276,11 +291,12 @@ def _resolve_hashed_cache_config(dataset_id: str, subset_name: Optional[str]):
     return config_dir, latest.parent.name, latest.name
 
 
-def _load_hashed_cache(dataset_id, subset_name, split, streaming, download_mode, exc):
+def _load_hashed_cache(dataset_id, subset_name, split, streaming, download_mode, exc, version=None):
     """Read a fully-built modelscope cache that the datasets Cache reader rejects."""
     if download_mode != 'reuse_dataset_if_exists' or not _is_cache_miss(exc):
         return None
-    resolved = _resolve_hashed_cache_config(dataset_id, subset_name)
+    resolved = _resolve_hashed_cache_config(
+        dataset_id, subset_name, version=version, fallback_to_named=isinstance(exc, ValueError))
     if resolved is None:
         return None
     config_dir, version, cache_hash = resolved
@@ -483,7 +499,8 @@ class MSHub(HubOperation):
                 **load_kwargs,
             )
         except Exception as exc:
-            rescued = _load_hashed_cache(dataset_id, subset_name, split, streaming, download_mode, exc)
+            rescued = _load_hashed_cache(
+                dataset_id, subset_name, split, streaming, download_mode, exc, version=revision)
             if rescued is not None:
                 return rescued
             raise

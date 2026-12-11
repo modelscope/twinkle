@@ -281,6 +281,11 @@ class CheckpointEngineManager:
             except BaseException as error:  # noqa: BLE001 - surfaced on the calling thread below
                 with lock:
                     errors.append(error)
+                    abandoned = done.is_set()
+                if abandoned:
+                    # The calling thread has stopped waiting: nobody re-raises this one any more.
+                    logger.warning('checkpoint channel %s close: a reset raised after the wait was abandoned: %s',
+                                   channel, error)
             finally:
                 with lock:
                     pending.discard(index)
