@@ -524,38 +524,62 @@ class NCCLCheckpointEngine(CheckpointEngine):
         bucket_meta: dict[str, TensorMeta] = {}
         offset = 0
 
+        async def _flush(is_last: bool):
+            nonlocal send_buf, recv_buf, bucket_meta, offset, broadcast_op
+            torch.cuda.synchronize()
+            if broadcast_op is not None:
+                await broadcast_op.wait_for_complete()
+            broadcast_op = BroadcastOperation(
+                rank=self.rank,
+                broadcast=self._group_broadcast,
+                bucket=send_buf,
+                metadata={
+                    'bucket_meta': bucket_meta,
+                    'is_last': is_last,
+                    'length': offset,
+                },
+                socket=self.socket,
+                topic=self.topic,
+                auth_key=self.auth_key,
+            )
+            # Swap buffers so the next fill overlaps this broadcast.
+            send_buf, recv_buf = recv_buf, send_buf
+            bucket_meta = {}
+            offset = 0
+
         for name, weight in weights:
+            flat = weight.view(-1).view(torch.uint8)
+            total_nbytes = weight.nbytes
+
+            if total_nbytes > self.bucket_size:
+                # A single tensor larger than the bucket (e.g. a frozen PLE/ngram embedding table)
+                # is split across buckets; the receiver reassembles it from chunk_offset/total_nbytes.
+                if offset:
+                    await _flush(is_last=False)
+                chunk_offset = 0
+                while chunk_offset < total_nbytes:
+                    chunk_nbytes = min(self.bucket_size, total_nbytes - chunk_offset)
+                    send_buf[:chunk_nbytes].copy_(
+                        flat[chunk_offset:chunk_offset + chunk_nbytes], non_blocking=True)
+                    bucket_meta = {
+                        name: {
+                            'name': name,
+                            'shape': weight.shape,
+                            'dtype': weight.dtype,
+                            'offset': 0,
+                            'chunk_offset': chunk_offset,
+                            'total_nbytes': total_nbytes,
+                            'nbytes': chunk_nbytes,
+                        }
+                    }
+                    offset = chunk_nbytes
+                    await _flush(is_last=False)
+                    chunk_offset += chunk_nbytes
+                continue
+
             # Check if bucket is full
-            if offset + weight.nbytes > self.bucket_size:
-                torch.cuda.synchronize()
-
-                # Wait for previous broadcast to finish
-                if broadcast_op is not None:
-                    await broadcast_op.wait_for_complete()
-
-                broadcast_op = BroadcastOperation(
-                    rank=self.rank,
-                    broadcast=self._group_broadcast,
-                    bucket=send_buf,
-                    metadata={
-                        'bucket_meta': bucket_meta,
-                        'is_last': False,
-                        'length': offset,
-                    },
-                    socket=self.socket,
-                    topic=self.topic,
-                    auth_key=self.auth_key,
-                )
-
-                # Swap buffers
-                send_buf, recv_buf = recv_buf, send_buf
-                bucket_meta = {}
-                offset = 0
-
-            assert offset + weight.nbytes <= self.bucket_size, (
-                f'Weight {name}({weight.shape}, {weight.dtype}) is too large '
-                f'for bucket ({self.bucket_size / 1e6:.1f} MB). '
-                f'Increase bucket_size.')
+            if offset + total_nbytes > self.bucket_size:
+                await _flush(is_last=False)
 
             bucket_meta[name] = {
                 'name': name,
@@ -565,27 +589,11 @@ class NCCLCheckpointEngine(CheckpointEngine):
             }
 
             # Copy weight to buffer (both buffers are on CUDA)
-            send_buf[offset:offset + weight.nbytes].copy_(weight.view(-1).view(torch.uint8), non_blocking=True)
-            offset += weight.nbytes
+            send_buf[offset:offset + total_nbytes].copy_(flat, non_blocking=True)
+            offset += total_nbytes
 
-        # Broadcast final bucket
-        torch.cuda.synchronize()
-        if broadcast_op is not None:
-            await broadcast_op.wait_for_complete()
-
-        broadcast_op = BroadcastOperation(
-            rank=self.rank,
-            broadcast=self._group_broadcast,
-            bucket=send_buf,
-            metadata={
-                'bucket_meta': bucket_meta,
-                'is_last': True,
-                'length': offset,
-            },
-            socket=self.socket,
-            topic=self.topic,
-            auth_key=self.auth_key,
-        )
+        # Broadcast final bucket (empty still sends its manifest to terminate the stream).
+        await _flush(is_last=True)
         await broadcast_op.wait_for_complete()
 
         logger.info(f'Rank {self.rank} send weights done, '
@@ -611,6 +619,38 @@ class NCCLCheckpointEngine(CheckpointEngine):
         # mirrors mixin._fingerprint_published so reconciliation can pair send/recv by (name, occurrence).
         from twinkle.checkpoint_engine.weight_keys import record_weight_fingerprint
         fp_seq = 0
+        partials: dict[str, dict] = {}
+
+        def _emit(items):
+            nonlocal fp_seq
+            for name, meta in items:
+                dtype, shape = meta['dtype'], meta['shape']
+                shape = shape if isinstance(shape, torch.Size) else torch.Size(shape)
+                if 'total_nbytes' in meta:
+                    # Chunk of a tensor larger than the bucket: copy it out to host memory before
+                    # the receive buffer is swapped, and yield only once every chunk has arrived.
+                    total_nbytes = int(meta['total_nbytes'])
+                    chunk_offset = int(meta['chunk_offset'])
+                    nbytes = int(meta['nbytes'])
+                    part = partials.get(name)
+                    if part is None:
+                        part = partials[name] = {
+                            'buf': torch.empty(total_nbytes, dtype=torch.uint8, device='cpu'),
+                            'received': 0,
+                        }
+                    part['buf'][chunk_offset:chunk_offset + nbytes].copy_(
+                        send_buf[meta['offset']:meta['offset'] + nbytes])
+                    part['received'] += nbytes
+                    if part['received'] < total_nbytes:
+                        continue
+                    tensor = part['buf'].view(dtype=dtype).view(shape)
+                    del partials[name]
+                else:
+                    size = dtype.itemsize * shape.numel()
+                    tensor = send_buf[meta['offset']:meta['offset'] + size].view(dtype=dtype).view(shape)
+                record_weight_fingerprint('engine', 'recv', fp_seq, name, tensor, tag=f'rank{self.rank}')
+                fp_seq += 1
+                yield name, tensor
 
         # Receive first bucket
         start_time = time.time()
@@ -643,12 +683,7 @@ class NCCLCheckpointEngine(CheckpointEngine):
             )
 
             # 2. Yield tensors from current buffer (send_buf)
-            for name, meta in metadata['bucket_meta'].items():
-                dtype, shape = meta['dtype'], meta['shape']
-                size = dtype.itemsize * shape.numel()
-                tensor = send_buf[meta['offset']:meta['offset'] + size].view(dtype=dtype).view(shape)
-                record_weight_fingerprint('engine', 'recv', fp_seq, name, tensor, tag=f'rank{self.rank}')
-                fp_seq += 1
+            for name, tensor in _emit(metadata['bucket_meta'].items()):
                 yield name, tensor
 
             # 3. Wait for next bucket
@@ -661,12 +696,7 @@ class NCCLCheckpointEngine(CheckpointEngine):
             send_buf, recv_buf = recv_buf, send_buf
 
         # Yield tensors from final bucket
-        for name, meta in metadata['bucket_meta'].items():
-            dtype, shape = meta['dtype'], meta['shape']
-            size = dtype.itemsize * shape.numel()
-            tensor = send_buf[meta['offset']:meta['offset'] + size].view(dtype=dtype).view(shape)
-            record_weight_fingerprint('engine', 'recv', fp_seq, name, tensor, tag=f'rank{self.rank}')
-            fp_seq += 1
+        for name, tensor in _emit(metadata['bucket_meta'].items()):
             yield name, tensor
 
         elapsed = time.time() - start_time
