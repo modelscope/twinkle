@@ -116,4 +116,3 @@ Runnable `main()` demos (they are demos, not JUnit tests) live under
 | `save_tracked`, sampling `on_outcome_unknown`, `retrieve_task` | ⛔ |
 | `task_head_temperatures`, `unload_adapter_paths`, `pack_dataset` | ⛔ |
 | Asynchronous API | ⛔ (the client is synchronous; wrap calls in `CompletableFuture`) |
-
