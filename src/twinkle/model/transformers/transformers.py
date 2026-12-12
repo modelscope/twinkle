@@ -2715,12 +2715,11 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             # save_pretrained's all-rank barrier cannot run on the background writer.
             async_model = self.strategy.unwrap_model(self.model)
             dist_cfg = getattr(async_model.config, 'distributed_config', None)
-            if not isinstance(async_model, PeftModel) and dist_cfg is not None and (
-                    getattr(dist_cfg, 'tp_size', 1) > 1 or getattr(dist_cfg, 'fsdp_size', 1) > 1):
-                raise ValueError(
-                    'async_save is incompatible with a transformers-distributed full-model save: '
-                    'save_pretrained ends in an all-rank barrier that must run on the main thread. '
-                    'Remove --async_save for this checkpoint.')
+            if not isinstance(async_model, PeftModel) and dist_cfg is not None and (getattr(
+                    dist_cfg, 'tp_size', 1) > 1 or getattr(dist_cfg, 'fsdp_size', 1) > 1):
+                raise ValueError('async_save is incompatible with a transformers-distributed full-model save: '
+                                 'save_pretrained ends in an all-rank barrier that must run on the main thread. '
+                                 'Remove --async_save for this checkpoint.')
         optimizer_config = self.optimizer_group[adapter_name]
         if name is None:
             name = f'checkpoint-step-{optimizer_config.cur_step}'
