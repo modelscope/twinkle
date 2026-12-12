@@ -57,6 +57,25 @@ Megatron 后端下 `padding_free=True` 要求 `variable_seq_lengths=True`，否�
 - GatedDeltaNet 模型（未启用序列并行）：非 FA 后端直接抛 `RuntimeError`
 - 序列并行 + 打包输入：要求 FA2/3，否则抛 `NotImplementedError`；SDPA 后端遇到 `padding_free` 直接抛 `RuntimeError`
 
+## 训练前缀共享
+
+使用 Transformers 后端和兼容的 SDPA 解码器时，传入 `share_prefix=True` 可以在每个 rank 的本地微批中复用公共前缀。
+
+```python
+model.forward_backward(inputs=batch, micro_batch_size=2, share_prefix=True)
+model.clip_grad_and_step()
+```
+
+模型只计算一次公共前缀。因果掩码让每个后缀只能读取该前缀和自己的历史 token。loss 只需要 token logprob 时，Twinkle 对每个打包位置的词表分数做一次归一化，再按各分支的标签取分。取出的 token 分数保持原样本布局，反向时各分支梯度汇入同一个前缀。需要完整 logits 或特殊打分的模式仍使用原样本布局的 logits。
+
+完整注意力路径适用于 Llama、Qwen2 和 Qwen3。Qwen2.5-VL 可以复用图像前的公共文本，并分别处理各样本的图像。Dense Qwen3.5 的文本输入可在单设备 FP32、Torch GDN 算子下复用前缀，按递推块对齐前缀，并让各后缀从同一份可反传的卷积历史和递推状态开始。不兼容的模型、输入与算子，以及掩码过大的批次，会使用普通前向流程。
+
+单设备 Qwen3.5 GDN 实际命中前缀共享时，交叉熵或只需要 token 对数概率的 GRPO 会让 LM head 只投影 loss 用到的打包位置。关闭共享或微批回退时，仍使用原有投影路径。
+
+使用融合 LM Head 的 loss 沿用原有执行路径。
+
+在 Twinkle 仓库根目录运行 `bash cookbook/transformers/shared_prefix.sh`，即可用公开模型和合成数据比较开启与关闭时的训练 loss。昇腾上可加 `--device npu --model-id /path/to/Qwen3.5-4B` 验证 GDN 路径，示例会在参数更新前检查实际输入布局。
+
 ## GatedDeltaNet 补丁（Qwen3.5 / Qwen4Exp）
 
 Qwen3.5 是标准注意力与 GatedDeltaNet 线性注意力的混合架构。原生 torch 版 GatedDeltaNet 不在打包边界重置线性注意力状态，前一条序列的状态会泄漏到后一条。
