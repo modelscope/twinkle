@@ -457,6 +457,9 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             self.model = self._init_empty_model_from_config(model_cls, **kwargs)
         else:
             load_kwargs = {**kwargs, **self.strategy.init_kwargs()}
+            # Some Transformers versions enable optional Hub kernels when this is unset.
+            if load_kwargs.get('use_kernels') is None:
+                load_kwargs['use_kernels'] = False
             with self.strategy.pretrained_load_context():
                 self.model = model_cls.from_pretrained(model_id, config=self.hf_config, **load_kwargs)
         # from_pretrained/from_config may deepcopy the config before applying runtime overrides;

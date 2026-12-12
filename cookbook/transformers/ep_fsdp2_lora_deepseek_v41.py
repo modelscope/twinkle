@@ -32,6 +32,9 @@ Matching vLLM-Ascend serving / ``VLLMEngine`` flags for the resulting 3D fused M
         --additional-config '{"enable_fused_mc2":0}'
 
 Notes:
+    - Twinkle disables optional Transformers Hub kernels by default. To opt in, install
+      a compatible ``kernels`` package and pass ``use_kernels=True`` to ``TransformersModel``.
+      On older Twinkle revisions, set ``USE_HUB_KERNELS=NO`` on every node before launch.
     - Keep ``data_parallel_size=1`` when serving routed-expert MoE LoRA on Ascend NPU.
     - Multimodal branches (``vision`` / ``vision_tower`` and ``aligner`` /
       ``multi_modal_projector``) and non-rollout auxiliary blocks (``compressor``,
