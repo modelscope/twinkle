@@ -2711,6 +2711,16 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         max_shard_size = kwargs.pop('max_shard_size', '5GB')
         save_total_limit = kwargs.pop('save_total_limit', None)
         async_save = kwargs.pop('async_save', False)
+        if async_save:
+            # save_pretrained's all-rank barrier cannot run on the background writer.
+            async_model = self.strategy.unwrap_model(self.model)
+            dist_cfg = getattr(async_model.config, 'distributed_config', None)
+            if not isinstance(async_model, PeftModel) and dist_cfg is not None and (
+                    getattr(dist_cfg, 'tp_size', 1) > 1 or getattr(dist_cfg, 'fsdp_size', 1) > 1):
+                raise ValueError(
+                    'async_save is incompatible with a transformers-distributed full-model save: '
+                    'save_pretrained ends in an all-rank barrier that must run on the main thread. '
+                    'Remove --async_save for this checkpoint.')
         optimizer_config = self.optimizer_group[adapter_name]
         if name is None:
             name = f'checkpoint-step-{optimizer_config.cur_step}'
@@ -2768,9 +2778,9 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         deferred = list(self._deferred_trainer_state_writes)
 
         def _write_checkpoint() -> None:
-            if not is_master:
-                return
-            if peft_config is not None:
+            if is_peft:
+                if not is_master:
+                    return
                 peft_config.save_pretrained(checkpoint_dir)
                 contiguous_dict = {k: v.contiguous() for k, v in processed_state_dict.items()}
                 if safe_serialization:
@@ -2778,10 +2788,18 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                 else:
                     torch.save(contiguous_dict, os.path.join(checkpoint_dir, 'adapter_model.bin'))
             else:
-                # Transformers' is_main_process only guards metadata/cleanup, not weight
-                # shard writes. Gather state on every rank above, but write it only once.
+                # A transformers DistributedConfig save ends in barrier_after_gathered_checkpoint_save,
+                # an all-rank collective: non-writer ranks must call save_pretrained too or rank 0
+                # waits forever. should_save_on_this_rank() still keeps the file writes on rank 0.
+                dist_cfg = getattr(model.config, 'distributed_config', None)
+                needs_all_ranks = dist_cfg is not None and (getattr(dist_cfg, 'tp_size', 1) > 1
+                                                            or getattr(dist_cfg, 'fsdp_size', 1) > 1)
+                if not is_master and not needs_all_ranks:
+                    return
                 model.save_pretrained(
-                    checkpoint_dir, state_dict=processed_state_dict, is_main_process=True, **save_kwargs)
+                    checkpoint_dir, state_dict=processed_state_dict, is_main_process=is_master, **save_kwargs)
+                if not is_master:
+                    return
                 # save_pretrained may re-apply the model's load-time renaming, so compare with what
                 # was handed in rather than with the model: prefixed keys are not loadable elsewhere.
                 prefixed = verify_saved_checkpoint_keys(checkpoint_dir, set(processed_state_dict))
