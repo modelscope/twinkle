@@ -911,6 +911,9 @@ def remote_function(dispatch: Union[Literal['slice', 'all', 'slice_dp'], Callabl
             from ._ray.ray_helper import LazyCollect, RayHelper
             infra = _infra()
             _rgt = timeout if timeout is not None else getattr(self, '_ray_get_timeout', None)
+            # A rollout must not wait forever when a sampler actor dies without settling its ref.
+            if enable_continous_work and _rgt is None and not offload_blocking:
+                _rgt = float(os.environ.get('TWINKLE_CONTINUOUS_CALL_TIMEOUT_S', 3600))
             pool = getattr(type(self), '_twinkle_pool', False)
             if enable_continous_work:
                 assert not sync, (f'{func.__name__}: enable_continous_work cannot be used with sync=True, '
