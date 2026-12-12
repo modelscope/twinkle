@@ -8,6 +8,9 @@ from torch.distributed.device_mesh import DeviceMesh as TorchDeviceMesh
 from torch.distributed.fsdp import FSDPModule, fully_shard
 from typing import TYPE_CHECKING, Any, Dict, List, Literal, Mapping, Optional, Set
 
+from twinkle.model.parallel_embedding import (ShardedParallelEmbedding, apply_embedding_parallel,
+                                              check_parallel_embedding_hbm_budget, collect_oversized_cpu_embedding_keys,
+                                              parse_embedding_parallel_config, scatter_parallel_embedding_tensor)
 from twinkle.model.state_dict_utils import collect_local_state, is_lora_state_key, key_belongs_to_adapter
 from twinkle.utils import DeviceMesh, Platform, get_logger, torch_util
 from twinkle.utils.framework import Torch
@@ -49,6 +52,7 @@ class NativeFSDPStrategy(TransformerStrategyBase):
         # validated) once at construction; empty means the mixed_precision string alone rules.
         self._mp_overrides = parse_mp_overrides(self.fsdp_config.get('mixed_precision'))
         _check_mp_dtypes(mixed_precision, self._mp_overrides)
+        self._embedding_parallel_config = parse_embedding_parallel_config(self.fsdp_config.get('embedding_parallel'))
         self._memory_efficient_init = memory_efficient_init
         self.enable_ep = enable_ep
         self.ep_fsdp_device_mesh = self._build_ep_fsdp_device_mesh(ep_size) if enable_ep else None
@@ -78,7 +82,25 @@ class NativeFSDPStrategy(TransformerStrategyBase):
         if not (enable_ep and self.use_rank0_pretrained_broadcast()):
             return
         is_source_rank = self.is_pretrained_loading_source()
-        self.set_rank0_pre_ep_full_state_dict(clone_state_dict_to_cpu(model.state_dict()) if is_source_rank else {})
+        if is_source_rank:
+            # Avoid duplicating multi-hundred-GiB frozen CPU embeddings (e.g. DeepSeek-V4.1 Engram);
+            # apply_expert_parallel() only mutates MoE experts and to('meta') never mutates CPU storage.
+            no_clone_keys = collect_oversized_cpu_embedding_keys(model, self._embedding_parallel_config)
+            raw_sd = model.state_dict()
+            if no_clone_keys:
+                captured = {}
+                for key, value in raw_sd.items():
+                    if key in no_clone_keys and hasattr(value, 'detach'):
+                        captured[key] = value.detach()
+                    elif hasattr(value, 'detach'):
+                        captured[key] = value.detach().cpu().clone()
+                    else:
+                        captured[key] = value
+                self.set_rank0_pre_ep_full_state_dict(captured)
+            else:
+                self.set_rank0_pre_ep_full_state_dict(clone_state_dict_to_cpu(raw_sd))
+        else:
+            self.set_rank0_pre_ep_full_state_dict({})
         self._pre_ep_state_captured = True
 
     def set_rank0_pre_ep_full_state_dict(self, state_dict: Dict[str, torch.Tensor]) -> None:
@@ -118,9 +140,17 @@ class NativeFSDPStrategy(TransformerStrategyBase):
             return (model, *optimizers)
         fsdp_mesh = _build_fsdp_mesh(self.device_mesh)
         if fsdp_mesh is None:
+            check_parallel_embedding_hbm_budget(
+                model,
+                {},
+                fsdp_mesh=None,
+                config=self._embedding_parallel_config,
+            )
             # FSDP has nothing to shard with a single rank, but callers still expect the model
             # placed on the worker's local device before CUDA inputs reach it.
-            model = model.to(torch.device(Platform.get_local_device()))
+            target_dev = torch.device('cpu') if self.device_mesh.device_type == 'cpu' else torch.device(
+                Platform.get_local_device())
+            model = model.to(target_dev)
         if fsdp_mesh is not None:
             ep_enabled = (self.enable_ep and self.ep_fsdp_device_mesh is not None)
 
@@ -165,6 +195,18 @@ class NativeFSDPStrategy(TransformerStrategyBase):
             if ep_enabled:
                 _ensure_ep_fsdp_supported(model)
 
+            parallel_emb_specs, parallel_emb_params = apply_embedding_parallel(
+                model,
+                fsdp_mesh=fsdp_mesh,
+                config=self._embedding_parallel_config,
+            )
+            check_parallel_embedding_hbm_budget(
+                model,
+                parallel_emb_specs,
+                fsdp_mesh=fsdp_mesh,
+                config=self._embedding_parallel_config,
+            )
+
             experts_map = _collect_ep_experts_map(model) if ep_enabled else {}
             expert_params = _collect_expert_params(model) if self.enable_ep else None
             # Caller-declared frozen towers (swift passes the module paths) stay out of sharding, so a
@@ -172,7 +214,7 @@ class NativeFSDPStrategy(TransformerStrategyBase):
             frozen_tower_params = set()
             for path in self.fsdp_config.get('ignored_modules') or ():
                 frozen_tower_params.update(model.get_submodule(path).parameters())
-            ignored = (expert_params or set()) | frozen_tower_params or None
+            ignored = (expert_params or set()) | frozen_tower_params | parallel_emb_params or None
 
             layers = _get_decoder_layers(model)
             layer_pairs = []
@@ -233,8 +275,10 @@ class NativeFSDPStrategy(TransformerStrategyBase):
                     rank_to_ep_rank=rank_to_ep_rank,
                     adapter_source_sd=adapter_source_sd,
                     adapter_full_sd=adapter_full_sd,
+                    parallel_embedding_specs=parallel_emb_specs,
                 )
                 self._adapter_full_state_dict = None
+                self._rank0_pre_ep_full_state_dict = None
                 target_device = torch.device(device_type)
                 _broadcast_non_persistent_buffers(model, saved_buffers or {}, device=target_device)
                 if hasattr(model, 'tie_weights'):
@@ -243,9 +287,14 @@ class NativeFSDPStrategy(TransformerStrategyBase):
             if ep_enabled and layer_pairs and self.fsdp_config.get('manual_prefetch', False):
                 _setup_manual_prefetch([lp[0] for lp in layer_pairs])
 
-            # FSDP2 neither shards nor device-places ignored_params; place frozen towers on the local
-            # device explicitly, restoring their weights from the captured source under meta broadcast.
-            local_device = torch.device(Platform.get_local_device())
+            # FSDP2 neither shards nor device-places ignored_params; place frozen towers and
+            # non-meta parallel embedding shards on the local device explicitly.
+            local_device = (
+                torch.device('cpu')
+                if self.device_mesh.device_type == 'cpu' else torch.device(Platform.get_local_device()))
+            if not use_meta and parallel_emb_specs:
+                for spec in parallel_emb_specs.values():
+                    spec['module'].to(local_device)
             for path in self.fsdp_config.get('ignored_modules') or ():
                 tower = model.get_submodule(path)
                 if use_meta:
@@ -470,8 +519,12 @@ class NativeFSDPStrategy(TransformerStrategyBase):
 
         ep_group, ep_world_size = self._ep_gather_context()
         ep_expert_names = _detect_ep_expert_names(unwrapped) if ep_world_size > 1 else set()
+        parallel_emb_modules = _detect_parallel_embedding_modules(unwrapped)
 
         for name, tensor in collect_local_state(unwrapped, include_buffers=True).items():
+            if name in parallel_emb_modules:
+                state_dict[name] = parallel_emb_modules[name].gather_full_weight()
+                continue
             local_full = torch_util.to_local_tensor(tensor)
             if name in ep_expert_names and ep_group is not None:
                 state_dict[name] = self._gather_ep_state_tensor(name, local_full, ep_group, ep_world_size)
@@ -491,13 +544,28 @@ class NativeFSDPStrategy(TransformerStrategyBase):
 
             unwrapped = self.unwrap_model(model)
             device_state = HostEmbedding.load_host_state(unwrapped, state_dict)
+            device_state, handled_sharded_keys = ShardedParallelEmbedding.load_sharded_state(
+                unwrapped,
+                device_state,
+                transfer_chunk_bytes=self._embedding_parallel_config.transfer_chunk_bytes,
+            )
             aligned = with_tied_weight_aliases(unwrapped, device_state)
             self._probe_load_precision(model, state_dict, after=False)
-            set_model_state_dict(
+            incompatible = set_model_state_dict(
                 model,
                 aligned,
-                options=StateDictOptions(full_state_dict=True, broadcast_from_rank0=True),
+                options=StateDictOptions(
+                    full_state_dict=True,
+                    broadcast_from_rank0=True,
+                    strict=not handled_sharded_keys,
+                ),
             )
+            if handled_sharded_keys and incompatible is not None:
+                missing = [k for k in getattr(incompatible, 'missing_keys', ()) if k not in handled_sharded_keys]
+                unexpected = list(getattr(incompatible, 'unexpected_keys', ()))
+                if missing or unexpected:
+                    raise RuntimeError(f'Error(s) in loading state_dict for {type(model).__name__}: '
+                                       f'missing_keys={missing}, unexpected_keys={unexpected}')
             self._probe_load_precision(model, state_dict, after=True)
             return
         unwrapped = self.unwrap_model(model)
@@ -522,6 +590,15 @@ class NativeFSDPStrategy(TransformerStrategyBase):
                 state_dict[name] = local_full.cpu()
 
         return state_dict
+
+
+def _detect_parallel_embedding_modules(model: nn.Module) -> Dict[str, ShardedParallelEmbedding]:
+    modules: Dict[str, ShardedParallelEmbedding] = {}
+    for fqn, module in model.named_modules():
+        if isinstance(module, ShardedParallelEmbedding):
+            param_name = f'{fqn}.weight' if fqn else 'weight'
+            modules[param_name] = module
+    return modules
 
 
 def _detect_ep_expert_names(model: nn.Module) -> Set[str]:
@@ -1030,8 +1107,9 @@ def _broadcast_sharded_state_dict(
     rank_to_ep_rank: Optional[Dict[int, int]] = None,
     adapter_source_sd: Optional[Dict[str, torch.Tensor]] = None,
     adapter_full_sd: Optional[Dict[str, torch.Tensor]] = None,
+    parallel_embedding_specs: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> None:
-    """Broadcast rank0 full state dict and materialize local FSDP2/EP shards."""
+    """Broadcast rank0 full state dict and materialize local FSDP2/EP/EmbeddingParallel shards."""
     from torch.distributed.tensor import DTensor, Partial, Replicate, Shard
 
     meta_sharded_sd = model.state_dict()
@@ -1045,6 +1123,7 @@ def _broadcast_sharded_state_dict(
     rank_to_ep_rank = rank_to_ep_rank or {}
     adapter_source_sd = adapter_source_sd or {}
     adapter_full_sd = adapter_full_sd or {}
+    parallel_embedding_specs = parallel_embedding_specs or {}
     source_metadata = None
     source_keys = None
     adapter_metadata = None
@@ -1185,6 +1264,7 @@ def _broadcast_sharded_state_dict(
         shape = sharded_param.size()
         is_adapter_param = is_lora_state_key(param_name)
         is_ep_expert_param = param_name in expert_shard_specs and not is_adapter_param
+        is_parallel_emb_param = param_name in parallel_embedding_specs and not is_adapter_param
         if is_adapter_param:
             adapter_tensor, source_shape, source_dtype = _get_adapter_source(param_name)
         else:
@@ -1214,21 +1294,33 @@ def _broadcast_sharded_state_dict(
             full_tensor = full_param.detach()
             if isinstance(full_tensor, DTensor):
                 full_tensor = full_tensor.to_local()
-            # EP expert params: keep on CPU to avoid OOM; move chunks lazily in _scatter_ep_expert_tensor.
-            if not is_ep_expert_param:
+            # Keep EP experts and parallel embeddings on CPU to avoid full-table device OOM;
+            # scatter only each rank's slice lazily in chunks.
+            if not is_ep_expert_param and not is_parallel_emb_param:
                 full_tensor = full_tensor.to(device_type)
             if tuple(full_tensor.shape) != tuple(source_shape) or full_tensor.dtype != source_dtype:
                 raise RuntimeError(f"Source metadata mismatch for '{param_name}': "
                                    f'actual shape={tuple(full_tensor.shape)} dtype={full_tensor.dtype}, '
                                    f'expected shape={source_shape} dtype={source_dtype}.')
         else:
-            full_tensor = None if is_ep_expert_param else torch.empty(
+            full_tensor = None if (is_ep_expert_param or is_parallel_emb_param) else torch.empty(
                 source_shape, device=device_type, dtype=source_dtype)
 
         if is_ep_adapter_param:
             full_tensor = _scatter_ep_adapter_tensor(param_name, full_tensor, sharded_param)
         elif is_ep_expert_param:
             full_tensor = _scatter_ep_expert_tensor(param_name, full_tensor, sharded_param)
+        elif is_parallel_emb_param:
+            full_tensor = scatter_parallel_embedding_tensor(
+                param_name,
+                full_tensor,
+                parallel_embedding_specs[param_name],
+                device_type=device_type,
+                dtype=source_dtype,
+                rank=rank,
+                local_source_rank=local_source_rank,
+                local_ranks=local_ranks,
+            )
         else:
             if tuple(shape) != tuple(source_shape):
                 raise RuntimeError(f"Parameter '{param_name}' shape mismatch before broadcast: "
@@ -1243,6 +1335,8 @@ def _broadcast_sharded_state_dict(
                 sharded_param.device_mesh,
                 sharded_param.placements,
             )
+        elif is_parallel_emb_param:
+            sharded_tensor = nn.Parameter(full_tensor, requires_grad=False)
         else:
             sharded_tensor = full_tensor
         del full_tensor

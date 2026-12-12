@@ -36,6 +36,12 @@ Notes:
     - Multimodal branches (``vision`` / ``vision_tower`` and ``aligner`` /
       ``multi_modal_projector``) and non-rollout auxiliary blocks (``compressor``,
       ``indexer``, ``ple`` / ``engram``) stay frozen to match vLLM-Ascend LoRA targets.
+    - Full 40-layer DeepSeek-V4.1 checkpoints contain two ~183 GiB BF16 Engram/PLE
+      embedding tables (``layers.{1,14}.{engram.embed,ple.ngram_embedding}.weight``).
+      Native FSDP2 enables row/vocab-sharded ``embedding_parallel='auto'`` by default
+      (chunked P2P shard-only loading, zero full-table ``foreach_all_gather`` unshard,
+      and startup free-HBM preflight), reducing per-die peak from 183.1 GiB to ~5.72 GiB
+      across 32 dies. Override with ``EMBEDDING_PARALLEL=0`` or ``1`` if needed.
     - Use ``--max-lora-rank`` in ``{8, 16, 32, 64}`` (with ``r <= max_lora_rank``).
     - Standard HuggingFace PEFT checkpoints are always saved unchanged. Set
       ``EXPORT_VLLM_ASCEND_KEYS=1`` (writes ``<checkpoint>-vllm-ascend``) or
@@ -80,6 +86,7 @@ LORA_ALPHA = 32
 LORA_TARGET_MODULES: str | list[str] = 'all-linear'
 ADAPTER_NAME = 'default'
 ENABLE_EP = True
+EMBEDDING_PARALLEL: str | bool = os.environ.get('EMBEDDING_PARALLEL', 'auto')
 EXCLUDE_WO_A = True
 OUTPUT_DIR = './output_dsv41_lora'
 EXPORT_VLLM_ASCEND_DIR: str | None = os.environ.get('EXPORT_VLLM_ASCEND_DIR') or None
@@ -256,7 +263,10 @@ def train():
                 'enabled': ENABLE_EP,
                 'router_dtype': 'fp32',
                 'keep_router_logits': False,
-            }
+            },
+            'embedding_parallel': {
+                'enabled': EMBEDDING_PARALLEL,
+            },
         },
     )
     lora_cfg = _build_lora_config(
