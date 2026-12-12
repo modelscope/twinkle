@@ -1,5 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 import os
+import torch
 import torch.distributed as dist
 import transformers
 from contextlib import contextmanager, nullcontext
@@ -10,7 +11,7 @@ from torch.optim.lr_scheduler import LRScheduler
 from transformers import AutoModelForCausalLM, PretrainedConfig, PreTrainedModel
 from typing import Any, Callable, Dict, List, Literal, Optional, Type, Union
 
-from twinkle import DeviceMesh, remote_class, remote_function, template, torch_util
+from twinkle import DeviceMesh, Platform, remote_class, remote_function, template, torch_util
 from twinkle.data_format import InputFeature, Trajectory
 from twinkle.hub import HubOperation
 from twinkle.loss import Loss
@@ -411,13 +412,58 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
         self._check_adapter_valid(kwargs.get('adapter_name'))
         return self.multi_adapter.get_state_dict(kwargs.get('adapter_name'))
 
+    def _gather_ep_target_parameter_state(
+        self,
+        adapter_state: dict,
+        adapter_name: str | None = None,
+    ) -> dict:
+        strategy = getattr(self, 'strategy', None)
+        ep_fsdp_mesh = getattr(strategy, 'ep_fsdp_device_mesh', None) if strategy is not None else None
+        ep_size = ep_fsdp_mesh['ep'].size() if ep_fsdp_mesh is not None else 1
+        if ep_size <= 1:
+            # CPU weights may still share storage with the live slot while an async save is pending.
+            return {
+                key: torch_util.to_local_tensor(value).detach().to('cpu', copy=True)
+                for key, value in adapter_state.items()
+            }
+
+        ep_group = ep_fsdp_mesh['ep'].get_group()
+        ep_target_keys = set()
+        target_manager = getattr(self.multi_adapter, 'target_parameter_manager', None)
+        if target_manager is not None:
+            tenant_to_slot = getattr(target_manager, 'tenant_to_slot', None)
+            expect_target_params = (
+                adapter_name is None or not isinstance(tenant_to_slot, dict) or adapter_name in tenant_to_slot)
+            if expect_target_params:
+                for wrapper in getattr(target_manager, 'wrappers', ()):
+                    if hasattr(wrapper.record.module, '_ep_local_start'):
+                        ep_target_keys.add(f'{wrapper.peft_key_prefix}.lora_A.weight')
+                        ep_target_keys.add(f'{wrapper.peft_key_prefix}.lora_B.weight')
+
+        missing_ep_keys = sorted(ep_target_keys - adapter_state.keys())
+        if missing_ep_keys:
+            preview = ', '.join(missing_ep_keys[:5])
+            raise KeyError(f'Expected EP-sharded target-parameter LoRA keys missing from adapter state '
+                           f'(adapter={adapter_name!r}, missing={len(missing_ep_keys)}: {preview}). '
+                           'Refusing to export ungathered rank-local expert shards.')
+
+        gathered_state = {}
+        for key, value in adapter_state.items():
+            local_tensor = torch_util.to_local_tensor(value)
+            if key in ep_target_keys:
+                local_tensor = local_tensor.contiguous().to(Platform.get_local_device())
+                gathered = [torch.empty_like(local_tensor) for _ in range(ep_size)]
+                dist.all_gather(gathered, local_tensor, group=ep_group)
+                local_tensor = torch.cat(gathered, dim=0)
+            gathered_state[key] = local_tensor.detach().to('cpu', copy=True)
+        return gathered_state
+
     def _get_adapter_state_dict_for_save(self, adapter_name: str) -> dict:
         adapter_state = self.multi_adapter.get_state_dict(adapter_name)
-        # CPU weights may still share storage with the live slot while an async save is pending.
-        return {
-            key: torch_util.to_local_tensor(value).detach().to('cpu', copy=True)
-            for key, value in adapter_state.items()
-        }
+        return self._gather_ep_target_parameter_state(adapter_state, adapter_name=adapter_name)
+
+    def _get_adapter_state_dict_for_sync(self, adapter_name: str) -> dict:
+        return self._get_adapter_state_dict_for_save(adapter_name)
 
     def _optimizer_param_name_mapping(self, adapter_name: str, optimizer: Optimizer) -> Dict[str, str]:
         """Map the tenant's physical names to checkpoint-stable ones: its LoRA slot to the PEFT

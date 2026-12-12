@@ -57,6 +57,81 @@ def load_deepseek_v4_encoding(model_dir: str) -> ModuleType:
     return module
 
 
+def _flatten_block_content(content: Any, *, role: Optional[str] = None) -> Optional[str]:
+    """Flatten text-only content block lists into ``str`` for DeepSeek-V4 encoding.
+
+    DeepSeek-V4's encoding module expects ``message["content"]`` to be ``str``
+    (or ``None``). Multimodal-config checkpoints cause ``Template`` to wrap
+    message content into ``[{"type": "text", "text": ...}]`` blocks; flattening
+    text-only lists prevents ``TypeError`` during ``merge_tool_messages``/``join``
+    and prevents silent Python list-literal rendering on system/assistant turns,
+    while failing fast on unsupported non-text blocks.
+    """
+    if content is None or isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        raise ValueError(f'DeepSeek-V4 text-only encoding expects str, None, or a list of text blocks '
+                         f'for content (role={role!r}), got {type(content).__name__}.')
+    parts: List[str] = []
+    for block in content:
+        if not isinstance(block, dict):
+            raise ValueError(f'DeepSeek-V4 text-only encoding expects dict content blocks '
+                             f'(role={role!r}), got {type(block).__name__}.')
+        block_type = block.get('type')
+        if block_type != 'text':
+            raise ValueError(f'DeepSeek-V4 text-only encoding does not support non-text content block '
+                             f'type {block_type!r} (role={role!r}); only "text" blocks are supported.')
+        text = block.get('text', '')
+        if text is None:
+            text = ''
+        elif not isinstance(text, str):
+            raise ValueError(f'DeepSeek-V4 text-only encoding expects str in text block '
+                             f'(role={role!r}), got {type(text).__name__}.')
+        parts.append(text)
+    return ''.join(parts)
+
+
+def _normalize_messages_for_encoding(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Return copied messages with text block lists flattened for DeepSeek-V4 encoding."""
+    normalized: List[Dict[str, Any]] = []
+    for message in messages:
+        if not isinstance(message, dict):
+            raise ValueError(f'DeepSeek-V4 text-only encoding expects dict messages, got {type(message).__name__}.')
+        msg = dict(message)
+        role = msg.get('role')
+        if 'content' in msg:
+            msg['content'] = _flatten_block_content(msg['content'], role=role)
+        if 'content_blocks' in msg:
+            raw_blocks = msg.pop('content_blocks')
+            if raw_blocks is not None:
+                has_tool_result = isinstance(raw_blocks, list) and any(
+                    isinstance(block, dict) and block.get('type') == 'tool_result' for block in raw_blocks)
+                if has_tool_result:
+                    validated_blocks: List[Dict[str, Any]] = []
+                    for block in raw_blocks:
+                        if not isinstance(block, dict):
+                            raise ValueError(f'DeepSeek-V4 text-only encoding expects dict content_blocks '
+                                             f'(role={role!r}), got {type(block).__name__}.')
+                        block_type = block.get('type')
+                        if block_type == 'text':
+                            text = _flatten_block_content([block], role=role)
+                            validated_blocks.append({'type': 'text', 'text': text or ''})
+                        elif block_type == 'tool_result':
+                            tool_block = dict(block)
+                            tool_block['content'] = _flatten_block_content(tool_block.get('content', ''), role=role)
+                            validated_blocks.append(tool_block)
+                        else:
+                            raise ValueError(f'DeepSeek-V4 text-only encoding does not support non-text content block '
+                                             f'type {block_type!r} (role={role!r}); only "text" blocks are supported.')
+                    msg['content_blocks'] = validated_blocks
+                else:
+                    flattened_blocks = _flatten_block_content(raw_blocks, role=role)
+                    if not msg.get('content'):
+                        msg['content'] = flattened_blocks
+        normalized.append(msg)
+    return normalized
+
+
 def get_deepseek_v4_tokenizer(tokenizer, encoding_model_dir: Optional[str] = None):
     """Wrap a HF tokenizer with DeepSeek V4's custom chat-template encoder."""
     dsv4_tokenizer = copy.copy(tokenizer)
@@ -79,7 +154,7 @@ def get_deepseek_v4_tokenizer(tokenizer, encoding_model_dir: Optional[str] = Non
             thinking_mode = 'thinking' if thinking else 'chat'
 
             conversation = kwargs.get('conversation', messages)
-            messages = conversation.copy()
+            messages = _normalize_messages_for_encoding(conversation)
             if tools:
                 messages.insert(0, {'role': 'system'})
                 messages[0]['tools'] = tools
@@ -138,7 +213,7 @@ def get_deepseek_v4_tokenizer(tokenizer, encoding_model_dir: Optional[str] = Non
         def __len__(self) -> int:
             return tokenizer_vocab_size + added_vocab_size
 
-        def get_added_vocab(self) -> dict[str, int]:
+        def get_added_vocab(self) -> Dict[str, int]:
             return added_vocab.copy()
 
     _DeepseekV4Tokenizer.__name__ = f'DSV4{tokenizer.__class__.__name__}'
@@ -209,6 +284,10 @@ class DeepseekV4Template(Template):
         logger.info(f'max_length: {self.max_length}')
         self._test_support_assistant_tokens_mask()
         # pre_pipeline_names / post_pipeline_names inherit from Template (class-level).
+
+    def _prepare_chat_template(self, trajectory, **kwargs):
+        messages, kwargs = super()._prepare_chat_template(trajectory, **kwargs)
+        return _normalize_messages_for_encoding(messages), kwargs
 
     def parse(self, decoded: str) -> List[Dict[str, Any]]:
         text = decoded or ''

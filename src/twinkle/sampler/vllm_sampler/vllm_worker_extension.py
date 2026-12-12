@@ -652,9 +652,10 @@ class TwinkleWorkerExtension:
                 'vllm_worker', 'recv', _seq, _name, _tensor, tag=f'rank{getattr(self, "local_rank", 0)}')
 
         if peft_config and base_sync_done:
-            from twinkle.patch.vllm_lora_weights import TensorLoRARequest
+            from twinkle.patch.vllm_lora_weights import TensorLoRARequest, infer_is_3d_lora_weight
 
             converted = {self._convert_peft_to_vllm_lora_name(n): t for n, t in weights}
+            is_3d_lora_weight = infer_is_3d_lora_weight(peft_config=peft_config, lora_tensors=converted)
             lora_request = TensorLoRARequest(
                 lora_name=VLLM_LORA_NAME,
                 lora_int_id=VLLM_LORA_INT_ID,
@@ -662,6 +663,7 @@ class TwinkleWorkerExtension:
                 peft_config=peft_config,
                 lora_tensors=converted,
                 load_inplace=True,
+                is_3d_lora_weight=is_3d_lora_weight,
             )
             self.add_lora(lora_request)
         else:
