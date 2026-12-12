@@ -12,7 +12,7 @@ import time
 # Must set before importing anything
 os.environ['VLLM_WORKER_MULTIPROC_METHOD'] = 'spawn'
 os.environ['VLLM_LOGGING_LEVEL'] = 'WARNING'
-# Prevent hanging during NCCL weight sync in disaggregated mode
+# Prevent hanging during NCCL weight sync when the sampler sits on separate GPUs
 os.environ['NCCL_CUMEM_ENABLE'] = '0'
 
 # Model configuration — use a small model for testing

@@ -100,6 +100,29 @@ class SamplerManagement(LazyCleanupMixin, TaskQueueMixin):
     :meth:`check_health`; a failure there fails the deployment loudly.
     """
 
+    @staticmethod
+    def _model_has_experts(model_id: str) -> bool:
+        """True when the checkpoint's config declares MoE experts (any family spelling).
+
+        Reads only the config of the already-resolved local checkpoint; a resolution failure
+        logs and answers False -- the engine load that follows surfaces the real error loudly.
+        """
+        try:
+            from transformers import AutoConfig
+
+            from twinkle.hub import HubOperation
+            from twinkle.utils.unsafe import trust_remote_code
+            path = HubOperation.download_model(model_id)
+            config = AutoConfig.from_pretrained(path, trust_remote_code=trust_remote_code())
+            text_config = getattr(config, 'text_config', config)
+            return any(
+                getattr(text_config, key, None) for key in ('num_experts', 'n_routed_experts', 'num_local_experts',
+                                                            'num_experts_per_tok', 'top_k_experts'))
+        except Exception as exc:  # noqa: BLE001 - config probe must not mask the engine's own load error
+            logger.warning('router-replay capture default skipped: cannot read experts config for %s (%s)', model_id,
+                           exc)
+            return False
+
     def __init__(self,
                  model_id: str,
                  nproc_per_node: int,
@@ -138,8 +161,12 @@ class SamplerManagement(LazyCleanupMixin, TaskQueueMixin):
         if enable_router_replay and sampler_type in ('vllm', 'vllm_async'):
             # R3 replays the routing the sampler reports, which the engine captures only on request;
             # an explicit engine_args value still wins so an operator can keep it off.
-            engine_args = dict(engine_args or {})
-            engine_args.setdefault('enable_return_routed_experts', True)
+            # The capture default is MoE-only: vLLM's RoutedExpertsCapturer raises on a dense
+            # checkpoint ("Cannot determine num_experts_per_tok: HF config has neither
+            # 'num_experts_per_tok' nor 'top_k_experts'"), which killed every dense deploy replica.
+            if self._model_has_experts(model_id):
+                engine_args = dict(engine_args or {})
+                engine_args.setdefault('enable_return_routed_experts', True)
         self.max_model_len = None
         if sampler_type in ('vllm', 'vllm_async'):
             limit = (engine_args or {}).get('max_model_len')
@@ -330,12 +357,17 @@ def build_sampler_app(model_id: str,
     from twinkle_server.middleware.auth import install_api_key_gate
     install_api_key_gate(app, kwargs.pop('api_key', None))
 
+    # ``engine_args`` / ``queue_config`` / ``data_plane_url`` bind by name: they sit on either side
+    # of ``enable_router_replay`` in ``SamplerManagement.__init__``, so a positional bind that
+    # skips it shifts them into the wrong slots.
     return bind_deployment(
         app,
         SamplerManagement,
         deploy_options,
         deployment_name='SamplerManagement',
         bind_args=(model_id, nproc_per_node, device_group, device_mesh, sampler_type),
+        # ``template`` / ``adapters`` are named parameters, not in ``kwargs``; forward them
+        # explicitly or the pinned-template / deployed-adapter branches never run.
         bind_kwargs={
             **kwargs,
             'engine_args': engine_args,

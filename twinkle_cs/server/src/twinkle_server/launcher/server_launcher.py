@@ -408,6 +408,8 @@ class ServerLauncher:
         }
         models = self.config.training_config.models
         if models:
+            # Advertise the engine each model app actually runs, so a client can describe it instead
+            # of keeping its own default. Names alone left every client guessing.
             args['training_models'] = [{
                 'model_name': model.name,
                 'training_backend': model.backend,

@@ -28,14 +28,6 @@ _SWITCH_COST_WINDOW = 3
 _SWITCH_COST_FALLBACK_S = 10.0
 
 
-def engine_memory_fraction(rollout_config: Any) -> float | None:
-    """The fraction of a card the rollout engine reserves: vLLM's ``gpu_memory_utilization``, or
-    SGLang's ``mem_fraction_static``; ``None`` when the config names neither."""
-    if getattr(rollout_config, 'rollout_sampler', None) == 'vllm':
-        return rollout_config.vllm_gpu_memory_utilization
-    return getattr(rollout_config, 'sglang_mem_fraction_static', None)
-
-
 @dataclass(frozen=True)
 class RolePlacement:
     """Immutable physical placement of one complete model role."""
@@ -113,7 +105,7 @@ class ModelMemoryEstimate:
 
 
 class RLResourceEstimator:
-    """Pure, deterministic estimator; it never creates actors or mutates input configs."""
+    """Pure, deterministic estimator: it never creates actors and never reads a caller's config object."""
 
     def __init__(self, *, gpu_memory_gib: float, utilization: float = 0.9):
         if gpu_memory_gib <= 0:
@@ -122,14 +114,6 @@ class RLResourceEstimator:
             raise ValueError('utilization must be in (0, 1].')
         self.card_bytes = int(gpu_memory_gib * _GIB)
         self.utilization = utilization
-
-    @classmethod
-    def from_rollout_config(cls, rollout_config: Any) -> RLResourceEstimator:
-        """``resource_gpu_memory_gib`` (the per-card memory) + the engine's memory utilization."""
-        memory = getattr(rollout_config, 'resource_gpu_memory_gib', None)
-        if memory is None:
-            raise ValueError('resource_gpu_memory_gib is required for resource estimation.')
-        return cls(gpu_memory_gib=memory, utilization=engine_memory_fraction(rollout_config) or 0.9)
 
     @staticmethod
     def prompt_length_summary(lengths: Iterable[int]) -> dict[str, int]:
@@ -241,19 +225,28 @@ class RLResourceEstimator:
                  hf_config: Any,
                  trainer_gpus: int,
                  auxiliary_widths: Mapping[str, int],
-                 rollout_config: Any,
+                 sampler_width: int,
                  prompt_lengths: Sequence[int],
                  max_completion_length: int,
-                 trainer_parallel_spec: str | None = None) -> RLResourcePlan:
+                 trainer_parallel_spec: str | None = None,
+                 sampler_quantization: str | None = None,
+                 sampler_eager: bool = False,
+                 sampler_context: int | None = None,
+                 sampler_max_num_seqs: int | None = None,
+                 resource_mode: str = 'manual',
+                 resource_overrides: Mapping[str, Any] | None = None,
+                 resource_flex_gpus: int = 0,
+                 resource_total_gpus: int | None = None) -> RLResourcePlan:
         """One complete plan: trainer / sampler widths, replicas, auxiliaries, and the flex pool.
 
-        ``rollout_config`` is read for the backend's knobs (quantization, eager, max_model_len,
-        resource_overrides, resource_mode, resource_flex_gpus, resource_total_gpus); the whole
-        ``resource_overrides`` key set is validated against ``_ALLOWED_OVERRIDE_KEYS`` up front.
+        Every input is a plain value the caller read off its own configuration: ``sampler_width``
+        is the sampler's configured model-parallel width, ``sampler_context`` its context cap and
+        ``sampler_max_num_seqs`` its configured sequence limit. The whole ``resource_overrides`` key
+        set is validated against ``_ALLOWED_OVERRIDE_KEYS`` up front.
         """
         if trainer_gpus < 1:
             raise ValueError('trainer_gpus must be positive and remains fixed for the whole run.')
-        overrides = dict(getattr(rollout_config, 'resource_overrides', None) or {})
+        overrides = dict(resource_overrides or {})
         unknown = sorted(set(overrides) - _ALLOWED_OVERRIDE_KEYS)
         if unknown:
             raise ValueError(f'unknown resource_overrides keys: {unknown}; allowed keys: '
@@ -284,26 +277,18 @@ class RLResourceEstimator:
             raise ValueError(f'trainer_model_parallel_width={trainer_width} does not fit; per-card memory '
                              f'deficit is {deficit / _GIB:.2f} GiB before optimizer and activation reserves.')
 
-        backend = rollout_config.rollout_sampler
-        configured_width = (
-            rollout_config.vllm_tensor_parallel_size
-            * rollout_config.vllm_pipeline_parallel_size if backend == 'vllm' else rollout_config.sglang_tp_size
-            * rollout_config.sglang_pp_size)
-        candidates = sorted(set(factors + [configured_width]))
-        quantization = (
-            getattr(rollout_config, 'vllm_quantization', None) if backend == 'vllm' else getattr(
-                rollout_config, 'sglang_quantization', None))
-        eager = (
-            getattr(rollout_config, 'vllm_enforce_eager', False) if backend == 'vllm' else getattr(
-                rollout_config, 'sglang_disable_cuda_graph', False))
+        candidates = sorted(set(factors + [sampler_width]))
         sampler_width, memory = self._minimum_width(
-            hf_config, candidates, quantization=quantization, enforce_eager=eager)
+            hf_config, candidates, quantization=sampler_quantization, enforce_eager=sampler_eager)
         sampler_width = int(overrides.get('sampler_model_parallel_width', sampler_width))
         if sampler_width < 1:
             raise ValueError('sampler_model_parallel_width must be positive.')
         # An override changes per-card weight/KV memory, so all downstream limits use the overridden width.
         memory = self.model_memory(
-            hf_config, model_parallel_width=sampler_width, quantization=quantization, enforce_eager=eager)
+            hf_config,
+            model_parallel_width=sampler_width,
+            quantization=sampler_quantization,
+            enforce_eager=sampler_eager)
         required = memory.weight_bytes + memory.runtime_reserve_bytes + memory.graph_reserve_bytes
         if required >= int(self.card_bytes * self.utilization):
             deficit = required - int(self.card_bytes * self.utilization)
@@ -312,9 +297,7 @@ class RLResourceEstimator:
         lengths = self.prompt_length_summary(prompt_lengths)
         total_p95 = lengths['p95'] + int(max_completion_length)
         max_context = lengths['max'] + int(max_completion_length)
-        engine_context = (
-            getattr(rollout_config, 'vllm_max_model_len', None) if backend == 'vllm' else getattr(
-                rollout_config, 'sglang_context_length', None))
+        engine_context = sampler_context
         if engine_context is not None and max_context > engine_context:
             raise ValueError(f'dataset max total length {max_context} exceeds engine context {engine_context}.')
         budget = int(self.card_bytes * self.utilization)
@@ -324,24 +307,23 @@ class RLResourceEstimator:
         # Tokens the KV cache can hold -- the cap on live sequences. max_num_batched_tokens is a
         # throughput knob, not derived here; the engine default stands unless the user sets it.
         kv_tokens = max(1, math.floor(0.95 * kv_budget / max(1, memory.kv_bytes_per_token)))
-        configured_seqs = getattr(rollout_config, 'vllm_max_num_seqs', None) if backend == 'vllm' else None
         max_seqs = max(1, kv_tokens // max(1, total_p95))
-        if configured_seqs is not None:
-            max_seqs = min(max_seqs, configured_seqs)
+        if sampler_max_num_seqs is not None:
+            max_seqs = min(max_seqs, sampler_max_num_seqs)
         max_seqs = int(overrides.get('max_num_seqs', max_seqs))
         if max_seqs < 1:
             raise ValueError('max_num_seqs must be positive.')
-        if configured_seqs is not None and max_seqs > configured_seqs:
+        if sampler_max_num_seqs is not None and max_seqs > sampler_max_num_seqs:
             raise ValueError(f'max_num_seqs override {max_seqs} exceeds the configured engine limit '
-                             f'{configured_seqs}.')
+                             f'{sampler_max_num_seqs}.')
 
         sampler_replicas = int(overrides.get('sampler_replicas', 1))
         if sampler_replicas < 1:
             raise ValueError('sampler_replicas must be positive.')
-        flex_gpus = int(overrides.get('flex_gpus', getattr(rollout_config, 'resource_flex_gpus', 0)))
+        flex_gpus = int(overrides.get('flex_gpus', resource_flex_gpus))
         if flex_gpus < 0:
             raise ValueError('flex_gpus must be non-negative.')
-        total_cap = getattr(rollout_config, 'resource_total_gpus', None)
+        total_cap = resource_total_gpus
         auto_filled = False
         if total_cap is not None and 'sampler_replicas' not in overrides:
             # An explicit cap fills whole extra sampler replicas from the remaining cards; an
@@ -365,7 +347,7 @@ class RLResourceEstimator:
             next_rank += width
         flex_ranks = tuple(range(next_rank, next_rank + flex_gpus))
         next_rank += flex_gpus
-        if getattr(rollout_config, 'resource_mode', 'manual') == 'adaptive' and flex_gpus \
+        if resource_mode == 'adaptive' and flex_gpus \
                 and flex_gpus < sampler_width:
             raise ValueError(f'resource_flex_gpus={flex_gpus} cannot hold one complete sampler replica of '
                              f'width {sampler_width}. Increase the flex reservation or set it to zero.')
@@ -383,92 +365,6 @@ class RLResourceEstimator:
                 *(() if not auto_filled else
                   (f'sampler replicas auto-filled to {sampler_replicas} from resource_total_gpus={total_cap}', )),
             ))
-
-
-def _hf_config(model_config: Any) -> Any:
-    """The HF config behind a model-config object, carrying revision / trust_remote_code when set."""
-    from transformers import AutoConfig
-
-    kwargs = {}
-    if getattr(model_config, 'model_revision', None) is not None:
-        kwargs['revision'] = model_config.model_revision
-    if getattr(model_config, 'trust_remote_code', None) is not None:
-        kwargs['trust_remote_code'] = model_config.trust_remote_code
-    config = AutoConfig.from_pretrained(model_config.model, **kwargs)
-    # Composite checkpoints (Qwen3.5) keep shape and dtype on text_config. The parent
-    # has neither hidden size nor vocab size, so estimation would refuse the model.
-    text = getattr(config, 'text_config', None)
-    if text is not None and int(getattr(text, 'hidden_size', 0) or 0) > 0:
-        if getattr(text, 'torch_dtype', None) is None and getattr(config, 'torch_dtype', None) is not None:
-            text.torch_dtype = config.torch_dtype
-        return text
-    return config
-
-
-def _prompt_lengths(template: Any, prompt_rows: Sequence[Mapping[str, Any]], limit: int = 2048) -> list[int]:
-    """Encoded prompt token counts, sampled down to ``limit`` rows for a large prompt set."""
-    if not prompt_rows:
-        raise ValueError('resource estimation requires at least one prompt row.')
-    if len(prompt_rows) > limit:
-        stride = len(prompt_rows) / limit
-        rows = [prompt_rows[min(len(prompt_rows) - 1, int(index * stride))] for index in range(limit)]
-    else:
-        rows = prompt_rows
-    lengths = []
-    for row in rows:
-        encoded = template.encode(dict(row))
-        input_ids = encoded.get('input_ids') if isinstance(encoded, dict) else getattr(encoded, 'input_ids', None)
-        if input_ids is None:
-            raise ValueError('template.encode did not return input_ids required by resource estimation.')
-        lengths.append(len(input_ids))
-    return lengths
-
-
-def estimate_plan(*, model_config: Any, distributed_config: Any, rollout_config: Any, template: Any,
-                  prompt_rows: Sequence[Mapping[str, Any]], auxiliary_groups: Sequence[tuple[str, int]],
-                  max_completion_length: int) -> RLResourcePlan | None:
-    """Estimate and APPLY one initial resource plan; ``None`` keeps the manual plan.
-
-    ``resource_mode='manual'`` returns None before touching anything; 'estimate'/'adaptive' estimate
-    from the HF config + prompt lengths, write the derived parallel sizes back into the configs (see
-    :func:`apply_plan`), and return the plan the recipe then derives its device groups from
-    (:func:`resource_device_groups`) and builds its sampler to (:attr:`RLResourcePlan.sampler`).
-    """
-    if getattr(rollout_config, 'resource_mode', 'manual') == 'manual':
-        return None
-    estimator = RLResourceEstimator.from_rollout_config(rollout_config)
-    plan = estimator.estimate(
-        hf_config=_hf_config(model_config),
-        trainer_gpus=distributed_config.nproc_per_node,
-        auxiliary_widths=dict(auxiliary_groups),
-        rollout_config=rollout_config,
-        prompt_lengths=_prompt_lengths(template, prompt_rows),
-        max_completion_length=max_completion_length,
-        trainer_parallel_spec=getattr(distributed_config, 'parallel_spec', None))
-    apply_plan(plan, distributed_config=distributed_config, rollout_config=rollout_config)
-    return plan
-
-
-def apply_plan(plan: RLResourcePlan, *, distributed_config: Any, rollout_config: Any) -> None:
-    """Write the planned parallel sizes back into the configs the later builds read."""
-    trainer = plan.trainer
-    if getattr(distributed_config, 'parallel_spec', None) is None:
-        if trainer.model_parallel_width == 1:
-            distributed_config.parallel_spec = f'dp{trainer.replica_count}'
-        else:
-            distributed_config.parallel_spec = f'dp{trainer.replica_count}tp{trainer.model_parallel_width}'
-    sampler = plan.sampler
-    if rollout_config.rollout_sampler == 'vllm':
-        rollout_config.vllm_tensor_parallel_size = sampler.model_parallel_width
-        rollout_config.vllm_pipeline_parallel_size = 1
-        rollout_config.vllm_data_parallel_size = sampler.replica_count
-        rollout_config.vllm_max_num_seqs = plan.max_num_seqs
-        # max_num_batched_tokens is deliberately NOT written: it is a throughput knob the
-        # engine defaults (or the user's engine kwargs) own, not a memory-planning output.
-    else:
-        rollout_config.sglang_tp_size = sampler.model_parallel_width
-        rollout_config.sglang_pp_size = 1
-        rollout_config.sglang_dp_size = sampler.replica_count
 
 
 def resource_device_groups(plan: RLResourcePlan) -> list[tuple[str, list[int]]]:

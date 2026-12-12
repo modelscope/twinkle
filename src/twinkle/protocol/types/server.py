@@ -11,7 +11,9 @@ class SupportedModel(BaseModel):
     #: Non-None marks an adapter entry: requests route to ``base_model``'s sampler (the
     #: adapter path rides the sampler's ``adapters`` mapping, not the gateway).
     base_model: str | None = None
-    #: Configured training backend, if known.
+    #: The model app's own ``backend`` arg ('transformers' / 'megatron'), so a client can describe
+    #: the engine the server actually runs instead of guessing. None for sampler-only entries and
+    #: for servers that predate the field.
     training_backend: str | None = None
 
 

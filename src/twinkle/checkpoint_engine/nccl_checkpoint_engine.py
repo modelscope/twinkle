@@ -2,6 +2,8 @@
 # Adapted from https://github.com/volcengine/verl/blob/main/verl/checkpoint_engine/nccl_checkpoint_engine.py
 
 import asyncio
+import os
+import threading
 import time
 import torch
 import zmq
@@ -378,27 +380,113 @@ class NCCLCheckpointEngine(CheckpointEngine):
         if self.rank > 0 and self.socket is None:
             self._connect_zmq_client(master_metadata)
 
-        # The barrier is where a missing participant becomes an infinite wait; record the arrival
-        # with the rendezvous store and the device the communicator is bound to.
+        # The barrier is where a missing participant becomes an infinite wait: the first collective
+        # lazily runs ncclCommInitRank, whose intra-node bootstrap barrier blocks in accept() with no
+        # timeout. A peer that dies during its own comm init never connects that socket, so this rank
+        # would hang forever and the driver's teardown would deadlock on it. Bound the barrier with a
+        # peer-liveness watch over the rendezvous store: a failed peer publishes a marker, and every
+        # other rank aborts within the deadline instead of blocking in NCCL's bootstrap.
         logger.info(f'init_process_group: rank={rank} entering the barrier '
                     f'(world_size={world_size}, store={master_metadata.nccl_store_host}:'
                     f'{master_metadata.nccl_store_port}, current_device={torch.cuda.current_device()}, '
                     f'device_count={torch.cuda.device_count()}, comm_device={self._comm.device})')
         try:
-            self._comm.barrier()
+            self._bounded_barrier(master_metadata)
             # Wait until every receiver's SUB subscription has propagated to the PUB socket before the
             # first manifest broadcast, else a slow joiner misses it and the first weight sync hangs.
             self._rendezvous_subscribers()
-        except BaseException:
+        except BaseException as error:
+            # Tell the peers still waiting in their bootstrap that this rank failed, so they abort
+            # bounded too instead of hanging on a socket this rank will never connect. Carry the
+            # original error text so the waiting peer (and the driver) sees the root cause.
+            self._signal_init_failure(master_metadata, error)
             # A half-initialized group must not be picked up by the next init_process_group call,
-            # which may arrive with fresh rendezvous metadata.
-            self._comm.destroy()
-            self._comm = None
+            # which may arrive with fresh rendezvous metadata. If the barrier thread is still stuck
+            # inside NCCL's bootstrap, destroy() (synchronize + shutdown) would block on it too, so
+            # abandon the comm without tearing it down; its daemon thread dies with the process.
+            comm, self._comm = self._comm, None
+            if comm is not None and not getattr(self, '_comm_init_stuck', False):
+                comm.destroy()
+            self._comm_init_stuck = False
             raise
 
         self._group_initialized = True
         logger.info(f'init_process_group: rank={self.rank}, '
                     f'world_size={self.world_size}')
+
+    @staticmethod
+    def _init_timeout() -> float:
+        """Bound (seconds) on the comm-establishment barrier; ``TWINKLE_CKPT_INIT_TIMEOUT_S`` overrides."""
+        env = os.environ.get('TWINKLE_CKPT_INIT_TIMEOUT_S')
+        if env:
+            value = float(env)
+            if value <= 0:
+                raise ValueError(f'TWINKLE_CKPT_INIT_TIMEOUT_S must be > 0, got {value}')
+            return value
+        return 300.0
+
+    def _failure_key(self, master_metadata: MasterMetadata) -> str:
+        # Namespace by the rendezvous store port so concurrent channels/syncs do not share a marker.
+        return f'{self.group_name}:{master_metadata.nccl_store_port}:init_failed'
+
+    def _signal_init_failure(self, master_metadata: MasterMetadata, error: BaseException) -> None:
+        """Best-effort publish of this rank's comm-init failure (with its text) on the rendezvous store."""
+        comm = getattr(self, '_comm', None)
+        store = getattr(comm, '_store', None)
+        if store is None:
+            return
+        try:
+            store.set(self._failure_key(master_metadata), repr(error).encode('utf-8', 'replace'))
+        except Exception as signal_error:  # noqa: BLE001 - signaling must never mask the original failure
+            logger.warning(f'init_process_group: could not publish failure marker: {signal_error}')
+
+    def _bounded_barrier(self, master_metadata: MasterMetadata) -> None:
+        """Run the readiness barrier with a deadline and a peer-failure watch.
+
+        The NCCL barrier runs on a daemon thread; this thread polls the rendezvous store for a peer's
+        failure marker and the deadline. On peer failure or timeout it raises bounded and flags the
+        comm as stuck so the caller abandons it without a blocking destroy. The green path is
+        unchanged: the barrier completes and the watch exits immediately.
+        """
+        comm = self._comm
+        store = getattr(comm, '_store', None)
+        fail_key = self._failure_key(master_metadata)
+        timeout = self._init_timeout()
+        outcome: dict = {}
+        self._comm_init_stuck = False
+
+        def run_barrier():
+            try:
+                comm.barrier()
+                outcome['ok'] = True
+            except BaseException as error:  # noqa: BLE001 - re-raised on the calling thread
+                outcome['error'] = error
+
+        thread = threading.Thread(target=run_barrier, name='ckpt-init-barrier', daemon=True)
+        thread.start()
+        deadline = time.monotonic() + timeout
+        while thread.is_alive():
+            if store is not None:
+                try:
+                    failed = store.check([fail_key])
+                except Exception:  # noqa: BLE001 - a store hiccup must not abort a healthy barrier
+                    failed = False
+                if failed:
+                    self._comm_init_stuck = True
+                    try:
+                        detail = store.get(fail_key).decode('utf-8', 'replace')
+                    except Exception:  # noqa: BLE001 - the marker value is best-effort context
+                        detail = '(peer error text unavailable)'
+                    raise RuntimeError(f'checkpoint comm init aborted: a peer failed while establishing the NCCL group '
+                                       f'(world_size={self.world_size}, store={master_metadata.nccl_store_host}:'
+                                       f'{master_metadata.nccl_store_port}). Peer error: {detail}')
+            if time.monotonic() > deadline:
+                self._comm_init_stuck = True
+                raise TimeoutError(f'checkpoint comm init barrier timed out after {timeout:.0f}s '
+                                   f'(world_size={self.world_size}); a participant never joined the NCCL bootstrap.')
+            time.sleep(0.1)
+        if 'error' in outcome:
+            raise outcome['error']
 
     def _group_broadcast(self, tensor: torch.Tensor) -> None:
         """Broadcast ``tensor`` from group rank 0; subclasses with their own group override this."""
@@ -434,38 +522,61 @@ class NCCLCheckpointEngine(CheckpointEngine):
         bucket_meta: dict[str, TensorMeta] = {}
         offset = 0
 
+        async def _flush(is_last: bool):
+            nonlocal send_buf, recv_buf, bucket_meta, offset, broadcast_op
+            torch.cuda.synchronize()
+            if broadcast_op is not None:
+                await broadcast_op.wait_for_complete()
+            broadcast_op = BroadcastOperation(
+                rank=self.rank,
+                broadcast=self._group_broadcast,
+                bucket=send_buf,
+                metadata={
+                    'bucket_meta': bucket_meta,
+                    'is_last': is_last,
+                    'length': offset,
+                },
+                socket=self.socket,
+                topic=self.topic,
+                auth_key=self.auth_key,
+            )
+            # Swap buffers so the next fill overlaps this broadcast.
+            send_buf, recv_buf = recv_buf, send_buf
+            bucket_meta = {}
+            offset = 0
+
         for name, weight in weights:
+            flat = weight.view(-1).view(torch.uint8)
+            total_nbytes = weight.nbytes
+
+            if total_nbytes > self.bucket_size:
+                # A single tensor larger than the bucket (e.g. a frozen PLE/ngram embedding table)
+                # is split across buckets; the receiver reassembles it from chunk_offset/total_nbytes.
+                if offset:
+                    await _flush(is_last=False)
+                chunk_offset = 0
+                while chunk_offset < total_nbytes:
+                    chunk_nbytes = min(self.bucket_size, total_nbytes - chunk_offset)
+                    send_buf[:chunk_nbytes].copy_(flat[chunk_offset:chunk_offset + chunk_nbytes], non_blocking=True)
+                    bucket_meta = {
+                        name: {
+                            'name': name,
+                            'shape': weight.shape,
+                            'dtype': weight.dtype,
+                            'offset': 0,
+                            'chunk_offset': chunk_offset,
+                            'total_nbytes': total_nbytes,
+                            'nbytes': chunk_nbytes,
+                        }
+                    }
+                    offset = chunk_nbytes
+                    await _flush(is_last=False)
+                    chunk_offset += chunk_nbytes
+                continue
+
             # Check if bucket is full
-            if offset + weight.nbytes > self.bucket_size:
-                torch.cuda.synchronize()
-
-                # Wait for previous broadcast to finish
-                if broadcast_op is not None:
-                    await broadcast_op.wait_for_complete()
-
-                broadcast_op = BroadcastOperation(
-                    rank=self.rank,
-                    broadcast=self._group_broadcast,
-                    bucket=send_buf,
-                    metadata={
-                        'bucket_meta': bucket_meta,
-                        'is_last': False,
-                        'length': offset,
-                    },
-                    socket=self.socket,
-                    topic=self.topic,
-                    auth_key=self.auth_key,
-                )
-
-                # Swap buffers
-                send_buf, recv_buf = recv_buf, send_buf
-                bucket_meta = {}
-                offset = 0
-
-            assert offset + weight.nbytes <= self.bucket_size, (
-                f'Weight {name}({weight.shape}, {weight.dtype}) is too large '
-                f'for bucket ({self.bucket_size / 1e6:.1f} MB). '
-                f'Increase bucket_size.')
+            if offset + total_nbytes > self.bucket_size:
+                await _flush(is_last=False)
 
             bucket_meta[name] = {
                 'name': name,
@@ -475,27 +586,11 @@ class NCCLCheckpointEngine(CheckpointEngine):
             }
 
             # Copy weight to buffer (both buffers are on CUDA)
-            send_buf[offset:offset + weight.nbytes].copy_(weight.view(-1).view(torch.uint8), non_blocking=True)
-            offset += weight.nbytes
+            send_buf[offset:offset + total_nbytes].copy_(flat, non_blocking=True)
+            offset += total_nbytes
 
-        # Broadcast final bucket
-        torch.cuda.synchronize()
-        if broadcast_op is not None:
-            await broadcast_op.wait_for_complete()
-
-        broadcast_op = BroadcastOperation(
-            rank=self.rank,
-            broadcast=self._group_broadcast,
-            bucket=send_buf,
-            metadata={
-                'bucket_meta': bucket_meta,
-                'is_last': True,
-                'length': offset,
-            },
-            socket=self.socket,
-            topic=self.topic,
-            auth_key=self.auth_key,
-        )
+        # Broadcast final bucket (empty still sends its manifest to terminate the stream).
+        await _flush(is_last=True)
         await broadcast_op.wait_for_complete()
 
         logger.info(f'Rank {self.rank} send weights done, '
@@ -521,6 +616,38 @@ class NCCLCheckpointEngine(CheckpointEngine):
         # mirrors mixin._fingerprint_published so reconciliation can pair send/recv by (name, occurrence).
         from twinkle.checkpoint_engine.weight_keys import record_weight_fingerprint
         fp_seq = 0
+        partials: dict[str, dict] = {}
+
+        def _emit(items):
+            nonlocal fp_seq
+            for name, meta in items:
+                dtype, shape = meta['dtype'], meta['shape']
+                shape = shape if isinstance(shape, torch.Size) else torch.Size(shape)
+                if 'total_nbytes' in meta:
+                    # Chunk of a tensor larger than the bucket: copy it out to host memory before
+                    # the receive buffer is swapped, and yield only once every chunk has arrived.
+                    total_nbytes = int(meta['total_nbytes'])
+                    chunk_offset = int(meta['chunk_offset'])
+                    nbytes = int(meta['nbytes'])
+                    part = partials.get(name)
+                    if part is None:
+                        part = partials[name] = {
+                            'buf': torch.empty(total_nbytes, dtype=torch.uint8, device='cpu'),
+                            'received': 0,
+                        }
+                    part['buf'][chunk_offset:chunk_offset + nbytes].copy_(send_buf[meta['offset']:meta['offset']
+                                                                                   + nbytes])
+                    part['received'] += nbytes
+                    if part['received'] < total_nbytes:
+                        continue
+                    tensor = part['buf'].view(dtype=dtype).view(shape)
+                    del partials[name]
+                else:
+                    size = dtype.itemsize * shape.numel()
+                    tensor = send_buf[meta['offset']:meta['offset'] + size].view(dtype=dtype).view(shape)
+                record_weight_fingerprint('engine', 'recv', fp_seq, name, tensor, tag=f'rank{self.rank}')
+                fp_seq += 1
+                yield name, tensor
 
         # Receive first bucket
         start_time = time.time()
@@ -553,12 +680,7 @@ class NCCLCheckpointEngine(CheckpointEngine):
             )
 
             # 2. Yield tensors from current buffer (send_buf)
-            for name, meta in metadata['bucket_meta'].items():
-                dtype, shape = meta['dtype'], meta['shape']
-                size = dtype.itemsize * shape.numel()
-                tensor = send_buf[meta['offset']:meta['offset'] + size].view(dtype=dtype).view(shape)
-                record_weight_fingerprint('engine', 'recv', fp_seq, name, tensor, tag=f'rank{self.rank}')
-                fp_seq += 1
+            for name, tensor in _emit(metadata['bucket_meta'].items()):
                 yield name, tensor
 
             # 3. Wait for next bucket
@@ -571,12 +693,7 @@ class NCCLCheckpointEngine(CheckpointEngine):
             send_buf, recv_buf = recv_buf, send_buf
 
         # Yield tensors from final bucket
-        for name, meta in metadata['bucket_meta'].items():
-            dtype, shape = meta['dtype'], meta['shape']
-            size = dtype.itemsize * shape.numel()
-            tensor = send_buf[meta['offset']:meta['offset'] + size].view(dtype=dtype).view(shape)
-            record_weight_fingerprint('engine', 'recv', fp_seq, name, tensor, tag=f'rank{self.rank}')
-            fp_seq += 1
+        for name, tensor in _emit(metadata['bucket_meta'].items()):
             yield name, tensor
 
         elapsed = time.time() - start_time

@@ -52,7 +52,7 @@ class BaseOptimizerGroup:
     cur_step: int = 0
     _dp_group: Any = None
     _device_mesh: DeviceMesh = None
-    _last_grad_norm: float = 0.0
+    _last_grad_norm: Optional[float] = None
     _last_lrs: Any = None
     pending_backward: bool = False
     pending_failed: bool = False

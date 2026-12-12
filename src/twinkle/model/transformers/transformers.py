@@ -503,6 +503,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             self._apply_init_strategy(init_strategy)
         self.sp_strategy = None
         self._model_wrapped = False
+        self._model_prepared = False
         self.optimizer_group: Dict[str, OptimizerGroup] = {
             _default_adapter_name: self._construct_default_optimizer_group()
         }
@@ -579,11 +580,12 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             self.model.resize_token_embeddings(vocab_size)
 
     def _ensure_input_embedding_vocab(self) -> None:
-        """Widen a remote-code checkpoint's input embedding to the tokenizer vocab, input-only.
+        """Widen a remote-code checkpoint's embedding to the tokenizer vocab, input plus vocab head.
 
         Some remote-code reward checkpoints ship an input embedding narrower than the tokenizer;
         the generic ``resize_token_embeddings`` would also widen the tied output head (a reward
-        model's ``v_head``), corrupting it. Resize the input embedding alone.
+        model's ``v_head``), corrupting it. So the head is widened only when it is a vocabulary
+        projection, identified by its row count matching the input embedding's.
 
         Meta builds resize too: only the loading rank holds real weights, so skipping meta would
         leave the ranks with different vocab widths for the rank0-sourced shard broadcast.
@@ -596,22 +598,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             from transformers import AutoTokenizer
             processor = AutoTokenizer.from_pretrained(self.tokenizer_id, trust_remote_code=True)
         tokenizer = unwrap_tokenizer(processor)
-        old_vocab = emb.weight.shape[0]
-        new_vocab = len(tokenizer)
-        if new_vocab <= old_vocab:
-            return
-        from torch import nn
-        new_emb = nn.Embedding(new_vocab, emb.weight.shape[1], dtype=emb.weight.dtype, device=emb.weight.device)
-        if emb.weight.device.type != 'meta':
-            with torch.no_grad():
-                new_emb.weight[:old_vocab] = emb.weight
-                # New rows take the mean of the existing embeddings (matching resize_token_embeddings);
-                # a fresh N(0,1) row on tokens present in every input overflows the forward to NaN.
-                new_emb.weight[old_vocab:] = emb.weight.mean(dim=0, keepdim=True)
-        self.model.set_input_embeddings(new_emb)
-        logger.info_once(
-            '[TransformersModel] widened input embedding %d -> %d to cover the tokenizer vocab '
-            '(input-only; the output/score head keeps its width).', old_vocab, new_vocab)
+        ensure_input_embedding_vocab(self.model, tokenizer)
 
     def _apply_init_strategy(self, init_strategy: str) -> None:
         """Re-initialize the weights a blank / partially-loaded config left uninitialized.
@@ -790,12 +777,26 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                 break
         fill(int(micro_batch_size), int(ga or 1))
 
+    def _prepare_model_for_training(self):
+        """Run the loader's ``prepare_model_for_training`` once, before any state_dict is read.
+
+        Tuning has established requires_grad by now; the loader pins what it keeps on host (e.g. a
+        frozen PLE n-gram table) and settles placement. Wrapping is deliberately not part of this:
+        the strategies wrap lazily at the first forward, and a wrap moved ahead of that (e.g. by a
+        weight export) would skip what the forward path resolves first, such as DeepSpeed's
+        ``"auto"`` fields.
+        """
+        if self._model_prepared:
+            return
+        prepare = getattr(getattr(self, '_model_loader', None), 'prepare_model_for_training', None)
+        if prepare is not None:
+            prepare(self.strategy.unwrap_model(self.model), self.strategy)
+        self._model_prepared = True
+
     def _lazy_wrap_model(self):
         if not self._model_wrapped:
             # Tuning has established requires_grad; placement must finish before EP/FSDP captures state.
-            prepare = getattr(getattr(self, '_model_loader', None), 'prepare_model_for_training', None)
-            if prepare is not None:
-                prepare(self.strategy.unwrap_model(self.model), self.strategy)
+            self._prepare_model_for_training()
             optimizer_groups = [og for og in self.optimizer_group.values() if og.optimizer is not None]
             self.strategy.capture_pre_ep_state_if_needed(self.model, enable_ep=self._enable_expert_parallel)
             self._maybe_apply_expert_parallel()
@@ -2710,6 +2711,15 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         max_shard_size = kwargs.pop('max_shard_size', '5GB')
         save_total_limit = kwargs.pop('save_total_limit', None)
         async_save = kwargs.pop('async_save', False)
+        if async_save:
+            # save_pretrained's all-rank barrier cannot run on the background writer.
+            async_model = self.strategy.unwrap_model(self.model)
+            dist_cfg = getattr(async_model.config, 'distributed_config', None)
+            if not isinstance(async_model, PeftModel) and dist_cfg is not None and (getattr(
+                    dist_cfg, 'tp_size', 1) > 1 or getattr(dist_cfg, 'fsdp_size', 1) > 1):
+                raise ValueError('async_save is incompatible with a transformers-distributed full-model save: '
+                                 'save_pretrained ends in an all-rank barrier that must run on the main thread. '
+                                 'Remove --async_save for this checkpoint.')
         optimizer_config = self.optimizer_group[adapter_name]
         if name is None:
             name = f'checkpoint-step-{optimizer_config.cur_step}'
@@ -2767,9 +2777,9 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         deferred = list(self._deferred_trainer_state_writes)
 
         def _write_checkpoint() -> None:
-            if not is_master:
-                return
-            if peft_config is not None:
+            if is_peft:
+                if not is_master:
+                    return
                 peft_config.save_pretrained(checkpoint_dir)
                 contiguous_dict = {k: v.contiguous() for k, v in processed_state_dict.items()}
                 if safe_serialization:
@@ -2777,10 +2787,18 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                 else:
                     torch.save(contiguous_dict, os.path.join(checkpoint_dir, 'adapter_model.bin'))
             else:
-                # Transformers' is_main_process only guards metadata/cleanup, not weight
-                # shard writes. Gather state on every rank above, but write it only once.
+                # A transformers DistributedConfig save ends in barrier_after_gathered_checkpoint_save,
+                # an all-rank collective: non-writer ranks must call save_pretrained too or rank 0
+                # waits forever. should_save_on_this_rank() still keeps the file writes on rank 0.
+                dist_cfg = getattr(model.config, 'distributed_config', None)
+                needs_all_ranks = dist_cfg is not None and (getattr(dist_cfg, 'tp_size', 1) > 1
+                                                            or getattr(dist_cfg, 'fsdp_size', 1) > 1)
+                if not is_master and not needs_all_ranks:
+                    return
                 model.save_pretrained(
-                    checkpoint_dir, state_dict=processed_state_dict, is_main_process=True, **save_kwargs)
+                    checkpoint_dir, state_dict=processed_state_dict, is_main_process=is_master, **save_kwargs)
+                if not is_master:
+                    return
                 # save_pretrained may re-apply the model's load-time renaming, so compare with what
                 # was handed in rather than with the model: prefixed keys are not loadable elsewhere.
                 prefixed = verify_saved_checkpoint_keys(checkpoint_dir, set(processed_state_dict))
@@ -3198,7 +3216,20 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         freeze_vit = kwargs.pop('freeze_vit', True)
         freeze_aligner = kwargs.pop('freeze_aligner', True)
         unwrapped_model = self.strategy.unwrap_model(self.model)
+        is_multimodal = bool(self.model_arch.get('vision_tower') or self.model_arch.get('aligner'))
         if not isinstance(config_or_dir, str):
+            # Resolve a multimodal ``all-linear`` first: prepare_adapter_config replaces the sentinel
+            # with an explicit name list on peft < 0.22, and the narrowing only recognizes the
+            # sentinel. A dense model's ``all-linear`` is resolved after expert parallel, below.
+            if is_multimodal:
+                from twinkle.model.transformers.target_modules import narrow_multimodal_all_linear
+                narrow_multimodal_all_linear(
+                    unwrapped_model,
+                    config_or_dir,
+                    self.model_arch,
+                    freeze_llm=freeze_llm,
+                    freeze_vit=freeze_vit,
+                    freeze_aligner=freeze_aligner)
             config_or_dir = self.strategy.prepare_adapter_config(config_or_dir, unwrapped_model)
 
         if getattr(self, '_enable_expert_parallel', False):
@@ -3224,8 +3255,11 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             config = peft_configs.get(adapter_name, None) or next(iter(peft_configs.values()))
         else:
             config = config_or_dir
-            self._expand_multimodal_lora_target(
-                config, unwrapped_model, freeze_llm=freeze_llm, freeze_vit=freeze_vit, freeze_aligner=freeze_aligner)
+            # Expert parallel has rewritten the experts by now, which is what decides whether PEFT's
+            # native ``all-linear`` can adapt every linear of a dense model.
+            if not is_multimodal:
+                from twinkle.model.transformers.target_modules import expand_dense_all_linear
+                expand_dense_all_linear(unwrapped_model, config, self.model_arch)
             self._expand_modules_to_save(config, unwrapped_model)
             if not isinstance(unwrapped_model, PeftModel):
                 assert unwrapped_model is self.model, 'Cannot wrap model with peft after DDP/FSDP!'
@@ -3341,12 +3375,6 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             tower = deep_getattr(base_model, prefix)
             if isinstance(tower, torch.nn.Module) and not any(p.requires_grad for p in tower.parameters()):
                 patch_frozen_module(tower, amp_dtype=amp_dtype)
-
-    def _expand_multimodal_lora_target(self, config, model, *, freeze_llm: bool, freeze_vit: bool,
-                                       freeze_aligner: bool) -> None:
-        from twinkle.model.transformers.target_modules import expand_multimodal_lora_target
-        expand_multimodal_lora_target(
-            model, config, self.model_arch, freeze_llm=freeze_llm, freeze_vit=freeze_vit, freeze_aligner=freeze_aligner)
 
     def _expand_modules_to_save(self, config, model) -> None:
         from twinkle.model.transformers.target_modules import expand_modules_to_save
@@ -3550,9 +3578,13 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         model_keys: List[str] = None,
         **kwargs,
     ):
+        # Initial publication can precede the first forward (GRPO syncs weights before any training
+        # step), so the loader's preparation must run here: it pins the frozen PLE n-gram table on
+        # host CPU and establishes requires_grad/placement before the export reads state_dict.
+        # Wrapping stays lazy, as in save(): only the rank0 broadcast build materializes here,
+        # because its non-source ranks hold meta tensors until the wrap.
+        self._prepare_model_for_training()
         if isinstance(self.strategy, NativeFSDPStrategy) and self.strategy.use_rank0_pretrained_broadcast():
-            # Initial publication can precede the first forward. Every rank must finish
-            # FSDP sharding/broadcast before reading weights: non-source ranks are on meta.
             self._lazy_wrap_model()
         if adapter_name is None:
             adapter_name = self._get_default_group()
@@ -3734,3 +3766,74 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         if isinstance(model, PeftModel):
             return dict(self._local_adapter_merged_generator(model))
         return dict(self._local_bare_generator(model))
+
+
+def ensure_input_embedding_vocab(model, tokenizer) -> None:
+    """Widen a checkpoint's embedding to the tokenizer vocab, input plus vocab head.
+
+    Shared by the training model and the sampler engine: both must cover the tokenizer,
+    or special tokens the template emits index past the embedding rows.
+    """
+    emb = model.get_input_embeddings()
+    if emb is None:
+        return
+    old_vocab = emb.weight.shape[0]
+    new_vocab = len(tokenizer)
+    if new_vocab <= old_vocab:
+        return
+    from torch import nn
+    head = model.get_output_embeddings()
+    head_weight = getattr(head, 'weight', None)
+    # A vocab head has one row per id; a score head (reward v_head / seq_cls) has num_labels.
+    head_is_vocab = head_weight is not None and head_weight.shape[0] == old_vocab
+    head_tied = head_is_vocab and head_weight is emb.weight
+    new_emb = nn.Embedding(new_vocab, emb.weight.shape[1], dtype=emb.weight.dtype, device=emb.weight.device)
+    if emb.weight.device.type != 'meta':
+        with torch.no_grad():
+            new_emb.weight[:old_vocab] = emb.weight
+            # New rows take the mean of the existing embeddings (matching resize_token_embeddings);
+            # a fresh N(0,1) row on tokens present in every input overflows the forward to NaN.
+            new_emb.weight[old_vocab:] = emb.weight.mean(dim=0, keepdim=True)
+    model.set_input_embeddings(new_emb)
+    if head_tied:
+        model.tie_weights()
+        # tie_weights follows config.tie_word_embeddings; a head that shares the embedding through
+        # the checkpoint's own code is rebound here so it follows the widened embedding either way.
+        if getattr(head, 'weight', None) is not new_emb.weight:
+            head.weight = new_emb.weight
+    elif head_is_vocab:
+        # Leaving the head narrow makes the template's own special tokens unrepresentable:
+        # internlm2 declares vocab_size=92544 while its tokenizer adds <|im_start|>/<|im_end|>
+        # at 92548/92549, so assistant labels index past the logits. The fused triton CE does
+        # not bounds-check and yields a silent NaN loss; the portable gather asserts instead.
+        # Only the head's parameters are widened: the module stays, so remote code subclassing
+        # nn.Linear with extra behaviour keeps it.
+        new_weight = nn.Parameter(
+            torch.empty(new_vocab, head_weight.shape[1], dtype=head_weight.dtype, device=head_weight.device),
+            requires_grad=head_weight.requires_grad)
+        if head_weight.device.type != 'meta':
+            with torch.no_grad():
+                new_weight[:old_vocab] = head_weight
+                new_weight[old_vocab:] = head_weight.mean(dim=0, keepdim=True)
+        head.weight = new_weight
+    if head_is_vocab and getattr(head, 'bias', None) is not None and head.bias.shape[0] == old_vocab:
+        # A vocab head's bias has one row per id, like its weight.
+        new_bias = nn.Parameter(
+            torch.zeros(new_vocab, dtype=head.bias.dtype, device=head.bias.device),
+            requires_grad=head.bias.requires_grad)
+        if head.bias.device.type != 'meta':
+            with torch.no_grad():
+                new_bias[:old_vocab] = head.bias
+        head.bias = new_bias
+    if head_is_vocab:
+        # Remote code reshapes logits by model.vocab_size and save/reload sizes the head from
+        # config.vocab_size, so both must follow the widened head or the checkpoint round-trips
+        # into a shape mismatch.
+        model.vocab_size = new_vocab
+        config = getattr(model, 'config', None)
+        if config is not None:
+            config.vocab_size = new_vocab
+    logger.info_once(
+        '[TransformersModel] widened input embedding %d -> %d to cover the tokenizer vocab '
+        '(output head: %s).', old_vocab, new_vocab, 'tied' if head_tied else
+        ('widened' if head_is_vocab else 'score head, keeps its width'))

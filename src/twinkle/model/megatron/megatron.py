@@ -1428,7 +1428,9 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         # Store grad_norm for later retrieval
         if grad_norm is not None:
             grad_norm = grad_norm.item() if hasattr(grad_norm, 'item') else grad_norm
-        optimizer_config._last_grad_norm = float(grad_norm) if grad_norm is not None else 0.0
+        # A step that produced no norm must stay None: LossMetric treats a measured 0.0 as "an update
+        # that contributed nothing", which has the opposite remedy from "no norm was reported".
+        optimizer_config._last_grad_norm = float(grad_norm) if grad_norm is not None else None
         optimizer_config._last_step_success = success
 
     def _is_model_ddp_wrapped(self) -> bool:

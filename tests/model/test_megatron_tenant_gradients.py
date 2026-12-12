@@ -239,7 +239,9 @@ def test_pipeline_result_packing_failure(schedule_model, training_scope_failures
         model.forward_backward(inputs=inputs, adapter_name='left', forward_only=forward_only)
 
     assert error.value is failure
-    assert training_scope_failures == ([] if forward_only else [(None, failure)])
+    # Eval runs the same PP collectives, so a failure there can leave other ranks blocked too: the
+    # distributed scope covers forward_only as well. Only the gradient transaction is training-only.
+    assert training_scope_failures == [(None, failure)]
     assert model.optimizer_group['left'].pending_failed == (not forward_only)
     assert left.main_grad.item() == 0.
     broadcast.assert_not_called()

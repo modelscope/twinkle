@@ -146,6 +146,11 @@ class TransformersEngine(BaseSamplerEngine):
             else:
                 model = model_cls_resolved.from_pretrained(model_id, **load_kwargs)
         self.model = model
+        # Same widening the training path applies: a checkpoint whose embedding is narrower than
+        # the tokenizer cannot represent the special tokens the template emits (internlm2 declares
+        # 92544 while <|im_start|>/<|im_end|> sit at 92548/92549), which asserts inside indexSelect.
+        from twinkle.model.transformers.transformers import ensure_input_embedding_vocab
+        ensure_input_embedding_vocab(self.model, self.tokenizer)
         self.model.eval()
         # Models with `_keep_in_fp32_modules_strict` loaded in fp16/bf16 keep some weights fp32, so
         # plain eager forwards hit dtype mismatches; inference must supply autocast (training has it).

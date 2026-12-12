@@ -253,7 +253,7 @@ def test_full_sync_baseline_also_stages_cpu_offloaded_dtensor(monkeypatch):
     monkeypatch.setattr(tensor_module, 'DTensor', HostDTensor)
     monkeypatch.setattr(Torch, 'get_device', lambda rank: 'cuda')
     model = SimpleNamespace(state_dict=lambda: {'w': HostDTensor()}, parameters=lambda: iter([]))
-    owner = SimpleNamespace(model=model, strategy=_Strategy())
+    owner = SimpleNamespace(model=model, strategy=_Strategy(), _prepare_model_for_training=lambda: None)
     list(TransformersModel._get_weight_generator(owner, adapter_name='', merge_and_sync=True))
     assert calls == [('stage', 'cuda', True), ('full',)]
 
@@ -279,7 +279,7 @@ def test_full_sync_baseline_uses_same_hf_key_conversion():
     model = SimpleNamespace(state_dict=lambda: {'internal.weight': torch.ones(1)},
                             _checkpoint_conversion_mapping={'checkpoint': 'internal'},
                             parameters=lambda: iter([torch.ones(1)]))
-    owner = SimpleNamespace(model=model, strategy=_Strategy())
+    owner = SimpleNamespace(model=model, strategy=_Strategy(), _prepare_model_for_training=lambda: None)
     weights = TransformersModel._get_weight_generator(owner, adapter_name='', merge_and_sync=True)
     assert [name for name, _ in weights] == ['checkpoint.weight']
 
