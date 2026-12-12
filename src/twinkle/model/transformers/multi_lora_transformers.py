@@ -131,6 +131,9 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
         # construction kwargs above.
         self.tokenizer_id = kwargs.pop('tokenizer_id', self.model_id)
         self._model_wrapped = False
+        # This __init__ deliberately skips TransformersModel.__init__, so every flag that class
+        # sets there must be mirrored here or the lazy-wrap path reads a missing attribute.
+        self._model_prepared = False
         self.sp_strategy = None
         # Initialize expert parallel attributes (required by set_optimizer in TransformersModel)
         self.optimizer_group: Dict[str, OptimizerGroup] = {}
