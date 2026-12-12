@@ -55,6 +55,7 @@ MediaList = list[str]
 # ``InputProcessor.VLM_CONCAT_FIELDS`` (this module must stay free of heavyweight imports).
 VLM_TENSOR_FIELDS: frozenset[str] = frozenset({
     'pixel_values',
+    'image_position_ids',
     'image_grid_thw',
     'pixel_values_videos',
     'video_grid_thw',
@@ -115,6 +116,7 @@ class WireInputFeature(_WireConversation):
 
     # VLM tensors: float values are normal here, so no strict-int leaves.
     pixel_values: Numbers1to4 | None = None
+    image_position_ids: Ints1to3 | None = None
     image_grid_thw: Numbers1to4 | None = None
     pixel_values_videos: Numbers1to4 | None = None
     video_grid_thw: Numbers1to4 | None = None

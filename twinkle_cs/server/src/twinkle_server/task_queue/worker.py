@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING, Any, Callable
 
 from twinkle.protocol.types.errors import ErrorCategory, QueueState
 from twinkle.protocol.types.lifecycle import TaskStatus
-from .types import CheckpointExecution, QueuedTask, checkpoint_execution
+from .types import CheckpointExecution, QueuedTask, SamplingTaskResult, checkpoint_execution
 
 if TYPE_CHECKING:
     from twinkle_server.state import ServerState
@@ -534,13 +534,19 @@ class ComputeWorker:
                     checkpoint_execution.reset(checkpoint_binding)
                     current_tenant_fingerprint.reset(binding)
                     span.set_attribute('twinkle.execution_seconds', exec_time)
-                await self._state.store_future_status(
+                output_tokens = None
+                if isinstance(result, SamplingTaskResult):
+                    result, output_tokens = result.response, result.output_tokens
+                committed = await self._state.store_future_status(
                     task.request_id,
                     TaskStatus.COMPLETED.value,
                     task.model_id,
                     result=result,
                     queue_state=QueueState.ACTIVE.value,
                 )
+                if committed and output_tokens is not None and self._task_metrics and task.base_model:
+                    self._task_metrics.usage_output_tokens.add(
+                        output_tokens, attributes={'base_model': task.base_model})
                 logger.info(
                     f'[ComputeWorker] Task {task.request_id} completed in {exec_time:.2f}s, type={task_type}',
                     extra=task.log_fields(task_status, trace_id))

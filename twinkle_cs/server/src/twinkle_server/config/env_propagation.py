@@ -15,9 +15,9 @@ SHARED_WORKER_ENV_KEYS: tuple[str, ...] = (
     'TWINKLE_MODEL_ID_ALIASES',
     'TWINKLE_TRUST_REMOTE_CODE',
     CHECKPOINT_STORAGE_LIMIT_ENV,
-    # Must reach every backend worker (RayRuntime.deployment_options), not just the
-    # deployment replica: run_worker_setup_hook reads it to register startup plugins.
-    'TWINKLE_WORKER_SETUP_HOOK',
+    # ``TWINKLE_WORKER_SETUP_HOOK`` stays out: the hook target must only ride per-actor env
+    # (build_worker_env_vars), so Serve's infra actors never resolve it. The job-level env masks
+    # any launcher-exported value with ''.
     # Must reach both the Serve replica runtime env and the training workers' env:
     # server-side perf instruments and twinkle's timing gate each read it in their own runtime.
     'TWINKLE_PERF',
@@ -68,8 +68,16 @@ def build_propagated_env_vars() -> dict[str, str]:
 
 
 def build_worker_env_vars() -> dict[str, str]:
-    """Policy plus the explicit process settings shared by launcher and resource owners."""
+    """Policy plus explicit process settings, carrying the setup-hook TARGET via per-actor env.
+
+    Application workers overwrite the job-level '' mask with the real target, so the job-level
+    hook only runs real registrations in these workers.
+    """
+    from twinkle.utils.loader import WORKER_SETUP_HOOK_ENV
+
     env = build_propagated_env_vars()
+    if WORKER_SETUP_HOOK_ENV in os.environ:
+        env[WORKER_SETUP_HOOK_ENV] = os.environ[WORKER_SETUP_HOOK_ENV]
     for key in EXPLICIT_PROCESS_ENV_KEYS:
         if key in os.environ:
             env.setdefault(key, os.environ[key])

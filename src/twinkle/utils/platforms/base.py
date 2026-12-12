@@ -2,6 +2,7 @@
 import os
 import shutil
 from abc import ABC
+from functools import lru_cache
 from typing import Any, Dict, List, Optional, Tuple, Type
 
 
@@ -30,7 +31,9 @@ class Platform(ABC):
         return ['GPU', 'NPU', 'XPU', 'MXC', 'MPS']
 
     @staticmethod
+    @lru_cache
     def get_platform(platform: str = None) -> Type['Platform']:
+        """Cached: the probe shells out to ``shutil.which``, and device hot paths ask per tensor."""
         if platform is None:
             from .mps import is_mps_available
             if shutil.which('npu-smi'):

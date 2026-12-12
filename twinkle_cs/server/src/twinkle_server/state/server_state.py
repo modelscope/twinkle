@@ -422,13 +422,13 @@ class ServerState:
         replica_id: str | None = None,
         absolute_deadline: float | None = None,
         owner_token: str | None = None,
-    ) -> None:
-        """Store task status with either a success result or a domain failure.
+    ) -> bool:
+        """Store task status and return whether the atomic update changed the record.
 
         completed requires ``result``; failed carries a protocol-independent ``failure``.
         ``queue_state`` (active/paused_rate_limit/paused_capacity) serves tinker clients.
         """
-        await self._future_mgr.store_status(
+        return await self._future_mgr.store_status(
             request_id=request_id,
             status=status,
             model_id=model_id,

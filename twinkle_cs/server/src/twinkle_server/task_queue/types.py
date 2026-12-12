@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable, Coroutine, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from twinkle_server.lifecycle.protocols import CheckpointKind
 from twinkle_server.telemetry.correlation import BASE_MODEL, TASK_ID, TENANT_FINGERPRINT, TRAINING_ID
 from twinkle_server.telemetry.tracing import get_trace_id
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from twinkle.data_format import SampleResponse
 
 
 @dataclass
@@ -36,6 +39,18 @@ class ExecutionScope:
         while pending := self.jobs - observed:
             await asyncio.gather(*pending, return_exceptions=True)
             observed.update(pending)
+
+
+@dataclass(frozen=True)
+class SamplingTaskResult:
+    """Carry generated-token usage alongside the protocol-specific future result."""
+
+    response: Any
+    output_tokens: int
+
+    @classmethod
+    def from_samples(cls, response: Any, samples: Sequence[SampleResponse]) -> SamplingTaskResult:
+        return cls(response, sum(len(sequence.tokens) for sample in samples for sequence in sample.sequences))
 
 
 @dataclass

@@ -384,11 +384,8 @@ class AccelerateStrategy(TransformerStrategyBase):
             return
         model_params = list(model.named_parameters())
         optimizer_ids = {id(param) for group in param_groups for param in group['params']}
-        stale = [
-            param for group in param_groups for param in group['params']
-            if id(param) not in {id(owned)
-                                 for _, owned in model_params}
-        ]
+        model_ids = {id(owned) for _, owned in model_params}
+        stale = [param for group in param_groups for param in group['params'] if id(param) not in model_ids]
         if not stale:
             return
         named = dict(model_params)

@@ -131,6 +131,9 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
         # construction kwargs above.
         self.tokenizer_id = kwargs.pop('tokenizer_id', self.model_id)
         self._model_wrapped = False
+        # This __init__ deliberately skips TransformersModel.__init__, so every flag that class
+        # sets there must be mirrored here or the lazy-wrap path reads a missing attribute.
+        self._model_prepared = False
         self.sp_strategy = None
         # Initialize expert parallel attributes (required by set_optimizer in TransformersModel)
         self.optimizer_group: Dict[str, OptimizerGroup] = {}
@@ -340,12 +343,19 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
         config = self._copy_lora_config(config_or_dir)
         if config.modules_to_save:
             raise ValueError('modules_to_save is not supported for a multi-tenant LoRA adapter.')
-        self._expand_multimodal_lora_target(
-            config,
-            self.strategy.unwrap_model(self.model),
-            freeze_llm=kwargs.pop('freeze_llm', False),
-            freeze_vit=kwargs.pop('freeze_vit', True),
-            freeze_aligner=kwargs.pop('freeze_aligner', True))
+        # Same order as TransformersModel._patch_adapter: a multimodal ``all-linear`` narrows before
+        # prepare_adapter_config (in _register_adapter) can replace the sentinel with a name list.
+        unwrapped_model = self.strategy.unwrap_model(self.model)
+        freeze = {
+            'freeze_llm': kwargs.pop('freeze_llm', False),
+            'freeze_vit': kwargs.pop('freeze_vit', True),
+            'freeze_aligner': kwargs.pop('freeze_aligner', True),
+        }
+        from twinkle.model.transformers.target_modules import expand_dense_all_linear, narrow_multimodal_all_linear
+        if self.model_arch.get('vision_tower') or self.model_arch.get('aligner'):
+            narrow_multimodal_all_linear(unwrapped_model, config, self.model_arch, **freeze)
+        else:
+            expand_dense_all_linear(unwrapped_model, config, self.model_arch)
         self.multi_adapter.validate_tenant_target_modules(config.target_modules,
                                                           getattr(config, 'target_parameters', None))
         self._register_adapter(adapter_name, config, **kwargs)

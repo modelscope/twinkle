@@ -52,11 +52,12 @@ class BaseOptimizerGroup:
     cur_step: int = 0
     _dp_group: Any = None
     _device_mesh: DeviceMesh = None
-    _last_grad_norm: float = 0.0
+    _last_grad_norm: Optional[float] = None
     _last_lrs: Any = None
     pending_backward: bool = False
     pending_failed: bool = False
     pending_loss: float = 0.0
+    _metric_cache_released: bool = False
 
     def set_loss(self, loss: Loss, loss_key: Optional[str] = None) -> None:
         if loss_key is None:
@@ -170,7 +171,8 @@ class BaseOptimizerGroup:
         status = self.train_status if is_training else self.eval_status
         # The DP gather is the first use of its NCCL communicator, whose own cudaMalloc draws on
         # memory outside torch's allocator; release the cache first or the tightest rank fails inside.
-        if status.metrics:
+        if status.metrics and not self._metric_cache_released:
+            self._metric_cache_released = True
             # Torch.empty_cache() releases the cache of the accelerator in use
             # (CUDA, Ascend NPU, ...) and does nothing when there is none.
             Torch.empty_cache()

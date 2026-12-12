@@ -17,21 +17,25 @@ from typing import Any
 
 from twinkle import get_logger
 from twinkle.hub.model_alias import MODEL_ID_ALIASES_ENV, build_model_alias_map, extract_model_alias
-from twinkle.utils.loader import WORKER_SETUP_HOOK
+from twinkle.utils.loader import WORKER_SETUP_HOOK, WORKER_SETUP_HOOK_ENV
 from .builder_registry import get_builders, resolve_builder
 
 logger = get_logger()
 
 
 def build_ray_runtime_env() -> dict[str, Any]:
-    """The ``runtime_env`` every Ray worker needs: the setup hook plus propagated
-    env vars; shared by the launcher and callers pre-starting a local Ray head."""
-    runtime_env = {'worker_process_setup_hook': WORKER_SETUP_HOOK}
+    """The ``runtime_env`` for the launcher's own ``ray.init`` (the job-level env).
+
+    Installs the worker setup hook at JOB level -- the only level Ray actually honours -- while
+    ``env_vars`` MASK ``TWINKLE_WORKER_SETUP_HOOK`` with '': a launcher-exported target would
+    otherwise leak into workers through process inheritance and make Serve's infrastructure actors
+    (proxy/controller) import the full framework. Application workers overwrite the mask with the
+    real target via their per-actor ``env_vars`` (:func:`build_worker_env_vars`).
+    """
+    runtime_env = {'worker_process_setup_hook': WORKER_SETUP_HOOK, 'env_vars': {WORKER_SETUP_HOOK_ENV: ''}}
     propagated_env_vars = build_propagated_env_vars()
     if propagated_env_vars:
-        merged_env_vars = dict(runtime_env.get('env_vars') or {})
-        merged_env_vars.update(propagated_env_vars)
-        runtime_env['env_vars'] = merged_env_vars
+        runtime_env['env_vars'].update(propagated_env_vars)
     return runtime_env
 
 
@@ -404,7 +408,12 @@ class ServerLauncher:
         }
         models = self.config.training_config.models
         if models:
-            args['training_models'] = [model.name for model in models]
+            # Advertise the engine each model app actually runs, so a client can describe it instead
+            # of keeping its own default. Names alone left every client guessing.
+            args['training_models'] = [{
+                'model_name': model.name,
+                'training_backend': model.backend,
+            } for model in models]
         return args
 
     def _deploy_samplers(self, applications: list[ApplicationSpec]) -> None:
@@ -440,8 +449,7 @@ class ServerLauncher:
             if app.name not in self._existing_applications:
                 self._owned_applications.add(app.name)
             serve.run(
-                build_sampler_router(
-                    self.ray_namespace, pool_id, options, model_id=base_model, api_key=app.args.api_key),
+                build_sampler_router(self.ray_namespace, pool_id, options, model_id=base_model, args=app.args),
                 name=app.name,
                 route_prefix=app.route_prefix,
             )

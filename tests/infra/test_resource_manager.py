@@ -36,6 +36,44 @@ def test_gpu_placement_group_cpus_can_be_configured(monkeypatch):
     assert _gpu_placement_group_cpus(node_cpu=192, nproc_per_node=2) == 16
 
 
+@pytest.mark.parametrize(('node_cpus', 'workers', 'cpus_per_worker', 'expected_cpus'), [
+    ([0], 1, 1, None),
+    ([1], 1, 1, None),
+    ([2], 1, 1, [1]),
+    ([2, 32], 1, 4, [4]),
+    ([32, 32], 9, 1, [8, 1]),
+])
+def test_cpu_placement_respects_worker_demand_and_node_budget(monkeypatch, node_cpus, workers, cpus_per_worker,
+                                                           expected_cpus):
+    import ray
+
+    bundles = []
+
+    def placement_group(specs):
+        bundles.extend(specs)
+        return SimpleNamespace(ready=lambda: True)
+
+    monkeypatch.setenv('TWINKLE_CPU_PG_CPUS_PER_PROC', str(cpus_per_worker))
+    monkeypatch.setattr(ray, 'nodes', lambda: [
+        {'NodeID': f'test-node-{index}', 'Alive': True, 'Resources': {'CPU': cpus}}
+        for index, cpus in enumerate(node_cpus)
+    ])
+    monkeypatch.setattr(ray, 'get', lambda value: value)
+    monkeypatch.setattr(ray, 'get_runtime_context', lambda: SimpleNamespace(gcs_address='test-gcs'))
+    monkeypatch.setattr(ray.util, 'placement_group', placement_group)
+    monkeypatch.setattr(ResourceManager, '_publish_addresses', _stub_publish_addresses)
+    groups = [DeviceGroup(name='numeric', ranks=workers, device_type='CPU')]
+
+    if expected_cpus is None:
+        with pytest.raises(AssertionError, match='Not enough nodes for CPU processes'):
+            ResourceManager(nproc_per_node=1, ncpu_proc_per_node=8, groups=groups)
+        assert not bundles
+    else:
+        manager = ResourceManager(nproc_per_node=1, ncpu_proc_per_node=8, groups=groups)
+        assert bundles == [{'CPU': cpus} for cpus in expected_cpus]
+        assert len(manager.get_group('numeric')) == workers
+
+
 @pytest.mark.parametrize('device_type', ['NPU', 'GPU'])
 def test_worker_device_order_preserves_group_allocation(monkeypatch, device_type):
     import ray

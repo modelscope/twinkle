@@ -42,8 +42,8 @@
         "label": "Base model",
         "type": "query",
         "datasource": {"type": "prometheus", "uid": "twinkle-mimir"},
-        "definition": "label_values({__name__=~\"twinkle_http_requests_total|twinkle_usage_requests_total\"}, base_model)",
-        "query": "label_values({__name__=~\"twinkle_http_requests_total|twinkle_usage_requests_total\"}, base_model)",
+        "definition": "label_values({__name__=~\"twinkle_http_requests_total|twinkle_usage_requests_total|twinkle_usage_output_tokens_total\"}, base_model)",
+        "query": "label_values({__name__=~\"twinkle_http_requests_total|twinkle_usage_requests_total|twinkle_usage_output_tokens_total\"}, base_model)",
         "refresh": 2,
         "includeAll": true,
         "allValue": ".*",
@@ -348,7 +348,7 @@
       "title": "Estimated accepted requests",
       "description": "Estimated increase across replicas. Each series needs two samples. Activity already included in its first sample can be missed.",
       "datasource": {"type": "prometheus", "uid": "twinkle-mimir"},
-      "gridPos": {"x": 0, "y": 38, "w": 8, "h": 5},
+      "gridPos": {"x": 0, "y": 38, "w": 6, "h": 5},
       "fieldConfig": {
         "defaults": {
           "unit": "short",
@@ -376,7 +376,7 @@
       "title": "Estimated input tokens",
       "description": "Estimated increase across replicas. Each series needs two samples. Activity already included in its first sample can be missed.",
       "datasource": {"type": "prometheus", "uid": "twinkle-mimir"},
-      "gridPos": {"x": 8, "y": 38, "w": 8, "h": 5},
+      "gridPos": {"x": 6, "y": 38, "w": 6, "h": 5},
       "fieldConfig": {
         "defaults": {
           "unit": "short",
@@ -398,12 +398,38 @@
       ]
     },
     {
+      "id": 38,
+      "type": "stat",
+      "title": "Estimated non-streaming output tokens",
+      "description": "Tokens in completed Twinkle and Tinker non-streaming sampling results. Grouped by base model across tenants. Each series needs two samples. Activity already included in its first sample can be missed.",
+      "datasource": {"type": "prometheus", "uid": "twinkle-mimir"},
+      "gridPos": {"x": 12, "y": 38, "w": 6, "h": 5},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "thresholds": {"mode": "absolute", "steps": [{"color": "blue", "value": null}]}
+        },
+        "overrides": []
+      },
+      "options": {"graphMode": "none", "colorMode": "value", "textMode": "value_and_name"},
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (base_model) (increase(twinkle_usage_output_tokens_total{base_model=~\"${base_model:regex}\"}[$__range]))",
+          "legendFormat": "{{base_model}}",
+          "instant": true,
+          "range": false
+        }
+      ]
+    },
+    {
       "id": 5,
       "type": "stat",
       "title": "Estimated execution seconds",
       "description": "Estimated increase across replicas. Each series needs two samples. Activity already included in its first sample can be missed.",
       "datasource": {"type": "prometheus", "uid": "twinkle-mimir"},
-      "gridPos": {"x": 16, "y": 38, "w": 8, "h": 5},
+      "gridPos": {"x": 18, "y": 38, "w": 6, "h": 5},
       "fieldConfig": {
         "defaults": {
           "unit": "s",

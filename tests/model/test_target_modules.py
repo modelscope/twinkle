@@ -8,12 +8,12 @@ import torch.nn as nn
 
 from twinkle.model.transformers.target_modules import (
     expand_modules_to_save,
-    expand_multimodal_lora_target,
     find_all_linears,
     find_embedding,
     find_layers,
     find_norm,
     get_multimodal_target_regex,
+    narrow_multimodal_all_linear,
 )
 
 
@@ -254,12 +254,12 @@ class TestConfigExpansionWrappers:
 
     def test_all_linear_matches_the_direct_regex(self):
         config = SimpleNamespace(target_modules='all-linear')
-        expand_multimodal_lora_target(_MultiModal(), config, _model_arch(), **self._FREEZE)
+        narrow_multimodal_all_linear(_MultiModal(), config, _model_arch(), **self._FREEZE)
         assert config.target_modules == get_multimodal_target_regex(_MultiModal(), _model_arch(), **self._FREEZE)
 
     def test_explicit_target_is_left_verbatim(self):
         config = SimpleNamespace(target_modules=['q_proj'])
-        expand_multimodal_lora_target(_MultiModal(), config, _model_arch(), **self._FREEZE)
+        narrow_multimodal_all_linear(_MultiModal(), config, _model_arch(), **self._FREEZE)
         assert config.target_modules == ['q_proj']
 
     def test_modules_to_save_expands_both_shorthands(self):

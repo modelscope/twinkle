@@ -20,6 +20,7 @@ def init_twinkle_runtime(
     """
     import twinkle
     from twinkle import DeviceMesh
+    from twinkle.infra import _torch_setup
 
     if is_mock:
         twinkle.initialize(
@@ -31,6 +32,7 @@ def init_twinkle_runtime(
         'nproc_per_node': nproc_per_node,
         'groups': [device_group],
         'lazy_collect': False,
+        'extra_torch_kwargs': _torch_setup.from_env(),
     }
     if ncpu_proc_per_node is not None:
         init_kwargs['ncpu_proc_per_node'] = ncpu_proc_per_node

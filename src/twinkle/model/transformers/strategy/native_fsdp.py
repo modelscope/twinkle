@@ -858,6 +858,12 @@ def _rebind_optimizer(optimizer: torch.optim.Optimizer, model: nn.Module) -> tor
         raise RuntimeError('Optimizer already has state. Create the optimizer after FSDP wrapping, '
                            'or reinitialize it before training.')
     name_to_param = dict(model.named_parameters())
+    # Params the model loader froze and host-offloaded (e.g. Qwen4Exp PLE n-gram table) are gone from
+    # the module tree; a full-param optimizer built before the offload still lists them, so drop exactly
+    # those rather than failing the rebind.
+    offloaded = set()
+    for module in model.modules():
+        offloaded |= getattr(module, '_swift_host_offloaded_params', set())
     ep_patched = any(getattr(module, '_ep_patched', False) for module in model.modules())
     if len(optimizer.param_groups) != 1 or 'param_names' in optimizer.param_groups[0]:
         for group in optimizer.param_groups:
@@ -868,6 +874,8 @@ def _rebind_optimizer(optimizer: torch.optim.Optimizer, model: nn.Module) -> tor
             for name in group['param_names']:
                 if name not in name_to_param:
                     if ep_patched and '.experts.' in name:
+                        continue
+                    if name in offloaded:
                         continue
                     raise RuntimeError(
                         f"NativeFSDPStrategy could not find parameter '{name}' when rebinding optimizer.")

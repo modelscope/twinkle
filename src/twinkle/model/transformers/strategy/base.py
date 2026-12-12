@@ -191,6 +191,10 @@ class TransformerStrategyBase(ABC):
         peft fills ``target_parameters`` only inside ``get_peft_model`` (after this hook), so ask
         peft's own in-place converter what the config will become, on a copy. DoRa and ``lora_bias``
         are refused; ``lora_dropout`` cannot apply to a parameter and is dropped with a warning.
+
+        This hook rewrites ``target_modules`` too: on peft < 0.22 it replaces the ``all-linear``
+        sentinel with an explicit name list. Whatever narrows that sentinel must therefore run
+        before this hook, not after.
         """
         from copy import deepcopy
         from peft import LoraConfig
