@@ -419,6 +419,25 @@ class RayHelper:
         RayHelper.add_config(_RANKS_KEY, getattr(manager, 'rank_placements', {}))
 
     @staticmethod
+    def _registry_timeout() -> float:
+        """Bound (seconds) on a registry call; ``TWINKLE_RAY_REGISTRY_TIMEOUT_S`` overrides.
+
+        Registry methods are dict mutations, so a wait that never resolves means the task is stuck,
+        not slow. Blocking on one is catastrophic beyond the call itself: eviction runs as a future
+        callback, so an unbounded wait there wedges ray's callback thread and every later ray call in
+        the process stops making progress (including teardown, whose ``shutdown`` promises every step
+        runs). A timeout abandons the call; ``release_workers`` then retains the worker ids for a
+        later cleanup attempt, as it intends.
+        """
+        env = os.environ.get('TWINKLE_RAY_REGISTRY_TIMEOUT_S')
+        if env:
+            value = float(env)
+            if value <= 0:
+                raise ValueError(f'TWINKLE_RAY_REGISTRY_TIMEOUT_S must be > 0, got {value}')
+            return value
+        return 120.0
+
+    @staticmethod
     def release_workers(actors):
         """Release process-owned replicas; retain failed handles for a later cleanup attempt."""
         import ray
@@ -453,7 +472,7 @@ class RayHelper:
             pending = list(RayHelper._released_worker_ids)
             if pending and RayHelper._registry is not None:
                 try:
-                    ray.get(RayHelper._registry.remove_actors.remote(pending))
+                    ray.get(RayHelper._registry.remove_actors.remote(pending), timeout=RayHelper._registry_timeout())
                 except BaseException as error:
                     failures.append(error)
                     get_logger().warning('Failed to remove released workers from the registry.', exc_info=True)
@@ -535,7 +554,7 @@ class RayHelper:
     def _registry_call(name: str, *args):
         import ray
         RayHelper.init_registry()
-        return ray.get(getattr(RayHelper._registry, name).remote(*args))
+        return ray.get(getattr(RayHelper._registry, name).remote(*args), timeout=RayHelper._registry_timeout())
 
     @staticmethod
     def add_or_get_config(key: str, value: Any):
