@@ -223,13 +223,12 @@ class NPU(Platform):
             # torch_npu can return a native _CUuuid, which RPC queues cannot pickle.
             return str(current_platform.get_device_uuid(device_id))
         except NotImplementedError:
-            # Prefer the stable PCIe Bus-Id from npu-smi so both peers compute the same IPC endpoint.
+            # PCIe Bus-Ids are unique within a node; identical servers may report the same address.
             bus_id = _get_npu_bus_id_from_npu_smi(device_id)
-            if bus_id:
-                return bus_id
             # A trainer and its vLLM worker may expose different visible-device lists.
             # Identify their common physical device, not the process-local index or mask.
-            raw = f'{socket.gethostname()}:{_resolve_ascend_physical_device_id(device_id)}'
+            physical_id = bus_id or _resolve_ascend_physical_device_id(device_id)
+            raw = f'{socket.gethostname()}:{physical_id}'
             return hashlib.sha1(raw.encode('utf-8')).hexdigest()[:16]
 
     @staticmethod

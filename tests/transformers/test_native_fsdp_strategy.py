@@ -57,6 +57,7 @@ def test_pre_ep_capture_only_keeps_the_loading_sources_real_weights(rank):
         assert strategy._rank0_pre_ep_full_state_dict.keys() == model.state_dict().keys()
         for name, tensor in model.state_dict().items():
             torch.testing.assert_close(strategy._rank0_pre_ep_full_state_dict[name], tensor)
+            assert strategy._rank0_pre_ep_full_state_dict[name].data_ptr() == tensor.data_ptr()
     else:
         assert strategy._rank0_pre_ep_full_state_dict == {}
 
@@ -94,6 +95,7 @@ def test_lazy_wrapping_rebinds_each_tenants_optimizer_without_other_parameters(t
     wrapper = SimpleNamespace(model=original, optimizer_group=groups, strategy=strategy,
                               model_arch={'language_model': [], 'vision_tower': [], 'aligner': []},
                               _model_wrapped=False, _enable_expert_parallel=False, sp_strategy=None,
+                              _prepare_model_for_training=lambda: None,
                               _maybe_apply_expert_parallel=lambda: None, _ensure_sp_strategy=lambda: None,
                               _ensure_gdn_padding_free_patch=lambda: None,
                               _rebind_lr_scheduler=TransformersModel._rebind_lr_scheduler,
@@ -192,6 +194,27 @@ def test_nonmaster_save_ignores_empty_gathered_optimizer_state(tmp_path):
     save.assert_not_called()
 
 
+@pytest.mark.parametrize('writer', [True, False])
+def test_ep_checkpoint_preserves_live_adam_slots(tmp_path, writer):
+    strategy = NativeFSDPStrategy(device_mesh=MagicMock(), enable_ep=False)
+    mesh = {'ep': MagicMock(), 'ep_fsdp': MagicMock()}
+    strategy.ep_fsdp_device_mesh = mesh
+    mesh['ep'].get_local_rank.return_value = 0
+    mesh['ep'].size.return_value = 2
+    mesh['ep_fsdp'].get_local_rank.return_value = 0 if writer else 1
+    model = torch.nn.Linear(3, 2)
+    optimizer = torch.optim.AdamW(model.parameters(), foreach=False)
+    model(torch.ones(1, 3)).sum().backward()
+    optimizer.step()
+    moment = optimizer.state[model.weight]['exp_avg']
+    module = 'twinkle.model.transformers.strategy.native_fsdp'
+    with patch(f'{module}._detect_ep_expert_names', return_value={'experts.lora_A.default.weight'}), \
+            patch(f'{module}.torch_util.to_local_tensor', side_effect=lambda value: value.clone()):
+        strategy.save_optimizer_checkpoint(model, optimizer, str(tmp_path / 'optimizer.pt'))
+    assert optimizer.state[model.weight]['exp_avg'] is moment
+    optimizer.step()
+
+
 def test_optimizer_restore_accepts_lazy_state_for_unused_parameters(tmp_path):
     strategy = NativeFSDPStrategy(device_mesh=MagicMock(), enable_ep=False)
     model = torch.nn.Sequential(torch.nn.Linear(3, 3), torch.nn.Linear(3, 1))
@@ -238,7 +261,7 @@ def test_nonmaster_restores_lazy_slots_from_broadcast_metadata():
 
     def broadcast_empty_states(payload, src):
         assert src == 0
-        payload[0] = {'1.weight'}
+        payload[:] = [None, {'1.weight'}]
 
     with patch('twinkle.model.transformers.strategy.native_fsdp.Platform.is_master', return_value=False), \
             patch('twinkle.model.transformers.strategy.native_fsdp.dist.is_initialized', return_value=True), \

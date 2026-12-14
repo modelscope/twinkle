@@ -11,6 +11,27 @@ from twinkle.model.transformers.strategy.native_fsdp import NativeFSDPStrategy
 from twinkle.model.transformers.transformers import TransformersModel
 
 
+@pytest.mark.parametrize('operation', ['resume', 'offload'])
+def test_first_state_access_materializes_deferred_shards(operation):
+    from unittest.mock import Mock
+
+    actor = object.__new__(TransformersModel)
+    torch.nn.Module.__init__(actor)
+    actor.model = torch.nn.Linear(1, 1)
+    actor.strategy = NativeFSDPStrategy(device_mesh=None, enable_ep=False)
+    actor.strategy.use_rank0_pretrained_broadcast = lambda: True
+    actor.optimizer_group = {'default': SimpleNamespace(gradient_accumulation_steps=1, optimizer=None)}
+    events = []
+    actor._lazy_wrap_model = lambda: events.append('wrap')
+    if operation == 'resume':
+        actor.load = Mock(side_effect=lambda *a, **kw: events.append('resume'))
+        actor.resume_from_checkpoint('checkpoint', adapter_name='default', resume_only_model=True)
+    else:
+        actor.strategy.offload_to_cpu = lambda *a: events.append('offload')
+        actor.offload_to_cpu()
+    assert events == ['wrap', operation]
+
+
 @pytest.mark.parametrize('weights_only', [True, False])
 def test_full_resume_restores_weights_and_optional_training_state(tmp_path, weights_only):
     model = torch.nn.Linear(1, 1, bias=False)

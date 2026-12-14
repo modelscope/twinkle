@@ -20,6 +20,7 @@ from twinkle.sampler.base import Sampler
 from twinkle.sampler.generation import attach_features
 from twinkle.template.contract import MediaBundle, engine_input_ids
 from twinkle.utils import FullWeightLoadError, Platform
+from .weight_transfer import validate_weight_receipts, weight_worker_rpc
 
 logger = get_logger()
 
@@ -120,9 +121,7 @@ class vLLMSampler(Sampler, CheckpointEngineMixin, VLLMDeltaSamplerMixin):
         # Create engine in the background event loop so all async operations
         # (including vLLM's internal background tasks) run in the same loop
         self.engine: VLLMEngine = self._run_in_loop(self._create_engine_async(VLLMEngine, model_id, engine_kwargs))
-        # fix: On NPU, monkey_patch_model can trigger Triton compatibility errors and abort sampler init.
-        # The patch is still applied unconditionally; a real NPU skip needs a platform branch here.
-        self._run_in_loop(self.engine.engine.collective_rpc('monkey_patch_model'))
+        self._run_in_loop(weight_worker_rpc(self.engine.engine, 'monkey_patch_model'))
 
         VLLMLoraWeights()(self)
 
@@ -575,7 +574,8 @@ class vLLMSampler(Sampler, CheckpointEngineMixin, VLLMDeltaSamplerMixin):
         if device is None:
             return None
         if getattr(self, '_direct_weight_targets', None) is None:
-            self._direct_weight_targets = self._run_in_loop(self.engine.engine.collective_rpc('weight_sync_metadata'))
+            self._direct_weight_targets = self._run_in_loop(
+                weight_worker_rpc(self.engine.engine, 'weight_sync_metadata'))
         return self._direct_weight_targets
 
     @remote_function(dispatch='all', lazy_collect=True, offload_blocking=True)
@@ -583,15 +583,20 @@ class vLLMSampler(Sampler, CheckpointEngineMixin, VLLMDeltaSamplerMixin):
     def receive_weights_direct(self, targets, *, auth_key='', base_sync_done=False, peft_config=None):
 
         async def receive():
-            await self.engine.engine.collective_rpc(
+            engine = self.engine.engine
+            replies = await weight_worker_rpc(
+                engine,
                 'update_weights_direct',
-                kwargs={
-                    'targets': targets,
-                    'auth_key': auth_key,
-                    'base_sync_done': base_sync_done,
-                    'peft_config': peft_config
-                })
-            if not base_sync_done:
+                targets=targets,
+                auth_key=auth_key,
+                base_sync_done=base_sync_done,
+                peft_config=peft_config)
+            parallel = getattr(getattr(engine, 'vllm_config', None), 'parallel_config', None)
+            if parallel is not None:
+                validate_weight_receipts(replies, parallel)
+            if base_sync_done and peft_config:
+                await self.engine.refresh_synced_lora()
+            else:
                 self.engine.invalidate_synced_lora()
 
         self._run_in_loop(receive())
@@ -632,7 +637,7 @@ class vLLMSampler(Sampler, CheckpointEngineMixin, VLLMDeltaSamplerMixin):
             # so that sample() can use it without per-request list_loras RPC.
             if base_sync_done and peft_config:
                 await self.engine.refresh_synced_lora()
-            elif not base_sync_done:
+            else:
                 # Base-model sync invalidates any previously synced LoRA.
                 self.engine.invalidate_synced_lora()
 

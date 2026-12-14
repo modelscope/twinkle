@@ -69,7 +69,10 @@ def test_npu_missing_vllm_prefers_bus_id(monkeypatch):
     monkeypatch.setitem(sys.modules, 'vllm.platforms', None)
     monkeypatch.setattr(npu, '_get_npu_bus_id_from_npu_smi', lambda device_id: '0000:9d:00.0')
 
-    assert npu.NPU.get_vllm_device_uuid(0) == '0000:9d:00.0'
+    monkeypatch.setattr(npu.socket, 'gethostname', lambda: 'node-a')
+    assert npu.NPU.get_vllm_device_uuid(0) == hashlib.sha1(b'node-a:0000:9d:00.0').hexdigest()[:16]
+    monkeypatch.setattr(npu.socket, 'gethostname', lambda: 'node-b')
+    assert npu.NPU.get_vllm_device_uuid(0) == hashlib.sha1(b'node-b:0000:9d:00.0').hexdigest()[:16]
 
 
 def test_npu_missing_vllm_without_smi_uses_hash_fallback(monkeypatch):

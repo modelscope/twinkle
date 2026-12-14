@@ -471,7 +471,10 @@ class HCCLCheckpointEngine(CheckpointEngine):
                 total_chunks += 1
 
                 if nbytes == total_nbytes and chunk_offset == 0:
-                    tensor = recv_buf[offset:offset + nbytes].view(dtype=dtype).view(shape)
+                    raw = recv_buf[offset:offset + nbytes]
+                    if offset % dtype.itemsize:
+                        raw = raw.clone()
+                    tensor = raw.view(dtype=dtype).view(shape)
                     yield name, tensor
                     total_params += 1
                     continue

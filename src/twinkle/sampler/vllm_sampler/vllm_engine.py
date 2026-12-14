@@ -2,6 +2,7 @@
 import asyncio
 import contextlib
 import inspect
+import json
 import os
 import torch
 import uuid
@@ -319,7 +320,7 @@ class VLLMEngine(BaseSamplerEngine):
             'enable_prefix_caching': self.enable_prefix_caching,
         }
 
-        if self.tensor_parallel_size > 1:
+        if self.tensor_parallel_size > 1 or self.engine_kwargs.get('pipeline_parallel_size', 1) > 1:
             engine_config['distributed_executor_backend'] = 'mp'
 
         if self.max_model_len is not None:
@@ -776,6 +777,7 @@ class VLLMEngine(BaseSamplerEngine):
             )
         else:
             self._synced_lora_request = None
+            raise RuntimeError('The published LoRA adapter is missing from the rollout engine.')
 
     def invalidate_synced_lora(self) -> None:
         """Clear the cached synced LoRA request; called before a base-model weight sync that
@@ -829,6 +831,8 @@ class VLLMEngine(BaseSamplerEngine):
         if not os.path.exists(config_path):
             raise FileNotFoundError(f'adapter_config.json not found in {lora_path}')
 
+        with open(config_path) as f:
+            fused_experts = json.load(f).get('twinkle_fused_expert_lora', False)
         lora_int_id = self._generate_lora_id()
         lora_name = str(lora_int_id)
 
@@ -836,6 +840,9 @@ class VLLMEngine(BaseSamplerEngine):
             lora_name=lora_name,
             lora_int_id=lora_int_id,
             lora_path=lora_path,
+            **({
+                'is_3d_lora_weight': True
+            } if fused_experts else {}),
         )
 
         logger.info(f'Loading LoRA from {lora_path}')
@@ -917,7 +924,8 @@ class VLLMEngine(BaseSamplerEngine):
         await self.engine.reset_encoder_cache()
 
     async def get_state_keys(self) -> List[str]:
-        results = await self.engine.collective_rpc('get_state_keys')
+        from .weight_transfer import weight_worker_rpc
+        results = await weight_worker_rpc(self.engine, 'get_state_keys')
         all_keys = set()
         for r in results:
             all_keys.update(r)

@@ -217,19 +217,26 @@ class TwinkleWorkerExtension:
         peft_config: Optional[Dict] = None,
         base_sync_done: bool = False,
         use_shm: bool = False,
-        zmq_handle: Optional[str] = None,
+        zmq_handle: str | list[str] | None = None,
         auth_key: str = '',
         independent: bool = False,
-    ) -> None:
+    ) -> dict:
         """Receive one complete bucketed sync, including expert layout restoration."""
         with self._reload_moe_weights(peft_config, base_sync_done):
-            self._receive_weights_from_ipc(
+            received = self._receive_weights_from_ipc(
                 peft_config=peft_config,
                 base_sync_done=base_sync_done,
                 use_shm=use_shm,
                 zmq_handle=zmq_handle,
                 auth_key=auth_key,
                 independent=independent)
+
+        parallel = getattr(getattr(self, 'vllm_config', None), 'parallel_config', None)
+        return {
+            'dp': int(getattr(parallel, 'data_parallel_index', 0) or 0),
+            'rank': getattr(self, 'rank', 0),
+            'count': received
+        }
 
     def _receive_weights_from_ipc(
         self,
@@ -239,7 +246,7 @@ class TwinkleWorkerExtension:
         zmq_handle,
         auth_key,
         independent,
-    ) -> None:
+    ) -> int:
         """Receive and load weights via ZMQ + device IPC/SHM, in buckets.
 
         In the shared-bucket path only TP rank 0 talks to the sender; it broadcasts the IPC handle and
@@ -275,7 +282,7 @@ class TwinkleWorkerExtension:
         # Per-worker direct senders use local IPC and need no TP control collectives.
         if independent:
             tp_size = 1
-        is_driver = independent or (tp_rank == 0)
+        is_driver = tp_rank % tp_size == 0
         # Shared TP receivers also finish loading and barrier before acknowledging reuse.
         borrow_bucket = (not use_shm and not (peft_config and base_sync_done)
                          and getattr(self, '_quant_reload_state', None) is None
@@ -290,6 +297,11 @@ class TwinkleWorkerExtension:
         else:
             cpu_group = None
             broadcast_src = 0
+
+        if isinstance(zmq_handle, list):
+            parallel = self.vllm_config.parallel_config
+            group_index = parallel.data_parallel_index * parallel.pipeline_parallel_size + tp_rank // tp_size
+            zmq_handle = zmq_handle[group_index]
 
         def _broadcast_obj(obj):
             """Broadcast a picklable object from TP rank 0 to all TP ranks."""
@@ -331,8 +343,7 @@ class TwinkleWorkerExtension:
             if isinstance(comm_metadata, dict) and comm_metadata.get('empty') is True:
                 if is_driver:
                     socket.send(b'')
-                    socket.close()
-                return
+                return 0
 
             if not use_shm:
                 handle = comm_metadata
@@ -369,6 +380,9 @@ class TwinkleWorkerExtension:
             partial_tensors: dict = {}
             lora_bucket_accum: list[tuple[str, torch.Tensor]] = []
             lora_mode = bool(peft_config and base_sync_done)
+            # Full expert adapters can span many buckets; keep them off the NPU until installation.
+            stage_lora_on_cpu = lora_mode and buffer.device.type == 'npu'
+            count = 0
             while True:
                 # Only the driver receives bucket metadata from VLLMEngine.
                 if is_driver:
@@ -417,8 +431,8 @@ class TwinkleWorkerExtension:
                     raw_u8 = buffer[offset:offset + nbytes]
 
                     if nbytes == total_nbytes and chunk_offset == 0:
-                        if use_shm:
-                            cpu_u8 = raw_u8.clone()
+                        if use_shm or stage_lora_on_cpu:
+                            cpu_u8 = raw_u8.to('cpu', copy=True)
                             tensor = cpu_u8.view(dtype=dtype).view(shape)
                         else:
                             tensor = raw_u8.view(dtype=dtype).view(shape)
@@ -438,7 +452,8 @@ class TwinkleWorkerExtension:
                         # Colocated low-headroom sync: the assembly buffer may exceed free GPU memory;
                         # fall back to CPU so the receive completes (the copy_ below crosses devices).
                         try:
-                            assembly = torch.empty(total_nbytes, dtype=torch.uint8, device=buffer.device)
+                            assembly = torch.empty(
+                                total_nbytes, dtype=torch.uint8, device='cpu' if stage_lora_on_cpu else buffer.device)
                         except torch.OutOfMemoryError:
                             logger.warning(f'the {total_nbytes}-byte assembly buffer for received weight {name!r} '
                                            'does not fit in free device memory; assembling it on the CPU instead, '
@@ -469,7 +484,7 @@ class TwinkleWorkerExtension:
 
                     if state['received'] == state['total']:
                         assembled = state['buffer'].view(dtype=state['dtype']).view(state['shape'])
-                        if use_shm:
+                        if use_shm or stage_lora_on_cpu:
                             tensor = assembled
                         elif borrow_bucket:
                             tensor = assembled
@@ -484,6 +499,7 @@ class TwinkleWorkerExtension:
                         weights.append((name, tensor))
                         del partial_tensors[name]
 
+                count += len(weights)
                 if borrow_bucket:
                     # The sender may overwrite its bucket as soon as it gets the ACK.
                     # Finish loading views (including asynchronous copies) BEFORE that ACK.
@@ -559,6 +575,7 @@ class TwinkleWorkerExtension:
             gc.collect()
             Torch.empty_cache()
         Torch.ipc_collect()
+        return count
 
     def load_synced_weights(
         self,
@@ -655,6 +672,8 @@ class TwinkleWorkerExtension:
             from twinkle.patch.vllm_lora_weights import TensorLoRARequest
 
             converted = {self._convert_peft_to_vllm_lora_name(n): t for n, t in weights}
+            fused_experts = peft_config.get('twinkle_fused_expert_lora', False)
+            request_options = {'is_3d_lora_weight': True} if fused_experts else {}
             lora_request = TensorLoRARequest(
                 lora_name=VLLM_LORA_NAME,
                 lora_int_id=VLLM_LORA_INT_ID,
@@ -662,8 +681,10 @@ class TwinkleWorkerExtension:
                 peft_config=peft_config,
                 lora_tensors=converted,
                 load_inplace=True,
+                **request_options,
             )
-            self.add_lora(lora_request)
+            if self.add_lora(lora_request) is False:
+                raise RuntimeError('vLLM did not install the published LoRA adapter.')
         else:
             # Base model mode — weights arrive in canonical HF format
             converted = [(n, t) for n, t in weights
@@ -695,12 +716,15 @@ class TwinkleWorkerExtension:
         }
         if not wrapped:
             return weights
+        from twinkle.patch.vllm_moe_loader import wrapped_expert_weight_name
+
         groups: Dict[str, List[Tuple[str, torch.Tensor]]] = {}
         remaining: List[Tuple[str, torch.Tensor]] = []
         for name, tensor in weights:
+            relative_name = wrapped_expert_weight_name(self.model_runner.model, name)
             for prefix in wrapped:
-                if name.startswith(prefix + '.'):
-                    groups.setdefault(prefix, []).append((name[len(prefix) + 1:], tensor))
+                if relative_name.startswith(prefix + '.'):
+                    groups.setdefault(prefix, []).append((relative_name[len(prefix) + 1:], tensor))
                     break
             else:
                 remaining.append((name, tensor))

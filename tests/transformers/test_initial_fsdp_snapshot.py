@@ -63,6 +63,7 @@ def _save_initial_snapshot(rank, directory, ep_size, export_first=False):
         # Keep device helpers on CPU even when the host has an accelerator.
         with patch.object(Platform, 'get_local_device', return_value='cpu'), \
                 patch.object(Platform, 'device_backend', return_value='gloo'), \
+                patch.object(native_fsdp.socket, 'gethostname', return_value=f'node-{rank // 2}'), \
                 patch.object(Torch, '_device_module', return_value=None):
             initialize(mode='local', global_device_mesh=mesh,
                        groups=[DeviceGroup(name='default', ranks=list(range(world_size)), device_type='cpu')])
@@ -83,7 +84,7 @@ def _save_initial_snapshot(rank, directory, ep_size, export_first=False):
             wrapper.add_adapter_to_model('default', lora)
             wrapper.set_optimizer('AdamW', lr=1e-4)
             assert not wrapper._model_wrapped
-            assert any(parameter.is_meta for parameter in wrapper.model.parameters()) == (rank != 0)
+            assert any(parameter.is_meta for parameter in wrapper.model.parameters()) == (rank % 2 != 0)
 
             experts = _detect_ep_expert_names(wrapper.model)
             expected_shapes = {}
@@ -114,6 +115,7 @@ def _save_initial_snapshot(rank, directory, ep_size, export_first=False):
                 path = wrapper.save('v0', output_dir=str(Path(directory) / 'snapshots'),
                                     adapter_name='default', save_optimizer=False)
             assert wrapper._model_wrapped
+            assert wrapper.strategy._rank0_pre_ep_full_state_dict is None
             assert all(not parameter.is_meta for parameter in wrapper.model.parameters())
             optimizer = wrapper.optimizer_group['default'].optimizer
             assert all(not parameter.is_meta for group in optimizer.param_groups for parameter in group['params'])

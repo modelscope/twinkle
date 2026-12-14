@@ -87,10 +87,9 @@ def ep_forward(
     (once per experts instance, as reasons may differ per MoE block).
     """
     if permuted_tokens.numel() == 0:
-        # Preserve the autograd edge to token_pre_all2all. Returning a new
-        # empty tensor can make this rank skip the matching backward
-        # all-to-all, causing EP collective order divergence.
-        return permuted_tokens
+        # Another rank may have tokens. Keep both the token all-to-all and
+        # the packed weight reduce-scatter in this rank's backward graph.
+        return permuted_tokens + experts_mod.gate_up_proj[:0].sum() + experts_mod.down_proj[:0].sum()
 
     global _PATH_LOGGED, _WARN_LOGGED
     ineligible: list[str] = []

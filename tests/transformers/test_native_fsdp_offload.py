@@ -102,10 +102,9 @@ def test_failed_reload_can_be_retried(strategy, monkeypatch):
 
 def test_failed_synchronize_keeps_pending_reload(strategy, monkeypatch):
     module = PlacementModule('cuda:0')
-    monkeypatch.setattr(torch.cuda, 'is_available', lambda: True)
-    monkeypatch.setattr(torch.cuda, 'empty_cache', lambda: None)
+    from twinkle.utils.framework import Torch
     synchronize = Mock(side_effect=[RuntimeError('synchronize failed'), None])
-    monkeypatch.setattr(torch.cuda, 'synchronize', synchronize)
+    monkeypatch.setattr(Torch, 'synchronize', synchronize)
     strategy.offload_to_cpu(module)
     with pytest.raises(RuntimeError, match='synchronize failed'):
         strategy.reload_to_gpu(module)

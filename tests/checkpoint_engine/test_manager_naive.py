@@ -600,3 +600,52 @@ def test_colocate_mode_configures_actor_backends(monkeypatch):
     assert manager.backend_cls is backend
     assert manager.backend == 'ipc'
     assert configured == ['ipc', 'ipc']
+
+
+def test_vllm_sync_sends_base_then_adapter_one_round_per_call():
+    model = _Model(lambda call: [('adapter' if call['base_sync_done'] else 'base', 1)])
+    sampler = _Sampler()
+    sampler.direct_weight_sync_metadata = lambda: []
+    sampler.checkpoint_transfer_capabilities = lambda: dict(direct_stream=True, device_type='NPU')
+    manager = CheckpointEngineManager(model, sampler, mode='naive')
+    assert manager.sync_weights(False) is None
+    assert [w[0][0] for w in sampler.loaded] == ['base']
+    assert sampler.gate == ['pause', 'receive', 'resume']
+    sampler.fail = RuntimeError('worker failed')
+    with pytest.raises(RuntimeError, match='worker failed'):
+        manager.sync_weights(False)
+    assert manager.version() == 1 and sampler.gate[-3:] == ['pause', 'receive', 'resume']
+    sampler.fail = None
+    manager.sync_weights(False)
+    manager.sync_weights(False)
+    assert manager.version() == 3
+    assert [w[0][0] for w in sampler.loaded] == ['base', 'adapter', 'adapter']
+    assert model.peft_config_calls == 1
+
+
+def test_standalone_lora_publication_restores_both_rounds(monkeypatch):
+    from types import SimpleNamespace
+
+    model, sampler = _Model([]), _Sampler()
+    sampler.direct_weight_sync_metadata = lambda: []
+    sampler.checkpoint_transfer_capabilities = lambda: dict(direct_stream=True, device_type='NPU')
+    rounds = []
+    model.send_weights = lambda **kwargs: rounds.append(kwargs)
+    model.prepare_checkpoint_engine = lambda *args: {}
+    sampler.prepare_checkpoint_engine = lambda *args: None
+    model.init_checkpoint_process_group = sampler.init_checkpoint_process_group = lambda *a, **kw: None
+    model.finalize_checkpoint_engine = sampler.finalize_checkpoint_engine = lambda: None
+    sampler.receive_weights = lambda **kwargs: None
+    backend = SimpleNamespace(backend_name='hccl', build_topology=lambda *args: ({}, {}))
+    monkeypatch.setattr(CheckpointEngineManager, 'decide_backend_engine', staticmethod(lambda *a, **kw: backend))
+    monkeypatch.setattr(CheckpointEngineManager, '_activate_checkpoint_channel', lambda *a: ('replica',))
+    manager = CheckpointEngineManager(model, sampler, mode='standalone', platform='NPU')
+    manager.sync_weights(False)
+    state = manager.state_dict()
+    manager.sync_weights(False)
+    manager = CheckpointEngineManager(model, sampler, mode='standalone', platform='NPU')
+    manager.load_state_dict(state)
+    manager.sync_weights(False)
+    manager.sync_weights(False)
+    assert manager.version() == 3
+    assert [kw['base_sync_done'] for kw in rounds] == [False, True, False, True]
