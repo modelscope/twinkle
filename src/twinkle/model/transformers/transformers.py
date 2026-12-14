@@ -369,7 +369,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             ddp_config: Dict[str, Any] = None,
             fsdp_config: Dict[str, Any] = None,
             grad_scaler_config: Dict[str, Any] = None,
-            memory_efficient_init: bool = False,
+            memory_efficient_init: Optional[bool] = None,
             deepspeed_config: Dict[str, Any] = None,
             model_loader: Optional[ModelLoaderProtocol] = None,
             gradient_checkpointing: bool = True,
@@ -403,6 +403,11 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         for _role in ('language_model', 'vision_tower', 'aligner'):
             _value = self.model_arch.get(_role)
             self.model_arch[_role] = [_value] if isinstance(_value, str) else list(_value or [])
+        # The preset only applies to pretrained models with a weight-free constructor.
+        if memory_efficient_init is None:
+            can_build_empty = model_loader is None or callable(getattr(model_loader, 'build_model_from_config', None))
+            if model_id is None or not can_build_empty:
+                memory_efficient_init = False
         self._memory_efficient_init = memory_efficient_init
         self._router_replay_enabled = bool(kwargs.pop('enable_router_replay', False))
         self._router_replay_applied = False
@@ -712,7 +717,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                     ddp_config=self._ddp_config,
                     fsdp_config=self._fsdp_config,
                     device_mesh=self.device_mesh,
-                    memory_efficient_init=self._memory_efficient_init)
+                    memory_efficient_init=bool(self._memory_efficient_init))
 
         # Sequence parallel ("ulysses") is derived from dp/fsdp ranks; it does not change world size.
         # We construct `sp_strategy` after the underlying HF model is initialized (see __init__).

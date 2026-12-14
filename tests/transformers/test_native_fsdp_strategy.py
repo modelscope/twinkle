@@ -326,3 +326,22 @@ def test_distributed_optimizer_load_keeps_rank_zero_broadcast():
         save_options = strategy._prepare_optimizer_state_dict_options(for_load=False)
     assert load_options.broadcast_from_rank0
     assert not save_options.broadcast_from_rank0
+
+
+@pytest.mark.parametrize('device,preset,explicit,expected', [
+    ('npu', True, None, True),
+    ('npu', False, None, False),
+    ('npu', None, None, False),
+    ('npu', True, False, False),
+    ('npu', False, True, True),
+    ('cuda', True, None, False),
+    ('cuda', False, True, True),
+])
+def test_native_fsdp_pretrained_loading_precedence(monkeypatch, device, preset, explicit, expected):
+    monkeypatch.setattr(native_fsdp.Platform, 'device_prefix', lambda: device)
+    config = {} if preset is None else {'cpu_ram_efficient_loading': preset}
+    strategy = NativeFSDPStrategy(device_mesh=MagicMock(), enable_ep=False, fsdp_config=config,
+                                  memory_efficient_init=explicit)
+    assert strategy.use_rank0_pretrained_broadcast() is expected
+    strategy.device_mesh = None
+    assert not strategy.use_rank0_pretrained_broadcast()
