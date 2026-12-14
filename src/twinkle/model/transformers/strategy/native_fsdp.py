@@ -39,7 +39,7 @@ class NativeFSDPStrategy(TransformerStrategyBase):
                  device_mesh: Optional[DeviceMesh] = None,
                  mixed_precision: Literal['no', 'fp8', 'fp16', 'bf16'] = 'bf16',
                  fsdp_config: Dict[str, Any] = None,
-                 memory_efficient_init: Optional[bool] = None,
+                 memory_efficient_init: bool = False,
                  enable_ep: bool = True,
                  ep_size: Optional[int] = None):
         self.device_mesh = device_mesh
@@ -49,11 +49,6 @@ class NativeFSDPStrategy(TransformerStrategyBase):
         # validated) once at construction; empty means the mixed_precision string alone rules.
         self._mp_overrides = parse_mp_overrides(self.fsdp_config.get('mixed_precision'))
         _check_mp_dtypes(mixed_precision, self._mp_overrides)
-        # On Ascend, staggered full checkpoint reads can time out HCCL initialization.
-        # An explicit constructor choice (including False) takes precedence over the preset.
-        if memory_efficient_init is None:
-            memory_efficient_init = (
-                self.fsdp_config.get('cpu_ram_efficient_loading', False) and Platform.device_prefix() == 'npu')
         self._memory_efficient_init = memory_efficient_init
         self.enable_ep = enable_ep
         self.ep_fsdp_device_mesh = self._build_ep_fsdp_device_mesh(ep_size) if enable_ep else None
