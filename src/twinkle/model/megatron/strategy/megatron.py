@@ -189,7 +189,10 @@ class MegatronStrategy:
                 _default_pg = _dist.distributed_c10d._get_default_group()
                 if getattr(_default_pg, 'bound_device_id', None) is not None:
                     _default_pg.bound_device_id = None
-        mpu.initialize_model_parallel(**init_kwargs)
+        if mpu.model_parallel_is_initialized():
+            self._check_reused_model_parallel(mpu, parallel_kwargs)
+        else:
+            mpu.initialize_model_parallel(**init_kwargs)
         from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
         model_parallel_cuda_manual_seed(self.seed)
         self.config = self.get_model_config(self.hf_config, parallel_kwargs, **kwargs)
@@ -197,6 +200,19 @@ class MegatronStrategy:
         self._check_fsdp()
         if nccl_comm_warmup:
             self._warmup_communicators()
+
+    def _check_reused_model_parallel(self, mpu, parallel_kwargs):
+        current = {
+            'tensor_model_parallel_size': mpu.get_tensor_model_parallel_world_size(),
+            'pipeline_model_parallel_size': mpu.get_pipeline_model_parallel_world_size(),
+            'context_parallel_size': mpu.get_context_parallel_world_size(),
+            'expert_model_parallel_size': mpu.get_expert_model_parallel_world_size(),
+            'expert_tensor_parallel_size': mpu.get_expert_tensor_parallel_world_size(),
+            'virtual_pipeline_model_parallel_size': mpu.get_virtual_pipeline_model_parallel_world_size(),
+        }
+        if current != parallel_kwargs:
+            raise ValueError('Cannot reuse initialized Megatron model-parallel groups with a different layout: '
+                             f'requested={parallel_kwargs}; active={current}.')
 
     def _check_fsdp(self):
         """Reject Megatron-FSDP combinations that cannot work, rather than silently rewriting

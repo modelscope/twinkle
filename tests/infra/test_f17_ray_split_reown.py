@@ -25,14 +25,24 @@ def _ray_local():
 
 
 def test_split_slices_the_collected_value_in_one_projection():
-    handle = LazyCollect([ray.put([10, 20, 30, 40])], 'first', _collect_func, None)
-    parts = handle.split([slice(0, 2), slice(2, 4)])
+    handle = LazyCollect([ray.put(list(range(6)))], 'first', _collect_func, None)
+    parts = handle.split([slice(0, 4), slice(4, 6)])
     assert len(parts) == 2
     assert all(isinstance(part, LazyCollect) for part in parts)
-    assert parts[0].result() == [10, 20]
-    assert parts[1].result() == [30, 40]
+    assert parts[0].result() == [0, 1, 2, 3]
+    assert parts[1].result() == [4, 5]
     # the source handle was not consumed by the split
-    assert handle.result() == [10, 20, 30, 40]
+    assert handle.result() == list(range(6))
+
+
+def test_uncollected_keeps_one_lazy_handle_per_worker_result():
+    handle = LazyCollect([ray.put([10, 20]), ray.put([30, 40])], 'none', _collect_func, None)
+
+    shards = handle.uncollected()
+
+    assert len(shards) == 2
+    assert all(isinstance(shard, LazyCollect) for shard in shards)
+    assert [shard.result() for shard in shards] == [[10, 20], [30, 40]]
 
 
 def test_split_supports_int_indices():

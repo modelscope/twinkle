@@ -14,6 +14,7 @@ from twinkle.data_format import InputFeature, Trajectory
 from twinkle.perf import timed
 from twinkle.protocol.routed_experts import decode_routed_experts
 from twinkle.utils.transformers_utils import is_flash_attention_implementation
+from .precollate import PrecollateMixin, is_precollated_batch
 from .tasks import get_task_spec
 
 
@@ -90,7 +91,7 @@ def _record_collated(inputs, padding_side: str) -> None:
 
 
 @remote_class()
-class InputProcessor:
+class InputProcessor(PrecollateMixin):
     padding_map = {
         'input_ids': 0,
         'mm_token_type_ids': 0,
@@ -146,8 +147,7 @@ class InputProcessor:
         'mm_token_type_ids',
         'second_per_grid_ts',
     } | VLM_CONCAT_FIELDS)
-    # Token columns ``pad_cp`` right-pads to the sequence alignment; pad values from
-    # ``padding_map`` are loss-neutral (labels -100, loss_scale 0, position_ids -1).
+    # ``pad_cp`` aligns these token columns with loss-neutral values from ``padding_map``.
     _SEQ_ALIGN_FIELDS = (
         'input_ids',
         'position_ids',
@@ -167,11 +167,8 @@ class InputProcessor:
         **kwargs,
     ):
         self.device_mesh = device_mesh
-        #: Kernel alignment every sequence's token count must reach (megatron fp8/fp4 GEMMs: 16
-        #: delayed/tensorwise, 32 mxfp8, 128 blockwise);
-        #: ``pad_cp`` combines it with CP / SP. None or 1 disables it.
+        #: Required token alignment for megatron fp8/fp4 GEMMs; None or 1 disables it.
         self.seq_align_to = int(seq_align_to) if seq_align_to and seq_align_to > 1 else None
-        # right is always used in training, and is fit for megatron
         self.padding_side = kwargs.get('padding_side', 'right')
         self.padding_free = padding_free
         self.framework = framework
@@ -192,6 +189,8 @@ class InputProcessor:
     @remote_function()
     @timed
     def __call__(self, inputs: InputFeature | list[InputFeature], **kwargs) -> InputFeature | list[InputFeature]:
+        if isinstance(inputs, list) and inputs and all(is_precollated_batch(item) for item in inputs):
+            return self._process_precollated_list(inputs, **kwargs)
         for pipe in self.process_pipeline:
             inputs = pipe(inputs, **kwargs)
         _record_collated(inputs, self.padding_side)
@@ -202,13 +201,15 @@ class InputProcessor:
             return inputs[0]
         else:
             for _input in inputs:
-                if 'position_ids' in _input and _input['position_ids'] is not None and _input['position_ids'].dim() > 2:
-                    # megatron needs 3, 1, N
-                    _input['position_ids'] = _input['position_ids'][1:]
+                position_ids = _input.get('position_ids')
+                # A 4-axis layout carries a leading text-axis row; mrope's native three axes stay intact.
+                if position_ids is not None and position_ids.dim() > 2 and position_ids.shape[0] > 3:
+                    _input['position_ids'] = position_ids[1:]
             return inputs
 
     def prepare_inputs(self, inputs: list[InputFeature] | InputFeature, **kwargs) -> list[InputFeature]:
         metadata_keys = Trajectory.__annotations__.keys() - InputFeature.__annotations__.keys()
+        move_to_device = kwargs.get('to_device', True)
 
         def to_tensor(_input):
             metadata = metadata_keys | set(_input.get('_trajectory_columns', ()))
@@ -220,8 +221,7 @@ class InputProcessor:
                 if key == 'routed_experts' and not isinstance(value, (np.ndarray, torch.Tensor, list)):
                     # A sampler on the wire hands the compact envelope; widen it here.
                     value = decode_routed_experts(value)
-                # Ray/pyarrow/datasets.map can yield numpy or list scalars; normalize to tensors
-                # so tensor ops like labels != ignore_index or .to(device) work.
+                # Normalize numpy/list scalars so tensor operations work.
                 if has_image_positions and key in self._IMAGE_PATCH_FIELDS:
                     if value is None:
                         continue
@@ -235,8 +235,7 @@ class InputProcessor:
                     value = torch.tensor(value)
                 elif (key == 'labels' and isinstance(value, (int, float, np.number))
                       and not isinstance(value, (bool, np.bool_))):
-                    # seq_cls/regression/reranker emit ONE scalar label per sequence; wrap it as a
-                    # 1-element tensor so it rides the tensor path (bool excluded: subclasses int).
+                    # Scalar sequence labels become one-element tensors; bool is excluded.
                     value = torch.tensor([value])
                 elif key == 'position_ids' and not isinstance(value, torch.Tensor):
                     if value is None:
@@ -251,7 +250,8 @@ class InputProcessor:
                         value = [torch.tensor(v) for v in value]
                         value = torch.cat(value, dim=0)
                 if isinstance(value, torch.Tensor):
-                    value = value.to(Platform.get_local_device())
+                    if move_to_device:
+                        value = value.to(Platform.get_local_device())
                     if value.dim() == 1:
                         value = value.unsqueeze(0)
                 _input[key] = value

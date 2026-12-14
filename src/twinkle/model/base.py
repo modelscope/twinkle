@@ -433,7 +433,11 @@ class TrainableModel(ABC):
         ...
 
     @abstractmethod
-    def clip_grad_and_step(self, max_grad_norm: float = 1.0, norm_type=2, **kwargs) -> None:
+    def clip_grad_and_step(self,
+                           max_grad_norm: float = 1.0,
+                           norm_type=2,
+                           return_metrics: bool = False,
+                           **kwargs) -> Optional[Dict[str, Any]]:
         ...
 
     @abstractmethod

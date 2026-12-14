@@ -139,6 +139,15 @@ class LazyCollect:
             self._completion_future = self._completion_ref.future()
         self._completion_future.add_done_callback(lambda _: fn(self))
 
+    def uncollected(self):
+        """Return one lazy handle per worker result without collecting or merging them."""
+        import ray
+        self._notify_read()
+        return [
+            LazyCollect([ref], 'none', self._collect_func, self.device_mesh, timeout=self._timeout) if isinstance(
+                ref, ray.ObjectRef) else ref for ref in self._futures
+        ]
+
     def _project(self, operation, *arguments):
         """Project the return value remotely; the caller retains only the selected reference."""
         self._notify_read()

@@ -43,6 +43,12 @@ class MicroBatchConfig:
         )
         if not any(name in kwargs for name in option_names):
             return None
+        if 'micro_batch_size' in kwargs and kwargs['micro_batch_size'] is None:
+            if kwargs.get('dynamic_batching') or kwargs.get('max_tokens_per_micro_batch') is not None:
+                raise ValueError('micro_batch_size is required when configuring micro-batching')
+            for name in option_names:
+                kwargs.pop(name, None)
+            return None
         if 'micro_batch_size' not in kwargs:
             raise ValueError('micro_batch_size is required when configuring micro-batching')
         return cls(
