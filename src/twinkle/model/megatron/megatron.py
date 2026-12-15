@@ -34,13 +34,14 @@ from twinkle.loss import CrossEntropyLoss, Loss
 from twinkle.metric import LossMetric, Metric, TrainMetric
 from twinkle.model.base import ModelLoaderProtocol, TrainableModel, rotate_checkpoints, stage_checkpoint_args
 from twinkle.model.micro_batch import (MicroBatchConfig, agree_micro_batch_count, equalize_packed_micro_batch_plan,
-                                       plan_micro_batches_contiguous, sequence_length)
+                                       global_loss_normalizer, plan_micro_batches_contiguous,
+                                       precollated_micro_batch_scales, sequence_length, slice_loss_kwargs)
 from twinkle.model.optimizer_group import BaseOptimizerGroup, TrainStatus
 from twinkle.model.reference import ReferenceLogpsMixin, resolve_reference_merge, run_reference_forward
 from twinkle.model.tasks import _generative_reranker_score, get_task_spec_obj
 from twinkle.patch import Patch, apply_context, apply_patch
 from twinkle.perf import timed
-from twinkle.processor import InputProcessor
+from twinkle.processor import InputProcessor, is_precollated_batch
 from twinkle.processor.tasks import get_task_spec
 from twinkle.template import Template
 from twinkle.template.utils import construct_template
@@ -752,8 +753,6 @@ class MegatronModel(
         # megatron's calculate_loss is a raise, so eval_loss depends on forward_only computing it here.
         compute_loss = kwargs.pop('compute_loss', not (forward_only and disable_lora))
         task = kwargs.pop('task', 'causal_lm')
-        single_schedule_reference = resolve_reference_merge(
-            self, inputs, kwargs, forward_only=forward_only, adapter_name=adapter_name, task=task)
         return_logits = kwargs.pop(
             'return_logits', False) or 'logits' in output_fields or (task == 'value' and 'values' in output_fields)
         # MoE routing replay (R2/R3): the driver passes the MODE scalar, resolved below to this
@@ -776,10 +775,6 @@ class MegatronModel(
             if sharding_strategy in {'optim_grads', 'optim_grads_params'}:
                 raise ValueError('Deferred backward is not supported by Megatron-FSDP with gradient sharding '
                                  f'({sharding_strategy}); use data_parallel_sharding_strategy="no_shard" or "optim".')
-        completing_pending = False
-        if not forward_only:
-            completing_pending = optimizer_config.prepare_backward_transaction(finalize_gradients, loss_weight)
-        transactional = not forward_only and (not finalize_gradients or completing_pending)
         if (isinstance(inputs, dict) and self._not_encoded(inputs)) or (isinstance(inputs, list)
                                                                         and self._not_encoded(inputs[0])):
             # Trajectory or List[Trajectory]
@@ -790,12 +785,23 @@ class MegatronModel(
             inputs = optimizer_config.template.batch_encode(inputs)  # noqa
         if isinstance(inputs, dict):
             inputs = [inputs]
+        precollated = all(is_precollated_batch(item) for item in inputs)
+        completing_pending = not forward_only and optimizer_config.pending_backward
+        transactional = not forward_only and (not finalize_gradients or completing_pending)
+        if transactional and precollated and loss_instance.precollated_sample_mean:
+            raise NotImplementedError('precollated preference batches require single-RPC forward_backward')
+        single_schedule_reference = resolve_reference_merge(
+            self, inputs, kwargs, forward_only=forward_only, adapter_name=adapter_name, task=task, loss_key=loss_key)
+        if not forward_only:
+            optimizer_config.prepare_backward_transaction(finalize_gradients, loss_weight)
         local_batch_size = len(inputs)
         local_batch_normalizer = loss_instance.batch_normalizer(inputs) if transactional else None
         processor: InputProcessor = optimizer_config.processor
         assert isinstance(processor, InputProcessor), 'Set InputProcessor correctly before forwarding'
 
-        if micro_batch_size is None:
+        if precollated:
+            micro_batch_size = 1
+        elif micro_batch_size is None:
             # Compatible with DPO
             micro_batch_size = min(2, len(inputs))
         unwrapped_model = self.strategy.unwrap_model(self.model)[0]
@@ -810,9 +816,9 @@ class MegatronModel(
             key: kwargs.pop(key)
             for key in ('dynamic_batching', 'max_tokens_per_micro_batch', 'packing_algorithm') if key in kwargs
         }
-        micro_batch_plan = None
+        micro_batch_plan = [[index] for index in range(len(inputs))] if precollated else None
         plan_batch_size = local_batch_size
-        if mb_options.get('dynamic_batching'):
+        if micro_batch_plan is None and mb_options.get('dynamic_batching'):
             if 'packing_algorithm' in mb_options:
                 logger.warning('packing_algorithm is ignored by the megatron backend: micro-batches keep the input row '
                                'order (per-micro-batch loss kwargs, output assembly and the response projection all '
@@ -823,7 +829,7 @@ class MegatronModel(
                 max_tokens_per_micro_batch=mb_options.get('max_tokens_per_micro_batch'),
             )
             micro_batch_plan = self._build_micro_batch_plan(inputs, micro_batch_config, processor, mpu)
-        elif micro_batch_size is not None and get_task_spec(task).token_level_labels:
+        elif micro_batch_plan is None and micro_batch_size is not None and get_task_spec(task).token_level_labels:
             # Packing can leave DP ranks with different fixed-stride micro-batch counts, deadlocking
             # MoE dispatch / grad all-reduce; agree on one count here (equal counts keep the split).
             dp_group = mpu.get_data_parallel_group(with_context_parallel=True)
@@ -842,6 +848,7 @@ class MegatronModel(
                     # The plan indexes the FLATTENED rows the processor's collate sees, not the
                     # packed groups `inputs` still holds here.
                     plan_batch_size = len(flat_rows)
+        precollated_inputs = inputs
         inputs = processor(
             inputs,
             micro_batch_size=micro_batch_size,
@@ -880,34 +887,18 @@ class MegatronModel(
         num_microbatches = len(inputs)
         self._mtp.note_num_microbatches(num_microbatches)
         global_normalizer = None
+        dp_cp_group = mpu.get_data_parallel_group(with_context_parallel=True)
         if transactional:
             local_normalizer = num_microbatches if local_batch_normalizer is None else local_batch_normalizer
-            cp_size_for_normalizer = self.device_mesh.cp_world_size or 1
-            global_normalizer = torch.as_tensor(
-                float(local_normalizer) / cp_size_for_normalizer,
-                device=Platform.get_local_device(),
-                dtype=torch.float32,
-            )
-            dp_cp_group = mpu.get_data_parallel_group(with_context_parallel=True)
-            if dist.get_world_size(dp_cp_group) > 1:
-                dist.all_reduce(global_normalizer, op=dist.ReduceOp.SUM, group=dp_cp_group)
-        loss_extra_kwargs_per_mb = []
-        if micro_batch_plan is not None:
-            # Token-budget plans carry per-micro-batch row counts; slice the parallel loss kwargs by
-            # each plan group (contiguous, input-ordered), mirroring the fixed stride split below.
-            loss_extra_kwargs_per_mb = [
-                loss_instance.micro_batch_kwargs(kwargs, indices, plan_batch_size) for indices in micro_batch_plan
-            ]
-        elif num_microbatches <= 1:
-            loss_extra_kwargs_per_mb = [kwargs]
-        else:
-            # Only support extra kwargs length==total_batch_size
-            for mb_idx in range(num_microbatches):
-                mb_start = mb_idx * micro_batch_size
-                mb_end = mb_start + micro_batch_size
-                indices = list(range(mb_start, min(mb_end, local_batch_size)))
-                mb_kwargs = loss_instance.micro_batch_kwargs(kwargs, indices, local_batch_size)
-                loss_extra_kwargs_per_mb.append(mb_kwargs)
+            global_normalizer = global_loss_normalizer(
+                local_normalizer, dp_cp_group, Platform.get_local_device(), self.device_mesh.cp_world_size or 1)
+        micro_batch_scales = None
+        if precollated and not forward_only:
+            micro_batch_scales = precollated_micro_batch_scales(
+                precollated_inputs, loss_instance, micro_batch_plan, dp_cp_group)
+        loss_extra_kwargs_per_mb = slice_loss_kwargs(
+            loss_instance, precollated_inputs, kwargs, micro_batch_plan, num_microbatches=num_microbatches,
+            micro_batch_size=micro_batch_size, batch_size=plan_batch_size)
         _mb_counter, reference_logps_per_mb = [0], []
         feed_mtp = self._mtp_training_enabled(forward_only=forward_only, task=task, disable_lora=disable_lora)
         if feed_mtp:
@@ -964,12 +955,19 @@ class MegatronModel(
                 del unpacked_logits
             losses = result['loss']
             counts = result['num_tokens']
+            reported_loss = None
+            if micro_batch_scales is not None:
+                scale = micro_batch_scales[mb_idx]
+                reported_loss = losses * scale
+                losses = losses * (num_microbatches * scale)
             reporting_num_tokens = counts
             if compute_loss and not counts:
                 # Later gathered: SUM loss -> global_num_tokens; PER-TOKEN-MEAN loss ->
                 # gradient_accumulation_steps * world_size; grad is divided by the gathered value.
                 counts = torch.tensor(1, device=losses.device)
             reduced = self.strategy.reduce_loss(losses, counts, reported_logits, logps)
+            if reported_loss is not None:
+                reduced[2]['loss'] = reported_loss.detach().clone()
             # Report the ORIGINAL num_tokens (0 for MEAN-contract losses) so the aggregator averages;
             # the clamped counts feed only the backward denominator (>=1). SUM contract unchanged.
             reduced[2]['num_tokens'] = torch.as_tensor(reporting_num_tokens).to(torch.int64)
@@ -1309,7 +1307,7 @@ class MegatronModel(
                                 channel_loss[channel] = stats
                     elif isinstance(loss_dict, torch.Tensor):
                         raise ValueError('Expected loss dict, got tensor')
-            if n_loss_entries > 1 and not count:
+            if micro_batch_scales is None and n_loss_entries > 1 and not count:
                 # MEAN-contract losses (no num_tokens): average per-microbatch losses, never sum (a sum
                 # scales with num_microbatches). SUM-contract losses must NOT be averaged: LossMetric divides once.
                 loss = loss / n_loss_entries
@@ -1745,9 +1743,9 @@ class MegatronModel(
 
     # No sync: an actor runs calls in submission order; a failed step surfaces through the caller's
     # unread-result check at its next call (_raise_pending_failures in dispatch.py).
-    @remote_function(dispatch='all', collect='last_pp_first')
+    @remote_function(dispatch='all')
     @timed
-    def clip_grad_and_step(self, max_grad_norm: float = 1.0, norm_type=2, return_metrics: bool = False, **kwargs):
+    def clip_grad_and_step(self, max_grad_norm: float = 1.0, norm_type=2, **kwargs):
         # Capture the lr this update consumes before lr_step advances the schedule.
         adapter_name = kwargs.get('adapter_name', self._get_default_group())
         optimizer_config = self.optimizer_group[adapter_name]
@@ -1755,8 +1753,6 @@ class MegatronModel(
         self.step(**kwargs)
         self.zero_grad(**kwargs)
         self.lr_step(**kwargs)
-        if return_metrics:
-            return optimizer_config.calculate_metrics(True)
 
     # lazy_collect=False: a checkpoint write the caller acts on immediately must block until it lands;
     # this does not touch async_save (that offload lives inside the mcore write itself).

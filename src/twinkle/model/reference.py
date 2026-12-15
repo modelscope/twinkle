@@ -9,7 +9,9 @@ from peft import PeftModel
 
 from twinkle import remote_function
 from twinkle.perf import timed
+from twinkle.processor.precollate import precollated_sample_counts
 from twinkle.utils import pad_and_stack_tensors, selective_log_softmax
+from twinkle.utils.rl_tensor_utils import flatten_row_groups
 
 
 class ReferenceLogpsMixin:
@@ -35,7 +37,17 @@ def compute_reference_logps(model, inputs, **kwargs):
         disable_lora=True,
         **kwargs,
     )
-    return outputs.get('logps')
+    logps = outputs.get('logps')
+    counts = precollated_sample_counts(inputs)
+    if logps is None or counts is None or len(counts) == 1:
+        return logps
+    rows = flatten_row_groups(logps)
+    outputs = []
+    offset = 0
+    for count in counts:
+        outputs.append(rows[offset:offset + count])
+        offset += count
+    return outputs
 
 
 def merge_reference_logps(model, inputs, kwargs, *, forward_only=False, **forward_kwargs):

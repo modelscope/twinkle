@@ -1,10 +1,14 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
+import inspect
 from types import SimpleNamespace
 
+import pytest
+import torch
 from twinkle.loss import CrossEntropyLoss
-from twinkle.model.micro_batch import MicroBatchConfig
+from twinkle.loss.dpo import DPOLoss
+from twinkle.model.megatron.megatron import MegatronModel
 from twinkle.model.optimizer_group import BaseOptimizerGroup
-from twinkle.model.transformers.transformers import TransformersModel
+from twinkle.model.transformers.transformers import OptimizerGroup, TransformersModel
 from twinkle.processor import InputProcessor, PrecollatedBatch
 
 
@@ -30,13 +34,15 @@ def test_transformers_forward_backward_runs_shared_reference_before_policy():
             self.calls = []
             self.loss_kwargs = {}
             self.ref_logps = object()
+            self.reference_kwargs = {}
             self.optimizer_group = {'adapter': BaseOptimizerGroup(
-                loss_instance=CrossEntropyLoss(),
+                loss_registry={'score': CrossEntropyLoss()},
                 train_status=SimpleNamespace(loss_value=None, num_tokens=0.0),
             )}
 
         def forward_only(self, *, inputs, disable_lora, **kwargs):
             self.calls.append(('reference', disable_lora))
+            self.reference_kwargs = kwargs
             return {'logps': self.ref_logps}
 
         def forward(self, *, inputs, **_kwargs):
@@ -58,48 +64,142 @@ def test_transformers_forward_backward_runs_shared_reference_before_policy():
         model,
         inputs=[{'input_ids': [1, 2]}],
         compute_reference=True,
+        task='seq_cls',
+        loss_key='score',
     )
 
     assert [name for name, _ in model.calls] == ['reference', 'forward', 'loss', 'backward']
     assert outputs['loss'] == 2.0
     assert model.calls[0][1] is True
     assert model.loss_kwargs['ref_logps'] is model.ref_logps
+    assert model.reference_kwargs['task'] == 'seq_cls'
+    assert model.reference_kwargs['loss_key'] == 'score'
 
 
 def test_precollated_batches_remain_indivisible_micro_batches():
     inputs = [
-        PrecollatedBatch(input_ids=[1, 2], labels=[-100, 2]),
+        PrecollatedBatch(input_ids=[1, 2], labels=[-100, 2], __sample_count__=2),
         {
             'input_ids': [3],
             'labels': [3],
             PrecollatedBatch.marker: True,
+            PrecollatedBatch.sample_count_key: 1,
         },
     ]
-    loss = SimpleNamespace(
-        micro_batch_kwargs=lambda kwargs, indices, total: {},
-        micro_batch_scale=lambda inputs, indices: 1.0,
-    )
-    optimizer_config = SimpleNamespace(get_loss=lambda _key: loss, processor=InputProcessor())
+    optimizer_config = OptimizerGroup(loss_instance=DPOLoss(reference_free=True), processor=InputProcessor())
     seen = []
 
     class Harness:
+        _forward_backward_single = TransformersModel._forward_backward_single
         _build_micro_batch_plan = TransformersModel._build_micro_batch_plan
         _forward_backward_micro_batches = TransformersModel._forward_backward_micro_batches
+        _not_encoded = staticmethod(lambda inputs: False)
+
+        def __init__(self):
+            self.optimizer_group = {None: optimizer_config}
+
+        def _get_default_group(self):
+            return None
 
         def _forward_backward_micro_batch(self, *, inputs, **kwargs):
             seen.append(inputs)
-            return {'loss': 1.0}
+            return {'loss': kwargs['loss_scale']}
 
-    outputs = Harness()._forward_backward_micro_batches(
+    outputs = Harness()._forward_backward_single(
         inputs=inputs,
-        config=MicroBatchConfig(micro_batch_size=8),
-        optimizer_config=optimizer_config,
         loss_key=None,
         loss_weight=1.0,
-        global_normalizer=None,
+        normalize_globally=False,
         sync_gradients=True,
         increment_step=True,
+        micro_batch_size=None,
     )
 
     assert seen == [[inputs[0]], [inputs[1]]]
-    assert outputs['loss'] == 2.0
+    assert outputs['loss'] == 1.0
+
+
+@pytest.mark.parametrize('model_cls', [TransformersModel, MegatronModel])
+@pytest.mark.parametrize('pending', [False, True])
+def test_precollated_preference_rejection_preserves_transaction_state(model_cls, pending):
+    group = BaseOptimizerGroup(loss_instance=DPOLoss(reference_free=True), pending_backward=pending)
+    model = SimpleNamespace(
+        optimizer_group={None: group},
+        _get_default_group=lambda: None,
+        _rollout_features=lambda inputs, kwargs, lift: (inputs, kwargs),
+        resolve_output_frame_request=lambda kwargs: (None, None, None),
+        _lazy_wrap_model=lambda: None,
+        _lazy_finish_param_config=lambda: None,
+        _not_encoded=lambda inputs: False,
+        strategy=SimpleNamespace(ddp_config={}, uses_fsdp=lambda config: False),
+    )
+    inputs = [PrecollatedBatch(input_ids=[1], labels=[1], __sample_count__=1)]
+
+    kwargs = {'forward_only': False} if model_cls is MegatronModel else {}
+    with pytest.raises(NotImplementedError, match='single-RPC'):
+        inspect.unwrap(model_cls.forward_backward)(model, inputs=inputs, finalize_gradients=pending, **kwargs)
+
+    assert group.pending_backward is pending
+    assert group.pending_failed is False
+
+
+def test_precollated_preference_scales_use_global_dp_samples(monkeypatch):
+    from twinkle.model import micro_batch
+    from twinkle.model.micro_batch import precollated_micro_batch_scales
+
+    monkeypatch.setattr(micro_batch.dist, 'get_world_size', lambda group: 2)
+    monkeypatch.setattr(
+        micro_batch.dist, 'all_gather_object', lambda output, value, group: output.__setitem__(slice(None), [4, 2]))
+    loss = DPOLoss(reference_free=True)
+    inputs = [PrecollatedBatch(__precollated__=True, __sample_count__=4)]
+
+    scales = precollated_micro_batch_scales(inputs, loss, [[0]], object())
+
+    # DDP averages two ranks: 0.5 * (4/3 * loss0 + 2/3 * loss1) = (4*loss0 + 2*loss1) / 6.
+    assert scales == [pytest.approx(4 / 3)]
+
+
+def test_precollated_transformers_defers_gdn_fields_to_actor():
+    processor = InputProcessor(padding_free=True, framework='transformers')
+    row = {'input_ids': [1, 2, 3, 4], 'labels': [1, 2, 3, 4], 'position_ids': [0, 1, 0, 1]}
+    kwargs = {
+        'hf_config': SimpleNamespace(_attn_implementation='flash_attention_2'),
+        'gdn_padding_free_enabled': True,
+        'enable_sp': False,
+    }
+    expected = processor([row], **kwargs)
+    worker_batch = processor.precollate_rows([row])[0]
+    assert 'cu_seq_lens_q' not in worker_batch
+
+    batch = PrecollatedBatch(worker_batch, __precollated__=True)
+    actual = processor([batch], **kwargs)
+
+    for key in ('cu_seq_lens_q', 'cu_seq_lens_k', 'max_length_q', 'max_length_k'):
+        assert key in actual
+        if torch.is_tensor(actual[key]):
+            torch.testing.assert_close(actual[key], expected[key])
+        else:
+            assert actual[key] == expected[key]
+
+
+def test_precollated_megatron_defers_cp_padding_to_actor():
+    worker = InputProcessor(framework='megatron', padding_free=True)
+    rows = [{
+        'input_ids': [1, 2, 3],
+        'labels': [1, 2, 3],
+    }, {
+        'input_ids': [4, 5, 6, 7, 8],
+        'labels': [4, 5, 6, 7, 8],
+    }]
+    batch = worker.precollate_rows(rows)[0]
+    assert batch['input_ids'].shape[-1] == 8
+
+    mesh = SimpleNamespace(cp_world_size=2, cp_rank=0, tp_world_size=1, sequence_parallel=False)
+    actor = InputProcessor(framework='megatron', padding_free=True, device_mesh=mesh)
+    actor.device_mesh = mesh
+    batch = PrecollatedBatch(batch, __precollated__=True)
+    actual = actor([batch])[0]
+
+    assert actual['packed_seq_params'].cu_seqlens_q.tolist() == [0, 4, 12]
+    assert actual['input_ids'].shape[-1] == 6
+    torch.testing.assert_close(actual['labels'][0].cpu(), torch.tensor([1, -100, 4, 5, -100, -100]))

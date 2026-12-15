@@ -468,24 +468,21 @@ class InputProcessor(PrecollateMixin):
             if not torch.is_tensor(ref) or ref.ndim < 1:
                 continue
             seq_len = ref.shape[-1]
-            pad = (-seq_len) % divisor
-            if not pad:
+            segments = self._seq_align_segments(batch, seq_len)
+            if all((end - start) % divisor == 0 for start, end in segments):
                 continue
             for key, value in list(batch.items()):
                 if not torch.is_tensor(value) or value.shape[-1] != seq_len:
                     continue
-                if key == 'labels':
-                    batch[key] = F.pad(value, (0, pad), value=-100)
-                elif key == 'position_ids':
+                if key == 'position_ids' and len(segments) == 1:
                     # v4's collate parity: continue the 2*cp position cycle for the pad tokens.
+                    pad = (-seq_len) % divisor
                     tail = torch.arange(
                         divisor, dtype=value.dtype, device=value.device).repeat(pad // divisor + 1)[:pad]
                     tail = tail.view(*([1] * (value.ndim - 1)), -1).expand(*value.shape[:-1], pad)
                     batch[key] = torch.cat([value, tail], dim=-1)
-                elif key == 'attention_mask':
-                    batch[key] = F.pad(value, (0, pad), value=0)
                 else:
-                    batch[key] = F.pad(value, (0, pad), value=0)
+                    batch[key] = self._pad_token_column(value, segments, divisor, self.padding_map.get(key, 0))
         return inputs
 
     def _seq_pad_divisor(self) -> int:
@@ -505,7 +502,7 @@ class InputProcessor(PrecollateMixin):
         """(start, end) token segments of a row: the cu_seqlens segments under CP, else the whole row."""
         cp_size = self.device_mesh.cp_world_size if self.device_mesh is not None else 1
         position_ids = row.get('position_ids')
-        if cp_size <= 1 or position_ids is None:
+        if cp_size <= 1 or position_ids is None or not self._is_packed_position_ids(position_ids):
             return [(0, seq_len)]
         pos = position_ids[:1] if position_ids.dim() >= 2 and position_ids.shape[0] > 1 else position_ids
         pos_f = pos.flatten()

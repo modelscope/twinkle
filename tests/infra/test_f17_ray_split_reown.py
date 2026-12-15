@@ -7,6 +7,7 @@ pytestmark = pytest.mark.slow
 ray = pytest.importorskip('ray')
 
 import twinkle.infra as infra  # noqa: E402
+from twinkle import DeviceMesh  # noqa: E402
 from twinkle.infra._ray.ray_helper import LazyCollect, RayHelper  # noqa: E402
 from twinkle.infra.dispatch import _collect_func  # noqa: E402
 
@@ -35,7 +36,7 @@ def test_split_slices_the_collected_value_in_one_projection():
     assert handle.result() == list(range(6))
 
 
-def test_uncollected_keeps_one_lazy_handle_per_worker_result():
+def test_uncollected_without_mesh_keeps_one_lazy_handle_per_worker_result():
     handle = LazyCollect([ray.put([10, 20]), ray.put([30, 40])], 'none', _collect_func, None)
 
     shards = handle.uncollected()
@@ -43,6 +44,19 @@ def test_uncollected_keeps_one_lazy_handle_per_worker_result():
     assert len(shards) == 2
     assert all(isinstance(shard, LazyCollect) for shard in shards)
     assert [shard.result() for shard in shards] == [[10, 20], [30, 40]]
+
+
+@pytest.mark.parametrize(('mesh', 'expected'), [
+    (DeviceMesh.from_sizes(world_size=4, dp_size=2, tp_size=2), [['r0'], ['r2']]),
+    (DeviceMesh.from_sizes(world_size=4, dp_size=2, pp_size=2), [['r2'], ['r3']]),
+])
+def test_uncollected_selects_data_rank_representatives(mesh, expected):
+    handle = LazyCollect([ray.put([f'r{rank}']) for rank in range(4)], 'none', _collect_func, mesh)
+
+    shards = handle.uncollected()
+
+    assert len(shards) == mesh.data_world_size
+    assert [shard.result() for shard in shards] == expected
 
 
 def test_split_supports_int_indices():

@@ -18,6 +18,12 @@ def is_precollated_batch(value: Any) -> bool:
     return isinstance(value, PrecollatedBatch) or (isinstance(value, dict) and bool(value.get(PrecollatedBatch.marker)))
 
 
+def precollated_sample_counts(inputs: list[dict]) -> list[int] | None:
+    if not inputs or not all(is_precollated_batch(item) for item in inputs):
+        return None
+    return [int(item.get(PrecollatedBatch.sample_count_key, 1)) for item in inputs]
+
+
 def _move_packed_seq_params(packed, device):
     if packed is None:
         return None
@@ -37,9 +43,10 @@ class PrecollateMixin:
         batch = dict(inputs[0])
         batch.pop(PrecollatedBatch.marker, None)
         batch.pop(PrecollatedBatch.sample_count_key, None)
-        if self.framework == 'transformers':
-            return to_device(batch, Platform.get_local_device())
-        return self._finish_precollated([batch], **kwargs)
+        outputs = self._finish_precollated([batch], **kwargs)
+        if self.framework == 'transformers' and len(outputs) == 1:
+            return outputs[0]
+        return outputs
 
     def _process_precollated_list(self, inputs: list[dict], **kwargs):
         if len(inputs) == 1:
@@ -51,12 +58,13 @@ class PrecollateMixin:
         return outputs
 
     def precollate_rows(self, inputs: list[dict], **kwargs) -> list[dict]:
-        """Run the worker-safe pipeline prefix; Megatron stops before rank-local CP work."""
+        """Stop after CPU collation; the actor owns rank- and model-dependent processing."""
         kwargs = {**kwargs, 'to_device': False}
-        stop = None if self.framework == 'transformers' else 'pad_cp_batch'
         for pipe in self.process_pipeline:
+            if pipe.__name__ == 'pad_cp':
+                continue
             inputs = pipe(inputs, **kwargs)
-            if stop is not None and pipe.__name__ == stop:
+            if pipe.__name__ == 'collate_fn':
                 break
         return [inputs] if isinstance(inputs, dict) else inputs
 
@@ -68,11 +76,13 @@ class PrecollateMixin:
         seen_boundary = False
         for pipe in self.process_pipeline:
             if not seen_boundary:
-                seen_boundary = pipe.__name__ == 'pad_cp_batch'
+                seen_boundary = pipe.__name__ == 'collate_fn'
                 continue
             inputs = pipe(inputs, **kwargs)
         if not seen_boundary:
-            raise RuntimeError('Megatron processor pipeline is missing pad_cp_batch')
+            raise RuntimeError('InputProcessor pipeline is missing collate_fn')
+        if isinstance(inputs, dict):
+            inputs = [inputs]
         device = Platform.get_local_device()
         for item in inputs:
             if item.get('packed_seq_params') is not None:

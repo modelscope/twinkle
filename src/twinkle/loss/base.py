@@ -13,6 +13,8 @@ class Loss:
     #: True when the loss consumes last hidden states + the lm_head module instead of materialised
     #: logits; it MUST fall back to materialised logits when ``outputs`` carries no ``lm_head``.
     fused_lm_head = False
+    #: Mean-reduced preference losses weight precollated micro-batches by their sample counts.
+    precollated_sample_mean = False
 
     def __call__(self, inputs: InputFeature, outputs: ModelOutput, **kwargs) -> LossOutput:
         ...

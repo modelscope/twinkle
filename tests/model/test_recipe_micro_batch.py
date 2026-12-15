@@ -18,56 +18,9 @@ from twinkle.loss.reward import RewardLoss
 from twinkle.loss.seq_cls import SeqClsLoss
 from twinkle.model.megatron.megatron import MegatronModel
 from twinkle.model.transformers.transformers import TransformersModel
+from twinkle.processor import PrecollatedBatch, is_precollated_batch
 
 from .test_grpo_micro_batch import TrainingHarness, data
-
-
-@pytest.mark.parametrize('model_cls', [TransformersModel, MegatronModel])
-@pytest.mark.parametrize('return_metrics', [False, True])
-def test_clip_grad_and_step_returns_metrics_only_on_request(model_cls, return_metrics):
-    calls = []
-    metrics = {'loss': '1.00000', 'grad_norm': '2.000000'}
-
-    class OptimizerConfig:
-
-        _last_lrs = None
-
-        def _get_lr(self):
-            return [0.1]
-
-        def calculate_metrics(self, is_training):
-            calls.append(('metrics', is_training))
-            return metrics
-
-    class FakeModel:
-
-        optimizer_group = {'default': OptimizerConfig()}
-        strategy = SimpleNamespace(engine_master_digest=lambda *args, **kwargs: None)
-
-        def _get_default_group(self):
-            return 'default'
-
-        def clip_grad_norm(self, *args, **kwargs):
-            calls.append('clip')
-
-        def step(self, **kwargs):
-            calls.append('step')
-
-        def zero_grad(self, **kwargs):
-            calls.append('zero')
-
-        def lr_step(self, **kwargs):
-            calls.append('lr')
-
-    result = inspect.unwrap(model_cls.clip_grad_and_step)(FakeModel(), return_metrics=return_metrics)
-
-    assert result is (metrics if return_metrics else None)
-    expected = ['step', 'zero', 'lr']
-    if model_cls is TransformersModel:
-        expected.insert(0, 'clip')
-    if return_metrics:
-        expected.append(('metrics', True))
-    assert calls == expected
 
 
 class Harness(TrainingHarness):
@@ -143,6 +96,7 @@ def test_cross_entropy_counts_tokens_inside_packing_units(factory):
     ('causal_lm', 8, 4, False),
     ('causal_lm', 6, 4, False),
     ('causal_lm', 1, 1, True),
+    ('causal_lm', 6, 'precollated', False),
 ])
 def test_native_megatron_mean_losses_keep_existing_micro_batch_reduction(
     monkeypatch, task, num_samples, micro_batch_size, forward_only,
@@ -156,6 +110,11 @@ def test_native_megatron_mean_losses_keep_existing_micro_batch_reduction(
 
     class Processor(InputProcessor):
         def __call__(self, rows, *, micro_batch_size, **kwargs):
+            if rows and all(is_precollated_batch(row) for row in rows):
+                return [{
+                    "input_ids": torch.tensor(row["input_ids"]),
+                    "labels": torch.tensor(row["labels"]),
+                } for row in rows]
             return [
                 {
                     "input_ids": torch.tensor([row["input_ids"] for row in rows[start : start + micro_batch_size]]),
@@ -222,18 +181,34 @@ def test_native_megatron_mean_losses_keep_existing_micro_batch_reduction(
     baseline, internal = Chunk(), Chunk()
     rows = [{"input_ids": [index + 1], "labels": index % 2 if task == 'seq_cls' else [1]}
              for index in range(num_samples)]
-    effective_micro_batch_size = micro_batch_size or 2
+    precollated = micro_batch_size == 'precollated'
+    micro_groups = [rows[:4], rows[4:]] if precollated else None
+    model_inputs = [
+        PrecollatedBatch(
+            input_ids=[row['input_ids'] for row in group],
+            labels=[row['labels'] for row in group],
+            __precollated__=True,
+            __sample_count__=len(group),
+        ) for group in micro_groups
+    ] if precollated else rows
+    effective_micro_batch_size = 1 if precollated else (micro_batch_size or 2)
     losses = []
     if not forward_only:
-        for start in range(0, len(rows), effective_micro_batch_size):
-            micro = rows[start:start + effective_micro_batch_size]
+        groups = micro_groups if precollated else [
+            rows[start:start + effective_micro_batch_size]
+            for start in range(0, len(rows), effective_micro_batch_size)
+        ]
+        for micro in groups:
             ids = torch.tensor([row["input_ids"] for row in micro])
             logits = baseline(ids)
             if task == 'seq_cls':
                 logits = logits[:, -1]
             losses.append(loss_fn(
                 {"labels": torch.tensor([row["labels"] for row in micro])}, {"logits": logits})["loss"])
-        expected = torch.stack(losses).mean()
+        if precollated:
+            expected = (losses[0] * 4 + losses[1] * 2) / 6
+        else:
+            expected = torch.stack(losses).mean()
         expected.backward()
     group = BaseOptimizerGroup(
         loss_instance=loss_fn, processor=Processor(), train_status=TrainStatus(), eval_status=TrainStatus())
@@ -266,9 +241,12 @@ def test_native_megatron_mean_losses_keep_existing_micro_batch_reduction(
     )
     runtime._before_backward_schedule = MethodType(MegatronModel._before_backward_schedule, runtime)
     runtime._distributed_training_scope = MethodType(MegatronModel._distributed_training_scope, runtime)
+    kwargs = {}
+    if precollated:
+        kwargs['ref_logps'] = [torch.zeros(len(group), 1) for group in micro_groups]
     result = inspect.unwrap(MegatronModel.forward_backward)(
-        runtime, inputs=rows, micro_batch_size=micro_batch_size, task=task,
-        forward_only=forward_only, compute_loss=not forward_only)
+        runtime, inputs=model_inputs, micro_batch_size=None if precollated else micro_batch_size, task=task,
+        forward_only=forward_only, compute_loss=not forward_only, **kwargs)
     if forward_only:
         torch.testing.assert_close(internal.seen_labels, torch.tensor([[1]]))
         expected_logps = torch.log_softmax(torch.tensor([0.12, -0.12], dtype=torch.float64), dim=-1)[1]

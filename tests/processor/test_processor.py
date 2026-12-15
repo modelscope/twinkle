@@ -170,6 +170,11 @@ class TestContextParallelMode:
         assert row['position_ids'].tolist() == [[0, 1, 2, 3, 4, 5, 0, 1]]
         assert row['loss_scale'].tolist() == [[1.0] * 6 + [0.0, 0.0]]
         assert row['reward'].shape == (1, 3) and row['labels_scalar'] == 1
+        left_padded = proc.pad_cp_batch([{
+            'input_ids': torch.arange(1, 7).unsqueeze(0),
+            'position_ids': torch.tensor([[-1, -1, 0, 1, 2, 3]]),
+        }])[0]
+        assert left_padded['input_ids'].tolist() == [[1, 2, 3, 4, 5, 6, 0, 0]]
         # Without CP on the mesh there is no zigzag divisor, so nothing is padded.
         untouched = [{'input_ids': torch.arange(6)}]
         assert InputProcessor(framework='megatron').pad_cp_batch(untouched) is untouched

@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Dict, List, Optional, Union
 from twinkle.data_format import LossOutput
 from twinkle.loss.base import Loss
 from twinkle.loss.utils import require_whole_pairs
+from twinkle.processor.precollate import precollated_sample_counts
 from twinkle.utils.rl_tensor_utils import align_per_token_values
 from twinkle.utils.torch_utils import selective_log_softmax
 
@@ -30,11 +31,16 @@ def _cap_exp(value: 'torch.Tensor', cap: float = -1) -> 'torch.Tensor':
 class PreferenceLossBase(Loss):
     """Base class for preference optimization losses with shared utilities."""
 
+    precollated_sample_mean = True
+
     def __init__(self, ignore_index: int = -100):
         self.ignore_index = ignore_index
 
     def micro_batch_scale(self, inputs, indices):
-        return len(indices) / len(inputs)
+        counts = precollated_sample_counts(inputs)
+        if counts is None:
+            return len(indices) / len(inputs)
+        return sum(counts[index] for index in indices) / sum(counts)
 
     def _compute_logps_from_logits(
         self,

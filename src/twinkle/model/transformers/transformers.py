@@ -37,8 +37,9 @@ from twinkle.loss import CrossEntropyLoss, Loss
 from twinkle.metric import Accuracy, LossMetric, Metric, TrainMetric
 from twinkle.model.base import (ModelLoaderProtocol, TrainableModel, rotate_checkpoints, stage_checkpoint_args,
                                 write_task_head_checkpoint)
-from twinkle.model.micro_batch import (MicroBatchConfig, agree_micro_batch_count, merge_micro_batch_outputs,
-                                       plan_micro_batches, select_batch)
+from twinkle.model.micro_batch import (MicroBatchConfig, agree_micro_batch_count, global_loss_normalizer,
+                                       merge_micro_batch_outputs, plan_micro_batches, precollated_micro_batch_scales,
+                                       select_batch, slice_loss_kwargs)
 from twinkle.model.optimizer_group import BaseOptimizerGroup, TrainStatus
 from twinkle.model.reference import ReferenceLogpsMixin, merge_reference_logps
 from twinkle.model.state_dict_utils import (convert_checkpoint_keys_to_runtime, is_trainable_tokens_key,
@@ -51,6 +52,7 @@ from twinkle.module.optimizer import (GaLoreConfig, MuonConfig, apply_param_grou
 from twinkle.patch import Patch, apply_context, apply_patch
 from twinkle.perf import timed
 from twinkle.processor import InputProcessor, is_precollated_batch
+from twinkle.processor.precollate import precollated_sample_counts
 from twinkle.processor.tasks import get_task_spec
 from twinkle.template import Template
 from twinkle.template.utils import construct_template
@@ -1882,15 +1884,8 @@ class TransformersModel(
         local_normalizer = loss_instance.batch_normalizer(inputs)
         if local_normalizer is None:
             local_normalizer = 1.0
-        global_normalizer = torch.as_tensor(
-            local_normalizer,
-            device=Platform.get_local_device(),
-            dtype=torch.float32,
-        )
         optimizer_config._ensure_dp_group()
-        if optimizer_config._dp_group is not None:
-            dist.all_reduce(global_normalizer, op=dist.ReduceOp.SUM, group=optimizer_config._dp_group)
-        return global_normalizer
+        return global_loss_normalizer(local_normalizer, optimizer_config._dp_group, Platform.get_local_device())
 
     def _forward_backward_micro_batch(
         self,
@@ -1947,18 +1942,20 @@ class TransformersModel(
         increment_step,
         **kwargs,
     ):
-        local_batch_size = len(inputs)
         plan = self._build_micro_batch_plan(inputs, config, optimizer_config)
         loss_instance = optimizer_config.get_loss(loss_key)
+        optimizer_config._ensure_dp_group()
+        micro_batch_scales = precollated_micro_batch_scales(inputs, loss_instance, plan, optimizer_config._dp_group)
+        loss_kwargs_per_mb = slice_loss_kwargs(loss_instance, inputs, kwargs, plan)
         total_loss = 0.0
         outputs = {}
         for micro_batch_index, indices in enumerate(plan):
-            micro_kwargs = loss_instance.micro_batch_kwargs(kwargs, indices, local_batch_size)
+            micro_kwargs = loss_kwargs_per_mb[micro_batch_index]
             # Control scalars/tuples never slice with the samples.
             for key in ('output_frame', 'output_fields'):
                 if key in kwargs:
                     micro_kwargs[key] = kwargs[key]
-            micro_loss_scale = loss_instance.micro_batch_scale(inputs, indices)
+            micro_loss_scale = micro_batch_scales[micro_batch_index]
             is_last_micro_batch = micro_batch_index == len(plan) - 1
             outputs = self._forward_backward_micro_batch(
                 inputs=[inputs[index] for index in indices],
@@ -2001,6 +1998,8 @@ class TransformersModel(
         global_normalizer = (
             self._global_loss_normalizer(inputs, loss_instance, optimizer_config) if normalize_globally else None)
         micro_batch_config = MicroBatchConfig.from_kwargs(kwargs)
+        if micro_batch_config is None and len(inputs) > 1 and all(is_precollated_batch(item) for item in inputs):
+            micro_batch_config = MicroBatchConfig(micro_batch_size=1)
         if micro_batch_config is not None:
             return self._forward_backward_micro_batches(
                 inputs=inputs,
@@ -2047,9 +2046,20 @@ class TransformersModel(
         inputs, kwargs = self._rollout_features(inputs, kwargs, lift=True)
         adapter_name = kwargs.get('adapter_name', self._get_default_group())
         optimizer_config = self.optimizer_group[adapter_name]
-        merge_reference_logps(self, inputs, kwargs, adapter_name=adapter_name)
-        completing_pending = optimizer_config.prepare_backward_transaction(finalize_gradients, loss_weight)
+        completing_pending = optimizer_config.pending_backward
         transactional = not finalize_gradients or completing_pending
+        precollated_inputs = inputs if isinstance(inputs, list) else [inputs]
+        if transactional and optimizer_config.get_loss(loss_key).precollated_sample_mean \
+                and precollated_sample_counts(precollated_inputs) is not None:
+            raise NotImplementedError('precollated preference batches require single-RPC forward_backward')
+        merge_reference_logps(
+            self,
+            inputs,
+            kwargs,
+            adapter_name=adapter_name,
+            task=kwargs.get('task', 'causal_lm'),
+            loss_key=loss_key)
+        optimizer_config.prepare_backward_transaction(finalize_gradients, loss_weight)
         requested_sync = kwargs.pop('sync_gradients', None)
         outputs = self._forward_backward_single(
             inputs=inputs,
@@ -2140,9 +2150,9 @@ class TransformersModel(
 
     # No sync: an actor runs calls in submission order, so the next remote call observes the stepped
     # parameters; a failed step surfaces through the caller's unread-result check at its next call.
-    @remote_function(dispatch='all', collect='first')
+    @remote_function(dispatch='all')
     @timed
-    def clip_grad_and_step(self, max_grad_norm: float = 1.0, norm_type=2, return_metrics: bool = False, **kwargs):
+    def clip_grad_and_step(self, max_grad_norm: float = 1.0, norm_type=2, **kwargs):
         probe = os.environ.get('TWINKLE_STEP_DELTA_PROBE')
         # stepped=True at both loop-level sites: engine_backward already ran engine.step for this
         # step, so the engine's counter reads the step being digested, not the one before it.
@@ -2163,8 +2173,6 @@ class TransformersModel(
             self._write_step_probe(probe, pre, grad, master_pre=master_pre, **kwargs)
         self.zero_grad(**kwargs)
         self.lr_step(**kwargs)
-        if return_metrics:
-            return optimizer_config.calculate_metrics(True)
 
     @staticmethod
     def _shard(tensor):

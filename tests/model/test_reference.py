@@ -41,6 +41,22 @@ def test_reference_merge_treats_unset_pipeline_size_as_one(monkeypatch, pp_world
         assert kwargs['ref_logps'] is ref_logps
 
 
+def test_shared_reference_restores_precollated_micro_batch_boundaries():
+    inputs = [
+        PrecollatedBatch(__precollated__=True, __sample_count__=count) for count in (4, 2)
+    ]
+
+    class Model:
+
+        def forward_only(self, **kwargs):
+            return {'logps': torch.arange(6).reshape(6, 1)}
+
+    logps = reference.compute_reference_logps(Model(), inputs)
+
+    assert [tuple(item.shape) for item in logps] == [(4, 1), (2, 1)]
+    torch.testing.assert_close(torch.cat(logps)[:, 0], torch.arange(6))
+
+
 def test_reference_forward_isolates_mutated_model_kwargs(monkeypatch):
     class MutatingModel(nn.Module):
 

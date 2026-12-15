@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import heapq
 import math
+import torch
 import torch.distributed as dist
 from dataclasses import dataclass
 from typing import Any, Callable, Literal
 
+from twinkle.processor.precollate import precollated_sample_counts
 from twinkle.processor.tasks import get_task_spec
 
 
@@ -392,6 +394,59 @@ def select_batch(value: Any, indices: list[int], batch_size: int) -> Any:
     if hasattr(value, 'shape') and len(value.shape) > 0 and value.shape[0] == batch_size:
         return value[indices]
     return value
+
+
+def slice_loss_kwargs(loss_instance,
+                      inputs,
+                      kwargs,
+                      plan,
+                      *,
+                      num_microbatches=None,
+                      micro_batch_size=None,
+                      batch_size=None):
+    """Slice loss inputs by the execution plan and restore whole precollated batches."""
+    if plan is None:
+        if num_microbatches <= 1:
+            return [kwargs]
+        plan = [
+            list(range(start, min(start + micro_batch_size, len(inputs))))
+            for start in range(0, len(inputs), micro_batch_size)
+        ]
+    batch_size = len(inputs) if batch_size is None else batch_size
+    outputs = [loss_instance.micro_batch_kwargs(kwargs, indices, batch_size) for indices in plan]
+    if precollated_sample_counts(inputs) is not None:
+        for micro_kwargs in outputs:
+            for key, value in micro_kwargs.items():
+                if isinstance(value, list) and len(value) == 1:
+                    micro_kwargs[key] = value[0]
+    return outputs
+
+
+def global_loss_normalizer(local_normalizer, dp_group, device, cp_size=1):
+    """Sum an additive loss denominator over data-parallel ranks."""
+    normalizer = torch.as_tensor(float(local_normalizer) / cp_size, device=device, dtype=torch.float32)
+    if dp_group is not None and dist.get_world_size(dp_group) > 1:
+        dist.all_reduce(normalizer, op=dist.ReduceOp.SUM, group=dp_group)
+    return normalizer
+
+
+def precollated_micro_batch_scales(inputs, loss_instance, plan, dp_group=None):
+    """Weight sample-mean micro-batches so a DP average is the global sample mean."""
+    scales = [loss_instance.micro_batch_scale(inputs, indices) for indices in plan]
+    counts = precollated_sample_counts(inputs)
+    if counts is None or not loss_instance.precollated_sample_mean:
+        return scales
+    local_total = sum(counts)
+    if local_total <= 0:
+        raise ValueError('precollated micro-batches must contain at least one sample')
+    if dp_group is None or dist.get_world_size(dp_group) == 1:
+        return scales
+    world_size = dist.get_world_size(dp_group)
+    totals = [None] * world_size
+    dist.all_gather_object(totals, local_total, group=dp_group)
+    global_total = sum(totals)
+    correction = local_total * world_size / global_total
+    return [scale * correction for scale in scales]
 
 
 def merge_micro_batch_outputs(
