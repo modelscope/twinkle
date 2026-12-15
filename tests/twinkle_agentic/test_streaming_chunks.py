@@ -80,7 +80,15 @@ def test_streaming_driver_hands_complete_group_chunks_into_one_step():
             assert second_facts['streaming_step_rows'] == 4
             assert driver.stats()['handed'] == 1
             assert driver.stats()['streaming_chunks'] == 2
+            try:
+                driver.state_dict()
+            except RuntimeError as exc:
+                assert 'commit_streaming_step()' in str(exc)
+            else:
+                raise AssertionError('state_dict must wait for an explicit commit after streaming_final')
             assert list(iterator) == []
+            state = driver.state_dict()
+            assert state['handed'] == 1
         finally:
             driver.close(timeout=5)
 
@@ -150,5 +158,43 @@ def test_streaming_driver_uses_quarter_floor_for_large_targets():
             assert len(second_rows) == 6
             assert second_facts['streaming_final'] is True
             assert second_facts['streaming_chunk'] == 1
+        finally:
+            driver.close(timeout=5)
+
+
+def test_streaming_driver_abort_after_final_delivery_restores_the_whole_target():
+    rollout = _ControlledRollout()
+    driver = StreamingDriver(
+        [[{'prompt': 0}, {'prompt': 1}]],
+        rollout,
+        batch_size=2,
+        max_steps=1,
+        orms=[_orm],
+        streaming=True,
+    )
+    with ThreadPoolExecutor(1) as pool:
+        iterator = iter(driver)
+        first_future = pool.submit(next, iterator)
+        try:
+            rollout.wait_for(2)
+            groups = list(driver._groups.values())
+            rollout.finish(groups[0].members[0].episode_id)
+            first_rows, first_facts = first_future.result(timeout=5)
+            assert len(first_rows) == 1
+            assert first_facts['streaming_final'] is False
+
+            rollout.finish(groups[1].members[0].episode_id)
+            final_rows, final_facts = next(iterator)
+            assert len(final_rows) == 1
+            assert final_facts['streaming_final'] is True
+            assert driver.stats()['handed'] == 1
+
+            driver.abort_streaming_step()
+            assert driver.stats()['handed'] == 0
+            assert driver.stats()['ready_rows'] == 2
+            replayed = pool.submit(next, iterator).result(timeout=5)
+            assert len(replayed[0]) == 2
+            assert replayed[1]['streaming_final'] is True
+            assert driver.stats()['handed'] == 1
         finally:
             driver.close(timeout=5)

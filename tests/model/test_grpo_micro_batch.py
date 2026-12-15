@@ -6,7 +6,12 @@ import pytest
 import torch
 
 from twinkle.loss import CrossEntropyLoss, GRPOLoss
-from twinkle.loss.grpo import BNPOLoss, CISPOLoss
+from twinkle.loss.clip_cov import ClipCovLoss
+from twinkle.loss.geo_mean import GeoMeanLoss
+from twinkle.loss.grpo import BNPOLoss, CISPOLoss, DRGRPOLoss, PPOLoss, REALLoss
+from twinkle.loss.kl_cov import KLCovLoss
+from twinkle.loss.liger_fused_linear_grpo import LigerFusedLinearGRPOLoss
+from twinkle.loss.opsd import OPSDLoss
 from twinkle.model.optimizer_group import BaseOptimizerGroup, TrainStatus
 from twinkle.model.transformers.transformers import TransformersModel
 from twinkle.processor import InputProcessor
@@ -20,6 +25,9 @@ class TrainingHarness:
     _global_loss_normalizer = TransformersModel._global_loss_normalizer
     _global_streaming_units = TransformersModel._global_streaming_units
     _scale_pending_gradients = TransformersModel._scale_pending_gradients
+    _streaming_unsupported_reason = TransformersModel._streaming_unsupported_reason
+    _check_pending_grad_scale = TransformersModel._check_pending_grad_scale
+    _record_pending_grad_scale = TransformersModel._record_pending_grad_scale
     # ``_rollout_features`` is a ``staticmethod`` on ``TrainableModel``; re-wrap it or a bare
     # assignment binds ``self`` into the ``inputs`` parameter.
     _rollout_features = staticmethod(TransformersModel._rollout_features)
@@ -34,6 +42,7 @@ class TrainingHarness:
         self.weight = torch.nn.Parameter(torch.tensor(.12, dtype=torch.float64))
         group = BaseOptimizerGroup(loss_instance=loss, train_status=TrainStatus())
         group.processor = InputProcessor(padding_free=False)
+        group.optimizer = torch.optim.SGD([self.weight], lr=0.01)
         group.scaler = None
         group._ensure_dp_group = lambda: None
         self.optimizer_group = {'default': group}
@@ -51,6 +60,9 @@ class TrainingHarness:
 
     def _get_default_group(self):
         return 'default'
+
+    def _get_trainable_parameters(self, adapter_name=None):
+        return {'weight': self.weight}
 
     @contextmanager
     def no_sync(self):
@@ -72,6 +84,11 @@ class TrainingHarness:
                                      for row in inputs], dtype=torch.float64)
         status = self.optimizer_group['default'].train_status
         status.inputs = {'labels': labels}
+        if any('completion_mask' in row for row in inputs):
+            status.inputs['completion_mask'] = torch.tensor([
+                row.get('completion_mask', [1] * len(row['labels'])) + [0] * (width - len(row['labels']))
+                for row in inputs
+            ], dtype=torch.long)
         status.outputs = {'logps': self.token_logps(coefficients)}
         status.loss_value = 0.
         return dict(status.outputs)
@@ -132,17 +149,45 @@ def test_global_bnpo_normalizer_counts_only_completion_tokens():
 
 def test_streaming_normalizer_exposes_the_objective_denominator():
     rows = data()[:4]
-    assert GRPOLoss().streaming_normalizer(rows) == (4.0, 4.0, 'mean')
+    assert GRPOLoss().streaming_normalizer(rows) == (4.0, 4.0)
     expected_tokens = float(sum(len(row['labels']) for row in rows))
-    assert CISPOLoss().streaming_normalizer(rows) == (expected_tokens, expected_tokens, 'mean')
+    assert CISPOLoss().streaming_normalizer(rows) == (expected_tokens, expected_tokens)
+    with_mask = [{**row, 'completion_mask': [1] + [0] * (len(row['labels']) - 1)} for row in rows]
+    masked_tokens = float(sum(sum(row['completion_mask']) for row in with_mask))
+    assert CISPOLoss().streaming_normalizer(with_mask) == (masked_tokens, masked_tokens)
     assert BNPOLoss(token_mean_scope='global').streaming_normalizer(rows) == (
         expected_tokens,
         1.0,
-        'sum',
     )
+    assert DRGRPOLoss(max_completion_length=1024).streaming_normalizer(rows) == (4096.0, 4096.0)
+    assert REALLoss(num_generations=2).streaming_normalizer(rows) == (2.0, 2.0)
+    assert OPSDLoss().streaming_normalizer(rows) == (expected_tokens, expected_tokens)
 
 
-@pytest.mark.parametrize('loss_factory', [GRPOLoss, CISPOLoss])
+def test_streaming_capability_is_explicit_for_unsafe_losses():
+    rows = data()[:4]
+    assert GRPOLoss().supports_streaming
+    assert BNPOLoss(token_mean_scope='global').supports_streaming
+    assert not BNPOLoss(token_mean_scope='micro').supports_streaming
+    assert not ClipCovLoss().supports_streaming
+    assert not KLCovLoss().supports_streaming
+    assert not LigerFusedLinearGRPOLoss().supports_streaming
+    assert not REALLoss(beta=0.1, num_generations=2).supports_streaming
+    assert not GeoMeanLoss(beta=0.1).supports_streaming
+    assert not GRPOLoss(top_entropy_quantile=0.5).supports_streaming
+    assert not GRPOLoss(sdar_loss_coef=0.1).supports_streaming
+    assert not PPOLoss(loss_agg_mode='token-mean', delta=2.0).supports_streaming
+    for loss in (
+        BNPOLoss(token_mean_scope='micro'),
+        ClipCovLoss(),
+        KLCovLoss(),
+        LigerFusedLinearGRPOLoss(),
+    ):
+        with pytest.raises((NotImplementedError, ValueError), match='.'):
+            loss.streaming_normalizer(rows)
+
+
+@pytest.mark.parametrize('loss_factory', [GRPOLoss, CISPOLoss, OPSDLoss])
 @pytest.mark.parametrize('micro_batch_size', [None, 2])
 def test_external_streaming_chunks_match_whole_batch_gradient(loss_factory, micro_batch_size, monkeypatch):
     from twinkle import Platform
@@ -152,6 +197,8 @@ def test_external_streaming_chunks_match_whole_batch_gradient(loss_factory, micr
         'advantages': [1., -.5, .7, -1.2, .4, -.3],
         'old_logps': [[0.] * len(row['labels']) for row in rows],
     }
+    if loss_factory is OPSDLoss:
+        kwargs['teacher_logps'] = [[.1] * len(row['labels']) for row in rows]
     baseline, streaming = TrainingHarness(loss_factory()), TrainingHarness(loss_factory())
 
     baseline_output = baseline.run(rows, **kwargs)
@@ -184,6 +231,25 @@ def test_external_streaming_chunks_match_whole_batch_gradient(loss_factory, micr
     torch.testing.assert_close(streaming.weight.grad, baseline.weight.grad)
 
 
+def test_streaming_cispo_uses_the_completion_mask_for_token_normalization(monkeypatch):
+    from twinkle import Platform
+    monkeypatch.setattr(Platform, 'get_local_device', lambda: torch.device('cpu'))
+    rows = data()[:4]
+    rows[1] = {**rows[1], 'completion_mask': [1, 0]}
+    rows[3] = {**rows[3], 'completion_mask': [1, 1, 0, 0, 1, 0, 0]}
+    kwargs = {
+        'advantages': [1., -.5, .7, -1.2],
+        'old_logps': [[0.] * len(row['labels']) for row in rows],
+    }
+    baseline, streaming = TrainingHarness(CISPOLoss()), TrainingHarness(CISPOLoss())
+    baseline.run(rows, **kwargs)
+    streaming.run(rows[:2], streaming=True, finalize_gradients=False,
+                  **{key: value[:2] for key, value in kwargs.items()})
+    streaming.run(rows[2:], streaming=True, finalize_gradients=True,
+                  **{key: value[2:] for key, value in kwargs.items()})
+    torch.testing.assert_close(streaming.weight.grad, baseline.weight.grad)
+
+
 def test_cancel_streaming_update_discards_partial_gradients(monkeypatch):
     from twinkle import Platform
     monkeypatch.setattr(Platform, 'get_local_device', lambda: torch.device('cpu'))
@@ -202,6 +268,101 @@ def test_cancel_streaming_update_discards_partial_gradients(monkeypatch):
     assert model.weight.grad is None
     assert model.optimizer_group['default'].pending_backward is False
     assert model.optimizer_group['default'].pending_units == 0.0
+
+
+def test_streaming_supports_loss_weight(monkeypatch):
+    from twinkle import Platform
+    monkeypatch.setattr(Platform, 'get_local_device', lambda: torch.device('cpu'))
+    rows = data()[:4]
+    kwargs = {
+        'advantages': [1., -.5, .7, -1.2],
+        'old_logps': [[0.] * len(row['labels']) for row in rows],
+        'loss_weight': 0.35,
+    }
+    baseline, streaming = TrainingHarness(GRPOLoss()), TrainingHarness(GRPOLoss())
+    expected = baseline.run(rows, **kwargs)
+    streaming.run(rows[:2], streaming=True, finalize_gradients=False,
+                  **{key: value[:2] if isinstance(value, list) else value for key, value in kwargs.items()})
+    streaming.run(rows[2:], streaming=True, finalize_gradients=True,
+                  **{key: value[2:] if isinstance(value, list) else value for key, value in kwargs.items()})
+    assert float(streaming.optimizer_group['default'].train_status.outputs['loss']) == pytest.approx(
+        float(expected['loss']))
+    torch.testing.assert_close(streaming.weight.grad, baseline.weight.grad)
+
+
+def test_streaming_rejects_external_gradient_accumulation(monkeypatch):
+    from twinkle import Platform
+    monkeypatch.setattr(Platform, 'get_local_device', lambda: torch.device('cpu'))
+    model = TrainingHarness(GRPOLoss())
+    model.optimizer_group['default'].gradient_accumulation_steps = 2
+    rows = data()[:2]
+    with pytest.raises(ValueError, match='gradient_accumulation_steps=1'):
+        model.run(rows, streaming=True, finalize_gradients=True,
+                  advantages=[1., -1.], old_logps=[[0.] * len(row['labels']) for row in rows])
+    model.optimizer_group['default'].gradient_accumulation_steps = 1
+    with pytest.raises(ValueError, match='gradient_accumulation_steps=1'):
+        model.run(rows, streaming=True, finalize_gradients=True, gradient_accumulation_steps=2,
+                  advantages=[1., -1.], old_logps=[[0.] * len(row['labels']) for row in rows])
+
+
+def test_streaming_rejects_loss_key_changes(monkeypatch):
+    from twinkle import Platform
+    monkeypatch.setattr(Platform, 'get_local_device', lambda: torch.device('cpu'))
+    model = TrainingHarness(GRPOLoss())
+    group = model.optimizer_group['default']
+    group.loss_instance = None
+    group.loss_registry = {'a': GRPOLoss(), 'b': GRPOLoss()}
+    rows = data()[:4]
+    model.run(rows[:2], streaming=True, finalize_gradients=False, loss_key='a',
+              advantages=[1., -1.], old_logps=[[0.] * len(row['labels']) for row in rows[:2]])
+    with pytest.raises(ValueError, match='loss_key'):
+        model.run(rows[2:], streaming=True, finalize_gradients=True, loss_key='b',
+                  advantages=[1., -1.], old_logps=[[0.] * len(row['labels']) for row in rows[2:]])
+
+
+def test_streaming_rejects_loss_weight_changes(monkeypatch):
+    from twinkle import Platform
+    monkeypatch.setattr(Platform, 'get_local_device', lambda: torch.device('cpu'))
+    model = TrainingHarness(GRPOLoss())
+    rows = data()[:4]
+    model.run(rows[:2], streaming=True, finalize_gradients=False, loss_weight=0.5,
+              advantages=[1., -1.], old_logps=[[0.] * len(row['labels']) for row in rows[:2]])
+    with pytest.raises(ValueError, match='loss_weight'):
+        model.run(rows[2:], streaming=True, finalize_gradients=True, loss_weight=1.0,
+                  advantages=[1., -1.], old_logps=[[0.] * len(row['labels']) for row in rows[2:]])
+
+
+def test_zero_token_streaming_chunk_keeps_the_update_valid(monkeypatch):
+    from twinkle import Platform
+    monkeypatch.setattr(Platform, 'get_local_device', lambda: torch.device('cpu'))
+    rows = data()[:4]
+    rows[0] = {**rows[0], 'labels': [-100] * len(rows[0]['labels'])}
+    rows[1] = {**rows[1], 'labels': [-100] * len(rows[1]['labels'])}
+    kwargs = {
+        'advantages': [1., -.5, .7, -1.2],
+        'old_logps': [[0.] * len(row['labels']) for row in rows],
+    }
+    baseline, streaming = TrainingHarness(CISPOLoss()), TrainingHarness(CISPOLoss())
+    expected = baseline.run(rows, **kwargs)
+    streaming.run(rows[:2], streaming=True, finalize_gradients=False,
+                  **{key: value[:2] for key, value in kwargs.items()})
+    streaming.run(rows[2:], streaming=True, finalize_gradients=True,
+                  **{key: value[2:] for key, value in kwargs.items()})
+    assert float(streaming.optimizer_group['default'].train_status.outputs['loss']) == pytest.approx(
+        float(expected['loss']))
+    torch.testing.assert_close(streaming.weight.grad, baseline.weight.grad)
+
+
+def test_scale_pending_gradients_only_touches_the_selected_adapter():
+    left = torch.nn.Parameter(torch.tensor(1.0))
+    right = torch.nn.Parameter(torch.tensor(2.0))
+    left.grad = torch.tensor(3.0)
+    right.grad = torch.tensor(5.0)
+    dummy = SimpleNamespace(
+        _get_trainable_parameters=lambda adapter: {'left': left} if adapter == 'left' else {'right': right})
+    TransformersModel._scale_pending_gradients(dummy, 'left', 0.5)
+    assert left.grad.item() == pytest.approx(1.5)
+    assert right.grad.item() == pytest.approx(5.0)
 
 
 @pytest.mark.parametrize('algorithm', ['ffd', 'kk'])
