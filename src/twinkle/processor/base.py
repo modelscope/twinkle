@@ -452,7 +452,7 @@ class InputProcessor(PrecollateMixin):
             return inputs
         return [self._pad_row_to_seq_align(row, divisor) for row in inputs]
 
-    def pad_cp_batch(self, inputs: list[InputFeature], **kwargs) -> list[InputFeature]:
+    def pad_cp_batch(self, inputs: list[InputFeature], precollated: bool = False, **kwargs) -> list[InputFeature]:
         """Pad the COLLATED token tensors to ``_seq_pad_divisor``.
 
         ``pad_cp`` runs pre-collate when RL rows (prompt+response ids) have no ``input_ids`` yet;
@@ -472,17 +472,22 @@ class InputProcessor(PrecollateMixin):
             if all((end - start) % divisor == 0 for start, end in segments):
                 continue
             for key, value in list(batch.items()):
-                if not torch.is_tensor(value) or value.shape[-1] != seq_len:
+                if not torch.is_tensor(value):
                     continue
-                if key == 'position_ids' and len(segments) == 1:
-                    # v4's collate parity: continue the 2*cp position cycle for the pad tokens.
+                pad_value = self.padding_map.get(key, 0)
+                if key == 'routed_experts' and value.ndim >= 3 and value.shape[1] == seq_len:
+                    value = value.movedim(1, -1)
+                    batch[key] = self._pad_token_column(value, segments, divisor, pad_value).movedim(-1, 1)
+                elif key == 'position_ids' and len(segments) == 1 and not precollated:
                     pad = (-seq_len) % divisor
                     tail = torch.arange(
                         divisor, dtype=value.dtype, device=value.device).repeat(pad // divisor + 1)[:pad]
                     tail = tail.view(*([1] * (value.ndim - 1)), -1).expand(*value.shape[:-1], pad)
                     batch[key] = torch.cat([value, tail], dim=-1)
-                else:
-                    batch[key] = self._pad_token_column(value, segments, divisor, self.padding_map.get(key, 0))
+                elif key == 'attention_mask' and value.dim() == 4:
+                    batch[key] = self._pad_4d_mask_to_seq_align(value, segments, divisor, pad_value)
+                elif value.shape[-1] == seq_len:
+                    batch[key] = self._pad_token_column(value, segments, divisor, pad_value)
         return inputs
 
     def _seq_pad_divisor(self) -> int:

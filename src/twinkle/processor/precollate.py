@@ -21,6 +21,8 @@ def is_precollated_batch(value: Any) -> bool:
 def precollated_sample_counts(inputs: list[dict]) -> list[int] | None:
     if not inputs or not all(is_precollated_batch(item) for item in inputs):
         return None
+    if len(inputs) > 1 and any(PrecollatedBatch.sample_count_key not in item for item in inputs):
+        raise ValueError(f'{PrecollatedBatch.sample_count_key} is required for multiple precollated batches')
     return [int(item.get(PrecollatedBatch.sample_count_key, 1)) for item in inputs]
 
 
@@ -59,6 +61,7 @@ class PrecollateMixin:
 
     def precollate_rows(self, inputs: list[dict], **kwargs) -> list[dict]:
         """Stop after CPU collation; the actor owns rank- and model-dependent processing."""
+        sample_count = len(inputs)
         kwargs = {**kwargs, 'to_device': False}
         for pipe in self.process_pipeline:
             if pipe.__name__ == 'pad_cp':
@@ -66,10 +69,14 @@ class PrecollateMixin:
             inputs = pipe(inputs, **kwargs)
             if pipe.__name__ == 'collate_fn':
                 break
-        return [inputs] if isinstance(inputs, dict) else inputs
+        outputs = [inputs] if isinstance(inputs, dict) else inputs
+        for item in outputs:
+            item.setdefault(PrecollatedBatch.sample_count_key, sample_count)
+        return outputs
 
     def _finish_precollated(self, inputs: list[dict], **kwargs) -> list[dict]:
         """Run the rank-local pipeline tail and move the batch to the actor's device."""
+        kwargs = {**kwargs, 'precollated': True}
         for item in inputs:
             item.pop(PrecollatedBatch.marker, None)
             item.pop(PrecollatedBatch.sample_count_key, None)

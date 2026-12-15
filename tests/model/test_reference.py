@@ -57,6 +57,27 @@ def test_shared_reference_restores_precollated_micro_batch_boundaries():
     torch.testing.assert_close(torch.cat(logps)[:, 0], torch.arange(6))
 
 
+def test_precollate_records_sample_count():
+    processor = InputProcessor()
+    batch = processor.precollate_rows([{'input_ids': [1]}, {'input_ids': [2]}])[0]
+    assert batch[PrecollatedBatch.sample_count_key] == 2
+
+
+@pytest.mark.parametrize('counts', [(None, None), (1, 1)])
+def test_reference_rejects_invalid_precollated_sample_counts(counts):
+    inputs = [
+        PrecollatedBatch(__precollated__=True, **({} if count is None else {'__sample_count__': count}))
+        for count in counts
+    ]
+
+    class Model:
+        def forward_only(self, **kwargs):
+            return {'logps': torch.arange(6).reshape(6, 1)}
+
+    with pytest.raises(ValueError, match='sample_count'):
+        reference.compute_reference_logps(Model(), inputs)
+
+
 def test_reference_forward_isolates_mutated_model_kwargs(monkeypatch):
     class MutatingModel(nn.Module):
 

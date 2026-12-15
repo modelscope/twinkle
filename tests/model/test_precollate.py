@@ -182,6 +182,32 @@ def test_precollated_transformers_defers_gdn_fields_to_actor():
             assert actual[key] == expected[key]
 
 
+def test_precollated_megatron_nonpacked_padding_matches_normal():
+    processor = InputProcessor(framework='megatron', seq_align_to=8, padding_free=False)
+    rows = [{
+        'input_ids': [1, 2, 3],
+        'labels': [1, 2, 3],
+        'attention_mask': [1, 1, 1],
+        'routed_experts': torch.ones(3, 2, 1),
+    }, {
+        'input_ids': [4, 5, 6, 7, 8],
+        'labels': [4, 5, 6, 7, 8],
+        'attention_mask': [1, 1, 1, 1, 1],
+        'routed_experts': torch.ones(5, 2, 1),
+    }]
+    expected = processor(rows)[0]
+    worker_batch = processor.precollate_rows(rows)[0]
+    padding_batch = dict(worker_batch)
+
+    processor.pad_cp_batch([padding_batch])
+    assert padding_batch['attention_mask'].shape == (2, 1, 8, 8)
+    actual = processor([PrecollatedBatch(worker_batch, __precollated__=True)])[0]
+
+    assert actual.get('packed_seq_params') is None
+    for key in ('input_ids', 'position_ids', 'routed_experts'):
+        torch.testing.assert_close(actual[key], expected[key])
+
+
 def test_precollated_megatron_defers_cp_padding_to_actor():
     worker = InputProcessor(framework='megatron', padding_free=True)
     rows = [{

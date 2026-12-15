@@ -893,7 +893,7 @@ class MegatronModel(
             global_normalizer = global_loss_normalizer(
                 local_normalizer, dp_cp_group, Platform.get_local_device(), self.device_mesh.cp_world_size or 1)
         micro_batch_scales = None
-        if precollated and not forward_only:
+        if precollated and not forward_only and loss_instance.precollated_sample_mean:
             micro_batch_scales = precollated_micro_batch_scales(
                 precollated_inputs, loss_instance, micro_batch_plan, dp_cp_group)
         loss_extra_kwargs_per_mb = slice_loss_kwargs(

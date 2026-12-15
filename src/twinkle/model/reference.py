@@ -9,7 +9,7 @@ from peft import PeftModel
 
 from twinkle import remote_function
 from twinkle.perf import timed
-from twinkle.processor.precollate import precollated_sample_counts
+from twinkle.processor.precollate import PrecollatedBatch, precollated_sample_counts
 from twinkle.utils import pad_and_stack_tensors, selective_log_softmax
 from twinkle.utils.rl_tensor_utils import flatten_row_groups
 
@@ -42,6 +42,9 @@ def compute_reference_logps(model, inputs, **kwargs):
     if logps is None or counts is None or len(counts) == 1:
         return logps
     rows = flatten_row_groups(logps)
+    if sum(counts) != len(rows):
+        raise ValueError(f'{model.__class__.__name__} returned {len(rows)} reference rows, '
+                         f'but {PrecollatedBatch.sample_count_key} totals {sum(counts)}')
     outputs = []
     offset = 0
     for count in counts:

@@ -97,6 +97,8 @@ def test_cross_entropy_counts_tokens_inside_packing_units(factory):
     ('causal_lm', 6, 4, False),
     ('causal_lm', 1, 1, True),
     ('causal_lm', 6, 'precollated', False),
+    ('causal_lm_sum', 6, 'precollated', False),
+    ('causal_lm_mean', 6, 'precollated', False),
 ])
 def test_native_megatron_mean_losses_keep_existing_micro_batch_reduction(
     monkeypatch, task, num_samples, micro_batch_size, forward_only,
@@ -176,8 +178,14 @@ def test_native_megatron_mean_losses_keep_existing_micro_batch_reduction(
     monkeypatch.setitem(sys.modules, "megatron.core", core)
     monkeypatch.setitem(sys.modules, "megatron.core.pipeline_parallel", pipeline)
     monkeypatch.setattr(Platform, "get_local_device", lambda: torch.device("cpu"))
-    loss_fn = (SeqClsLoss(problem_type="single_label_classification", num_labels=2)
-               if task == 'seq_cls' else DPOLoss(reference_free=True))
+    if task == 'seq_cls':
+        loss_fn = SeqClsLoss(problem_type="single_label_classification", num_labels=2)
+    elif task == 'causal_lm_sum':
+        loss_fn = CrossEntropyLoss(reduction='sum')
+    elif task == 'causal_lm_mean':
+        loss_fn = CrossEntropyLoss(reduction='mean')
+    else:
+        loss_fn = DPOLoss(reference_free=True)
     baseline, internal = Chunk(), Chunk()
     rows = [{"input_ids": [index + 1], "labels": index % 2 if task == 'seq_cls' else [1]}
              for index in range(num_samples)]
@@ -205,7 +213,11 @@ def test_native_megatron_mean_losses_keep_existing_micro_batch_reduction(
                 logits = logits[:, -1]
             losses.append(loss_fn(
                 {"labels": torch.tensor([row["labels"] for row in micro])}, {"logits": logits})["loss"])
-        if precollated:
+        if task == 'causal_lm_sum':
+            expected = sum(losses) / len(rows)
+        elif task == 'causal_lm_mean':
+            expected = torch.stack(losses).mean()
+        elif precollated:
             expected = (losses[0] * 4 + losses[1] * 2) / 6
         else:
             expected = torch.stack(losses).mean()
@@ -245,8 +257,9 @@ def test_native_megatron_mean_losses_keep_existing_micro_batch_reduction(
     if precollated:
         kwargs['ref_logps'] = [torch.zeros(len(group), 1) for group in micro_groups]
     result = inspect.unwrap(MegatronModel.forward_backward)(
-        runtime, inputs=model_inputs, micro_batch_size=None if precollated else micro_batch_size, task=task,
-        forward_only=forward_only, compute_loss=not forward_only, **kwargs)
+        runtime, inputs=model_inputs, micro_batch_size=None if precollated else micro_batch_size,
+        task='causal_lm' if task.startswith('causal_lm_') else task, forward_only=forward_only,
+        compute_loss=not forward_only, **kwargs)
     if forward_only:
         torch.testing.assert_close(internal.seen_labels, torch.tensor([[1]]))
         expected_logps = torch.log_softmax(torch.tensor([0.12, -0.12], dtype=torch.float64), dim=-1)[1]
@@ -254,4 +267,5 @@ def test_native_megatron_mean_losses_keep_existing_micro_batch_reduction(
         assert result["logits"] is None
     else:
         torch.testing.assert_close(internal.weight.grad, baseline.weight.grad)
-        assert result["loss"] == pytest.approx(expected.item())
+        expected_reported = sum(losses) if task == 'causal_lm_sum' else expected
+        assert result["loss"] == pytest.approx(expected_reported.item())
