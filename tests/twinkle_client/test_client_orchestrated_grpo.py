@@ -3,6 +3,8 @@
 from threading import Lock
 from types import SimpleNamespace
 
+import pytest
+
 from cookbook.client.async_rl import client_orchestrated_grpo as recipe
 from cookbook.client.twinkle import short_math_grpo
 from twinkle.data_format import SampleResponse, SampledSequence
@@ -47,7 +49,11 @@ class _Template:
     tool_call_errors = parse_tool_call
 
 
-def test_streaming_grpo_uses_sampled_tokens_and_publishes_only_after_updates(monkeypatch):
+@pytest.mark.parametrize('chunked_updates', [False, True])
+def test_streaming_grpo_uses_sampled_tokens_and_publishes_only_after_updates(
+    monkeypatch,
+    chunked_updates,
+):
     saved, trained, sampled = [], [], []
     closed, lock = [], Lock()
 
@@ -60,8 +66,11 @@ def test_streaming_grpo_uses_sampled_tokens_and_publishes_only_after_updates(mon
             saved.append(uri)
             return SimpleNamespace(twinkle_path=uri)
 
-        def forward_backward(self, *, inputs):
-            trained.append(inputs)
+        def streaming_unsupported_reason(self):
+            return None
+
+        def forward_backward(self, *, inputs, **kwargs):
+            trained.append({'inputs': inputs, **kwargs})
 
         def clip_grad_and_step(self, **kwargs):
             self.completed_step_calls += 1
@@ -96,22 +105,33 @@ def test_streaming_grpo_uses_sampled_tokens_and_publishes_only_after_updates(mon
     monkeypatch.setattr(recipe, 'Qwen3_5Template', lambda **kwargs: _Template())
     monkeypatch.setattr(recipe, 'NUM_GENERATIONS', 2)
     monkeypatch.setattr(recipe, 'MAX_STEPS', 2)
+    monkeypatch.setattr(recipe, 'CHUNKED_GROUPS', 2)
     data = DatasetMeta(data=[{'question': question, 'answer': '#### 1'}
                              for question in ('same reward', 'different rewards')])
     monkeypatch.setattr(recipe, 'DatasetMeta', lambda *args, **kwargs: data)
 
-    recipe.train()
+    recipe.train(chunked_updates=chunked_updates)
 
-    assert model.completed_step_calls == len(trained) == 1
+    assert model.completed_step_calls == 1
+    assert len(trained) >= 1
+    total_rows = sum(len(call['inputs']) for call in trained)
+    assert total_rows == (4 if chunked_updates else 2)
     assert len(saved) == 2 and saved[0].endswith('/live_0') and saved[1].endswith('/live_1')
     assert len(sampled) == 4 and {uri for _, uri in sampled} == {saved[0]}
-    nonzero = trained[0]
-    assert {row['response_token_ids'][0] for row in nonzero} == {20, 21}
-    for row in nonzero:
+    rows = [row for call in trained for row in call['inputs']]
+    assert {row['response_token_ids'][0] for row in rows} == {20, 21}
+    if chunked_updates:
+        assert all(call.get('streaming') is True for call in trained)
+        assert trained[-1]['finalize_gradients'] is True
+        assert model.completed_step_calls == 1
+    else:
+        assert all('streaming' not in call for call in trained)
+    for row in rows:
         token, = row['response_token_ids']
         assert row['labels'] == [token, -100]
         assert row['old_logps'] == [-0.5]
-        assert (row['advantages'][0] > 0) == (token == 20)
+        if row['advantages'][0] != 0:
+            assert (row['advantages'][0] > 0) == (token == 20)
     assert closed == [True]
 
 

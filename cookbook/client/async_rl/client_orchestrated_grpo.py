@@ -15,7 +15,7 @@ from twinkle.dataset import Dataset, DatasetMeta
 from twinkle.preprocessor.llm import GSM8KProcessor
 from twinkle.reward import FunctionWorker, GSM8KAccuracyReward
 from twinkle.template import Qwen3_5Template
-from twinkle_agentic.async_rl import StreamingDriver
+from twinkle_agentic.async_rl import StreamingDriver, StreamingGRPOTrainer
 from twinkle_agentic.rollout import MultiTurnRollout
 from twinkle_client.resources import RolloutResources
 from twinkle_client.rollout import ClientCheckpointManager, HTTPSampler
@@ -29,6 +29,7 @@ TEMPLATE_MODEL_ID = os.environ.get('TWINKLE_TEMPLATE_MODEL_ID', MODEL_ID)
 DATASET_ID = os.environ.get('TWINKLE_DATASET_ID', 'ms://modelscope/gsm8k')
 NUM_GENERATIONS = 4
 MAX_STEPS = int(os.environ.get('TWINKLE_MAX_STEPS', '6'))
+CHUNKED_GROUPS = 4
 
 
 def create_dataloader():
@@ -37,7 +38,7 @@ def create_dataloader():
     return DataLoader(dataset=dataset, batch_size=1, num_workers=0)
 
 
-def train():
+def train(*, chunked_updates: bool = False):
     with RolloutResources(init_twinkle_client) as resources:
         client = resources.client
         adapter_name = 'gsm8k'
@@ -47,6 +48,16 @@ def train():
         model.set_optimizer('Adam', lr=2e-5)
         model.set_processor('InputProcessor', padding_free=False)
         model.set_template('Qwen3_5Template', enable_thinking=False)
+        if chunked_updates:
+            check = getattr(model, 'streaming_unsupported_reason', None)
+            if check is not None:
+                try:
+                    reason = check()
+                except Exception as exc:
+                    reason = f'streaming capability check failed: {exc}'
+                if reason:
+                    logger.warning('chunked GRPO updates disabled: %s', reason)
+                    chunked_updates = False
 
         sampler = client.sampler(MODEL_ID)
         sampler.set_template('Qwen3_5Template', enable_thinking=False)
@@ -60,21 +71,41 @@ def train():
         checkpoints = ClientCheckpointManager(model, sampler)
         checkpoints.sync_weights()
 
+        group_count = CHUNKED_GROUPS if chunked_updates else 1
         # The driver generates and scores complete groups while the client trains on the previous batch.
         driver = resources.own_rollout(StreamingDriver(
-            create_dataloader(), rollout, batch_size=NUM_GENERATIONS, num_generations=NUM_GENERATIONS,
+            create_dataloader(), rollout, batch_size=NUM_GENERATIONS * group_count,
+            num_generations=NUM_GENERATIONS,
             checkpoint_manager=checkpoints, max_staleness=1, max_steps=MAX_STEPS,
-            orms=[FunctionWorker(GSM8KAccuracyReward())], orm_names=['accuracy'], on_sample=lambda sample: not sample.truncated))
+            orms=[FunctionWorker(GSM8KAccuracyReward())], orm_names=['accuracy'],
+            on_sample=lambda sample: not sample.truncated, streaming=chunked_updates))
         advantage = GRPOAdvantage(num_generations=NUM_GENERATIONS)
-        for rows, facts in driver:
-            rows, stats = advantage(rows, scores=facts['scores'])
-            if stats['zero_advantage_rows'] == 1.0:
-                logger.info('All answers earned the same reward; skipping the update.')
-                continue
-            model.forward_backward(inputs=rows)
-            model.clip_grad_and_step(max_grad_norm=1.0)
-            checkpoints.sync_weights()
-            logger.info(f'Published {sampler.adapter_path}; metrics={model.calculate_metric(is_training=True)}')
+        def advantage_fn(rows, facts, _step):
+            return advantage(rows, scores=facts['scores'])
+
+        if chunked_updates:
+            trainer = StreamingGRPOTrainer(
+                driver,
+                model,
+                advantage_fn,
+                max_grad_norm=1.0,
+            )
+            for update in trainer:
+                if update.updated:
+                    checkpoints.sync_weights()
+                    logger.info(
+                        f'Published {sampler.adapter_path}; '
+                        f'metrics={model.calculate_metric(is_training=True)}')
+        else:
+            for rows, facts in driver:
+                rows, stats = advantage_fn(rows, facts, 0)
+                if stats['zero_advantage_rows'] == 1.0:
+                    logger.info('All answers earned the same reward; skipping the update.')
+                    continue
+                model.forward_backward(inputs=rows)
+                model.clip_grad_and_step(max_grad_norm=1.0)
+                checkpoints.sync_weights()
+                logger.info(f'Published {sampler.adapter_path}; metrics={model.calculate_metric(is_training=True)}')
         logger.info(f'Optimizer updates: {model.completed_step_calls}')
 
 

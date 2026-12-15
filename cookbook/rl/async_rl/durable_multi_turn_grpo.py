@@ -49,7 +49,7 @@ from twinkle.reward.worker import FunctionWorker
 from twinkle.sampler import vLLMSampler
 from twinkle.template import Qwen3_5Template, Template
 from twinkle.utils import Platform
-from twinkle_agentic.async_rl import StreamingDriver
+from twinkle_agentic.async_rl import StreamingDriver, StreamingGRPOTrainer
 from twinkle_agentic.rollout.multi_turn import MultiTurnRollout
 
 logger = get_logger()
@@ -170,6 +170,11 @@ def main() -> None:
     model.set_loss('GRPOLoss', epsilon=0.2)
     model.set_processor(InputProcessor, padding_free=True)
     model.set_template(template_cls_name, model_id=args.model_id, enable_thinking=False)
+    if args.streaming:
+        reason = model.streaming_unsupported_reason()
+        if reason:
+            logger.warning('streaming chunk updates disabled: %s', reason)
+            args.streaming = False
 
     sampler = vLLMSampler(
         model_id=args.model_id,
@@ -257,7 +262,20 @@ def main() -> None:
     )
     driver.load_state_dict(driver_state)
 
-    advantage_fn = GRPOAdvantage(num_generations=args.num_generations)
+    advantage = GRPOAdvantage(num_generations=args.num_generations)
+
+    def advantage_fn(rows, facts, optimizer_step):
+        return advantage(rows, scores=facts['scores'], global_step=optimizer_step)
+
+    trainer = StreamingGRPOTrainer(
+        driver,
+        model,
+        advantage_fn,
+        micro_batch_size=args.micro_batch_size,
+        optimizer_step=optim_step,
+        skip_zero_advantage=False,
+        adapter_name=args.adapter_name,
+    )
     metrics = CompletionRewardMetric()
     history = {}
     if history_path.is_file():
@@ -269,27 +287,14 @@ def main() -> None:
 
     started = time.monotonic()
     try:
-        for rows, facts in driver:
-            if optim_step >= args.max_steps:
-                break
+        for update in (() if optim_step >= args.max_steps else trainer):
+            optim_step = update.optimizer_step
+            facts = update.facts
             rewards = _score_vector(facts)
-            rows, _ = advantage_fn(rows, scores=facts['scores'], global_step=optim_step)
             metrics.accumulate(completion_lengths=facts['response_lengths'], rewards={'total': rewards})
-            finalize = not args.streaming or facts['streaming_final']
-            model.forward_backward(
-                inputs=rows,
-                micro_batch_size=args.micro_batch_size,
-                streaming=args.streaming,
-                finalize_gradients=finalize,
-            )
-            if not finalize:
-                continue
-            model.clip_grad_and_step()
-            optim_step += 1
 
             component_states = {
-                'streaming_driver': driver.state_dict(
-                    trained_rows=facts.get('streaming_step_rows', facts['num_rows'])),
+                'streaming_driver': driver.state_dict(trained_rows=facts['num_rows']),
                 'checkpoint_manager': checkpoint_manager.state_dict(),
             }
             checkpoint = model.save(
@@ -316,13 +321,8 @@ def main() -> None:
             _write_history(history_path, history)
             logger.info('durable step %s/%s: %s', optim_step, args.max_steps, log_dict)
             metrics.reset()
-    except BaseException:
-        if args.streaming:
-            try:
-                model.cancel_streaming_update()
-            except Exception as cleanup_error:
-                logger.warning('failed to discard incomplete streaming gradients: %s', cleanup_error)
-        raise
+            if optim_step >= args.max_steps:
+                break
     finally:
         driver.close()
 
