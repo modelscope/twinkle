@@ -4,11 +4,22 @@ import sys
 from importlib.machinery import ModuleSpec
 from types import ModuleType, SimpleNamespace
 
+import pytest
+
 import twinkle.utils.platforms.base as platforms_base
 from twinkle import DeviceGroup
 from twinkle.infra._ray.resource_manager import ResourceManager
 from twinkle.utils.platforms import metax
 from twinkle.utils.platforms.base import Platform
+
+
+@pytest.fixture
+def fresh_platform_probe():
+    # get_platform is lru_cached (perf #493); clear it so the mocked PATH probe re-runs
+    # and the simulated platform does not leak into other tests.
+    Platform.get_platform.cache_clear()
+    yield
+    Platform.get_platform.cache_clear()
 
 
 def _stub_publish_addresses(self):
@@ -30,7 +41,7 @@ def test_is_metax_available(monkeypatch):
     assert metax.is_metax_available() is False
 
 
-def test_get_platform_autodetects_metax(monkeypatch):
+def test_get_platform_autodetects_metax(monkeypatch, fresh_platform_probe):
     monkeypatch.setattr(platforms_base.shutil, 'which', _only_mx_smi)
     assert Platform.get_platform() is metax.Metax
 
@@ -60,7 +71,7 @@ def test_ensure_vllm_metax_patch_noop_without_package():
     assert 'vllm_metax.patch' not in sys.modules
 
 
-def test_apply_vllm_patch_dispatches_to_platform(monkeypatch):
+def test_apply_vllm_patch_dispatches_to_platform(monkeypatch, fresh_platform_probe):
     """The generic entry dispatches to the detected platform's hook (metax),
     and stays a no-op on platforms without one (gpu)."""
     calls = []
@@ -76,6 +87,7 @@ def test_apply_vllm_patch_dispatches_to_platform(monkeypatch):
     from twinkle.utils.platforms.gpu import GPU
 
     monkeypatch.setattr(platforms_base.shutil, 'which', lambda name: None)
+    Platform.get_platform.cache_clear()
     Platform.apply_vllm_patch()
     assert calls == ['metax']  # GPU hook is the base no-op
     assert GPU.ensure_vllm_patch is Platform.ensure_vllm_patch

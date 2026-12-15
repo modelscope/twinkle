@@ -51,9 +51,10 @@ def test_shared_metric_arguments_preserve_keyed_loss_dispatch(group_cls, loss_re
     group.set_loss(SimpleNamespace(reduction='mean'), loss_key='selected')
     group.train_status = status
     group.accumulate_metrics(True, include_default=False, metric_step=17)
+    # No optimizer update has run yet: an unreported norm stays None, not a measured 0.0 (LossMetric).
     selected.accumulate.assert_called_once_with(
         status.inputs, status.outputs, step=17, loss_reduction=loss_reduction or 'mean',
-        lr=[], gradient_accumulation_steps=1, grad_norm=0.0)
+        lr=[], gradient_accumulation_steps=1, grad_norm=None)
     unrelated.accumulate.assert_not_called()
     default.accumulate.assert_not_called()
     assert kwargs == {'_metric_loss_key': 'selected', 'step': 99, 'loss_reduction': 'none'}

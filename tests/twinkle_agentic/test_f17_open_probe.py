@@ -16,6 +16,8 @@ def _rollout_with_env(reset):
     rollout = MultiTurnRollout.__new__(MultiTurnRollout)
     rollout.env = NS(reset=reset)
     rollout.harness = None
+    # __init__ sets scorers (dict(scorers or {})); _open reads it before calling env.reset.
+    rollout.scorers = {}
     return rollout
 
 
@@ -25,7 +27,8 @@ def _episode():
 
 @pytest.mark.parametrize('exc', [TimeoutError('slot deadline'), RuntimeError('sandbox died')])
 def test_open_wraps_any_env_failure_as_this_episodes_error(exc):
-    def reset(episode_id, trajectory, wait=None):
+    # Env.reset takes env= (session variables); _open always passes it.
+    def reset(episode_id, trajectory, wait=None, env=None):
         raise exc
 
     rollout = _rollout_with_env(reset)
@@ -37,7 +40,7 @@ def test_open_wraps_any_env_failure_as_this_episodes_error(exc):
 def test_open_success_marks_the_episode_open():
     seen = {}
 
-    def reset(episode_id, trajectory, wait=None):
+    def reset(episode_id, trajectory, wait=None, env=None):
         seen['id'] = episode_id
         return {'observation': 'hi'}
 

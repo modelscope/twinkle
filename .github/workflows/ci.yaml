@@ -35,6 +35,9 @@ concurrency:
 
 env:
   MODELSCOPE_ENVIRONMENT: ci
+  # The image's baked MODELSCOPE_CACHE lives inside the disposable container and shadows the
+  # warm-cache mount; point it at the mount so downloads outlive the job.
+  MODELSCOPE_CACHE: /root/.cache/modelscope
   MODELSCOPE_API_TOKEN: ${{ secrets.MODELSCOPE_API_TOKEN }}
   GPUS_PER_SLOT: 2
 
