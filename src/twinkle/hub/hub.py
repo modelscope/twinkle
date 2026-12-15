@@ -284,19 +284,40 @@ def _resolve_hashed_cache_config(dataset_id: str,
     if not candidates:
         return None
     all_leaves = [(name, leaf) for name, leaves in candidates.items() for leaf in leaves]
-    config_dir, latest = max(all_leaves, key=lambda item: item[1].stat().st_mtime)
     if len(all_leaves) > 1:
         get_logger().warning(f'{dataset_id}:{wanted} has {len(all_leaves)} cached builds '
-                             f'({sorted(candidates)}); using the most recent, {config_dir}.')
+                             f'({sorted(candidates)}); refusing to guess which one the caller wants.')
+        return None
+    config_dir, latest = all_leaves[0]
+    # Re-validate the chosen build against the request instead of trusting the glob that found it.
+    if version is not None and latest.parent.name != version:
+        return None
+    with open(latest / 'dataset_info.json', encoding='utf-8') as f:
+        if json.load(f).get('config_name') != wanted:
+            return None
     return config_dir, latest.parent.name, latest.name
 
 
-def _load_hashed_cache(dataset_id, subset_name, split, streaming, download_mode, exc, version=None):
-    """Read a fully-built modelscope cache that the datasets Cache reader rejects."""
+def _load_hashed_cache(dataset_id,
+                       subset_name,
+                       split,
+                       streaming,
+                       download_mode,
+                       exc,
+                       version=None,
+                       allow_named_fallback=False):
+    """Read a fully-built modelscope cache that the datasets Cache reader rejects.
+
+    ``allow_named_fallback`` is an explicit opt-in: only then may a ValueError cache-miss fall back
+    to loading the plain-name build the reader just refused; by default that rescue is disabled.
+    """
     if download_mode != 'reuse_dataset_if_exists' or not _is_cache_miss(exc):
         return None
     resolved = _resolve_hashed_cache_config(
-        dataset_id, subset_name, version=version, fallback_to_named=isinstance(exc, ValueError))
+        dataset_id,
+        subset_name,
+        version=version,
+        fallback_to_named=isinstance(exc, ValueError) and allow_named_fallback)
     if resolved is None:
         return None
     config_dir, version, cache_hash = resolved

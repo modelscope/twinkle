@@ -37,6 +37,7 @@ def _wrapper(module, manager, wrap_model):
     wrapper.model = module
     wrapper.multi_adapter = manager
     wrapper._model_wrapped = False
+    wrapper._model_prepared = False
     wrapper.optimizer_group = {}
     wrapper._enable_expert_parallel = False
     wrapper.sp_strategy = None

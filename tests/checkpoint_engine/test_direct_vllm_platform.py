@@ -138,7 +138,7 @@ def test_direct_shm_fallback_transfers_multiple_buckets_and_publications(monkeyp
     worker = object.__new__(Receiver)
     worker.device = torch.device('cpu')
     worker.rank = worker.local_rank = 0
-    worker.model_runner = NS(parallel_config=NS(tensor_parallel_size=2))
+    worker.model_runner = NS(model=torch.nn.Module(), parallel_config=NS(tensor_parallel_size=2))
     sender = VLLMWeightSender()
     for step in range(2):
         endpoint = f'ipc:///tmp/twinkle-direct-test-{tag}-{step}.sock'

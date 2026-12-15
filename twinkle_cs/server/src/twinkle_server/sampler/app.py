@@ -241,6 +241,8 @@ class SamplerManagement(LazyCleanupMixin, TaskQueueMixin):
         if template_cls is None:
             raise ValueError("template must carry a 'template_cls' key naming the template class; got keys: "
                              f'{sorted(template_kwargs) or "none"}')
+        from twinkle_server.lifecycle.submit import checked_template_kwargs
+        template_kwargs = checked_template_kwargs(template_cls, template_kwargs, sampler=True)
         await self.call_backend(self.sampler.set_template, template_cls, **template_kwargs)
         self._template_pinned = pin_template
 
