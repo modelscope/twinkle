@@ -56,11 +56,10 @@ from twinkle.model import TransformersModel  # noqa: E402
 from twinkle.processor import InputProcessor  # noqa: E402
 from twinkle.sampler import vLLMSampler  # noqa: E402
 from twinkle.template import Qwen3_5Template  # noqa: E402
-from twinkle_agentic.agents import MsAgent  # noqa: E402
-from twinkle_agentic.challenger import AgenticChallenger, ChallengeBatch  # noqa: E402
+from twinkle_agentic.challenger import AgenticChallenger, ChallengeBatch, check_script_judge  # noqa: E402
+from twinkle_agentic.harness import MsAgent  # noqa: E402
 from twinkle_agentic.protocol.openai import OpenAI  # noqa: E402
-from twinkle_agentic.harness import HarnessLeases, MsAgentHarness  # noqa: E402
-from twinkle_agentic.rollout import ExternalRollout, MultiTurnRollout  # noqa: E402
+from twinkle_agentic.rollout import MultiTurnRollout  # noqa: E402
 
 
 def workspace_guard(workspace: str = '/workspace'):
@@ -97,6 +96,7 @@ def workspace_guard(workspace: str = '/workspace'):
 
     return pre_tool_call
 
+from cookbook.rsi.agent_config import agent_config_for_sandbox  # noqa: E402
 from cookbook.rsi.agentic import prompts as rsi_prompts  # noqa: E402
 from cookbook.rsi.agentic.challenger import RsiChallenger  # noqa: E402
 from cookbook.rsi.agentic.knowledge import KnowledgeCardSeeder, KnowledgeStore, TaskSeedSeeder  # noqa: E402
@@ -217,20 +217,45 @@ SANDBOX_TIMEOUT = 900
 # which is exactly what an agent that owns its loop will not allow.
 # Sandboxed runs only: the agent needs a machine of its own to work in.
 AGENT_CONFIG = os.environ.get('RSI_AGENT_CONFIG', '')
-AGENT_RUNNER = os.environ.get('RSI_AGENT_RUNNER', 'external')
-AGENT_ENDPOINT_HOST = ''
-AGENT_ENDPOINT_PORT = 0
 AGENT_TIMEOUT = 1800
-if AGENT_CONFIG and AGENT_RUNNER not in ('external', 'harness'):
-    raise SystemExit(f"AGENT_RUNNER must be 'external' or 'harness', got {AGENT_RUNNER!r}")
+
+
+def validate_agent_runner(agent_config, runner):
+    """Reject an environment that still selects the retired ExternalRollout path."""
+    # The name is kept as a loud migration error instead of silently running a
+    # different runner. With no agent configured there is nothing to migrate.
+    if agent_config and (runner or '').strip().lower() == 'external':
+        raise SystemExit('RSI_AGENT_RUNNER=external was retired with ExternalRollout: the RSI '
+                         'solver now runs through the ms-agent harness. Drop RSI_AGENT_RUNNER '
+                         "(or keep it set to 'harness').")
+
+
+validate_agent_runner(AGENT_CONFIG, os.environ.get('RSI_AGENT_RUNNER', ''))
 if AGENT_CONFIG and not SANDBOX_TEMPLATE:
     raise SystemExit('AGENT_CONFIG needs SANDBOX_TEMPLATE: the agent runs commands it '
                      'wrote itself, and a local workspace is the trainer\'s own process tree')
-if AGENT_CONFIG and AGENT_RUNNER == 'external' and not AGENT_ENDPOINT_HOST:
-    raise SystemExit('AGENT_CONFIG with AGENT_RUNNER external needs AGENT_ENDPOINT_HOST: the '
-                     'agent calls the policy from inside the sandbox, where loopback is the sandbox '
-                     'itself. Give the address of this host that the sandbox can reach. (The '
-                     "'harness' runner drives the loop locally and needs no endpoint.)")
+
+
+def build_solver_rollout(*, sampler, template, sampling_params, env, curriculum, agent_config):
+    """Build the caller-owned solver rollout for the agentic path.
+
+    MsAgent runs inside the episode's env session, so the trainer-local config is
+    staged there, and ``check_script_judge`` grades each attempt in that same
+    session before the rollout closes it.
+    """
+    config, install = agent_config_for_sandbox(agent_config)
+    return MultiTurnRollout(
+        sampler,
+        template,
+        sampling_params=sampling_params,
+        max_turns=MAX_TURNS,
+        env=env,
+        harness=MsAgent(config=config, install=install, timeout=AGENT_TIMEOUT),
+        on_episode_end=check_script_judge(CHECK_LANGUAGE),
+        **{key: curriculum[key] for key in ('stop_after_stuck_turns', 'max_trajectory_tokens')
+           if key in curriculum},
+    )
+
 
 KEYWORD_PATH = 'output/rsi/keywords.jsonl'
 KEYWORD_QUERIES = [
@@ -687,45 +712,29 @@ def main():
                            pre_tool_call=workspace_guard(),
                            world=world,
                            profile_ids=profile_ids)
-    # The solving half, when an agent program owns it. The endpoint it serves lives
-    # in this process on purpose: it answers out of the sampler the trainer syncs,
-    # so what the agent talked to is what the gradient updates. Same decoding
-    # settings as the proposing half, logprobs included -- GRPO needs the rollout
-    # logprobs, and an agent has no way to ask for them.
+    # One session router over the slot pool: the proposer and the harness solver
+    # draw from the same slot budget, so their concurrent episodes cannot
+    # double-book a slot.
+    session_env = envs[0] if len(envs) == 1 else SlotPool(envs)
+    # The solving half, when an agent program owns it. MsAgent runs `ms-agent run`
+    # inside each episode's env session with its own loop and tools; MultiTurnRollout
+    # answers the generations it requests from the local sampler on a per-episode
+    # endpoint, and check_script_judge grades the attempt in that same session
+    # before it closes. One harness object drives every episode; MsAgent keys its
+    # output dir by episode.
     solver_rollout = None
-    if AGENT_CONFIG and AGENT_RUNNER == 'external':
-        solver_rollout = ExternalRollout(
-            sampler,
-            MsAgent(config=AGENT_CONFIG),
+    if AGENT_CONFIG:
+        solver_rollout = build_solver_rollout(
+            sampler=sampler,
             template=rollout_template,
             sampling_params=sampling_params,
-            timeout=AGENT_TIMEOUT,
-            endpoint_host=AGENT_ENDPOINT_HOST,
-            endpoint_port=AGENT_ENDPOINT_PORT,
-        )
-    elif AGENT_CONFIG and AGENT_RUNNER == 'harness':
-        # The dependency-inverted twin of the branch above. The ms-agent harness
-        # shapes messages and normalises tool turns, but the loop runs here and
-        # generation goes through the local sampler, so only a forward tunnel to
-        # the sandbox tools is needed -- no policy endpoint, no reverse route back
-        # from the sandbox. Tools still execute through the env's own manager
-        # (passed per call by the challenger); the harness only frames them. One
-        # harness per concurrent slot, rebuilt between episodes so an agent's
-        # memory never crosses tasks.
-        solver_rollout = MultiTurnRollout(
-            sampler,
-            rollout_template,
-            sampling_params=sampling_params,
-            max_turns=MAX_TURNS,
-            harness=HarnessLeases(lambda: MsAgentHarness(config=AGENT_CONFIG), NUM_ENVS),
-            **{key: curriculum[key] for key in ('stop_after_stuck_turns', 'max_trajectory_tokens')
-               if key in curriculum},
-        )
+            env=session_env,
+            curriculum=curriculum,
+            agent_config=AGENT_CONFIG)
     challenger_class = RsiChallenger if curriculum else AgenticChallenger
-    # The session-based challenger holds one Env. RsiChallenger accepts the slot
-    # pool (envs=) and routes episodes across it; the plain AgenticChallenger
-    # takes a single env, so the pool is presented through the same router.
-    env_kwarg = dict(envs=envs) if curriculum else dict(env=envs[0] if len(envs) == 1 else SlotPool(envs))
+    # The session-based challenger holds one Env; the slot pool routes each episode
+    # to a slot and keeps it there for the episode's lifetime.
+    env_kwarg = dict(env=session_env)
     challenger = challenger_class(
         sampler,
         **env_kwarg,
@@ -828,6 +837,10 @@ def main():
         logger.info(f'[rsi] task bank final ingest: +{added}, {task_bank.stats()}')
 
     challenger.close()
+    if solver_rollout is not None:
+        # A caller-built rollout is not owned by the challenger: close it only
+        # after the challenger has waited out every job that drives it.
+        solver_rollout.close()
     logger.info(f'Training completed. optim_steps={optim_step}')
     model.save('rsi-grpo-checkpoint', output_dir=OUTPUT_DIR)
 
