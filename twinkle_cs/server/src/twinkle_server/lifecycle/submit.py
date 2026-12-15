@@ -89,6 +89,38 @@ def backend_kwargs(body: Any) -> dict[str, Any]:
     return kwargs
 
 
+def checked_template_kwargs(cls_name: Any, kwargs: dict, *, processor: bool = False, sampler: bool = False) -> dict:
+    """Default-deny at every HTTP / startup template boundary, for every sampler and backend type.
+
+    The class must already be registered in the worker's template (or processor) namespace: a dotted
+    import path -- which the backend would otherwise import and execute -- is never accepted. Only
+    the boundary's argument keys survive, and ``trust_remote_code`` can never exceed server policy.
+    """
+    from twinkle_server.exceptions import RequestRejectedError
+
+    import twinkle.processor as processor_namespace
+    import twinkle.template as template_namespace
+    from twinkle.utils.unsafe import trust_remote_code
+    namespace = processor_namespace if processor else template_namespace
+    kind = 'processor' if processor else 'template'
+    if not isinstance(cls_name, str) or not hasattr(namespace, cls_name):
+        raise RequestRejectedError(f'{cls_name!r} is not a registered {kind} class on this worker')
+    if sampler:
+        allowed = {
+            'template_spec', 'model_id', 'trust_remote_code', 'padding_free', 'padding_side', 'cp_partition_mode'
+        }
+    elif processor:
+        allowed = {'template_spec', 'padding_free', 'padding_side', 'cp_partition_mode'}
+    else:
+        allowed = {'template_spec'}
+    extra = set(kwargs) - allowed
+    if extra:
+        raise RequestRejectedError(f'unsupported {kind} arguments: {sorted(extra)}')
+    if kwargs.get('trust_remote_code'):
+        kwargs = {**kwargs, 'trust_remote_code': trust_remote_code()}
+    return kwargs
+
+
 def input_metrics(self: DataParallelDeployment, body: Any, *, data_parallel: bool = False) -> dict[str, Any]:
     """Scheduling metrics (input_tokens, and batch_size/data_world_size) from validated wire models."""
     inputs = body.inputs
