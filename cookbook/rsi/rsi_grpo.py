@@ -46,8 +46,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 os.environ.setdefault('TWINKLE_SAMPLER_MAX_CONCURRENCY', '32')
 
 import twinkle  # noqa: E402
-from twinkle import DeviceGroup, DeviceMesh, get_device_placement, get_logger  # noqa: E402
-from twinkle.advantage import GRPOAdvantage  # noqa: E402
+from twinkle import DeviceGroup, DeviceMesh, Platform, get_device_placement, get_logger  # noqa: E402
+from twinkle.advantage import compute_advantages  # noqa: E402
 from twinkle.checkpoint_engine import CheckpointEngineManager  # noqa: E402
 from twinkle.data_format import SamplingParams, Trajectory, user_data_get  # noqa: E402
 from twinkle.dataset import Dataset, DatasetMeta  # noqa: E402
@@ -56,11 +56,11 @@ from twinkle.model import TransformersModel  # noqa: E402
 from twinkle.processor import InputProcessor  # noqa: E402
 from twinkle.sampler import vLLMSampler  # noqa: E402
 from twinkle.template import Qwen3_5Template  # noqa: E402
-from twinkle_agentic.agents import MsAgent  # noqa: E402
-from twinkle_agentic.challenger import AgenticChallenger, ChallengeBatch  # noqa: E402
+from twinkle_agentic.challenger import AgenticChallenger, ChallengeBatch, check_script_judge  # noqa: E402
+from twinkle_agentic.harness import MsAgent  # noqa: E402
+from twinkle_agentic.protocol.api_sampler import APISampler  # noqa: E402
 from twinkle_agentic.protocol.openai import OpenAI  # noqa: E402
-from twinkle_agentic.harness import HarnessLeases, MsAgentHarness  # noqa: E402
-from twinkle_agentic.rollout import ExternalRollout, MultiTurnRollout  # noqa: E402
+from twinkle_agentic.rollout import MultiTurnRollout  # noqa: E402
 
 
 def workspace_guard(workspace: str = '/workspace'):
@@ -217,20 +217,10 @@ SANDBOX_TIMEOUT = 900
 # which is exactly what an agent that owns its loop will not allow.
 # Sandboxed runs only: the agent needs a machine of its own to work in.
 AGENT_CONFIG = os.environ.get('RSI_AGENT_CONFIG', '')
-AGENT_RUNNER = os.environ.get('RSI_AGENT_RUNNER', 'external')
-AGENT_ENDPOINT_HOST = ''
-AGENT_ENDPOINT_PORT = 0
 AGENT_TIMEOUT = 1800
-if AGENT_CONFIG and AGENT_RUNNER not in ('external', 'harness'):
-    raise SystemExit(f"AGENT_RUNNER must be 'external' or 'harness', got {AGENT_RUNNER!r}")
 if AGENT_CONFIG and not SANDBOX_TEMPLATE:
     raise SystemExit('AGENT_CONFIG needs SANDBOX_TEMPLATE: the agent runs commands it '
                      'wrote itself, and a local workspace is the trainer\'s own process tree')
-if AGENT_CONFIG and AGENT_RUNNER == 'external' and not AGENT_ENDPOINT_HOST:
-    raise SystemExit('AGENT_CONFIG with AGENT_RUNNER external needs AGENT_ENDPOINT_HOST: the '
-                     'agent calls the policy from inside the sandbox, where loopback is the sandbox '
-                     'itself. Give the address of this host that the sandbox can reach. (The '
-                     "'harness' runner drives the loop locally and needs no endpoint.)")
 
 KEYWORD_PATH = 'output/rsi/keywords.jsonl'
 KEYWORD_QUERIES = [
@@ -341,7 +331,6 @@ class TrainingBatch:
         self.sides: collections.Counter = collections.Counter()
         self.skipped: collections.Counter = collections.Counter()
         self.rewards_by_side: Dict[str, List[float]] = collections.defaultdict(list)
-        advantage_fn = GRPOAdvantage()
         for members in list(batch.challenger) + list(batch.solver):
             if not members:
                 continue
@@ -355,7 +344,12 @@ class TrainingBatch:
                 # The advantage would be the reward minus itself.
                 self.skipped[f'{side}: group of 1'] += 1
                 continue
-            advantages = advantage_fn(rewards, num_generations=len(members), scale='group').tolist()
+            advantages = compute_advantages(
+                rewards,
+                num_generations=len(members),
+                advantage_estimator='grpo',
+                scale_rewards='group',
+            )
             if all(abs(advantage) < 1e-9 for advantage in advantages):
                 # Every member scored the same, so the group cancels out. Counted
                 # because it is the one failure that looks like a successful step:
@@ -488,6 +482,85 @@ def optimizer_step(model, optim_step: int) -> int:
     return optim_step
 
 
+def build_device_groups(
+    model_gpus: int = MODEL_GPUS,
+    sampler_gpus: int = SAMPLER_GPUS,
+    ref_gpus: int = REF_GPUS,
+    *,
+    device_type: Optional[str] = None,
+) -> List[DeviceGroup]:
+    """Build Ray device groups using the active accelerator platform (GPU/NPU)."""
+    accelerator = device_type or Platform.get_platform().__name__
+    groups = [
+        DeviceGroup(name='model', ranks=list(range(model_gpus)), device_type=accelerator),
+    ]
+    if sampler_gpus:
+        groups.append(
+            DeviceGroup(name='sampler', ranks=list(range(model_gpus, model_gpus + sampler_gpus)),
+                        device_type=accelerator))
+    if ref_gpus:
+        total = model_gpus + sampler_gpus + ref_gpus
+        groups.append(
+            DeviceGroup(name='ref', ranks=list(range(model_gpus + sampler_gpus, total)),
+                        device_type=accelerator))
+    return groups
+
+
+def build_backup_api(
+    rollout_template,
+    *,
+    api_model: str = API_MODEL,
+    api_key: str = API_KEY,
+    api_base: str = API_BASE,
+    api_concurrency: int = API_CONCURRENCY,
+    api_thinking_budget: int = API_THINKING_BUDGET,
+) -> Tuple[Optional[APISampler], Optional[Dict[str, Any]]]:
+    """Wrap the optional backup OpenAI client in an ``APISampler`` for appended turns."""
+    if not api_model:
+        return None, None
+    api_kwargs = {'extra_body': {'thinking_budget': api_thinking_budget}} if api_thinking_budget > 0 else None
+    client = OpenAI(
+        api_model,
+        api_key=api_key or None,
+        base_url=api_base or None,
+        concurrency=api_concurrency,
+    )
+    api = APISampler(client, rollout_template, appended_as='context', api_kwargs=api_kwargs)
+    return api, api_kwargs
+
+
+def build_solver_rollout(
+    sampler,
+    rollout_template,
+    sampling_params: SamplingParams,
+    *,
+    env,
+    agent_config: str = AGENT_CONFIG,
+    agent_timeout: float = AGENT_TIMEOUT,
+    max_turns: int = MAX_TURNS,
+    check_language: str = CHECK_LANGUAGE,
+    curriculum: Optional[Dict[str, Any]] = None,
+) -> Optional[MultiTurnRollout]:
+    """Build the harness-driven solver rollout when an agent config is set."""
+    if not agent_config:
+        return None
+    extra = {
+        key: curriculum[key]
+        for key in ('stop_after_stuck_turns', 'max_trajectory_tokens')
+        if curriculum and key in curriculum
+    }
+    return MultiTurnRollout(
+        sampler,
+        rollout_template,
+        sampling_params=sampling_params,
+        max_turns=max_turns,
+        env=env,
+        harness=MsAgent(config=agent_config, timeout=agent_timeout),
+        on_episode_end=check_script_judge(check_language),
+        **extra,
+    )
+
+
 def main():
     # Validate local artifacts before Ray starts or model weights are loaded.
     knowledge_store = KnowledgeStore(KNOWLEDGE_CARDS, KNOWLEDGE_SEED) if KNOWLEDGE_CARDS else None
@@ -538,19 +611,10 @@ def main():
         logger.info(f'[rsi] rotating {NUM_ENVS} slot(s) over {len(profile_ids)} profile(s): '
                     f'{", ".join(profile_ids)}')
 
-    device_groups = [
-        DeviceGroup(name='model', ranks=list(range(MODEL_GPUS)), device_type='GPU'),
-        DeviceGroup(name='sampler', ranks=list(range(MODEL_GPUS, MODEL_GPUS + SAMPLER_GPUS)),
-                    device_type='GPU'),
-    ]
+    device_groups = build_device_groups(MODEL_GPUS, SAMPLER_GPUS, REF_GPUS)
     model_mesh = DeviceMesh.from_sizes(world_size=MODEL_GPUS, dp_size=MODEL_GPUS)
     sampler_mesh = DeviceMesh.from_sizes(world_size=SAMPLER_GPUS, dp_size=SAMPLER_GPUS)
-    ref_mesh = None
-    if REF_GPUS:
-        device_groups.append(
-            DeviceGroup(name='ref', ranks=list(range(MODEL_GPUS + SAMPLER_GPUS, NUM_GPUS)),
-                        device_type='GPU'))
-        ref_mesh = DeviceMesh.from_sizes(world_size=REF_GPUS, dp_size=REF_GPUS)
+    ref_mesh = DeviceMesh.from_sizes(world_size=REF_GPUS, dp_size=REF_GPUS) if REF_GPUS else None
     twinkle.initialize(mode='ray', nproc_per_node=NUM_GPUS, groups=device_groups, lazy_collect=False)
 
     # The dashboard, if one was asked for. Init once: a second call raises.
@@ -666,14 +730,14 @@ def main():
     # chat-completions body, and it is worth setting: a reasoning model left
     # uncapped spends thousands of tokens on a reply of a few lines, and the calls
     # then time out under concurrency.
-    api = None
-    api_kwargs = None
-    if API_MODEL:
-        api = OpenAI(API_MODEL, api_key=API_KEY or None,
-                     base_url=API_BASE or None,
-                     concurrency=API_CONCURRENCY)
-        if API_THINKING_BUDGET > 0:
-            api_kwargs = {'extra_body': {'thinking_budget': API_THINKING_BUDGET}}
+    api, api_kwargs = build_backup_api(
+        rollout_template,
+        api_model=API_MODEL,
+        api_key=API_KEY,
+        api_base=API_BASE,
+        api_concurrency=API_CONCURRENCY,
+        api_thinking_budget=API_THINKING_BUDGET,
+    )
 
     # The task factory: act, verify, describe, then keep only what lands in band.
     # One workspace per concurrent job either way, and how many there are is how
@@ -687,48 +751,23 @@ def main():
                            pre_tool_call=workspace_guard(),
                            world=world,
                            profile_ids=profile_ids)
-    # The solving half, when an agent program owns it. The endpoint it serves lives
-    # in this process on purpose: it answers out of the sampler the trainer syncs,
-    # so what the agent talked to is what the gradient updates. Same decoding
-    # settings as the proposing half, logprobs included -- GRPO needs the rollout
-    # logprobs, and an agent has no way to ask for them.
-    solver_rollout = None
-    if AGENT_CONFIG and AGENT_RUNNER == 'external':
-        solver_rollout = ExternalRollout(
-            sampler,
-            MsAgent(config=AGENT_CONFIG),
-            template=rollout_template,
-            sampling_params=sampling_params,
-            timeout=AGENT_TIMEOUT,
-            endpoint_host=AGENT_ENDPOINT_HOST,
-            endpoint_port=AGENT_ENDPOINT_PORT,
-        )
-    elif AGENT_CONFIG and AGENT_RUNNER == 'harness':
-        # The dependency-inverted twin of the branch above. The ms-agent harness
-        # shapes messages and normalises tool turns, but the loop runs here and
-        # generation goes through the local sampler, so only a forward tunnel to
-        # the sandbox tools is needed -- no policy endpoint, no reverse route back
-        # from the sandbox. Tools still execute through the env's own manager
-        # (passed per call by the challenger); the harness only frames them. One
-        # harness per concurrent slot, rebuilt between episodes so an agent's
-        # memory never crosses tasks.
-        solver_rollout = MultiTurnRollout(
-            sampler,
-            rollout_template,
-            sampling_params=sampling_params,
-            max_turns=MAX_TURNS,
-            harness=HarnessLeases(lambda: MsAgentHarness(config=AGENT_CONFIG), NUM_ENVS),
-            **{key: curriculum[key] for key in ('stop_after_stuck_turns', 'max_trajectory_tokens')
-               if key in curriculum},
-        )
+    # Share one Env/SlotPool across proposing and solving so concurrent jobs stay
+    # bounded by NUM_ENVS and never double-lease a sandbox slot.
+    shared_env = envs[0] if len(envs) == 1 else SlotPool(envs)
+    # The solving half, when an agent program owns it: MultiTurnRollout runs MsAgent
+    # inside the episode's env session against its in-process PolicyEndpoint and grades
+    # the workspace via check_script_judge before closing the session.
+    solver_rollout = build_solver_rollout(
+        sampler,
+        rollout_template,
+        sampling_params,
+        env=shared_env,
+        curriculum=curriculum,
+    )
     challenger_class = RsiChallenger if curriculum else AgenticChallenger
-    # The session-based challenger holds one Env. RsiChallenger accepts the slot
-    # pool (envs=) and routes episodes across it; the plain AgenticChallenger
-    # takes a single env, so the pool is presented through the same router.
-    env_kwarg = dict(envs=envs) if curriculum else dict(env=envs[0] if len(envs) == 1 else SlotPool(envs))
     challenger = challenger_class(
         sampler,
-        **env_kwarg,
+        env=shared_env,
         seed_fn=create_seeder(sampler, rollout_template, sampling_params, knowledge_seeder=knowledge_seeder),
         solver_rollout=solver_rollout,
         num_challenger_rollouts=CHALLENGER_ROLLOUTS,
@@ -828,6 +867,8 @@ def main():
         logger.info(f'[rsi] task bank final ingest: +{added}, {task_bank.stats()}')
 
     challenger.close()
+    if solver_rollout is not None:
+        solver_rollout.close()
     logger.info(f'Training completed. optim_steps={optim_step}')
     model.save('rsi-grpo-checkpoint', output_dir=OUTPUT_DIR)
 
