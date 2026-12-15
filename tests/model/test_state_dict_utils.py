@@ -2,6 +2,7 @@
 import torch
 import torch.nn as nn
 
+from twinkle.model.host_state import load_host_state
 from twinkle.model.state_dict_utils import (
     collect_local_state,
     is_lora_state_key,
@@ -113,6 +114,32 @@ class TestCollectLocalState:
         owner = self._Nested()
         for include_buffers in (False, True):
             assert 'vanish' not in collect_local_state(owner, include_buffers=include_buffers)
+
+    def test_host_state_protocol_roundtrip_preserves_caller_dict(self):
+
+        class ExtraHostState(nn.Module):
+
+            def __init__(self):
+                super().__init__()
+                object.__setattr__(self, 'value', torch.zeros(2))
+
+            def collect_host_state(self, prefix=''):
+                return {f'{prefix}value': self.value}
+
+            def load_host_state(self, state, prefix=''):
+                self.value.copy_(state.pop(f'{prefix}value'))
+
+        owner = nn.Module()
+        owner.extra = ExtraHostState()
+        state = collect_local_state(owner, include_buffers=True)
+        assert state['extra.value'] is owner.extra.value
+
+        saved = {'extra.value': torch.ones(2), 'ordinary': torch.ones(1)}
+        remaining = load_host_state(owner, saved)
+        torch.testing.assert_close(owner.extra.value, torch.ones(2))
+        assert set(saved) == {'extra.value', 'ordinary'}
+        assert set(remaining) == {'ordinary'}
+        assert remaining['ordinary'] is saved['ordinary']
 
 
 class TestNormalizeAdapterKeys:

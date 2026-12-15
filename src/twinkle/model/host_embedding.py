@@ -31,12 +31,16 @@ class HostEmbedding(nn.Module):
         if buffer is None or buffer.shape[0] < n:
             if event is not None:
                 event.synchronize()  # an in-flight copy may still be reading the old buffer
-            buffer = torch.empty(n, table.shape[-1], dtype=table.dtype, pin_memory=torch.cuda.is_available())
+            # Later training steps also write into buffers allocated during inference.
+            with torch.inference_mode(False):
+                buffer = torch.empty(n, table.shape[-1], dtype=table.dtype, pin_memory=torch.cuda.is_available())
             event = torch.cuda.Event() if use_event and buffer.is_pinned() else None
             object.__setattr__(self, '_staging', (buffer, event))
         return buffer[:n], event
 
     def forward(self, input_ids):
+        if input_ids.device.type == 'cpu':
+            return self._embedding(input_ids)
         table = self._embedding.weight
         ids = input_ids.detach().to('cpu', copy=False)
         # `torch.cuda.Event` only orders streams on CUDA devices.
@@ -49,17 +53,14 @@ class HostEmbedding(nn.Module):
             event.record()
         return rows.view(*input_ids.shape, table.shape[-1])
 
-    @staticmethod
-    def load_host_state(model, state_dict):
-        """Restore host tables locally and exclude them from device state-dict broadcasts."""
-        remaining = dict(state_dict)
-        for name, module in model.named_modules():
-            if isinstance(module, HostEmbedding):
-                key = f'{name}.weight' if name else 'weight'
-                if key not in remaining:
-                    raise ValueError(f'Full checkpoint is missing host embedding {key!r}.')
-                module.load_state_dict({'weight': remaining.pop(key)})
-        return remaining
+    def collect_host_state(self, prefix=''):
+        return {f'{prefix}weight': self.weight.detach()}
+
+    def load_host_state(self, state_dict, prefix=''):
+        key = f'{prefix}weight'
+        if key not in state_dict:
+            raise ValueError(f'Full checkpoint is missing host embedding {key!r}.')
+        self.load_state_dict({'weight': state_dict.pop(key)})
 
     def _load_from_state_dict(self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys,
                               error_msgs):
