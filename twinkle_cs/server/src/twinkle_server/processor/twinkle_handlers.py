@@ -4,7 +4,7 @@ from __future__ import annotations
 import asyncio
 import importlib
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 from fastapi import Depends, FastAPI, HTTPException, Request
 from typing import TYPE_CHECKING
 
@@ -17,30 +17,13 @@ from twinkle_server.telemetry.correlation import SESSION_ID, TENANT_FINGERPRINT
 from twinkle_server.telemetry.tracing import traced_operation
 
 import twinkle.protocol.types as types
+from twinkle.protocol.json_utils import json_safe
 from twinkle.protocol.serialize import deserialize_object
 from twinkle.utils.logger import get_logger
 
 logger = get_logger()
 
 _PROCESSOR_TYPES = ['dataset', 'dataloader', 'preprocessor', 'processor', 'reward', 'template', 'weight_loader']
-
-
-def _to_wire(value):
-    """Turn tensors/arrays nested in a call result into plain Python values.
-
-    Lazily encoded rows reach the wire straight from the template, so fields the template
-    leaves as tensors (e.g. Qwen3.5's 2-D mrope ``position_ids``) would otherwise fail JSON
-    serialization; eager datasets never hit this because Arrow already flattened them.
-    """
-    if isinstance(value, Mapping):
-        return {key: _to_wire(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_to_wire(item) for item in value]
-    if type(value).__module__.split('.')[0] in ('torch', 'numpy') and callable(getattr(value, 'tolist', None)):
-        if hasattr(value, 'detach'):
-            value = value.detach().cpu()
-        return value.tolist()
-    return value
 
 
 def _register_processor_routes(app: FastAPI, self_fn: Callable[[], ProcessorManagement]) -> None:
@@ -167,7 +150,7 @@ def _register_processor_routes(app: FastAPI, self_fn: Callable[[], ProcessorMana
                 # (ObjectRef / LazyCollect) here, at the serialization boundary.
                 from twinkle.infra._ray import RayHelper
                 (result, ), _ = RayHelper.do_get_and_collect([result], {})
-                return False, _to_wire(result)
+                return False, json_safe(result)
             except StopIteration:
                 return True, None
 
