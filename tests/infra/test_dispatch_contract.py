@@ -32,10 +32,9 @@ def test_iterator_contract_is_built_once_off_the_user_declaration():
     # Driver side: the declared contract, not a re-read of our own wrapper.
     assert (driver_iter._dispatch, driver_iter._collect) == ('slice', 'none')
     assert (driver_next._dispatch, driver_next._collect, driver_next._lazy_collect) == ('slice', 'mean', False)
-    # What the driver installs after the workers exist is what Ray saw before they existed.
-    Batches.__iter__, Batches.__next__ = pair[:2]
-    Batches.__iter__, Batches.__next__ = _remote_iterator(Batches)[2:]
-    assert Batches.__iter__ is driver_iter and Batches.__next__ is driver_next
+    # The class only ever carries the driver pair, so Ray reads the actor contract through it.
+    assert inspect.unwrap(driver_next).__ray_num_returns__ == 2
+    assert '_dispatch_context' in inspect.signature(inspect.unwrap(driver_next)).parameters
 
 
 def _body(self, x, **kwargs):
