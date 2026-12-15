@@ -8,6 +8,8 @@ import torch
 from safetensors import safe_open
 from typing import Any, Callable, Dict, Mapping
 
+from .host_state import HostStateProtocol
+
 LORA_STATE_KEY_MARKERS = ('lora_A', 'lora_B', 'lora_embedding')
 #: PEFT wraps a fully-trained module copy as ``<parent>.modules_to_save.<adapter>.<module>``.
 MODULES_TO_SAVE_SEGMENT = '.modules_to_save.'
@@ -58,12 +60,10 @@ def collect_local_state(module: torch.nn.Module, *, include_buffers: bool = Fals
     for name, param in module.named_parameters():
         state[name] = param
     if include_buffers:
-        from .host_embedding import HostEmbedding
-
         for module_name, submodule in module.named_modules():
-            if isinstance(submodule, HostEmbedding):
-                key = f'{module_name}.weight' if module_name else 'weight'
-                state[key] = submodule.weight
+            if isinstance(submodule, HostStateProtocol):
+                prefix = f'{module_name}.' if module_name else ''
+                state.update(submodule.collect_host_state(prefix))
             for buffer_name, buffer in submodule.named_buffers(recurse=False):
                 if buffer_name in submodule._non_persistent_buffers_set:
                     continue
