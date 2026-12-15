@@ -280,6 +280,32 @@ def _remote_iterator(cls):
     return pair
 
 
+_ACTOR_CLASS_LOCK = threading.Lock()
+
+
+def _actor_class(cls):
+    """The class the replicas of an iterable ``cls`` are built from: a subclass carrying the actor pair.
+
+    Ray snapshots an actor's methods off the class it is handed, so the replicas need the actor
+    ``__iter__``/``__next__``. They live on a subclass, never on ``cls`` itself: ``cls`` is shared by
+    every live handle in the driver, and swapping its pair while workers start made concurrent
+    ``__next__`` calls on other handles hit the actor body instead of the dispatching wrapper.
+    """
+    with _ACTOR_CLASS_LOCK:
+        actor_cls = cls.__dict__.get('__iter_actor_class__')
+        if actor_cls is None:
+            actor_iter, actor_next = _remote_iterator(cls)[:2]
+            actor_cls = type(
+                cls.__name__, (cls, ), {
+                    '__iter__': actor_iter,
+                    '__next__': actor_next,
+                    '__module__': cls.__module__,
+                    '__qualname__': cls.__qualname__,
+                })
+            cls.__iter_actor_class__ = actor_cls
+        return actor_cls
+
+
 def _pinned_copy(body, params: List[inspect.Parameter]):
     """``body`` as a second function object that differs only by ``__signature__ = params``."""
     pinned = types.FunctionType(body.__code__, body.__globals__, body.__name__, body.__defaults__, body.__closure__)
@@ -449,10 +475,7 @@ def remote_class(execute: Literal['first', 'peer', 'all'] = 'all', max_concurren
                     self._max_concurrency = concurrency
                     init_method(self, *args, **kwargs)
                 else:
-                    if hasattr(cls, '__iter__'):
-                        # The actor-side pair goes on the class before the workers are created:
-                        # Ray reads each actor method off the class it serialises.
-                        cls.__iter__, cls.__next__ = _remote_iterator(cls)[:2]
+                    worker_cls = _actor_class(cls) if hasattr(cls, '__iter__') else cls
 
                     # Create remote workers
                     # Remove potential duplicate keys from kwargs before passing
@@ -464,7 +487,7 @@ def remote_class(execute: Literal['first', 'peer', 'all'] = 'all', max_concurren
                     kwargs_for_workers.pop('extra_torch_kwargs', None)
 
                     _actors = RayHelper.create_workers(
-                        cls,
+                        worker_cls,
                         remote_group,
                         execute,
                         instance_id=instance_id,
@@ -477,7 +500,7 @@ def remote_class(execute: Literal['first', 'peer', 'all'] = 'all', max_concurren
                     self._actor_owner = _owner_identity()
                     self._max_concurrency = concurrency
                     if pool_class:
-                        _register_pool(self, cls, remote_group, execute, instance_id, args, kwargs_for_workers,
+                        _register_pool(self, worker_cls, remote_group, execute, instance_id, args, kwargs_for_workers,
                                        infra._extra_torch_kwargs, device_mesh_name)
                     if hasattr(cls, '__iter__'):
                         # The driver-side pair replaces it: the same calls now dispatch to the replicas.
