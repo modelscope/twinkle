@@ -291,6 +291,42 @@ def _register_model_twinkle_routes(app: FastAPI, self_fn: Callable[[], ModelMana
         return await run_submit(
             self, request, body, task_type='backward', backend_call=_call, capability=BackendCapability.Backward)
 
+    @app.post('/twinkle/streaming_unsupported_reason', response_model=types.TaskEnvelope)
+    async def streaming_unsupported_reason(
+            request: Request,
+            body: types.AdapterRequest,
+            self: ModelManagement = Depends(self_fn),
+    ) -> types.TaskEnvelope:
+
+        async def _call(self, body, adapter_name, token):
+            operation = getattr(self.model, 'streaming_unsupported_reason', None)
+            if operation is None:
+                return {'result': 'This backend does not expose chunked streaming capability checks.'}
+            reason = await self.call_backend(
+                operation,
+                adapter_name=self.resolve_model_adapter_name(adapter_name),
+            )
+            return {'result': reason}
+
+        return await run_submit(self, request, body, task_type='streaming_unsupported_reason', backend_call=_call)
+
+    @app.post('/twinkle/cancel_streaming_update', response_model=types.TaskEnvelope)
+    async def cancel_streaming_update(
+            request: Request,
+            body: types.AdapterRequest,
+            self: ModelManagement = Depends(self_fn),
+    ) -> types.TaskEnvelope:
+
+        async def _call(self, body, adapter_name, token):
+            operation = getattr(self.model, 'cancel_streaming_update', None)
+            if operation is not None:
+                await self.call_backend(
+                    operation,
+                    adapter_name=self.resolve_model_adapter_name(adapter_name),
+                )
+
+        return await run_submit(self, request, body, task_type='cancel_streaming_update', backend_call=_call)
+
     # Data-plane forward family (DataRef inputs; response only enters the contract).
 
     @app.post('/twinkle/forward_from_data_plane', response_model=types.TaskEnvelope)
