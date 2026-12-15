@@ -120,7 +120,7 @@ def test_metax_workers_get_disjoint_maca_visibility(monkeypatch):
     monkeypatch.setattr(RayHelper, 'resource_manager', SimpleNamespace(rank_placements=table))
     info = {'device_type': 'MXC'}
     monkeypatch.setattr(RayHelper, 'group_info', lambda group: info)
-    monkeypatch.setattr(RayHelper, 'get_master_id_port', lambda placement_group: ('127.0.0.1', 12345))
+    monkeypatch.setattr(RayHelper, 'get_master_id_port', lambda placement_group, bundle_index: ('127.0.0.1', 12345))
     monkeypatch.setattr(RayHelper, '_created_actors', [])
     monkeypatch.setattr(Platform, 'get_platform', lambda platform: metax.Metax)
     monkeypatch.setattr(ray.util.scheduling_strategies, 'PlacementGroupSchedulingStrategy',

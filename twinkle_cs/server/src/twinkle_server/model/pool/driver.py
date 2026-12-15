@@ -35,6 +35,7 @@ class RayInstanceDriver:
                 instance.controller_epoch,
                 instance.instance_id,
                 node_selector=spec.config.node_selector,
+                num_nodes=spec.config.num_nodes,
             )
             status = 'success'
             return {
@@ -43,6 +44,7 @@ class RayInstanceDriver:
                 'node_id': allocation.node_id,
                 'node_name': allocation.node_name,
                 'devices': list(allocation.devices),
+                'nodes': allocation.nodes,
             }
         finally:
             self._metrics.training_allocation_seconds.record(
@@ -65,6 +67,7 @@ class RayInstanceDriver:
         kwargs = spec.config.model_dump(
             exclude={
                 'num_devices',
+                'num_nodes',
                 'device_mesh',
                 'min_replicas',
                 'max_replicas',
@@ -91,7 +94,7 @@ class RayInstanceDriver:
             model_id=spec.model_id,
             telemetry_base_model=instance.base_model,
             backend=spec.backend,
-            nproc_per_node=spec.config.num_devices,
+            nproc_per_node=spec.config.num_devices // spec.config.num_nodes,
             device_group={
                 'name': 'model',
                 'ranks': spec.config.num_devices,
@@ -106,6 +109,7 @@ class RayInstanceDriver:
             training_context=context,
             placement_group=await asyncio.to_thread(get_placement_group, name),
             allocation_devices=list(instance.devices),
+            allocation_nodes=instance.nodes,
             allocation_node=instance.node_name,
             allocation_node_id=instance.node_id,
             **kwargs,

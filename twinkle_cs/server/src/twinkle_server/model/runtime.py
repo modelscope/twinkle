@@ -54,7 +54,7 @@ class TrainingRuntime:
         actors = getattr(self.model, '_actors', None) or []
         await asyncio.gather(*(actor.__ray_ready__.remote() for actor in actors))
 
-    async def initialize_training_runtime(self, context, placement_group, devices):
+    async def initialize_training_runtime(self, context, placement_group, devices, nodes=()):
         import ray
 
         from twinkle.infra._ray.ray_helper import RayHelper
@@ -62,7 +62,8 @@ class TrainingRuntime:
 
         self._training_controller = ray.get_actor(context.controller_name, namespace=context.namespace)
         await self._training_controller.register_runtime.remote(context.instance_id, context.epoch, uuid.uuid4().hex)
-        RayHelper.resource_manager = ResourceManager.from_allocation(self.device_group, placement_group, devices)
+        RayHelper.resource_manager = ResourceManager.from_allocation(
+            self.device_group, placement_group, devices, nodes=nodes)
 
     async def training_request_start(self, request):
         token = get_token_from_request(request)
