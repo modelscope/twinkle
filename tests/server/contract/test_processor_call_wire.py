@@ -1,0 +1,58 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import numpy as np
+import torch
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from twinkle_server.processor.twinkle_handlers import _register_processor_routes
+
+
+def _client(resource) -> TestClient:
+    processor = SimpleNamespace(
+        _ensure_resource_cleanup_started=AsyncMock(),
+        assert_resource_exists=lambda _: None,
+        resource_dict={'dl': resource},
+    )
+    app = FastAPI()
+    _register_processor_routes(app, lambda: processor)
+    return TestClient(app)
+
+
+def test_next_returns_tensor_fields_as_nested_lists():
+    # A lazily encoded Qwen3.5 row keeps its mrope position_ids as a [4, 1, T] tensor.
+    batch = [{
+        'input_ids': [1, 2, 3],
+        'position_ids': torch.arange(3).expand(4, 1, 3),
+        'mm_token_type_ids': np.zeros(3, dtype=np.int64),
+        'length': np.int64(3),
+    }]
+
+    def __next__():
+        return batch
+
+    __next__._execute = 'first'
+    response = _client(SimpleNamespace(__next__=__next__)).post(
+        '/twinkle/call', json={'processor_id': 'pid:dl', 'function': '__next__', 'call_kwargs': {}})
+
+    assert response.status_code == 200, response.text
+    row = response.json()['result'][0]
+    assert row['position_ids'] == [[[0, 1, 2]]] * 4
+    assert row['mm_token_type_ids'] == [0, 0, 0]
+    assert row['length'] == 3
+    assert row['input_ids'] == [1, 2, 3]
+
+
+def test_plain_results_pass_through_unchanged():
+
+    def __len__():
+        return 27
+
+    __len__._execute = 'first'
+    response = _client(SimpleNamespace(__len__=__len__)).post(
+        '/twinkle/call', json={'processor_id': 'pid:dl', 'function': '__len__', 'call_kwargs': {}})
+
+    assert response.status_code == 200, response.text
+    assert response.json() == {'result': 27}
