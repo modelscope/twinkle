@@ -36,6 +36,7 @@ def _wrapper(module, manager, wrap_model):
     torch.nn.Module.__init__(wrapper)
     wrapper.model = module
     wrapper.multi_adapter = manager
+    wrapper._model_prepared = False
     wrapper._model_wrapped = False
     wrapper.optimizer_group = {}
     wrapper._enable_expert_parallel = False

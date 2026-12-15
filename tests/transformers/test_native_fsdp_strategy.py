@@ -94,6 +94,7 @@ def test_lazy_wrapping_rebinds_each_tenants_optimizer_without_other_parameters(t
     wrapper = SimpleNamespace(model=original, optimizer_group=groups, strategy=strategy,
                               model_arch={'language_model': [], 'vision_tower': [], 'aligner': []},
                               _model_wrapped=False, _enable_expert_parallel=False, sp_strategy=None,
+                              _prepare_model_for_training=lambda: None,
                               _maybe_apply_expert_parallel=lambda: None, _ensure_sp_strategy=lambda: None,
                               _ensure_gdn_padding_free_patch=lambda: None,
                               _rebind_lr_scheduler=TransformersModel._rebind_lr_scheduler,
