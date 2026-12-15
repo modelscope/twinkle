@@ -890,15 +890,20 @@ class MegatronModel(
         dp_cp_group = mpu.get_data_parallel_group(with_context_parallel=True)
         if transactional:
             local_normalizer = num_microbatches if local_batch_normalizer is None else local_batch_normalizer
-            global_normalizer = global_loss_normalizer(
-                local_normalizer, dp_cp_group, Platform.get_local_device(), self.device_mesh.cp_world_size or 1)
+            global_normalizer = global_loss_normalizer(local_normalizer, dp_cp_group, Platform.get_local_device(),
+                                                       self.device_mesh.cp_world_size or 1)
         micro_batch_scales = None
         if precollated and not forward_only and loss_instance.precollated_sample_mean:
-            micro_batch_scales = precollated_micro_batch_scales(
-                precollated_inputs, loss_instance, micro_batch_plan, dp_cp_group)
+            micro_batch_scales = precollated_micro_batch_scales(precollated_inputs, loss_instance, micro_batch_plan,
+                                                                dp_cp_group)
         loss_extra_kwargs_per_mb = slice_loss_kwargs(
-            loss_instance, precollated_inputs, kwargs, micro_batch_plan, num_microbatches=num_microbatches,
-            micro_batch_size=micro_batch_size, batch_size=plan_batch_size)
+            loss_instance,
+            precollated_inputs,
+            kwargs,
+            micro_batch_plan,
+            num_microbatches=num_microbatches,
+            micro_batch_size=micro_batch_size,
+            batch_size=plan_batch_size)
         _mb_counter, reference_logps_per_mb = [0], []
         feed_mtp = self._mtp_training_enabled(forward_only=forward_only, task=task, disable_lora=disable_lora)
         if feed_mtp:

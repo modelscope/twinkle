@@ -2053,12 +2053,7 @@ class TransformersModel(
                 and precollated_sample_counts(precollated_inputs) is not None:
             raise NotImplementedError('precollated preference batches require single-RPC forward_backward')
         merge_reference_logps(
-            self,
-            inputs,
-            kwargs,
-            adapter_name=adapter_name,
-            task=kwargs.get('task', 'causal_lm'),
-            loss_key=loss_key)
+            self, inputs, kwargs, adapter_name=adapter_name, task=kwargs.get('task', 'causal_lm'), loss_key=loss_key)
         optimizer_config.prepare_backward_transaction(finalize_gradients, loss_weight)
         requested_sync = kwargs.pop('sync_gradients', None)
         outputs = self._forward_backward_single(
