@@ -70,8 +70,9 @@ jobs:
           pip install --no-deps -e . -e ./twinkle_cs/client -e ./twinkle_cs/server
           # tinker is pinned to the version twinkle_cs/client and twinkle_cs/server declare: an
           # unpinned install pulls a newer SDK that conflicts with both and changes the datum API
-          # the tests assert against. redis follows the server's own lower bound.
-          pip install hypothesis pytest pytest-asyncio pytest-xdist grimp jieba nltk rouge "tinker==0.16.1" "redis>=5.0"
+          # the tests assert against. redis follows the server's own lower bound. ray[serve] adds the
+          # serve extras (grpc_reflection) the image's ray lacks; the extra keeps the image's ray version.
+          pip install hypothesis pytest pytest-asyncio pytest-xdist grimp jieba nltk rouge "tinker==0.16.1" "redis>=5.0" "ray[serve]"
       # `&&` binds tighter than `||`, so the parentheses are load-bearing: without them a PR
       # renders the literal `true` as pytest's argument.
       # ci_pytest.sh applies the legacy-GPU exclusions (.github/ci_legacy_ignore.txt) when the
