@@ -65,15 +65,21 @@ def _train_and_save_tenants(directory, mesh):
         gradient_checkpointing=False, max_loras=2, max_r=4, target_modules=['q_a_proj'], target_parameters=targets)
     config = LoraConfig(r=4, lora_alpha=8, target_modules=['q_a_proj'], target_parameters=targets)
     tenants = {'tenant_a': [1, 2, 3, 4], 'tenant_b': [4, 3, 2, 1]}
-    for name in tenants:
+
+    def register(name):
         model.add_adapter_to_model(name, config)
         model.set_processor('InputProcessor', padding_side='right', adapter_name=name)
         model.set_loss('CrossEntropyLoss', adapter_name=name)
         model.set_optimizer('AdamW', lr=.001, adapter_name=name)
 
+    def backward(name, labels):
+        model.forward_backward(inputs=[{'input_ids': [0, 1, 2, 3], 'labels': labels}], adapter_name=name)
+
+    for name in tenants:
+        register(name)
     trained = {}
     for name, labels in tenants.items():
-        model.forward_backward(inputs=[{'input_ids': [0, 1, 2, 3], 'labels': labels}], adapter_name=name)
+        backward(name, labels)
         model.clip_grad_and_step(adapter_name=name)
         trained[name] = {k: v.detach().cpu().clone() for k, v in model.get_state_dict(adapter_name=name).items()}
 
@@ -88,6 +94,15 @@ def _train_and_save_tenants(directory, mesh):
         assert all(v.size(0) == 4 and torch.isfinite(v).all() and v.count_nonzero() for v in experts)
     assert any(not torch.equal(value, saved['tenant_b'][key]) for key, value in saved['tenant_a'].items()
                if '.experts.' in key and '.lora_B.' in key)
+
+    # B disconnects after backward. The same first update on its reused slot must reproduce the clean run.
+    backward('tenant_b', tenants['tenant_a'])
+    model.remove_adapter('tenant_b')
+    register('replacement')
+    backward('replacement', tenants['tenant_b'])
+    model.clip_grad_and_step(adapter_name='replacement')
+    actual = {k: v.detach().cpu() for k, v in model.get_state_dict(adapter_name='replacement').items()}
+    torch.testing.assert_close(actual, saved['tenant_b'])
 
 
 def test_dsv4_multi_lora_saves_separate_tenant_weights(dsv4_checkpoint, monkeypatch):

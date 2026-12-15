@@ -215,10 +215,6 @@ class NativeFSDPStrategy(TransformerStrategyBase):
                     )
                     if hasattr(experts_mod, 'set_gradient_divide_factor'):
                         experts_mod.set_gradient_divide_factor(world_size)
-                        # Gloo cannot fuse this non-group-size divisor into PREMUL_SUM.
-                        if self.device_mesh.device_type == 'cpu' and hasattr(experts_mod,
-                                                                             'set_force_sum_reduction_for_comms'):
-                            experts_mod.set_force_sum_reduction_for_comms(True)
                     layer_mod._fsdp_modules.append(experts_mod)
 
                 fully_shard(
@@ -396,7 +392,11 @@ class NativeFSDPStrategy(TransformerStrategyBase):
             ep_clip_kwargs['ep_param_groups'] = model._ep_param_groups
             if self.ep_fsdp_device_mesh is not None:
                 ep_clip_kwargs['ep_group'] = self.ep_fsdp_device_mesh['ep'].get_group()
-                ep_clip_kwargs['ep_fsdp_group'] = self.ep_fsdp_device_mesh['ep_fsdp'].get_group()
+                ep_fsdp = self.ep_fsdp_device_mesh['ep_fsdp']
+                ep_clip_kwargs['ep_fsdp_group'] = ep_fsdp.get_group()
+                # Without expert FSDP, routed gradients are sums and miss the FSDP gradient divisor.
+                if ep_fsdp.size() == 1:
+                    ep_clip_kwargs['ep_grad_divisor'] = self.device_mesh.world_size
         return ep_clip_kwargs
 
     def adjust_optimizer_kwargs(self, optimizer_cls, kwargs: Dict[str, Any]) -> Dict[str, Any]:

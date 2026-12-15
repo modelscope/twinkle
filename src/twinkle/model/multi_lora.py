@@ -238,6 +238,7 @@ class MultiLoraTaskHeadSlots:
         for name, value in self._leaf_defaults.get(kind, {}).items():
             setattr(head, name, value)
         for parameter in head.parameters():
+            parameter.grad = None
             parameter.requires_grad_(False)
 
     def leaf_prefix(self, adapter_name: str) -> Optional[str]:
@@ -1122,13 +1123,16 @@ class MultiLora:
             for name, parameter in _module.named_parameters():
                 if self._is_target_parameter_lora_name(name):
                     continue
+                # A tenant can disconnect after backward. Clear the gradient before taking a local shard view.
                 if pattern_A.search(name):
+                    parameter.grad = None
                     parameter = self._reset_parameter(parameter)
                     local_param = self._read_param_tensor(parameter)
                     if local_param is not None:
                         value = _lora.lora_A_weights[name].to(dtype=parameter.dtype, device=local_param.device)
                         self._write_param_tensor(parameter, value)
                 if pattern_B.search(name):
+                    parameter.grad = None
                     parameter = self._reset_parameter(parameter)
                     local_param = self._read_param_tensor(parameter)
                     if local_param is not None:

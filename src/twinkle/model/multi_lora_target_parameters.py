@@ -140,6 +140,8 @@ class TargetParameterLoraWrapper(nn.Module):
                 initial = initial[self.record.module._ep_local_start:self.record.module._ep_local_end]
             torch_util.copy_tensor_(param, initial)
         nn.init.zeros_(self.lora_B[slot_name])
+        param.grad = None
+        self.lora_B[slot_name].grad = None
 
     def save_initial_weights(self) -> None:
         for slot, param in self.lora_A.items():
