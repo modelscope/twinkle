@@ -117,10 +117,34 @@ class GRPOLoss(Loss):
     def micro_batch_scale(self, inputs, indices):
         return len(indices) / len(inputs)
 
+    @property
+    def supports_streaming(self) -> bool:
+        if self._distill_wrap:
+            return False
+        if self.top_entropy_quantile < 1.0:
+            return False
+        if self.loss_type == 'fipo':
+            return False
+        return True
+
+    @property
+    def streaming_unsupported_reason(self) -> str:
+        if self._distill_wrap:
+            return 'GRPOLoss with the SDAR distillation term mixes sequence-mean and token-mean objectives.'
+        if self.top_entropy_quantile < 1.0:
+            return ('top_entropy_quantile selects a threshold inside each local micro-batch; '
+                    'chunk boundaries change the mask.')
+        if self.loss_type == 'fipo':
+            return ('FIPO applies a token-mean reduction whose active-token denominator is not '
+                    'available before the loss is evaluated.')
+        return ''
+
     def streaming_normalizer(self, inputs):
         """GRPO's base reduction is the mean over complete sequences."""
+        if not self.supports_streaming:
+            raise NotImplementedError(self.streaming_unsupported_reason)
         units = float(len(inputs))
-        return units, units, 'mean'
+        return units, units
 
     def _compute_log_importance_weights(
         self,
@@ -820,6 +844,24 @@ class PPOLoss(GRPOLoss):
                              f'Expected one of {sorted(self._LOSS_AGG_MODES)}.')
         self.loss_agg_mode = loss_agg_mode
 
+    @property
+    def supports_streaming(self) -> bool:
+        if not super().supports_streaming:
+            return False
+        if self.loss_agg_mode == 'token-mean' and self._advanced:
+            return False
+        return True
+
+    @property
+    def streaming_unsupported_reason(self) -> str:
+        reason = super().streaming_unsupported_reason
+        if reason:
+            return reason
+        if self.loss_agg_mode == 'token-mean' and self._advanced:
+            return ('Advanced PPO token-mean controls can change the active-token mask after '
+                    'streaming chunks are formed.')
+        return ''
+
     def micro_batch_scale(self, inputs, indices):
         if self.loss_agg_mode != 'token-mean':
             return super().micro_batch_scale(inputs, indices)
@@ -830,11 +872,13 @@ class PPOLoss(GRPOLoss):
         return sum(token_counts[index] for index in indices) / total_tokens if total_tokens else 0.0
 
     def streaming_normalizer(self, inputs):
+        if not self.supports_streaming:
+            raise NotImplementedError(self.streaming_unsupported_reason)
         if self.loss_agg_mode == 'seq-mean-token-mean':
             return super().streaming_normalizer(inputs)
         loss_mask_fn = None if self._advanced else self._resolve_loss_mask
         units = float(sum(count_loss_tokens(row, self.ignore_index, loss_mask_fn=loss_mask_fn) for row in inputs))
-        return units, units, 'mean'
+        return units, units
 
     def _aggregate_loss(
         self,
@@ -902,25 +946,25 @@ class CISPOLoss(GRPOLoss):
     """
 
     def micro_batch_scale(self, inputs, indices):
-        token_counts = []
-        for model_input in inputs:
-            labels = model_input['labels']
-            if hasattr(labels, 'ne'):
-                token_counts.append(int(labels.ne(self.ignore_index).sum().item()))
-            else:
-                token_counts.append(sum(int(token != self.ignore_index) for token in labels))
+        token_counts = [
+            count_loss_tokens(
+                model_input,
+                self.ignore_index,
+                loss_mask_fn=None if self._advanced else self._resolve_loss_mask,
+            ) for model_input in inputs
+        ]
         total_tokens = sum(token_counts)
         if total_tokens == 0:
             return 0.0
         return sum(token_counts[index] for index in indices) / total_tokens
 
     def streaming_normalizer(self, inputs):
+        if not self.supports_streaming:
+            raise NotImplementedError(self.streaming_unsupported_reason)
+        loss_mask_fn = None if self._advanced else self._resolve_loss_mask
         units = float(
-            sum(
-                int(model_input['labels'].ne(self.ignore_index).sum().item()
-                    ) if hasattr(model_input['labels'], 'ne') else sum(
-                        int(token != self.ignore_index) for token in model_input['labels']) for model_input in inputs))
-        return units, units, 'mean'
+            sum(count_loss_tokens(model_input, self.ignore_index, loss_mask_fn=loss_mask_fn) for model_input in inputs))
+        return units, units
 
     def _compute_per_token_loss(
         self,
@@ -946,8 +990,13 @@ class CISPOLoss(GRPOLoss):
     ) -> 'torch.Tensor':
         """Sum over all tokens, divide by total token count."""
         # Use provided num_items_in_batch if available, otherwise use mask sum
-        num_items = kwargs.get('num_items_in_batch', loss_mask.sum())
-        return (per_token_loss * loss_mask).sum() / num_items
+        import torch
+
+        num_items = kwargs.get('num_items_in_batch')
+        if num_items is None:
+            num_items = loss_mask.sum()
+        denominator = num_items.clamp(min=1.0) if torch.is_tensor(num_items) else max(float(num_items), 1.0)
+        return (per_token_loss * loss_mask).sum() / denominator
 
 
 class DISLoss(CISPOLoss):
@@ -1036,12 +1085,23 @@ class BNPOLoss(GRPOLoss):
             total += int(self._resolve_loss_mask(model_input, labels).sum().item())
         return total
 
+    @property
+    def supports_streaming(self) -> bool:
+        return self.token_mean_scope == 'global'
+
+    @property
+    def streaming_unsupported_reason(self) -> str:
+        if self.token_mean_scope == 'global':
+            return ''
+        return "BNPOLoss(token_mean_scope='micro') equal-weights the configured micro-batches; " \
+            "streaming chunk boundaries can change that partition. Use token_mean_scope='global'."
+
     def streaming_normalizer(self, inputs):
         if self.token_mean_scope != 'global':
-            return super().streaming_normalizer(inputs)
+            raise NotImplementedError(self.streaming_unsupported_reason)
         units = float(self.batch_normalizer(inputs))
         # The global BNPO objective already returns a token sum.
-        return units, 1.0, 'sum'
+        return units, 1.0
 
     def micro_batch_scale(self, inputs, indices):
         """The weight one micro-batch carries, which has to follow ``token_mean_scope``.
@@ -1102,6 +1162,10 @@ class DRGRPOLoss(GRPOLoss):
         batch_size = loss_mask.shape[0]
         return (per_token_loss * loss_mask).sum() / (batch_size * self.max_completion_length)
 
+    def streaming_normalizer(self, inputs):
+        units = float(len(inputs) * self.max_completion_length)
+        return units, units
+
 
 class REALLoss(GRPOLoss):
     """REAL: a group-level soft-constraint objective (https://arxiv.org/abs/2602.05630).
@@ -1121,8 +1185,24 @@ class REALLoss(GRPOLoss):
         self.real_tau = real_tau
         self.num_generations = num_generations
 
+    @property
+    def supports_streaming(self) -> bool:
+        return self.beta == 0.0
+
+    @property
+    def streaming_unsupported_reason(self) -> str:
+        if self.beta == 0.0:
+            return ''
+        return 'REALLoss with beta > 0 combines a per-group objective and a global token-mean KL term.'
+
     def streaming_normalizer(self, inputs):
-        raise NotImplementedError('REALLoss currently requires its complete group-level batch')
+        if not self.supports_streaming:
+            raise NotImplementedError(self.streaming_unsupported_reason)
+        if self.num_generations <= 0 or len(inputs) % self.num_generations:
+            raise ValueError(f'REALLoss requires complete groups, got {len(inputs)} rows for '
+                             f'num_generations={self.num_generations}.')
+        groups = float(len(inputs) // self.num_generations)
+        return groups, groups
 
     def _reduce_loss(
         self,

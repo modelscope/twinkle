@@ -308,6 +308,8 @@ class StreamingDriver:
         self._streaming_groups: list[_Group] = []
         self._streaming_step_rows = 0
         self._streaming_chunks = 0
+        self._streaming_version: int | None = None
+        self._streaming_complete = False
         self._thread: threading.Thread | None = None
         self._closed = False
         self._exhausted = False
@@ -528,6 +530,11 @@ class StreamingDriver:
         with self._lock:
             if self._closed:
                 return None
+            if self._streaming_complete:
+                self._commit_streaming_step_locked()
+            if self._streaming_groups and self._streaming_version is not None and version != self._streaming_version:
+                raise RuntimeError('policy version changed during a streaming optimizer step; '
+                                   'publish weights only after streaming_final=True.')
             self._version = max(self._version, version)
             if not self._streaming_groups:
                 # Pulling the first chunk of a new target acknowledges the previous target.
@@ -535,20 +542,43 @@ class StreamingDriver:
                 self._unacked = []
                 self._streaming_chunks = 0
                 self._streaming_step_rows = 0
+                self._streaming_version = self._version
             if self.max_steps is not None and self._handed >= self.max_steps:
                 return None
             self._drop_stale()
             self._admit()
             self._retry_no_slot_due()
+            ready_now = self._streaming_chunk_ready()
             self._lock.notify_all()
+        lending = None
+        if self.cluster_adapter is not None and not ready_now:
+            lending = threading.Thread(target=self._lend, args=(waited, ), name='twinkle-cluster-lend', daemon=True)
+        with self._lock:
+            self._lending = lending
+        if lending is not None:
+            try:
+                lending.start()
+            except BaseException:
+                with self._lock:
+                    self._lending = None
+                    self._lock.notify_all()
+                raise
         try:
             with self._lock:
                 if not self._wait_for_streaming_chunk():
                     return None
         finally:
-            # Streaming mode deliberately leaves device lending to the full-batch path until
-            # the chunk transaction has its own measured reclaim boundary.
-            self._reclaim_cost = 0.0
+            if self.cluster_adapter is not None:
+                settle = time.monotonic()
+                try:
+                    if lending is not None:
+                        lending.join()
+                    self.cluster_adapter.reclaim()
+                finally:
+                    self._reclaim_cost = time.monotonic() - settle
+                    with self._lock:
+                        self._lending = None
+                        self._lock.notify_all()
 
         with self._lock:
             # A policy sync can invalidate ready groups while this call waited.
@@ -616,7 +646,7 @@ class StreamingDriver:
             step_rows = self._streaming_step_rows
             if final:
                 self._handed += 1
-                self._streaming_groups = []
+                self._streaming_complete = True
             self._lock.notify_all()
         self._returned_at = time.monotonic()
         self._wait_time = self._returned_at - started
@@ -635,11 +665,55 @@ class StreamingDriver:
             streaming_final=final,
             streaming_step=step_index,
             streaming_chunk=chunk_index,
+            streaming_chunk_rows=len(trajs),
             streaming_chunk_groups=len(chunk_groups),
             streaming_step_groups=target_groups,
             streaming_step_rows=step_rows,
         )
         return trajs, facts
+
+    def _streaming_chunk_ready(self) -> bool:
+        """Whether enough complete groups are ready to release the next streaming chunk."""
+        target_groups = self.batch_size // self.num_generations
+        remaining = target_groups - len(self._streaming_groups)
+        chunk_floor = max(1, (target_groups + 3) // 4)
+        return len(self._ready) >= min(remaining, chunk_floor)
+
+    @remote_function(execute='first', collect='first', lazy_collect=False)
+    def abort_streaming_step(self) -> None:
+        """Return uncommitted streaming chunks to the ready queue after the model discards their gradients."""
+        with self._lock:
+            if not self._streaming_groups:
+                return
+            if self._streaming_complete:
+                self._handed = max(0, self._handed - 1)
+            for group in reversed(self._streaming_groups):
+                members = list(group.members)
+                self._ready.appendleft(members)
+                self._ready_rows += sum(len(episode.deliver) for episode in members)
+            self._streaming_groups = []
+            self._streaming_complete = False
+            self._streaming_version = None
+            self._streaming_chunks = 0
+            self._streaming_step_rows = 0
+            self._unacked = []
+            self._lock.notify_all()
+
+    @remote_function(execute='first', collect='first', lazy_collect=False)
+    def commit_streaming_step(self) -> None:
+        """Acknowledge a completed streaming optimizer step after the model update succeeds."""
+        with self._lock:
+            self._commit_streaming_step_locked()
+
+    def _commit_streaming_step_locked(self) -> None:
+        if not self._streaming_complete:
+            return
+        self._streaming_complete = False
+        self._streaming_groups = []
+        self._streaming_version = None
+        self._consumed_batches = self._handed
+        self._unacked = []
+        self._lock.notify_all()
 
     def _wait_for_streaming_chunk(self) -> bool:
         wait_started = time.monotonic()
@@ -799,6 +873,12 @@ class StreamingDriver:
         a count of ``batch_size`` or more (the delivery trained in full) drops its queries.
         """
         with self._lock:
+            if self.streaming and self._streaming_complete:
+                raise RuntimeError('cannot save StreamingDriver state before committing the completed streaming '
+                                   'optimizer step; call commit_streaming_step() first.')
+            if self.streaming and self._streaming_groups:
+                raise RuntimeError('cannot save StreamingDriver state in the middle of a streaming optimizer step; '
+                                   'save after streaming_final=True and commit_streaming_step().')
             groups = self._snapshot_groups()
             loader_state = self._loader_state()
             # Without an unacknowledged delivery the caller's count is a step offset, not rows
@@ -1003,6 +1083,8 @@ class StreamingDriver:
             self._ready.clear()
             self._unacked = []
             self._streaming_groups = []
+            self._streaming_complete = False
+            self._streaming_version = None
             self._streaming_chunks = 0
             self._streaming_step_rows = 0
             self._stale_groups.clear()

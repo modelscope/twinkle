@@ -61,6 +61,11 @@ class BaseOptimizerGroup:
     #: Additive units and raw objective accumulated across a streaming optimizer update.
     pending_units: float = 0.0
     pending_raw_loss: float = 0.0
+    #: Identity and scale guard for one streaming transaction.
+    pending_streaming: bool = False
+    pending_loss_key: Optional[str] = None
+    pending_loss_weight: Optional[float] = None
+    pending_grad_scale: Optional[float] = None
 
     def set_loss(self, loss: Loss, loss_key: Optional[str] = None) -> None:
         if loss_key is None:
@@ -92,12 +97,14 @@ class BaseOptimizerGroup:
                                      finalize_gradients: bool,
                                      loss_weight: float,
                                      *,
-                                     streaming: bool = False) -> bool:
+                                     streaming: bool = False,
+                                     loss_key: Optional[str] = None) -> bool:
         """Validate and open/complete a backward transaction.
 
         The legacy CHORD path permits one deferred and one final RPC. Streaming mode
         permits any number of deferred RPCs before the final RPC while preserving the
-        same interruption fencing.
+        same interruption fencing. A streaming transaction is bound to one loss key and
+        cannot be mixed with a legacy deferred transaction.
         """
         if not math.isfinite(loss_weight) or loss_weight < 0:
             raise ValueError(f'loss_weight must be finite and non-negative, got {loss_weight}')
@@ -105,9 +112,25 @@ class BaseOptimizerGroup:
             raise RuntimeError('The backward transaction was interrupted; its gradients cannot be reused safely. '
                                'Reinitialize the model/optimizer state before continuing.')
         completing_pending = self.pending_backward
+        if completing_pending:
+            if streaming and not self.pending_streaming:
+                raise RuntimeError('Cannot start a streaming update while a legacy deferred backward is pending.')
+            if not streaming and self.pending_streaming:
+                raise ValueError('A streaming transaction must be finalized with streaming=True.')
+            if streaming and loss_key != self.pending_loss_key:
+                raise ValueError(
+                    f'Streaming transaction is bound to loss_key={self.pending_loss_key!r}, got {loss_key!r}.')
+            if streaming and not math.isclose(loss_weight, self.pending_loss_weight, rel_tol=0.0, abs_tol=1e-12):
+                raise ValueError('Streaming transaction is bound to '
+                                 f'loss_weight={self.pending_loss_weight!r}, got {loss_weight!r}.')
         if not finalize_gradients:
             if completing_pending and not streaming:
                 raise RuntimeError('A deferred backward is already pending; finalize it before starting another one.')
+            if streaming:
+                if not completing_pending:
+                    self.pending_loss_key = loss_key
+                    self.pending_loss_weight = float(loss_weight)
+                self.pending_streaming = True
             self.pending_backward = True
             self.pending_failed = True
         elif completing_pending:
@@ -124,22 +147,22 @@ class BaseOptimizerGroup:
         return total_loss
 
     def streaming_total_units(self, local_units: float) -> float:
-        if not math.isfinite(local_units) or local_units <= 0:
-            raise ValueError(f'streaming units must be finite and positive, got {local_units}')
+        if not math.isfinite(local_units) or local_units < 0:
+            raise ValueError(f'streaming units must be finite and non-negative, got {local_units}')
         return self.pending_units + float(local_units)
 
     def record_streaming_transaction(self, raw_loss: float, units: float, finalize_gradients: bool) -> float:
         """Accumulate one chunk's additive objective and optionally close the update."""
         if not math.isfinite(raw_loss):
             raise ValueError(f'streaming loss must be finite, got {raw_loss}')
-        if not math.isfinite(units) or units <= 0:
-            raise ValueError(f'streaming units must be finite and positive, got {units}')
+        if not math.isfinite(units) or units < 0:
+            raise ValueError(f'streaming units must be finite and non-negative, got {units}')
         self.pending_units += float(units)
         self.pending_raw_loss += float(raw_loss)
         self.pending_failed = False
+        total = self.pending_raw_loss / self.pending_units if self.pending_units > 0 else 0.0
         if not finalize_gradients:
-            return self.pending_raw_loss / self.pending_units
-        total = self.pending_raw_loss / self.pending_units
+            return total
         self.reset_backward_transaction()
         return total
 
@@ -149,6 +172,10 @@ class BaseOptimizerGroup:
         self.pending_loss = 0.0
         self.pending_units = 0.0
         self.pending_raw_loss = 0.0
+        self.pending_streaming = False
+        self.pending_loss_key = None
+        self.pending_loss_weight = None
+        self.pending_grad_scale = None
 
     def require_finalized(self, operation: str) -> None:
         if self.pending_failed:

@@ -44,6 +44,24 @@ class OPSDLoss(GRPOLoss):
         """BNPO-style token-mean: sum over all response tokens / total token count."""
         return (per_token_loss * loss_mask).sum() / loss_mask.sum().clamp(min=1.0)
 
+    def streaming_normalizer(self, inputs):
+        if not self.supports_streaming:
+            raise NotImplementedError(self.streaming_unsupported_reason)
+        token_counts = [
+            int(model_input['labels'].ne(self.ignore_index).sum().item()) if hasattr(model_input['labels'], 'ne') else
+            sum(int(token != self.ignore_index) for token in model_input['labels']) for model_input in inputs
+        ]
+        units = float(sum(token_counts))
+        return units, units
+
+    def micro_batch_scale(self, inputs, indices):
+        token_counts = [
+            int(model_input['labels'].ne(self.ignore_index).sum().item()) if hasattr(model_input['labels'], 'ne') else
+            sum(int(token != self.ignore_index) for token in model_input['labels']) for model_input in inputs
+        ]
+        total = sum(token_counts)
+        return sum(token_counts[index] for index in indices) / total if total else 0.0
+
     def _student_logps_and_mask(self, inputs: Dict, outputs: Dict):
         """Return ``(logps, loss_mask)`` for the student's on-policy response tokens.
 
