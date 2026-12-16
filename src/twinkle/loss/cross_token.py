@@ -28,6 +28,7 @@ Key differences from CTKDLoss:
 """
 from typing import TYPE_CHECKING, Dict, Optional, Tuple
 import hashlib
+import inspect
 import os
 import pickle
 import threading
@@ -112,7 +113,7 @@ class CrossTokenLoss(Loss):
         vocab_topk: Top-k vocab size for teacher logits subset in P-KL.
         uncommon_topk: Top-k for uncommon L1 loss in H-KL mode.
         reverse_kl: If True, compute KL(student || teacher).
-        exact_token_match_only: Only use exact token matches (no multi-token).
+        log_metrics: If True, record ``last_metrics`` and log per-step breakdown.
         kl_loss_weight: Scalar multiplier on distillation loss.
         ce_loss_weight: Scalar multiplier on CE auxiliary loss.
         dynamic_loss_scaling: Rescale KD term to match CE magnitude each step.
@@ -120,6 +121,8 @@ class CrossTokenLoss(Loss):
     """
 
     require_logits = True
+    requires_full_vocab_logits = True
+    require_logps = False
 
     def __init__(
             self,
@@ -136,11 +139,11 @@ class CrossTokenLoss(Loss):
             vocab_topk: int = 512,
             uncommon_topk: int = 8192,
             reverse_kl: bool = False,
-            exact_token_match_only: bool = False,
             kl_loss_weight: float = 1.0,
             ce_loss_weight: float = 1.0,
             dynamic_loss_scaling: bool = False,
             projection_topk: int = 8,
+            log_metrics: bool = False,
             device: Optional[torch.device] = None,
     ):
         super().__init__()
@@ -169,24 +172,17 @@ class CrossTokenLoss(Loss):
         self.vocab_topk = vocab_topk
         self.uncommon_topk = uncommon_topk
         self.reverse_kl = reverse_kl
-        self.exact_token_match_only = exact_token_match_only
         self.kl_loss_weight = kl_loss_weight
         self.ce_loss_weight = ce_loss_weight
         self.dynamic_loss_scaling = dynamic_loss_scaling
         self.projection_topk = projection_topk
+        self.log_metrics = log_metrics
 
         if loss_type not in ('pkl', 'hkl'):
             raise ValueError(f"Unknown loss_type: {loss_type}. Use 'pkl' or 'hkl'.")
 
-        if device is None:
-            if torch.cuda.is_available():
-                self.device = torch.device('cuda')
-            elif hasattr(torch, 'npu') and torch.npu.is_available():
-                self.device = torch.device('npu:0')
-            else:
-                self.device = torch.device('cpu')
-        else:
-            self.device = device
+        # Keep initialization device-agnostic; cached tensors move lazily to student_logits.device.
+        self.device = device
 
         self.student_vocab_size = len(student_tokenizer)
         self.teacher_vocab_sizes = [len(tok) for tok in teacher_tokenizer_group]
@@ -567,6 +563,11 @@ class CrossTokenLoss(Loss):
         """
         self._ensure_projection_matrices_built()
 
+        student_logits = outputs.get('logits')
+        if student_logits is None:
+            raise ValueError("logits not found in outputs")
+        target_device = student_logits.device
+
         # Get teacher data
         teacher_logits_group = kwargs.get('teacher_logits_group')
         if teacher_logits_group is None:
@@ -579,7 +580,8 @@ class CrossTokenLoss(Loss):
         if teacher_logits_group is None and teacher_topk_logprobs_group is not None \
                 and teacher_topk_indices_group is not None:
             teacher_logits_group = self._topk_to_full(
-                teacher_topk_logprobs_group, teacher_topk_indices_group
+                teacher_topk_logprobs_group, teacher_topk_indices_group,
+                device=target_device,
             )
 
         if teacher_logits_group is None:
@@ -599,13 +601,9 @@ class CrossTokenLoss(Loss):
 
         teacher_labels_group = kwargs.get('teacher_labels')
         if teacher_labels_group is not None and len(teacher_labels_group) > 0:
-            labels = teacher_labels_group[0].to(self.device)
+            labels = teacher_labels_group[0].to(target_device)
         else:
-            labels = student_labels
-
-        student_logits = outputs.get('logits')
-        if student_logits is None:
-            raise ValueError("logits not found in outputs")
+            labels = student_labels.to(target_device)
 
         # ── Chunk-alignment input_ids (optional) ───────────────────────
         # Per-teacher input_ids for character-span chunk alignment.
@@ -698,59 +696,63 @@ class CrossTokenLoss(Loss):
         else:
             loss = self.kl_loss_weight * total_kd + self.ce_loss_weight * ce_loss
 
-        t_parts = ' | '.join(
-            f"T{m['index']}(w={m['weight']:.2f}, kd={m['kd_loss']:.4f}, "
-            f"kl={m.get('kl_common', 0.0):.4f}, l1={m.get('l1_uncommon', 0.0):.4f}, "
-            f"acc={m.get('proj_accuracy', 0.0):.3f})"
-            for m in teacher_metrics
-        )
-        self.last_metrics = {
-            'total_loss': float(loss.detach().item()),
-            'ce_loss': float(ce_loss.detach().item()),
-            'total_kd': float(total_kd.detach().item()),
-            'teachers': teacher_metrics,
-        }
-        logger.info(
-            f"[CrossToken] total={loss.detach().item():.5f} "
-            f"ce={ce_loss.detach().item():.5f} "
-            f"kd={total_kd.detach().item():.5f} | {t_parts}"
-        )
+        if self.log_metrics:
+            t_parts = ' | '.join(
+                f"T{m['index']}(w={m['weight']:.2f}, kd={m['kd_loss']:.4f}, "
+                f"kl={m.get('kl_common', 0.0):.4f}, l1={m.get('l1_uncommon', 0.0):.4f}, "
+                f"acc={m.get('proj_accuracy', 0.0):.3f})"
+                for m in teacher_metrics
+            )
+            self.last_metrics = {
+                'total_loss': float(loss.detach().item()),
+                'ce_loss': float(ce_loss.detach().item()),
+                'total_kd': float(total_kd.detach().item()),
+                'teachers': teacher_metrics,
+            }
+            logger.info(
+                f"[CrossToken] total={loss.detach().item():.5f} "
+                f"ce={ce_loss.detach().item():.5f} "
+                f"kd={total_kd.detach().item():.5f} | {t_parts}"
+            )
 
         # CrossTokenLoss already normalizes all loss terms to per-token means.
         # Returning num_tokens=0 prevents calculate_loss / normalize_and_clip_grad_norm
         # from dividing gradients by token count a second time.
         return LossOutput(loss=loss, num_tokens=0)
 
-    def _topk_to_full(self, topk_logprobs_group, topk_indices_group):
+    def _topk_to_full(self, topk_logprobs_group, topk_indices_group, device=None):
         """Convert vLLM top-k logprobs to full-vocab probability tensors."""
         full_group = []
         for i, (topk_lp, topk_idx) in enumerate(
                 zip(topk_logprobs_group, topk_indices_group)
         ):
+            target_dev = device if device is not None else topk_lp.device
             vocab_size = self.teacher_vocab_sizes[i]
             batch_size, seq_len, topk = topk_lp.shape
             probs_full = torch.zeros(
                 batch_size, seq_len, vocab_size,
-                dtype=topk_lp.dtype, device=self.device,
+                dtype=topk_lp.dtype, device=target_dev,
             )
-            topk_probs = torch.exp(topk_lp.to(self.device))
-            topk_idx_dev = topk_idx.to(self.device)
+            topk_probs = torch.exp(topk_lp.to(target_dev))
+            topk_idx_dev = topk_idx.to(target_dev)
             probs_full.scatter_(dim=2, index=topk_idx_dev, src=topk_probs)
             full_group.append(probs_full)
         return full_group
 
     def _compute_ce(self, student_logits, labels):
-        """Compute auxiliary next-token cross-entropy loss."""
-        shift_logits = student_logits[..., :-1, :].contiguous()
-        shift_labels = labels[..., 1:].contiguous().to(student_logits.device)
-        loss_mask = (shift_labels != -100).float()
+        """Compute auxiliary cross-entropy loss on Twinkle pre-shifted labels."""
+        if student_logits.shape[1] != labels.shape[1]:
+            student_logits = student_logits[:, -labels.shape[1]:, :]
+        labels = labels.to(student_logits.device)
+        loss_mask = (labels != -100).float()
         if loss_mask.sum() == 0:
             return torch.tensor(0.0, device=student_logits.device)
         ce_per_token = F.cross_entropy(
-            shift_logits.reshape(-1, shift_logits.shape[-1]),
-            shift_labels.reshape(-1),
+            student_logits.reshape(-1, student_logits.shape[-1]),
+            labels.reshape(-1),
+            ignore_index=-100,
             reduction='none',
-        ).reshape(shift_labels.shape)
+        ).reshape(labels.shape)
         return (ce_per_token * loss_mask).sum() / loss_mask.sum().clamp(min=1.0)
 
     # ------------------------------------------------------------------
@@ -795,12 +797,12 @@ class CrossTokenLoss(Loss):
         T = self.temperature
         eps = 1e-10
 
-        # ── Next-token shift ─────────────────────────────────────────────
+        # Align logits[..., :-1] (predicting input_ids[..., 1:]) with Twinkle pre-shifted labels[..., :-1].
         shift_student_logits = student_logits[..., :-1, :].contiguous()
         shift_teacher = teacher_probs[..., :-1, :].contiguous().to(
             shift_student_logits.device
         )
-        shift_labels = labels[..., 1:].contiguous().to(shift_student_logits.device)
+        shift_labels = labels[..., :-1].contiguous().to(shift_student_logits.device)
 
         # ── Tokenizer-level vocab sizing (HF lm_head may be wider) ───────
         tkr_vocab_size = self.teacher_vocab_sizes[teacher_index]
@@ -969,10 +971,10 @@ class CrossTokenLoss(Loss):
                 # (该质量点被切片丢弃,教师概率按 0 计)
                 topk_positions = torch.full(
                     (tkr_vocab_size,), -1, dtype=torch.long,
-                    device=self.device,
+                    device=shift_student_logits.device,
                 )
                 topk_positions[topk_idx] = torch.arange(
-                    k, device=self.device
+                    k, device=shift_student_logits.device
                 )
                 pos_argmax = topk_positions[proj_argmax]  # [B, C|S]
                 in_topk = pos_argmax >= 0  # [B, C|S]
@@ -1067,24 +1069,26 @@ class CrossTokenLoss(Loss):
         Returns a list of ``(start, end)`` tuples per batch item,
         each inner list has length ``seq_len``.
         """
+        decode_kwargs = {'skip_special_tokens': False}
+        try:
+            params = inspect.signature(tokenizer.decode).parameters
+            if 'clean_up_tokenization_spaces' in params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            ):
+                decode_kwargs['clean_up_tokenization_spaces'] = False
+        except (TypeError, ValueError):
+            pass
+
         spans_batch: list = []
         for b in range(token_ids.shape[0]):
             ids = token_ids[b].tolist()
             spans: list = []
             for pos in range(len(ids)):
-                prefix = tokenizer.decode(
-                    ids[: pos + 1],
-                    skip_special_tokens=False,
-                    clean_up_tokenization_spaces=False,
-                )
+                prefix = tokenizer.decode(ids[: pos + 1], **decode_kwargs)
                 if pos == 0:
                     prev_len = 0
                 else:
-                    prev = tokenizer.decode(
-                        ids[:pos],
-                        skip_special_tokens=False,
-                        clean_up_tokenization_spaces=False,
-                    )
+                    prev = tokenizer.decode(ids[:pos], **decode_kwargs)
                     prev_len = len(prev)
                 end = len(prefix)
                 spans.append((prev_len, end))
@@ -1289,7 +1293,7 @@ class CrossTokenLoss(Loss):
         shift_teacher = teacher_probs[..., :-1, :].contiguous().to(
             shift_student_logits.device
         )
-        shift_labels = labels[..., 1:].contiguous().to(shift_student_logits.device)
+        shift_labels = labels[..., :-1].contiguous().to(shift_student_logits.device)
 
         # Tokenizer vocab size (sizes the exact-token map).  The model's
         # lm_head may have a larger out_features (HF padding), so slice

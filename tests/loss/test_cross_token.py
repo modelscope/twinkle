@@ -114,6 +114,15 @@ class TestCrossTokenLossInit:
         loss = _build_loss(teacher_weights=[3.0])
         assert loss.teacher_weights[0] == pytest.approx(1.0)
 
+    def test_loss_contract_attributes_and_device_agnostic_init(self):
+        loss_fn = CrossTokenLoss(FakeTokenizer(20), [FakeTokenizer(20)])
+        assert loss_fn.require_logits is True
+        assert loss_fn.requires_full_vocab_logits is True
+        assert loss_fn.require_logps is False
+        assert loss_fn.device is None
+        with pytest.raises(TypeError):
+            CrossTokenLoss(FakeTokenizer(20), [FakeTokenizer(20)], exact_token_match_only=True)
+
 
 # ---------------------------------------------------------------------------
 # Tests: P-KL mode
@@ -190,8 +199,28 @@ class TestCrossTokenLossPKL:
             teacher_logits_group=[t_logits],
             teacher_input_ids_group=[t_ids],
         )
-        assert isinstance(result["num_tokens"], torch.Tensor)
-        assert result["num_tokens"].item() > 0
+        # CrossTokenLoss already returns per-token mean losses; num_tokens=0 prevents
+        # TransformersModel.calculate_loss from dividing gradients a second time.
+        assert result["num_tokens"] == 0
+
+    def test_ce_uses_preshifted_labels_without_double_shift(self):
+        loss_fn = _build_loss(loss_type="pkl", kl_loss_weight=0.0, ce_loss_weight=1.0)
+        torch.manual_seed(7)
+        s_logits = torch.randn(1, 5, 40)
+        t_logits = torch.randn(1, 5, 30)
+        input_ids = torch.randint(0, 30, (1, 5))
+        # Twinkle pre-shifted labels: position t predicts input_ids[t + 1]; last is -100.
+        labels = torch.tensor([[1, 2, 3, -100, -100]])
+        result = loss_fn(
+            {"labels": labels, "input_ids": input_ids},
+            {"logits": s_logits},
+            teacher_logits_group=[t_logits],
+            teacher_input_ids_group=[input_ids],
+        )
+        expected = torch.nn.functional.cross_entropy(
+            s_logits.reshape(-1, 40), labels.reshape(-1), ignore_index=-100
+        )
+        assert result["loss"].item() == pytest.approx(expected.item(), rel=1e-5)
 
 
 # ---------------------------------------------------------------------------
@@ -234,6 +263,33 @@ class TestCrossTokenLossHKL:
         )
         result["loss"].backward()
         assert s_logits.grad is not None
+
+    def test_hkl_preshifted_labels_mask_alignment(self):
+        tok = FakeTokenizer(20, prefix="tok")
+        loss_fn = CrossTokenLoss(
+            student_tokenizer=tok,
+            teacher_tokenizer_group=[tok],
+            loss_type="hkl",
+            ce_loss_weight=0.0,
+            max_length=3,
+            vocab_topk=16,
+            uncommon_topk=16,
+        )
+        s_ids = torch.tensor([[1, 2, 3, 4]])
+        # Only position 1 (predicting tok 3) is active; positions 0, 2, 3 are masked.
+        # Make teacher differ everywhere except position 1 to prove no extra shift.
+        labels = torch.tensor([[-100, 3, -100, -100]])
+        torch.manual_seed(11)
+        s_logits = torch.randn(1, 4, 20)
+        t_logits = torch.randn(1, 4, 20)
+        t_logits[:, 1, :] = s_logits[:, 1, :]
+        result = loss_fn(
+            {"labels": labels, "input_ids": s_ids},
+            {"logits": s_logits},
+            teacher_logits_group=[t_logits],
+            teacher_input_ids_group=[s_ids],
+        )
+        assert result["loss"].item() == pytest.approx(0.0, abs=1e-6)
 
 
 # ---------------------------------------------------------------------------
@@ -336,6 +392,7 @@ class TestCrossTokenLossMultiTeacher:
                 teacher_input_ids,
                 teacher_index,
                 teacher_input_lengths=None,
+                **kwargs,
         ):
             called_teacher_indices.append(teacher_index)
             return original_build_chunk_ids(
@@ -343,6 +400,7 @@ class TestCrossTokenLossMultiTeacher:
                 teacher_input_ids,
                 teacher_index,
                 teacher_input_lengths,
+                **kwargs,
             )
 
         monkeypatch.setattr(
@@ -414,6 +472,7 @@ class TestCrossTokenLossMultiTeacher:
                 teacher_input_ids,
                 teacher_index,
                 teacher_input_lengths=None,
+                **kwargs,
         ):
             called_teacher_indices.append(teacher_index)
             return original_build_chunk_ids(
@@ -421,6 +480,7 @@ class TestCrossTokenLossMultiTeacher:
                 teacher_input_ids,
                 teacher_index,
                 teacher_input_lengths,
+                **kwargs,
             )
 
         monkeypatch.setattr(

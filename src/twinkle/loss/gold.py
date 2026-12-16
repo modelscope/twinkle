@@ -11,8 +11,13 @@ from twinkle.loss.gold_config import GOLDConfig
 
 class GOLDLoss(Loss):
 
+    require_logits = True
+    requires_full_vocab_logits = True
+    require_logps = False
+
     def __init__(self, config: GOLDConfig, student_tokenizer=None, teacher_tokenizer=None,
-                 device: Optional[torch.device] = None, ):
+                 device: Optional[torch.device] = None):
+        super().__init__()
         self.device = device
         self.crossentropy_weight = config.uld_crossentropy_weight
         self.distillation_weight = config.uld_distillation_weight
@@ -111,11 +116,7 @@ class GOLDLoss(Loss):
 
         # Compute cross-entropy loss for student
         if self.crossentropy_weight > 0:
-            shift_logits = student_logits[..., :-1, :].contiguous()
-            shift_labels = student_labels[..., 1:].contiguous()
-            loss_fct = nn.CrossEntropyLoss(ignore_index=self.ignore_index)
-            crossentropy_loss = loss_fct(shift_logits.view(-1, shift_logits.size(-1)), shift_labels.view(-1))
-            crossentropy_loss = self.crossentropy_weight * crossentropy_loss
+            crossentropy_loss = self._compute_cross_entropy(student_logits, student_labels)
         else:
             crossentropy_loss = 0.0
 
@@ -126,7 +127,9 @@ class GOLDLoss(Loss):
 
         total_loss = crossentropy_loss + distillation_loss
 
-        return LossOutput(loss=total_loss, num_tokens=student_labels.ne(self.ignore_index).sum())
+        # All terms in GOLDLoss are already mean-reduced per sample/token.
+        # Returning num_tokens=0 prevents calculate_loss from dividing gradients a second time.
+        return LossOutput(loss=total_loss, num_tokens=0)
 
     def _initialize_vocabulary_mapping(self):
         """Initialize vocabulary mapping for hybrid ULD loss."""
@@ -157,25 +160,23 @@ class GOLDLoss(Loss):
         self.mapping_tensor = torch.full((max_matched_teacher_id + 1,), -1, dtype=torch.long)  # -1 for unmapped ids
         for k, v in self._vocab_mapping.items():
             self.mapping_tensor[k] = v
-        if self.device is not None:
-            self.mapping_tensor = self.mapping_tensor.to(self.device)
-
     def _compute_cross_entropy(
             self,
             student_logits: torch.Tensor,
             student_labels: torch.Tensor
     ) -> torch.Tensor:
-        """计算cross-entropy loss"""
+        """计算cross-entropy loss（适配 Twinkle 已左移的 labels，不做二次移位）"""
         if self.crossentropy_weight <= 0:
             return torch.tensor(0.0, device=student_logits.device, requires_grad=True)
 
-        shift_logits = student_logits[..., :-1, :].contiguous()
-        shift_labels = student_labels[..., 1:].contiguous()
+        if student_logits.shape[1] != student_labels.shape[1]:
+            student_logits = student_logits[:, -student_labels.shape[1]:]
+        student_labels = student_labels.to(student_logits.device)
 
         loss_fct = nn.CrossEntropyLoss(ignore_index=self.ignore_index)
         ce_loss = loss_fct(
-            shift_logits.view(-1, shift_logits.size(-1)),
-            shift_labels.view(-1)
+            student_logits.reshape(-1, student_logits.size(-1)),
+            student_labels.reshape(-1)
         )
         return self.crossentropy_weight * ce_loss
 
@@ -228,8 +229,10 @@ class GOLDLoss(Loss):
 
             # 获取token IDs用于对齐
 
-            student_token_ids = student_input_ids[i, s_start:s_start + s_size].tolist()
-            teacher_token_ids = teacher_input_ids[i, t_start:t_start + t_size].tolist()
+            # Under Twinkle's pre-shifted label contract, target tokens aligned with
+            # logits[s_start:s_start + s_size] live directly in student_labels/teacher_labels.
+            student_token_ids = student_labels[i, s_start:s_start + s_size].tolist()
+            teacher_token_ids = teacher_labels[i, t_start:t_start + t_size].tolist()
 
             # Token对齐
             if self.use_extended_uld:

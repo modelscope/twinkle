@@ -134,12 +134,18 @@ class TestGOLDLossBasic:
         result = loss_fn(inputs, outputs, teacher_logits=teacher_logits)
         assert torch.isfinite(result["loss"])
 
+    def test_require_logits_and_contract_attrs(self):
+        loss_fn = _build_gold()
+        assert loss_fn.require_logits is True
+        assert loss_fn.requires_full_vocab_logits is True
+        assert loss_fn.require_logps is False
+
     def test_num_tokens(self):
         loss_fn = _build_gold(use_extended_uld=True)
         inputs, outputs, teacher_logits = _make_gold_batch()
         result = loss_fn(inputs, outputs, teacher_logits=teacher_logits)
-        # 2 samples × answer_len valid tokens
-        assert result["num_tokens"].item() == 8
+        # GOLDLoss returns mean-reduced loss; num_tokens=0 avoids double division.
+        assert result["num_tokens"] == 0
 
 
 # ---------------------------------------------------------------------------
@@ -156,12 +162,10 @@ class TestGOLDLossWeighting:
         inputs, outputs, teacher_logits = _make_gold_batch()
         result = loss_fn(inputs, outputs, teacher_logits=teacher_logits)
 
-        # Compute expected CE manually
-        shift_logits = outputs["logits"][..., :-1, :].contiguous()
-        shift_labels = inputs["labels"][..., 1:].contiguous()
+        # Compute expected CE manually using Twinkle pre-shifted labels (no second shift)
         ce = F.cross_entropy(
-            shift_logits.view(-1, shift_logits.size(-1)),
-            shift_labels.view(-1),
+            outputs["logits"].reshape(-1, outputs["logits"].size(-1)),
+            inputs["labels"].reshape(-1),
             ignore_index=-100,
         )
         assert result["loss"].item() == pytest.approx(0.5 * ce.item(), rel=1e-5)

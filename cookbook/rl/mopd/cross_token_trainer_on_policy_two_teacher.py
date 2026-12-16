@@ -565,7 +565,7 @@ def train():
         kl_loss_weight=KL_LOSS_WEIGHT,
         ce_loss_weight=CE_LOSS_WEIGHT,
         dynamic_loss_scaling=DYNAMIC_LOSS_SCALING,
-        device=torch.device('npu:0'),
+        log_metrics=True,
     )
     student_model.set_loss(loss_fn, adapter_name=ADAPTER_NAME)
     student_model.set_template(
@@ -981,9 +981,12 @@ def train():
         for (resp, seq), v in zip(pairs, valid_pairs):
             if not v:
                 continue  # 短生成样本已过滤
-            full_ids = seq.new_input_feature['input_ids']
-            labels = list(full_ids)
-            for p in range(len(resp.prompt_token_ids)):
+            full_ids = list(seq.new_input_feature['input_ids'])
+            # Build left-shifted labels matching Twinkle's Template convention:
+            # labels[t] holds input_ids[t + 1]; logits[prompt_len - 1] predicts response[0].
+            labels = full_ids[1:] + [-100]
+            prompt_len = len(resp.prompt_token_ids)
+            for p in range(max(0, prompt_len - 1)):
                 labels[p] = -100
             student_labels_list.append(torch.tensor(labels, dtype=torch.long))
         student_labels = rnn_utils.pad_sequence(
