@@ -1,5 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Two client training handles sharing one remote DSV4 Transformers deployment."""
+"""Train two LoRA tenants on one remote DSV4 deployment for DSV4_EPOCHS epochs (default 1)."""
 import os
 from contextlib import ExitStack
 
@@ -9,6 +9,10 @@ from twinkle_client import init_twinkle_client
 
 
 def main():
+    epochs = int(os.getenv('DSV4_EPOCHS', '1'))
+    if epochs < 1:
+        raise ValueError('DSV4_EPOCHS must be a positive integer')
+
     dataset_id = os.path.expanduser(os.environ['DATASET_ID'])
     if (os.path.isabs(dataset_id) or dataset_id.startswith(('./', '../'))) and not os.path.exists(dataset_id):
         raise FileNotFoundError(f'DATASET_ID points to a local path the client cannot access: {dataset_id!r}')
@@ -19,7 +23,8 @@ def main():
     batch_size = int(os.getenv('DSV4_NPUS', '32'))  # One sample per FSDP rank in the two-node server config.
     if len(dataset) < batch_size:
         raise ValueError(f'Need at least {batch_size} encoded samples for one training step, got {len(dataset)}')
-    batches = DataLoader(dataset=dataset, batch_size=batch_size, drop_last=True)
+    # Shuffle across epochs so drop_last does not always exclude the same samples.
+    batches = DataLoader(dataset=dataset, batch_size=batch_size, drop_last=True, shuffle=epochs > 1)
     client = init_twinkle_client(base_url=os.getenv('TWINKLE_SERVER_URL', 'http://localhost:8000'),
                                  api_key=os.getenv('TWINKLE_SERVER_TOKEN', 'EMPTY_TOKEN'))
     with client, ExitStack() as handles:
@@ -38,15 +43,19 @@ def main():
             model.set_optimizer('AdamW', lr=1e-4)
             tenants[name] = model
 
-        for step, batch in enumerate(batches, start=1):
-            for name, model in tenants.items():
-                model.forward_backward(inputs=batch)
-                model.clip_grad_and_step()
-                metrics = model.calculate_metric(is_training=True).result
-                print(f'step={step} tenant={name} metrics={metrics}', flush=True)
+        step = 0
+        for epoch in range(epochs):
+            batches.set_epoch(epoch)
+            for batch in batches:
+                step += 1
+                for name, model in tenants.items():
+                    model.forward_backward(inputs=batch)
+                    model.clip_grad_and_step()
+                    metrics = model.calculate_metric(is_training=True).result
+                    print(f'epoch={epoch + 1}/{epochs} step={step} tenant={name} metrics={metrics}', flush=True)
 
         for name, model in tenants.items():
-            print(name, model.save(name=f'{name}-final', save_optimizer=False).twinkle_path)
+            print(name, model.save(name=f'{name}-final', save_optimizer=False).twinkle_path, flush=True)
 
 
 if __name__ == '__main__':
