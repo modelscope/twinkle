@@ -2582,8 +2582,9 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                 head = next((getattr(model, name)
                              for name in HEAD_MODULE_NAMES if getattr(model, name, None) is not None), None)
             if head is not None:
+                known = set(map(id, params.values()))
                 for name, param in head.named_parameters():
-                    if param.requires_grad:
+                    if param.requires_grad and id(param) not in known:
                         params[f'task_head.{name}'] = param
         return params
 

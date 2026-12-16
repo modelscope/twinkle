@@ -48,6 +48,7 @@ def test_blank_model_still_resets_training_state():
     wrapper = object.__new__(TransformersModel)
     wrapper.model_id = ''
     wrapper._model_wrapped = False
+    wrapper._model_prepared = False
     previous = SimpleNamespace(template=None, _handler=None, optimizer=object())
     fresh = SimpleNamespace(template=None, _handler=None, optimizer=None)
     wrapper.optimizer_group = {'': previous}
@@ -200,9 +201,12 @@ def test_megatron_empty_logits_are_omitted_before_dp_collection():
                        if isinstance(node, ast.ClassDef) and node.name == 'MegatronModel')
     method = next(node for node in model_class.body
                   if isinstance(node, ast.FunctionDef) and node.name == 'forward_backward')
-    normalizer = next(node for node in reversed(method.body) if isinstance(node, ast.If)
+    # The normalizer sits inside forward_backward's ExitStack scope, so search the whole subtree and
+    # take the last match by source order rather than only the method's top-level statements.
+    normalizer = max((node for node in ast.walk(method) if isinstance(node, ast.If)
                       and any(isinstance(child, ast.Name) and child.id == 'return_logits'
-                              for child in ast.walk(node.test)))
+                              for child in ast.walk(node.test))),
+                     key=lambda node: node.lineno)
     namespace = {'logits': [], 'return_logits': True, 'torch': torch}
     exec(compile(ast.Module(body=[normalizer], type_ignores=[]), str(path), 'exec'), namespace)
     assert namespace['logits'] is None

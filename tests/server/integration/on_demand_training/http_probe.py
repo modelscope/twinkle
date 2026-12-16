@@ -136,6 +136,7 @@ def verify_native_close(base, controller):
 
 
 def main():
+    from acceptance_support import wait_until
     started = time.monotonic()
 
     def phase(name, **details):
@@ -369,7 +370,9 @@ def main():
             model.zero_grad()
             model.remove_adapter()
             phase('cycles', completed=index + 1)
-        assert ray.available_resources().get('CPU', 0) >= before - 0.02
+        # Actor teardown is asynchronous: the claimed CPU comes back a beat after remove_adapter.
+        wait_until(lambda: ray.available_resources().get('CPU', 0) >= before - 0.02, 30,
+                   'release/recreate cycles returned the claimed CPUs')
         final = ray.get(controller.diagnostics.remote())
         assert all(item['state'] == 'STOPPED' for item in final['instances'])
         live = MultiLoraTransformersModel('other', transport=transport)

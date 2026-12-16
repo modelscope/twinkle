@@ -58,6 +58,7 @@ def wrapper():
     wrapper.hf_config = model.config
     wrapper.sp_strategy = None
     wrapper._model_wrapped = False
+    wrapper._model_prepared = False
     # ``_lazy_wrap_model`` reads ``model_arch['aligner']`` by subscript. ``__init__`` normalizes
     # these three roles to lists, so a shell that skips ``__init__`` has to carry the same shape.
     wrapper.model_arch = {'language_model': [], 'vision_tower': [], 'aligner': []}

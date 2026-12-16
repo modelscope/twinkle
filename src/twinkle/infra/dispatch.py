@@ -450,9 +450,10 @@ def remote_class(execute: Literal['first', 'peer', 'all'] = 'all', max_concurren
                     init_method(self, *args, **kwargs)
                 else:
                     if hasattr(cls, '__iter__'):
-                        # The actor-side pair goes on the class before the workers are created:
-                        # Ray reads each actor method off the class it serialises.
-                        cls.__iter__, cls.__next__ = _remote_iterator(cls)[:2]
+                        # Only the driver pair ever sits on the class, which every live handle shares:
+                        # swapping it while workers start breaks other handles mid-iteration. On a
+                        # replica the same wrapper runs the actor body, and Ray reads num_returns off it.
+                        cls.__iter__, cls.__next__ = _remote_iterator(cls)[2:]
 
                     # Create remote workers
                     # Remove potential duplicate keys from kwargs before passing
@@ -479,9 +480,6 @@ def remote_class(execute: Literal['first', 'peer', 'all'] = 'all', max_concurren
                     if pool_class:
                         _register_pool(self, cls, remote_group, execute, instance_id, args, kwargs_for_workers,
                                        infra._extra_torch_kwargs, device_mesh_name)
-                    if hasattr(cls, '__iter__'):
-                        # The driver-side pair replaces it: the same calls now dispatch to the replicas.
-                        cls.__iter__, cls.__next__ = _remote_iterator(cls)[2:]
                     for arg in (list(args) + list(kwargs.values())):
                         # keeps the device_mesh in the handler
                         if isinstance(arg, DeviceMesh):

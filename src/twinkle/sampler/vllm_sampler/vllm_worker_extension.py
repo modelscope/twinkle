@@ -238,6 +238,21 @@ class TwinkleWorkerExtension:
             'count': received
         }
 
+    def _ipc_map_device(self, handle) -> Optional[int]:
+        """The device to map an IPC handle onto, or None to keep the exporter's.
+
+        CUDA IPC needs P2P between the two devices; a PCIe-only host has none, so mapping onto the
+        receiver fails with cudaErrorPeerAccessUnsupported. Copies then stage through the host.
+        """
+        index = self.device.index
+        # The bucket protocol also passes a sentinel marker where a handle would go.
+        args = handle[1] if isinstance(handle, tuple) and len(handle) == 2 else ()
+        source = args[6] if len(args) > 6 else None
+        if (self.device.type == 'cuda' and isinstance(source, int) and source != index
+                and not torch.cuda.can_device_access_peer(index, source)):
+            return None
+        return index
+
     def _receive_weights_from_ipc(
         self,
         peft_config,
@@ -363,7 +378,7 @@ class TwinkleWorkerExtension:
                         del cached_buffer
                         gc.collect()
                         Torch.ipc_collect()
-                    buffer = _rebuild_ipc(handle, self.device.index)
+                    buffer = _rebuild_ipc(handle, self._ipc_map_device(handle))
                     self._twinkle_ipc_buffer = buffer
                     self._twinkle_ipc_handle_signature = handle_signature
             else:
@@ -416,7 +431,7 @@ class TwinkleWorkerExtension:
                     shape = meta['shape']
                     shape = shape if isinstance(shape, torch.Size) else torch.Size(shape)
                     if meta.get('handle') is not None:
-                        tensor = _rebuild_ipc(meta['handle'], self.device.index)
+                        tensor = _rebuild_ipc(meta['handle'], self._ipc_map_device(meta['handle']))
                         if getattr(self, '_moe_reload_active', False):
                             # Layerwise loaders may retain this tensor across buckets.
                             tensor = tensor.clone()

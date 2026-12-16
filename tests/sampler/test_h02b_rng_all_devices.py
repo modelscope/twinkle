@@ -26,6 +26,10 @@ class _RecordingModel(torch.nn.Module):
         super().__init__()
         self.emb = torch.nn.Embedding(16, 4)
 
+    # TransformersEngine.__init__ widens the vocab through the HF embedding interface.
+    def get_input_embeddings(self):
+        return self.emb
+
     def generate(self, input_ids=None, **kwargs):
         streamer = kwargs.get('streamer')
         if streamer is not None:
