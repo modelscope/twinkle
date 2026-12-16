@@ -89,6 +89,7 @@ class ClipGradAndStepRequest(ClipGradNormRequest):
     """Body of ``POST /twinkle/clip_grad_and_step``."""
 
     optim_params: dict[str, JsonValue] | None = backend_kwarg(default=None)
+    return_metrics: bool | None = None
 
 
 class CalculateMetricRequest(TrainingRequest):
@@ -399,7 +400,7 @@ SetLrSchedulerResponse = OkResponse
 LoadResponse = OkResponse
 SetTemplateResponse = OkResponse
 SetProcessorResponse = OkResponse
-ClipGradAndStepResponse = OkResponse
+ClipGradAndStepResponse = OkResponse  # With return_metrics=True, the task returns CalculateMetricResponse.
 ApplyPatchResponse = OkResponse
 AddMetricResponse = OkResponse
 

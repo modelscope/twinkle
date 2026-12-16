@@ -187,6 +187,8 @@ def _exercise_twinkle_session(client, model) -> None:
     assert isinstance(loss.result, float)
     metric = model.calculate_metric(is_training=True)
     assert isinstance(metric.result, dict)
+    model.forward_backward(inputs)
+    assert model.clip_grad_and_step(return_metrics=True).result == metric.result
     cfgs = model.get_train_configs()
     assert isinstance(cfgs.result, str)
 

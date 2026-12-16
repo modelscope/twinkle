@@ -431,12 +431,19 @@ def _register_model_twinkle_routes(app: FastAPI, self_fn: Callable[[], ModelMana
         self: ModelManagement = Depends(self_fn)) -> types.TaskEnvelope:
 
         async def _call(self, body, adapter_name, token):
+            # Older twinkle-kit request models do not declare this optional field.
+            return_metrics = getattr(body, 'return_metrics', False)
+            model_adapter = self.resolve_model_adapter_name(adapter_name)
             await self.call_backend(
                 self.model.clip_grad_and_step,
                 max_grad_norm=body.max_grad_norm,
                 norm_type=body.norm_type,
-                adapter_name=self.resolve_model_adapter_name(adapter_name),
+                adapter_name=model_adapter,
                 **backend_kwargs(body))
+            if return_metrics:
+                metrics = await self.call_backend(
+                    self.model.calculate_metric, is_training=True, adapter_name=model_adapter)
+                return {'result': metrics}
 
         return await run_submit(self, request, body, task_type='clip_grad_and_step', backend_call=_call)
 

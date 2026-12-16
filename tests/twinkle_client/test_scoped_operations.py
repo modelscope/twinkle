@@ -88,6 +88,29 @@ def client_for(session):
     return TwinkleClient(transport=transport)
 
 
+def test_step_can_collect_metrics_without_a_second_request():
+    class TrainingSession(Session):
+        def post(self, url, **kwargs):
+            response = super().post(url, **kwargs)
+            if url.endswith('/clip_grad_and_step'):
+                body = json.loads(kwargs['data'])
+                if self.calls.count('clip_grad_and_step') == 1:
+                    assert 'return_metrics' not in body
+                else:
+                    assert body['return_metrics'] is True
+                    response.body['result'] = {'result': {'loss': 0.1}}
+            return response
+
+    session = TrainingSession()
+    with client_for(session) as client:
+        model = client.model('model')
+        model.add_adapter_to_model('slot')
+        assert model.clip_grad_and_step() is None
+        assert model.clip_grad_and_step(return_metrics=True).result == {'loss': 0.1}
+        assert model.completed_step_calls == 2
+        assert session.calls[-2:] == ['clip_grad_and_step'] * 2
+
+
 def test_native_close_submits_all_releases_before_polling_a_slow_one():
     class SlowRelease(Session):
         def post(self, url, **kwargs):
