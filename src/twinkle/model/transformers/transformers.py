@@ -2765,9 +2765,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         head_state = self._task_head_state(adapter_name)
         is_master = Platform.is_master()
         tokenizer = self._checkpoint_processor(adapter_name) if is_master else None
-        peft_config = copy(model.peft_config[adapter_name]) if is_master and is_peft else None
-        if peft_config is not None and not peft_config.base_model_name_or_path:
-            peft_config.base_model_name_or_path = self.model_id
+        peft_config = model.peft_config[adapter_name] if is_master and is_peft else None
 
         # Optimizer/scheduler/scaler/rng state goes through the strategy's save protocol (collectives),
         # so it stays synchronous; async only offloads the staged weight/tokenizer/trainer-state I/O.

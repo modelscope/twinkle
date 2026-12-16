@@ -70,7 +70,7 @@ class VLLMLoraWeights(Patch):
                         expected_lora_modules.extend(packed_modules_mapping[module])
                     else:
                         expected_lora_modules.append(module)
-                    if module == 'experts' and getattr(lora_request, 'is_3d_lora_weight', False):
+                    if module == 'experts':
                         expected_lora_modules.append(module)
                 expected_lora_modules = list(set(expected_lora_modules))
                 lora_tensors = None
@@ -103,8 +103,6 @@ class VLLMLoraWeights(Patch):
                     'dtype': self.lora_config.lora_dtype,
                     'weights_mapper': hf_to_vllm_mapper,
                 }
-                if getattr(model, 'lora_skip_prefixes', None):
-                    lora_request_kwargs['skip_prefixes'] = model.lora_skip_prefixes
                 if hasattr(self, 'embedding_padding_modules'):
                     lora_request_kwargs['embedding_modules'] = self.embedding_modules
                     lora_request_kwargs['embedding_padding_modules'] = self.embedding_padding_modules

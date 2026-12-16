@@ -252,7 +252,7 @@ def test_wrapped_expert_loader_preserves_unhandled_checkpoint_names(monkeypatch,
 
 
 def test_dsa_forward_refs_follow_installed_lora_wrappers():
-    from twinkle.patch.vllm_moe_loader import VLLMMoEWeights
+    from twinkle.sampler.vllm_sampler.vllm_worker_extension import TwinkleWorkerExtension
 
     class Adapter(torch.nn.Module):
         def __init__(self, base):
@@ -279,7 +279,7 @@ def test_dsa_forward_refs_follow_installed_lora_wrappers():
     impl = NS(wq_a=original, cv_wq_a=BF16CV(original), wkv=original, cv_wkv=plain_cv)
     attention = NS(wq_a=wrapped, wkv=original, dsa_attn=NS(dsa_attn=NS(impl=impl)))
     model = NS(config=NS(model_type='deepseek_v4'), named_modules=lambda: [('model.layers.0.self_attn', attention)])
-    VLLMMoEWeights()(model)
+    TwinkleWorkerExtension.monkey_patch_model(NS(model_runner=NS(model=model)))
     x = torch.tensor([[1., 2.]], dtype=torch.bfloat16)
     torch.testing.assert_close(impl.cv_wq_a.matmul(x), x + 3)
     torch.testing.assert_close(impl.wq_a(x), x + 3)

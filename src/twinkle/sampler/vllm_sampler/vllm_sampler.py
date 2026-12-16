@@ -596,7 +596,7 @@ class vLLMSampler(Sampler, CheckpointEngineMixin, VLLMDeltaSamplerMixin):
                 validate_weight_receipts(replies, parallel)
             if base_sync_done and peft_config:
                 await self.engine.refresh_synced_lora()
-            else:
+            elif not base_sync_done:
                 self.engine.invalidate_synced_lora()
 
         self._run_in_loop(receive())
@@ -637,7 +637,7 @@ class vLLMSampler(Sampler, CheckpointEngineMixin, VLLMDeltaSamplerMixin):
             # so that sample() can use it without per-request list_loras RPC.
             if base_sync_done and peft_config:
                 await self.engine.refresh_synced_lora()
-            else:
+            elif not base_sync_done:
                 # Base-model sync invalidates any previously synced LoRA.
                 self.engine.invalidate_synced_lora()
 

@@ -185,8 +185,12 @@ class TwinkleWorkerExtension:
             engine.shutdown()
 
     def monkey_patch_model(self):
+        from twinkle.patch.vllm_deepseek_v4 import VLLMDeepSeekV4Patch
         from twinkle.patch.vllm_moe_loader import VLLMMoEWeights
-        VLLMMoEWeights()(self.model_runner.model)
+
+        model = self.model_runner.model
+        VLLMDeepSeekV4Patch()(model)
+        VLLMMoEWeights()(model)
 
     # Public API — called via collective_rpc from VLLMEngine
 

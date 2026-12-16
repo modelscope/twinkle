@@ -155,10 +155,7 @@ class NativeFSDPStrategy(TransformerStrategyBase):
                 # Use one source for their initial values, including cross-node EP groups.
                 if dist.get_rank() == 0:
                     adapter_source_sd = _collect_adapter_source_state(model.state_dict())
-                    # Multi-LoRA expert slots existed before EP and have already been
-                    # sliced in model.state_dict(). Scatter from their full expert axis.
-                    adapter_full_sd = _collect_adapter_source_state(original_sd)
-                    adapter_full_sd.update(self._adapter_full_state_dict or {})
+                    adapter_full_sd = self._adapter_full_state_dict or {}
                 saved_buffers = _get_non_persistent_buffers(model) if is_source_rank else {}
                 if is_source_rank:
                     model = model.to(torch.device('meta'))
@@ -217,11 +214,6 @@ class NativeFSDPStrategy(TransformerStrategyBase):
                     )
                     if hasattr(experts_mod, 'set_gradient_divide_factor'):
                         experts_mod.set_gradient_divide_factor(world_size)
-                        if (dist.get_backend(ep_fsdp_mesh_1d.get_group()) in ('gloo', 'hccl')
-                                and hasattr(experts_mod, 'set_force_sum_reduction_for_comms')):
-                            # EP uses a divisor larger than the FSDP group. Preserve that divisor
-                            # while avoiding the NCCL-specific PREMUL_SUM collective.
-                            experts_mod.set_force_sum_reduction_for_comms(True)
                     layer_mod._fsdp_modules.append(experts_mod)
 
                 fully_shard(
