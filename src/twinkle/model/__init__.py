@@ -8,6 +8,7 @@ if TYPE_CHECKING:
     from .dp_balance import DPBalancePlan, plan_dp_balance
     from .megatron import MegatronModel, MultiLoraMegatronModel
     from .micro_batch import MicroBatchConfig
+    from .reference import reference_logps_for
     from .state_dict_utils import (MODULES_TO_SAVE_SEGMENT, collect_local_state, is_lora_state_key,
                                    is_saveable_adapter_key, key_belongs_to_adapter, normalize_adapter_keys,
                                    remap_optimizer_state_names, with_tied_weight_aliases)
@@ -19,6 +20,7 @@ else:
         'base': ['ModelLoaderProtocol', 'TrainableModel'],
         'dp_balance': ['DPBalancePlan', 'plan_dp_balance'],
         'micro_batch': ['MicroBatchConfig'],
+        'reference': ['reference_logps_for'],
         'state_dict_utils': [
             'MODULES_TO_SAVE_SEGMENT', 'collect_local_state', 'is_lora_state_key', 'is_saveable_adapter_key',
             'key_belongs_to_adapter', 'normalize_adapter_keys', 'remap_optimizer_state_names',

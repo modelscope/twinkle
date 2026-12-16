@@ -14,6 +14,16 @@ class PrecollatedBatch(dict):
     sample_count_key = '__sample_count__'
 
 
+def make_precollated_batch(batch: dict, sample_count: int) -> PrecollatedBatch:
+    """Attach complete metadata, including metadata that survives plain-dict transport."""
+    if isinstance(sample_count, bool) or int(sample_count) <= 0:
+        raise ValueError(f'sample_count must be positive, got {sample_count!r}')
+    item = PrecollatedBatch(batch)
+    item[PrecollatedBatch.marker] = True
+    item[PrecollatedBatch.sample_count_key] = int(sample_count)
+    return item
+
+
 def is_precollated_batch(value: Any) -> bool:
     return isinstance(value, PrecollatedBatch) or (isinstance(value, dict) and bool(value.get(PrecollatedBatch.marker)))
 
@@ -21,9 +31,20 @@ def is_precollated_batch(value: Any) -> bool:
 def precollated_sample_counts(inputs: list[dict]) -> list[int] | None:
     if not inputs or not all(is_precollated_batch(item) for item in inputs):
         return None
-    if len(inputs) > 1 and any(PrecollatedBatch.sample_count_key not in item for item in inputs):
-        raise ValueError(f'{PrecollatedBatch.sample_count_key} is required for multiple precollated batches')
-    return [int(item.get(PrecollatedBatch.sample_count_key, 1)) for item in inputs]
+    counts = []
+    for item in inputs:
+        raw = item.get(PrecollatedBatch.sample_count_key)
+        if isinstance(raw, bool) or raw is None or int(raw) <= 0 or int(raw) != raw:
+            raise ValueError(f'{PrecollatedBatch.sample_count_key} must be a positive integer, got {raw!r}')
+        counts.append(int(raw))
+    return counts
+
+
+def _strip_precollated_metadata(item: dict) -> dict:
+    batch = dict(item)
+    batch.pop(PrecollatedBatch.marker, None)
+    batch.pop(PrecollatedBatch.sample_count_key, None)
+    return batch
 
 
 def _move_packed_seq_params(packed, device):
@@ -33,8 +54,6 @@ def _move_packed_seq_params(packed, device):
         value = getattr(packed, name, None)
         if torch.is_tensor(value):
             setattr(packed, name, value.to(device))
-    if packed.total_tokens is not None:
-        packed.__post_init__()
     return packed
 
 
@@ -42,13 +61,8 @@ class PrecollateMixin:
     """DataLoader-worker prefetch support for ``InputProcessor``."""
 
     def _process_precollated(self, inputs: list[dict], **kwargs):
-        batch = dict(inputs[0])
-        batch.pop(PrecollatedBatch.marker, None)
-        batch.pop(PrecollatedBatch.sample_count_key, None)
-        outputs = self._finish_precollated([batch], **kwargs)
-        if self.framework == 'transformers' and len(outputs) == 1:
-            return outputs[0]
-        return outputs
+        batch = _strip_precollated_metadata(inputs[0])
+        return self._finish_precollated([batch], **kwargs)
 
     def _process_precollated_list(self, inputs: list[dict], **kwargs):
         if len(inputs) == 1:
@@ -59,40 +73,26 @@ class PrecollateMixin:
             outputs.extend(output if isinstance(output, list) else [output])
         return outputs
 
-    def precollate_rows(self, inputs: list[dict], **kwargs) -> list[dict]:
+    def precollate_rows(self, inputs: list[dict], **kwargs) -> list[PrecollatedBatch]:
         """Stop after CPU collation; the actor owns rank- and model-dependent processing."""
         sample_count = len(inputs)
         kwargs = {**kwargs, 'to_device': False}
-        for pipe in self.process_pipeline:
-            if pipe.__name__ == 'pad_cp':
-                continue
+        for pipe in self.worker_pipeline:
             inputs = pipe(inputs, **kwargs)
-            if pipe.__name__ == 'collate_fn':
-                break
         outputs = [inputs] if isinstance(inputs, dict) else inputs
-        for item in outputs:
-            item.setdefault(PrecollatedBatch.sample_count_key, sample_count)
-        return outputs
+        return [make_precollated_batch(item, sample_count) for item in outputs]
 
-    def _finish_precollated(self, inputs: list[dict], **kwargs) -> list[dict]:
+    def _finish_precollated(self, inputs: list[dict], **kwargs):
         """Run the rank-local pipeline tail and move the batch to the actor's device."""
         kwargs = {**kwargs, 'precollated': True}
-        for item in inputs:
-            item.pop(PrecollatedBatch.marker, None)
-            item.pop(PrecollatedBatch.sample_count_key, None)
-        seen_boundary = False
-        for pipe in self.process_pipeline:
-            if not seen_boundary:
-                seen_boundary = pipe.__name__ == 'collate_fn'
-                continue
+        inputs = [_strip_precollated_metadata(item) for item in inputs]
+        for pipe in self.actor_pipeline:
             inputs = pipe(inputs, **kwargs)
-        if not seen_boundary:
-            raise RuntimeError('InputProcessor pipeline is missing collate_fn')
-        if isinstance(inputs, dict):
-            inputs = [inputs]
+        was_mapping = isinstance(inputs, dict)
+        items = [inputs] if was_mapping else inputs
         device = Platform.get_local_device()
-        for item in inputs:
+        for item in items:
             if item.get('packed_seq_params') is not None:
-                item['attention_mask'] = None
                 item['packed_seq_params'] = _move_packed_seq_params(item['packed_seq_params'], device)
-        return [to_device(item, device) for item in inputs]
+        items = [to_device(item, device) for item in items]
+        return items[0] if was_mapping else items

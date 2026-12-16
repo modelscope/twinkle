@@ -10,6 +10,7 @@ from twinkle import DeviceMesh, Platform, torch_util
 from twinkle.utils import get_logger
 
 logger = get_logger()
+_INITIALIZED_PARALLEL_ORDER = None
 
 
 def finalize_model_grads_for_lora(model, *args, **kwargs):
@@ -190,9 +191,11 @@ class MegatronStrategy:
                 if getattr(_default_pg, 'bound_device_id', None) is not None:
                     _default_pg.bound_device_id = None
         if mpu.model_parallel_is_initialized():
-            self._check_reused_model_parallel(mpu, parallel_kwargs)
+            self._check_reused_model_parallel(mpu, parallel_kwargs, init_kwargs['order'])
         else:
             mpu.initialize_model_parallel(**init_kwargs)
+            global _INITIALIZED_PARALLEL_ORDER
+            _INITIALIZED_PARALLEL_ORDER = init_kwargs['order'].lower()
         from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
         model_parallel_cuda_manual_seed(self.seed)
         self.config = self.get_model_config(self.hf_config, parallel_kwargs, **kwargs)
@@ -201,18 +204,32 @@ class MegatronStrategy:
         if nccl_comm_warmup:
             self._warmup_communicators()
 
-    def _check_reused_model_parallel(self, mpu, parallel_kwargs):
+    def _check_reused_model_parallel(self, mpu, parallel_kwargs, order):
+
+        def size(getter):
+            return getter() or 1
+
+        def vpp(value):
+            return value if value and value > 1 else None
+
         current = {
-            'tensor_model_parallel_size': mpu.get_tensor_model_parallel_world_size(),
-            'pipeline_model_parallel_size': mpu.get_pipeline_model_parallel_world_size(),
-            'context_parallel_size': mpu.get_context_parallel_world_size(),
-            'expert_model_parallel_size': mpu.get_expert_model_parallel_world_size(),
-            'expert_tensor_parallel_size': mpu.get_expert_tensor_parallel_world_size(),
-            'virtual_pipeline_model_parallel_size': mpu.get_virtual_pipeline_model_parallel_world_size(),
+            'tensor_model_parallel_size': size(mpu.get_tensor_model_parallel_world_size),
+            'pipeline_model_parallel_size': size(mpu.get_pipeline_model_parallel_world_size),
+            'context_parallel_size': size(mpu.get_context_parallel_world_size),
+            'expert_model_parallel_size': size(mpu.get_expert_model_parallel_world_size),
+            'expert_tensor_parallel_size': size(mpu.get_expert_tensor_parallel_world_size),
+            'virtual_pipeline_model_parallel_size': vpp(mpu.get_virtual_pipeline_model_parallel_world_size()),
         }
-        if current != parallel_kwargs:
+        requested = {
+            **parallel_kwargs, 'virtual_pipeline_model_parallel_size':
+            vpp(parallel_kwargs.get('virtual_pipeline_model_parallel_size'))
+        }
+        if current != requested:
             raise ValueError('Cannot reuse initialized Megatron model-parallel groups with a different layout: '
-                             f'requested={parallel_kwargs}; active={current}.')
+                             f'requested={requested}; active={current}.')
+        if _INITIALIZED_PARALLEL_ORDER is not None and order.lower() != _INITIALIZED_PARALLEL_ORDER:
+            raise ValueError('Cannot reuse initialized Megatron model-parallel groups with a different order: '
+                             f'requested={order.lower()}; active={_INITIALIZED_PARALLEL_ORDER}.')
 
     def _check_fsdp(self):
         """Reject Megatron-FSDP combinations that cannot work, rather than silently rewriting

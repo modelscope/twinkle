@@ -172,11 +172,12 @@ class InputProcessor(PrecollateMixin):
         self.padding_side = kwargs.get('padding_side', 'right')
         self.padding_free = padding_free
         self.framework = framework
-        self.process_pipeline = [
+        self.worker_pipeline = [
             self.prepare_inputs,
-            self.pad_cp,
             self.align_routed_experts,
             self.collate_fn,
+        ]
+        self.actor_pipeline = [
             self.pad_cp_batch,
             self.to_transformers_dict,
             self.add_extra_padding_free_args,
@@ -184,6 +185,13 @@ class InputProcessor(PrecollateMixin):
             self.drop_causal_4d_mask,
             self.split_cp,
             self.prepare_outputs,
+        ]
+        self.process_pipeline = [
+            self.prepare_inputs,
+            self.pad_cp,
+            self.align_routed_experts,
+            self.collate_fn,
+            *self.actor_pipeline,
         ]
 
     @remote_function()

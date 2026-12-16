@@ -33,7 +33,7 @@ def test_reference_merge_treats_unset_pipeline_size_as_one(monkeypatch, pp_world
 
     assert result is expected_single
     assert 'compute_reference' not in kwargs
-    if expected_single or forward_only:
+    if expected_single:
         assert calls == []
         assert 'ref_logps' not in kwargs
     else:
@@ -58,9 +58,14 @@ def test_shared_reference_restores_precollated_micro_batch_boundaries():
 
 
 def test_precollate_records_sample_count():
+    from twinkle.processor import is_precollated_batch, precollated_sample_counts
+
     processor = InputProcessor()
-    batch = processor.precollate_rows([{'input_ids': [1]}, {'input_ids': [2]}])[0]
-    assert batch[PrecollatedBatch.sample_count_key] == 2
+    batches = processor.precollate_rows([{'input_ids': [1]}, {'input_ids': [2]}])
+    assert is_precollated_batch(batches[0])
+    assert precollated_sample_counts(batches) == [2]
+    with pytest.raises(ValueError, match='sample_count'):
+        precollated_sample_counts([PrecollatedBatch(__precollated__=True)])
 
 
 @pytest.mark.parametrize('counts', [(None, None), (1, 1)])
@@ -92,7 +97,7 @@ def test_reference_forward_isolates_mutated_model_kwargs(monkeypatch):
     monkeypatch.setattr(reference, 'reference_logps_from_output', lambda *args, **kwargs: sentinel)
 
     output = reference.run_reference_forward(
-        model, model, {'position_ids': position_ids}, labels=None, batch=None, processor=None)
+        model, model, {'position_ids': position_ids}, labels=torch.ones(1, 2), batch=None, processor=None)
 
     assert output is sentinel
     torch.testing.assert_close(position_ids, torch.tensor([1, 2]))
@@ -157,3 +162,82 @@ def test_move_packed_seq_params_moves_all_tensor_fields():
 
     for name in ('cu_seqlens_q', 'cu_seqlens_kv', 'cu_seqlens_q_padded', 'cu_seqlens_kv_padded', 'seq_idx'):
         assert getattr(moved, name).device.type == 'meta'
+
+
+def test_move_packed_seq_params_accepts_the_local_fallback_shape():
+    from twinkle.processor.base import PackedSeqParams
+
+    packed = PackedSeqParams(cu_seqlens_q=torch.tensor([0, 2]), total_tokens=2)
+    moved = _move_packed_seq_params(packed, 'meta')
+
+    assert moved.cu_seqlens_q.device.type == 'meta'
+
+
+def test_reference_requires_the_complete_device_mesh_layout():
+    from twinkle import DeviceMesh
+
+    policy = DeviceMesh.from_sizes(world_size=2, dp_size=2)
+    assert reference._same_device_mesh(policy, policy)
+    different = DeviceMesh.from_sizes(world_size=2, dp_size=2, sequence_parallel=True)
+    assert not reference._same_device_mesh(policy, different)
+    assert not reference._same_device_mesh(policy, None)
+
+
+def test_transformers_forward_only_merges_reference_before_policy(monkeypatch):
+    from twinkle.model.transformers import TransformersModel
+
+    sentinel = object()
+    captured = {}
+    monkeypatch.setattr(reference, 'compute_reference_logps', lambda *args, **kwargs: sentinel)
+
+    class Model:
+
+        optimizer_group = {'adapter': object()}
+        _capture_response_rows = staticmethod(lambda inputs: None)
+        _rollout_features = staticmethod(lambda inputs, kwargs, lift=False: (inputs, kwargs))
+        resolve_output_frame_request = staticmethod(lambda kwargs: (None, None, None))
+        _get_default_group = staticmethod(lambda: 'adapter')
+        _prepare_forward_only_inputs = staticmethod(lambda inputs, optimizer_config: inputs)
+
+        @staticmethod
+        def _forward_only_single(*, inputs, optimizer_config, **kwargs):
+            captured.update(kwargs)
+            return {'logps': torch.zeros(1, 1)}
+
+    model = Model()
+    TransformersModel.forward_only.__wrapped__(model, inputs=[{'input_ids': torch.ones(1)}], compute_reference=True)
+
+    assert captured['ref_logps'] is sentinel
+    assert 'compute_reference' not in captured
+
+
+def test_transformers_eval_loss_reads_cached_reference_logps():
+    from twinkle.loss import Loss as BaseLoss
+    from twinkle.model.transformers import TransformersModel
+
+    sentinel = object()
+    seen = {}
+
+    class Loss(BaseLoss):
+
+        def __call__(self, inputs, outputs, **kwargs):
+            seen.update(kwargs)
+            return {'loss': torch.tensor(0.0), 'num_tokens': 0}
+
+    status = SimpleNamespace(
+        inputs={'labels': torch.ones(1, 1)},
+        outputs={'logps': torch.zeros(1, 1)},
+        forward_kwargs={'ref_logps': sentinel},
+        loss_value=0.0,
+        num_tokens=0.0,
+        loss_reduction=None,
+    )
+    group = SimpleNamespace(
+        last_forward_training=False, eval_status=status, train_status=None, get_loss=lambda loss_key: Loss())
+    model = SimpleNamespace(
+        optimizer_group={'adapter': group}, device_mesh=None, model=SimpleNamespace(training=False))
+    model._get_default_group = lambda: 'adapter'
+
+    TransformersModel.calculate_loss.__wrapped__(model, adapter_name='adapter')
+
+    assert seen['ref_logps'] is sentinel

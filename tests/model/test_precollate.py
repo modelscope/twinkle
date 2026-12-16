@@ -12,6 +12,24 @@ from twinkle.model.transformers.transformers import OptimizerGroup, Transformers
 from twinkle.processor import InputProcessor, PrecollatedBatch
 
 
+def _dp_sample_scale_worker(rank, init_file, output_dir):
+    import json
+
+    import torch.distributed as dist
+
+    from twinkle.model.micro_batch import sample_mean_micro_batch_scales
+
+    dist.init_process_group('gloo', init_method=f'file://{init_file}', rank=rank, world_size=2)
+    try:
+        count = 4 if rank == 0 else 2
+        inputs = [PrecollatedBatch(__precollated__=True, __sample_count__=count)]
+        scales = sample_mean_micro_batch_scales(inputs, DPOLoss(reference_free=True), [[0]], dist.group.WORLD)
+        with open(f'{output_dir}/rank{rank}.json', 'w') as handle:
+            json.dump([float(scale) for scale in scales], handle)
+    finally:
+        dist.destroy_process_group()
+
+
 def test_transformers_forward_backward_runs_shared_reference_before_policy():
     class ModelHarness:
         # Borrowed collaborators are ``staticmethod``s on ``TrainableModel``; re-wrap them or a
@@ -145,7 +163,7 @@ def test_precollated_preference_rejection_preserves_transaction_state(model_cls,
 
 def test_precollated_preference_scales_use_global_dp_samples(monkeypatch):
     from twinkle.model import micro_batch
-    from twinkle.model.micro_batch import precollated_micro_batch_scales
+    from twinkle.model.micro_batch import sample_mean_micro_batch_scales
 
     monkeypatch.setattr(micro_batch.dist, 'get_world_size', lambda group: 2)
     monkeypatch.setattr(
@@ -153,10 +171,42 @@ def test_precollated_preference_scales_use_global_dp_samples(monkeypatch):
     loss = DPOLoss(reference_free=True)
     inputs = [PrecollatedBatch(__precollated__=True, __sample_count__=4)]
 
-    scales = precollated_micro_batch_scales(inputs, loss, [[0]], object())
+    scales = sample_mean_micro_batch_scales(inputs, loss, [[0]], object())
 
     # DDP averages two ranks: 0.5 * (4/3 * loss0 + 2/3 * loss1) = (4*loss0 + 2*loss1) / 6.
     assert scales == [pytest.approx(4 / 3)]
+
+
+def test_sample_mean_scales_match_global_samples_over_real_dp(tmp_path):
+    import json
+
+    import torch.multiprocessing as mp
+
+    init_file = str(tmp_path / 'gloo-init')
+    mp.spawn(_dp_sample_scale_worker, args=(init_file, str(tmp_path)), nprocs=2, join=True)
+    scales = [json.loads((tmp_path / f'rank{rank}.json').read_text()) for rank in range(2)]
+
+    assert scales == [[pytest.approx(4 / 3)], [pytest.approx(2 / 3)]]
+
+
+def test_slice_loss_kwargs_unwraps_only_reference_logps():
+    from twinkle.model.micro_batch import slice_loss_kwargs
+
+    inputs = [PrecollatedBatch(__precollated__=True, __sample_count__=2)]
+    ref = torch.ones(2, 1)
+    sliced = slice_loss_kwargs(DPOLoss(reference_free=True), inputs, {'ref_logps': [ref], 'label': [True]}, [[0]])
+
+    assert sliced[0]['ref_logps'] is ref
+    assert sliced[0]['label'] == [True]
+
+
+def test_sample_mean_scales_reject_zero_count_before_division():
+    from twinkle.model.micro_batch import sample_mean_micro_batch_scales
+
+    loss = DPOLoss(reference_free=True)
+    inputs = [PrecollatedBatch(__precollated__=True, __sample_count__=0)]
+    with pytest.raises(ValueError, match='sample_count'):
+        sample_mean_micro_batch_scales(inputs, loss, [[0]])
 
 
 def test_precollated_transformers_defers_gdn_fields_to_actor():

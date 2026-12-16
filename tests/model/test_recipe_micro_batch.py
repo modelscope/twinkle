@@ -217,8 +217,9 @@ def test_native_megatron_mean_losses_keep_existing_micro_batch_reduction(
             expected = sum(losses) / len(rows)
         elif task == 'causal_lm_mean':
             expected = torch.stack(losses).mean()
-        elif precollated:
-            expected = (losses[0] * 4 + losses[1] * 2) / 6
+        elif precollated or loss_fn.sample_mean_micro_batches:
+            weights = [len(group) for group in groups]
+            expected = sum(loss * weight for loss, weight in zip(losses, weights)) / sum(weights)
         else:
             expected = torch.stack(losses).mean()
         expected.backward()

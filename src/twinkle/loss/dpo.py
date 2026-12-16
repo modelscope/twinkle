@@ -31,7 +31,7 @@ def _cap_exp(value: 'torch.Tensor', cap: float = -1) -> 'torch.Tensor':
 class PreferenceLossBase(Loss):
     """Base class for preference optimization losses with shared utilities."""
 
-    precollated_sample_mean = True
+    sample_mean_micro_batches = True
 
     def __init__(self, ignore_index: int = -100):
         self.ignore_index = ignore_index

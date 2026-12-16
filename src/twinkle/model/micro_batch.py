@@ -9,7 +9,8 @@ import torch.distributed as dist
 from dataclasses import dataclass
 from typing import Any, Callable, Literal
 
-from twinkle.processor.precollate import precollated_sample_counts
+from twinkle.processor.base import InputProcessor
+from twinkle.processor.precollate import is_precollated_batch, precollated_sample_counts
 from twinkle.processor.tasks import get_task_spec
 
 
@@ -291,6 +292,23 @@ def plan_micro_batches_contiguous(
     return groups
 
 
+def plan_contiguous_micro_batches(inputs, config, *, variable_seq_lengths, padding_free, dp_group):
+    """Plan token-budget micro-batches whose counts agree across model DP ranks."""
+    lengths = [sequence_length(model_input) for model_input in inputs]
+    uniform_rows = variable_seq_lengths or len(set(lengths)) == 1
+
+    def plan_fn(min_micro_batches):
+        if not uniform_rows:
+            raise ValueError('dynamic_batching pads each micro-batch to its own max length, so differing row '
+                             f'lengths {sorted(set(lengths))} require variable_seq_lengths=True.')
+        return plan_micro_batches_contiguous(
+            lengths, config, padding_free=padding_free, min_micro_batches=min_micro_batches)
+
+    if dist.get_world_size(dp_group) == 1:
+        return plan_fn(1)
+    return agree_micro_batch_count(plan_fn, config=config, dp_group=dp_group, input_count=len(inputs))
+
+
 def agree_micro_batch_count(
     plan_fn: Callable[[int], list[list[int]]],
     *,
@@ -396,29 +414,18 @@ def select_batch(value: Any, indices: list[int], batch_size: int) -> Any:
     return value
 
 
-def slice_loss_kwargs(loss_instance,
-                      inputs,
-                      kwargs,
-                      plan,
-                      *,
-                      num_microbatches=None,
-                      micro_batch_size=None,
-                      batch_size=None):
-    """Slice loss inputs by the execution plan and restore whole precollated batches."""
-    if plan is None:
-        if num_microbatches <= 1:
-            return [kwargs]
-        plan = [
-            list(range(start, min(start + micro_batch_size, len(inputs))))
-            for start in range(0, len(inputs), micro_batch_size)
-        ]
+def slice_loss_kwargs(loss_instance, inputs, kwargs, plan, *, batch_size=None):
+    """Slice loss inputs by an explicit execution plan."""
+    if not plan or any(not indices for indices in plan):
+        raise ValueError('slice_loss_kwargs requires a non-empty execution plan')
     batch_size = len(inputs) if batch_size is None else batch_size
     outputs = [loss_instance.micro_batch_kwargs(kwargs, indices, batch_size) for indices in plan]
     if precollated_sample_counts(inputs) is not None:
         for micro_kwargs in outputs:
-            for key, value in micro_kwargs.items():
+            if 'ref_logps' in micro_kwargs:
+                value = micro_kwargs['ref_logps']
                 if isinstance(value, list) and len(value) == 1:
-                    micro_kwargs[key] = value[0]
+                    micro_kwargs['ref_logps'] = value[0]
     return outputs
 
 
@@ -430,23 +437,99 @@ def global_loss_normalizer(local_normalizer, dp_group, device, cp_size=1):
     return normalizer
 
 
-def precollated_micro_batch_scales(inputs, loss_instance, plan, dp_group=None):
+def prepare_sample_mean_loss(inputs, loss_instance, plan, micro_batch_size, forward_only, dp_group):
+    """Resolve the execution plan and training weights for sample-mean losses."""
+    loss_plan = fixed_or_explicit_micro_batch_plan(plan, len(inputs), micro_batch_size)
+    scales = None
+    if not forward_only and loss_instance.sample_mean_micro_batches:
+        scales = sample_mean_micro_batch_scales(inputs, loss_instance, loss_plan, dp_group)
+    return loss_plan, scales
+
+
+def sample_mean_micro_batch_scales(inputs, loss_instance, plan, dp_group=None):
     """Weight sample-mean micro-batches so a DP average is the global sample mean."""
+    weighted = loss_instance.sample_mean_micro_batches
+    counts = precollated_sample_counts(inputs) if weighted else None
+    local_total = sum(counts) if counts is not None else len(inputs)
+    if weighted and local_total <= 0:
+        raise ValueError('sample-mean micro-batches must contain at least one sample')
     scales = [loss_instance.micro_batch_scale(inputs, indices) for indices in plan]
-    counts = precollated_sample_counts(inputs)
-    if counts is None or not loss_instance.precollated_sample_mean:
-        return scales
-    local_total = sum(counts)
-    if local_total <= 0:
-        raise ValueError('precollated micro-batches must contain at least one sample')
-    if dp_group is None or dist.get_world_size(dp_group) == 1:
+    if not weighted or dp_group is None or dist.get_world_size(dp_group) == 1:
         return scales
     world_size = dist.get_world_size(dp_group)
     totals = [None] * world_size
     dist.all_gather_object(totals, local_total, group=dp_group)
     global_total = sum(totals)
+    if global_total <= 0:
+        raise ValueError('sample-mean micro-batches must contain at least one sample across DP ranks')
     correction = local_total * world_size / global_total
     return [scale * correction for scale in scales]
+
+
+def micro_batch_config_for_precollated(inputs, config):
+    """Give each precollated package its own micro-batch when no explicit config exists."""
+    if config is None and len(inputs) > 1 and all(is_precollated_batch(item) for item in inputs):
+        return MicroBatchConfig(micro_batch_size=1)
+    return config
+
+
+def fixed_or_explicit_micro_batch_plan(plan, count, micro_batch_size):
+    """Return an explicit plan or derive fixed contiguous groups over ``count`` inputs."""
+    if plan is not None:
+        return plan
+    if micro_batch_size is None or micro_batch_size <= 0:
+        raise ValueError('micro_batch_size must be positive when the execution plan is unset')
+    return [list(range(start, min(start + micro_batch_size, count))) for start in range(0, count, micro_batch_size)]
+
+
+def normalized_global_loss(loss_instance, inputs, optimizer_config, device):
+    """Compute the DP-shared loss denominator for a mean-reduced batch loss."""
+    local_normalizer = loss_instance.batch_normalizer(inputs)
+    if local_normalizer is None:
+        local_normalizer = 1.0
+    optimizer_config._ensure_dp_group()
+    return global_loss_normalizer(local_normalizer, optimizer_config._dp_group, device)
+
+
+def auxiliary_micro_batch_scales(inputs, outputs, plan, optimizer_config, loss_key=None):
+    """Compute loss weights when forward outputs carry an auxiliary loss."""
+    if not any(output.get('aux_loss') is not None for output in outputs):
+        return None
+    loss_instance = optimizer_config.get_loss(loss_key)
+    return [loss_instance.micro_batch_scale(inputs, indices) for indices in plan]
+
+
+def merge_plan_for_precollated_batches(inputs, outputs, plan):
+    """Expand package-level plan indices to the sample rows returned by each package."""
+    if not inputs or not all(is_precollated_batch(item) for item in inputs):
+        return plan
+    merge_plan = []
+    offset = 0
+    for output in outputs:
+        sample_output = next(output[key] for key in ('logps', 'values', 'entropies', 'logits', 'embeddings')
+                             if output.get(key) is not None)
+        batch_size = len(sample_output)
+        merge_plan.append(list(range(offset, offset + batch_size)))
+        offset += batch_size
+    return merge_plan
+
+
+def plan_transformers_micro_batches(inputs, config, optimizer_config):
+    """Plan local micro-batches and agree on the count across model DP ranks."""
+    processor = optimizer_config.processor
+    assert isinstance(processor, InputProcessor), 'Set a correct `InputProcessor` before forwarding'
+    if inputs and all(is_precollated_batch(item) for item in inputs):
+        return [[index] for index in range(len(inputs))]
+    optimizer_config._ensure_dp_group()
+    dp_group = optimizer_config._dp_group
+    if dp_group is None:
+        return plan_micro_batches(inputs, config, padding_free=processor.padding_free)
+    return agree_micro_batch_count(
+        lambda min_micro_batches: plan_micro_batches(
+            inputs, config, padding_free=processor.padding_free, min_micro_batches=min_micro_batches),
+        config=config,
+        dp_group=dp_group,
+        input_count=len(inputs))
 
 
 def merge_micro_batch_outputs(

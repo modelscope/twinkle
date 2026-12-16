@@ -9,7 +9,7 @@ import time
 import torch
 import torch.distributed as dist
 import transformers
-from copy import copy, deepcopy
+from copy import copy
 from dataclasses import dataclass, field
 from peft import PeftConfig, PeftModel, get_peft_model
 from peft.utils import load_peft_weights
@@ -37,11 +37,12 @@ from twinkle.loss import CrossEntropyLoss, Loss
 from twinkle.metric import Accuracy, LossMetric, Metric, TrainMetric
 from twinkle.model.base import (ModelLoaderProtocol, TrainableModel, rotate_checkpoints, stage_checkpoint_args,
                                 write_task_head_checkpoint)
-from twinkle.model.micro_batch import (MicroBatchConfig, agree_micro_batch_count, global_loss_normalizer,
-                                       merge_micro_batch_outputs, plan_micro_batches, precollated_micro_batch_scales,
-                                       select_batch, slice_loss_kwargs)
+from twinkle.model.micro_batch import (MicroBatchConfig, auxiliary_micro_batch_scales, merge_micro_batch_outputs,
+                                       merge_plan_for_precollated_batches, micro_batch_config_for_precollated,
+                                       normalized_global_loss, plan_transformers_micro_batches,
+                                       sample_mean_micro_batch_scales, select_batch, slice_loss_kwargs)
 from twinkle.model.optimizer_group import BaseOptimizerGroup, TrainStatus
-from twinkle.model.reference import ReferenceLogpsMixin, merge_reference_logps
+from twinkle.model.reference import ReferenceLogpsMixin, merge_actor_reference, restore_cached_reference_logps
 from twinkle.model.state_dict_utils import (convert_checkpoint_keys_to_runtime, is_trainable_tokens_key,
                                             normalize_adapter_keys, verify_saved_checkpoint_keys)
 from twinkle.model.tasks import HEAD_MODULE_NAMES, get_task_spec_obj
@@ -1416,6 +1417,7 @@ class TransformersModel(
             kwargs['output_fields'] = tuple(output_fields)
         response_rows = self._capture_response_rows(inputs)
         inputs, kwargs = self._rollout_features(inputs, kwargs, lift=False)
+        merge_actor_reference(self, inputs, kwargs)
         if response_rows is not None:
             # Row identity for the response projection, captured before the feature split.
             kwargs['_response_rows'] = response_rows
@@ -1423,10 +1425,9 @@ class TransformersModel(
         # CALL's adapter, not the default group.
         optimizer_config = self.optimizer_group[kwargs.get('adapter_name', self._get_default_group())]
         inputs = self._prepare_forward_only_inputs(inputs, optimizer_config)
+        config = micro_batch_config_for_precollated(inputs, config)
         if config is None:
-            if len(inputs) == 1 or not all(is_precollated_batch(item) for item in inputs):
-                return self._forward_only_single(inputs=inputs, optimizer_config=optimizer_config, **kwargs)
-            config = MicroBatchConfig(micro_batch_size=1)
+            return self._forward_only_single(inputs=inputs, optimizer_config=optimizer_config, **kwargs)
         return self._forward_only_micro_batches(
             inputs=inputs, config=config, optimizer_config=optimizer_config, **kwargs)
 
@@ -1479,21 +1480,9 @@ class TransformersModel(
                 **micro_kwargs,
             )
             batches.append(dict(outputs))
-        micro_batch_scales = None
-        if any(output.get('aux_loss') is not None for output in batches):
-            loss_instance = optimizer_config.get_loss(kwargs.get('loss_key'))
-            micro_batch_scales = [loss_instance.micro_batch_scale(inputs, indices) for indices in plan]
-        merge_plan = plan
-        if inputs and all(is_precollated_batch(item) for item in inputs):
-            # Each precollated item contains a whole local batch, not one sample.
-            merge_plan = []
-            offset = 0
-            for output in batches:
-                sample_output = next(output[key] for key in ('logps', 'values', 'entropies', 'logits', 'embeddings')
-                                     if output.get(key) is not None)
-                batch_size = len(sample_output)
-                merge_plan.append(list(range(offset, offset + batch_size)))
-                offset += batch_size
+        micro_batch_scales = auxiliary_micro_batch_scales(inputs, batches, plan, optimizer_config,
+                                                          kwargs.get('loss_key'))
+        merge_plan = merge_plan_for_precollated_batches(inputs, batches, plan)
         return merge_micro_batch_outputs(
             batches, merge_plan, task=kwargs.get('task', 'causal_lm'), micro_batch_scales=micro_batch_scales)
 
@@ -1793,6 +1782,7 @@ class TransformersModel(
         inputs = status.inputs
         outputs = status.outputs
         assert inputs is not None and outputs is not None, 'Cannot calculate loss of empty inputs and outputs'
+        restore_cached_reference_logps(status, kwargs, is_training=is_training)
         result = loss_instance(inputs, outputs, **kwargs)
         main_loss = result['loss']
         raw_counts = result['num_tokens']
@@ -1864,28 +1854,10 @@ class TransformersModel(
         optimizer_config.train_status.loss_value = None
 
     def _build_micro_batch_plan(self, inputs, config, optimizer_config):
-        """Plan local micro-batches, agreeing on the count across DP ranks."""
-        processor = optimizer_config.processor
-        assert isinstance(processor, InputProcessor), 'Set a correct `InputProcessor` before forwarding'
-        if inputs and all(is_precollated_batch(item) for item in inputs):
-            return [[index] for index in range(len(inputs))]
-        optimizer_config._ensure_dp_group()
-        dp_group = optimizer_config._dp_group
-        if dp_group is None:
-            return plan_micro_batches(inputs, config, padding_free=processor.padding_free)
-        return agree_micro_batch_count(
-            lambda min_micro_batches: plan_micro_batches(
-                inputs, config, padding_free=processor.padding_free, min_micro_batches=min_micro_batches),
-            config=config,
-            dp_group=dp_group,
-            input_count=len(inputs))
+        return plan_transformers_micro_batches(inputs, config, optimizer_config)
 
     def _global_loss_normalizer(self, inputs, loss_instance, optimizer_config):
-        local_normalizer = loss_instance.batch_normalizer(inputs)
-        if local_normalizer is None:
-            local_normalizer = 1.0
-        optimizer_config._ensure_dp_group()
-        return global_loss_normalizer(local_normalizer, optimizer_config._dp_group, Platform.get_local_device())
+        return normalized_global_loss(loss_instance, inputs, optimizer_config, Platform.get_local_device())
 
     def _forward_backward_micro_batch(
         self,
@@ -1945,7 +1917,7 @@ class TransformersModel(
         plan = self._build_micro_batch_plan(inputs, config, optimizer_config)
         loss_instance = optimizer_config.get_loss(loss_key)
         optimizer_config._ensure_dp_group()
-        micro_batch_scales = precollated_micro_batch_scales(inputs, loss_instance, plan, optimizer_config._dp_group)
+        micro_batch_scales = sample_mean_micro_batch_scales(inputs, loss_instance, plan, optimizer_config._dp_group)
         loss_kwargs_per_mb = slice_loss_kwargs(loss_instance, inputs, kwargs, plan)
         total_loss = 0.0
         outputs = {}
@@ -2049,11 +2021,10 @@ class TransformersModel(
         completing_pending = optimizer_config.pending_backward
         transactional = not finalize_gradients or completing_pending
         precollated_inputs = inputs if isinstance(inputs, list) else [inputs]
-        if transactional and optimizer_config.get_loss(loss_key).precollated_sample_mean \
+        if transactional and optimizer_config.get_loss(loss_key).sample_mean_micro_batches \
                 and precollated_sample_counts(precollated_inputs) is not None:
             raise NotImplementedError('precollated preference batches require single-RPC forward_backward')
-        merge_reference_logps(
-            self, inputs, kwargs, adapter_name=adapter_name, task=kwargs.get('task', 'causal_lm'), loss_key=loss_key)
+        merge_actor_reference(self, inputs, kwargs, adapter_name=adapter_name, loss_key=loss_key)
         optimizer_config.prepare_backward_transaction(finalize_gradients, loss_weight)
         requested_sync = kwargs.pop('sync_gradients', None)
         outputs = self._forward_backward_single(

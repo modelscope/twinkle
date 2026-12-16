@@ -33,11 +33,11 @@ from twinkle.hub import HubOperation
 from twinkle.loss import CrossEntropyLoss, Loss
 from twinkle.metric import LossMetric, Metric, TrainMetric
 from twinkle.model.base import ModelLoaderProtocol, TrainableModel, rotate_checkpoints, stage_checkpoint_args
-from twinkle.model.micro_batch import (MicroBatchConfig, agree_micro_batch_count, equalize_packed_micro_batch_plan,
-                                       global_loss_normalizer, plan_micro_batches_contiguous,
-                                       precollated_micro_batch_scales, sequence_length, slice_loss_kwargs)
+from twinkle.model.micro_batch import (MicroBatchConfig, equalize_packed_micro_batch_plan, global_loss_normalizer,
+                                       plan_contiguous_micro_batches, prepare_sample_mean_loss, slice_loss_kwargs)
 from twinkle.model.optimizer_group import BaseOptimizerGroup, TrainStatus
-from twinkle.model.reference import ReferenceLogpsMixin, resolve_reference_merge, run_reference_forward
+from twinkle.model.reference import (ReferenceLogpsMixin, append_reference_logps, can_use_native_loss,
+                                     resolve_reference_merge, token_logps_from_logits)
 from twinkle.model.tasks import _generative_reranker_score, get_task_spec_obj
 from twinkle.patch import Patch, apply_context, apply_patch
 from twinkle.perf import timed
@@ -45,7 +45,7 @@ from twinkle.processor import InputProcessor, is_precollated_batch
 from twinkle.processor.tasks import get_task_spec
 from twinkle.template import Template
 from twinkle.template.utils import construct_template
-from twinkle.utils import construct_class, get_logger, pad_and_stack_tensors, seed_from_env, selective_log_softmax
+from twinkle.utils import construct_class, get_logger, pad_and_stack_tensors, seed_from_env
 from twinkle.utils.storage import Storage, is_remote_url, to_local
 from twinkle.utils.trainer_state import dump_trainer_state, load_trainer_state
 from twinkle.utils.transformers_utils import unwrap_tokenizer
@@ -637,33 +637,6 @@ class MegatronModel(
             rows=response_rows,
             tokenizer=optimizer_config.template)
 
-    def _build_micro_batch_plan(self, inputs, config, processor, mpu):
-        """Plan token-budget micro-batches, agreeing on the count across model DP ranks.
-
-        mcore's schedule iterations and the grad all-reduce run per rank, so every
-        data-parallel rank must execute the same number of micro-batches; the shared
-        all-gather loop (:func:`agree_micro_batch_count`) lifts all ranks to the largest
-        count, which the order-preserving packer can always reach exactly by splitting
-        groups.
-        """
-        lengths = [sequence_length(model_input) for model_input in inputs]
-        uniform_rows = self.variable_seq_lengths or len(set(lengths)) == 1
-        padding_free = processor.padding_free or processor._any_packing(inputs)
-
-        def plan_fn(min_micro_batches):
-            if not uniform_rows:
-                # variable_seq_lengths=False only holds when every row is one length; raise inside the
-                # planner so the all-gather still runs (a rank-local raise would hang the others).
-                raise ValueError('dynamic_batching pads each micro-batch to its own max length, so differing row '
-                                 f'lengths {sorted(set(lengths))} require variable_seq_lengths=True on MegatronModel.')
-            return plan_micro_batches_contiguous(
-                lengths, config, padding_free=padding_free, min_micro_batches=min_micro_batches)
-
-        dp_group = mpu.get_data_parallel_group(with_context_parallel=True)
-        if dist.get_world_size(dp_group) == 1:
-            return plan_fn(1)
-        return agree_micro_batch_count(plan_fn, config=config, dp_group=dp_group, input_count=len(inputs))
-
     def generate(self, *args, **kwargs):
         """Refuse in-place generation rather than approximate it.
 
@@ -788,7 +761,7 @@ class MegatronModel(
         precollated = all(is_precollated_batch(item) for item in inputs)
         completing_pending = not forward_only and optimizer_config.pending_backward
         transactional = not forward_only and (not finalize_gradients or completing_pending)
-        if transactional and precollated and loss_instance.precollated_sample_mean:
+        if transactional and precollated and loss_instance.sample_mean_micro_batches:
             raise NotImplementedError('precollated preference batches require single-RPC forward_backward')
         single_schedule_reference = resolve_reference_merge(
             self, inputs, kwargs, forward_only=forward_only, adapter_name=adapter_name, task=task, loss_key=loss_key)
@@ -828,7 +801,12 @@ class MegatronModel(
                 dynamic_batching=True,
                 max_tokens_per_micro_batch=mb_options.get('max_tokens_per_micro_batch'),
             )
-            micro_batch_plan = self._build_micro_batch_plan(inputs, micro_batch_config, processor, mpu)
+            micro_batch_plan = plan_contiguous_micro_batches(
+                inputs,
+                micro_batch_config,
+                variable_seq_lengths=self.variable_seq_lengths,
+                padding_free=processor.padding_free or processor._any_packing(inputs),
+                dp_group=mpu.get_data_parallel_group(with_context_parallel=True))
         elif micro_batch_plan is None and micro_batch_size is not None and get_task_spec(task).token_level_labels:
             # Packing can leave DP ranks with different fixed-stride micro-batch counts, deadlocking
             # MoE dispatch / grad all-reduce; agree on one count here (equal counts keep the split).
@@ -892,18 +870,10 @@ class MegatronModel(
             local_normalizer = num_microbatches if local_batch_normalizer is None else local_batch_normalizer
             global_normalizer = global_loss_normalizer(local_normalizer, dp_cp_group, Platform.get_local_device(),
                                                        self.device_mesh.cp_world_size or 1)
-        micro_batch_scales = None
-        if precollated and not forward_only and loss_instance.precollated_sample_mean:
-            micro_batch_scales = precollated_micro_batch_scales(precollated_inputs, loss_instance, micro_batch_plan,
-                                                                dp_cp_group)
+        loss_plan, micro_batch_scales = prepare_sample_mean_loss(precollated_inputs, loss_instance, micro_batch_plan,
+                                                                 micro_batch_size, forward_only, dp_cp_group)
         loss_extra_kwargs_per_mb = slice_loss_kwargs(
-            loss_instance,
-            precollated_inputs,
-            kwargs,
-            micro_batch_plan,
-            num_microbatches=num_microbatches,
-            micro_batch_size=micro_batch_size,
-            batch_size=plan_batch_size)
+            loss_instance, precollated_inputs, kwargs, loss_plan, batch_size=plan_batch_size)
         _mb_counter, reference_logps_per_mb = [0], []
         feed_mtp = self._mtp_training_enabled(forward_only=forward_only, task=task, disable_lora=disable_lora)
         if feed_mtp:
@@ -1018,22 +988,20 @@ class MegatronModel(
             unwrapped_model = self.strategy.unwrap_model([model])[0]
             model_kwargs = _project_backbone_kwargs(unwrapped_model, model_kwargs)
             # The bridge returns per-token CE for labels, avoiding a full-vocab logits materialization.
-            native_loss = (
-                forward_only and not compute_loss and not return_logits and task == 'causal_lm' and labels is not None
-                and temperature == 1.0 and 'entropies' not in output_fields
-                and not getattr(unwrapped_model.config, 'mtp_num_layers', 0))
+            native_loss = can_use_native_loss(forward_only, compute_loss, return_logits, task, labels, temperature,
+                                              output_fields, unwrapped_model)
             if native_loss:
                 model_kwargs['labels'] = labels
             if single_schedule_reference:
-                reference_logps_per_mb.append(
-                    run_reference_forward(
-                        model,
-                        unwrapped_model,
-                        model_kwargs,
-                        labels=labels,
-                        batch=batch,
-                        processor=processor,
-                        temperature=temperature))
+                append_reference_logps(
+                    reference_logps_per_mb,
+                    model,
+                    unwrapped_model,
+                    model_kwargs,
+                    labels=labels,
+                    batch=batch,
+                    processor=processor,
+                    temperature=temperature)
             rr.pre_mb(unwrapped_model, batch, routed_experts_mb, replay_mask_mb)
             if disable_lora and isinstance(unwrapped_model, PeftModel):
                 with unwrapped_model.disable_adapter():
@@ -1163,18 +1131,13 @@ class MegatronModel(
                     cu_seqlens_q = (getattr(_packed, 'cu_seqlens_q', None) if _packed is not None else None)
                     if _loss_require_logps:
                         if native_loss:
+                            if output_tensor.shape != labels.shape:
+                                raise ValueError('native reference loss must match labels shape; got '
+                                                 f'{tuple(output_tensor.shape)} vs {tuple(labels.shape)}')
                             logps = (-output_tensor).masked_fill(labels == -100, 0)
                         else:
-                            loss_mask = (labels != -100).bool()
-                            masked_labels = labels.clone()
-                            masked_labels[~loss_mask] = 0
-                            if temperature != 1.0:
-                                output_tensor.div_(temperature)
-                            if _loss_require_entropy:
-                                logps, entropies = selective_log_softmax(
-                                    output_tensor, masked_labels, return_entropy=True)
-                            else:
-                                logps = selective_log_softmax(output_tensor, masked_labels)
+                            logps, entropies = token_logps_from_logits(
+                                output_tensor, labels, temperature, return_entropy=_loss_require_entropy)
                         # Reconstruct full-length tensors from CP-split shards
                         logps = processor.postprocess_tensor_cp(logps, cu_seqlens=cu_seqlens_q)
                         if entropies is not None:
