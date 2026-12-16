@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Offline LoRA export for vLLM-Ascend is documented in deepseek_weight_convert.md.
 # Run once on the head of a four-node Ray cluster (16 Ascend NPUs per node).
 # To test a restart, use the same mode and shared output root for both invocations:
 #   bash cookbook/rl/grpo/deepseek_v4_grpo.sh colocate --steps 10

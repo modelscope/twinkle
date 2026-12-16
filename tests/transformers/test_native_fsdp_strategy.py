@@ -352,3 +352,112 @@ def test_distributed_optimizer_load_keeps_rank_zero_broadcast():
         save_options = strategy._prepare_optimizer_state_dict_options(for_load=False)
     assert load_options.broadcast_from_rank0
     assert not save_options.broadcast_from_rank0
+
+
+def _ep_optimizer_resume_worker(rank, directory, port):
+    import shutil
+    from datetime import timedelta
+
+    import torch.distributed as dist
+    import torch_npu
+    from torch.distributed.fsdp import fully_shard
+
+    from twinkle import DeviceMesh
+
+    from twinkle.utils import ensure_hccl_socket_env
+
+    os.environ.update(RANK=str(rank), LOCAL_RANK=str(rank), WORLD_SIZE='4', LOCAL_WORLD_SIZE='4',
+                      MASTER_ADDR='127.0.0.1', MASTER_PORT=str(port))
+    torch_npu.npu.set_device(rank)
+    device = torch.device('npu', rank)
+    ensure_hccl_socket_env(port)
+    dist.init_process_group('hccl', rank=rank, world_size=4, timeout=timedelta(seconds=120))
+    try:
+        mesh = DeviceMesh.from_sizes(fsdp_size=4, ep_size=2, device_type='npu')
+        strategy = NativeFSDPStrategy(device_mesh=mesh)
+        ep_mesh = strategy.ep_fsdp_device_mesh
+        ep_rank = rank // 2
+        assert ep_mesh['ep'].get_local_rank() == ep_rank
+        assert ep_mesh['ep_fsdp'].size() == 2
+        shared_mesh = mesh.to_torch_device_mesh()['fsdp']
+        torch.manual_seed(42)
+        model = torch.nn.Module()
+        model.attn = torch.nn.Module()
+        model.attn.lora_A = torch.nn.Linear(16, 16, bias=False)
+        model.mlp = torch.nn.Module()
+        model.mlp._ep_patched = True
+        model.mlp.experts = torch.nn.Module()
+        model.mlp.experts.lora_B = torch.nn.Linear(16, 16, bias=False)
+        model.to(device=device, dtype=torch.bfloat16)
+        reference = deepcopy(model)
+        baseline = torch.optim.AdamW(reference.parameters(), lr=0.01, foreach=False)
+
+        def shard(module, lr):
+            fully_shard(module.mlp.experts.lora_B, mesh=ep_mesh['ep_fsdp'])
+            fully_shard(module.attn.lora_A, mesh=shared_mesh)
+            assert module.mlp.experts.lora_B.weight.to_local().shape == (8, 16)
+            assert module.attn.lora_A.weight.to_local().shape == (4, 16)
+            return torch.optim.AdamW(module.parameters(), lr=lr, foreach=False)
+
+        # Different row gradients expose missing or duplicated shards even within one EP rank.
+        rows = torch.arange(1, 17, device=device, dtype=torch.float32).bfloat16()
+        inputs = torch.ones(1, 16, device=device, dtype=torch.bfloat16)
+
+        def update(module, optim, scale):
+            optim.zero_grad(set_to_none=True)
+            shared = module.attn.lora_A(inputs * scale)
+            expert = module.mlp.experts.lora_B(inputs * (scale + 3 * ep_rank + 1))
+            ((shared + expert) * rows).float().sum().backward()
+            optim.step()
+
+        optimizer = shard(model, 0.01)
+        for gradient in (1., -2.):
+            update(reference, baseline, gradient)
+            update(model, optimizer, gradient)
+
+        path = str(directory / 'optimizer.pt')
+        strategy.save_optimizer_checkpoint(model, optimizer, path)
+        dist.barrier()
+        saved = torch.load(path if ep_rank == 0 else path + '.ep1', map_location='cpu', weights_only=True)
+        assert (saved['twinkle_ep_size'], saved['twinkle_ep_rank']) == (2, ep_rank)
+
+        resumed = deepcopy(reference)
+        restored = shard(resumed, 0.2)
+        strategy.load_optimizer_checkpoint(resumed, restored, path)
+        assert restored.param_groups[0]['lr'] == 0.01
+        for name, param in resumed.named_parameters():
+            expected = baseline.state[reference.get_parameter(name)]
+            for key in ('step', 'exp_avg', 'exp_avg_sq'):
+                torch.testing.assert_close(saved['state'][name][key], expected[key].cpu(), rtol=0, atol=0)
+                actual = restored.state[param][key]
+                if key != 'step':
+                    actual = actual.full_tensor()
+                torch.testing.assert_close(actual, expected[key], rtol=0, atol=0)
+
+        update(reference, baseline, -5.)
+        update(resumed, restored, -5.)
+        for name, param in resumed.named_parameters():
+            torch.testing.assert_close(param.full_tensor(), reference.get_parameter(name), rtol=0, atol=0)
+
+        no_ep = NativeFSDPStrategy(device_mesh=DeviceMesh.from_sizes(fsdp_size=4, device_type='npu'))
+        with pytest.raises(ValueError, match='requires actor EP size 2'):
+            no_ep.load_optimizer_checkpoint(resumed, restored, path)
+
+        # Swap both shards so all ranks reject the checkpoint before DCP collectives.
+        bad = str(directory / 'wrong.pt')
+        if rank == 0:
+            shutil.copyfile(path + '.ep1', bad)
+            shutil.copyfile(path, bad + '.ep1')
+        dist.barrier()
+        with pytest.raises(ValueError, match=f'Wrong expert optimizer shard for EP rank {ep_rank}'):
+            strategy.load_optimizer_checkpoint(resumed, restored, bad)
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.slow
+@pytest.mark.accel(4, backend='hccl')
+def test_ep_optimizer_resume(tmp_path):
+    from twinkle.utils.network import find_free_port
+
+    torch.multiprocessing.spawn(_ep_optimizer_resume_worker, args=(tmp_path, find_free_port()), nprocs=4)
