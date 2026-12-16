@@ -6,7 +6,6 @@ There is no filesystem or network isolation; untrusted code belongs in
 directory under ``root``; closing it removes the directory and kills its processes.
 """
 import os
-import resource
 import shlex
 import shutil
 import signal
@@ -187,11 +186,11 @@ class LocalEnv(Env):
         # Inherited from the trainer, and a check that imports torch would
         # otherwise take a share of a GPU that is mid-generation.
         env.pop('CUDA_VISIBLE_DEVICES', None)
-
-        def _limit():
-            if cap_memory and self._memory_limit_gb:
-                cap = int(self._memory_limit_gb * 1024**3)
-                resource.setrlimit(resource.RLIMIT_AS, (cap, cap))
+        if cap_memory and self._memory_limit_gb:
+            # preexec_fn makes the forked child run PyOS_AfterFork_Child, which finalizes objects only
+            # another thread referenced (a PyAV reformatter deadlocked here). Cap after exec instead.
+            cap_kb = int(self._memory_limit_gb * 1024**2)
+            argv = ['/bin/bash', '-c', 'ulimit -v "$1" || exit 1; shift; exec "$@"', 'bash', str(cap_kb), *argv]
 
         with state.lock:
             if state.closed:
@@ -205,8 +204,7 @@ class LocalEnv(Env):
                     stderr=subprocess.PIPE,
                     text=True,
                     errors='replace',
-                    start_new_session=True,
-                    preexec_fn=_limit)
+                    start_new_session=True)
             except Exception as e:  # noqa
                 # A spawn failure is the host's problem, not the script's, and it
                 # comes back as a failed run so one bad call cannot end a whole pass.

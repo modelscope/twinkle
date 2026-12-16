@@ -329,6 +329,7 @@ def test_multilora_transformers_installs_target_parameters_once():
     nn.Module.__init__(instance)
     instance.model = model
     instance._model_wrapped = False
+    instance._model_prepared = False
     instance._enable_expert_parallel = False
     instance.multi_adapter = MultiLora(max_loras=2, max_r=4)
     instance.multi_adapter.module = model

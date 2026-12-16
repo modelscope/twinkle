@@ -13,7 +13,9 @@ from twinkle_server.lifecycle.submit import to_backend_inputs
 @pytest.mark.parametrize('single', [False, True])
 def test_wire_media_restores_tensor_shape_for_swift_collation(single):
     import torch
-    from swift.dev.template import Template
+    # swift.dev is the optional upper layer (ms-swift v5); twinkle CI ships only the v4
+    # release, so guard the collation oracle like test_sentence_transformer_tenants does.
+    Template = pytest.importorskip('swift.dev.template').Template
 
     from twinkle.protocol.types.data import WireInputFeature
 

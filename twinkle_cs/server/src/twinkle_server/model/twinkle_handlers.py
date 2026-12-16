@@ -14,7 +14,8 @@ if TYPE_CHECKING:
 
 from twinkle_server.checkpoint import create_checkpoint_manager
 from twinkle_server.exceptions import RequestRejectedError
-from twinkle_server.lifecycle.submit import backend_kwargs, input_metrics, run_submit, to_backend_inputs
+from twinkle_server.lifecycle.submit import (backend_kwargs, checked_template_kwargs, input_metrics, run_submit,
+                                             to_backend_inputs)
 from twinkle_server.model.data_plane_inputs import (data_plane_request_shape, merge_forward_kwargs,
                                                     resolve_data_plane_model_inputs, select_output_rows)
 from twinkle_server.validation import BackendCapability, assert_sampler_weights_supported
@@ -514,7 +515,7 @@ def _register_model_twinkle_routes(app: FastAPI, self_fn: Callable[[], ModelMana
         request: Request, body: types.SetTemplateRequest,
         self: ModelManagement = Depends(self_fn)) -> types.TaskEnvelope:
 
-        kwargs = backend_kwargs(body)
+        kwargs = checked_template_kwargs(body.template_cls, backend_kwargs(body))
         if body.template_cls == 'SwiftTemplate':
             kwargs = _bind_swift_template_spec(self, kwargs)
 
@@ -532,7 +533,7 @@ def _register_model_twinkle_routes(app: FastAPI, self_fn: Callable[[], ModelMana
         request: Request, body: types.SetProcessorRequest,
         self: ModelManagement = Depends(self_fn)) -> types.TaskEnvelope:
 
-        kwargs = backend_kwargs(body)
+        kwargs = checked_template_kwargs(body.processor_cls, backend_kwargs(body), processor=True)
         if body.processor_cls == 'DevInputProcessor':
             kwargs = _bind_swift_template_spec(self, kwargs, processor=True)
 

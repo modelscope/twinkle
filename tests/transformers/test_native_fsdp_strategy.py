@@ -93,12 +93,15 @@ def test_lazy_wrapping_rebinds_each_tenants_optimizer_without_other_parameters(t
     strategy = NativeFSDPStrategy(device_mesh=mesh, enable_ep=False)
     wrapper = SimpleNamespace(model=original, optimizer_group=groups, strategy=strategy,
                               model_arch={'language_model': [], 'vision_tower': [], 'aligner': []},
-                              _model_wrapped=False, _enable_expert_parallel=False, sp_strategy=None,
-                              _prepare_model_for_training=lambda: None,
+                              _model_wrapped=False, _model_prepared=False,
+                              _enable_expert_parallel=False, sp_strategy=None,
                               _maybe_apply_expert_parallel=lambda: None, _ensure_sp_strategy=lambda: None,
                               _ensure_gdn_padding_free_patch=lambda: None,
                               _rebind_lr_scheduler=TransformersModel._rebind_lr_scheduler,
                               register_mm_forward_hook=lambda group: None)
+    # An instance method, unlike the static _rebind_lr_scheduler above: the shell is not a
+    # TransformersModel, so the descriptor never binds and self has to be passed explicitly.
+    wrapper._prepare_model_for_training = lambda: TransformersModel._prepare_model_for_training(wrapper)
     with patch.object(original, 'to', return_value=replacement), patch(
             'twinkle.model.transformers.strategy.native_fsdp.Platform.get_local_device', return_value='cpu'):
         TransformersModel._lazy_wrap_model(wrapper)

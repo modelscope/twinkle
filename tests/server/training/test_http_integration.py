@@ -16,11 +16,18 @@ def test_installed_native_and_tinker_sdks_use_managed_http_routes(tmp_path):
         # workers. Allow cold imports from a shared environment; each service
         # operation still enforces its own startup/execution deadline.
         evidence_path = tmp_path / 'http-result.json'
+        # The probe imports acceptance_support via the absolute tests.server... package path,
+        # so the repo root (and src) must be importable in the fresh interpreter.
+        root = Path(__file__).resolve().parents[3]
+        probe_env = {
+            **os.environ,
+            'TWINKLE_TEST_HTTP_RESULT': str(evidence_path),
+            'PYTHONPATH': os.pathsep.join(filter(None, (str(root / 'src'), str(root), os.environ.get('PYTHONPATH')))),
+        }
         result = subprocess.run([
             sys.executable,
-            str(Path(__file__).resolve().parents[3]
-                / 'tests/server/integration/on_demand_training/http_probe.py')
-        ], env={**os.environ, 'TWINKLE_TEST_HTTP_RESULT': str(evidence_path)}, timeout=2 * 60 * 60)
+            str(root / 'tests/server/integration/on_demand_training/http_probe.py')
+        ], env=probe_env, timeout=2 * 60 * 60)
     finally:
         ray.init(
             ignore_reinit_error=True,

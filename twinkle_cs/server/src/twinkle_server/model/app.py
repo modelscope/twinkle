@@ -307,7 +307,14 @@ class ModelManagement(TrainingRuntime, TaskQueueMixin):
         self.node_local_checkpoints = (
             os.name == 'posix' and self.backend == 'megatron' and self.train_mode == 'lora'
             and allocation_node_id is not None and allocation_node_id == ray.get_runtime_context().get_node_id())
-        self._startup_template = kwargs.pop('template', None)
+        startup_template = kwargs.pop('template', None) or {}
+        # The startup spec only feeds the template's trust_remote_code default; a request must not
+        # enable remote code beyond the server policy.
+        self._startup_template = ({
+            **startup_template,
+            'trust_remote_code':
+            bool(startup_template.get('trust_remote_code')) and trust_remote_code(),
+        } if startup_template else None)
         # ``model_loader`` arrives as an import spec; resolve it here in the replica. ``None``
         # keeps the generic AutoConfig/AutoModel path untouched.
         model_loader_spec = kwargs.pop('model_loader', None)

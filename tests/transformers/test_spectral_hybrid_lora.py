@@ -1304,6 +1304,7 @@ def test_hybrid_optimizer_resume_matches_uninterrupted_training(tmp_path):
         wrapper.hf_config = PretrainedConfig()
         object.__setattr__(wrapper, '_save_tokenizer', lambda *_args, **_kwargs: None)
         wrapper._model_wrapped = False
+        wrapper._model_prepared = False
         return wrapper
 
     def train_step(wrapper, inputs):
