@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import nullcontext
 from dataclasses import dataclass
 from twinkle_server.checkpoint import TrainingRunManager, create_checkpoint_manager
 from twinkle_server.exceptions import RequestRejectedError, ResourceNotFoundError
@@ -29,19 +30,32 @@ async def poll_future(
     """Long-poll one canonical future record without constructing wire responses."""
     deadline = asyncio.get_running_loop().time() + long_poll_window()
     interval = retrieve_poll_interval()
-    record = None
-    while True:
-        record = await state.get_future(request_id)
-        if record is not None:
-            if owner_token is not None and record.get('owner_token') not in (None, owner_token):
-                raise ResourceNotFoundError('Unknown future')
-            if record.get('status') in _TERMINAL_STATUSES:
-                return FuturePollResult(record=record, timed_out=False)
-            if after_progress is not None and (record.get('progress') or {}).get('sequence', 0) > after_progress:
-                return FuturePollResult(record=record, timed_out=False)
-        if asyncio.get_running_loop().time() >= deadline:
-            return FuturePollResult(record=record, timed_out=True)
-        await asyncio.sleep(interval)
+    watch = getattr(state, 'watch_future', None)
+    with watch(request_id) if watch is not None else nullcontext() as changed:
+        while True:
+            # Clear before GET so a concurrent completion cannot be lost between GET and wait.
+            if changed is not None:
+                changed.clear()
+            record = await state.get_future(request_id)
+            if record is not None:
+                if owner_token is not None and record.get('owner_token') not in (None, owner_token):
+                    raise ResourceNotFoundError('Unknown future')
+                if record.get('status') in _TERMINAL_STATUSES:
+                    return FuturePollResult(record=record, timed_out=False)
+                if after_progress is not None and (record.get('progress') or {}).get('sequence', 0) > after_progress:
+                    return FuturePollResult(record=record, timed_out=False)
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                return FuturePollResult(record=record, timed_out=True)
+            delay = min(interval, remaining)
+            if changed is None:
+                await asyncio.sleep(delay)
+            else:
+                try:
+                    async with asyncio.timeout(delay):
+                        await changed.wait()
+                except TimeoutError:
+                    pass  # Lost notification or older writer. Re-read at the usual interval.
 
 
 def delete_checkpoint(token: str, run_id: str, checkpoint_id: str, *, missing_ok: bool = False) -> bool:

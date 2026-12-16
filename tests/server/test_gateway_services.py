@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+from contextlib import nullcontext
 from pathlib import Path
 
 import pytest
@@ -44,6 +45,28 @@ def test_poll_future_checks_ownership_even_if_task_appears_during_wait(monkeypat
     state = _State([None, {'status': 'completed', 'owner_token': 'owner', 'result': {'revision': 'private'}}])
     with pytest.raises(ResourceNotFoundError):
         asyncio.run(services.poll_future(state, 'upload', owner_token='other'))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('notify', [True, False])
+async def test_completion_during_read_rechecks_owner_even_if_notification_is_lost(monkeypatch, notify):
+    monkeypatch.setattr(services, 'retrieve_poll_interval', lambda: 10 if notify else 0.01)
+    changed = asyncio.Event()
+
+    class State(_State):
+        def watch_future(self, request_id):
+            return nullcontext(changed)
+
+        async def get_future(self, request_id):
+            record = await super().get_future(request_id)
+            if notify:
+                changed.set()
+            return record
+
+    state = State([{'status': 'running', 'owner_token': 'me'},
+                   {'status': 'completed', 'owner_token': 'other'}])
+    with pytest.raises(ResourceNotFoundError):
+        await asyncio.wait_for(services.poll_future(state, 'task', owner_token='me'), 1)
 
 
 def test_gateway_services_do_not_import_protocol_models():

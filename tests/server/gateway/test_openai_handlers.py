@@ -23,7 +23,7 @@ def mock_gateway():
     import twinkle.protocol.types as types
     from twinkle_server.gateway.openai_handlers import _register_openai_routes
 
-    mock_state = AsyncMock()
+    mock_state = AsyncMock(watch_future=None)
     mock_state.get_model_metadata = AsyncMock(return_value=None)
 
     mock_proxy = MagicMock()

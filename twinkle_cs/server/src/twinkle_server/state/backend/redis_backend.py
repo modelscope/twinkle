@@ -3,13 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import json
 import random
 from collections.abc import Callable
+from contextlib import contextmanager
 from twinkle_server.telemetry.metrics import MetricsRegistry
 from typing import Any
 
+from twinkle.utils.logger import get_logger
 from .base import AtomicUpdateUnconfirmedError, ConcurrencyError, StateBackend
+
+logger = get_logger()
 
 try:
     import redis.asyncio as aioredis
@@ -36,9 +41,54 @@ class RedisBackend(StateBackend):
     def __init__(self, redis_url: str, key_prefix: str = '') -> None:
         if not _REDIS_AVAILABLE:
             raise ImportError('redis package required. Install with: pip install redis')
+        self._redis_url = redis_url
         self._client = aioredis.from_url(redis_url, decode_responses=True)
         self._prefix = key_prefix
         self._metrics = MetricsRegistry.get()
+        self._channel = self._make_key('future_updates')
+        self._listener: asyncio.Task | None = None
+        self._waiters: dict[str, set[asyncio.Event]] = {}
+
+    async def notify_change(self, key: str) -> None:
+        # Never include PUBLISH in MULTI: a Pub/Sub ACL error must not reject or
+        # obscure a successful state transition. Only the logical key is sent.
+        try:
+            async with asyncio.timeout(0.05):
+                await self._client.publish(self._channel, key)
+        except Exception as exc:
+            logger.warning_once('Redis PUBLISH failed (%s). Readers will poll for results.', type(exc).__name__)
+
+    async def _listen(self) -> None:
+        """Share one subscription across all in-flight retrieves on this backend."""
+        try:
+            # A permanent subscription must not exhaust a bounded pool used for state reads.
+            async with aioredis.from_url(self._redis_url, decode_responses=True) as client, client.pubsub() as pubsub:
+                await pubsub.subscribe(self._channel)
+                async for message in pubsub.listen():
+                    if message['type'] == 'subscribe':
+                        # Re-read to cover writes before the initial subscription or a reconnect.
+                        for group in self._waiters.values():
+                            for event in group:
+                                event.set()
+                    elif message['type'] == 'message':
+                        for event in self._waiters.get(message['data'], ()):
+                            event.set()
+        except Exception as exc:
+            logger.warning_once('Redis subscription failed (%s). Falling back to polling.', type(exc).__name__)
+
+    @contextmanager
+    def watch_changes(self, key: str):
+        if self._listener is None or self._listener.done():
+            self._listener = asyncio.create_task(self._listen(), context=contextvars.Context())
+        event = asyncio.Event()
+        group = self._waiters.setdefault(key, set())
+        group.add(event)
+        try:
+            yield event
+        finally:
+            group.remove(event)
+            if not group:
+                del self._waiters[key]
 
     def _make_key(self, key: str) -> str:
         """Add namespace prefix to key."""
@@ -188,6 +238,10 @@ class RedisBackend(StateBackend):
 
     async def close(self) -> None:
         """Close Redis connection."""
+        if self._listener is not None:
+            self._listener.cancel()
+            await asyncio.gather(self._listener, return_exceptions=True)
+            self._listener = None
         await self._client.aclose()
 
     async def health_check(self) -> bool:
