@@ -2,7 +2,7 @@
 from typing import TYPE_CHECKING, List, Literal, Union
 
 from twinkle import remote_class, remote_function
-from ._utils import apply_kl_in_reward, compute_gdpo_advantages, constant_reward_groups, nanstd, reduce_rewards
+from ._utils import apply_kl_in_reward, compute_gdpo_advantages, nanstd, reduce_rewards, subtract_group_baseline
 from .base import Advantage
 
 if TYPE_CHECKING:
@@ -76,7 +76,7 @@ class GRPOAdvantage(Advantage):
         # Unscored rows ride as NaN: nanmean/nanstd keep them out of the group statistics and
         # nan_to_num lands them at a zero advantage.
         group_mean = torch.nanmean(grouped, dim=1, keepdim=True)
-        advantages = (grouped - group_mean).masked_fill(constant_reward_groups(grouped), 0.0)
+        advantages = subtract_group_baseline(grouped, group_mean)
 
         if scale == 'group':
             group_std = nanstd(grouped, dim=1, keepdim=True)

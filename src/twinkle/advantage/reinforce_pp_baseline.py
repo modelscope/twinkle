@@ -3,7 +3,7 @@
 from typing import TYPE_CHECKING, List, Literal, Union
 
 from twinkle import remote_class, remote_function
-from ._utils import apply_kl_in_reward, nanstd, reduce_rewards
+from ._utils import apply_kl_in_reward, nanstd, reduce_rewards, subtract_group_baseline
 from .base import Advantage
 
 if TYPE_CHECKING:
@@ -70,7 +70,7 @@ class ReinforcePPBaselineAdvantage(Advantage):
         if K > 1:
             grouped = rewards.view(-1, K)
             group_mean = grouped.nanmean(dim=1, keepdim=True)
-            centered = (grouped - group_mean).view(-1)
+            centered = subtract_group_baseline(grouped, group_mean).view(-1)
         else:
             centered = rewards.clone()
 
