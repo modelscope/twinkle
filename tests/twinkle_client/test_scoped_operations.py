@@ -13,6 +13,7 @@ from types import SimpleNamespace
 import json
 import pytest
 import requests
+from pydantic import ValidationError
 
 from twinkle_client.exceptions import TaskFailedError, TwinkleHTTPError
 from twinkle_client.http import ClientContext, ClientTransport
@@ -86,6 +87,17 @@ class Session:
 def client_for(session):
     transport = ClientTransport(ClientContext(base_url='http://unit-test', api_key='unit-test-key'), session=session)
     return TwinkleClient(transport=transport)
+
+
+@pytest.mark.parametrize('value', ['false', '0', '', 0, 1])
+def test_invalid_return_metrics_is_rejected_before_step(value):
+    session = Session()
+    with client_for(session) as client:
+        model = client.model('model')
+        model.add_adapter_to_model('slot')
+        with pytest.raises(ValidationError, match='return_metrics'):
+            model.clip_grad_and_step(return_metrics=value)
+        assert 'clip_grad_and_step' not in session.calls
 
 
 def test_step_can_collect_metrics_without_a_second_request():

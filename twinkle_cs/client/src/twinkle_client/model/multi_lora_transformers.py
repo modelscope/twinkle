@@ -419,7 +419,7 @@ class MultiLoraTransformersModel:
             'clip_grad_and_step',
             model_types.ClipGradAndStepRequest,
             model_types.CalculateMetricResponse if return_metrics else None,
-            return_metrics=return_metrics or None,
+            return_metrics=None if return_metrics is False else return_metrics,
             max_grad_norm=max_grad_norm,
             norm_type=norm_type,
             **kwargs)
