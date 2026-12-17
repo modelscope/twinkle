@@ -61,6 +61,32 @@ def test_megatron_entry_points_classify_only_distributed_training_failures(tinke
     assert (error.value.__cause__ if distributed_failure else error.value) is failure
 
 
+@pytest.mark.parametrize('enabled, auto_collected, expected', [(True, False, 1), (True, True, 0), (False, False, 0)])
+def test_megatron_lora_warmup_does_not_repeat_full_gc(monkeypatch, enabled, auto_collected, expected):
+    from twinkle_server.model.backends import megatron_model
+
+    collector = Mock()
+    collector.isenabled.return_value = enabled
+    collector.get_stats.return_value = [{'collections': 0}]
+    monkeypatch.setattr(megatron_model, 'gc', collector)
+
+    class Rank:
+        def forward_backward(self, **kwargs):
+            if auto_collected and not kwargs.get('forward_only'):
+                collector.get_stats.return_value[-1]['collections'] += 1
+            return {'loss': torch.tensor(1.)}
+
+    class Backend(_MegatronTinkerCompatMixin, Rank):
+        _first_backward = megatron_model.TwinkleCompatMegatronModel._first_backward
+
+    model = Backend()
+    model.forward_backward(inputs=[], forward_only=True)
+    collector.collect.assert_not_called()
+    for adapter in ('alice', 'bob', 'alice'):
+        assert model.forward_backward(inputs=[], adapter_name=adapter) == {'loss': 1.0}
+        assert collector.collect.call_count == expected
+
+
 @pytest.mark.parametrize('loss_fn', ['ppo', 'cispo', 'dro', 'typo'])
 def test_tinker_backend_rejects_unsupported_loss_before_changing_adapter(loss_fn):
     model = TwinkleCompatModelBase()

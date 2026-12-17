@@ -1,4 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
+import gc
 import torch
 from contextlib import contextmanager
 from tinker import types
@@ -20,6 +21,8 @@ class _MegatronTinkerCompatMixin(TwinkleCompatModelBase):
     Both ``MultiLoraMegatronModel`` and ``MegatronModel`` can be next in the MRO.
     Full-parameter training uses the empty-string default optimizer group as ``adapter_name``.
     """
+
+    _first_backward = False
 
     @contextmanager
     def _distributed_training_scope(self, operation: str | None = None):
@@ -117,10 +120,19 @@ class _MegatronTinkerCompatMixin(TwinkleCompatModelBase):
     def forward_backward(self, *, inputs: InputFeature | list[InputFeature] | Trajectory | list[Trajectory], **kwargs):
         """Forward+backward for twinkle-native clients (InputFeature/Trajectory I/O)."""
         self._normalize_ref_outputs(kwargs)
+        warmup = self._first_backward and not kwargs.get('forward_only')
+        if warmup:
+            collections = gc.get_stats()[-1]['collections']
+        output = super().forward_backward(inputs=inputs, **kwargs)
+        if warmup:
+            # Collect cycles from first-use compilation once per worker, unless Python already
+            # ran a full collection during this pass. Leave the process GC policy unchanged.
+            self._first_backward = False
+            if gc.isenabled() and gc.get_stats()[-1]['collections'] == collections:
+                gc.collect()
         if kwargs.get('forward_only') and kwargs.get('task') == 'decision' and kwargs.get('return_logits'):
-            output = super().forward_backward(inputs=inputs, **kwargs)
             return decision_forward_output(output) if self._task_head_carries_on_this_rank() else {}
-        return to_cpu_safe_output(super().forward_backward(inputs=inputs, **kwargs))
+        return to_cpu_safe_output(output)
 
     @remote_function(collect='first', lazy_collect=False, sync=True, timeout=4)
     def ping(self) -> bool:
@@ -131,6 +143,8 @@ class _MegatronTinkerCompatMixin(TwinkleCompatModelBase):
 @remote_class(execute='all')
 class TwinkleCompatMegatronModel(_MegatronTinkerCompatMixin, MultiLoraMegatronModel):
     """Compatibility wrapper around MultiLoraMegatronModel for Twinkle/Tinker."""
+
+    _first_backward = True
 
 
 @remote_class(execute='all')
