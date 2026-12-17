@@ -6,10 +6,12 @@ import pytest
 import torch
 
 from twinkle.sampler.vllm_sampler.vllm_engine import (
+    Platform,
     _as_flat_int_list,
     _map_finish_reason,
     _parse_chunked_csr,
     _parse_token_rows,
+    _set_sleep_weight_layout,
     _to_list,
     _validate_sampling_mask_csr,
     _validate_sampling_replay_params,
@@ -209,3 +211,28 @@ class TestTiedEmbeddingAliases:
         model = nn.Module()
         model.linear = nn.Linear(2, 2, bias=False)
         assert tied_embedding_aliases(model) == set()
+
+
+@pytest.mark.parametrize('device,sleep,expected', [
+    ('npu', True, {'weight_nz_mode': 0}),
+    ('npu', False, None),
+    ('cuda', True, None),
+])
+def test_sleep_weight_layout(monkeypatch, device, sleep, expected):
+    monkeypatch.setattr(Platform, 'device_prefix', lambda: device)
+    config = {'enable_sleep_mode': sleep}
+    _set_sleep_weight_layout(config)
+    assert config.get('additional_config') == expected
+
+
+@pytest.mark.parametrize('explicit', [None, 2])
+def test_sleep_preserves_caller_settings(monkeypatch, explicit):
+    monkeypatch.setattr(Platform, 'device_prefix', lambda: 'npu')
+    user = {'enable_kv_nz': False}
+    if explicit is not None:
+        user['weight_nz_mode'] = explicit
+    original = user.copy()
+    config = {'enable_sleep_mode': True, 'additional_config': user}
+    _set_sleep_weight_layout(config)
+    assert user == original
+    assert config['additional_config'] == {'weight_nz_mode': 0, **original}
