@@ -175,10 +175,12 @@ class StreamingDriver:
         max_steps: batches to hand out before stopping (``None``: until the data ends).
         max_staleness: how many policy versions a handed-out group may lag behind.
         sync_interval: batches the trainer trains between two weight syncs.
+        min_inflight_rows: lower bound on the rows the driver admits ahead of the trainer; ``None``
+            keeps the window of ``(max_staleness + 1) * sync_interval * batch_size`` rows. Never below
+            one batch.
         checkpoint_manager: its ``version()`` is the policy version; without one the version is the
-            number of batches handed out divided by ``sync_interval`` and only paces admission (at
-            most ``(max_staleness + 1) * sync_interval * batch_size`` rows ahead), nothing is dropped
-            as stale.
+            number of batches handed out divided by ``sync_interval`` and only paces admission, nothing is
+            dropped as stale.
         orms: outcome scorers, ``scorer([traj]) -> [score]``, run on every finished episode.
         orm_names: each ORM's name in the handed-out ``facts['scores']`` rows' ``rewards.orm``
             column; ``None`` names them by position (``orm_0`` ...).
@@ -234,6 +236,7 @@ class StreamingDriver:
                  max_steps: int | None = None,
                  max_staleness: int = 0,
                  sync_interval: int = 1,
+                 min_inflight_rows: int | None = None,
                  checkpoint_manager: Any = None,
                  orms: Sequence[Any] = (),
                  orm_names: Sequence[str] | None = None,
@@ -254,6 +257,8 @@ class StreamingDriver:
         if max_staleness < 0 or sync_interval < 1:
             raise ValueError(f'max_staleness must be >= 0 and sync_interval >= 1, got {max_staleness} / '
                              f'{sync_interval}.')
+        if min_inflight_rows is not None and min_inflight_rows < 1:
+            raise ValueError(f'min_inflight_rows must be >= 1, got {min_inflight_rows}.')
         if on_step is not None and not prms:
             raise ValueError('on_step reads PRM scores; pass prms= or drop on_step.')
         self.orms = list(orms)
@@ -272,6 +277,8 @@ class StreamingDriver:
         self.max_steps = max_steps
         self.max_staleness = max_staleness
         self.sync_interval = sync_interval
+        #: Below one batch the live rows could fill the bound and still fall short of a delivery.
+        self.min_inflight_rows = max(batch_size, min_inflight_rows or 0)
         self.checkpoint_manager = checkpoint_manager
         self.prm_segment = prm_segment
         self.on_step = on_step
@@ -1038,7 +1045,8 @@ class StreamingDriver:
     def _capacity(self) -> int:
         synced_batches = (self._version - self._base_version) * self.sync_interval
         ahead_batches = (self.max_staleness + 1) * self.sync_interval
-        return (max(synced_batches, self._consumed_batches) + ahead_batches) * self.batch_size
+        window = (max(synced_batches, self._consumed_batches) + ahead_batches) * self.batch_size
+        return max(window, self.min_inflight_rows)
 
     def _admit(self) -> None:
         """Open groups within the version window and remaining-batch budget (under the lock)."""
