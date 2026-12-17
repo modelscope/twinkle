@@ -96,6 +96,14 @@ class LigerFusedLinearGRPOLoss(GRPOLoss):
         self._fused_broken = False
         self._warned = False
 
+    @property
+    def supports_streaming(self) -> bool:
+        return False
+
+    @property
+    def streaming_unsupported_reason(self) -> str:
+        return 'LigerFusedLinearGRPOLoss uses fused-kernel-specific reductions; disable fused loss for streaming.'
+
     def _ensure_liger(self):
         if self._liger is None:
             self._liger = _get_liger_module()(**self._liger_kwargs)

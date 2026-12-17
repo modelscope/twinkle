@@ -34,6 +34,15 @@ class ClipCovLoss(GRPOLoss):
         self.clip_cov_lb = clip_cov_lb
         self.clip_cov_ub = clip_cov_ub
 
+    @property
+    def supports_streaming(self) -> bool:
+        return False
+
+    @property
+    def streaming_unsupported_reason(self) -> str:
+        return 'ClipCovLoss computes batch-global covariance and randomly masks tokens, ' \
+            'so chunk boundaries change its objective.'
+
     def _reduce_loss(
         self,
         logps: 'torch.Tensor',

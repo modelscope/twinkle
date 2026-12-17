@@ -12,7 +12,7 @@ from twinkle_client import init_twinkle_client
 from twinkle.advantage import GRPOAdvantage
 from twinkle.data_format import SamplingParams, pack_user_data, user_data_get
 from twinkle.template import Qwen3_5Template
-from twinkle_agentic.async_rl import StreamingDriver
+from twinkle_agentic.async_rl import StreamingDriver, StreamingGRPOTrainer
 from twinkle_agentic.envs import OpenEnv, StepResult
 from twinkle_agentic.rollout import MultiTurnRollout
 from twinkle_client.resources import RolloutResources
@@ -32,6 +32,7 @@ TEMPLATE_MODEL_ID = os.environ.get('TWINKLE_TEMPLATE_MODEL_ID', MODEL_ID)
 NUM_GENERATIONS = 4
 MAX_GROUPS = 16
 MAX_STEPS = 2
+CHUNKED_GROUPS = 4
 BASE_SEED = 20261109
 
 
@@ -124,28 +125,57 @@ def report_training(model, groups):
         logger.info('No training updates. Check whether games finish and rewards differ within a group.')
 
 
-def train(env_factory=BlackjackEnv):
+def train(env_factory=BlackjackEnv, *, chunked_updates: bool = False):
     with RolloutResources(init_twinkle_client) as resources:
         env = resources.own_environment(env_factory())
         model, rollout, checkpoints = setup_training(resources, env)
+        if chunked_updates:
+            check = getattr(model, 'streaming_unsupported_reason', None)
+            if check is not None:
+                try:
+                    reason = check()
+                except Exception as exc:
+                    reason = f'streaming capability check failed: {exc}'
+                if reason:
+                    logger.warning('chunked GRPO updates disabled: %s', reason)
+                    chunked_updates = False
         advantage = GRPOAdvantage(num_generations=NUM_GENERATIONS)
+        batch_size = NUM_GENERATIONS * (CHUNKED_GROUPS if chunked_updates else 1)
 
         # One seed per deal. The driver draws several independent games from each deal.
         prompts = ([prompt(BASE_SEED + index)] for index in range(MAX_GROUPS))
         driver = resources.own_rollout(StreamingDriver(
-            prompts, rollout, batch_size=NUM_GENERATIONS, num_generations=NUM_GENERATIONS,
+            prompts, rollout, batch_size=batch_size, num_generations=NUM_GENERATIONS,
             checkpoint_manager=checkpoints,
             # Keep only groups from the current policy at delivery.
             max_staleness=0,
             on_sample=lambda sample: not sample.truncated and sample.extra['game_finished'],
+            streaming=chunked_updates,
         ))
         groups = 0
         try:
-            for rows, _ in driver:
-                groups += 1
-                train_batch(model, checkpoints, advantage, rows)
-                if model.completed_step_calls == MAX_STEPS:
-                    break
+            if chunked_updates:
+                trainer = StreamingGRPOTrainer(
+                    driver,
+                    model,
+                    advantage_fn=lambda rows, _facts, _step: advantage(rows),
+                    max_grad_norm=1.0,
+                )
+                for update in trainer:
+                    groups += update.facts['num_rows'] // NUM_GENERATIONS
+                    if update.updated:
+                        checkpoints.sync_weights()
+                        logger.info(
+                            f'Published {checkpoints.sampler.adapter_path}; '
+                            f'metrics={model.calculate_metric(is_training=True)}')
+                    if trainer.optimizer_step >= MAX_STEPS:
+                        break
+            else:
+                for rows, _ in driver:
+                    groups += 1
+                    train_batch(model, checkpoints, advantage, rows)
+                    if model.completed_step_calls == MAX_STEPS:
+                        break
             if model.completed_step_calls:
                 model.save('blackjack-final', is_sampler=True)
         finally:

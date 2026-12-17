@@ -414,6 +414,13 @@
       "response": "TaskEnvelope",
       "statusCode": 200
     },
+    "POST /twinkle/cancel_streaming_update": {
+      "body": [
+        "AdapterRequest"
+      ],
+      "response": "TaskEnvelope",
+      "statusCode": 200
+    },
     "POST /twinkle/clip_grad_and_step": {
       "body": [
         "ClipGradAndStepRequest"
@@ -562,6 +569,13 @@
       "statusCode": 200
     },
     "POST /twinkle/stop_training": {
+      "body": [
+        "AdapterRequest"
+      ],
+      "response": "TaskEnvelope",
+      "statusCode": 200
+    },
+    "POST /twinkle/streaming_unsupported_reason": {
       "body": [
         "AdapterRequest"
       ],

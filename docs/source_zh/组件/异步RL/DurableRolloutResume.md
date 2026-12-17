@@ -65,6 +65,12 @@ optimizer step 只需同步一次 adapter。示例脚本通过 `warm_policy_weig
 run 会**零更新静默结束**（`handed >= ceil(max_steps / steps_per_batch)`），
 违反下文一致性保证 ③。
 
+多分块流式 GRPO 只能在目标 optimizer step 成功并提交后保存 checkpoint：
+`StreamingGRPOTrainer` 会在 `clip_grad_and_step()` 成功后调用
+`driver.commit_streaming_step()`，随后才进入 `driver.state_dict(...)` 和 `model.save(...)`。
+若流式事务尚未完成或尚未提交，`StreamingDriver.state_dict()` 会直接报错，避免把半个
+optimizer step 的组状态当成可恢复边界。
+
 恢复时由 driver 自己按 `replay_skip_rows` 决定怎么处理这个 batch，调用方无需参与：
 
 - **mid-batch**（`replay_skip_rows < batch_size`）：重放该 batch 的 query，第一次交付只给出

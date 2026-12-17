@@ -108,6 +108,34 @@ def test_model_inline_forward_methods_keep_the_original_endpoints(monkeypatch) -
     assert calls[-1][1]['micro_batch_size'] == 1
 
 
+def test_streaming_capability_client_methods_use_the_training_handle(monkeypatch) -> None:
+    from twinkle_client.model import multi_lora_transformers as module
+
+    calls: list = []
+
+    def result_factory(url):
+        if url.endswith('/streaming_unsupported_reason'):
+            return _completed({'result': 'ClipCovLoss is not streamable'})
+        return _completed(None)
+
+    _patch_transport(monkeypatch, calls, result_factory)
+    model = module.MultiLoraTransformersModel('base')
+    model.add_adapter_to_model('adapter', None)
+
+    assert model.streaming_unsupported_reason() == 'ClipCovLoss is not streamable'
+    model.cancel_streaming_update()
+
+    reason_url, reason_body = next(
+        (url, body) for url, body in calls if url.endswith('/streaming_unsupported_reason'))
+    cancel_url, cancel_body = next(
+        (url, body) for url, body in calls if url.endswith('/cancel_streaming_update'))
+    assert '/model/base/twinkle/streaming_unsupported_reason' in reason_url
+    assert '/model/base/twinkle/cancel_streaming_update' in cancel_url
+    assert reason_body['adapter_name'] == cancel_body['adapter_name'] == 'adapter'
+    assert reason_body['training_id'] == cancel_body['training_id'] == 'training-test'
+    assert isinstance(cancel_body['seq_id'], int)
+
+
 def test_st_model_factory_keeps_owner_transport_and_lazy_creation(monkeypatch) -> None:
     from twinkle_client.http import ClientContext, ClientTransport
     from twinkle_client.http.context import clear_default_transport, set_default_transport

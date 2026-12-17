@@ -113,6 +113,7 @@ class MultiLoraTransformersModel:
         'step',
         'lr_step',
         'clip_grad_and_step',
+        'cancel_streaming_update',
     })
 
     def _training_values(self, values: dict[str, Any]) -> dict[str, Any]:
@@ -313,6 +314,19 @@ class MultiLoraTransformersModel:
     def backward(self, **kwargs) -> None:
         """Execute backward pass."""
         self._submit('backward', model_types.AdapterRequest, None, **kwargs)
+
+    def streaming_unsupported_reason(self, **kwargs) -> str | None:
+        """Return why chunked streaming updates are unavailable, or ``None`` when supported."""
+        result = self._submit(
+            'streaming_unsupported_reason',
+            model_types.AdapterRequest,
+            model_types.ModelResult,
+            **kwargs)
+        return result.result
+
+    def cancel_streaming_update(self, **kwargs) -> None:
+        """Discard gradients and transaction state from an incomplete chunked update."""
+        self._submit('cancel_streaming_update', model_types.AdapterRequest, None, **kwargs)
 
     # ── Data-plane forward family ──
 

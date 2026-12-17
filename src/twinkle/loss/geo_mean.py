@@ -18,6 +18,16 @@ class GeoMeanLoss(GRPOLoss):
     so the surrogate never overestimates the true objective.
     """
 
+    @property
+    def supports_streaming(self) -> bool:
+        return self.beta == 0.0
+
+    @property
+    def streaming_unsupported_reason(self) -> str:
+        if self.beta == 0.0:
+            return ''
+        return 'GeoMeanLoss with beta > 0 combines a sequence-mean loss and a global token-mean KL term.'
+
     def _reduce_loss(
         self,
         logps: 'torch.Tensor',

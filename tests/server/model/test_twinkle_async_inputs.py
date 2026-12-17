@@ -118,6 +118,30 @@ async def test_forward_only_does_not_shard_output_field_names():
 
 
 @pytest.mark.asyncio
+async def test_streaming_capability_routes_delegate_to_the_backend():
+    management = _SchedulingManagement()
+    cancelled = []
+    management.streaming_unsupported_reason = lambda adapter_name=None: (
+        f'streaming unavailable for {adapter_name}')
+    management.cancel_streaming_update = lambda adapter_name=None: cancelled.append(adapter_name)
+    app = FastAPI()
+    _register_model_twinkle_routes(app, lambda: management)
+    routes = {getattr(route, 'path', None): route for route in app.routes}
+    request = Request({'type': 'http', 'headers': []})
+    request.state.session_id = 'session'
+    body = types.AdapterRequest(
+        training_id='training-a',
+        adapter_name='adapter',
+    )
+
+    reason = await routes['/twinkle/streaming_unsupported_reason'].endpoint(request, body, management)
+    assert reason.result['result'] == 'streaming unavailable for training-a'
+
+    await routes['/twinkle/cancel_streaming_update'].endpoint(request, body, management)
+    assert cancelled == ['training-a']
+
+
+@pytest.mark.asyncio
 async def test_topk_teacher_scores_round_trip_and_follow_uneven_rows():
     from types import SimpleNamespace
 
