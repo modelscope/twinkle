@@ -1,6 +1,6 @@
 # LinearWarmupScheduler
 
-This LRScheduler is used to warm up the learning rate at the beginning of training and decay the learning rate after reaching the specified learning rate.
+This LRScheduler warms up the learning rate at the start of training and decays it once the target learning rate is reached.
 
 ```python
 class LinearWarmupScheduler:
@@ -11,17 +11,20 @@ class LinearWarmupScheduler:
     ...
 ```
 
-Construction parameters:
-- optimizer: optimizer instance
-- num_warmup_steps: Number of warmup steps
-- num_training_steps: Total training steps
+Constructor arguments:
+- optimizer: the optimizer instance
+- num_warmup_steps: number of warmup steps
+- num_training_steps: total number of training steps
+- last_epoch: starting step, default -1 (start from scratch); pass it in when resuming training.
 
-These parameters can be set through the model's `set_lr_scheduler`:
+After warmup the learning rate decays linearly to 0. `set_lr_scheduler` also accepts any scheduler from `torch.optim.lr_scheduler` (e.g. `'CosineAnnealingLR'`), constructed by name or by class.
+
+These arguments are set through the model's `set_lr_scheduler`:
 
 ```python
 model.set_lr_scheduler(LinearWarmupScheduler, num_warmup_steps=10, num_training_steps=100)
 ```
 
-The optimizer parameter does not need to be passed in; the model module will automatically add it internally.
+The optimizer argument does not need to be passed; the model module adds it internally.
 
-> Megatron models do not support this Scheduler.
+> Megatron models only support their own `OptimizerParamScheduler` (`set_lr_scheduler('OptimizerParamScheduler', ...)` or no argument). Passing any other scheduler raises `NotImplementedError`.

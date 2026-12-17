@@ -1,7 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 import importlib
 import numpy as np
-import os
 import random
 from abc import ABC, abstractmethod
 from functools import lru_cache
@@ -18,7 +17,7 @@ class Framework(ABC):
     @staticmethod
     @abstractmethod
     def get_current_device() -> int:
-        """Set the current device"""
+        """Get the current device"""
         ...
 
     @staticmethod
@@ -38,26 +37,25 @@ class Framework(ABC):
         Torch.seed_everything(int(seed), full_determinism)
 
     @staticmethod
-    def gather_object(object: Any, device_mesh: DeviceMesh, process_group=None):
+    def all_gather_object(object: Any, device_mesh: Optional[DeviceMesh] = None, process_group=None) -> list:
+        """``object`` from every rank, one entry per rank (a single-process run answers ``[object]``).
+
+        The ONE object collective callers use: it resolves a group that can carry Python objects
+        (e.g. Gloo on HCCL platforms); a bare ``dist.all_gather_object`` would silently lose that.
+        """
         import torch.distributed as dist
-        output_objects = [object]
-        group_size = 1
-        if dist.is_available() and dist.is_initialized():
-            if Platform.device_prefix() == 'npu' and not device_mesh.has_dim('fsdp'):
-                # On NPU, letting Python object collectives use the default HCCL
-                # group previously hung in 8-card metric collection at
-                # ``dist.all_gather_object(...)``. Reuse Megatron's dedicated Gloo
-                # DP group instead. When CP is enabled we must pick the DP+CP
-                # variant, otherwise the rank span for metric aggregation is wrong.
-                if importlib.util.find_spec('megatron.core') is not None:
-                    from megatron.core import parallel_state as mpu
-                    if mpu.model_parallel_is_initialized():
-                        process_group = mpu.get_data_parallel_group_gloo(
-                            with_context_parallel=getattr(device_mesh, 'cp_world_size', 1) > 1)
-            group_size = dist.get_world_size(group=process_group)
-        if group_size > 1:
-            output_objects = [None for _ in range(group_size)]
-            dist.all_gather_object(output_objects, object, group=process_group)
+        if not (dist.is_available() and dist.is_initialized()):
+            return [object]
+        process_group = Platform.get_platform().resolve_object_collective_group(device_mesh) or process_group
+        output_objects = [None for _ in range(dist.get_world_size(group=process_group))]
+        dist.all_gather_object(output_objects, object, group=process_group)
+        return output_objects
+
+    @staticmethod
+    def gather_object(object: Any, device_mesh: DeviceMesh, process_group=None):
+        """Every rank's ``object``, nested lists/tuples flattened, ``None`` entries dropped; callers
+        needing the per-rank shape read :meth:`all_gather_object` instead."""
+        output_objects = Framework.all_gather_object(object, device_mesh, process_group)
         _x = []
         for y in output_objects:
             if y is None:
@@ -70,6 +68,13 @@ class Framework(ABC):
 
 
 class Torch(Framework):
+
+    @staticmethod
+    @lru_cache
+    def _device_module():
+        """The current platform's torch.<x> device namespace, or ``None`` on CPU; cached so device
+        hot paths do not re-detect the platform."""
+        return Platform.get_platform().device_module()
 
     @staticmethod
     @lru_cache
@@ -112,52 +117,36 @@ class Torch(Framework):
 
     @staticmethod
     def empty_cache():
-        if Torch.is_gpu_available():
-            import torch
-            torch.cuda.empty_cache()
-        elif Torch.is_npu_available():
-            import torch
-            import torch_npu
-            torch.npu.empty_cache()
+        device_module = Torch._device_module()
+        if device_module is not None:
+            device_module.empty_cache()
 
     @staticmethod
-    @lru_cache
     def get_current_device() -> 'Union[int, str, "torch.device"]':
-        import torch
-        if Torch.is_gpu_available():
-            return torch.cuda.current_device()
-        elif Torch.is_npu_available():
-            import torch_npu
-            return torch.npu.current_device()
-        else:
+        # NOT cached: the current device is mutable process state (torch.cuda.set_device); caching
+        # it would freeze the first device forever. Only the platform probe below is cached.
+        device_module = Torch._device_module()
+        if device_module is None:
             return 'cpu'
+        return device_module.current_device()
 
     @staticmethod
     @lru_cache
     def get_device(local_rank) -> str:
         if local_rank is None:
             local_rank = max(0, Platform.get_local_rank())
-        local_rank = str(local_rank)
-        if Torch.is_gpu_available():
-            from .platforms import GPU
-            device = f'{GPU.device_prefix()}:{local_rank}'
-        elif Torch.is_npu_available():
-            from .platforms import NPU
-            device = f'{NPU.device_prefix()}:{local_rank}'
-        else:
-            device = 'cpu'
-        return device
+        if Torch._device_module() is None:
+            return 'cpu'
+        return f'{Platform.device_prefix()}:{local_rank}'
 
     @staticmethod
     def set_device(local_rank: Union[int, str] = None) -> None:
-        import torch
+        device_module = Torch._device_module()
+        if device_module is None:
+            return
         if local_rank is None:
             local_rank = max(0, Platform.get_local_rank())
-        if Torch.is_gpu_available():
-            torch.cuda.set_device(local_rank)
-        elif Torch.is_npu_available():
-            import torch_npu
-            torch.npu.set_device(local_rank)
+        device_module.set_device(local_rank)
 
     @staticmethod
     def seed_everything(seed: Optional[int] = 42, deterministic: bool = False):
@@ -166,24 +155,14 @@ class Torch(Framework):
         import torch
         torch.manual_seed(seed)
 
-        if Torch.is_gpu_available():
-            torch.cuda.manual_seed_all(seed)
-
-        if Torch.is_npu_available():
-            import torch_npu
-            torch.npu.manual_seed_all(seed)
+        device_module = Torch._device_module()
+        if device_module is not None:
+            device_module.manual_seed_all(seed)
 
         if deterministic:
             torch.use_deterministic_algorithms(True, warn_only=True)
-            if Torch.is_gpu_available():
-                os.environ['CUDA_LAUNCH_BLOCKING'] = '1'
-                os.environ['CUBLAS_WORKSPACE_CONFIG'] = ':16:8'
-                os.environ['FLASH_ATTENTION_DETERMINISTIC'] = '1'
-                torch.backends.cudnn.deterministic = True
-                torch.backends.cudnn.benchmark = False
-            if Torch.is_npu_available():
-                os.environ['ASCEND_LAUNCH_BLOCKING'] = '1'
-                os.environ['HCCL_DETERMINISTIC'] = '1'
+            if device_module is not None:
+                Platform.get_platform().apply_determinism()
 
     @staticmethod
     def to_local_tensor(tensor: 'torch.Tensor') -> 'torch.Tensor':
@@ -204,13 +183,44 @@ class Torch(Framework):
         return tensor
 
     @staticmethod
-    def synchronize():
+    def copy_tensor_(tensor: 'torch.Tensor', value: 'torch.Tensor') -> None:
+        """Copy a full tensor or a saved local shard in place, preserving the target layout."""
         import torch
-        if Torch.is_gpu_available():
-            torch.cuda.synchronize(Platform.get_local_device())
-        elif Torch.is_npu_available():
-            import torch_npu
-            torch.npu.synchronize(Platform.get_local_device())
+
+        with torch.no_grad():
+            value = value.detach().to(dtype=tensor.dtype)
+            if hasattr(tensor, 'device_mesh') and hasattr(tensor, 'placements'):
+                if hasattr(value, 'device_mesh') and hasattr(value, 'placements'):
+                    tensor.copy_(value.to(tensor.device))
+                    return
+                local = tensor.to_local() if hasattr(tensor, 'to_local') else None
+                global_shape, value_shape = tuple(tensor.shape), tuple(value.shape)
+                if local is not None:
+                    local_shape = tuple(local.shape)
+                    if value_shape == local_shape and value_shape != global_shape:
+                        local.copy_(value.to(local.device))
+                        return
+                    if value_shape != global_shape:
+                        raise ValueError(
+                            f'Cannot write tensor with shape {value_shape} to distributed parameter with global shape '
+                            f'{global_shape} and local shape {local_shape}')
+                from torch.distributed.tensor import distribute_tensor
+
+                value = distribute_tensor(value.to(tensor.device), tensor.device_mesh, tensor.placements)
+            else:
+                value = value.to(tensor.device)
+            tensor.copy_(value)
+
+    @staticmethod
+    def synchronize(device=None):
+        """Wait for all queued work on ``device``, defaulting to the LOCAL_RANK device; pass
+        ``device`` explicitly in subprocesses bound to a different device (e.g. vLLM TP workers)."""
+        device_module = Torch._device_module()
+        if device_module is None:
+            return
+        if device is None:
+            device = Platform.get_local_device()
+        device_module.synchronize(device)
 
     @staticmethod
     def contains_nan(*args, **kwargs) -> bool:
@@ -239,11 +249,12 @@ class Torch(Framework):
         return False
 
     @staticmethod
+    def is_accelerator_tensor(tensor) -> bool:
+        """True for tensors living on an accelerator (cuda-like or npu)."""
+        return tensor.is_cuda or getattr(tensor, 'is_npu', False)
+
+    @staticmethod
     def ipc_collect():
-        if Torch.is_gpu_available():
-            import torch
-            torch.cuda.ipc_collect()
-        elif Torch.is_npu_available():
-            import torch
-            import torch_npu
-            torch.npu.ipc_collect()
+        device_module = Torch._device_module()
+        if device_module is not None:
+            device_module.ipc_collect()

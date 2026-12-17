@@ -10,17 +10,19 @@ Two things live here, and neither is a training script:
 The training entry point is `cookbook/rsi/rsi_grpo.py`, one level up. It is what
 starts a run; this directory is what a run needs to already exist.
 
+Set `AGENT_ENDPOINT_HOST` in `rsi_grpo.py` to a training-host address
+reachable from the sandbox. Then launch the external agent recipe:
+
 ```bash
-python cookbook/rsi/rsi_grpo.py \
-    --sandbox-template twinkle-rsi-msagent \
-    --sandbox-api-url http://<host>:<port> \
-    --agent-config cookbook/rsi/agentic/rsi_agent.yaml \
-    --agent-endpoint-host <this machine, as the sandbox can reach it>
+SANDBOX_TEMPLATE=twinkle-rsi-msagent \
+SANDBOX_API_URL=http://sandbox-host:8000 \
+RSI_AGENT_CONFIG=cookbook/rsi/agentic/rsi_agent.yaml \
+python cookbook/rsi/rsi_grpo.py
 ```
 
-Drop `--agent-config` and the solver runs through twinkle's own loop against the
+Leave `RSI_AGENT_CONFIG` empty and the solver runs through twinkle's own loop against the
 environment's built-in tools instead — same tasks, same grading, no agent process.
-Drop `--sandbox-template` too and the workspaces are local directories, which has
+Leave `SANDBOX_TEMPLATE` empty as well and the workspaces are local directories, which has
 no isolation: fine for a check that is a few asserts, wrong for training a policy
 to run commands it wrote itself.
 
@@ -41,7 +43,7 @@ Which episode a request belongs to is decided by its API key, minted per episode
 
 Two consequences worth knowing before the first run:
 
-* **`--agent-endpoint-host` is not optional with `--agent-config`.** Inside the
+* **`AGENT_ENDPOINT_HOST` is required when using an external agent.** Inside the
   microVM `127.0.0.1` is the microVM, so the default bind is an endpoint the agent
   cannot reach. It has to be an address of the training host that the sandbox
   network routes to.
@@ -64,12 +66,12 @@ sh serve.sh                    # the server, plus the reaper
 template builder whose VM downloaded at 33 KB/s here against a sandbox's 5.4
 MB/s, so a six-minute build reads as a hung one. `--via=sandbox` installs inside
 a live sandbox and snapshots it instead. Same template name either way (`TEMPLATE`,
-default `twinkle-rsi-msagent`), which is what `--sandbox-template` refers to. A
+default `twinkle-rsi-msagent`), which is what `SANDBOX_TEMPLATE` refers to. A
 snapshot carries the filesystem but not the image config, so `ENV`/`WORKDIR` from
 the Dockerfile are replaced by their filesystem equivalents.
 
 The template carries ms-agent itself (`pip install -e /opt/ms-agent` in the
-Dockerfile), so `--agent-config` needs no upload and no install step at episode
+Dockerfile), so `RSI_AGENT_CONFIG` needs no upload and no install step at episode
 time: the command the trainer sends is `ms-agent run` against a binary already
 there. Editing `rsi_agent.yaml` is a trainer restart, not an image rebuild — the
 file is passed in per episode.

@@ -5,9 +5,14 @@ from twinkle.data_format import InputFeature, LossOutput, ModelOutput
 class Loss:
 
     require_logits = False
+    #: True when the objective normalizes over the whole vocabulary rather than a TP shard.
+    requires_full_vocab_logits = False
     require_entropy = False
     require_logps = True
     require_values = False
+    #: True when the loss consumes last hidden states + the lm_head module instead of materialised
+    #: logits; it MUST fall back to materialised logits when ``outputs`` carries no ``lm_head``.
+    fused_lm_head = False
 
     def __call__(self, inputs: InputFeature, outputs: ModelOutput, **kwargs) -> LossOutput:
         ...
@@ -25,3 +30,13 @@ class Loss:
             return 1.0
         raise NotImplementedError(
             f'{self.__class__.__name__} does not support micro-batching, including dynamic batching')
+
+    def micro_batch_kwargs(self, kwargs, indices, batch_size):
+        """Keep sample-aligned loss inputs in the same order as the selected model inputs."""
+        from twinkle.model.micro_batch import select_batch
+
+        return {key: select_batch(value, indices, batch_size) for key, value in kwargs.items()}
+
+    def batch_normalizer(self, inputs: list[InputFeature]):
+        """Return this batch's additive reduction denominator, or ``None`` for mean-reduced losses."""
+        return None

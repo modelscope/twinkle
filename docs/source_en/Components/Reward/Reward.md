@@ -1,85 +1,77 @@
 # Reward
 
-Reward functions are components in RLHF training used to evaluate the quality of model outputs. They calculate reward scores based on model-generated trajectories to guide policy learning.
+Reward scores completed trajectories one by one: the input is `List[Trajectory]`, and the output is a `List[float]` of the same length. Both the ground truth and the completion text are read from the trajectory itself and do not need to be passed separately.
 
-## Basic Interface
+## Basic interface
 
 ```python
+from twinkle.reward import Reward
+
 class Reward:
 
-    def __call__(self, trajectories: List[Trajectory], ground_truths: List[Trajectory]):
-        """
-        Calculate reward values
-
-        Args:
-            trajectories: List of model-generated trajectories
-            ground_truths: List of ground truth trajectories
-
-        Returns:
-            List of reward values
-        """
+    def __call__(self, trajectories: List[Trajectory], **kwargs: Any) -> List[float]:
         ...
 ```
 
-## MathReward
+Two reading rules:
 
-The math reward function evaluates the correctness of answers to mathematical problems.
+- Completion text: `twinkle.data_format.last_assistant_text(trajectory)` takes the text of the last assistant turn. A conversation that went through tool calls may have several assistant turns, and the scoring target is the turn in which the model finished.
+- Ground truth: `twinkle.data_format.ground_truth(trajectory, key='ground_truth')` first reads the label column packed in `user_data`, then the flattened column of the same name. The twinkle pipeline packs `user_data`, while swift keeps the flattened column when packing rows; the same helper reads both layouts.
+
+## Built-in rewards
+
+| Class | Criterion | Constructor arguments |
+|---|---|---|
+| `MathReward` | Extracts `\boxed{...}` and compares with the ground truth | `ground_truth_key='solution'` |
+| `BoxedMathAccuracyReward` | Same as above, reads `user_data.ground_truth` | None |
+| `MathVerifyAccuracyReward` | Symbolic equivalence check with math-verify | `precision=6`, `try_extract_without_anchor=True`, `ground_truth_key='ground_truth'`, `tail_chars=600`, `timeout=10.0`; returns NaN on extraction failure or timeout |
+| `FormatReward` | Returns 1.0 if the completion contains both `<think>...</think>` and `<answer>...</answer>`, otherwise 0.0 | None |
+| `DAPOMathReward` / `DAPOMathAccuracyReward` | Correctness minus an overlong penalty | `max_response_length`, `overlong_buffer_length`, `overlong_penalty_factor=1.0`, `score_tail_chars=300` |
+| `GSM8KAccuracyReward` / `GSM8KBrevityReward` / `GSM8KAccuracyBrevityReward` | GSM8K numeric answer correctness, brevity, or a weighted combination of both | `GSM8KAccuracyBrevityReward(accuracy_weight=1.0, brevity_weight=1.0)` |
+| `MultiModalAccuracyReward` | Multi-modal answer correctness | None |
+| `OlympiadBenchAccuracyReward` / `OlympiadBenchFormatReward` / `OlympiadBenchQualityReward` | Correctness, format, and answer quality for OlympiadBench | See each page |
+| `F1Reward` / `CoTReward` / `ToolExploreReward` (`twinkle_agentic.reward`) | Word-level F1 for free-text answers, reasoning step count format, correct answers with few tool calls | `answer_pattern`; `f1_threshold=0.5` |
+
+Usage:
 
 ```python
 from twinkle.reward import MathReward
 
 reward_fn = MathReward()
-rewards = reward_fn(generated_trajectories, ground_truth_trajectories)
-# rewards: List[float], 1.0 for correct, 0.0 for incorrect
+rewards = reward_fn(trajectories)
+# rewards: List[float]; 1.0 for correct, 0.0 for wrong
 ```
 
-## FormatReward
+When a trajectory has no ground-truth field, `MathReward` compares the completion against itself as the answer and does not raise an error.
 
-The format reward function checks whether the output conforms to a specified format.
+## Custom rewards
 
-```python
-from twinkle.reward import FormatReward
-
-reward_fn = FormatReward()
-rewards = reward_fn(trajectories, ground_truths)
-```
-
-## Custom Reward Functions
-
-You can create custom rewards by inheriting from the Reward base class or using functions:
+Subclass `Reward` and implement `__call__`:
 
 ```python
-from twinkle.reward import Reward
-from twinkle.data_format import Trajectory
 from typing import List
+
+from twinkle.data_format import Trajectory, ground_truth, last_assistant_text
+from twinkle.reward import Reward
 
 class CustomReward(Reward):
 
-    def __call__(self, trajectories: List[Trajectory], ground_truths: List[Trajectory]):
+    def __call__(self, trajectories: List[Trajectory], **kwargs) -> List[float]:
         rewards = []
-        for traj, gt in zip(trajectories, ground_truths):
-            # Custom evaluation logic
-            score = self._evaluate(traj, gt)
-            rewards.append(score)
+        for traj in trajectories:
+            completion = last_assistant_text(traj)
+            gold = ground_truth(traj)
+            rewards.append(self._evaluate(completion, gold))
         return rewards
 
-    def _evaluate(self, traj, gt):
-        # Implement specific evaluation logic
+    def _evaluate(self, completion: str, gold) -> float:
         ...
 ```
 
-Or using a function:
+Any function of the form `trajectories -> List[float]` can also be passed directly to the recipe as a reward.
 
-```python
-def my_reward(trajectories, ground_truths):
-    return [1.0 if t == gt else 0.0 for t, gt in zip(trajectories, ground_truths)]
+## Training integration
 
-# Use in training
-rewards = my_reward(generated, ground_truths)
-```
+The sampler returns a list of `SampleResponse`. First read the generated tokens from `response.sequences`, decode them, and build a `Trajectory`; write the ground truth into the `user_data` of each trajectory, then call the reward function. On the rollout side, `TrajectoryUpdate.score` calls the scorer uniformly and writes the score back to the trajectory. The ground truth of each prompt must be repeated across its trajectories according to the number of generations so that the order of rewards and advantages stays consistent.
 
-## Training Integration
-
-The sampler returns a list of `SampleResponse` objects. Read generated token IDs from `response.sequences`, decode them, and construct `Trajectory` objects before calling a reward function that accepts trajectories. Repeat each prompt's ground truth for its generated sequences so rewards and advantages stay in the same order.
-
-See the maintained [GRPO training example](https://github.com/modelscope/twinkle/blob/main/cookbook/rl/grpo/short_math_grpo.py) for the complete workflow.
+See the [GRPO training example](https://github.com/modelscope/twinkle/blob/main/cookbook/rl/grpo/short_math_grpo.py) for the complete flow.

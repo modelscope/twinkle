@@ -1,12 +1,7 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""The check kinds this package adds beyond the file_* / answer_* basics.
-
-Each kind gets its validation tested as well as its verdict: a malformed task
-should fail at build time, next to whoever wrote it, rather than at grading time
-where the failure reads as a hard task.
-"""
 import json
 import sqlite3
+from pathlib import Path
 
 import pytest
 
@@ -14,15 +9,22 @@ from twinkle_agentic.envs import LocalEnv
 from twinkle_agentic.verifier.result_check import Check, CheckContext, run_checks
 
 
-def outcome(check, *, workspace='', final_answer='', env=None, receipts=()):
+def outcome(check, *, workspace='', final_answer='', env=None, receipts=(), episode_id=''):
     """Run one check and return its outcome."""
     report = run_checks([check],
                         CheckContext(workspace=workspace,
                                      final_answer=final_answer,
                                      env=env,
-                                     receipts=receipts))
+                                     receipts=receipts,
+                                     episode_id=episode_id))
     assert len(report.outcomes) == 1
     return report.outcomes[0]
+
+
+def local_env_episode(env, episode_id='ep1'):
+    """Open one episode on ``env`` and return its ``(episode_id, workspace)``."""
+    env.reset(episode_id)
+    return episode_id, env.workspace(episode_id)
 
 
 # ---------------------------------------------------------------- answer_one_of
@@ -35,8 +37,7 @@ def test_answer_one_of_passes_on_any_listed_choice():
 
 
 def test_answer_one_of_is_case_sensitive_like_the_other_answer_kinds():
-    # _norm strips and does not casefold, and answer_contains / answer_equals
-    # behave the same way. A task that wants case-insensitivity has to list the
+    # _norm strips but does not casefold; a task wanting case-insensitivity must list the
     # spellings it accepts rather than have the verifier guess.
     check = Check(kind='answer_one_of', value=['yes', 'no'])
     assert outcome(check, final_answer='NO').passed is False
@@ -302,9 +303,8 @@ def test_web_receipt_accepts_a_url_that_fetch_page_served():
 
 
 def test_web_receipt_fails_on_a_value_that_is_not_a_url_list():
-    # Reported as a failed check with a usable message rather than raised: the
-    # task was already built, and crashing the grading run over one bad check
-    # would take the other checks down with it.
+    # A bad value is reported as a failed check, not raised: crashing the grading run over
+    # one bad check would take the other checks down with it.
     result = outcome(Check(kind='web_receipt', value=42), receipts=())
     assert result.passed is False
     assert 'cited url' in result.detail
@@ -340,8 +340,9 @@ def test_lean_validates_its_own_specification(kwargs, message):
 
 def test_lean_reports_a_missing_toolchain_as_a_failure_not_a_crash(tmp_path):
     check = Check(kind='lean', path='Proof.lean', theorem='my_thm')
-    env = LocalEnv(workspace=str(tmp_path))
-    result = outcome(check, workspace=str(tmp_path), env=env)
+    env = LocalEnv(root=str(tmp_path))
+    episode_id, workspace = local_env_episode(env)
+    result = outcome(check, workspace=workspace, env=env, episode_id=episode_id)
     assert result.passed is False
     assert isinstance(result.detail, str) and result.detail
 
@@ -354,20 +355,22 @@ def test_lean_declaration_names_are_literal_and_paths_are_quoted(tmp_path, decla
     lake = prefix / 'bin' / 'lake'
     lake.write_text('#!/bin/sh\nexit 0\n')
     lake.chmod(0o755)
-    project = tmp_path / "project with 'quotes'"
+    env = LocalEnv(root=str(tmp_path), envs={'LEAN_PREFIX': str(prefix)})
+    episode_id, workspace = local_env_episode(env)
+    project = Path(workspace) / "project with 'quotes'"
     project.mkdir()
     (project / 'Proof with spaces.lean').write_text(f'theorem {declaration} : True := by trivial\n')
-    env = LocalEnv(workspace=str(project), envs={'LEAN_PREFIX': str(prefix)})
     check = Check(kind='lean', path='Proof with spaces.lean', theorem='foo.bar', lean_project=str(project))
-    assert outcome(check, env=env).passed is expected
+    assert outcome(check, env=env, episode_id=episode_id).passed is expected
 
 
 def test_lean_missing_path_is_reported_without_shell_expansion(tmp_path):
-    env = LocalEnv(workspace=str(tmp_path))
+    env = LocalEnv(root=str(tmp_path))
+    episode_id, workspace = local_env_episode(env)
     check = Check(kind='lean', path='$(touch expanded).lean', theorem='t')
-    result = outcome(check, env=env)
+    result = outcome(check, workspace=workspace, env=env, episode_id=episode_id)
     assert not result.passed
-    assert not (tmp_path / 'expanded').exists()
+    assert not (Path(workspace) / 'expanded').exists()
 
 
 # --------------------------------------------------------------- hidden_python
@@ -375,14 +378,16 @@ def test_lean_missing_path_is_reported_without_shell_expansion(tmp_path):
 
 def test_hidden_python_runs_in_the_environment_like_python_does(tmp_path):
     check = Check(kind='hidden_python', code='print(6 * 7)', expect_exit=0, value='42')
-    env = LocalEnv(workspace=str(tmp_path))
-    assert outcome(check, workspace=str(tmp_path), env=env).passed is True
+    env = LocalEnv(root=str(tmp_path))
+    episode_id, workspace = local_env_episode(env)
+    assert outcome(check, workspace=workspace, env=env, episode_id=episode_id).passed is True
 
 
 def test_hidden_python_fails_on_a_non_zero_exit(tmp_path):
     check = Check(kind='hidden_python', code='raise SystemExit(3)', expect_exit=0)
-    env = LocalEnv(workspace=str(tmp_path))
-    result = outcome(check, workspace=str(tmp_path), env=env)
+    env = LocalEnv(root=str(tmp_path))
+    episode_id, workspace = local_env_episode(env)
+    result = outcome(check, workspace=workspace, env=env, episode_id=episode_id)
     assert result.passed is False
     assert 'exit 3' in result.detail
 

@@ -1,60 +1,226 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
+"""The rollout: ``step(traj)`` advances one episode one generation and returns ``(rows, RolloutStatus)``; ``__call__``
+runs whole episodes.
+"""
 import json
+import queue
 import re
-from typing import Any, Callable, Dict, List, Literal, Optional
+import threading
+import time
+import uuid
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field, replace
+from typing import Any, Optional
 
-from twinkle.data_format import Trajectory
-from twinkle.data_format.sampling import SampledSequence, SampleResponse, SamplingParams
+from twinkle.data_format import Trajectory, user_data_get
+from twinkle.data_format.sampling import SampledSequence, SampleResponse, SamplingMask, SamplingParams
 from twinkle.infra import remote_class, remote_function
+from twinkle.protocol.types.sampler import SampleResponseModel
 from twinkle.template.base import Template
-from twinkle_agentic.protocol.api_sampler import APIGenerationError, APISampler
-from twinkle_agentic.protocol.base import API
+from twinkle.utils import get_logger
+from twinkle.utils.probe import append_probe
+from twinkle_agentic.envs.base import NoSlot
+from twinkle_agentic.envs.env_tool import EnvTool
+from twinkle_agentic.protocol.api_sampler import APIGenerationError
 from twinkle_agentic.tools.tool_manager import ToolManager
-from .base import MAX_FOLLOWUPS, STOP_GENERATION_ERROR, Rollout
-from .ledger import TurnLedger
-from .trace import TraceWriter
+from twinkle_agentic.verifier.result_check import CheckContext, checks_from_dicts, run_checks
+from .endpoint import ENDPOINTS, EndpointRequest, PolicyEndpoint, assistant_message
+from .ledger import MessageLedger, TurnLedger
 
-ResponseCallback = Callable[..., SampledSequence]
+logger = get_logger()
 
 
-def _default_response_callback(sampler, api, sampling_params, *, input_feature, adapter_kwargs,
-                               **kwargs) -> SampledSequence:
-    """Use the sampler when present, otherwise the API adapter."""
-    if sampler is None:
-        if api is None:
-            raise ValueError('response_callback was omitted, but no sampler or API was provided')
-        return api(input_feature, sampling_params, **adapter_kwargs)
-    responses = sampler.sample([input_feature], sampling_params=sampling_params, **adapter_kwargs)
+def _final_answer(traj: Trajectory) -> str:
+    """The last assistant turn's text (multimodal text parts concatenated in order); '' when there is none."""
+    content = None
+    for message in reversed(traj.get('messages') or []):
+        if message.get('role') == 'assistant':
+            content = message.get('content')
+            break
+    if content is None:
+        return ''
+    if isinstance(content, list):
+        return ''.join(str(part.get('text') or '') for part in content if isinstance(part, dict))
+    return str(content or '')
+
+
+def _dump_rollout_rows(episode_id: str, rows: list) -> None:
+    """Write each delivered training row's contract arrays when ``TWINKLE_ROLLOUT_TRAJ_DUMP`` names a dir; env-gated
+    no-op otherwise.
+    """
+    import os
+    root = os.environ.get('TWINKLE_ROLLOUT_TRAJ_DUMP')
+    if not root:
+        return
+    rank = int(os.environ.get('RANK') or os.environ.get('LOCAL_RANK') or 0)
+
+    def _grid(value: Any) -> Any:
+        # Grid tensors dump as plain nested ints so a judge can re-derive the
+        # placeholder-token count; absent on text rows -- leave None, not an empty grid.
+        if value is None:
+            return None
+        tolist = getattr(value, 'tolist', None)
+        return tolist() if callable(tolist) else value
+
+    def _media_count(value: Any) -> Optional[int]:
+        return len(value) if isinstance(value, (list, tuple)) else None
+
+    filename = f'rows.rank{rank}.jsonl'
+    for seg, row in enumerate(rows):
+        messages = row.get('messages') or []
+        rec = {
+            'episode_id': episode_id,
+            'segment_index': row.get('segment_index', seg),
+            'rank': rank,
+            'input_ids': row.get('input_ids') or [],
+            'labels': row.get('labels') or [],
+            'completion_mask': row.get('completion_mask'),
+            'response_token_ids': row.get('response_token_ids') or [],
+            'response_positions': row.get('response_positions') or [],
+            'rollout_logps': row.get('rollout_logps'),
+            'messages': messages,
+            'stop_reason': row.get('stop_reason'),
+            # Raw media counts + the processor grid: a judge checks image-count consistency
+            # and the placeholder-token expansion against the grid.
+            'images_count': _media_count(row.get('images')),
+            'videos_count': _media_count(row.get('videos')),
+            'audios_count': _media_count(row.get('audios')),
+            'image_grid_thw': _grid(row.get('image_grid_thw')),
+            'video_grid_thw': _grid(row.get('video_grid_thw')),
+        }
+        append_probe('TWINKLE_ROLLOUT_TRAJ_DUMP', filename, rec)
+
+
+# Termination reasons surfaced via ``trajectory['stop_reason']``; one vocabulary
+# shared by the sampler path and the API path.
+STOP_NO_TOOL = 'stop'
+STOP_LENGTH = 'length'
+STOP_MAX_TURNS = 'max_turns'
+STOP_GENERATION_ERROR = 'generation_error'
+
+# Runaway guard: a ``followup_fn`` is expected to return None eventually. This
+# only bounds a callback that never does, so one bad hook cannot spin forever.
+MAX_FOLLOWUPS = 20
+
+#: How many steps one rollout replica may run at once (Ray actor concurrency). A performance
+#: ceiling only: how many episodes are in flight is the driver's admission, not this.
+ROLLOUT_MAX_CONCURRENCY = 1024
+
+
+def _record_dispatch_probe(event: str, episode_id: str, **fields: Any) -> None:
+    """Append one dispatch event per call when ``TWINKLE_DISPATCH_PROBE`` names a directory; env-gated no-op otherwise.
+    """
+    import os
+    append_probe('TWINKLE_DISPATCH_PROBE', f'dispatch.{os.getpid()}.jsonl', {
+        't': time.monotonic(),
+        'event': event,
+        'episode_id': episode_id,
+        **fields
+    })
+
+
+#: Put on an episode's request queue when its agent program exits.
+_AGENT_EXITED = object()
+#: Seconds past the agent's own timeout before a step stops waiting for it.
+_AGENT_GRACE = 60.0
+#: How much of a failing agent's output to carry in the error.
+_OUTPUT_TAIL = 4000
+
+ResponseCallback = Callable[[Trajectory, Any, SamplingParams], SampledSequence]
+
+
+class EpisodeError(RuntimeError):
+    """An episode that cannot produce a sample; the driver skips it and counts it. Any other exception is a bug and
+    stops the run.
+    """
+
+
+@dataclass(frozen=True)
+class StreamDelta:
+    """One token delta of the current generation, for live display."""
+
+    text: str
+
+
+@dataclass(frozen=True)
+class StreamToolCall:
+    """One turn's dispatched tool calls: the function names and what each returned."""
+
+    names: list[str] = field(default_factory=list)
+    observations: list[str] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class StreamDone:
+    """The finished episode: a message-level transcript trajectory (NOT trainable -- no token fields)."""
+
+    trajectory: Trajectory
+
+
+@dataclass
+class RolloutStatus:
+    """The light half of one step: episode fields filled by the rollout; group, version and scores stamped by the
+    driver.
+    """
+
+    # Group identity and role, stamped by the driver.
+    prompt_id: str = ''
+    episode_id: str = ''
+    group_key: str | None = None
+    #: '' for a policy sample, 'baseline' for a baseline episode a group asked for.
+    role: str = ''
+    # The policy version the episode was admitted under, and how far the policy moved by handover.
+    policy_version: int = 0
+    version_span: int = 0
+    # Episode state, filled by the rollout.
+    turns: int = 0
+    done: bool = False
+    stop_reason: str | None = None
+    truncated: bool = False
+    #: The opening ``env.reset`` found no free session permit and was asked not to wait (wait=0).
+    #: The episode produced no sample and is not failed: the driver retries this member later.
+    no_slot: bool = False
+    #: (prompt_tokens, response_tokens) of the final trajectory; None before the episode ends.
+    token_lengths: tuple[int, int] | None = None
+    #: Whether the final trajectory carries the sampler-exported MoE routing.
+    routing_exported: bool = False
+    #: The episode's reward from its env session (the sum of its step rewards).
+    env_reward: float = 0.0
+    # Scores, filled by the driver: one value per ORM; per PRM, one value per segment.
+    orm_reward: list[float] | None = None
+    prm_rewards: list[list[float]] | None = None
+    #: The ORM row of the group's baseline episode, when it has one.
+    baseline: list[float] | None = None
+    extra: dict[str, Any] = field(default_factory=dict)
+
+
+def _single_sequence(responses: Any) -> SampledSequence:
     if not isinstance(responses, list):
-        raise TypeError(f'expected List[SampleResponse] from sampler.sample, got '
-                        f'{type(responses).__name__}')
+        raise TypeError(f'expected List[SampleResponse] from sampler.sample, got {type(responses).__name__}')
     if len(responses) != 1:
-        raise RuntimeError(f'sampler returned {len(responses)} responses for a single request; '
-                           'expected exactly one.')
+        raise RuntimeError(f'sampler returned {len(responses)} responses for a single request; expected exactly one.')
     response = responses[0]
-    if not isinstance(response, SampleResponse):
-        raise TypeError(f'expected SampleResponse from sampler.sample, got '
-                        f'{type(response).__name__}')
+    if not isinstance(response, (SampleResponse, SampleResponseModel)):
+        raise TypeError(f'expected SampleResponse or SampleResponseModel from sampler.sample, '
+                        f'got {type(response).__name__}')
     if len(response.sequences) != 1:
         raise RuntimeError(f'SampleResponse contains {len(response.sequences)} sequences; expected exactly one.')
     sequence = response.sequences[0]
-    if not isinstance(sequence, SampledSequence):
-        raise TypeError(f'expected SampledSequence, got {type(sequence).__name__}')
+    if isinstance(response, SampleResponseModel):
+        payload = {name: getattr(sequence, name) for name in SampledSequence.__dataclass_fields__}
+        if sequence.sampling_masks is not None:
+            payload['sampling_masks'] = SamplingMask(
+                token_ids=list(sequence.sampling_masks.token_ids), offsets=list(sequence.sampling_masks.offsets))
+        return SampledSequence(**payload)
     return sequence
 
 
 def is_error_observation(observation: str) -> bool:
     """Did a tool come back with a failure rather than a result?
 
-    Only the two shapes tools actually produce are matched, taken from a dump of
-    239 real calls: ms-agent wraps a failure as ``{"success": false, ...}``, and
-    a dispatch that never reached a tool (unknown name, a file the tool refuses
-    to touch) comes back as a bare line starting with ``Error:``. Plus the two
-    messages an unreachable sandbox produces.
-
-    Deliberately narrow. Matching on words like ``failed`` or ``not found``
-    anywhere in the text also matches a *successful* read of a file that happens
-    to contain them, and this decides whether an episode is cut short.
+    Deliberately narrow: only ``Error:`` lines, ``{"success": false}`` payloads and the
+    unreachable-sandbox messages match, so a successful read containing "failed" is not cut short.
     """
     text = (observation or '').strip()
     if not text:
@@ -66,12 +232,9 @@ def is_error_observation(observation: str) -> bool:
     return bool(re.search(r'"success"\s*:\s*false', text))
 
 
-def _call_key(tool_call: Dict[str, Any]) -> str:
-    """A stable identity for a tool call: its name plus its arguments verbatim.
-
-    Byte-identical is the point. A model that changes one path and tries again is
-    making progress; one that reissues the same call with the same arguments is
-    not, whatever the tool answered.
+def _call_key(tool_call: dict[str, Any]) -> str:
+    """A stable identity for a tool call: name plus arguments, byte-identical (a retry with changed arguments is
+    progress).
     """
     fn = tool_call.get('function') if isinstance(tool_call.get('function'), dict) else {}
     name = fn.get('name') or tool_call.get('name') or tool_call.get('tool_name') or ''
@@ -84,13 +247,24 @@ def _call_key(tool_call: Dict[str, Any]) -> str:
     return f'{name}\x00{args}'
 
 
+def _tool_call_names(tool_calls: list[dict[str, Any]]) -> list[str]:
+    """The function names of this turn's calls, in order, for display; unreadable names are dropped."""
+    names: list[str] = []
+    for tool_call in tool_calls:
+        fn = tool_call.get('function') if isinstance(tool_call.get('function'), dict) else {}
+        name = fn.get('name') or tool_call.get('name') or tool_call.get('tool_name') or ''
+        if name:
+            names.append(name)
+    return names
+
+
 def _default_tool_messages(
-    tool_calls: List[Dict[str, Any]],
-    observations: List[str],
-) -> List[Dict[str, Any]]:
-    msgs: List[Dict[str, Any]] = []
+    tool_calls: list[dict[str, Any]],
+    observations: list[str],
+) -> list[dict[str, Any]]:
+    msgs: list[dict[str, Any]] = []
     for i, obs in enumerate(observations):
-        msg: Dict[str, Any] = {'role': 'tool', 'content': '' if obs is None else str(obs)}
+        msg: dict[str, Any] = {'role': 'tool', 'content': '' if obs is None else str(obs)}
         if i < len(tool_calls) and isinstance(tool_calls[i], dict):
             tc = tool_calls[i]
             fn = tc.get('function') if isinstance(tc.get('function'), dict) else {}
@@ -104,12 +278,9 @@ def _default_tool_messages(
     return msgs
 
 
-def _malformed_tool_message(errors: List[str]) -> Dict[str, Any]:
-    """What goes back to the model when its tool-call markup did not parse.
-
-    ``role='tool'`` because it is the outcome of the call the model just tried to
-    make. There is no ``tool_call_id`` to pair it with -- the call never became a
-    call -- which ``_default_tool_messages`` above already treats as optional.
+def _malformed_tool_message(errors: list[str]) -> dict[str, Any]:
+    """What goes back to the model when its tool-call markup did not parse; role='tool' with no tool_call_id (the call
+    never became a call).
     """
     reason = '; '.join(e for e in errors if e) or 'the markup could not be parsed'
     return {
@@ -121,536 +292,669 @@ def _malformed_tool_message(errors: List[str]) -> Dict[str, Any]:
     }
 
 
-@remote_class()
-class MultiTurnRollout(Rollout):
-    """Agentic multi-turn rollout with tool use, one episode per thread.
+def _episode_id_of(trajectory: Any) -> Optional[str]:
+    if not isinstance(trajectory, dict):
+        return None
+    episode_id = trajectory.get('episode_id')
+    if episode_id is None:
+        episode_id = user_data_get(trajectory.get('user_data'), 'episode_id')
+    return str(episode_id) if episode_id else None
 
-    Contract (matches :class:`Rollout`): accepts a ``List[Trajectory]`` and
-    returns a ``List[Trajectory]`` of the same length, in the same order.
 
-    Per-trajectory loop::
+def _episode_key(args: tuple, kwargs: dict) -> Optional[str]:
+    """The routing key of ``step``/``stop``: the episode id from the argument, else the trajectory's ``user_data``."""
+    episode_id = kwargs.get('episode_id') or (args[1] if len(args) > 1 else None)
+    if episode_id:
+        return str(episode_id)
+    return _episode_id_of(kwargs.get('traj', args[0] if args else None))
 
-        response_callback(...)      # sampler or API -> SampledSequence
-        ToolManager.call_many       # this turn's calls, one Env round trip
-        extend_with_bridge          # labels=-100; never decode-reencode history
 
-    Each trajectory runs its whole loop in its own thread. The callback may route
-    each turn to the sampler or the API adapter; either can overlap with other
-    trajectories while its thread waits on a GPU worker, endpoint, or sandbox.
-
-    Every part of the loop except the generation is optional. Without a
-    ``tool_manager`` nothing is dispatched and a reply that calls a tool simply
-    ends the episode; without a ``followup_fn`` nothing is asked afterwards. All
-    of them absent is a single-turn sampling pass, and that is a supported way to
-    use this rather than a degenerate one.
-
-    This drives the conversation itself. An agent that ships as its own program
-    cannot be driven this way and belongs in
-    :class:`~.external.ExternalRollout`.
-
-    A supplied sampler must declare ``sample`` with ``enable_continous_work``.
-    Without it, ``slice_dp`` spreads each single-request call over every worker
-    and raises on ranks that receive nothing.
-
-    Shared state: ``sampler``, API client and ``template`` are read-only during a
-    rollout and safe to share.
-
-    Per-call overrides via ``**kwargs``:
-        * ``sampling_params``: :class:`SamplingParams` for every episode.
-        * ``response_callback``: chooses a backend for each assistant turn and
-          returns one :class:`SampledSequence`.
-        * ``tool_manager``: a single :class:`ToolManager` or a 1:1 list.
-        * ``adapter_path`` / ``use_base_model``: see ``__init__``.
-        * ``followup_fn``: see ``__init__``.
+def _canonical(message: dict[str, Any]) -> tuple:
+    """A message reduced to what an agent cannot reformat without changing it, so a grown conversation is
+    distinguishable from a rewritten one.
     """
+    content = message.get('content')
+    if isinstance(content, list):
+        content = ''.join(part.get('text') or '' for part in content if isinstance(part, dict))
+    calls = []
+    for call in message.get('tool_calls') or []:
+        fn = call.get('function') if isinstance(call.get('function'), dict) else {}
+        arguments = fn.get('arguments')
+        if isinstance(arguments, str):
+            try:
+                arguments = json.loads(arguments)
+            except ValueError:
+                pass
+        calls.append((fn.get('name') or '', json.dumps(arguments, sort_keys=True, ensure_ascii=False)))
+    return (message.get('role'), str(content or '').strip(), tuple(calls), message.get('tool_call_id') or '')
+
+
+class _Episode:
+    """One episode's state on the rollout replica that runs it."""
+
+    def __init__(self, episode_id: str, trajectory: Trajectory, params: SamplingParams):
+        self.episode_id = episode_id
+        self.trajectory = trajectory
+        self.params = params
+        self.ledger = None
+        self.tool_manager: Optional[ToolManager] = None
+        self.env_open = False
+        #: Set by ``_discard``; ``_open`` may block in ``env.reset`` while the episode is
+        #: discarded, so the returning call must know nobody owns its session any more.
+        self.discarded = False
+        #: Sum of the scores the sandbox asked for (``scorers`` over the endpoint); None when it asked none.
+        self.sandbox_reward: Optional[float] = None
+        self.touched = time.monotonic()
+        self.busy = False
+        # The tool loop: see ``MultiTurnRollout._tool_step``.
+        self.budget = 0
+        self.spent = 0
+        self.followups = 0
+        self.malformed = 0
+        self.stuck = 0
+        self.seen_calls: set = set()
+        self.stuck_stop = False
+        self.tool_stop: Optional[str] = None
+        self.truncated = False
+        self.stop_reason: Optional[str] = None
+        self.error: Optional[str] = None
+        # The agent program: see ``MultiTurnRollout._harness_step``.
+        self.requests: Optional[queue.Queue] = None
+        self.exit: Optional[tuple] = None
+        self.deadline = 0.0
+        self.segments = 0
+        self.sent: list[tuple] = []
+        self.tools_key: Optional[str] = None
+        #: The last served reply, for resubmitted requests (an agent HTTP client that timed out
+        #: and retried sends the same payload verbatim: it is answered verbatim, not re-served).
+        self.last_reply: Optional[dict] = None
+        #: Continue-on-length: ``merged_content`` accumulates the content of split wire replies
+        #: (None = no open split); ``split_start`` is where the split pieces begin in ``sent``.
+        self.merged_content: str | None = None
+        self.split_start = 0
+        #: Under segment_policy='collect': the rows of segments a compaction boundary already
+        #: froze, oldest first; the final segment's row joins them when the episode ends.
+        self.closed_rows: list = []
+
+
+@remote_class(max_concurrency=ROLLOUT_MAX_CONCURRENCY)
+class MultiTurnRollout:
+    """Agentic multi-turn rollout, one step per call.
+
+    Two modes: a tool loop (no ``harness``) where each step is one generation plus its
+    tool round, or an agent program (``harness`` + ``env``) whose requests are answered
+    one per step via a :class:`~.endpoint.PolicyEndpoint`. Steps of one episode route to
+    the replica holding it (by ``episode_id``); intermediate steps return a message view,
+    the last returns the trajectory merged with its token account.
+
+    Args:
+        sampler: answers each generation. With a ``template`` it must return the sampled ids
+            (``new_input_feature``); a twinkle sampler must declare ``sample`` with
+            ``enable_continous_work``. An :class:`~..protocol.api_sampler.APISampler` works
+            here as well. Without a template the episode is accounted in messages (a
+            text-only backend), and the result is a transcript, not a trainable sample.
+        template: encodes the opening and every bridge after it.
+        sampling_params: per-generation params; ``user_data.sampling_params`` overrides them
+            for one episode. ``logprobs`` is forced with a template (they are old_logps).
+        max_turns: generations of the tool loop (each granted follow-up buys one more).
+        max_trajectory_tokens: length past which the episode ends truncated.
+        env: an :class:`~..envs.Env` component; one session per episode.
+        tool_manager: tools shared by every episode, copied per episode.
+        harness: a :class:`~..harness.CliAgent`; the episode is run by that program.
+        response_callback: ``(view, state_or_feature, params) -> SampledSequence``, replaces
+            the sampler call (e.g. to route some turns to another backend).
+        followup_fn: ``(trajectory, n_followups) -> text | (text, SamplingParams) | None``.
+        on_episode_end: ``(trajectory, env, episode_id) -> value``, run before the env session
+            closes (a check that reads the workspace); a dict lands in ``RolloutStatus.extra``.
+        scorers: outcome scorers by name, the same workers a driver scores with
+            (``scorer([row]) -> [score]``), served to the sandbox over the rollout endpoint:
+            ``POST {base_url}/rewards/<name>`` with one row scores it and adds the score
+            to the episode's env reward. Every script run in the session (``Env.run_script``:
+            the terminal checks, ``on_episode_end``) sees ``TWINKLE_BASE_URL``, ``TWINKLE_API_KEY``
+            (the episode id) and ``TWINKLE_REWARDS`` (the names, space-separated) in its environment.
+        stop_after_stuck_turns: stuck tool turns in a row that end the episode; 0 never.
+        max_malformed_retries: replies with unparsable tool markup told so and retried.
+        adapter_path / use_base_model: which weights every generation uses.
+        concurrency: threads ``__call__`` runs episodes on; None is one per trajectory.
+    """
+
+    #: Seconds an episode may go without a step before another step releases it (a driver that
+    #: died or never called ``stop`` would otherwise hold its session and agent forever).
+    episode_idle_timeout = 1800.0
 
     def __init__(
         self,
         sampler=None,
-        template: Optional[Template] = None,
-        tool_manager: Optional[ToolManager] = None,
-        harness=None,
-        sampling_params: Optional[SamplingParams] = None,
+        template: Template | None = None,
+        sampling_params: SamplingParams | None = None,
         max_turns: int = 6,
-        max_trajectory_tokens: Optional[int] = None,
-        concurrency: Optional[int] = None,
-        tracer: Optional[TraceWriter] = None,
-        adapter_path: Optional[str] = None,
-        use_base_model: bool = False,
+        max_trajectory_tokens: int | None = None,
+        env=None,
+        tool_manager: ToolManager | None = None,
+        harness=None,
+        response_callback: ResponseCallback | None = None,
+        followup_fn: Callable[[Trajectory, int], Any] | None = None,
+        on_episode_end: Callable[[Trajectory, Any, str], Any] | None = None,
+        scorers: Optional[dict[str, Callable[[list[Trajectory]], list]]] = None,
         stop_after_stuck_turns: int = 0,
         max_malformed_retries: int = 2,
-        followup_fn: Optional[Callable[[Trajectory, int], Any]] = None,
-        api: Optional[API] = None,
-        response_callback: Optional[ResponseCallback] = None,
-        api_appended_as: Literal['demonstration', 'context'] = 'demonstration',
-        api_kwargs: Optional[Dict[str, Any]] = None,
+        adapter_path: str | None = None,
+        use_base_model: bool = False,
+        concurrency: int | None = None,
+        segment_policy: str = 'drop',
+        seed: int | None = None,
     ):
-        super().__init__()
-        if isinstance(sampler, (API, APISampler)):
-            if api is not None:
-                raise ValueError('the positional backend and api= both specify an API')
-            api, sampler = sampler, None
-        if template is None:
-            raise ValueError('MultiTurnRollout requires a local Template instance')
-        if response_callback is None and sampler is None and api is None:
-            raise ValueError('MultiTurnRollout requires a sampler or API when response_callback is omitted')
-        if sampler is not None:
-            sample = getattr(type(sampler), 'sample', None)
-            if sample is None:
-                raise TypeError(f'backend must be an API or sampler, got {type(sampler).__name__}')
-            if not getattr(sample, '_enable_continous_work', False):
-                raise ValueError(f'{type(sampler).__name__}.sample must be declared with '
-                                 'enable_continous_work=True: this rollout samples one trajectory per '
-                                 'call, and a slice_dp sampler raises when a worker gets nothing from '
-                                 'a batch of one.')
+        if sampler is None and response_callback is None:
+            raise ValueError('MultiTurnRollout requires a sampler or a response_callback.')
+        if sampler is not None and template is not None and getattr(
+                getattr(type(sampler), 'sample', None), '_enable_continous_work', None) is False:
+            # A remote sampler whose sample is not continuous-work spreads each one-request
+            # call over every worker and raises on the ranks that receive nothing.
+            raise ValueError(f'{type(sampler).__name__}.sample must be declared with enable_continous_work=True: '
+                             'this rollout samples one trajectory per call.')
+        if max_turns < 1:
+            raise ValueError(f'max_turns must be >= 1, got {max_turns}')
+        if max_trajectory_tokens is not None and max_trajectory_tokens < 1:
+            raise ValueError(f'max_trajectory_tokens must be >= 1 or None, got {max_trajectory_tokens}')
+        if concurrency is not None and concurrency < 1:
+            raise ValueError(f'concurrency must be >= 1 or None, got {concurrency}')
         if adapter_path and use_base_model:
             raise ValueError('adapter_path and use_base_model=True ask for opposite '
                              'weights; the sampler would drop the adapter silently.')
-        if max_trajectory_tokens is not None and max_trajectory_tokens < 1:
-            raise ValueError(f'max_trajectory_tokens must be >= 1 or None, got '
-                             f'{max_trajectory_tokens}')
-        self._init_common(max_turns=max_turns, sampling_params=sampling_params, concurrency=concurrency, tracer=tracer)
+        if harness is not None:
+            if env is None:
+                raise ValueError('a harness runs its program in an env session: pass env= '
+                                 '(LocalEnv for this machine).')
+            if template is None:
+                raise ValueError('a harness needs a template to account the requests it makes.')
+            if tool_manager is not None or followup_fn is not None:
+                raise ValueError('a harness owns its tools and its loop; tool_manager= and followup_fn= '
+                                 'apply to the tool loop only.')
+            if harness.protocol not in ENDPOINTS:
+                raise ValueError(f'harness protocol {harness.protocol!r} is not one of {sorted(ENDPOINTS)}')
+        if scorers and env is None:
+            raise ValueError('scorers answer requests from the sandbox: pass env= (LocalEnv for this machine).')
+        # Stuck turns in a row that end the episode; 0 runs to max_turns. A turn is stuck when
+        # every call errored or every call was byte-identical to one already made.
+        if stop_after_stuck_turns < 0:
+            raise ValueError(f'stop_after_stuck_turns must be >= 0, got {stop_after_stuck_turns}')
+        # 'drop' keeps only the final segment trainable (one row); 'collect' freezes each
+        # written-out segment into its own row sharing one identity and one outcome reward.
+        if segment_policy not in ('drop', 'collect'):
+            raise ValueError(f"segment_policy must be 'drop' or 'collect', got {segment_policy!r}.")
+        # Replies in a row with unparsable tool markup before the episode is given up;
+        # each gets the parser's reason back and another turn.
+        if max_malformed_retries < 0:
+            raise ValueError(f'max_malformed_retries must be >= 0, got {max_malformed_retries}')
+        if template is not None:
+            assert template.truncation_strategy != 'split', (
+                "MultiTurnRollout does not support truncation_strategy='split'; "
+                'use left/right/delete/raise on the template.')
         self.sampler = sampler
         self.template = template
-        if isinstance(api, APISampler):
-            if api_kwargs:
-                raise ValueError('api_kwargs belongs on the APISampler when api= is already adapted')
-            if api.template is not template:
-                raise ValueError('MultiTurnRollout and APISampler must share the same template instance')
-            self.api = api
-        elif api is not None:
-            self.api = APISampler(api, template, appended_as=api_appended_as, api_kwargs=api_kwargs)
-        else:
-            if api_kwargs:
-                raise ValueError('api_kwargs requires an API backend')
-            self.api = None
-        self.response_callback = response_callback or _default_response_callback
-        self.tool_manager = tool_manager
-        # An optional AgentHarness (a pool exposing ``.lease()``, or a 1:1 list)
-        # that shapes messages each turn. The ledger still owns every token id;
-        # the harness only reshapes the message view and this turn's tool
-        # framing, so a framework agent (ms-agent, ...) can drive this loop
-        # locally without this class knowing which framework it is. This is the
-        # forward-tunnel alternative to ``ExternalRollout``'s reverse endpoint;
-        # both stay selectable and general.
-        self.harness = harness
-        # A LoRA directory on disk, forwarded to every sample call. Training syncs
-        # its adapter into the sampler directly, but evaluating a saved one has no
-        # such channel: without this, an eval script would silently measure the
-        # base model and report it as the trained one.
-        self.adapter_path = adapter_path
-        # The other direction: force the base weights. Needed because a sampler
-        # mid-training falls back to the LoRA synced into it whenever a call names
-        # no adapter, so a utility rollout (summarizing, judging) that wants the
-        # untrained model has to say so rather than stay silent.
-        self.use_base_model = use_base_model
+        self.max_turns = max_turns
         self.max_trajectory_tokens = max_trajectory_tokens
-        # How many stuck turns in a row end the episode; 0 runs to ``max_turns``
-        # regardless. A turn is stuck when it made no progress at all, which is
-        # either of:
-        #   * every call in it came back an error, or
-        #   * every call in it was byte-identical to one already made in this
-        #     episode, whatever it answered.
-        # One useful call in a turn resets the count, so probing for something
-        # and then creating it is untouched.
-        #
-        # Both halves are needed, measured by replaying 12 recorded episodes:
-        # errors alone stop 1 of 12 and save 9 of 239 calls, because the worst
-        # offenders interleave a failing call with a glob that succeeds. Adding
-        # the repeat rule stops 3 of 12 and saves 63 calls, and the three are
-        # exactly the ones that spent 54, 84 and 17 calls to leave behind a
-        # script that could not run. Nothing an episode kept was written after
-        # its stop point except those broken scripts.
-        if stop_after_stuck_turns < 0:
-            raise ValueError(f'stop_after_stuck_turns must be >= 0, got '
-                             f'{stop_after_stuck_turns}')
-        self.stop_after_stuck_turns = stop_after_stuck_turns
-        # How many replies in a row may carry tool-call markup that does not
-        # parse before the episode ends anyway. Such a reply is not the model
-        # declining to call a tool -- it asked for one and the markup was
-        # rejected -- so it gets the parser's reason back as a tool message and
-        # another turn. Measured on one challenger run: 6 of 59 episodes ended
-        # here, each having written a whole ``<tool_call>`` block whose JSON held
-        # a Python-style ``\'`` escape or a raw newline, and each was told
-        # nothing. The cap exists because a model that cannot produce valid JSON
-        # would otherwise spend all of ``max_turns`` failing to; 0 restores the
-        # old behaviour of ending the episode on the first one.
-        if max_malformed_retries < 0:
-            raise ValueError(f'max_malformed_retries must be >= 0, got '
-                             f'{max_malformed_retries}')
-        self.max_malformed_retries = max_malformed_retries
-        # Called with (trajectory, how many follow-ups it has had already) at the
-        # moment an episode would end: because the model stopped calling tools,
-        # because it used up ``max_turns``, or because it was stopped for being
-        # stuck. Returning a string appends it as a user message and the episode
-        # keeps going; returning None ends it. May also return
-        # ``(text, SamplingParams)`` to give that stage its own budget.
-        #
-        # It is asked in the ran-out-of-budget cases too, not only when the model
-        # says it is done, because what those stages read is the state the episode
-        # left behind -- which exists either way. An episode dropped for hitting
-        # the turn limit costs its whole sandbox run and produces nothing.
-        #
-        # This is what keeps a multi-stage episode in ONE trajectory. The
-        # alternative -- ending here and starting a second rollout whose prompt is
-        # this conversation -- re-encodes the history as prompt, so every earlier
-        # assistant turn comes back with labels == -100 and only the last stage is
-        # trainable. Appending goes through the same append-only bridge the tool
-        # observations use, so labels and logprobs of the earlier turns survive and
-        # the whole chain can be trained as one sample.
-        #
-        # Tool calls are no longer dispatched once a follow-up has been appended:
-        # the stages that come after the tool-using one are meant to produce text
-        # about the state as it is, and a python block in a reply parses as a call
-        # list -- 41 of 146 such replies dispatched something in a measured run --
-        # which would rewrite the very state the text is about.
+        self.env = env
+        self.tool_manager = tool_manager
+        self.harness = harness
+        self.response_callback = response_callback
+        # Called with (trajectory, follow-ups so far) when the episode would end: text appends
+        # a user message and the episode goes on (tools withdrawn); None ends it.
         self.followup_fn = followup_fn
-        assert self.template.truncation_strategy != 'split', (
-            "MultiTurnRollout does not support truncation_strategy='split'; "
-            'use left/right/delete/raise on the template.')
+        self.on_episode_end = on_episode_end
+        self.scorers = dict(scorers or {})
+        self.stop_after_stuck_turns = stop_after_stuck_turns
+        self.max_malformed_retries = max_malformed_retries
+        # Left out entirely when unset, so a sampler without LoRA sees the call it always did.
+        self._adapter_kwargs: dict[str, Any] = {'adapter_path': adapter_path} if adapter_path else {}
+        if use_base_model:
+            self._adapter_kwargs['use_base_model'] = True
+        self.adapter_path = adapter_path
+        self.concurrency = concurrency
+        self.segment_policy = segment_policy
+        self._base_seed = seed
+        self._template_backend = getattr(type(sampler), 'template_backend', 'vllm') if sampler is not None else 'vllm'
+        self.sampling_params = self._params(sampling_params or SamplingParams())
+        self._episodes: dict[str, _Episode] = {}
+        self._lock = threading.Lock()
+        self._endpoint_lock = threading.Lock()
+        self._policy_endpoint: Optional[PolicyEndpoint] = None
+        self._env_tool_infos: Optional[list] = None
 
-    @remote_function()
-    def __call__(self, trajectories: List[Trajectory], **kwargs) -> List[Trajectory]:
-        """The base implementation; the decorator is what a deployed handle needs."""
-        return super().__call__(trajectories, **kwargs)
+    # ------------------------------------------------------------------ entries
 
-    def _resolve_call(self, kwargs: Dict[str, Any], n: int) -> Dict[str, Any]:
-        adapter_path = kwargs.get('adapter_path', self.adapter_path)
-        # Left out entirely when unset, so a sampler without LoRA enabled sees the
-        # same call it always did.
-        adapter_kwargs = {'adapter_path': adapter_path} if adapter_path else {}
-        if kwargs.get('use_base_model', self.use_base_model):
-            adapter_kwargs['use_base_model'] = True
-        sampling_params = kwargs.get('sampling_params', self.sampling_params)
-        if sampling_params.num_samples != 1:
-            raise ValueError(f'MultiTurnRollout supports num_samples=1 only, got '
-                             f'{sampling_params.num_samples}')
-        response_callback = kwargs.get('response_callback', self.response_callback)
-        if not callable(response_callback):
-            raise TypeError('response_callback must be callable')
-        return {
-            'sampling_params': sampling_params,
-            'adapter_kwargs': adapter_kwargs,
-            'response_callback': response_callback,
-            'tool_managers': self._broadcast(kwargs.get('tool_manager', self.tool_manager), n, name='tool_manager'),
-            'followup_fn': kwargs.get('followup_fn', self.followup_fn),
-            'harnesses': self._resolve_harness(kwargs.get('harness', self.harness), n),
-        }
+    @remote_function(enable_continous_work=True, sticky_key=_episode_key, stash=(0, ), lazy_collect=True)
+    def step(self,
+             traj: Trajectory,
+             episode_id: str | None = None,
+             session_wait: Optional[float] = None) -> tuple[list, RolloutStatus]:
+        """Advance the episode one generation; ``(rows, sample)`` with ``sample.done`` on the last.
 
-    def _resolve_harness(self, harness, n: int) -> List[Any]:
-        """One harness per episode. A pool is shared and leased per thread; a
-        bare harness carries per-episode state and cannot be shared across
-        parallel threads, so n>1 needs a pool or a 1:1 list."""
-        if harness is None:
-            return [None] * n
-        if hasattr(harness, 'lease'):
-            return [harness] * n
-        return self._broadcast(harness, n, name='harness', per_trajectory=True)
+        The first call opens the episode from ``traj``; later calls pass the first ``row`` of
+        the previous return. The last step returns the training rows: one under the default
+        ``segment_policy='drop'``, one per collected segment otherwise. Raises
+        :class:`EpisodeError` for an episode that cannot produce a sample; it is released either way.
 
-    def _run_one(self, trajectory: Trajectory, index: int, ctx: Dict[str, Any]) -> Trajectory:
-        # A harness from a pool is leased for the episode and returned after, so
-        # its per-episode state (an agent's memory, say) never leaks into the
-        # next one. Anything else is used as passed.
-        harness = ctx['harnesses'][index]
-        if harness is not None and hasattr(harness, 'lease'):
-            with harness.lease() as leased:
-                return self._run_episode(trajectory, index, ctx, leased)
-        return self._run_episode(trajectory, index, ctx, harness)
+        ``session_wait`` is forwarded to the opening ``env.reset`` only; ``0`` returns a
+        ``no_slot`` status (retry later) instead of blocking when the session pool is full.
+        """
+        return self._step(traj, episode_id, session_wait)
 
-    def _run_episode(self, trajectory: Trajectory, index: int, ctx: Dict[str, Any], harness=None) -> Trajectory:
-        tool_manager: ToolManager = ctx['tool_managers'][index]
-        followup_fn = ctx['followup_fn']
-        adapter_kwargs: Dict[str, Any] = ctx['adapter_kwargs']
-        response_callback: ResponseCallback = ctx['response_callback']
+    @remote_function(enable_continous_work=True, sticky_key=_episode_key, lazy_collect=True)
+    def stop(self, traj: Trajectory, episode_id: str | None = None) -> None:
+        """Drop the episode: end its agent, close its env session, forget it."""
+        self._discard(episode_id or _episode_id_of(traj))
 
-        # The token account for this episode. Every id the trajectory ends up
-        # trained on passes through it; what stays in this function is the policy
-        # that decides when to add one. See ``ledger.py``.
-        ledger = TurnLedger(self.template, label=f'trajectory {index}', max_tokens=self.max_trajectory_tokens)
+    @remote_function(dispatch='slice', collect='flatten', lazy_collect=False, stash=True)
+    def __call__(self, trajectories: list[Trajectory]) -> list[Trajectory]:
+        """Run every trajectory to its end; the results in the input order.
+
+        An episode that raised :class:`EpisodeError` comes back as its input with
+        ``stop_reason='generation_error'`` and the reason in ``error``. Under
+        ``segment_policy='collect'`` an episode that compacted yields one row per
+        collected segment, so the flattened output may hold more rows than inputs.
+        """
+        if isinstance(trajectories, dict):
+            raise TypeError(f'{type(self).__name__}.__call__ expects a List[Trajectory]; '
+                            'wrap a single trajectory as [trajectory].')
+        trajectories = list(trajectories)
+        if not trajectories:
+            return []
+
+        def run(trajectory: Trajectory) -> list[Trajectory]:
+            episode_id = _episode_id_of(trajectory) or uuid.uuid4().hex
+            current = trajectory
+            try:
+                while True:
+                    rows, sample = self._step(current, episode_id)
+                    current = rows[0]
+                    if sample.done:
+                        return rows
+            except EpisodeError as error:
+                out = dict(trajectory)
+                out['stop_reason'] = STOP_GENERATION_ERROR
+                out['error'] = str(error)
+                return [out]
+
+        workers = min(len(trajectories), self.concurrency or len(trajectories))
+        if workers == 1:
+            return [row for trajectory in trajectories for row in run(trajectory)]
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            return [row for rows in pool.map(run, trajectories) for row in rows]
+
+    @remote_function(dispatch='all', collect='none', lazy_collect=False)
+    def close(self) -> None:
+        """Drop every episode and take the endpoint down; the sampler and env are not owned here."""
+        with self._lock:
+            episode_ids = list(self._episodes)
+        for episode_id in episode_ids:
+            self._discard(episode_id)
+        with self._endpoint_lock:
+            endpoint, self._policy_endpoint = self._policy_endpoint, None
+        if endpoint is not None:
+            endpoint.stop()
+
+    def stream(self, trajectory: Trajectory, *, sampling_params: SamplingParams | None = None):
+        """Display-only streaming of ONE episode: yield token deltas live, then the transcript (NOT trainable).
+
+        Local only: needs an in-process sampler with ``sample_stream`` and no harness.
+
+        Yields:
+            :class:`StreamDelta` per token delta; :class:`StreamToolCall` after each tool turn;
+            :class:`StreamDone` once at the end, carrying the transcript trajectory.
+        """
+        if self.harness is not None or self.sampler is None or not hasattr(self.sampler, 'sample_stream'):
+            raise ValueError('MultiTurnRollout.stream requires a local sampler exposing sample_stream and no harness.')
+        params = sampling_params if sampling_params is not None else self.sampling_params
+        episode_id = uuid.uuid4().hex
+        tool_manager = self.tool_manager
+        if self.env is not None:
+            result = self.env.reset(episode_id, trajectory)
+            trajectory = self._with_observation(trajectory, result)
+            tool_manager = self._episode_tools(episode_id)
+        try:
+            yield from self._stream_episode(trajectory, params, tool_manager)
+        finally:
+            if self.env is not None:
+                self.env.close(episode_id)
+
+    # ------------------------------------------------------------------ episode
+
+    def _step(self,
+              traj: Trajectory,
+              episode_id: str | None,
+              session_wait: Optional[float] = None) -> tuple[list, RolloutStatus]:
+        episode_id = episode_id or _episode_id_of(traj)
+        if not episode_id:
+            raise ValueError('step needs an episode id: pass episode_id= or set user_data.episode_id.')
+        self._release_idle()
+        with self._lock:
+            ep = self._episodes.get(episode_id)
+            opening = ep is None
+            if opening:
+                if 'turns' in traj:
+                    # A view an earlier step returned: the episode it names is gone.
+                    raise EpisodeError(f'episode {episode_id!r} is not held by this rollout (stopped, idle '
+                                       'past episode_idle_timeout, or its replica restarted).')
+                ep = _Episode(episode_id, dict(traj), self._episode_params(traj))
+                self._episodes[episode_id] = ep
+            elif 'turns' not in traj:
+                raise ValueError(f'episode {episode_id!r} is already running; every episode needs its own id.')
+            ep.busy = True
+        _record_dispatch_probe('step_entry', episode_id, opening=opening)
+        try:
+            if opening:
+                if self._open(ep, session_wait):
+                    # No free session permit and asked not to wait: report no_slot along the normal
+                    # return channel so the admission loop can retry this member later.
+                    return [traj], RolloutStatus(episode_id=episode_id, no_slot=True)
+            if self.harness is not None:
+                return self._harness_step(ep)
+            return self._tool_step(ep)
+        except BaseException:
+            self._discard(episode_id)
+            raise
+        finally:
+            ep.busy = False
+            ep.touched = time.monotonic()
+
+    def _open(self, ep: _Episode, session_wait: Optional[float] = None) -> bool:
+        """Open the episode's env session and first turn. Returns True only on a no-slot sentinel."""
+        if self.env is not None:
+            _record_dispatch_probe('reset_start', ep.episode_id)
+            session_env = None
+            if self.scorers:
+                # The sandbox learns where to score from; without a harness nothing else opens the key.
+                endpoint = self._endpoint()
+                if self.harness is None:
+                    ep.requests = endpoint.open(ep.episode_id)
+                session_env = {
+                    'TWINKLE_BASE_URL': endpoint.base_url,
+                    'TWINKLE_API_KEY': ep.episode_id,
+                    'TWINKLE_REWARDS': ' '.join(self.scorers),
+                }
+            try:
+                result = self.env.reset(ep.episode_id, ep.trajectory, wait=session_wait, env=session_env)
+            except Exception as exc:
+                # Wrap reset failures as EpisodeError so one bad episode records a generation_error
+                # row instead of crashing the whole batch; the real cause is preserved.
+                logger.warning(f'episode {ep.episode_id!r} could not open an env session.', exc_info=True)
+                raise EpisodeError(f'episode {ep.episode_id!r} could not open an env session: {exc}') from exc
+            _record_dispatch_probe('reset_returned', ep.episode_id, discarded=ep.discarded)
+            if isinstance(result, NoSlot):
+                # The pool is full and this call was asked not to wait. Drop the registration we just
+                # made (no session was opened, so there is nothing to close) and let _step report it.
+                self._discard(ep.episode_id)
+                return True
+            if ep.discarded:
+                # Discarded while reset waited: _discard already ran, so close the just-created
+                # session here or its permit leaks and exhausts the pool.
+                try:
+                    self.env.close(ep.episode_id)
+                except Exception:  # noqa
+                    logger.warning(
+                        f'closing the env session opened for discarded episode '
+                        f'{ep.episode_id!r} failed.',
+                        exc_info=True)
+                raise EpisodeError(f'episode {ep.episode_id!r} was discarded while its env session was '
+                                   'waiting to open.')
+            ep.env_open = True
+            ep.trajectory = self._with_observation(ep.trajectory, result)
+        if self.harness is not None:
+            self._start_agent(ep)
+            _record_dispatch_probe('agent_started', ep.episode_id)
+            return False
+        ep.tool_manager = self._episode_tools(ep.episode_id)
+        ep.ledger = self._new_ledger(ep.episode_id)
         # A trajectory that named no tools advertises the manager's, so the prompt
         # lists what can actually be dispatched.
-        # A harness may shape the opening (system prompt, tool schema) before
-        # the one encode of the episode; after that it is append-only (below).
-        if harness is not None:
-            trajectory = harness.before_generate(trajectory)
         opening_tools = None
-        if 'tools' not in trajectory and tool_manager is not None:
-            opening_tools = list(tool_manager.tool_infos() or [])
-        ledger.open(trajectory, tools=opening_tools)
+        if 'tools' not in ep.trajectory and ep.tool_manager is not None:
+            opening_tools = list(ep.tool_manager.tool_infos() or [])
+        ep.ledger.open(ep.trajectory, tools=opening_tools)
+        ep.budget = self.max_turns
+        return False
 
-        stop_reason: Optional[str] = None
-        generation_error: Optional[str] = None
-        truncated = False
-        params = ctx['sampling_params']
-        # Consecutive turns that made no progress, the calls already issued, and
-        # whether being stuck is what ended the episode. All three stay at their
-        # initial value when ``stop_after_stuck_turns`` is 0.
-        stuck_turns = 0
-        seen_calls: set = set()
-        stuck_stop = False
-        # Replies in a row whose tool-call markup did not parse. Reset by any
-        # reply that produced a call, so one bad escape in the middle of a
-        # working episode does not count against a later one.
-        malformed_turns = 0
-        followups = 0
-        # Why the tool-calling part ended, when it was not the model's own
-        # choice: 'max_turns' or 'stuck'. Reported separately from ``truncated``
-        # because an episode can hit the turn limit and still go on to answer the
-        # follow-up stages, in which case nothing was cut off.
-        tool_stop: Optional[str] = None
-        # The loop counts generations, and each granted follow-up buys the one
-        # extra generation it asked for. Paying for the follow-up stages out of
-        # ``max_turns`` would mean an episode that spent its whole tool budget
-        # never reaches the stages that read what it built, and a short one
-        # silently gets more tool turns than a long one.
-        budget = self.max_turns
-        spent = 0
+    def _finish(self, ep: _Episode, **fields: Any) -> tuple[list, RolloutStatus]:
+        """Merge the trajectory, run ``on_episode_end``, close the session, release the episode.
 
-        def grant_followup() -> bool:
-            """Ask for one more stage; True when the episode carries on.
-
-            Sets ``truncated`` itself in the one case where the answer is "there
-            is no room for another stage", which is a cut trajectory rather than
-            a caller that had nothing more to ask.
-            """
-            nonlocal followups, budget, params, truncated
-            if followup_fn is None or followups >= MAX_FOLLOWUPS:
-                return False
-            followup = followup_fn(
-                ledger.merge(trajectory, turns=ledger.turns, stop_reason=stop_reason, truncated=truncated), followups)
-            if followup is None:
-                return False
-            text, next_params = self._unpack_followup(followup)
-            if not ledger.observe([{'role': 'user', 'content': text}]):
-                truncated = True
-                return False
-            # Follow-up stages are answers, so an API must not see tool schemas.
-            ledger.input_feature['tools'] = []
-            followups += 1
-            budget += 1
-            if next_params is not None:
-                params = next_params
-            return True
-
-        while spent < budget:
-            spent += 1
-
-            # 2. One request. The callback chooses the local sampler or the API
-            # adapter, but both paths return exactly one SampledSequence.
+        Under ``segment_policy='collect'`` the frozen segment rows join the final row in order.
+        """
+        traj = ep.ledger.merge(
+            ep.trajectory,
+            turns=ep.ledger.turns,
+            stop_reason=ep.stop_reason,
+            truncated=ep.truncated,
+            segment_index=len(ep.closed_rows),
+            **fields)
+        if ep.error is not None:
+            traj['error'] = ep.error
+        episode_end = None
+        if self.on_episode_end is not None:
+            episode_end = self.on_episode_end(traj, self.env, ep.episode_id)
+        # Terminal checks run inside the env session BEFORE close (the workspace dies with it);
+        # checks that execute code ride ctx.env, falling back to a LocalEnv over row['workspace'].
+        check_score: Optional[float] = None
+        if traj.get('checks') is not None:
+            if self.env is not None and not ep.env_open:
+                raise EpisodeError(f'episode {ep.episode_id!r}: its env session is already closed, so its terminal '
+                                   'checks cannot see the state the agent left behind.')
             try:
-                seq = response_callback(
-                    self.sampler,
-                    self.api,
-                    params,
-                    input_feature=ledger.input_feature,
-                    adapter_kwargs=adapter_kwargs,
-                    trajectory=trajectory,
-                    trajectory_index=index,
-                    turn=ledger.turns + 1,
-                    followups=followups,
-                )
-            except APIGenerationError as exc:
-                stop_reason = STOP_GENERATION_ERROR
-                generation_error = str(exc)
-                truncated = True
-                break
-            if not isinstance(seq, SampledSequence):
-                raise TypeError(f'response_callback must return SampledSequence, got '
-                                f'{type(seq).__name__}')
-
-            ledger.record(seq)
-            pif = ledger.input_feature
-            stop_reason = seq.stop_reason
-
-            msgs = pif.get('messages') or []
-            last_msg = msgs[-1] if msgs else None
-            tool_calls = (last_msg.get('tool_calls') if isinstance(last_msg, dict) else None)
-            if not tool_calls:
-                tool_calls = self.template.parse_tool_call(seq.decoded or '')
-            # After a follow-up, a parsed call is not a call: the tools were
-            # withdrawn for these stages on purpose (see ``followup_fn``), and
-            # dispatching python that the model wrote as *an answer* would edit
-            # the state the answer is about.
-            if followups:
-                tool_calls = None
-                # The parse also *rewrote* the message: when a reply parses as
-                # a call, the template stores it with the call text removed, so
-                # a caller reading the message gets less than the model wrote.
-                # For these stages the reply is the deliverable, and one of the
-                # tool-call formats is XML-shaped, so a check script asserting
-                # the content of an .xml file matches it: 5 of ex12's 72 check
-                # scripts came back with the XML cut out of them -- three then
-                # ran with `content == ''` where the model had written the file's
-                # real text, and two no longer held a code block at all.
-                if msgs and isinstance(last_msg, dict):
-                    # Decoded without the special tokens, the way the template
-                    # writes a message: ``seq.decoded`` keeps the closing
-                    # ``<|im_end|>``, and putting that in the content put it in
-                    # the problem statements ex13 handed to solvers -- 7 of 7 of
-                    # them ended in a literal '<|im_end|>'.
-                    tok = getattr(self.template, 'tokenizer', None)
-                    if tok is not None and seq.tokens:
-                        last_msg['content'] = tok.decode(seq.tokens, skip_special_tokens=True)
-                    else:
-                        last_msg['content'] = seq.decoded or ''
-                    last_msg.pop('tool_calls', None)
-
-            # Let the harness normalize the assistant turn's message metadata
-            # (tool-call ids, content shape) without touching the tokens the
-            # ledger just banked.
-            if harness is not None:
-                self._harness_after_generate(harness, pif, seq.decoded or '', tool_calls)
-
-            # 3. Termination conditions
-            # A reply cut off at ``max_tokens`` is truncated in exactly the sense
-            # the flag names, and consumers read the flag to tell a trajectory
-            # that finished from one that ran out of room: a difficulty
-            # measurement counting such an attempt as a genuine failure blames
-            # the task for the token budget. Tool calls the cut reply happens to
-            # contain are still not dispatched -- the turn never got to decide it
-            # was done emitting them.
-            if seq.stop_reason == 'length':
-                truncated = True
-                break
-
-            # 3a. Sequence-length cap.
-            if ledger.full():
-                truncated = True
-                break
-
-            if not tool_calls:
-                # Markup that did not parse is the model asking for a tool, not
-                # declining one -- ending here tells it nothing and throws the
-                # turn away. Hand back the parser's own reason and let it write
-                # the call again. Not after a follow-up: tools are withdrawn
-                # there on purpose (see ``followup_fn``), so a reply that looks
-                # like a call is meant to be read as text.
-                parse_errors = ([] if followups else self.template.tool_call_errors(seq.decoded or ''))
-                if parse_errors and malformed_turns < self.max_malformed_retries:
-                    malformed_turns += 1
-                    if not ledger.observe([_malformed_tool_message(parse_errors)]):
-                        truncated = True
-                        break
-                    continue
-                # The episode is over as far as the model is concerned. Give the
-                # caller one chance to say otherwise -- see ``followup_fn`` for
-                # why this is not a second rollout.
-                if grant_followup():
-                    continue
-                break
-
-            if ledger.turns >= self.max_turns:
-                # Out of tool turns, not out of episode: the stages that read the
-                # end state can still run on what was built.
-                tool_stop = 'max_turns'
-                if grant_followup():
-                    continue
-                truncated = True
-                break
-
-            malformed_turns = 0
-
-            # 4. This turn's calls, appended as an append-only bridge of tool
-            #    messages the model did not write.
-            if tool_manager is None:
-                raise ValueError('the model emitted tool_calls but this trajectory has no ToolManager')
-            observations = self._run_tools(tool_manager, tool_calls)
-            if self.stop_after_stuck_turns:
-                keys = [_call_key(tc) for tc in tool_calls]
-                all_repeats = bool(keys) and all(k in seen_calls for k in keys)
-                seen_calls.update(keys)
-                all_errors = bool(observations) and all(is_error_observation(o) for o in observations)
-                if all_errors or all_repeats:
-                    stuck_turns += 1
-                else:
-                    stuck_turns = 0
-
-            if harness is not None:
-                tool_messages = self._harness_tool_messages(harness, ledger.input_feature, observations, tool_calls)
-            else:
-                tool_messages = _default_tool_messages(tool_calls, observations)
-            overflowed = not ledger.observe(tool_messages)
-            if overflowed:
-                # Trajectory exceeded max_length.
-                truncated = True
-            else:
-                pif = ledger.input_feature
-            # Checked after the messages are appended, so the turns that ended
-            # the episode are in the trajectory the caller reads.
-            if self.stop_after_stuck_turns and stuck_turns >= self.stop_after_stuck_turns:
-                stuck_stop = True
-                tool_stop = 'stuck'
-                # Same as the turn limit: the tool phase is over, the state it
-                # left is not, so the stages still get their turn.
-                if not overflowed and grant_followup():
-                    continue
-                truncated = True
-                break
-            if overflowed:
-                break
-
-        # 5. Merge pif fields into the trajectory dict at TOP LEVEL so downstream
-        #    consumers (VLLMSampler with ``'input_ids' in inputs``) see an encoded
-        #    InputFeature and skip re-encoding. The ledger audits its own account
-        #    on the way out -- one logprob per trainable token, or it raises.
-        out = ledger.merge(
-            trajectory,
-            turns=ledger.turns,
-            stop_reason=stop_reason,
-            truncated=truncated,
-            # ``truncated`` says something was cut off; these two say what ended
-            # the tool-calling part, which is a different question -- an episode
-            # can run out of turns, be handed a follow-up stage, and finish it.
-            stuck_stop=stuck_stop,
-            tool_stop=tool_stop,
-            followups=followups,
+                checks = checks_from_dicts(traj.get('checks'))
+            except Exception as exc:
+                raise EpisodeError(f'episode {ep.episode_id!r}: malformed checks column: {exc}') from exc
+            workspace = (
+                self.env.workspace(ep.episode_id) if self.env is not None else str(traj.get('workspace') or ''))
+            report = run_checks(
+                checks,
+                CheckContext(
+                    workspace=workspace, final_answer=_final_answer(traj), env=self.env, episode_id=ep.episode_id))
+            check_score = float(report.score)
+        env_reward: Optional[float] = None
+        if self.env is not None and ep.env_open:
+            env_reward = self.env.close(ep.episode_id)
+            ep.env_open = False
+        if ep.sandbox_reward is not None:
+            # Scores the sandbox asked for are env rewards too, folded the same way.
+            env_reward = float(env_reward or 0.0) + ep.sandbox_reward
+        self._discard(ep.episode_id)
+        # rewards.env / rewards.check are the rollout's own keys; rewards.env lands only when
+        # close actually scored (None means "no reward", not a zero score).
+        rewards = dict(traj.get('rewards') or {})
+        if env_reward is not None:
+            rewards['env'] = float(env_reward)
+        if check_score is not None:
+            rewards['check'] = check_score
+        traj['rewards'] = rewards
+        if episode_end is not None:
+            traj['episode_end'] = episode_end
+        for row in ep.closed_rows:
+            # The frozen rows carry the episode's env reward too: the reward keys belong to
+            # the episode, and every row of it carries the same ones.
+            row_rewards = dict(row.get('rewards') or {})
+            if env_reward is not None:
+                row_rewards['env'] = float(env_reward)
+            if check_score is not None:
+                row_rewards['check'] = check_score
+            row['rewards'] = row_rewards
+        rows = list(ep.closed_rows) + [traj]
+        _dump_rollout_rows(ep.episode_id, rows)
+        extra = {
+            key: traj[key]
+            for key in ('stuck_stop', 'tool_stop', 'followups', 'segments', 'agent_exit_code', 'error') if key in traj
+        }
+        if isinstance(episode_end, dict):
+            extra.update(episode_end)
+        elif episode_end is not None:
+            extra['episode_end'] = episode_end
+        prompt_tokens = response_tokens = 0
+        coded = False
+        row_lengths: list = []
+        for row in rows:
+            input_ids = row.get('input_ids') or []
+            response = row.get('response_token_ids') or []
+            coded = coded or bool(input_ids)
+            prompt_tokens += len(input_ids) - len(response)
+            response_tokens += len(response)
+            row_lengths.append((len(input_ids) - len(response), len(response)))
+        if coded:
+            # Per-row lengths ride the status so each delivered row gets its own facts;
+            # episode totals would repeat on every row and skew batch metrics.
+            extra['row_token_lengths'] = row_lengths
+        sample = RolloutStatus(
+            episode_id=ep.episode_id,
+            # The episode's turns, not the last segment's: every row carries its own segment's
+            # banked turns, and the episode is the unit that ran.
+            turns=sum(int(row.get('turns') or 0) for row in rows),
+            done=True,
+            stop_reason=ep.stop_reason,
+            truncated=bool(ep.truncated),
+            token_lengths=(prompt_tokens, response_tokens) if coded else None,
+            routing_exported=traj.get('routed_experts') is not None,
+            env_reward=float(env_reward) if env_reward is not None else 0.0,
+            extra=extra,
         )
-        if generation_error is not None:
-            out['error'] = generation_error
-        return out
+        return rows, sample
 
-    # ------------------------------------------------------------------ private
+    def _continue(self, ep: _Episode) -> tuple[list, RolloutStatus]:
+        """The episode goes on: return its message view as the one row of an unfinished step."""
+        return [self._view(ep)], RolloutStatus(
+            episode_id=ep.episode_id, turns=ep.ledger.turns, stop_reason=ep.stop_reason)
 
-    @staticmethod
-    def _harness_after_generate(harness, pif: Dict[str, Any], decoded: str, tool_calls) -> None:
-        """Swap the harness-shaped assistant message onto the banked turn.
+    def _view(self, ep: _Episode) -> Trajectory:
+        view = dict(ep.trajectory)
+        if ep.ledger is not None:
+            view['messages'] = ep.ledger.messages
+            view['tools'] = ep.ledger.tools
+        view['turns'] = ep.ledger.turns if ep.ledger is not None else 0
+        view['followups'] = ep.followups
+        return view
 
-        The ledger owns the ids; only the human-readable last message is
-        replaced. The harness is handed the turns *before* this reply and
-        appends its own normalized assistant, whose shaped form we take back.
-        """
-        msgs = list(pif.get('messages') or [])
-        if not msgs:
+    def _discard(self, episode_id: Optional[str]) -> None:
+        """Forget the episode: fail its queued requests, end its agent and env session."""
+        if not episode_id:
             return
-        prior = msgs[:-1]
-        shaped = harness.after_generate({'messages': list(prior), 'tools': pif.get('tools')}, decoded, tool_calls)
-        shaped_msgs = (shaped or {}).get('messages') or []
-        if len(shaped_msgs) > len(prior):
-            pif['messages'][-1] = shaped_msgs[len(prior)]
+        with self._lock:
+            ep = self._episodes.pop(episode_id, None)
+        if ep is None:
+            return
+        # Set before anything that can block: ``_open`` may be inside ``env.reset`` at this moment and has
+        # to see the flag the instant that call returns.
+        ep.discarded = True
+        if ep.requests is not None and self._policy_endpoint is not None:
+            self._policy_endpoint.close(episode_id)
+        if self.env is not None:
+            ep.env_open = False
+            try:
+                # Unconditional close: env_open is only set after reset returns, and Env.close is
+                # idempotent, so this also covers episodes discarded while reset was waiting.
+                self.env.close(episode_id)
+            except Exception:  # noqa
+                logger.warning(f'closing the env session of episode {episode_id!r} failed.', exc_info=True)
 
-    @staticmethod
-    def _harness_tool_messages(harness, pif: Dict[str, Any], observations, tool_calls):
-        """This turn's tool messages, framed by the harness (append-only tail).
+    def _release_idle(self) -> None:
+        now = time.monotonic()
+        with self._lock:
+            idle = [
+                episode_id for episode_id, ep in self._episodes.items()
+                if not ep.busy and now - ep.touched > self.episode_idle_timeout
+            ]
+        for episode_id in idle:
+            logger.warning(f'releasing episode {episode_id!r}: no step for over {self.episode_idle_timeout:.0f}s.')
+            self._discard(episode_id)
 
-        Falls back to the default framing when the harness appended nothing.
+    # ------------------------------------------------------------------ helpers
+
+    def _params(self, params: SamplingParams) -> SamplingParams:
+        """One episode's per-generation params: one sample, and old_logps whenever there are tokens."""
+        if params.num_samples != 1:
+            # n>1 would fork the conversation at turn 1, and a forked trajectory has no
+            # defined continuation: run the trajectory several times instead.
+            raise ValueError(f'MultiTurnRollout supports num_samples=1 only, got {params.num_samples}')
+        if self.template is not None and not params.logprobs:
+            params = replace(params, logprobs=1)
+        return params
+
+    def _episode_params(self, traj: Trajectory) -> SamplingParams:
+        override = user_data_get(traj.get('user_data'), 'sampling_params')
+        params = (
+            self.sampling_params if not override else self._params(replace(self.sampling_params, **dict(override))))
+        # Derive a per-request seed from the episode's (group_key, sample_index) identity so a
+        # group's samples differ; an explicit user_data seed wins, no identity stays unseeded.
+        if self._base_seed is not None and not (override and 'seed' in dict(override)):
+            derived = self._derive_seed(traj)
+            if derived is not None:
+                params = replace(params, seed=derived)
+        return params
+
+    def _derive_seed(self, traj: Trajectory) -> int | None:
+        """A per-(group, sample, attempt) seed: crc32 of the identity; ``group_attempt`` ensures a regenerated group
+        draws different seeds.
         """
-        prior = list(pif.get('messages') or [])
-        shaped = harness.after_tools({'messages': list(prior), 'tools': pif.get('tools')}, observations, tool_calls)
-        shaped_msgs = (shaped or {}).get('messages') or []
-        tail = shaped_msgs[len(prior):]
-        return tail or _default_tool_messages(tool_calls, observations)
+        import zlib
+        group_key = traj.get('group_key')
+        sample_index = traj.get('sample_index')
+        if group_key is None or sample_index is None:
+            return None
+        try:
+            identity = f'{int(group_key)}:{int(sample_index)}:{int(traj.get("group_attempt") or 0)}'.encode()
+        except (TypeError, ValueError):
+            return None
+        return (self._base_seed + zlib.crc32(identity)) & 0x7FFFFFFF
+
+    def _new_ledger(self, label: str):
+        """The episode account: token-level with a template, message-level without one."""
+        if self.template is None:
+            return MessageLedger(label=label, max_tokens=self.max_trajectory_tokens)
+        return TurnLedger(
+            self.template, label=label, max_tokens=self.max_trajectory_tokens, backend=self._template_backend)
 
     @staticmethod
-    def _run_tools(tool_manager: ToolManager, tool_calls: List[Dict[str, Any]]) -> List[str]:
-        """Run one turn's calls, through ``call_many`` when the manager has it.
+    def _with_observation(trajectory: Trajectory, result: Any) -> Trajectory:
+        """The opening, with the env's first observation appended as a user message."""
+        observation = getattr(result, 'observation', None)
+        if not observation:
+            return trajectory
+        trajectory = dict(trajectory)
+        trajectory['messages'] = list(trajectory.get('messages') or []) + [{'role': 'user', 'content': observation}]
+        return trajectory
 
-        A turn's calls go together because they share one Env round trip
-        (``Env.step_batch``). Calls from *different* trajectories no longer meet
-        here -- each episode has its own thread and, in the sandbox case, its own
-        Env -- so there is nothing left to group across.
+    def _episode_tools(self, episode_id: str) -> Optional[ToolManager]:
+        """The shared tools plus, with an env, the env's tools bound to this episode's session."""
+        manager = self.tool_manager.copy() if self.tool_manager is not None else None
+        if self.env is None:
+            return manager
+        infos = self._env_tool_infos
+        if not infos:
+            # Read after the first reset: an env may only know its tools once a session is up.
+            infos = self._env_tool_infos = list(self.env.tools() or [])
+        if not infos:
+            return manager
+        manager = manager if manager is not None else ToolManager()
+        for tool in EnvTool.from_env(self.env, episode_id, infos):
+            manager.register(tool)
+        return manager
 
-        A manager that answers with fewer results than calls leaves the rest
-        empty rather than shifting them onto the wrong call.
+    def _generate(self, ep: _Episode, ledger, params: SamplingParams) -> SampledSequence:
+        """One generation for the episode, from the sampler or the ``response_callback``."""
+        if self.response_callback is not None:
+            seq = self.response_callback(self._view(ep), ledger.input_feature, params)
+        else:
+            responses = self.sampler.sample([ledger.input_feature],
+                                            sampling_params=params,
+                                            session_id=ep.episode_id,
+                                            **self._adapter_kwargs)
+            seq = _single_sequence(responses)
+        if not isinstance(seq, SampledSequence):
+            raise TypeError(f'expected SampledSequence, got {type(seq).__name__}')
+        if seq.stop_reason == 'error' and not seq.tokens:
+            raise APIGenerationError(seq.decoded or 'sampler returned an error without generated tokens')
+        return seq
+
+    @staticmethod
+    def _run_tools(tool_manager: ToolManager, tool_calls: list[dict[str, Any]]) -> list[str]:
+        """Run one turn's calls together (one Env round trip per session); missing results stay empty rather than
+        shifting onto the wrong call.
         """
         if hasattr(tool_manager, 'call_many'):
             contents = tool_manager.call_many(tool_calls)
@@ -660,3 +964,488 @@ class MultiTurnRollout(Rollout):
         for i, content in enumerate(contents[:len(tool_calls)]):
             obs[i] = '' if content is None else str(content)
         return obs
+
+    # ---------------------------------------------------------------- tool loop
+
+    def _tool_step(self, ep: _Episode) -> tuple[list, RolloutStatus]:
+        """One generation and, when it called tools, their round."""
+        ledger = ep.ledger
+        ep.spent += 1
+
+        # The turn's budget must fit under max_length: with turns banked, end truncated;
+        # on the first turn cap the budget, and no room at all means no sample to make.
+        params = ep.params
+        if ledger.unfit(params):
+            if ledger.turns:
+                ep.truncated = True
+                return self._finish_tool_episode(ep)
+            params = ledger.capped_turn_params(params)
+            if params is None:
+                raise EpisodeError(f'episode {ep.episode_id!r}: the prompt leaves no room for a generated token.')
+
+        try:
+            seq = self._generate(ep, ledger, params)
+        except APIGenerationError as error:
+            if not ledger.turns:
+                raise EpisodeError(f'episode {ep.episode_id!r}: the first generation failed: {error}') from error
+            ep.stop_reason = STOP_GENERATION_ERROR
+            ep.error = str(error)
+            ep.truncated = True
+            return self._finish_tool_episode(ep)
+
+        ledger.record(seq)
+        ep.stop_reason = seq.stop_reason
+
+        msgs = ledger.messages
+        last_msg = msgs[-1] if msgs else None
+        tool_calls = last_msg.get('tool_calls') if isinstance(last_msg, dict) else None
+        if not tool_calls:
+            tool_calls = ledger.parse_tool_call(seq.decoded or '')
+        if ep.followups:
+            # Tools are withdrawn once a follow-up was appended: those stages write text
+            # about the state as it is, and a code block in a reply parses as a call.
+            tool_calls = None
+            if isinstance(last_msg, dict):
+                message = dict(last_msg)
+                message['content'] = ledger.decode_tokens(seq)
+                message.pop('tool_calls', None)
+                ledger.replace_last_message(message)
+
+        # A reply cut off at max_tokens is truncated in exactly the sense the flag names;
+        # tool calls it happens to contain are not dispatched.
+        if seq.stop_reason in ('length', 'abort', 'error') or ledger.full():
+            ep.truncated = True
+            return self._finish_tool_episode(ep)
+
+        if not tool_calls:
+            # Unparsable markup is the model asking for a tool: hand back the parser's reason
+            # and retry; not after a follow-up, where a call-looking reply is text.
+            parse_errors = [] if ep.followups else ledger.tool_call_errors(seq.decoded or '')
+            if parse_errors:
+                if ep.malformed >= self.max_malformed_retries:
+                    raise EpisodeError(f'episode {ep.episode_id!r}: tool-call markup still malformed after '
+                                       f'{ep.malformed} retries: {"; ".join(parse_errors)}')
+                ep.malformed += 1
+                if not ledger.observe([_malformed_tool_message(parse_errors)]):
+                    ep.truncated = True
+                    return self._finish_tool_episode(ep)
+                return self._next_turn(ep)
+            if self._grant_followup(ep):
+                return self._next_turn(ep)
+            return self._finish_tool_episode(ep)
+
+        if ledger.turns >= self.max_turns:
+            # Out of tool turns, not out of episode: the stages that read the end
+            # state can still run on what was built.
+            ep.tool_stop = 'max_turns'
+            if self._grant_followup(ep):
+                return self._next_turn(ep)
+            ep.truncated = True
+            return self._finish_tool_episode(ep)
+
+        ep.malformed = 0
+        if ep.tool_manager is None:
+            raise ValueError('the model emitted tool_calls but this rollout has no tools (tool_manager= or env=).')
+        observations = self._run_tools(ep.tool_manager, tool_calls)
+        if self.stop_after_stuck_turns:
+            keys = [_call_key(tc) for tc in tool_calls]
+            all_repeats = bool(keys) and all(k in ep.seen_calls for k in keys)
+            ep.seen_calls.update(keys)
+            all_errors = bool(observations) and all(is_error_observation(o) for o in observations)
+            ep.stuck = ep.stuck + 1 if all_errors or all_repeats else 0
+
+        overflowed = not ledger.observe(_default_tool_messages(tool_calls, observations))
+        if overflowed:
+            ep.truncated = True
+        # Checked after the messages are appended, so the turns that ended the episode
+        # are in the trajectory.
+        if self.stop_after_stuck_turns and ep.stuck >= self.stop_after_stuck_turns:
+            ep.stuck_stop = True
+            ep.tool_stop = 'stuck'
+            if not overflowed and self._grant_followup(ep):
+                return self._next_turn(ep)
+            ep.truncated = True
+            return self._finish_tool_episode(ep)
+        if overflowed:
+            return self._finish_tool_episode(ep)
+        return self._next_turn(ep)
+
+    def _next_turn(self, ep: _Episode) -> tuple[list, RolloutStatus]:
+        """Another generation is due -- unless the budget is spent, which ends the episode here."""
+        if ep.spent >= ep.budget:
+            return self._finish_tool_episode(ep)
+        return self._continue(ep)
+
+    def _finish_tool_episode(self, ep: _Episode) -> tuple[list, RolloutStatus]:
+        # ``truncated`` says something was cut off; these say what ended the tool-calling
+        # part -- an episode can run out of turns, be handed a follow-up, and finish it.
+        return self._finish(ep, stuck_stop=ep.stuck_stop, tool_stop=ep.tool_stop, followups=ep.followups)
+
+    def _grant_followup(self, ep: _Episode) -> bool:
+        """Ask for one more stage; True when the episode carries on. Each granted follow-up buys one extra generation.
+        """
+        if self.followup_fn is None or ep.followups >= MAX_FOLLOWUPS:
+            return False
+        ledger = ep.ledger
+        followup = self.followup_fn(
+            ledger.merge(ep.trajectory, turns=ledger.turns, stop_reason=ep.stop_reason, truncated=ep.truncated),
+            ep.followups)
+        if followup is None:
+            return False
+        text, next_params = followup if isinstance(followup, tuple) else (followup, None)
+        if not ledger.observe([{'role': 'user', 'content': text}]):
+            ep.truncated = True
+            return False
+        # Follow-up stages are answers, so a backend must not see tool schemas.
+        ledger.clear_tools()
+        ep.followups += 1
+        ep.budget += 1
+        if next_params is not None:
+            ep.params = self._params(next_params)
+        return True
+
+    # ------------------------------------------------------------ agent program
+
+    def _endpoint(self) -> PolicyEndpoint:
+        # Under a lock: two episodes finding the endpoint down at once would race to bind it.
+        with self._endpoint_lock:
+            if self._policy_endpoint is None:
+                protocol = self.harness.protocol if self.harness is not None else 'chat'
+                endpoint = ENDPOINTS[protocol](
+                    # ``path``: a name may hold ``/`` (a model id).
+                    routes={
+                        '/v1/rewards/{name:path}': self._score
+                    } if self.scorers else None)
+                endpoint.start()
+                self._policy_endpoint = endpoint
+            return self._policy_endpoint
+
+    def _score(self, episode_id: str, path: dict[str, str], payload: dict) -> dict:
+        """One sandbox scoring request: the named scorer over the row it sent; the score joins the episode's reward."""
+        name = path['name']
+        if name not in self.scorers:
+            raise KeyError(f'reward {name!r}')
+        score = self.scorers[name]([payload]).result()[0]
+        if score is None:
+            raise ValueError(f'reward {name!r} returned no score for this request.')
+        with self._lock:
+            episode = self._episodes.get(episode_id)
+            if episode is None:
+                raise KeyError(f'episode {episode_id!r}')
+            episode.sandbox_reward = (episode.sandbox_reward or 0.0) + score
+        return {'score': score}
+
+    def _start_agent(self, ep: _Episode) -> None:
+        """Start the program in the episode's session; its requests arrive on ``ep.requests``."""
+        endpoint = self._endpoint()
+        # The API key IS the episode id: it is how a request finds its episode.
+        ep.requests = endpoint.open(ep.episode_id)
+        command = self.harness.command(
+            task=self.harness.task(ep.trajectory),
+            base_url=endpoint.base_url,
+            api_key=ep.episode_id,
+            workspace=self.env.workspace(ep.episode_id) or '',
+        )
+        ep.deadline = time.monotonic() + self.harness.timeout + _AGENT_GRACE
+        requests = ep.requests
+
+        def run() -> None:
+            try:
+                # A full third-party runtime, not a model-written tool script: skip the tool-script
+                # memory cap; containment is the harness timeout passed here.
+                ep.exit = self.env.run_script(
+                    ep.episode_id, command, interpreter='shell', timeout=self.harness.timeout, cap_memory=False)
+            except BaseException as error:  # noqa # reported by the step that reads the exit
+                ep.exit = (None, f'{type(error).__name__}: {error}')
+            finally:
+                requests.put(_AGENT_EXITED)
+
+        threading.Thread(target=run, name=f'agent-{ep.episode_id[:8]}', daemon=True).start()
+
+    def _harness_step(self, ep: _Episode) -> tuple[list, RolloutStatus]:
+        """Answer the agent's next request, or end the episode when the program exited."""
+        wait = max(ep.deadline - time.monotonic(), 0.0)
+        _record_dispatch_probe('harness_wait', ep.episode_id, wait=wait)
+        try:
+            item = ep.requests.get(timeout=wait)
+        except queue.Empty:
+            _record_dispatch_probe('harness_timeout', ep.episode_id)
+            raise EpisodeError(f'episode {ep.episode_id!r}: the agent did not finish within '
+                               f'{self.harness.timeout:.0f}s.') from None
+        _record_dispatch_probe('harness_item', ep.episode_id, exited=item is _AGENT_EXITED)
+        if item is _AGENT_EXITED:
+            return self._agent_exited(ep)
+        try:
+            result = self._serve(ep, item)
+            _record_dispatch_probe('harness_served', ep.episode_id)
+            return result
+        except BaseException as error:
+            _record_dispatch_probe('harness_serve_error', ep.episode_id, error=f'{type(error).__name__}: {error}')
+            if not item.reply.done():
+                item.reply.set_exception(error)
+            raise
+
+    def _agent_exited(self, ep: _Episode) -> tuple[list, RolloutStatus]:
+        code, output = ep.exit or (None, '')
+        tail = (output or '')[-_OUTPUT_TAIL:]
+        if ep.ledger is None:
+            # Wrong config, a crash before the first call, or a config that overrode the key.
+            raise EpisodeError(f'episode {ep.episode_id!r}: the agent exited ({code}) without calling the '
+                               f'endpoint:\n{tail}')
+        if code != 0:
+            raise EpisodeError(f'episode {ep.episode_id!r}: the agent exited with {code}:\n{tail}')
+        ep.stop_reason = STOP_NO_TOOL
+        return self._finish(ep, segments=ep.segments, agent_exit_code=code)
+
+    def _open_segment(self, ep: _Episode, request: EndpointRequest):
+        """Start a fresh segment from what the agent sent; freeze the old one under collect (a rewritten history admits
+        no append).
+        """
+        if self.segment_policy == 'collect' and ep.ledger is not None:
+            # The written-out segment freezes here: merge it into its own row now; the
+            # episode's other rows join it when the episode ends.
+            ep.closed_rows.append(
+                ep.ledger.merge(
+                    ep.trajectory, turns=ep.ledger.turns, truncated=False, segment_index=len(ep.closed_rows)))
+        ledger = self._new_ledger(f'{ep.episode_id}#{ep.segments}')
+        ledger.open({'messages': list(request.messages)}, tools=list(request.tools))
+        return ledger
+
+    def _serve(self, ep: _Episode, request: EndpointRequest) -> tuple[list, RolloutStatus]:
+        """Sample one reply to the agent's request, record it, and answer the request."""
+        canonical = [_canonical(message) for message in request.messages]
+        tools_key = json.dumps(request.tools, sort_keys=True, ensure_ascii=False)
+        ledger = ep.ledger
+        if (ep.last_reply is not None and tools_key == ep.tools_key and canonical and canonical == ep.sent[:-1]):
+            # A retry re-sending the same request: answer with the reply it never saw,
+            # without sampling, recording or swapping the ledger.
+            request.reply.set_result(dict(ep.last_reply))
+            return self._continue(ep)
+        if (ledger is not None and ep.last_reply is not None and ep.last_reply.get('finish_reason') == 'length'
+                and tools_key == ep.tools_key and canonical and canonical == ep.sent):
+            # Continue-on-length: detect against the WIRE view (ep.sent), not ledger.messages
+            # (the agent echoes marker-stripped content); extend the open turn, never re-encode.
+            return self._continue_generation(ep, request, canonical, tools_key)
+        merged_extends = False
+        if ep.merged_content is not None and ledger is not None and tools_key == ep.tools_key and canonical:
+            # Reconstruct the agent's merged view of a split turn; canonicalise it with the same
+            # whitespace strip _canonical applies, or a merge reads as a rewrite.
+            merged_view = ep.sent[:ep.split_start] + [('assistant', ep.merged_content.strip(), ep.sent[-1][2], '')]
+            if (ep.last_reply is not None and ep.last_reply.get('finish_reason') == 'length'
+                    and canonical == merged_view):
+                # Still truncated after the merge: continue the same turn again.
+                return self._continue_generation(ep, request, canonical, tools_key)
+            if len(canonical) > len(merged_view) and canonical[:len(merged_view)] == merged_view:
+                # Merged turn plus environment additions: append onto the SAME ledger so the
+                # banked assistant turn keeps its sampled tokens.
+                if not ledger.observe(request.messages[len(merged_view):]):
+                    return self._end_agent_truncated(ep, request)
+                ep.merged_content = None
+                merged_extends = True
+        noise = None
+        if self.harness is not None and not merged_extends:
+            noise = self.harness.noise_reply(request.messages, request.tools, request.params)
+        extends = merged_extends or (ledger is not None and tools_key == ep.tools_key and len(canonical) > len(ep.sent)
+                                     and canonical[:len(ep.sent)] == ep.sent)
+        if noise is not None:
+            # Housekeeping traffic: the harness's reply answers verbatim, costs no sampling,
+            # and rides the account masked.
+            message = noise.get('message') or {'role': 'assistant', 'content': ''}
+            if extends:
+                if not ledger.observe(request.messages[len(ep.sent):] + [message]):
+                    return self._end_agent_truncated(ep, request)
+            else:
+                # A rewrite the harness's filter caught: swap the segment as a generation request
+                # would and record the reply onto the fresh segment.
+                ledger = self._open_segment(ep, request)
+                ep.ledger = ledger
+                ep.segments += 1
+                if not ledger.observe([message]):
+                    return self._end_agent_truncated(ep, request)
+            ep.sent = canonical + [_canonical(message)]
+            ep.tools_key = tools_key
+            ep.last_reply = noise
+            request.reply.set_result(dict(noise))
+            return self._continue(ep)
+        if extends:
+            # Token-in: what the agent added since our last reply is the environment's,
+            # appended masked; a merged continuation already observed its suffix above.
+            if not merged_extends and not ledger.observe(request.messages[len(ep.sent):]):
+                return self._end_agent_truncated(ep, request)
+        else:
+            # The first request, or a history the agent rewrote (compacted, dropped a
+            # turn): no append expresses it, so a fresh segment starts from what it sent.
+            ledger = self._open_segment(ep, request)
+
+        # Same length rule as the tool loop: a segment with turns banked ends truncated, a
+        # fresh one gets its first budget capped to the room left.
+        params = self._request_params(ep, request.params)
+        if ledger.unfit(params):
+            capped = None if ledger.turns else ledger.capped_turn_params(params)
+            if capped is None:
+                if ep.ledger is None:
+                    raise EpisodeError(f'episode {ep.episode_id!r}: the prompt leaves no room for a generated token.')
+                # Ends on the last recorded segment (a rewritten history with no room never became one).
+                return self._end_agent_truncated(ep, request)
+            params = capped
+
+        prompt_tokens = len(ledger.input_feature.get('input_ids') or [])
+        try:
+            seq = self._generate(ep, ledger, params)
+        except APIGenerationError as error:
+            raise EpisodeError(f'episode {ep.episode_id!r}: generation failed: {error}') from error
+        ledger.record(seq)
+        if ledger is not ep.ledger:
+            ep.ledger = ledger
+            ep.segments += 1
+        ep.stop_reason = seq.stop_reason
+        if seq.stop_reason in ('abort', 'error'):
+            ep.truncated = True
+            request.reply.set_exception(APIGenerationError(f'generation terminated with {seq.stop_reason}'))
+            return self._finish(ep, segments=ep.segments)
+
+        # Decoded off the sampled ids rather than taken from ``seq.decoded``, which keeps
+        # the template's end-of-turn marker -- a marker the agent would write into its files.
+        text = ledger.decode_tokens(seq)
+        parsed = ledger.parse_tool_call(text)
+        message = assistant_message(text, parsed, self.template.clean_tool_call(text) if parsed else text)
+        ep.sent = canonical + [_canonical(message)]
+        ep.tools_key = tools_key
+        ep.last_reply = {
+            'message': message,
+            'finish_reason': 'tool_calls' if parsed else ('length' if seq.stop_reason == 'length' else 'stop'),
+            'usage': {
+                'prompt_tokens': prompt_tokens,
+                'completion_tokens': len(seq.tokens or []),
+            },
+        }
+        request.reply.set_result(dict(ep.last_reply))
+        if ledger.full():
+            ep.truncated = True
+            return self._finish(ep, segments=ep.segments)
+        return self._continue(ep)
+
+    def _fold_merged(self, text: str) -> str:
+        """Fold one piece of a split turn the way the agent folds its merged view (``CliAgent.echo_fold``; raw
+        concatenation without a harness).
+        """
+        return self.harness.echo_fold(text) if self.harness is not None else text
+
+    def _continue_generation(self, ep: _Episode, request: EndpointRequest, canonical: list,
+                             tools_key: str) -> tuple[list, RolloutStatus]:
+        """Extend the open assistant turn: the agent asked for more of a length-truncated reply.
+
+        Generates from the ledger's current state (no re-encode, no new segment); the reply
+        carries only the continuation. Tool calls parse on the merged text since a call may
+        complete across the boundary.
+        """
+        ledger = ep.ledger
+        params = self._request_params(ep, request.params)
+        if ledger.unfit(params):
+            # The turn is already banked: no room ends the episode truncated, as in _serve.
+            return self._end_agent_truncated(ep, request)
+        prompt_tokens = len(ledger.input_feature.get('input_ids') or [])
+        prev_wire = ep.last_reply['message']
+        # Parse on the ledger's RAW contiguous text: the model generated it as one token
+        # stream, and a call completing across the boundary must read as it was sampled.
+        prev_raw = ledger.messages[-1].get('content') or ''
+        try:
+            seq = self._generate(ep, ledger, params)
+        except APIGenerationError as error:
+            raise EpisodeError(f'episode {ep.episode_id!r}: generation failed: {error}') from error
+        ledger.record_continuation(seq)
+        ep.stop_reason = seq.stop_reason
+        if seq.stop_reason in ('abort', 'error'):
+            ep.truncated = True
+            request.reply.set_exception(APIGenerationError(f'generation terminated with {seq.stop_reason}'))
+            return self._finish(ep, segments=ep.segments)
+        text = ledger.decode_tokens(seq)
+        parsed = ledger.parse_tool_call(prev_raw + text)
+        message = assistant_message(text, parsed, self.template.clean_tool_call(text) if parsed else text)
+        if ep.merged_content is None:
+            ep.split_start = len(ep.sent) - 1
+            ep.merged_content = self._fold_merged(prev_wire.get('content') or '')
+        # The fold applies the agent's own rule that _serve's recognition reads -- one rule
+        # on both sides.
+        ep.merged_content = self._fold_merged(ep.merged_content + (message.get('content') or ''))
+        ep.sent = canonical + [_canonical(message)]
+        ep.tools_key = tools_key
+        ep.last_reply = {
+            'message': message,
+            'finish_reason': 'tool_calls' if parsed else ('length' if seq.stop_reason == 'length' else 'stop'),
+            'usage': {
+                'prompt_tokens': prompt_tokens,
+                'completion_tokens': len(seq.tokens or []),
+            },
+        }
+        request.reply.set_result(dict(ep.last_reply))
+        if ledger.full():
+            ep.truncated = True
+            return self._finish(ep, segments=ep.segments)
+        return self._continue(ep)
+
+    def _end_agent_truncated(self, ep: _Episode, request: EndpointRequest) -> tuple[list, RolloutStatus]:
+        """No room for the request: end on what is recorded (closing the session ends the agent)."""
+        request.reply.set_exception(RuntimeError(f'episode {ep.episode_id!r} reached its length limit'))
+        ep.truncated = True
+        return self._finish(ep, segments=ep.segments)
+
+    def _request_params(self, ep: _Episode, overrides: dict[str, Any]) -> SamplingParams:
+        """The agent may adjust decoding, but not what is trainable (logprobs stay forced)."""
+        if not overrides:
+            return ep.params
+        return self._params(replace(ep.params, **overrides))
+
+    # ------------------------------------------------------------------ stream
+
+    def _stream_episode(self, trajectory: Trajectory, params: SamplingParams, tool_manager: ToolManager | None):
+        """The streaming loop proper; the env session above is held for all of it."""
+        # Message-level accounting, template-aware so tool-call markup parses; the feature
+        # has no input_ids, so sample_stream re-encodes the whole trajectory each turn.
+        ledger = MessageLedger(label='stream', max_tokens=self.max_trajectory_tokens, template=self.template)
+        opening_tools = None
+        if 'tools' not in trajectory and tool_manager is not None:
+            opening_tools = list(tool_manager.tool_infos() or [])
+        ledger.open(trajectory, tools=opening_tools)
+
+        stop_reason: str | None = None
+        truncated = False
+        turns = 0
+        while turns < self.max_turns:
+            turns += 1
+            pieces: list[str] = []
+            finish: str | None = None
+            for delta, finish_reason in self.sampler.sample_stream(
+                    ledger.input_feature, params, adapter_path=self.adapter_path):
+                if delta:
+                    pieces.append(delta)
+                    yield StreamDelta(delta)
+                if finish_reason is not None:
+                    finish = finish_reason
+            text = ''.join(pieces)
+            stop_reason = finish or STOP_NO_TOOL
+            ledger.record(SampledSequence(stop_reason=stop_reason, tokens=[], decoded=text))
+            if finish == 'length':
+                # Cut off mid-reply: no tool call it was still emitting gets dispatched.
+                truncated = True
+                break
+            tool_calls = ledger.parse_tool_call(text)
+            if not tool_calls:
+                break
+            if turns >= self.max_turns:
+                # Out of turns: there is no further generation to read the results.
+                truncated = True
+                break
+            if tool_manager is None:
+                raise ValueError('the model emitted tool_calls but stream() has no tools (tool_manager= or env=).')
+            observations = self._run_tools(tool_manager, tool_calls)
+            yield StreamToolCall(names=_tool_call_names(tool_calls), observations=observations)
+            ledger.observe(_default_tool_messages(tool_calls, observations))
+        out = ledger.merge(trajectory, turns=ledger.turns, stop_reason=stop_reason, truncated=truncated)
+        yield StreamDone(out)
+
+
+__all__ = [
+    'EpisodeError', 'MAX_FOLLOWUPS', 'MultiTurnRollout', 'RolloutStatus', 'STOP_GENERATION_ERROR', 'STOP_LENGTH',
+    'STOP_MAX_TURNS', 'STOP_NO_TOOL', 'StreamDelta', 'StreamDone', 'StreamToolCall', 'is_error_observation'
+]

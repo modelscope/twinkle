@@ -1,5 +1,5 @@
 Loss Scale
-===============
+==========
 .. toctree::
    :maxdepth: 1
 

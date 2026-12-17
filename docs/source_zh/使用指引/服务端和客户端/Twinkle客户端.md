@@ -1,11 +1,11 @@
 # Twinkle 客户端
 
-Twinkle Client 是原生客户端，设计理念是：**将 `from twinkle import` 改为 `from twinkle_client import`，即可将本地训练代码迁移为远端调用，原有训练逻辑无需改动**。
+从客户端定义数据、训练目标和评测，Twinkle Server 负责运行模型、更新权重和保存检查点。连接服务需要地址、令牌和服务端公布的模型名。客户端可在 CPU 环境运行。
 
 ## 初始化
 
 ```python
-from twinkle import init_twinkle_client
+from twinkle_client import init_twinkle_client
 
 # 初始化客户端，连接到 Twinkle Server
 client = init_twinkle_client(
@@ -50,15 +50,17 @@ from twinkle.model import MultiLoraTransformersModel
 # DataLoader 和 Dataset 使用本地 twinkle 或远端 twinkle_client 均可
 from twinkle.dataloader import DataLoader        # 或 from twinkle_client.dataloader import DataLoader
 from twinkle.dataset import Dataset              # 或 from twinkle_client.dataset import Dataset
-from twinkle import init_twinkle_client
+from twinkle_client import init_twinkle_client
 
 client = init_twinkle_client(base_url=base_url, api_key=api_key)
 model = client.model(f'ms://{base_model}')
 ```
 
-训练循环、数据处理等逻辑完全不需要修改；推荐使用 `client.model(...)`，而不是直接构造 `MultiLoraTransformersModel(...)`，以确保模型包装器显式复用当前客户端的 transport、会话与认证上下文。
+使用 `client.model(...)` 绑定当前客户端的会话与认证。数据处理和训练循环可以沿用该模型服务支持的操作；迁移前核对 loss、优化器、调度器和恢复能力。
 
-## 完整训练示例（Transformers 后端）
+## SFT 训练示例
+
+本例需要启用 Qwen3.5-4B、LoRA、`CrossEntropyLoss` 和 `Adam` 的模型服务。
 
 ```python
 import dotenv
@@ -67,7 +69,7 @@ dotenv.load_dotenv('.env')
 from peft import LoraConfig
 from twinkle import get_logger
 from twinkle.dataset import DatasetMeta
-from twinkle import init_twinkle_client
+from twinkle_client import init_twinkle_client
 
 # DataLoader 和 Dataset 使用本地 twinkle 或远端 twinkle_client 均可
 from twinkle.dataloader import DataLoader
@@ -133,11 +135,8 @@ model.set_template('Qwen3_5Template')
 model.set_processor('InputProcessor', padding_side='right')
 model.set_loss('CrossEntropyLoss')
 
-# 设置优化器（如果服务器使用 Megatron 后端，仅支持 Adam 优化器）
+# 设置本例的优化器
 model.set_optimizer('Adam', lr=1e-4)
-
-# 设置学习率调度器（如果服务器使用 Megatron 后端，不支持 LR 调度器）
-# model.set_lr_scheduler('LinearLR')
 
 # Step 5: 恢复训练（可选）
 start_step = 0
@@ -173,15 +172,19 @@ for epoch in range(3):
     logger.info(f'Saved checkpoint: {twinkle_path}')
 
 # Step 8: 上传到 ModelScope Hub（可选）
-# 服务端始终在后台执行上传；当前调用会通过 future layer 等待上传完成或抛出失败。
-# 不要传 async_upload 或 poll_interval：两者仅为兼容旧调用保留，已废弃且无效果。
+# SDK 会在等待期间显示传输进度，完成后返回仓库 ID 和提交版本。
 # YOUR_USER_NAME = "your_username"
 # hub_model_id = f'{YOUR_USER_NAME}/twinkle-self-cognition'
-# model.upload_to_hub(
+# upload = model.upload_to_hub(
 #     checkpoint_dir=twinkle_path,
 #     hub_model_id=hub_model_id,
 # )
+# logger.info(f'Uploaded {upload.repo_id} at {upload.revision}')
 ```
+
+可传入 `on_progress` 回调，在自己的界面显示已传字节、总量、已提交字节和提交状态。ModelScope 在文件传完或批次提交后更新进度。Hub 去重时，已传字节可能小于已提交字节。服务端通过 `server` 安装选项获取上传依赖。
+
+如果需要断线后继续查询，调用 `model.upload_to_hub(..., client_upload_id=upload_id)` 前先保存一个唯一标识，例如 UUID。重连时使用相同的 Twinkle 凭据、标识、检查点和目标仓库。服务端仍保留该任务时，SDK 会继续等待或返回原有结果。如果任务已失败，使用新的标识发起上传。
 
 Twinkle Client 场景下，推荐的断点续训流程是：
 
@@ -191,110 +194,126 @@ Twinkle Client 场景下，推荐的断点续训流程是：
 
 完整示例可直接参考 `cookbook/client/twinkle/self_cognition.py`。
 
-## Megatron 后端的差异
+## 模型服务与训练能力
 
-使用 Megatron 后端时，客户端代码的主要差异：
+`client.model(...)` 使用统一的 HTTP 接口。模型名决定请求发往哪个服务，服务端配置决定该服务怎样运行。用 `client.get_server_capabilities().supported_models` 查看模型目录。当前返回的协议特性和限制属于服务级信息，模型支持哪些 loss、优化器和状态恢复仍需查该服务的说明。
 
-```python
-# Megatron 后端不需要显式设置 loss（由 Megatron 内部计算）
-# model.set_loss('CrossEntropyLoss')  # 不需要
+优先用 `forward_backward` 完成前反向，用 `forward_only` 做独立打分。部分服务将训练前反向融合执行，因而无法单独调用训练前向或反向。优化器和调度器也有不同的可用选项。运行教程前确认模型服务提供所需能力，训练循环按目标和数据编写即可。
 
-# 优化器和 LR 调度器使用 Megatron 内置默认值
-model.set_optimizer('default', lr=1e-4)
-model.set_lr_scheduler('default', lr_decay_steps=1000, max_lr=1e-4)
+## 客户端训练学习路线
+
+每章先回答一个训练问题，再看代码里哪条数据决定更新方向。固定一小批留出题，记录训练前后结果，再换成自己的任务。这种写法可以参考 Agentic-RL-Lab 的 OPSD 章节，它把做法、可运行步骤、逐 checkpoint 评测和结果局限放在一起。[Agentic-RL-Lab OPSD](https://github.com/datawhalechina/agentic-rl-lab/blob/main/experiments/opsd/readme.md)
+
+| 顺序 | 练习和模型 | 训练问题 | 先看什么 |
+|---|---|---|---|
+| 1. SFT | 自我认知微调（`cookbook/client/twinkle/self_cognition.py`），Qwen3.5-4B | 给定标准答案，模型学哪些 token？ | 检查助手回复的标签，比较同一组问题的输出。 |
+| 2. DPO（选学） | 偏好微调（`cookbook/client/twinkle/dpo.py`），Qwen3.5-4B | 同一道题有两个答案，怎样让模型偏向更好的那个？ | 检查成对回答，再测留出偏好对。 |
+| 3. GRPO | 短答案数学（`cookbook/client/twinkle/short_math_grpo.py`），Qwen3.5-4B | 只有答案的奖励，怎么决定哪些采样结果值得加强？ | 看一组同题回复的分数和 advantage，再查正确率与长度。 |
+| 4. 在线蒸馏 | [下方的短乘法练习](#client-online-distillation)，Qwen3.5-0.8B 学生，外部教师方法用 Qwen3.5-2B | 教师是谁、看到什么？它的分数怎样更新学生？ | 核对教师与学生打分的 token，再比较留出题。 |
+| 5. Agentic RL | [下方的 Blackjack](#client-async-grpo)，Qwen3.5-4B | 一次训练样本变成工具交互轨迹后，奖励和标签落在哪里？ | 先读一条含工具调用、观察和终局奖励的轨迹，再查完成率与环境奖励。 |
+
+用自己的任务串起这几章时，可以让 SFT 先教会输出格式或工具调用，再从该权重出发做奖励训练。保留同一批留出题，任务变化时先验证答案或工具结果，再调整奖励与模型。各示例可以独立运行。
+
+(client-online-distillation)=
+## 在线蒸馏入门
+
+`cookbook/client/twinkle/online_distillation.py` 用短乘法演示三种方法。以 `17 × 23` 为例，学生先生成自己的回答。GKD 在外部教师选出的候选 token 上比较两边的分布，OPD-RL 只比较实际选中 token 的 logprob，OPSD 让当前学生读完参考解法，再给原回答打分。三个方法共用采样、更新、发布和评测。先读 `train()` 看这条主线，再读 `distillation_signal()` 看信号如何构造。
+
+向服务管理员获取地址、令牌和兼容的模型服务。示例使用 `distill-student`（Qwen3.5-0.8B）。OPD-RL 和 GKD 另需 `distill-teacher`（冻结的 Qwen3.5-2B）。服务端参考配置位于 `cookbook/client/server/transformer/distillation.yaml`。
+
+在与本指南同一版本的仓库根目录安装客户端，填入管理员提供的地址、令牌和模型名：
+
+```bash
+python -m pip install -e . -e ./twinkle_cs/client
+export TWINKLE_SERVER_URL=https://your-twinkle-server
+export TWINKLE_SERVER_TOKEN=your-token
+python cookbook/client/twinkle/online_distillation.py --method opsd --model distill-student --steps 4
 ```
 
-其余数据处理、训练循环、检查点保存等代码完全相同。
+OPSD 从采样结果取原始回复 token，把它们连同带解法的提示交给服务端打分。参考 YAML 为训练和采样固定相同的模板。客户端可直接使用服务端解码的文本评测，只需 CPU 和客户端依赖。
 
-## 可训练多轮 Rollout（ClientMultiTurnRollout）
+跑 OPD-RL 或 GKD 时，仍需上面两项连接配置，以及本地的学生与教师模板文件和匹配的 Swift 版本：
 
-前面的示例都是单轮训练。如果你要做**带工具调用的多轮 agentic RL**（如 GRPO），并且需要产出可直接用于训练的 token 级对齐信息，可使用 `twinkle_client.rollout.ClientMultiTurnRollout`。它在客户端侧驱动 “采样 → 调用工具 → 拼接上下文 → 再采样” 的多轮循环，每轮采样走 HTTP（`/twinkle/sample`），每条 trajectory 产出带 `logprobs` 的可训练结果，可直接用于 GRPO 等 RL 训练。
-
-### 依赖与约束
-
-- **本地 Template**：bridge token 拼接（渲染工具轮 + 下一轮生成提示）需要在客户端本地持有一个 `Template` 实例。
-- **vLLMSampler**：指向服务端 Sampler 服务的客户端采样器。
-- **ToolManager**（可选）：注册你的工具；若某条 trajectory 产生了 tool_calls 但未提供 tool_manager，会在派发时抛 `ValueError`。
-- **`num_samples=1`**：当前每条 trajectory 只采样一次。做 GRPO group 时，把同一个 prompt 复制成 `NUM_GENERATIONS` 条独立 trajectory 即可。
-
-### 最小示例
-
-```python
-from peft import LoraConfig
-from twinkle import init_twinkle_client
-from twinkle.advantage import GRPOAdvantage
-from twinkle.data_format import SamplingParams
-from twinkle.template import Qwen3_5Template
-from twinkle_agentic.tools.tool_manager import ToolManager
-from twinkle_client.rollout import ClientMultiTurnRollout
-from twinkle_client.sampler import vLLMSampler
-
-MODEL_ID = 'ms://Qwen/Qwen3.5-4B'
-NUM_GENERATIONS = 2   # GRPO group size（rollout 每条采样 num_samples=1）
-
-client = init_twinkle_client(base_url='http://127.0.0.1:8000', api_key='EMPTY_TOKEN')
-
-# 训练模型（GRPO）：通过当前 client 显式绑定 transport、会话与认证上下文
-model = client.model(MODEL_ID)
-model.add_adapter_to_model('default', LoraConfig(target_modules='all-linear', r=16, lora_alpha=32))
-model.set_loss('GRPOLoss', epsilon=0.2)
-model.set_optimizer('Adam', lr=1e-5)
-model.set_processor('InputProcessor')
-model.set_template('Qwen3_5Template', model_id=MODEL_ID, enable_thinking=False)
-
-# 客户端采样器（HTTP）
-sampler = vLLMSampler(model_id=MODEL_ID)
-sampler.set_template('Qwen3_5Template', model_id=MODEL_ID, enable_thinking=False)
-
-# 多轮 rollout：需要本地 Template（bridge 拼接）与 ToolManager
-rollout_template = Qwen3_5Template(model_id=MODEL_ID, max_length=8192, enable_thinking=False)
-rollout_template.truncation_strategy = 'delete'
-tool_manager = ToolManager([MyCalculatorTool()])   # 你的工具
-
-rollout = ClientMultiTurnRollout(
-    sampler=sampler,
-    template=rollout_template,
-    tool_manager=tool_manager,
-    sampling_params=SamplingParams(max_tokens=512, num_samples=1, logprobs=1, temperature=1.0, top_p=0.95),
-    max_turns=4,
-)
-advantage_fn = GRPOAdvantage()
-
-for step in range(3):
-    # 1. 批量多轮 rollout：每个 prompt 复制成 NUM_GENERATIONS 条 trajectory
-    trajectories = build_trajectories(tool_manager.tool_infos())  # 见 cookbook
-    rolled = rollout(trajectories, tool_manager=tool_manager)
-
-    # 2. 读回 token 级 logprobs（top-1）与 reward
-    all_inputs, all_old_logps = [], []
-    for traj in rolled:
-        all_old_logps.append([lp[0][1] for lp in (traj.get('logprobs') or [])])
-        all_inputs.append(traj)
-    rewards = compute_rewards(rolled)   # 见 cookbook
-
-    # 3. GRPO 优势（组内相对）
-    advantages = advantage_fn(rewards, num_generations=NUM_GENERATIONS, scale='group').tolist()
-
-    # 4. 策略更新
-    model.forward_backward(inputs=all_inputs, advantages=advantages, old_logps=all_old_logps)
-    model.clip_grad_and_step()
+```bash
+python -m pip install 'ms-swift @ git+https://github.com/modelscope/ms-swift.git@e1ac89d24f47cb8fd73a7245dd79df0959aec284' 'qwen-vl-utils>=0.0.14'
+export TWINKLE_DISTILL_STUDENT_PATH=/path/to/student-template-assets
+export TWINKLE_DISTILL_TEACHER_PATH=/path/to/teacher-template-assets
+export TWINKLE_DISTILL_SERVER_STUDENT_PATH=/server/path/to/student-model
+python cookbook/client/twinkle/online_distillation.py --method opd-rl --model distill-student --steps 4
 ```
 
-### 输出字段
+将方法改为 `gkd` 可运行 GKD。教师默认在每个位置选出最可能的 32 个 token，概率在这 32 个候选内归一化。用 `--gkd-top-k 64` 可以比较更多候选。比较 `eval=before` 和 `eval=after` 的同一批题，检查答对数和输出长度。四步用于学会跑流程。比较收益时需要匹配训练样本数和评测设置，并用多个种子复跑。
 
-每条返回的 trajectory 在原 dict 基础上追加以下顶层字段：
+(client-async-grpo)=
+## 客户端异步 GRPO
 
-| 字段 | 含义 |
-|:----|:-----|
-| `messages` | 完整多轮对话（含 assistant 的 tool_calls 与 tool 响应轮） |
-| `logprobs` | 各可训练 token 的 top-1 logprob；本轮未采样 logprobs 时为 `None` |
-| `turns` | 实际经历的轮数（`<= max_turns`） |
-| `stop_reason` | `'stop'` / `'length'` / `'max_turns'` 之一 |
-| `truncated` | 是否因 `max_turns` 或长度上限被截断 |
+客户端可以在采样的同时进行训练。完成 [Twinkle 安装](../安装.md) 后，选择一个示例，按下面的步骤启动即可：
 
-### 常见错误
+| 场景 | 示例 |
+|---|---|
+| 流式单轮数学问答（GSM8K） | `cookbook/client/async_rl/client_orchestrated_grpo.py` |
+| 工具多轮 Blackjack（StreamingDriver，显式同步训练循环） | `cookbook/client/async_rl/streaming_multi_turn_grpo.py` |
+| E2B sandbox 中的 Blackjack（复用相同训练循环） | `cookbook/client/async_rl/e2b_multi_turn_grpo.py` |
 
-- 某条 trajectory 触发了工具调用，但没有提供 `tool_manager` → 抛 `ValueError`。构造时或按调用传入 `tool_manager` 即可。
-- 采样器的网络 / 超时错误会**原样抛出**（不被吞掉），重试、退避请在你的循环外层处理。
+### 连接服务并运行单轮数学任务
 
-完整可运行示例见 `cookbook/client/twinkle/multi_turn_rollout.py`。
+这两份示例需要管理员提供可用于 GRPO 和采样的 Qwen3.5-4B 服务。客户端可复用下文 Blackjack 的安装命令。
+
+在客户端设置连接信息，从仓库根目录执行：
+
+```bash
+export TWINKLE_SERVER_URL=https://your-twinkle-server
+export TWINKLE_SERVER_TOKEN=your-token
+TWINKLE_MAX_STEPS=6 python cookbook/client/twinkle/short_math_grpo.py
+
+# 进阶练习：用 StreamingDriver 让采样和训练重叠
+TWINKLE_MAX_STEPS=6 python cookbook/client/async_rl/client_orchestrated_grpo.py
+```
+
+两份示例都使用 GSM8K。同步版适合第一次读 GRPO 循环。答对得 1 分，答对后最多再加 0.25 分的简短奖励。例如同组奖励为 `[1.25, 1, 0, 0]`，前两条的优势为正，后两条为负。试着把简短奖励系数改成 0，再用同一批留出题比较正确率和输出 token 数。流式版只按答案正误打分。训练上一组时，`StreamingDriver` 可以继续采样和评分。这个示例的 `TWINKLE_MAX_STEPS` 限制交给训练的组数；组内奖励相同就跳过更新。
+
+离线时，两份示例都可设置 `TWINKLE_DATASET_ID` 为本地数据目录，并用 `TWINKLE_TEMPLATE_MODEL_ID` 指定与服务模型匹配的 tokenizer 和模板目录。
+
+### 运行 Blackjack 多轮 GRPO
+
+模型调用 `play(hit/stand)`，环境返回手牌和终局奖励。`MultiTurnRollout` 把每轮实际生成的 token 和 logprob 记到轨迹上，`HTTPSampler` 负责把各轮采样请求发给 Twinkle 服务。同步示例收齐一组牌局再训练，流式示例由 `StreamingDriver` 调度完整组。
+
+沿用上面的服务地址和令牌。默认模型是 `Qwen/Qwen3.5-4B`，可通过 `TWINKLE_MODEL_ID` 指定服务配置里的模型。客户端使用与服务一致的 tokenizer 和模板。服务模型名是别名，或客户端离线运行时，将 `TWINKLE_TEMPLATE_MODEL_ID` 设为对应的模型 ID 或本地模板目录。
+
+在普通客户端终端运行示例。如果在 Server Worker 容器里运行客户端，在 Python 命令前加上 `env -u WORKER_NAME -u RAY_ADDRESS TWINKLE_MODE=local`。客户端在本进程准备批次，并向 `TWINKLE_SERVER_URL` 发送训练和采样请求。
+
+先在仓库根目录安装公共客户端依赖。运行 E2B 版本也需要这一步。
+
+```bash
+python -m pip install -e . -e ./twinkle_cs/client
+python -m pip install python-dotenv \
+  'ms-swift @ git+https://github.com/modelscope/ms-swift.git@e1ac89d24f47cb8fd73a7245dd79df0959aec284'
+```
+
+同步版和 OpenEnv 流式版还需安装本地牌局环境。
+
+```bash
+pip install 'openenv==0.11.0' 'open_spiel==2.0.2'
+pip install 'openenv-openspiel-env @ git+https://github.com/huggingface/OpenEnv.git@9c6376390489f28e0e545cf74a277064e7edd52f#subdirectory=envs/openspiel_env'
+
+# 在仓库根目录二选一
+python -m cookbook.client.twinkle.multi_turn_rollout
+python cookbook/client/async_rl/streaming_multi_turn_grpo.py
+```
+
+同组牌局从相同的发牌种子开始，各自维护独立状态。只使用终局完整的组，整组同分时跳过更新。`train_batch()` 展示优势计算、反向传播、参数更新和 LoRA 发布。结束时查看 `completed_groups`、`optimizer_updates` 和 `latest_lora`。如果更新次数为 0，`latest_lora` 指向初始策略。
+
+### 在 E2B sandbox 里运行同一个任务
+
+安装上面的公共客户端依赖后，在 `.env` 设置 `E2B_API_KEY`。使用官方 E2B 服务时，留空端点覆盖配置。
+
+```bash
+pip install -e '.[e2b]' -e ./twinkle_cs/client
+python cookbook/client/async_rl/e2b_multi_turn_grpo.py
+```
+
+该入口复用流式训练循环，每条轨迹有自己的 sandbox。发牌和奖励在 sandbox 内通过 OpenSpiel 计算，客户端只上传游戏程序。默认使用 `base` 模板，需在 sandbox 内安装 `open_spiel==2.0.2`。可用 `E2B_TEMPLATE` 指定预装该版本的模板以缩短启动时间。本机无需为此入口安装 OpenSpiel。
+
+### 换成自己的工具任务
+
+参考 `BlackjackEnv` 或 `E2BBlackjackEnv`，定义环境的工具、会话初始观察和奖励，把环境传给 `MultiTurnRollout`。同步调用 `rollout(trajectories)` 可一次拿到完整轨迹。改用流式调度时，把同一个 rollout 传给 `StreamingDriver` 并迭代 `(rows, facts)`。两种入口共用 `ClientCheckpointManager` 来发布新策略，使用 `RolloutResources` 按顺序关闭 driver、rollout 和环境，释放训练句柄后再关闭客户端。

@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Test dataset packing: normal packing, iterable packing (cyclic=True/False)"""
 import os
 import pytest
 from pathlib import Path
@@ -92,3 +91,58 @@ class TestIterablePackingDataset:
         items = self._iter_take(dataset, 6)
         assert len(items) >= 1
         assert 'input_ids' in items[0]
+
+    def _make_dataset(self, num_proc=2, cyclic=False):
+        jsonl_path = str(TEST_DATA_DIR / 'packing_messages.jsonl')
+        dataset = IterablePackingDataset(
+            dataset_meta=DatasetMeta(dataset_id=jsonl_path),
+            packing_interval=8,
+            cyclic=cyclic,
+            packing_num_proc=num_proc,
+        )
+        dataset.set_template('Template', model_id='ms://Qwen/Qwen2.5-0.5B-Instruct', max_length=64)
+        dataset.pack_dataset()
+        return dataset
+
+    def _assert_reaped(self, workers):
+        """Every packing child must be signalled, joined and reaped: no live orphan, no unreaped zombie."""
+        assert workers, 'pack_dataset must have started workers'
+        for worker in workers:
+            worker.join(timeout=30)
+            assert not worker.is_alive(), f'packing child {worker.pid} leaked (still alive)'
+            assert worker.exitcode is not None, f'packing child {worker.pid} was never reaped'
+
+    def test_iterable_packing_workers_reaped_after_drain(self):
+        """Draining the dataset to exhaustion reaps every packing child."""
+        dataset = self._make_dataset(num_proc=2)
+        workers = list(dataset.workers)
+        assert all(worker.is_alive() for worker in workers)
+        items = []
+        for item in dataset:  # not list(dataset): __len__ is NotImplementedError on iterables
+            items.append(item)
+        assert len(items) >= 1
+        self._assert_reaped(workers)
+
+    def test_iterable_packing_workers_reaped_after_early_break(self):
+        """Breaking out of iteration early (generator close) reaps every packing child."""
+        import gc
+        dataset = self._make_dataset(num_proc=2)
+        workers = list(dataset.workers)
+        for _ in dataset:
+            break
+        gc.collect()  # drop the suspended generator -> its finally reaps the children
+        self._assert_reaped(workers)
+
+    def test_iterable_packing_close_reaps_workers_and_stays_iterable(self):
+        """close() reaps the children; a later pass starts a fresh set and still packs."""
+        dataset = self._make_dataset(num_proc=2)
+        workers = list(dataset.workers)
+        dataset.close()
+        self._assert_reaped(workers)
+        iterator = iter(dataset)
+        item = next(iterator)
+        assert 'input_ids' in item
+        fresh = list(dataset.workers)
+        assert fresh and all(worker.is_alive() for worker in fresh)
+        iterator.close()
+        self._assert_reaped(fresh)

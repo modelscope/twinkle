@@ -1,13 +1,21 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Pool decisions against a controllable driver, without Ray or GPU side effects."""
 import asyncio
 import json
+from functools import partial
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from starlette.requests import Request
 
-from twinkle.server.config.application_spec import SamplerArgs
-from twinkle.server.sampler.pool.controller import SamplerController
+from twinkle_server.checkpoint import create_checkpoint_manager
+from twinkle_server.checkpoint import checkpoint_manager as storage
+from twinkle_server.config.application_spec import SamplerArgs
+from twinkle_server.exceptions import RequestRejectedError
+from twinkle_server.lifecycle.submit import resolve_twinkle_adapter_name
+from twinkle_server.middleware.auth import verify_request_token
+from twinkle_server.sampler.pool.controller import SamplerController
+from twinkle_server.sampler.submission import SampleSubmission
 
 
 @pytest.fixture(scope='session', autouse=True)
@@ -40,9 +48,6 @@ class Driver:
 
     async def wait_operation(self, instance, ticket):
         await self.finish.wait()
-
-    async def load_weights(self, instance, path):
-        self.calls.append((instance.identity, {'base_path': path}))
 
     async def shutdown(self, instance):
         if self.fail_close:
@@ -94,6 +99,299 @@ async def settle_starts(pool):
 
 async def settle_jobs(pool):
     await asyncio.gather(*tuple(pool.lifecycle.jobs), return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_sampler_holds_selected_version_through_generation_after_reply(tmp_path, monkeypatch):
+    monkeypatch.setattr('twinkle_server.checkpoint.training_run_manager.TWINKLE_DEFAULT_SAVE_DIR', str(tmp_path))
+    manager = create_checkpoint_manager('owner')
+    manager.training_run_manager._write_info('run', {'base_model': 'mock'})
+    filename = 'adapter_config.json'
+
+    async def save(value, name, output_dir):
+        directory = Path(output_dir, name)
+        directory.mkdir()
+        (directory / filename).write_text(value)
+        return str(directory)
+
+    uri, public = await manager.save_sampler('run', 'step', partial(save, 'old'))
+    old = Path(public).resolve()
+    pool, driver, _ = setup(minimum=1, maximum=1)
+    blocked = asyncio.Event()
+    acquire = storage.acquire_lock
+
+    def observe_lock(lock, blocking):
+        acquired = acquire(lock, blocking)
+        if not acquired:
+            blocked.set()
+        return acquired
+
+    monkeypatch.setattr(storage, 'acquire_lock', observe_lock)
+    wait_operation = driver.wait_operation
+
+    async def finish_operation(*args):
+        reading_old = not driver.finish.is_set()
+        await wait_operation(*args)
+        if reading_old:
+            assert (old / filename).read_text() == 'old'
+
+    driver.wait_operation = finish_operation
+    overwrite = None
+    try:
+        reply = await asyncio.wait_for(pool.request(request(), checkpoint=('owner', uri)), 4)
+        assert json.loads(reply['body'])['status'] == 'pending'
+        assert driver.calls[-1][1]['checkpoint_path'] == str(old)
+        peer = await asyncio.wait_for(pool.request(request(), checkpoint=('owner', uri)), 4)
+        assert json.loads(peer['body'])['status'] == 'pending'
+        assert driver.calls[-1][1]['checkpoint_path'] == str(old)
+        overwrite = asyncio.create_task(manager.save_sampler('run', 'step', partial(save, 'new')))
+        await asyncio.wait_for(blocked.wait(), 4)
+        assert not overwrite.done()
+        assert (old / filename).read_text() == 'old'
+        driver.finish.set()
+        await asyncio.wait_for(overwrite, 4)
+        assert Path(public, filename).read_text() == 'new'
+    finally:
+        driver.finish.set()
+        if overwrite is not None:
+            await asyncio.gather(overwrite, return_exceptions=True)
+        await pool.shutdown()
+    assert not old.exists()
+
+
+@pytest.mark.asyncio
+async def test_cold_sample_retry_joins_disconnected_submission(monkeypatch):
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    from twinkle_server.telemetry import tracing
+
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    monkeypatch.setattr(tracing.trace, 'get_tracer', provider.get_tracer)
+
+    def forwarded_request():
+        payload = request()
+        carrier = {}
+        tracing.inject_context(carrier)
+        payload['headers'].extend((key.encode(), value.encode()) for key, value in carrier.items())
+        return payload
+
+    pool, driver, _ = setup(minimum=0, maximum=1)
+    driver.start_gate.clear()
+    submission = SampleSubmission('req_same', 'original')
+    try:
+        with tracing.traced_operation('sampler.forward') as forwarding:
+            original = asyncio.create_task(pool.request(forwarded_request(), submission=submission))
+            while not driver.started:
+                await asyncio.sleep(0)
+            original.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await original
+        with pytest.raises(RequestRejectedError, match='different submission'):
+            await pool.request(request(), submission=SampleSubmission('req_same', 'changed'))
+        with tracing.traced_operation('sampler.forward.retry'):
+            retry = asyncio.create_task(pool.request(forwarded_request(), submission=submission))
+            await asyncio.sleep(0)
+            driver.start_gate.set()
+            assert (await retry)['status'] == 200
+        assert len(driver.calls) == len(driver.started) == 1
+        wait, = [span for span in exporter.get_finished_spans() if span.name == 'sampler.wait_for_replica']
+        assert wait.parent.trace_id == forwarding.get_span_context().trace_id
+        assert wait.parent.span_id == forwarding.get_span_context().span_id
+        assert wait.parent.is_remote
+        original_span, = [span for span in exporter.get_finished_spans() if span.name == 'sampler.forward']
+        assert wait.start_time < original_span.end_time < wait.end_time
+    finally:
+        driver.start_gate.set()
+        driver.finish.set()
+        await pool.shutdown()
+        provider.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_tinker_capacity_failure_replays_after_disconnect(monkeypatch):
+    from tests.server.state.fake_backend import FakeBackend
+    from twinkle_server.resources.allocation import CapacityUnavailableError
+    from twinkle_server.state.future_manager import FutureManager
+
+    pool, driver, _ = setup(minimum=0, maximum=1)
+    driver.base_model = 'public-model'
+    futures = FutureManager(FakeBackend(), 300)
+    monkeypatch.setattr('twinkle_server.sampler.pool.controller.get_server_state',
+                        lambda: SimpleNamespace(futures=futures))
+    entered, resume = asyncio.Event(), asyncio.Event()
+    attempts = []
+
+    async def unavailable(instance):
+        attempts.append(instance.identity)
+        entered.set()
+        await resume.wait()
+        raise CapacityUnavailableError('No single-node allocation available for 2 GPU devices')
+
+    monkeypatch.setattr(driver, 'start', unavailable)
+    payload = request('tinker/asample')
+    submission = SampleSubmission('req_capacity', 'fingerprint')
+
+    async def submit():
+        return await pool.request(payload, submission=submission, owner_token='alice')
+
+    original = asyncio.create_task(submit())
+    try:
+        await entered.wait()
+        original.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await original
+        retry = asyncio.create_task(submit())
+        resume.set()
+        response = await retry
+        assert response['status'] == 200
+        assert json.loads(response['body'])['request_id'] == submission.request_id
+        assert await submit() == response
+        record = await futures.get_submission(submission.request_id, submission.fingerprint, 'alice')
+        assert record.status == 'failed' and record.failure.reason_code == 'capacity_unavailable'
+        assert 'public-model' in record.failure.message
+        assert len(attempts) == 1 and driver.calls == []
+
+        untracked = await pool.request(payload)
+        assert untracked['status'] == 409
+        assert '2 GPU' in json.loads(untracked['body'])['error']
+    finally:
+        resume.set()
+        await pool.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_busy_sampler_serves_requests_when_expansion_fails(monkeypatch):
+    from twinkle_server.resources.allocation import CapacityUnavailableError
+
+    pool, driver, _ = setup(minimum=1, maximum=2)
+    try:
+        await pool.request(request())
+
+        async def unavailable(instance):
+            raise CapacityUnavailableError('No capacity for another sampler')
+
+        monkeypatch.setattr(driver, 'start', unavailable)
+        assert (await pool.request(request('tinker/asample')))['status'] == 200
+        await settle_starts(pool)
+        assert len(driver.calls) == 2
+        assert driver.calls[0][0] == driver.calls[1][0]
+    finally:
+        driver.finish.set()
+        await pool.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_serve_disconnect_preserves_sampler_rpc_on_retry(unused_tcp_port):
+    import httpx
+    import ray
+    from fastapi import FastAPI
+    from ray import serve
+
+    @serve.deployment
+    class Replica:
+        def __init__(self):
+            self.entered = asyncio.Event()
+            self.release = asyncio.Event()
+            self.events = []
+
+        async def invoke(self):
+            self.events.append('started')
+            self.entered.set()
+            try:
+                await self.release.wait()
+                self.events.append('completed')
+                return {'status': 200, 'headers': [], 'body': b'ok'}
+            except asyncio.CancelledError:
+                self.events.append('cancelled')
+                raise
+
+        async def wait_started(self):
+            await self.entered.wait()
+
+        async def finish(self):
+            self.release.set()
+
+        async def outcome(self):
+            return self.events
+
+    class ServeDriver(Driver):
+        async def invoke(self, instance, ticket, payload, queue=None):
+            return await serve.get_app_handle('disconnect-replica').invoke.remote()
+
+        async def wait_operation(self, instance, ticket):
+            pass
+
+    @ray.remote
+    class Pool:
+        def __init__(self):
+            pool, _, _ = setup(minimum=1, maximum=1)
+            pool.driver = ServeDriver()
+            self.pool = pool
+            self.count = 0
+            self.disconnected = asyncio.Event()
+            self.retry_joined = asyncio.Event()
+
+        async def forward(self):
+            self.count += 1
+            if self.count == 2:
+                self.retry_joined.set()
+            try:
+                return await self.pool.request(request(), submission=SampleSubmission('req_same', 'same-body'))
+            except asyncio.CancelledError:
+                self.disconnected.set()
+                raise
+
+        async def wait_disconnect(self):
+            await self.disconnected.wait()
+
+        async def wait_retry(self):
+            await self.retry_joined.wait()
+
+        async def outcome(self):
+            return len(self.pool.driver.started), self.pool.driver.stopped
+
+    app = FastAPI()
+
+    @serve.deployment
+    @serve.ingress(app)
+    class Router:
+        def __init__(self, pool):
+            self.pool = pool
+
+        @app.get('/')
+        async def forward(self):
+            return (await self.pool.forward.remote())['body'].decode()
+
+    owns_ray = not ray.is_initialized()
+    if owns_ray:
+        ray.init(num_cpus=4, include_dashboard=False)
+    try:
+        serve.start(http_options={'host': '127.0.0.1', 'port': unused_tcp_port})
+        replica = serve.run(Replica.bind(), name='disconnect-replica', route_prefix=None)
+        pool = Pool.remote()
+        serve.run(Router.bind(pool), name='disconnect-router', route_prefix='/')
+        async with httpx.AsyncClient(timeout=15) as http:
+            url = f'http://127.0.0.1:{unused_tcp_port}/'
+            original = asyncio.create_task(http.get(url))
+            await asyncio.wait_for(replica.wait_started.remote(), 10)
+            original.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await original
+            await asyncio.wait_for(pool.wait_disconnect.remote(), 10)
+            retry = asyncio.create_task(http.get(url))
+            await asyncio.wait_for(pool.wait_retry.remote(), 10)
+            await replica.finish.remote()
+            assert (await retry).json() == 'ok'
+            assert await replica.outcome.remote() == ['started', 'completed']
+            assert await pool.outcome.remote() == (1, [])
+    finally:
+        serve.shutdown()
+        if owns_ray:
+            ray.shutdown()
 
 
 @pytest.mark.asyncio
@@ -275,6 +573,43 @@ async def test_partial_control_broadcast_fences_all_participants(fault):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('fault_at,expect_fence', [(1, False), (2, True)])
+async def test_user_error_rejection_fences_only_after_partial_apply(fault_at, expect_fence):
+    """A 4xx rejection (RequestRejectedError) before any replica applied keeps healthy
+    replicas serving; a rejection after partial apply must fence the diverged pool."""
+    pool, driver, _ = setup()
+    driver.finish.set()
+    await pool.initialize()
+    invoke = driver.invoke
+    changed = []
+
+    async def update(instance, ticket, payload, queue=None):
+        changed.append(instance.identity)
+        if len(changed) == fault_at:
+            return {'status': 400, 'headers': [], 'body': b'{"error":"rejected"}'}
+        return await invoke(instance, ticket, payload, queue)
+
+    driver.invoke = update
+    try:
+        reply = await pool.request(request('twinkle/set_template'))
+        assert reply['status'] == 400
+        await settle_jobs(pool)
+        if expect_fence:
+            assert len(driver.stopped) == 2
+            assert not pool._ready_instances() and not pool._actions
+        else:
+            assert not driver.stopped
+            assert len(pool._ready_instances()) == 2
+            assert not pool._actions  # a rejection commits nothing
+            # The healthy pool must keep serving immediately after the rejection.
+            driver.invoke = invoke
+            reply = await pool.request(request())
+            assert reply['status'] == 200
+    finally:
+        await pool.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_unknown_generation_exit_keeps_quarantined_capacity_reserved():
     pool, driver, clock = setup(minimum=1, maximum=1)
     await pool.initialize()
@@ -312,9 +647,28 @@ async def test_replaying_config_has_the_same_startup_deadline():
     await pool.shutdown()
 
 
+def full_checkpoint_path(root, name):
+    directory = root / name
+    directory.mkdir()
+    (directory / 'model.safetensors').touch()
+    return str(directory)
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize('kind', ['control', 'weights'])
-async def test_mutation_reserves_every_replica_against_idle_sweep(kind):
+async def test_public_full_checkpoint_does_not_mutate_pool(tmp_path):
+    pool, driver, _ = setup(minimum=1, maximum=1)
+    driver.finish.set()
+    try:
+        with pytest.raises(RequestRejectedError, match='Full checkpoints are not supported'):
+            await pool.request(request(), checkpoint=('owner', full_checkpoint_path(tmp_path, 'checkpoint')))
+        assert not pool._actions
+        assert not driver.calls
+    finally:
+        await pool.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_mutation_reserves_every_replica_against_idle_sweep():
     pool, driver, clock = setup(minimum=1, maximum=2)
     driver.finish.set()
     await pool.initialize()
@@ -322,20 +676,16 @@ async def test_mutation_reserves_every_replica_against_idle_sweep(kind):
     await settle_starts(pool)
     clock.now = 20
     entered, resume = asyncio.Event(), asyncio.Event()
-    invoke, load = driver.invoke, driver.load_weights
+    invoke = driver.invoke
 
     async def update(instance, *args):
         entered.set()
         await resume.wait()
         assert instance.state == 'READY'
-        return await (invoke(instance, *args) if kind == 'control' else load(instance, *args))
+        return await invoke(instance, *args)
 
-    if kind == 'control':
-        driver.invoke = update
-        task = asyncio.create_task(pool.request(request('twinkle/set_template')))
-    else:
-        driver.load_weights = update
-        task = asyncio.create_task(pool.request(request(), full_path='B'))
+    driver.invoke = update
+    task = asyncio.create_task(pool.request(request('twinkle/set_template')))
     try:
         await asyncio.wait_for(entered.wait(), 1)
         await pool.sweep()
@@ -350,7 +700,7 @@ async def test_mutation_reserves_every_replica_against_idle_sweep(kind):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('stage', ['invoke', 'wait_operation', 'load_weights'])
+@pytest.mark.parametrize('stage', ['invoke', 'wait_operation'])
 async def test_control_deadline_fences_all_participants(stage):
     pool, driver, _ = setup()
     driver.finish.set()
@@ -362,9 +712,7 @@ async def test_control_deadline_fences_all_participants(stage):
         await resume.wait()
 
     setattr(driver, stage, blocked)
-    task = asyncio.create_task(pool.request(
-        request() if stage == 'load_weights' else request('twinkle/set_template'),
-        full_path='B' if stage == 'load_weights' else None))
+    task = asyncio.create_task(pool.request(request('twinkle/set_template')))
     try:
         await asyncio.wait_for(entered.wait(), 1)
         with pytest.raises(TimeoutError):
@@ -377,33 +725,6 @@ async def test_control_deadline_fences_all_participants(stage):
     finally:
         resume.set()
         await asyncio.gather(task, return_exceptions=True)
-        await pool.shutdown()
-
-
-@pytest.mark.asyncio
-async def test_superseded_checkpoint_is_not_needed_to_start_new_replica():
-    pool, driver, _ = setup(minimum=1)
-    driver.finish.set()
-    valid = {'A', 'B'}
-    original = driver.load_weights
-
-    async def load(instance, path):
-        if path not in valid:
-            raise FileNotFoundError(path)
-        await original(instance, path)
-
-    driver.load_weights = load
-    try:
-        for path in ('A', 'B'):
-            await pool.request(request(), full_path=path)
-            await settle_jobs(pool)
-        valid.remove('A')
-        instance = pool._new_instance()
-        await pool.lifecycle.startups[instance.identity]
-        assert instance.state == 'READY'
-        assert [payload['base_path'] for identity, payload in driver.calls
-                if identity == instance.identity and 'base_path' in payload] == ['B']
-    finally:
         await pool.shutdown()
 
 
@@ -487,18 +808,45 @@ async def test_control_timeout_retains_unknown_allocations_then_recovers():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(('identity_headers', 'request_ids', 'scope'), [
+    ([], [b'legacy-id', b'legacy-id'], 'legacy-id'),
+    ([(b'x-twinkle-client-id', b'client-id')], [b'req-a', b'req-b'], 'client-id'),
+    ([(b'x-twinkle-client-id', b'client-id'), (b'x-twinkle-session-id', b'session-id')],
+     [b'req-a', b'req-b'], 'session-id'),
+])
+async def test_adapter_name_and_replay_use_the_same_stable_scope(identity_headers, request_ids, scope):
+    endpoint = 'twinkle/add_adapter_to_sampler'
+    token = b'Bearer token'
+    for request_id in request_ids:
+        headers = [(b'x-request-id', request_id), (b'authorization', token), *identity_headers]
+        incoming = Request({'type': 'http', 'path': f'/{endpoint}', 'headers': headers})
+
+        async def resolve(req):
+            assert req.state.request_id == request_id.decode()
+            return resolve_twinkle_adapter_name(req, 'adapter')
+
+        assert await verify_request_token(incoming, resolve) == f'{scope}-adapter'
+        action = {'endpoint': endpoint, 'headers': headers, 'body': b'{"adapter_name":"adapter"}'}
+        assert SamplerController._action_key(action) == (endpoint, token, scope.encode(), 'adapter')
+
+
+@pytest.mark.asyncio
 async def test_replay_compacts_setters_per_owner_without_crossing_patch():
     pool, driver, _ = setup(minimum=1)
     driver.finish.set()
     try:
         for index in range(12):
             await pool.request(request('twinkle/set_template', {'template_cls': f'T{index}'}))
-        for owner in ('one', 'two'):
-            for rank in (4, 8):
+        sessions = [('one', 'session-a', (2, 4)), ('one', 'session-b', (4, 8)), ('two', None, (8, 16))]
+        for owner, session, ranks in sessions:
+            for rank in ranks:
                 payload = request('twinkle/add_adapter_to_sampler', {'adapter_name': 'same', 'config': {'r': rank}})
+                if session:
+                    payload['headers'] = [(b'x-request-id', f'request-{rank}'.encode()),
+                                          (b'x-twinkle-session-id', session.encode())]
                 payload['headers'].append((b'twinkle-authorization', owner.encode()))
                 await pool.request(payload)
-        assert len(pool._actions) == 3
+        assert len(pool._actions) == 4
         await pool.request(request('twinkle/apply_patch', {'patch_cls': 'P'}))
         await pool.request(request('twinkle/set_template', {'template_cls': 'AfterPatch'}))
         await pool.request(request('twinkle/unload_adapter_paths', {'adapter_paths': ['unused']}))
@@ -507,9 +855,10 @@ async def test_replay_compacts_setters_per_owner_without_crossing_patch():
         replay = [p for identity, p in driver.calls if identity == instance.identity]
         assert [p['endpoint'] for p in replay] == [
             'twinkle/set_template', 'twinkle/add_adapter_to_sampler', 'twinkle/add_adapter_to_sampler',
-            'twinkle/apply_patch', 'twinkle/set_template']
+            'twinkle/add_adapter_to_sampler', 'twinkle/apply_patch', 'twinkle/set_template']
         assert json.loads(replay[0]['body'])['template_cls'] == 'T11'
-        assert all(json.loads(p['body'])['config']['r'] == 8 for p in replay[1:3])
+        assert [(dict(p['headers']).get(b'x-twinkle-session-id'), json.loads(p['body'])['config']['r'])
+                for p in replay[1:4]] == [(b'session-a', 4), (b'session-b', 8), (None, 16)]
         assert json.loads(replay[-1]['body'])['template_cls'] == 'AfterPatch'
     finally:
         await pool.shutdown()

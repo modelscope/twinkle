@@ -2,7 +2,6 @@
 # yapf: disable
 from .base import (BACKEND_ONLY_KEY, DataModel, FieldRole, ResponseModel, StrictRequest, backend_kwarg, backend_only,
                    fields_with_role, passthrough, read_backend_only, read_field_role)
-from .checkpoint import ResolvedLoadPath
 from .component import (DataAppendRequest, DataGetRequest, DataPlaneSampleRequest, DataPutRequest, DataRef,
                         DataReleaseRequest, DataRowsResponse, UnloadAdapterPathsRequest)
 from .data import (CORE_INPUT_KEYS, VLM_TENSOR_FIELDS, WireInputBatch, WireInputFeature, WireInputs, WireMessage,
@@ -17,13 +16,13 @@ from .model import (AdapterRequest, AddAdapterRequest, AddMetricRequest, AddMetr
                     LrStepResponse, ModelResult, OkResponse, ResumeFromCheckpointRequest, SaveRequest, SaveResponse,
                     SetLossRequest, SetLossResponse, SetLrSchedulerRequest, SetLrSchedulerResponse, SetOptimizerRequest,
                     SetOptimizerResponse, SetProcessorRequest, SetProcessorResponse, SetTemplateRequest,
-                    SetTemplateResponse, StepRequest, StepResponse, TrainingProgressResponse, UploadToHubRequest,
-                    ZeroGradResponse)
+                    SetTemplateResponse, StepRequest, StepResponse, TaskHeadTemperaturesRequest,
+                    TaskHeadTemperaturesResponse, TrainingProgressResponse, UploadToHubRequest, ZeroGradResponse)
 from .processor import (ProcessorCallRequest, ProcessorCallResponse, ProcessorCreateRequest, ProcessorCreateResponse,
                         ProcessorHeartbeatRequest, ProcessorHeartbeatResponse)
-from .sampler import (SampledSequenceModel, SamplerAddAdapterRequest, SamplerAddAdapterResponse, SamplerCreateResponse,
-                      SampleRequest, SampleResponseModel, SampleResponseModelList, SamplerSetTemplateRequest,
-                      SamplerSetTemplateResponse)
+from .sampler import (EncodeRequest, SampledSequenceModel, SamplerAddAdapterRequest, SamplerAddAdapterResponse,
+                      SamplerApplyPatchRequest, SamplerCreateResponse, SampleRequest, SampleResponseModel,
+                      SampleResponseModelList, SamplerSetTemplateRequest, SamplerSetTemplateResponse, SamplingMaskModel)
 from .server import (CapacityInfoResponse, CheckpointPathResponse, ClientFeatures, DeleteCheckpointResponse,
                      GetServerCapabilitiesResponse, HealthResponse, ProtocolLimits, SupportedModel, WeightsInfoRequest)
 from .session import CreateSessionRequest, CreateSessionResponse, SessionHeartbeatRequest, SessionHeartbeatResponse
@@ -44,7 +43,6 @@ __all__ = [
     'passthrough',
     'read_backend_only',
     'read_field_role',
-    'ResolvedLoadPath',
     'DataAppendRequest',
     'DataGetRequest',
     'DataPlaneSampleRequest',
@@ -113,6 +111,8 @@ __all__ = [
     'SetTemplateResponse',
     'StepRequest',
     'StepResponse',
+    'TaskHeadTemperaturesRequest',
+    'TaskHeadTemperaturesResponse',
     'TrainingProgressResponse',
     'UploadToHubRequest',
     'ZeroGradResponse',
@@ -122,15 +122,18 @@ __all__ = [
     'ProcessorCreateResponse',
     'ProcessorHeartbeatRequest',
     'ProcessorHeartbeatResponse',
+    'EncodeRequest',
     'SampledSequenceModel',
     'SamplerAddAdapterRequest',
     'SamplerAddAdapterResponse',
+    'SamplerApplyPatchRequest',
     'SamplerCreateResponse',
     'SampleRequest',
     'SampleResponseModel',
     'SampleResponseModelList',
     'SamplerSetTemplateRequest',
     'SamplerSetTemplateResponse',
+    'SamplingMaskModel',
     'CapacityInfoResponse',
     'CheckpointPathResponse',
     'ClientFeatures',

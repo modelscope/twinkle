@@ -1,20 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Client-API wire-surface guards.
-
-Two guards with different strengths, kept apart on purpose:
-
-1. :func:`test_route_inventory_matches_committed_snapshot` compares the live route
-   inventory against ``client_api_routes.json``, which **is** committed. This is the
-   real guard: an unintended route addition/removal, or a changed response/body model,
-   fails here and shows up as a readable diff in the PR.
-2. :func:`test_full_surface_extraction_is_self_consistent` only exercises the
-   field-level extractor. ``client_api_baseline.json`` is a generated, gitignored
-   artifact, so comparing against it cannot detect drift -- it would be comparing the
-   code to itself. The test is therefore scoped to what it can honestly assert: that
-   extraction runs, covers all five apps, and round-trips through JSON.
-
-Plus the load-bearing structural invariants of the request-lifecycle refactor.
-"""
+"""Client-API wire-surface guards: the committed route inventory is the real drift guard; the
+generated full-surface baseline can only prove the extractor runs, covers all apps, and round-trips."""
 from __future__ import annotations
 
 import json
@@ -54,7 +40,7 @@ def test_full_surface_extraction_is_self_consistent():
 
 def test_schedule_task_and_wait_removed():
     # Future records replace the in-process blocking wait.
-    from twinkle.server.task_queue.mixin import TaskQueueMixin
+    from twinkle_server.task_queue.mixin import TaskQueueMixin
     assert not hasattr(TaskQueueMixin, 'schedule_task_and_wait')
     assert hasattr(TaskQueueMixin, 'submit_and_peek')
 

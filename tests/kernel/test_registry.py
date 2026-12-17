@@ -1,8 +1,5 @@
-"""tests/kernel/test_registry.py -- registry/KernelChoice/installer behavior matrix.
-
-Everything runs on CPU: fake ops / fake backends verify selection, fallback, log
-levels and installer priority; no real NPU needed (VeOmni B2).
-"""
+# Copyright (c) ModelScope Contributors. All rights reserved.
+"""Registry/KernelChoice/installer behavior matrix; CPU-only, no real NPU needed."""
 import logging
 import sys
 import types
@@ -196,7 +193,7 @@ def test_all_backends_fail_keeps_original_and_warns(fake_ops, twinkle_log):
     assert any('no available backend' in r.getMessage() and r.levelno >= logging.WARNING for r in twinkle_log)
 
 
-# ── 7. default config path log levels (P1: fallbacks/failures all DEBUG) ───
+# ── 7. default config path log levels (fallbacks/failures all DEBUG) ───────
 
 
 def test_default_config_path_logs_debug_only(fake_ops, monkeypatch, twinkle_log):
@@ -317,9 +314,8 @@ def test_dotted_target_dispatch(fake_ops, twinkle_log):
 
 
 def test_dotted_function_target_with_class_impl_replaces_owner_class(fake_ops):
-    """Module-class impl on a ``...Experts.forward``-style target -> owner class
-    replacement, NOT setattr (moe_experts liger regression: LigerExperts must
-    not end up assigned to ``Experts.forward``)."""
+    """Module-class impl on a ``...Experts.forward``-style target replaces the owner class;
+    it must NOT be assigned to ``forward`` via setattr."""
     mod_name = 'tests.kernel._tmp_class_impl'
     mod = types.ModuleType(mod_name)
 
@@ -445,3 +441,50 @@ def test_kernelize_idempotent(fake_ops):
     kernelize(parent, {_SrcLayer: _DstLayer})
     kernelize(parent, {_SrcLayer: _DstLayer})
     assert type(parent[0]) is _DstLayer
+
+
+# ── 20. registry primitives: OpDefinition / lazy_import / is_liger_available ─
+
+
+def test_op_definition_holds_implementations_and_installer():
+    from twinkle.kernel.registry import OpDefinition
+
+    def _installer():
+        return True
+
+    definition = OpDefinition(
+        name='swiglu',
+        implementations={'liger': object(), 'torch': object()},
+        installer=_installer,
+    )
+    assert definition.name == 'swiglu'
+    assert set(definition.implementations) == {'liger', 'torch'}
+    assert definition.installer is _installer
+
+
+def test_lazy_import_defers_module_import_until_called():
+    import twinkle.kernel.registry as registry_module
+
+    factory = registry_module.lazy_import('math:pi')
+    # Nothing is imported at factory construction; calling resolves the attribute.
+    assert factory() is __import__('math').pi
+
+
+def test_lazy_import_missing_attribute_raises():
+    import pytest
+    import twinkle.kernel.registry as registry_module
+
+    factory = registry_module.lazy_import('math:no_such_attribute')
+    with pytest.raises(AttributeError):
+        factory()
+
+
+def test_is_liger_available_returns_tuple():
+    from twinkle.kernel.registry import is_liger_available
+
+    available, reason = is_liger_available()
+    assert isinstance(available, bool)
+    if not available:
+        assert reason is not None
+    else:
+        assert reason is None

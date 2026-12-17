@@ -1,14 +1,12 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""The request-lifecycle wire model: one envelope for submit and retrieve.
-
-This module is a public-contract carrier imported across packages (Twinkle_Server
-reverse-imports ``twinkle.protocol.types``); per the naming rulings in ``base.py`` it
-therefore intentionally carries **no** underscore prefix.
+"""The request-lifecycle wire model; a public-contract carrier imported across packages, so it
+intentionally carries no underscore prefix (see the naming rulings in ``base.py``).
 """
 from __future__ import annotations
 
 from enum import StrEnum
-from typing import Any, Optional
+from pydantic import Field
+from typing import Any, Literal
 
 from .base import ResponseModel, StrictRequest
 from .errors import ErrorPayload, QueueState
@@ -29,22 +27,16 @@ TERMINAL_STATUSES = frozenset({TaskStatus.COMPLETED.value, TaskStatus.FAILED.val
 
 
 class RetrieveFutureRequest(StrictRequest):
-    """Body of ``POST /twinkle/retrieve_future``.
-
-    ``request_id`` is the only field: the caller already knows which adapter it
-    targeted, so no ``model_id`` is needed to correlate the reply. A brand-new
-    endpoint with no legacy clients, so it takes the strict base (unknown fields
-    fail loudly) rather than tolerating extras.
-    """
+    """Long-poll for a terminal task or progress newer than the optional cursor."""
 
     request_id: str
+    after_progress: int | None = Field(default=None, ge=0)
 
 
 class CancelRequest(StrictRequest):
     """Body of ``POST /twinkle/cancel``: best-effort cancel of a not-yet-started task.
 
-    New endpoint with no legacy clients, so it takes the strict base (unknown fields
-    fail loudly).
+    Strict base: unknown fields fail loudly.
     """
 
     request_id: str
@@ -53,33 +45,30 @@ class CancelRequest(StrictRequest):
 class CancelResponse(ResponseModel):
     """Reply to ``POST /twinkle/cancel``.
 
-    ``cancelled`` is True only when the task is in the terminal ``cancelled`` state
-    after the attempt; ``state`` is its status afterwards (``cancelled`` / ``running``
-    / ``completed`` / ``failed`` / ``not_found``). A running or already-terminal task
-    is never interrupted -- cancel only drops tasks that have not started.
+    ``cancelled`` is True only when the task ends in the terminal ``cancelled`` state; ``state``
+    is its status afterwards. A running or already-terminal task is never interrupted.
     """
 
     cancelled: bool
     state: str
 
 
+class UploadProgress(ResponseModel):
+    """Latest upload snapshot. Transfer bytes can be lower than committed bytes after deduplication."""
+
+    sequence: int
+    stage: Literal['preparing', 'uploading', 'batch_committed', 'batch_failed']
+    uploaded_bytes: int = 0
+    total_bytes: int | None = None
+    committed_bytes: int = 0
+
+
 class TaskEnvelope(ResponseModel):
-    """The one lifecycle reply, shared by Submit_Endpoint and Retrieve_Endpoint.
+    """The one lifecycle reply, shared by submit and retrieve: success in ``result``, failure in
+    ``error`` -- both endpoints fill the same field for the same meaning.
 
-    Success and failure live in *different* fields, and both endpoints fill the
-    same field for the same meaning. That is the whole point: if failure rode in
-    ``result`` on submit but in ``error`` on retrieve, a task that fails inside the
-    Inline_Fast_Path window -- which is exactly where ``step`` / ``zero_grad`` /
-    ``set_loss`` fail -- would have its payload read from the wrong place and
-    silently dropped.
-
-    ``result`` is ``Optional[Any]`` rather than each endpoint's concrete response
-    model: this is the lifecycle-layer model, not a per-endpoint generic.
-    Deserialization to the concrete model is done by the Client_Future_Layer once
-    it holds a terminal envelope, since it knows the caller's expected type.
-
-    No ``model_id``: the caller already knows which adapter it targeted;
-    ``request_id`` is the only key needed to correlate a reply.
+    ``result`` is ``Optional[Any]``; the client deserializes to the concrete model once it holds
+    a terminal envelope. ``request_id`` is the only correlation key (no ``model_id``).
     """
 
     request_id: str
@@ -88,3 +77,5 @@ class TaskEnvelope(ResponseModel):
     error: ErrorPayload | None = None  # set iff status == 'failed'
     queue_state: QueueState | None = None
     queue_state_reason: str | None = None
+    progress: UploadProgress | None = None
+    execution_finished: bool | None = None  # tracked backend work has stopped

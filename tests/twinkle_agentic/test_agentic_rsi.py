@@ -1,13 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Tests for the agentic building blocks: program checks, the Env tool bridge and
-the challenger's statement parser.
-
-No GPU, no microVM and no agent runtime. What each block has to get right is
-narrow and testable on its own: a check's exit status decides whether a task was
-solved, a turn's calls have to reach the environment as one batch under the names
-the prompt advertised, and a statement that describes file content has to keep
-that content.
-"""
 import json
 import os
 import shutil
@@ -26,20 +17,19 @@ from twinkle_agentic.verifier.result_check import (Check, CheckContext,  # noqa:
 
 
 class RecordingEnv(Env):
-    """An Env that records what reached it, one entry per dispatched batch.
-
-    Whether a turn's calls left as one batch is invisible from the observations
-    -- a batch and a serial loop return the same list -- so the dispatch itself
-    is what gets recorded.
-    """
+    """An Env recording dispatched batches; batching is invisible from observations."""
 
     def __init__(self):
+        super().__init__()
         self.batches = []
 
-    def step(self, tool_name, arguments):
-        return self.step_batch([(tool_name, arguments)])[0]
+    def _open(self, trajectory):
+        return None, StepResult()
 
-    def step_batch(self, calls):
+    def _step(self, state, tool_name, arguments):
+        return StepResult(observation=f'ran {tool_name}')
+
+    def step_batch(self, episode_id, calls):
         calls = [(name, args or {}) for name, args in calls]
         self.batches.append(calls)
         return [StepResult(observation=f'ran {name}') for name, _ in calls]
@@ -140,17 +130,18 @@ class ToolBridgeTest(unittest.TestCase):
 
     def setUp(self):
         self.env = RecordingEnv()
+        self.env.reset('ep1')
         self.schemas = [
             {'type': 'function', 'function': {'name': 'read_file', 'parameters': {}}},
             {'type': 'function', 'function': {'name': 'shell_executor', 'parameters': {}}},
         ]
 
     def test_from_schemas_binds_every_declared_tool(self):
-        manager = ToolManager(EnvTool.from_schemas(self.env, self.schemas))
+        manager = ToolManager(EnvTool.from_schemas(self.env, 'ep1', self.schemas))
         self.assertEqual(sorted(manager.names()), ['read_file', 'shell_executor'])
 
     def test_declared_tools_collapse_into_one_step_batch(self):
-        manager = ToolManager(EnvTool.from_schemas(self.env, self.schemas))
+        manager = ToolManager(EnvTool.from_schemas(self.env, 'ep1', self.schemas))
         calls = [
             {'id': '1', 'type': 'function',
              'function': {'name': 'read_file', 'arguments': '{"path": "a"}'}},
@@ -168,19 +159,11 @@ class ToolBridgeTest(unittest.TestCase):
 
     def test_nameless_schema_is_refused(self):
         with self.assertRaises(ValueError):
-            EnvTool.from_schemas(self.env, [{'type': 'function', 'function': {}}])
+            EnvTool.from_schemas(self.env, 'ep1', [{'type': 'function', 'function': {}}])
 
 
 class ProblemStatementParseTest(unittest.TestCase):
-    """What a statement is allowed to carry.
-
-    A statement that says what a file must contain has to be able to show the
-    content, and the model shows it in a fence. Stripping every fence -- which is
-    what "the statement is prose, not code" had been implemented as -- turned
-    "1. `data.json` containing:" into a sentence that ends there. 7 of ex11's 16
-    measured statements had a fence and 5 of those 7 were solved 0 times out of
-    8, against 1 of the 9 that had none: those tasks were unanswerable, not hard.
-    """
+    """A statement describing required file content must keep the fenced content it shows."""
 
     def setUp(self):
         from twinkle_agentic.challenger.agentic import parse_problem_statement

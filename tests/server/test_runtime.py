@@ -1,17 +1,9 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Directed tests for ``server/runtime.init_twinkle_runtime``.
-
-The processor deployment layer has no test under ``tests/server/`` and reuses this
-function for it, so this pins the parameter trap it introduces: ``ncpu_proc_per_node`` is
-forwarded only when provided (processor), never when unset (model/sampler), and the
-DeviceMesh is built the same way as before (``mesh_dim_names`` -> ``DeviceMesh(**)`` else
-``DeviceMesh.from_sizes(**)``).
-"""
+"""init_twinkle_runtime forwards ncpu_proc_per_node only when provided (processor), never when unset."""
 from __future__ import annotations
 
+from twinkle_server.runtime import init_twinkle_runtime
 from unittest import mock
-
-from twinkle.server.runtime import init_twinkle_runtime
 
 
 def test_model_sampler_path_does_not_forward_ncpu_proc_per_node():
@@ -23,6 +15,23 @@ def test_model_sampler_path_does_not_forward_ncpu_proc_per_node():
     assert 'ncpu_proc_per_node' not in kwargs
     assert kwargs['nproc_per_node'] == 2 and kwargs['groups'] == ['DG']
     mesh.from_sizes.assert_called_once_with(sizes=[2])
+
+
+def test_replica_passes_opt_in_torch_settings_to_its_workers(monkeypatch):
+    from twinkle_server.resources.runtime import RayRuntime
+
+    from twinkle.infra import _torch_setup
+
+    key = _torch_setup.EXTRA_TORCH_KWARGS_ENV
+    runtime = RayRuntime('acceptance', allocation_timeout=1, shutdown_timeout=1)
+    opted_in = runtime.deployment_options({}, 'qwen4', {key: '{"full_determinism": true}'})
+    default = runtime.deployment_options({}, 'other-model')
+    for options, expected in ((opted_in, True), (default, False)):
+        env = options['ray_actor_options']['runtime_env']['env_vars']
+        monkeypatch.setenv(key, env[key])
+        with mock.patch('twinkle.initialize') as init, mock.patch('twinkle.DeviceMesh'):
+            init_twinkle_runtime(False, 2, device_group='DG', device_mesh_dict={})
+        assert init.call_args.kwargs['extra_torch_kwargs'] == _torch_setup.normalize({'full_determinism': expected})
 
 
 def test_processor_path_forwards_ncpu_proc_per_node_and_named_mesh():

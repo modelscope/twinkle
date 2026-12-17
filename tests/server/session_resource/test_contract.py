@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 from __future__ import annotations
 
 import asyncio
@@ -6,9 +8,9 @@ from unittest import mock
 
 import pytest
 
-from twinkle.server.exceptions import RequestRejectedError
-from twinkle.server.session_resource.base import SessionResourceMixin
-from twinkle.server.session_resource.processor import ProcessorManagerMixin
+from twinkle_server.exceptions import RequestRejectedError, ResourceNotFoundError
+from twinkle_server.session_resource.base import SessionResourceMixin
+from twinkle_server.session_resource.processor import ProcessorManagerMixin
 
 
 class _State:
@@ -58,25 +60,25 @@ def test_registration_requires_session_id() -> None:
 async def test_liveness_failure_has_hard_upper_bound_and_recovery_refreshes() -> None:
     state = _State([RuntimeError('down'), 109.0, RuntimeError('down'), RuntimeError('down')])
     manager = _ResourceManager(state, timeout=10.0)
-    with mock.patch('twinkle.server.session_resource.base.time.time', return_value=100.0):
+    with mock.patch('twinkle_server.session_resource.base.time.time', return_value=100.0):
         manager.register_resource('r1', 'token', 'session')
     record = manager.get_resource_info('r1')
 
-    with mock.patch('twinkle.server.session_resource.base.time.time', return_value=105.0):
+    with mock.patch('twinkle_server.session_resource.base.time.time', return_value=105.0):
         assert await manager._is_session_alive('session', 'r1', record) is True
-    with mock.patch('twinkle.server.session_resource.base.time.time', return_value=110.0):
+    with mock.patch('twinkle_server.session_resource.base.time.time', return_value=110.0):
         assert await manager._is_session_alive('session', 'r1', record) is True
     assert manager.get_resource_info('r1')['last_liveness_confirmed_at'] == 110.0
-    with mock.patch('twinkle.server.session_resource.base.time.time', return_value=115.0):
+    with mock.patch('twinkle_server.session_resource.base.time.time', return_value=115.0):
         assert await manager._is_session_alive('session', 'r1', record) is True
-    with mock.patch('twinkle.server.session_resource.base.time.time', return_value=120.0):
+    with mock.patch('twinkle_server.session_resource.base.time.time', return_value=120.0):
         assert await manager._is_session_alive('session', 'r1', record) is False
 
 
 @pytest.mark.asyncio
 async def test_countdown_restart_preserves_confirmation_time() -> None:
     manager = _ResourceManager(_State([100.0]))
-    with mock.patch('twinkle.server.session_resource.base.time.time', return_value=100.0):
+    with mock.patch('twinkle_server.session_resource.base.time.time', return_value=100.0):
         manager.register_resource('r1', 'token', 'session')
     confirmed_at = manager.get_resource_info('r1')['last_liveness_confirmed_at']
 
@@ -100,3 +102,36 @@ def test_worker_restart_does_not_restore_local_resources() -> None:
     old.register_resource('r1', 'token', 'session')
     restarted = _ResourceManager(_State())
     assert restarted.get_resource_info('r1') is None
+
+
+@pytest.mark.asyncio
+async def test_processor_remains_unavailable_when_quota_release_fails() -> None:
+    from twinkle_server.processor.app import ProcessorManagement
+
+    manager = ProcessorManagement.__new__(ProcessorManagement)
+    manager._init_processor_manager()
+    processor = mock.Mock()
+    manager.resource_dict = {'p1': processor}
+    manager.register_resource('p1', 'token', 'session')
+    manager.state = mock.Mock(
+        get_session_last_heartbeat=mock.AsyncMock(side_effect=[None, 100.0]),
+        release_processor_quota=mock.AsyncMock(side_effect=ConnectionError('quota backend unavailable')),
+        renew_processor_quota=mock.AsyncMock(return_value=True),
+    )
+    manager._resource_countdown_running = True
+    ticks = iter((True, False))
+
+    async def next_tick(_delay):
+        manager._resource_countdown_running = next(ticks)
+
+    with (
+        mock.patch('twinkle_server.session_resource.base.asyncio.sleep', side_effect=next_tick),
+        mock.patch('twinkle_server.session_resource.base.time.time', return_value=100.0),
+    ):
+        await manager._resource_countdown_loop()
+
+    processor.close.assert_called_once_with()
+    manager.state.release_processor_quota.assert_awaited_once()
+    with pytest.raises(ResourceNotFoundError):
+        manager.assert_resource_exists('p1')
+    manager.state.renew_processor_quota.assert_not_awaited()

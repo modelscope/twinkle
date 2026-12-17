@@ -7,6 +7,23 @@ from typing import Dict, List, Optional, Union
 
 from .platforms import Platform
 
+# Parallel-spec vocabulary: each size key maps to a from_sizes keyword; 'sp' is a bare boolean flag.
+# Separators between tokens are ignored, so 'dp2tp2' and 'dp2_tp2' parse identically.
+_SPEC_SIZE_KEYS = {
+    'dp': 'dp_size',
+    'fsdp': 'fsdp_size',
+    'tp': 'tp_size',
+    'pp': 'pp_size',
+    'cp': 'cp_size',
+    'ep': 'ep_size',
+    'etp': 'etp_size',
+    'epfsdp': 'ep_fsdp_size',
+    'vpp': 'vpp_size',
+    'ul': 'ulysses_size',
+}
+_SPEC_FLAG_KEYS = {'sp': 'sequence_parallel'}
+_SPEC_SEPARATORS = '_-,. \t'
+
 
 @dataclass
 class DeviceMesh:
@@ -20,13 +37,6 @@ class DeviceMesh:
     - cp: Context Parallel
     - ep: Expert Parallel
     - vpp: Virtual Pipeline Parallel
-
-    Examples:
-        # 8 GPUs: fsdp=4, dp=2
-        mesh = DeviceMesh.from_sizes(fsdp_size=4, dp_size=2)
-
-        # 16 GPUs: dp=2, cp=2, tp=2, pp=2
-        mesh = DeviceMesh.from_sizes(dp_size=2, cp_size=2, tp_size=2, pp_size=2)
     """
     mesh: np.ndarray
     mesh_dim_names: Optional[tuple[str, ...]]
@@ -77,6 +87,11 @@ class DeviceMesh:
         """
 
         origin_world_size = world_size
+        # world_size-only callers leave every axis at its default; dp becomes the residual axis
+        # (a default dp of 1 would try to reshape N ranks into a 1-slot mesh).
+        other_axes = (fsdp_size, pp_size, cp_size, tp_size, ep_size, etp_size)
+        if dp_size == 1 and origin_world_size > 1 and all(size is None or size == 1 for size in other_axes):
+            dp_size = origin_world_size
         mesh_dim_names = []
         mesh_dim_sizes = []
         if fsdp_size is not None:
@@ -108,6 +123,19 @@ class DeviceMesh:
                 world_size *= tp_size
         if ep_size is not None and ep_size > 1 and ep_fsdp_size is None:
             ep_fsdp_size = world_size // ep_size
+        # Fail with an actionable message BEFORE the reshape: a layout whose declared axes do not
+        # tile world_size would otherwise die as a bare numpy reshape error.
+        known_prod = 1
+        for size in mesh_dim_sizes:
+            if size != -1:
+                known_prod *= size
+        residual = -1 in mesh_dim_sizes
+        if ((residual and (known_prod <= 0 or world_size % known_prod != 0))
+                or (not residual and known_prod != world_size)):
+            layout = dict(zip(mesh_dim_names, mesh_dim_sizes))
+            raise ValueError(f'parallel layout {layout} does not tile world_size={world_size} '
+                             f'(declared axes imply {known_prod} ranks{" with a residual axis" if residual else ""}); '
+                             'size the ranks (nproc_per_node / world_size) or the layout so they agree.')
         return DeviceMesh(
             device_type=device_type,
             mesh=np.arange(world_size).reshape(mesh_dim_sizes),
@@ -119,6 +147,68 @@ class DeviceMesh:
             ulysses_size=ulysses_size,
             sequence_parallel=sequence_parallel,
         )
+
+    @staticmethod
+    def parse_spec(spec: str) -> Dict[str, object]:
+        """Parse a parallel-layout string into ``from_sizes`` keyword arguments.
+
+        Grammar: ``key`` + ``size`` tokens (e.g. ``dp4tp2pp2``; separators ``_ - , .`` and whitespace
+        ignored); ``sp`` is a bare boolean flag. Strict: unknown/repeated keys, missing or non-positive
+        sizes, or a size on ``sp`` raise ``ValueError``. The dict never contains ``world_size``.
+        """
+        import re
+        if not isinstance(spec, str) or not spec.strip():
+            raise ValueError('parallel spec must be a non-empty string.')
+        text = spec.strip().lower()
+        token_re = re.compile(r'([a-z]+)(\d*)')
+        kwargs: Dict[str, object] = {}
+        pos, length = 0, len(text)
+        while pos < length:
+            char = text[pos]
+            if char in _SPEC_SEPARATORS:
+                pos += 1
+                continue
+            match = token_re.match(text, pos)
+            if match is None or not match.group(1):
+                raise ValueError(f'invalid parallel spec {spec!r}: unexpected character {char!r} at offset {pos}.')
+            key, digits = match.group(1), match.group(2)
+            pos = match.end()
+            if key in _SPEC_FLAG_KEYS:
+                if digits:
+                    raise ValueError(f'invalid parallel spec {spec!r}: {key!r} is a boolean flag and takes no '
+                                     f'size (got {digits!r}).')
+                kwarg = _SPEC_FLAG_KEYS[key]
+                if kwarg in kwargs:
+                    raise ValueError(f'invalid parallel spec {spec!r}: duplicate key {key!r}.')
+                kwargs[kwarg] = True
+            elif key in _SPEC_SIZE_KEYS:
+                if not digits:
+                    raise ValueError(f'invalid parallel spec {spec!r}: size key {key!r} requires a positive '
+                                     'integer (e.g. "tp2").')
+                size = int(digits)
+                if size <= 0:
+                    raise ValueError(f'invalid parallel spec {spec!r}: size key {key!r} must be >= 1 (got {size}).')
+                kwarg = _SPEC_SIZE_KEYS[key]
+                if kwarg in kwargs:
+                    raise ValueError(f'invalid parallel spec {spec!r}: duplicate key {key!r}.')
+                kwargs[kwarg] = size
+            else:
+                raise ValueError(f'invalid parallel spec {spec!r}: unknown key {key!r}. Valid size keys are '
+                                 f'{sorted(_SPEC_SIZE_KEYS)} plus the boolean flag {sorted(_SPEC_FLAG_KEYS)}.')
+        if not kwargs:
+            raise ValueError(f'invalid parallel spec {spec!r}: no parallel dimensions found.')
+        return kwargs
+
+    @staticmethod
+    def from_spec(spec: str, *, world_size: Optional[int] = None, device_type: Optional[str] = None) -> 'DeviceMesh':
+        """Build a DeviceMesh from a parallel-layout string -- sugar over :meth:`from_sizes`;
+        ``world_size`` is inferred from the mesh dimensions when omitted. See :meth:`parse_spec`."""
+        kwargs = DeviceMesh.parse_spec(spec)
+        if world_size is not None:
+            kwargs['world_size'] = world_size
+        if device_type is not None:
+            kwargs['device_type'] = device_type
+        return DeviceMesh.from_sizes(**kwargs)
 
     def __post_init__(self):
         if self.device_type is None:
@@ -150,7 +240,10 @@ class DeviceMesh:
                 slices.append(coords[i])
 
         ranks = sorted(self.mesh[tuple(slices)].flatten().tolist())
-        return dist.new_group(ranks=ranks)
+        # Each rank creates only its own sub-group here, so different ranks create different groups at
+        # the same call index. Local synchronization names the group by its member ranks instead of
+        # that index, which keeps the groups' connection data from colliding.
+        return dist.new_group(ranks=ranks, use_local_synchronization=True)
 
     def get_dim_group(self, dims):
         import torch.distributed as dist
@@ -463,7 +556,7 @@ class DeviceMesh:
         if pp_dim_idx is None:
             if stage == 0:
                 return self.mesh.flatten().tolist()
-            raise None
+            return None
 
         indices = [slice(None)] * len(self.mesh.shape)
         indices[pp_dim_idx] = stage
@@ -478,14 +571,12 @@ class DeviceMesh:
         return self.get_pp_stage_ranks(pp_world_size - 1)
 
     def get_collect_ranks(self) -> list[int]:
-        """Get ranks for collecting slice_dp dispatch results.
-
-        For slice_dp dispatch, data is split by data_rank (DP/FSDP dimensions).
-        Within each data_rank group, outputs are identical (after all-gather for TP, etc.),
-        so we only need one representative per data_rank.
-
-        Returns: One rank per data_rank, preferring PP last stage.
+        """Get ranks for collecting slice_dp dispatch results: outputs are identical within each
+        data_rank group, so one representative per data_rank suffices (preferring PP last stage).
         """
+        cached = getattr(self, '_collect_ranks_cache', None)
+        if cached is not None:
+            return list(cached)
         data_ws = self.data_world_size
         collect_ranks = []
 
@@ -508,7 +599,11 @@ class DeviceMesh:
             # Take the smallest rank as representative
             collect_ranks.append(min(candidates))
 
-        return sorted(collect_ranks)
+        cached = sorted(collect_ranks)
+        # The mesh is fixed at construction, so the representatives never change; caching spares
+        # every slice_dp collect the O(world^2) rank->data_rank rescan of a large mesh.
+        self._collect_ranks_cache = cached
+        return list(cached)
 
     def has_dim(self, dim_name: str) -> bool:
         if self.mesh_dim_names is None:
@@ -539,7 +634,20 @@ class DeviceGroup:
     device_type: str
     gpus_per_worker: int = 1
     visible_devices: Optional[Union[List[str], List[int], str, int]] = None
+    shared: bool = False
+    #: Node addresses paired with visible_devices for a view of an existing allocation.
+    node_addresses: Optional[List[str]] = None
     _device_mesh: Dict[str, DeviceMesh] = field(default_factory=dict)
+
+
+def data_parallel_width(mesh) -> int:
+    """How many data-parallel shards a ``slice_dp`` dispatch splits a batch into (1 without a mesh).
+
+    A batch must hold at least this many elements (an empty shard leaves its worker out of the
+    collective); callers that cannot guarantee it repeat the last element and trim the results.
+    """
+    value = getattr(mesh, 'data_world_size', None)
+    return value if isinstance(value, int) and value > 0 else 1
 
 
 def is_last_rank():

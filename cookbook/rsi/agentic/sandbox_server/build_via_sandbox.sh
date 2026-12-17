@@ -90,7 +90,7 @@ aenv delete "$SID" >/dev/null 2>&1 || true
 
 echo
 echo "Smoke-test it (any host with the aenv CLI pointed at this server; the trainer"
-echo "selects the same name via --sandbox-template):"
+echo "selects the same name via SANDBOX_TEMPLATE):"
 echo "    SID=\$(aenv start --cold $NAME -d --timeout 120 | tail -1 | tr -d '\r')"
 echo "    aenv exec \"\$SID\" python -c 'print(1 + 1)'   # expect 2"
 echo "    aenv delete \"\$SID\""

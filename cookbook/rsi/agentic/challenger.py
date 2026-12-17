@@ -16,6 +16,7 @@ from . import prompts as P
 from . import topic_profile as TP
 from .novelty_metric import NoveltyScorer
 from .profiles import default_profile_registry
+from .slot import SlotPool
 from .verification import verify_check
 
 logger = get_logger()
@@ -74,6 +75,8 @@ class RsiChallenger(AgenticChallenger):
     def __init__(self,
                  backend,
                  *,
+                 env=None,
+                 envs=None,
                  knowledge_seeder=None,
                  topic_profiles=None,
                  profile_ids=(),
@@ -89,6 +92,7 @@ class RsiChallenger(AgenticChallenger):
                  overlong_buffer=4096,
                  overlong_max_penalty=1.0,
                  max_build_files=4,
+                 api_appended_as='context',
                  **kwargs):
         self.validate_options(locals())
         self.knowledge_seeder = knowledge_seeder
@@ -102,7 +106,10 @@ class RsiChallenger(AgenticChallenger):
         self.novelty_workers = novelty_workers
         self.novelty_model = novelty_model
         self.novelty_judge = novelty_judge
-        self._novelty_extra_body = (kwargs.get('api_kwargs') or {}).get('extra_body')
+        # Request fields for the external API belong to the APISampler in the
+        # session contract, not to the rollout; the novelty judge reuses them.
+        api_kwargs = kwargs.pop('api_kwargs', None)
+        self._novelty_extra_body = (api_kwargs or {}).get('extra_body')
         self.overlong_budget = overlong_budget
         self.overlong_buffer = overlong_buffer
         self.overlong_max_penalty = overlong_max_penalty
@@ -110,6 +117,19 @@ class RsiChallenger(AgenticChallenger):
         self._audit_lock = threading.Lock()
         save_dir = kwargs.get('save_dir')
         self._novelty_path = os.path.join(save_dir, 'novelty_scores.jsonl') if save_dir else ''
+        api = kwargs.get('api')
+        if api is not None:
+            # The appended check/statement turns enter training as context (no
+            # loss): an API turn has no log-prob to be a completion.
+            api.appended_as = api_appended_as
+            if api_kwargs:
+                api.api_kwargs.update(api_kwargs)
+        if env is None:
+            if not envs:
+                raise ValueError('RsiChallenger needs env= or a non-empty envs= pool')
+            # The session-based challenger holds one Env; a slot pool keeps its
+            # per-job envs behind a router that assigns each episode a slot.
+            env = envs[0] if len(envs) == 1 else SlotPool(envs)
         kwargs.setdefault('system_prompt', P.SYSTEM +
                           (P.BUILD_SIZE_CAP.format(n=max_build_files) if max_build_files > 0 else ''))
         kwargs.setdefault('from_scratch_prompt', P.OPEN_DIRECTION)
@@ -117,8 +137,7 @@ class RsiChallenger(AgenticChallenger):
         kwargs.setdefault('check_followup_prompt', P.CHECK_FOLLOWUP)
         kwargs.setdefault('check_retry_followup_prompt', P.CHECK_RETRY_FOLLOWUP)
         kwargs.setdefault('stop_after_stuck_turns', 2)
-        kwargs.setdefault('api_appended_as', 'context')
-        super().__init__(backend, **kwargs)
+        super().__init__(backend, env=env, **kwargs)
 
     @staticmethod
     def validate_options(options):
@@ -175,15 +194,20 @@ class RsiChallenger(AgenticChallenger):
 
     @staticmethod
     def _prepare_profile(trajectory, env):
+        """Select the trajectory's routed profile on an env ahead of its episode.
+
+        The episode itself is routed in ProfiledEnvMixin._open from the same
+        ``user_data.profile_id``; this is the explicit, pre-episode form.
+        """
         profile_id = user_data_get(trajectory.get('user_data'), 'profile_id', '')
         if profile_id and getattr(env, 'profile_id', '') != profile_id:
             env.switch_profile(profile_id)
 
-    def _episode(self, prompt, env):
-        self._prepare_profile(prompt, env)
-        result = super()._episode(prompt, env)
+    def _episode(self, prompt):
+        result = super()._episode(prompt)
         metadata = {
-            'profile_id': getattr(env, 'profile_id', ''),
+            'profile_id': user_data_get(prompt.get('user_data'), 'profile_id', '')
+                          or getattr(self.env, 'profile_id', ''),
             'provider': user_data_get(prompt.get('user_data'), 'provider'),
         }
         result.trajectory = attach_user_data(result.trajectory, **metadata)
@@ -191,31 +215,33 @@ class RsiChallenger(AgenticChallenger):
             result.task = attach_user_data(result.task, **metadata)
         return result
 
-    def _solve(self, unit, proposal, env):
-        # Select before the base method constructs the tool manager and prompt.
-        try:
-            self._prepare_profile(proposal.task, env)
-        except Exception:
-            self._job_done(unit)
-            raise
-        return super()._solve(unit, proposal, env)
+    def _followup(self, trajectory, n_before):
+        # Carry the routed profile into the episode's proposing state: the
+        # statement follow-up describes the starting state of that profile.
+        with self._states_lock:
+            state = self._states.get(user_data_get(trajectory.get('user_data'), 'episode_id'))
+        if state is not None:
+            state['profile_id'] = user_data_get(trajectory.get('user_data'), 'profile_id', '')
+        return super()._followup(trajectory, n_before)
 
-    def _solver_prompt(self, task, env):
-        prompt = super()._solver_prompt(task, env)
+    def _solver_prompt(self, task):
+        prompt = super()._solver_prompt(task)
+        # The attempt is routed to the proposal's profile at env reset, the same
+        # way the proposing episode was: one group, one profile, one fixture.
         return attach_user_data(
             prompt,
-            profile_id=getattr(env, 'profile_id', ''),
+            profile_id=user_data_get(task.get('user_data'), 'profile_id', ''),
             provider=user_data_get(task.get('user_data'), 'provider'))
 
     def _verify_check(self, state, script):
-        result, error = verify_check(state['env'], script)
+        result, error = verify_check(self.env, script, state['episode_id'])
         state['verification'] = result
         return (1, error) if error else (0, '')
 
     def _build_test_case(self, state, reply):
         followup = super()._build_test_case(state, reply)
         if state.get('checked') and followup is not None:
-            profile_id = getattr(state['env'], 'profile_id', '')
+            profile_id = state.get('profile_id', '')
             starting = {
                 TP.START_HOST: P.START_HOST_SERVICE,
                 TP.START_SEEDED: P.START_SEEDED,
@@ -228,7 +254,13 @@ class RsiChallenger(AgenticChallenger):
         if task is None:
             return None
         verification = state.get('verification') or {}
-        profile = getattr(state['env'], 'profile', None)
+        profile_id = state.get('profile_id', '')
+        profile = None
+        if profile_id:
+            try:
+                profile = default_profile_registry().get(profile_id)
+            except ValueError:
+                profile = None
         artifacts = verification.get('artifact_profile', [])
         derived = set(verification.get('derived_paths', []))
         deliverables = [

@@ -1,98 +1,54 @@
-# Tool Call Parsers
+# Tool-call parsers
 
-Twinkle's template system includes a modular tool-call parsing framework for training models with function calling capabilities.
+When a model emits tool calls as text, the template parses them into OpenAI-format `tool_calls` with `ToolCallParser`. There is one parser per output format, and `ToolCallRegistry` detects them in a fixed order.
 
-## Architecture
-
-```
-ToolCallRegistry
-├── HermesQwenParser  — Hermes/Qwen style <tool_call>...</tool_call>
-├── ReActParser       — ReAct Thought/Action/Observation
-├── ClineParser       — Cline XML-based tool calls
-└── VCPParser         — VCP protocol
-```
-
-## ToolCallParser Interface
+## ToolCallParser interface
 
 ```python
 from twinkle.template.tools import ToolCallParser
 
 class ToolCallParser(ABC):
     name: str = ''
-    open_marker: str | None = None
-    close_marker: str | None = None
 
-    def detect(self, text: str) -> bool:
-        """Check if text contains this format's markup."""
-        ...
-
-    def parse(self, text: str) -> List[Dict[str, Any]]:
-        """Extract tool calls in OpenAI format."""
-        ...
-
-    def clean(self, text: str) -> str:
-        """Strip markup, return plain content."""
-        ...
+    def detect(self, text: str) -> bool: ...
+        # whether the text uses this format
+    def parse(self, text: str) -> List[Dict[str, Any]]: ...
+        # extracts OpenAI-format tool_calls: [{'type': 'function', 'function': {'name', 'arguments'}}]
+    def clean(self, text: str) -> str: ...
+        # removes the markers and keeps only the content
+    def parse_errors(self, text: str) -> List[str]: ...
+        # error description when this format is detected but parsing fails, used to feed the format error back to the model
+    def extract_tool_result(self, text: str) -> Optional[str]: ...
+        # when text is a tool result message of this protocol, strips the protocol prefix and returns the content; only overridden by protocols such as Cline that carry their own result framing
 ```
 
 ## ToolCallRegistry
 
-The registry auto-discovers parsers and routes detection:
-
 ```python
 from twinkle.template.tools import ToolCallRegistry
 
-# Detect which format a completion uses
-parser = ToolCallRegistry.detect_first(completion_text)
+parser = ToolCallRegistry.detect_first(completion_text)   # returns the first parser whose detect hits, in registration order
 if parser:
     tool_calls = parser.parse(completion_text)
-    clean_text = parser.clean(completion_text)
+    content = parser.clean(completion_text)
 ```
 
-## Built-in Parsers
+`register(parser)` deduplicates by name and then appends; `parsers()` lists all current parsers. Importing `twinkle.template.tools` registers them in the following order, with the more specific markers first, so that when markers of several formats overlap the more specific parser wins:
 
-### HermesQwenParser
+1. `HermesQwenParser`
+2. `ClineParser`
+3. `VCPParser`
+4. `ReActParser`
+5. `BracketDslParser`: has no marker at all, and can only claim text that none of the preceding parsers matched
 
-Parses Hermes/Qwen-style function calls:
+Entry points on the template: `template.parse_tool_call(text)`, `clean_tool_call(text)`, `tool_call_errors(text)`; `tool_call_stop` is the stop string available for that format (for example the closing tag of DSML), and is `None` when undefined.
 
-```xml
-<tool_call>
-{"name": "get_weather", "arguments": {"city": "Shanghai"}}
-</tool_call>
-```
+## Built-in parsers
 
-### ReActParser
-
-Parses ReAct-style reasoning traces:
-
-```
-Thought: I need to check the weather
-Action: get_weather
-Action Input: {"city": "Shanghai"}
-Observation: ...
-```
-
-### ClineParser
-
-Parses Cline XML-based tool invocations with structured parameters.
-
-### VCPParser
-
-Parses VCP (Visual Code Protocol) tool calls.
-
-## Usage in Training
-
-Tool call parsers integrate with the Template during preprocessing:
-
-```python
-from twinkle.template import Template
-
-template = Template(
-    model_id='ms://Qwen/Qwen3.5-4B',
-    enable_thinking=True,
-)
-
-# Template automatically uses ToolCallRegistry for
-# tool-call aware tokenization during encoding
-features = template.encode(messages, tools=tool_definitions)
-```
+| Parser | Format |
+|---|---|
+| `HermesQwenParser` | Hermes / Qwen-style XML tool-call blocks, JSON arguments |
+| `ClineParser` | Cline's XML structured arguments; also recognizes its tool result messages |
+| `VCPParser` | Visual Code Protocol |
+| `ReActParser` | `Thought / Action / Action Input / Observation` text format |
+| `BracketDslParser` | ToolACE-style Python call list, e.g. `[Text Analysis(text="great service"), UserID(username="alex")]`; function names may contain spaces, dots and hyphens, and arguments are read as Python literals, kept as raw text when they are not literals |

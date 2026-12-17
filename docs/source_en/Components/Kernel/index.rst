@@ -1,5 +1,5 @@
 Kernel
-===============
+======
 .. toctree::
    :maxdepth: 1
 

@@ -1,9 +1,9 @@
 Model
-===============
+=====
 .. toctree::
    :maxdepth: 1
 
-   TwinkleModel.md
+   TrainableModel.md
    TransformersModel.md
    MultiLoraTransformersModel.md
    MegatronModel.md

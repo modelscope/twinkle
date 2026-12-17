@@ -1,8 +1,9 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Tests for utils key functions: torch_utils, seed, network, utils, safetensors, transformers_utils."""
 import json
 import os
+import sys
 import tempfile
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -29,6 +30,7 @@ from twinkle.utils.torch_utils import (
 from twinkle.utils.network import find_free_port
 from twinkle.utils.utils import (
     call_with_supported_kwargs,
+    collect,
     copy_files_by_pattern,
     has_signature_parameter,
     signature_info,
@@ -40,9 +42,7 @@ from twinkle.utils.transformers_utils import (
 from twinkle.utils.safetensors import LazyTensor, StreamingSafetensorSaver
 
 
-# ===========================================================================
-# torch_utils
-# ===========================================================================
+# --- torch_utils ---
 
 
 class TestToDevice:
@@ -118,6 +118,49 @@ class TestPadSequenceToLength:
 
 class TestSelectiveLogSoftmax:
 
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason='Flash CE requires CUDA')
+    @pytest.mark.parametrize('dtype', [torch.float32, torch.bfloat16])
+    def test_flash_ce_forward_backward_and_shared_logits(self, dtype, monkeypatch):
+        from twinkle.utils.torch_utils import _flash_cross_entropy
+
+        if _flash_cross_entropy() is None:
+            pytest.skip('FlashAttention CE is unavailable')
+        monkeypatch.delenv('TWINKLE_DISABLE_FLASH_ATTN_CE', raising=False)
+        torch.manual_seed(42)
+        actual = torch.randn(2, 7, 4096, dtype=dtype, device='cuda', requires_grad=True)
+        with torch.no_grad():
+            actual[0, 0, 0] = 100.0
+            actual[0, 0, 1] = -0.3
+        reference = actual.detach().float().requires_grad_(True)
+        original = actual.detach().clone()
+        labels = torch.randint(4096, (2, 7), device='cuda')
+        labels[0, 0] = 1
+        logps = selective_log_softmax(actual, labels)
+        expected = reference.log_softmax(-1).gather(-1, labels[..., None]).squeeze(-1)
+        # A second branch uses the same logits: in-place CE backward would corrupt
+        # it (or trip an autograd version check) even though the main CE loss works.
+        (logps.mean() + 0.01 * actual.float().square().mean()).backward()
+        (expected.mean() + 0.01 * reference.square().mean()).backward()
+        assert logps.dtype == torch.float32
+        assert torch.allclose(logps, expected, atol=2e-5, rtol=2e-5)
+        assert torch.allclose(actual.grad.float(), reference.grad, atol=1e-4, rtol=1e-2)
+        assert torch.equal(actual.detach(), original)
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA dispatch test')
+    def test_flash_ce_fallback_for_entropy_and_disable_switch(self, monkeypatch):
+        from twinkle.utils import torch_utils
+
+        def must_not_run():
+            pytest.fail('Flash CE must not be selected for this call')
+
+        monkeypatch.setattr(torch_utils, '_flash_cross_entropy', must_not_run)
+        logits = torch.randn(3, 20, device='cuda', requires_grad=True)
+        labels = torch.randint(20, (3,), device='cuda')
+        logps, entropy = selective_log_softmax(logits, labels, return_entropy=True)
+        (logps + entropy).sum().backward()
+        monkeypatch.setenv('TWINKLE_DISABLE_FLASH_ATTN_CE', '1')
+        assert selective_log_softmax(logits, labels).dtype == torch.float32
+
     def test_matches_naive_implementation(self):
         torch.manual_seed(42)
         logits = torch.randn(4, 20)
@@ -145,15 +188,13 @@ class TestSelectiveLogSoftmax:
         index = torch.randint(0, 20, (4,))
         result = selective_log_softmax(logits, index)
         expected = torch.gather(logits.float().log_softmax(-1), -1, index.unsqueeze(-1)).squeeze(-1)
-        # The fallback keeps the softmax in bfloat16, whose ULP around these
-        # magnitudes is already ~3e-2, so compare against the float reference at
-        # bfloat16 resolution rather than float32's.
+        # The fallback keeps the softmax in bfloat16 (ULP ~3e-2 here), so compare
+        # against the float reference at bfloat16 resolution.
         assert torch.allclose(result.float(), expected, atol=5e-2)
 
     def test_bfloat16_does_not_quantize_large_negative_logps(self):
-        # A peaked row pushes the selected log-prob to ~-100.3, where the
-        # bfloat16 ULP is 0.5. Computing the softmax in float32 and only then
-        # selecting keeps the result at float32 resolution.
+        # The selected log-prob is ~-100.3 (bfloat16 ULP 0.5); computing the
+        # softmax in float32 keeps the result at float32 resolution.
         vocab_size = 4096
         logits = torch.zeros(2, vocab_size, dtype=torch.bfloat16)
         logits[:, 0] = 100.0
@@ -164,19 +205,16 @@ class TestSelectiveLogSoftmax:
         expected = torch.gather(
             logits.double().log_softmax(-1), -1, index.unsqueeze(-1)).squeeze(-1)
 
-        # Computing wide only helps if the result stays wide: narrowing it back to
-        # bfloat16 would re-quantize to the 0.5 ULP this test exists to catch, and
-        # no other test in the suite asserts the output dtype.
+        # Narrowing back to bfloat16 would re-quantize to the 0.5 ULP this test
+        # catches; no other test in the suite asserts the output dtype.
         assert result.dtype == torch.float32
         assert torch.allclose(result.double(), expected, atol=1e-3)
 
     @pytest.mark.parametrize('dtype', [torch.float32, torch.bfloat16])
     @pytest.mark.parametrize('return_entropy', [False, True])
     def test_backward_saves_no_extra_full_vocab_activation(self, dtype, return_entropy):
-        # Every tensor handed to save_for_backward stays resident from the end of
-        # forward until backward runs, so a per-row copy of the vocabulary is as
-        # expensive as materializing the whole log_softmax. Recomputing in
-        # backward must keep nothing wider than the labels.
+        # Tensors passed to save_for_backward stay resident until backward runs,
+        # so recomputing in backward must keep nothing wider than the labels.
         rows, vocab_size = 8, 512
         logits = torch.randn(rows, vocab_size, dtype=dtype, requires_grad=True)
         index = torch.randint(0, vocab_size, (rows, ))
@@ -199,8 +237,7 @@ class TestSelectiveLogSoftmax:
         assert all(size < vocab_bytes for size in extra_storages.values())
 
     def test_scales_with_chunks_not_with_rows(self):
-        # The per-row Python loop issued one save per row per intermediate, i.e.
-        # thousands of tiny kernel launches at production sequence lengths.
+        # Saves must scale with chunks, not issue one tiny save per row.
         rows, vocab_size = 512, 512
         logits = torch.randn(rows, vocab_size, requires_grad=True)
         index = torch.randint(0, vocab_size, (rows, ))
@@ -218,12 +255,8 @@ class TestSelectiveLogSoftmax:
 
     @pytest.mark.parametrize('return_entropy', [False, True])
     def test_gradient_matches_naive_implementation(self, return_entropy):
-        # The backward is hand-written -- recompute-in-backward for the logps, plus
-        # a separate term for the entropy -- so it needs a numerical reference. The
-        # two tests above both run backward but assert only on saved-storage size
-        # and save count, so they would still pass with a wrong gradient, and a
-        # wrong gradient is silent: training proceeds and just converges somewhere
-        # else.
+        # The hand-written backward needs a numerical reference: the tests above
+        # assert only storage size and save count, so a wrong gradient is silent.
         torch.manual_seed(0)
         rows, vocab_size = 6, 37
         index = torch.randint(0, vocab_size, (rows, ))
@@ -370,13 +403,13 @@ class TestPadAndStackTensors:
     def test_different_length(self):
         tensors = [torch.randn(3), torch.randn(5)]
         result = pad_and_stack_tensors(tensors, pad_value=0)
-        # concat 沿 dim 0，而 dim 0 就是拼接维：不能 pad，否则会插入不存在的元素（旧行为给 (10,)）
+        # concat joins along dim 0 itself: no padding, or nonexistent elements get inserted (old behavior gave (10,))
         assert result.shape == (8, )
 
     def test_concat_does_not_pad_batch_dim(self):
         tensors = [torch.randn(3, 4), torch.randn(2, 6)]
         result = pad_and_stack_tensors(tensors, pad_value=0)
-        # 只对齐 seq 维；行数必须是 3+2，不能被拉成 3+3
+        # Align the seq dim only; row count must be 3+2, not stretched to 3+3
         assert result.shape == (5, 6)
 
     def test_different_length_stack(self):
@@ -400,9 +433,7 @@ class TestPadAndStackTensors:
         assert result.shape[1] == 4
 
 
-# ===========================================================================
-# seed
-# ===========================================================================
+# --- seed ---
 
 
 class TestStableSeed:
@@ -426,9 +457,7 @@ class TestStableSeed:
         assert _stable_seed('consistent', 'key') == val
 
 
-# ===========================================================================
-# network
-# ===========================================================================
+# --- network ---
 
 
 class TestIsValidIPv6Address:
@@ -460,9 +489,7 @@ class TestFindFreePort:
             s.bind(('', port))  # Should not raise
 
 
-# ===========================================================================
-# utils.utils
-# ===========================================================================
+# --- utils.utils ---
 
 
 class TestDeepGetattr:
@@ -548,9 +575,7 @@ class TestCopyFilesByPattern:
             assert not os.path.exists(os.path.join(dst, 'b.txt'))
 
 
-# ===========================================================================
-# transformers_utils
-# ===========================================================================
+# --- transformers_utils ---
 
 
 class TestAlignLogpsToMask:
@@ -585,11 +610,9 @@ class TestAlignLogpsToMask:
         assert result is None
 
     def test_full_sequence_form_indexes_by_mask(self):
-        """全序列形式（len >= seq_len，右 pad）必须先按 mask 取位置再 scatter。
+        """The full-sequence form (len >= seq_len, right-padded) must index by mask before scattering.
 
-        这是 ref/old 模型 forward 返回的形式：它的 pad 宽度是 dp split 前整个 micro batch
-        的最大长度，所以常常比本 rank 的 logps 更宽。若退化成取行首 n_pos 个，读到的
-        就是 prompt 位置，每一个 IS ratio 都会错位。
+        Pad width is the pre-dp-split micro batch max length; taking the first n_pos entries hits prompt positions.
         """
         mask = torch.tensor([[False, False, True, True],
                             [False, False, False, True]])
@@ -605,7 +628,7 @@ class TestAlignLogpsToMask:
         assert result[1, :3].abs().sum().item() == 0.0
 
     def test_full_sequence_matches_grpo_loss_alignment(self):
-        """指标侧与损失侧必须对齐到**同一批 token**，否则面板上的 ratio 不是优化器看到的。"""
+        """Metric and loss sides must align to the **same tokens**, or the dashboard ratio is not the optimizer's."""
         from twinkle.loss.grpo import GRPOLoss
         mask = torch.tensor([[False, True, True, True],
                             [False, False, True, True]])
@@ -613,6 +636,37 @@ class TestAlignLogpsToMask:
         got = align_logps_to_mask(full, mask, torch.float32)
         want = GRPOLoss()._pad_and_align_to_batch(full, mask, mask.device, torch.float32)
         assert torch.equal(got, want)
+
+    def test_unpadded_full_sequence_matches_grpo_loss_alignment(self):
+        """Unpadded full-sequence rows (last_pos < n < seq_len) must match on both sides as well."""
+        from twinkle.loss.grpo import GRPOLoss
+        mask = torch.tensor([[False, True, True, False],
+                            [False, True, True, True]])
+        unpadded = [torch.randn(3), torch.randn(4)]  # shorter than seq_len=4 on row 0
+        got = align_logps_to_mask(unpadded, mask, torch.float32)
+        want = GRPOLoss()._pad_and_align_to_batch(unpadded, mask, mask.device, torch.float32)
+        assert torch.equal(got, want)
+        assert got[0, 1].item() == pytest.approx(unpadded[0][1].item())
+        assert got[0, 3].item() == 0.0  # row 0's 4th position is unmasked anyway
+
+    def test_row_shorter_than_farthest_masked_position_stays_zero(self):
+        """Rows shorter than the farthest mask position: strict=True rejects outright; with strict=False and
+        broadcast_scalar=False they stay zero and the sampler reconciliation lane reports the gap.
+        """
+        mask = torch.tensor([[True, True, True, True]])
+        short = [torch.tensor([1.0, 2.0])]  # needs positions up to 3
+        with pytest.raises(AssertionError, match='data/mask length mismatch'):
+            align_logps_to_mask(short, mask, torch.float32)
+        result = align_logps_to_mask(short, mask, torch.float32, strict=False, broadcast_scalar=False)
+        assert result.abs().sum().item() == 0.0
+
+    def test_2d_row_count_mismatch_raises(self):
+        """2D row count must equal batch: row mismatch raises ValueError, not silent truncation or IndexError."""
+        mask = torch.ones(2, 4, dtype=torch.bool)
+        with pytest.raises(ValueError, match='rows but the mask batch'):
+            align_logps_to_mask(torch.randn(3, 4), mask, torch.float32)
+        with pytest.raises(ValueError, match='rows but the mask batch'):
+            align_logps_to_mask(torch.randn(1, 4), mask, torch.float32)
 
 
 class TestFilterFromConfigKwargs:
@@ -631,9 +685,27 @@ class TestFilterFromConfigKwargs:
         assert result['hidden_size'] == 768
 
 
-# ===========================================================================
-# safetensors (partial — StreamingSaver without real GPU)
-# ===========================================================================
+class TestCollect:
+
+    def test_stashed_refs_inside_a_lazy_result_are_materialized(self, monkeypatch):
+        class ObjectRef:
+            __module__ = 'ray'
+
+            def __init__(self, value):
+                self.value = value
+
+        monkeypatch.setitem(sys.modules, 'ray', SimpleNamespace(ObjectRef=ObjectRef, get=lambda ref: ref.value))
+        ref = ObjectRef({'labels': [1, 2]})
+
+        class LazyResult:
+
+            def result(self):
+                return [ref, {'teacher': ref}]
+
+        assert collect(LazyResult()) == [{'labels': [1, 2]}, {'teacher': {'labels': [1, 2]}}]
+
+
+# --- safetensors (StreamingSaver without real GPU) ---
 
 
 class TestLazyTensor:

@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 """Token-only sampling, batch cleanup and checkpoint write boundaries."""
 from __future__ import annotations
 
@@ -11,7 +13,7 @@ import torch
 from safetensors.torch import save_file
 
 from twinkle.data_format import SampledSequence, SampleResponse, SamplingParams
-from twinkle.exceptions import FullWeightLoadError
+from twinkle.utils.exceptions import FullWeightLoadError
 from twinkle.sampler.vllm_sampler.vllm_sampler import vLLMSampler
 
 

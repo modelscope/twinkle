@@ -1,9 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Unit tests for the Sync_Dispatch_Path time bound.
-
-These exercise only ``twinkle.infra`` against a plain sleeping Ray actor. They
-depend on neither GPU, Megatron, nor any ``src/twinkle/server/**`` component.
-"""
 from __future__ import annotations
 
 import pytest
@@ -17,26 +12,26 @@ from twinkle.infra._ray.ray_helper import RayHelper  # noqa: E402
 
 @ray.remote
 class _Sleeper:
-    """A plain Ray actor whose only method sleeps for a caller-supplied time."""
+    """A plain sleeping Ray actor; methods absorb the injected ``_dispatch_context`` kwarg directly."""
 
-    def slow(self, seconds: float):
+    def slow(self, seconds: float, _dispatch_context=None):
         import time
         time.sleep(seconds)
         return seconds
 
-    def slow_batch(self, seconds: list[float]):
+    def slow_batch(self, seconds: list[float], _dispatch_context=None):
         import time
         time.sleep(seconds[0])
         return seconds
 
-    def _twinkle_async_slow_batch(self, seconds: list[float]):
+    def _twinkle_async_slow_batch(self, seconds: list[float], _dispatch_context=None):
         return self.slow_batch(seconds)
 
 
 @pytest.fixture(scope='module', autouse=True)
 def _ray_and_ray_mode():
     """Bring up Ray and put infra into 'ray' mode for the driver-side path."""
-    ray.init(ignore_reinit_error=True, num_cpus=2, logging_level='ERROR')
+    ray.init(address='local', ignore_reinit_error=True, num_cpus=2, logging_level='ERROR')
     prev_mode = infra._mode
     infra._mode = 'ray'
     try:
@@ -81,11 +76,7 @@ def test_decorator_timeout_takes_priority_over_instance():
 
 
 def test_decorator_timeout_wins_when_larger_than_instance():
-    """The decorator value wins even when it is the *larger* of the two.
-
-    A large decorator timeout with a tiny instance value must NOT time out --
-    proving the instance value is ignored when the decorator declares one.
-    """
+    """The decorator timeout wins even when larger; the instance value must be ignored."""
 
     def slow(self, seconds):
         return seconds
@@ -132,6 +123,6 @@ def test_decorator_timeout_zero_is_not_treated_as_falsy():
 
     wrapped = remote_function(dispatch='all', collect='first', sync=True, timeout=0)(slow)
     driver = _make_driver()
-    driver._ray_get_timeout = 100.0  # the old ``or`` bug would fall back here
+    driver._ray_get_timeout = 100.0  # instance fallback must not apply
     with pytest.raises(ray.exceptions.GetTimeoutError):
         wrapped(driver, 1.0)

@@ -1,0 +1,85 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+import json
+import os
+from typing import Any, Dict, Optional
+
+from twinkle.utils import framework_util
+from twinkle.utils.utils import EXTRA_TORCH_KWARGS_ENV
+
+_DEFAULT_SEED = 42
+
+#: Per-knob defaults, used for any key a caller leaves out.
+_DEFAULTS: Dict[str, Any] = {
+    'seed': _DEFAULT_SEED,
+    'full_determinism': False,
+    # None leaves torch's own tf32 matmul/conv default untouched.
+    'tf32': None,
+}
+
+
+def normalize(extra_torch_kwargs: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Return a full knob set: defaults for anything *extra_torch_kwargs* leaves out.
+
+    An explicitly-passed value (including ``tf32=None`` or ``seed=None``) is kept as-is; only missing
+    keys take a default.
+    """
+    kwargs = dict(_DEFAULTS)
+    if extra_torch_kwargs:
+        kwargs.update(extra_torch_kwargs)
+    return kwargs
+
+
+def to_env_value(extra_torch_kwargs: Optional[Dict[str, Any]]) -> str:
+    """JSON-encode the knob set into the value stored under ``EXTRA_TORCH_KWARGS``."""
+    return json.dumps(normalize(extra_torch_kwargs))
+
+
+def from_env(fallback: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Decode ``EXTRA_TORCH_KWARGS``, filling anything absent from *fallback* then the defaults.
+
+    A Ray worker reaches its knobs this way: it inherited the env var through its runtime_env rather
+    than the driver's in-process globals.
+    """
+    kwargs = normalize(fallback)
+    raw = os.environ.get(EXTRA_TORCH_KWARGS_ENV)
+    if raw:
+        kwargs.update(json.loads(raw))
+    return kwargs
+
+
+def _apply_tf32(allow: Optional[bool]) -> None:
+    """Set torch's tf32 matmul/conv switches; ``None`` leaves torch's own default untouched."""
+    if allow is None:
+        return
+    import torch
+    torch.backends.cuda.matmul.allow_tf32 = allow
+    torch.backends.cudnn.allow_tf32 = allow
+
+
+def apply(extra_torch_kwargs: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Seed the RNG and set determinism / tf32 in the CURRENT process; return the normalized knob set.
+
+    ``initialize`` calls this on the driver (and, in local/torchrun mode, that same process does the
+    compute). A ``seed`` of ``None`` skips seeding entirely -- determinism rides ``seed_everything``, so
+    it is skipped too.
+    """
+    kwargs = normalize(extra_torch_kwargs)
+    if kwargs['seed'] is not None:
+        framework_util.seed_everything(kwargs['seed'], kwargs['full_determinism'])
+    _apply_tf32(kwargs['tf32'])
+    return kwargs
+
+
+def apply_in_worker(fallback: Optional[Dict[str, Any]] = None) -> None:
+    """Re-apply the knob set inside a Ray worker (or a driver-hosted local component).
+
+    Reads ``EXTRA_TORCH_KWARGS`` first (falling back to *fallback*), does what :func:`apply` does, then
+    pins the worker-only env vars below. Backend-specific CUDA connection limits belong to the model
+    backend: forcing a single connection here can restrict FSDP communication/compute overlap.
+    """
+    apply(from_env(fallback))
+    if os.environ.get('WORKER_NAME'):
+        # Cap the compile thread pool torch would otherwise grow without bound.
+        os.environ['TORCHINDUCTOR_COMPILE_THREADS'] = '1'
+        # Keep tokenizers in its parallel mode.
+        os.environ['TOKENIZERS_PARALLELISM'] = 'true'

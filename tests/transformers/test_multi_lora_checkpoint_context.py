@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -28,9 +30,10 @@ def test_checkpoint_activates_target_tenant_before_optimizer_state_initializatio
     optimizer = torch.optim.Adam(params)
     wrapper.optimizer_group = {'first': SimpleNamespace(optimizer=optimizer), 'second': SimpleNamespace()}
     manager.activate_adapter('second')
-    assert all(not param.requires_grad for param in params)
+    assert model.base_model.active_adapter == 'lora_1'
 
     def checkpoint_optimizer(*args, **kwargs):
+        assert model.base_model.active_adapter == 'lora_0'
         state = get_optimizer_state_dict(model, optimizer)
         assert len(state['state']) == len(params)
         assert all('exp_avg' in value for value in state['state'].values())

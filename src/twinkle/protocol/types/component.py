@@ -65,6 +65,7 @@ class DataPlaneSampleRequest(StrictRequest):
     adapter_uri: str | None = None
     policy_version: int | None = None
     group_ids: list[str] | None = None
+    return_routed_experts: bool = False
     num_samples: int = Field(default=1, ge=1)
 
     @model_validator(mode='after')

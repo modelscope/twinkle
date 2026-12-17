@@ -2,7 +2,7 @@
 #
 # This script demonstrates how to fine-tune a language model using LoRA
 # (Low-Rank Adaptation) through the Twinkle client-server architecture.
-# The server must be running first (see server.py and server_config.yaml).
+# Start the server with `twinkle-server launch -c cookbook/client/server/transformer/server_config.yaml`.
 
 # Step 1: Load environment variables from a .env file (e.g., API tokens)
 import dotenv
@@ -10,7 +10,7 @@ import os
 from peft import LoraConfig
 
 from twinkle import get_logger
-from twinkle import init_twinkle_client
+from twinkle_client import init_twinkle_client
 from twinkle.dataloader import DataLoader
 from twinkle.dataset import Dataset, DatasetMeta
 
@@ -138,22 +138,22 @@ def train():
                 logger.info(f'Reached max_steps={max_steps}, stopping training.')
                 break
 
-        if global_step >= max_steps:
-            break
-
         # Step 8: Save the trained checkpoint
-        twinkle_path = model.save(
+        checkpoint = model.save(
             name=f'twinkle-epoch-{epoch}',
             save_optimizer=True,
             consumed_train_samples=dataloader.get_state()['consumed_train_samples'],
         )
-        logger.info(f'Saved checkpoint: {twinkle_path}')
+        logger.info(f'Saved checkpoint: {checkpoint.twinkle_path}')
+
+        if global_step >= max_steps:
+            break
 
     # Step 9: Upload the checkpoint to ModelScope Hub
     # YOUR_USER_NAME = "your_username"
     # hub_model_id = f'{YOUR_USER_NAME}/twinkle-self-cognition'
     # model.upload_to_hub(
-    #     checkpoint_dir=twinkle_path,
+    #     checkpoint_dir=checkpoint.twinkle_path,
     #     hub_model_id=hub_model_id,
     # )
     # logger.info(f"Uploaded checkpoint to hub: {hub_model_id}")

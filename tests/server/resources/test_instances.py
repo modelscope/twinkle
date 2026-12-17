@@ -1,22 +1,23 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 import asyncio
 from types import SimpleNamespace
 import logging
 import pytest
-from twinkle.server.resources.instances import InstanceLifecycle
+from twinkle_server.resources.instances import InstanceLifecycle, logger
 
 
 @pytest.mark.asyncio
 async def test_spawn_logs_exception_with_traceback(caplog, monkeypatch):
     # Capture one path regardless of the parent logger's runtime configuration.
-    target = logging.getLogger('twinkle.server.resources.instances')
-    monkeypatch.setattr(target, 'handlers', [caplog.handler])
-    monkeypatch.setattr(target, 'propagate', False)
+    monkeypatch.setattr(logger, 'handlers', [caplog.handler])
+    monkeypatch.setattr(logger, 'propagate', False)
     lifecycle = InstanceLifecycle('Training')
 
     async def broken():
         raise RuntimeError('background sentinel')
 
-    with caplog.at_level(logging.ERROR, logger=target.name):
+    with caplog.at_level(logging.ERROR, logger=logger.name):
         lifecycle.spawn(broken())
         await lifecycle.join()
     records = [record for record in caplog.records if record.getMessage() == 'Training background job failed']
@@ -28,10 +29,9 @@ async def test_spawn_logs_exception_with_traceback(caplog, monkeypatch):
 @pytest.mark.asyncio
 async def test_concurrent_close_shares_one_stop_and_retries_quarantine(caplog, monkeypatch):
     import asyncio
-    target = logging.getLogger('twinkle.server.resources.instances')
-    monkeypatch.setattr(target, 'handlers', [caplog.handler])
-    monkeypatch.setattr(target, 'propagate', False)
-    caplog.set_level(logging.WARNING, logger=target.name)
+    monkeypatch.setattr(logger, 'handlers', [caplog.handler])
+    monkeypatch.setattr(logger, 'propagate', False)
+    caplog.set_level(logging.WARNING, logger=logger.name)
     lifecycle = InstanceLifecycle('test')
     entered, resume = asyncio.Event(), asyncio.Event()
     calls, events = [], []
@@ -66,7 +66,7 @@ async def test_concurrent_close_shares_one_stop_and_retries_quarantine(caplog, m
 
 @pytest.mark.asyncio
 async def test_shared_health_rule_tolerates_transient_probe_timeout():
-    from twinkle.server.resources.instances import InstanceLifecycle
+    from twinkle_server.resources.instances import InstanceLifecycle
     clock = SimpleNamespace(now=0)
     lifecycle = InstanceLifecycle('health', clock=lambda: clock.now)
 
@@ -90,43 +90,69 @@ async def test_shared_health_rule_tolerates_transient_probe_timeout():
     assert await lifecycle.health('instance', failed) is False
 
 
-@pytest.mark.asyncio
-async def test_shutdown_actor_lookup_cannot_block_the_close_deadline(monkeypatch):
-    import threading
-    from unittest.mock import AsyncMock
+def _patch_actor_cleanup_rpc(monkeypatch, rows):
+    from unittest.mock import AsyncMock, Mock
     import ray
     from ray import serve
-    from twinkle.server.resources.runtime import RayRuntime
+    from ray._private import gcs_utils, worker
+    from ray.core.generated import gcs_service_pb2, gcs_service_pb2_grpc
+    from ray.core.generated.gcs_pb2 import ActorTableData
 
-    runtime = RayRuntime('test', allocation_timeout=1, shutdown_timeout=1)
-    entered, resume, returned = threading.Event(), threading.Event(), threading.Event()
+    events = []
 
-    def lookup(*args, **kwargs):
+    async def lookup(request, **kwargs):
+        events.append(('lookup', request.name, request.ray_namespace))
+        return gcs_service_pb2.GetNamedActorInfoReply(actor_table_data=ActorTableData(
+            actor_id=request.name.encode(), name=request.name, ray_namespace=request.ray_namespace))
+
+    async def kill(request, **kwargs):
+        events.append(('kill', request.actor_id, request.force_kill, request.no_restart))
+        return gcs_service_pb2.KillActorViaGcsReply()
+
+    async def state(request, **kwargs):
+        events.append(('state', request.actor_id))
+        return gcs_service_pb2.GetActorInfoReply(
+            actor_table_data=ActorTableData(actor_id=request.actor_id, state=ActorTableData.DEAD))
+
+    rpc = SimpleNamespace(GetNamedActorInfo=AsyncMock(side_effect=lookup),
+                          KillActorViaGcs=AsyncMock(side_effect=kill), GetActorInfo=AsyncMock(side_effect=state))
+    channel = AsyncMock()
+    monkeypatch.setattr(gcs_utils, 'create_gcs_channel', lambda *args, **kwargs: channel)
+    monkeypatch.setattr(gcs_service_pb2_grpc, 'ActorInfoGcsServiceStub', lambda unused: rpc)
+    monkeypatch.setattr(worker.global_worker, 'gcs_client', SimpleNamespace(address='test-gcs'), raising=False)
+    monkeypatch.setattr(ray.util, 'list_named_actors', lambda **kwargs: rows)
+    monkeypatch.setattr(ray, 'get_actor', Mock(side_effect=AssertionError('Worker handles must not be deserialized')))
+    monkeypatch.setattr(ray, 'kill', Mock(side_effect=AssertionError('Cleanup must use actor IDs')))
+    monkeypatch.setattr(serve, 'delete', lambda name: events.append(('delete', name)))
+    rpc.events, rpc.channel = events, channel
+    return rpc
+
+
+@pytest.mark.asyncio
+async def test_shutdown_actor_lookup_cannot_block_the_close_deadline(monkeypatch):
+    from unittest.mock import AsyncMock
+    from twinkle_server.resources.runtime import RayRuntime
+
+    rpc = _patch_actor_cleanup_rpc(monkeypatch, [{'namespace': 'test', 'name': 'owned-worker'}])
+    entered = asyncio.Event()
+
+    async def lookup(*args, **kwargs):
         entered.set()
-        try:
-            # A bounded fallback makes the broken implementation fail rather than hang pytest.
-            if not resume.wait(2):
-                raise TimeoutError('blocked actor class import')
-            raise ValueError('actor already gone')
-        finally:
-            returned.set()
+        await asyncio.Event().wait()
 
-    monkeypatch.setattr(ray.util, 'list_named_actors', lambda **kwargs: [{'namespace': 'test', 'name': 'owned-worker'}])
-    monkeypatch.setattr(ray, 'get_actor', lookup)
-    monkeypatch.setattr(serve, 'delete', lambda name: None)
+    rpc.GetNamedActorInfo.side_effect = lookup
+    runtime = RayRuntime('test', allocation_timeout=1, shutdown_timeout=1)
     runtime.pool.remove = AsyncMock()
     stopped, quarantined = AsyncMock(), AsyncMock()
     lifecycle = InstanceLifecycle('test')
-    try:
-        await lifecycle.close('owned', lambda: runtime.shutdown('owned', 'app'), .02, stopped, quarantined)
-        assert entered.is_set()
-        quarantined.assert_awaited_once()
-        stopped.assert_not_awaited()
-        assert not returned.is_set(), 'Synchronous actor lookup blocked the event loop past the close deadline'
-    finally:
-        resume.set()
-        await asyncio.to_thread(returned.wait, 3)
-        await lifecycle.join()
+    await lifecycle.close('owned', lambda: runtime.shutdown('owned', 'app'), .02, stopped, quarantined)
+    assert entered.is_set()
+    quarantined.assert_awaited_once()
+    stopped.assert_not_awaited()
+    runtime.pool.remove.assert_not_awaited()
+    rpc.KillActorViaGcs.assert_not_awaited()
+    rpc.channel.__aexit__.assert_awaited_once()
+    await lifecycle.join()
 
 
 @pytest.mark.asyncio
@@ -135,9 +161,9 @@ async def test_serve_handle_lookup_cannot_block_driver_deadlines(monkeypatch, ki
     import threading
     from types import SimpleNamespace
     from ray import serve
-    from twinkle.server.resources.runtime import RayRuntime
-    from twinkle.server.sampler.pool.driver import SamplerDriver
-    from twinkle.server.model.pool.driver import RayInstanceDriver
+    from twinkle_server.resources.runtime import RayRuntime
+    from twinkle_server.sampler.pool.driver import SamplerDriver
+    from twinkle_server.model.pool.driver import RayInstanceDriver
 
     entered, resume, returned = threading.Event(), threading.Event(), threading.Event()
 
@@ -173,7 +199,7 @@ async def test_orphan_inventory_cannot_block_recovery_deadlines(monkeypatch, kin
     import threading
     from types import SimpleNamespace
     from ray import serve
-    from twinkle.server.resources.runtime import RayRuntime
+    from twinkle_server.resources.runtime import RayRuntime
 
     # Import the module rather than ray.util's same-named public function.
     import importlib
@@ -207,31 +233,129 @@ async def test_orphan_inventory_cannot_block_recovery_deadlines(monkeypatch, kin
 
 
 @pytest.mark.asyncio
+async def test_shutdown_uses_actor_ids_and_keeps_namespace_and_instance_scope(monkeypatch):
+    from unittest.mock import AsyncMock
+    from twinkle_server.resources.runtime import RayRuntime
+
+    rows = [{'namespace': 'test', 'name': 'owned-worker'},
+            {'namespace': 'test', 'name': 'owned-registry'},
+            {'namespace': 'other', 'name': 'owned-worker'},
+            {'namespace': 'test', 'name': 'unrelated-worker'}]
+    rpc = _patch_actor_cleanup_rpc(monkeypatch, rows)
+    runtime = RayRuntime('test', allocation_timeout=1, shutdown_timeout=1)
+    runtime.pool.remove = AsyncMock(side_effect=lambda name: rpc.events.append(('remove', name)))
+    await runtime.shutdown('owned', 'app')
+    assert rpc.events == [
+        ('lookup', 'owned-worker', 'test'), ('kill', b'owned-worker', True, True),
+        ('lookup', 'owned-registry', 'test'), ('kill', b'owned-registry', True, True),
+        ('delete', 'app'), ('state', b'owned-worker'), ('state', b'owned-registry'), ('remove', 'app')]
+    rpc.channel.__aexit__.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('failure', ['namespace', 'name', 'missing_id', 'lookup_status', 'kill_status', 'state_status'])
+async def test_shutdown_requires_trusted_identity_and_successful_gcs_replies(monkeypatch, failure):
+    from unittest.mock import AsyncMock
+    from ray.core.generated.gcs_pb2 import ActorTableData
+    from ray.core.generated.gcs_service_pb2 import GetNamedActorInfoReply, KillActorViaGcsReply, GetActorInfoReply
+    from twinkle_server.exceptions import ResourceReleaseError
+    from twinkle_server.resources.runtime import RayRuntime
+
+    rpc = _patch_actor_cleanup_rpc(monkeypatch, [{'namespace': 'test', 'name': 'owned-worker'}])
+    actor = ActorTableData(actor_id=b'owned-worker', name='owned-worker', ray_namespace='test')
+    if failure == 'namespace':
+        actor.ray_namespace = 'other'
+    elif failure == 'name':
+        actor.name = 'unrelated-worker'
+    elif failure == 'missing_id':
+        actor.actor_id = b''
+    lookup = GetNamedActorInfoReply(actor_table_data=actor)
+    if failure == 'lookup_status':
+        lookup.status.code = 1
+    rpc.GetNamedActorInfo.side_effect = None
+    rpc.GetNamedActorInfo.return_value = lookup
+    if failure == 'kill_status':
+        reply = KillActorViaGcsReply()
+        reply.status.code = 1
+        rpc.KillActorViaGcs.side_effect = None
+        rpc.KillActorViaGcs.return_value = reply
+    if failure == 'state_status':
+        reply = GetActorInfoReply(actor_table_data=ActorTableData(actor_id=b'owned-worker', state=ActorTableData.DEAD))
+        reply.status.code = 1
+        rpc.GetActorInfo.side_effect = None
+        rpc.GetActorInfo.return_value = reply
+    runtime = RayRuntime('test', allocation_timeout=1, shutdown_timeout=1)
+    runtime.pool.remove = AsyncMock()
+    with pytest.raises(ResourceReleaseError):
+        await runtime.shutdown('owned', 'app')
+    runtime.pool.remove.assert_not_awaited()
+    if failure not in ('kill_status', 'state_status'):
+        rpc.KillActorViaGcs.assert_not_awaited()
+    rpc.channel.__aexit__.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('blocked_rpc', ['KillActorViaGcs', 'GetActorInfo'])
+async def test_shutdown_remote_actor_rpc_remains_within_close_deadline(monkeypatch, blocked_rpc):
+    from unittest.mock import AsyncMock
+    from twinkle_server.resources.runtime import RayRuntime
+
+    rpc = _patch_actor_cleanup_rpc(monkeypatch, [{'namespace': 'test', 'name': 'owned-worker'}])
+    entered = asyncio.Event()
+
+    async def blocked(*args, **kwargs):
+        entered.set()
+        await asyncio.Event().wait()
+
+    getattr(rpc, blocked_rpc).side_effect = blocked
+    runtime = RayRuntime('test', allocation_timeout=1, shutdown_timeout=1)
+    runtime.pool.remove = AsyncMock()
+    stopped, quarantined = AsyncMock(), AsyncMock()
+    lifecycle = InstanceLifecycle('test')
+    await lifecycle.close('owned', lambda: runtime.shutdown('owned', 'app'), .02, stopped, quarantined)
+    assert entered.is_set()
+    quarantined.assert_awaited_once()
+    stopped.assert_not_awaited()
+    runtime.pool.remove.assert_not_awaited()
+    await lifecycle.join()
+
+
+@pytest.mark.asyncio
+async def test_shutdown_waits_for_dead_state_not_only_kill_ack(monkeypatch):
+    from unittest.mock import AsyncMock
+    from ray.core.generated.gcs_pb2 import ActorTableData
+    from ray.core.generated.gcs_service_pb2 import GetActorInfoReply
+    from twinkle_server.resources.runtime import RayRuntime
+
+    rpc = _patch_actor_cleanup_rpc(monkeypatch, [{'namespace': 'test', 'name': 'owned-worker'}])
+    rpc.GetActorInfo.side_effect = [
+        GetActorInfoReply(actor_table_data=ActorTableData(actor_id=b'owned-worker', state=state))
+        for state in (ActorTableData.ALIVE, ActorTableData.DEAD)]
+    runtime = RayRuntime('test', allocation_timeout=1, shutdown_timeout=1)
+    runtime.pool.remove = AsyncMock()
+    await runtime.shutdown('owned', 'app')
+    assert rpc.GetActorInfo.await_count == 2
+    runtime.pool.remove.assert_awaited_once_with('app')
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('outcome', [
     'unconfirmed_worker', 'unavailable_worker', 'dead_worker', 'removed', 'removal_failed'
 ])
 async def test_worker_death_precedes_group_release_and_removal_timing(monkeypatch, outcome):
-    from types import SimpleNamespace
     from unittest.mock import AsyncMock, Mock
-    import ray
-    from ray import serve
-    from twinkle.server.exceptions import ResourceReleaseError
-    from twinkle.server.resources.runtime import RayRuntime
+    from ray.core.generated.gcs_service_pb2 import GetActorInfoReply
+    from twinkle_server.exceptions import ResourceReleaseError
+    from twinkle_server.resources.runtime import RayRuntime
 
-    async def ready():
-        if outcome == 'unavailable_worker':
-            raise ray.exceptions.ActorUnavailableError('Control-plane connection lost', None)
-        if outcome == 'dead_worker':
-            raise ray.exceptions.ActorDiedError()
-        return None  # Worker can still answer: death has not been confirmed.
-
-    handle = SimpleNamespace(__ray_ready__=SimpleNamespace(remote=ready))
     rows = ([{'namespace': 'test', 'name': 'owned-worker'}]
             if outcome in ('unconfirmed_worker', 'unavailable_worker', 'dead_worker') else [])
-    monkeypatch.setattr(ray.util, 'list_named_actors', lambda **kwargs: rows)
-    monkeypatch.setattr(ray, 'get_actor', lambda *args, **kwargs: handle)
-    monkeypatch.setattr(ray, 'kill', lambda *args, **kwargs: None)
-    monkeypatch.setattr(serve, 'delete', lambda name: None)
+    rpc = _patch_actor_cleanup_rpc(monkeypatch, rows)
+    if outcome == 'unavailable_worker':
+        rpc.GetActorInfo.side_effect = TimeoutError('Control-plane connection lost')
+    elif outcome == 'unconfirmed_worker':
+        rpc.GetActorInfo.side_effect = None
+        rpc.GetActorInfo.return_value = GetActorInfoReply()  # No identity or death witness.
     runtime = RayRuntime('test', allocation_timeout=1, shutdown_timeout=1)
     runtime.pool.remove = AsyncMock(side_effect=RuntimeError('PG removal failed')
                                     if outcome == 'removal_failed' else None)

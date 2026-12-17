@@ -1,19 +1,8 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Program-checked outcomes for agentic episodes.
+"""Program-checked outcomes for agentic episodes; :func:`run_checks` scores a task's :class:`Check` list.
 
-An agentic episode ends with *state*, not with a string: files written, a
-command that now succeeds, an answer stated in the final turn. This module
-scores that end state with ordinary programs -- no judge model, so the same
-trajectory always earns the same reward and difficulty filtering stays stable.
-
-A task declares a list of :class:`Check`; :func:`run_checks` evaluates them and
-returns a :class:`CheckReport` whose ``score`` is the reward.
-
-Checks that need to *run* something (``shell`` / ``python``) run inside the
-episode's :class:`~twinkle_agentic.envs.base.Env`, so they see exactly the state
-the agent left behind -- hand over the sandbox the episode acted in. Without one
-they fall back to a :class:`~twinkle_agentic.envs.localenv.LocalEnv` over
-``workspace``, which is only correct when the episode itself ran locally.
+Running checks (``shell`` / ``python``) execute inside the episode's env; without one
+they fall back to a LocalEnv over ``workspace``, only correct for locally-run episodes.
 """
 import json
 import math
@@ -25,7 +14,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple
 
 if TYPE_CHECKING:  # importing the env package for a type would cost every caller
-    from ..envs.base import Env  # a second of import time -- see _local_env.
+    from ..envs.base import Env  # a second of import time -- see _run_local.
 
 __all__ = [
     'Check',
@@ -114,9 +103,8 @@ class Check:
                     or any(not isinstance(item, (str, int, float, bool)) for item in self.value)):
                 raise ValueError('answer_one_of value must be a non-empty list of scalar answers')
         if self.kind == 'sql_query':
-            # A SQL check is only meaningful if the query is well-formed and the
-            # expectation is stated. Validated here rather than at run time so a
-            # malformed task fails at build, next to the author who can fix it.
+            # Validate the query and expectation at build time so a malformed task
+            # fails next to the author who can fix it.
             if not isinstance(self.query, str) or not self.query.strip():
                 raise ValueError('sql_query requires a non-empty query')
             if not isinstance(self.db_path, str) or not self.db_path.strip():
@@ -189,31 +177,28 @@ class CheckContext:
         final_answer: text of the last assistant turn, for the ``answer_*`` kinds.
         env: where the ``shell`` / ``python`` kinds run -- the environment the
             episode acted in. ``None`` runs them locally in ``workspace``.
+        episode_id: the episode's session on ``env``.
+        receipts: what the search tools served this episode, for ``web_receipt``.
     """
     workspace: str = ''
     final_answer: str = ''
     env: Optional['Env'] = None
-    # What the search tools actually served this episode, in order, as recorded
-    # by the host that answered them. Empty for a task that used no web tools,
-    # which is why `web_receipt` fails rather than passes when it is asked for
-    # with nothing here: an absent log is not evidence of a retrieval.
+    episode_id: str = ''
+    # What the search tools served this episode, in order; empty means no web tools,
+    # so web_receipt fails rather than passes (an absent log is not retrieval evidence).
     receipts: Sequence[Dict[str, Any]] = ()
 
 
-def _local_env(workspace: str) -> 'Env':
-    """Run checks in ``workspace`` on this machine.
-
-    The fallback for a :class:`CheckContext` with no env. It is a
-    :class:`~twinkle_agentic.envs.localenv.LocalEnv`, so a check that falls back to
-    here and a check that runs in a sandbox go through one interface -- and the
-    process isolation (own session, killpg on timeout, capped address space)
-    lives in one place instead of being restated by every caller that needs it.
+def _run_local(workspace: str, source: str, interpreter: str, timeout: int) -> Tuple[int, str]:
+    """Run a check in ``workspace`` on this machine via LocalEnv's executor; no session is opened (the directory is the
+    episode's).
     """
-    # Imported here, not at module scope: the env package pulls in twinkle's
-    # remote-class machinery, and a task declaring only file_* checks should not
-    # pay a second of import time for an environment it never runs anything in.
-    from ..envs.localenv import LocalEnv
-    return LocalEnv(workspace=workspace or '.', command_timeout=DEFAULT_TIMEOUT, memory_limit_gb=_MEM_LIMIT_GB)
+    # Imported lazily: the env package pulls in remote-class machinery, and file_*-only
+    # tasks should not pay its import time.
+    from ..envs.localenv import LocalEnv, _LocalSession
+    workspace = workspace or '.'
+    env = LocalEnv(root=workspace, command_timeout=DEFAULT_TIMEOUT, memory_limit_gb=_MEM_LIMIT_GB)
+    return env._run_script(_LocalSession(workspace), source, interpreter, timeout)
 
 
 def checks_from_dicts(raw: Sequence[Dict[str, Any]]) -> List[Check]:
@@ -222,11 +207,7 @@ def checks_from_dicts(raw: Sequence[Dict[str, Any]]) -> List[Check]:
 
 
 def _resolve(workspace: str, path: str) -> str:
-    """Resolve a task-declared path inside the workspace.
-
-    Rejects escapes: a task must not be able to assert on files outside the
-    episode's own directory, or one episode could pass by reading another's.
-    """
+    """Resolve a task-declared path inside the workspace; rejects escapes so one episode cannot read another's files."""
     root = os.path.realpath(workspace or '.')
     target = os.path.realpath(os.path.join(root, path))
     if target != root and not target.startswith(root + os.sep):
@@ -312,12 +293,15 @@ def _eval_one(check: Check, ctx: CheckContext) -> CheckOutcome:
         return CheckOutcome(check, ok, '' if ok else f'{check.path}:{check.key} is {got!r}, expected {check.value!r}')
 
     if kind in ('shell', 'python', 'hidden_python'):
-        env = ctx.env or _local_env(ctx.workspace)
         interpreter = 'shell' if kind == 'shell' else 'python'
         try:
-            code, out = env.run_script(check.code, interpreter, check.timeout)
+            if ctx.env is not None:
+                code, out = ctx.env.run_script(ctx.episode_id, check.code, interpreter, check.timeout)
+            else:
+                code, out = _run_local(ctx.workspace, check.code, interpreter, check.timeout)
         except Exception as e:  # noqa
-            return CheckOutcome(check, False, f'{type(env).__name__} raised {type(e).__name__}: {e}')
+            where = type(ctx.env).__name__ if ctx.env is not None else 'LocalEnv'
+            return CheckOutcome(check, False, f'{where} raised {type(e).__name__}: {e}')
         if code != check.expect_exit:
             return CheckOutcome(check, False, f'exit {code} (expected {check.expect_exit}); output: {out[-300:]}')
         if check.pattern and re.search(check.pattern, out or '', re.S) is None:
@@ -351,10 +335,8 @@ def _eval_one(check: Check, ctx: CheckContext) -> CheckOutcome:
         want = [tuple(row) for row in check.expect_rows]
         got = [tuple(r) for r in got]
         if not check.ordered:
-            # Set comparison by default: SQL without ORDER BY has no guaranteed row
-            # order, so requiring one would fail correct solutions on an accident of
-            # the planner. Compare sorted, but sort by the repr so mixed and NULL
-            # values do not raise on comparison.
+            # Set comparison by default (SQL without ORDER BY has no guaranteed order);
+            # sort by repr so mixed and NULL values do not raise.
             got_cmp, want_cmp = sorted(map(repr, got)), sorted(map(repr, want))
             ok = got_cmp == want_cmp
         else:
@@ -409,9 +391,8 @@ def _eval_one(check: Check, ctx: CheckContext) -> CheckOutcome:
 def _check_lean(check: Check, ctx: CheckContext) -> CheckOutcome:
     """Compile in the episode environment, reject sorry warnings and require a named declaration."""
     if ctx.env is None:
-        # Compiling needs the sandbox: the toolchain lives there, not here. A
-        # check that silently ran locally would grade a different machine's PATH
-        # and report a failure that has nothing to do with the submission.
+        # Compiling needs the sandbox (the toolchain lives there); running locally
+        # would grade a different machine's PATH.
         return CheckOutcome(check, False, 'lean checks require an environment to compile in')
     project = check.lean_project or '.'
     # `lean_env` is set by the image; the grader reads it the same way.
@@ -419,7 +400,7 @@ def _check_lean(check: Check, ctx: CheckContext) -> CheckOutcome:
     script = _LEAN_GRADER.format(
         project=_shquote(project), path=_shquote(check.path), theorem_pattern=_shquote(theorem_pattern))
     try:
-        code, out = ctx.env.run_script(script, 'shell', check.timeout)
+        code, out = ctx.env.run_script(ctx.episode_id, script, 'shell', check.timeout)
     except Exception as e:  # noqa: BLE001
         return CheckOutcome(check, False, f'{type(e).__name__}: {e}')
     if code == 2:
@@ -454,24 +435,10 @@ def _shquote(value: str) -> str:
 
 
 def _check_web_receipt(check: Check, ctx: CheckContext) -> CheckOutcome:
-    """Every cited url must appear in what the search tools actually served.
+    """Every cited url must appear in what the search tools actually served (the host's log).
 
-    This is the check that makes a citation mean something. Without it, an answer
-    that names a plausible url is indistinguishable from one that read the page,
-    and a policy learns that inventing a source is free. The evidence is the
-    host's own log of the calls it answered -- not anything the policy wrote, so
-    it cannot be manufactured from inside the episode.
-
-    Three things are verified per cited url, and each fails for its own reason:
-
-      * the url was served at all -- `web_search` returned it or `fetch_page`
-        fetched it. A url the policy assembled from a site's naming scheme is not
-        a retrieval.
-      * if `min_published` is set, at least one receipt carrying that url also
-        carried a publication date on or after it. This is what stops an answer
-        built on a page the engine itself flagged as old.
-      * the cited set is non-empty. An answer with no citations cannot have come
-        from searching, so the check fails rather than passing vacuously.
+    Fails when a url was never served, when ``min_published`` is set and no receipt
+    for it is dated on/after that, or when the cited set is empty.
     """
     cited = check.value
     if isinstance(cited, str):
@@ -479,12 +446,8 @@ def _check_web_receipt(check: Check, ctx: CheckContext) -> CheckOutcome:
     if not isinstance(cited, (list, tuple)) or not cited:
         return CheckOutcome(check, False, 'web_receipt requires value = the cited url(s)')
 
-    # url -> newest publication date seen for it, '' when only ever fetched.
-    # Presence in this map is the retrieval evidence; the date is a separate
-    # question. Conflating them was a bug: a url that was fetched but never
-    # appeared in a dated result list vanished from the map entirely, and the
-    # failure then said "never retrieved" about a page the episode had in fact
-    # read -- an accusation that was both wrong and unhelpful to act on.
+    # url -> newest publication date seen ('' when only fetched); presence in the map
+    # is the retrieval evidence, the date is a separate question.
     served: Dict[str, str] = {}
     for receipt in ctx.receipts or ():
         for hit in (receipt or {}).get('urls') or ():
@@ -522,17 +485,13 @@ def run_checks(
     ctx: CheckContext,
     mode: str = 'fraction',
 ) -> CheckReport:
-    """Score one episode against its checks.
+    """Score one episode against its checks; a check that raises is a failed check, never a failed batch.
 
     Args:
-        checks: the task's assertions. An empty list scores 0.0 rather than a
-            free 1.0, so a task that forgot to declare checks cannot look solved.
+        checks: the task's assertions; an empty list scores 0.0, not a free 1.0.
         ctx: workspace / final answer / environment.
         mode: ``fraction`` gives weighted partial credit, ``all_or_nothing``
             gives 1.0 only when every check passes.
-
-    A check that raises is a failed check, never a failed batch: one malformed
-    task must not abort scoring for the rest of the rollout group.
     """
     if mode not in ('fraction', 'all_or_nothing'):
         raise ValueError(f"mode must be 'fraction' or 'all_or_nothing', got {mode!r}")

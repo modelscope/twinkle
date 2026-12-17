@@ -1,10 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Host-side world tools mixed into an ``Env``.
-
-Every test here runs against ``LocalEnv``, which needs no sandbox host: the
-point of the mixin being a mixin rather than a change to ``AgentEnv`` is that
-the host half can be verified without the sandbox half.
-"""
 import hashlib
 import json
 import pytest
@@ -71,7 +65,11 @@ def env(world_root, tmp_path, monkeypatch):
     monkeypatch.delenv('TWINKLE_WORLD_SEARCH_ROOT', raising=False)
     world = HostWorld()
     world.load()
-    return WorldLocalEnv(workspace=str(tmp_path / 'slot'), world=world)
+    env = WorldLocalEnv(root=str(tmp_path / 'slot'), world=world)
+    # Session contract: tools run inside an opened episode.
+    env.reset('ep')
+    yield env
+    env.shutdown()
 
 
 # ------------------------------------------------------------------ the world
@@ -126,10 +124,12 @@ def test_environment_tool_of_the_same_name_is_not_shadowed(world_root, tmp_path,
 
     class Colliding(LocalEnv):
 
-        def step(self, tool_name, arguments=None):
+        def _step(self, state, tool_name, arguments):
+            # The env's own tool lives at the _step hook: the session contract's
+            # step_batch dispatches through _step, not a public step override.
             if tool_name == 'world_sql':
                 return StepResult(observation='environment world_sql')
-            return super().step(tool_name, arguments)
+            return super()._step(state, tool_name, arguments)
 
         def tools(self):
             return [{
@@ -147,15 +147,16 @@ def test_environment_tool_of_the_same_name_is_not_shadowed(world_root, tmp_path,
     class WorldColliding(WorldToolsMixin, Colliding):
         pass
 
-    env = WorldColliding(workspace=str(tmp_path / 'slot'), world=world)
+    env = WorldColliding(root=str(tmp_path / 'slot'), world=world)
+    env.reset('ep')
     tools = env.tools()
     names = [t['function']['name'] for t in tools]
     assert names.count('world_sql') == 1
     assert tools[0]['function']['description'] == 'the environment one'
     # the world's other tools still come through
     assert 'world_schema' in names and 'world_doc' in names
-    assert env.step('world_sql', {'query': 'SELECT 1'}).observation == 'environment world_sql'
-    assert env.step_batch([('world_sql', {'query': 'SELECT 1'})])[0].observation == 'environment world_sql'
+    assert env.step('ep', 'world_sql', {'query': 'SELECT 1'}).observation == 'environment world_sql'
+    assert env.step_batch('ep', [('world_sql', {'query': 'SELECT 1'})])[0].observation == 'environment world_sql'
 
 
 @pytest.mark.parametrize('query', ['ATTACH DATABASE ? AS other', '/* generated */ PRAGMA user_version'])
@@ -175,7 +176,7 @@ def test_world_database_path_preserves_uri_characters(world_root, suffix):
 
 
 def test_step_answers_a_world_tool(env):
-    result = env.step('world_sql', {
+    result = env.step('ep', 'world_sql', {
         'query': 'SELECT service, COUNT(*) FROM incidents GROUP BY service ORDER BY service',
         'params': []
     })
@@ -186,24 +187,24 @@ def test_step_answers_a_world_tool(env):
 def test_step_strips_the_server_prefix_a_harness_adds(env):
     # ms-agent namespaces tools as {server}---{tool}, so the tool name is the
     # suffix. A call arriving that way is still ours.
-    result = env.step('msagent---world_sql', {'query': 'SELECT COUNT(*) FROM incidents', 'params': []})
+    result = env.step('ep', 'msagent---world_sql', {'query': 'SELECT COUNT(*) FROM incidents', 'params': []})
     assert '3' in result.observation
 
 
 def test_step_forwards_a_tool_that_is_not_the_worlds(env):
-    result = env.step('run_command', {'command': 'echo from-the-env'})
+    result = env.step('ep', 'run_command', {'command': 'echo from-the-env'})
     assert 'from-the-env' in result.observation
 
 
 def test_step_does_not_claim_a_name_that_only_looks_like_ours(env):
     # The tool name is the suffix, so 'world_sql---slot3' names a tool called
     # 'slot3' on a server called 'world_sql'. Not ours; forward it.
-    result = env.step('world_sql---slot3', {'query': 'SELECT 1', 'params': []})
+    result = env.step('ep', 'world_sql---slot3', {'query': 'SELECT 1', 'params': []})
     assert 'world_sql---slot3' in result.observation or 'unknown' in result.observation.lower()
 
 
 def test_unconfigured_database_reports_rather_than_raises(env):
-    result = env.step('db_query', {'query': 'SELECT 1'})
+    result = env.step('ep', 'db_query', {'query': 'SELECT 1'})
     assert 'no database is configured' in result.observation
     assert result.done is False
 
@@ -218,7 +219,7 @@ def test_step_batch_pairs_each_observation_with_its_own_call(env):
         ('run_command', {'command': 'echo B'}),
         ('world_doc', {'name': 'runbook.md'}),
     ]
-    results = env.step_batch(calls)
+    results = env.step_batch('ep', calls)
     assert len(results) == 4
     assert 'A' in results[0].observation
     assert '3' in results[1].observation
@@ -229,16 +230,16 @@ def test_step_batch_pairs_each_observation_with_its_own_call(env):
 def test_step_batch_without_a_world_falls_through(env):
     env._world = None
     calls = [('run_command', {'command': 'echo only'})]
-    results = env.step_batch(calls)
+    results = env.step_batch('ep', calls)
     assert len(results) == 1 and 'only' in results[0].observation
 
 
 def test_step_batch_refuses_to_guess_when_the_env_returns_the_wrong_count(env, monkeypatch):
     # Pairing an observation with the wrong call teaches the policy something
     # false and nothing downstream would notice, so this has to be loud.
-    monkeypatch.setattr(LocalEnv, 'step_batch', lambda self, calls: [])
+    monkeypatch.setattr(LocalEnv, 'step_batch', lambda self, episode_id, calls: [])
     with pytest.raises(RuntimeError, match='cannot pair observations'):
-        env.step_batch([('run_command', {'command': 'echo A'}),
+        env.step_batch('ep', [('run_command', {'command': 'echo A'}),
                         ('world_sql', {'query': 'SELECT 1', 'params': []})])
 
 
@@ -250,9 +251,10 @@ def test_web_search_records_what_it_actually_served(world_root, search_root, tmp
     monkeypatch.setenv('TWINKLE_WORLD_SEARCH_ROOT', str(search_root))
     world = HostWorld()
     world.load()
-    env = WorldLocalEnv(workspace=str(tmp_path / 'slot'), world=world)
+    env = WorldLocalEnv(root=str(tmp_path / 'slot'), world=world)
+    env.reset('ep')
 
-    env.step('web_search', {'query': 'auth outage', 'num_results': 2})
+    env.step('ep', 'web_search', {'query': 'auth outage', 'num_results': 2})
     assert len(world.receipts) == 1
     receipt = world.receipts[0]
     assert receipt['tool'] == 'web_search'
@@ -269,9 +271,10 @@ def test_fetch_page_records_the_page_it_served(world_root, search_root, tmp_path
     monkeypatch.setenv('TWINKLE_WORLD_SEARCH_ROOT', str(search_root))
     world = HostWorld()
     world.load()
-    env = WorldLocalEnv(workspace=str(tmp_path / 'slot'), world=world)
+    env = WorldLocalEnv(root=str(tmp_path / 'slot'), world=world)
+    env.reset('ep')
 
-    env.step('fetch_page', {'url': 'https://example.com/b', 'query': 'ledger'})
+    env.step('ep', 'fetch_page', {'url': 'https://example.com/b', 'query': 'ledger'})
     assert [u['url'] for r in world.receipts for u in r['urls']] == ['https://example.com/b']
 
 
@@ -281,9 +284,10 @@ def test_a_failed_fetch_is_not_a_receipt_for_the_page_it_named(world_root, searc
     monkeypatch.setenv('TWINKLE_WORLD_SEARCH_ROOT', str(search_root))
     world = HostWorld()
     world.load()
-    env = WorldLocalEnv(workspace=str(tmp_path / 'slot'), world=world)
+    env = WorldLocalEnv(root=str(tmp_path / 'slot'), world=world)
+    env.reset('ep')
 
-    result = env.step('fetch_page', {'url': 'https://example.com/does-not-exist'})
+    result = env.step('ep', 'fetch_page', {'url': 'https://example.com/does-not-exist'})
     assert result.observation.startswith('fetch_page:')
     # The call is logged, but it carries no url -- which is the part a citation
     # check reads. "I fetched this" needs evidence, and a failed fetch is not it.
@@ -295,8 +299,8 @@ def test_a_failed_fetch_is_not_a_receipt_for_the_page_it_named(world_root, searc
 def test_sql_and_doc_calls_produce_no_receipt(env):
     # Receipts exist so a citation can be checked. A tool that serves no url has
     # nothing to cite, so recording one would only dilute the log.
-    env.step('world_sql', {'query': 'SELECT 1', 'params': []})
-    env.step('world_doc', {'name': 'runbook.md'})
+    env.step('ep', 'world_sql', {'query': 'SELECT 1', 'params': []})
+    env.step('ep', 'world_doc', {'name': 'runbook.md'})
     assert env.world.receipts == []
 
 
@@ -319,8 +323,10 @@ def test_owned_world_state_is_cleared_between_episodes(env):
     env._release_world_on_close = True
     released = []
     env.world.release = lambda: released.append(True)
-    env.step('fetch_page', {'url': 'https://example.com/missing'})
-    env.clear()
+    env.step('ep', 'fetch_page', {'url': 'https://example.com/missing'})
+    # Session contract: an owned world's role and receipts are discarded when
+    # the episode closes, so the next episode on this slot starts clean.
+    env.close('ep')
     assert released == [True]
     assert env.world.receipts == []
 
@@ -328,7 +334,7 @@ def test_owned_world_state_is_cleared_between_episodes(env):
 def test_close_does_not_release_a_shared_world(env):
     released = []
     env.world.release = lambda: released.append(True)
-    env.close()
+    env.close('ep')
     assert released == []
 
 
@@ -338,6 +344,7 @@ def test_close_releases_the_world_when_this_env_owns_it(world_root, tmp_path, mo
     world.load()
     released = []
     world.release = lambda: released.append(True)
-    env = WorldLocalEnv(workspace=str(tmp_path / 'slot'), world=world, release_world_on_close=True)
-    env.close()
+    env = WorldLocalEnv(root=str(tmp_path / 'slot'), world=world, release_world_on_close=True)
+    env.reset('ep')
+    env.close('ep')
     assert released == [True]

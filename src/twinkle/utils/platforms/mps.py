@@ -38,6 +38,10 @@ class MPS(Platform):
         return 'gloo'
 
     @staticmethod
+    def communicator_backend() -> str:
+        return 'gloo'
+
+    @staticmethod
     def get_vllm_device_uuid(device_id: int = 0) -> str:
         raise NotImplementedError
 
@@ -47,7 +51,7 @@ class MPS(Platform):
         if hasattr(torch, 'mps') and hasattr(torch.mps, 'get_rng_state'):
             try:
                 return torch.mps.get_rng_state()
-            except Exception:  # noqa: BLE001
+            except Exception:
                 return None
         return None
 
@@ -57,5 +61,15 @@ class MPS(Platform):
         if hasattr(torch, 'mps') and hasattr(torch.mps, 'set_rng_state'):
             try:
                 torch.mps.set_rng_state(state)
-            except Exception:  # noqa: BLE001
+            except Exception:
                 pass
+
+    @staticmethod
+    def get_device_rng_state_all():
+        # MPS exposes a single device: the current-device state IS the all-devices state.
+        state = MPS.get_device_rng_state()
+        return None if state is None else [state]
+
+    @staticmethod
+    def set_device_rng_state_all(states) -> None:
+        MPS.set_device_rng_state(states[0])

@@ -12,8 +12,8 @@ _VCP_BLOCK_RE = re.compile(
     re.DOTALL,
 )
 
-# `「始ESCAPE」...「末ESCAPE」` is the nesting-safe variant; pair them strictly
-# so an escaped value is not closed by a bare `「末」` from an inner block.
+# The ESCAPE delimiters in _VCP_KV_RE pair strictly (a bare plain close delimiter inside does not close
+# it); the value cannot carry the outer END marker -- the block regex ends at the first END before KV parsing.
 _VCP_KV_RE = re.compile(
     r'(?P<key>[A-Za-z_]\w*)\s*:\s*'
     r'(?:「始ESCAPE」(?P<val_esc>.*?)「末ESCAPE」'
@@ -23,13 +23,9 @@ _VCP_KV_RE = re.compile(
 
 
 class VCPParser(ToolCallParser):
-    """VCPChat / VCPSystem custom tool-call format.
-
-    Outer markers ``<<<[TOOL_REQUEST]>>> ... <<<[END_TOOL_REQUEST]>>>`` wrap
-    one call; parameters use full-width brackets ``「始」value「末」`` (escape
-    variant ``「始ESCAPE」...「末ESCAPE」`` permits nested outer markers).
-    The canonical function name lives in the ``tool_name`` field.
-    """
+    """VCPChat / VCPSystem tool-call format: ``<<<[TOOL_REQUEST]>>> ... <<<[END_TOOL_REQUEST]>>>``
+    wraps one call; parameter values are wrapped in the CJK-bracket delimiters of ``_VCP_KV_RE``
+    (plus a strict ESCAPE variant); the function name lives in the ``tool_name`` field."""
 
     name = 'vcp'
     open_marker = _VCP_OPEN

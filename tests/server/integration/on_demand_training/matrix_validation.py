@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Run the full training matrix on an isolated on-demand server."""
 import argparse
 import atexit
 import json
@@ -20,8 +19,8 @@ _ROOT = Path(__file__).resolve().parents[4]
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
-from twinkle.server.config import ServerConfig
-from twinkle.server.launcher.server_launcher import ServerLauncher
+from twinkle_server.config import ServerConfig
+from twinkle_server.launcher.server_launcher import ServerLauncher
 
 
 def validate_controller_restart(base_url, controller, model_name):
@@ -336,7 +335,7 @@ def main():
         'TWINKLE_TEST_BACKEND': args.backend,
         'TWINKLE_SERVER_URL': f'http://127.0.0.1:{port}',
         'TWINKLE_TEST_OPERATION_TIMEOUT': '600',
-        'PYTHONPATH': os.pathsep.join((str(root / 'src'), str(root))),
+        'PYTHONPATH': os.pathsep.join(filter(None, (str(root / 'src'), str(root), os.environ.get('PYTHONPATH')))),
     })
     if args.persistence == 'redis':
         os.environ.update({

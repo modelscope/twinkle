@@ -3,4 +3,4 @@
 .. toctree::
    :maxdepth: 1
 
-   通知器.md
+   Notifier.md

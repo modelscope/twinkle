@@ -1,15 +1,15 @@
-# Expert Parallel (EP)
+# Expert parallel (EP)
 
-Expert Parallel distributes Mixture-of-Experts (MoE) model experts across multiple GPUs, allowing each rank to hold a subset of experts. This reduces per-GPU memory and enables training of large MoE models.
+Expert parallel distributes the experts of a mixture-of-experts (MoE) model across multiple GPUs, so each rank holds only some of the experts. This lowers the GPU memory used per card and makes training large-scale MoE models possible.
 
 ## Overview
 
 | Concept | Description |
-|---------|-------------|
-| **ExpertParallelConfig** | Configuration dataclass controlling EP behavior |
-| **apply_expert_parallel()** | Entry point that shards experts and patches forward |
-| **shard_experts()** | Evenly splits experts across EP ranks |
-| **patch_forward()** | Replaces MoE block forward with EP-aware all-to-all communication |
+|------|------|
+| **ExpertParallelConfig** | Config dataclass controlling EP behavior |
+| **apply_expert_parallel()** | Entry function; shards the experts and replaces the forward pass |
+| **shard_experts()** | Distributes the experts evenly across EP ranks |
+| **patch_forward()** | Replaces the MoE block's forward with the EP version that includes all-to-all communication |
 
 ## Configuration
 
@@ -17,17 +17,17 @@ Expert Parallel distributes Mixture-of-Experts (MoE) model experts across multip
 from twinkle.model.transformers.moe.expert_parallel import ExpertParallelConfig
 
 config = ExpertParallelConfig(
-    enabled=True,              # Enable expert parallel
-    router_dtype='fp32',       # Router computation dtype: 'fp32', 'bf16', 'fp16'
-    keep_router_logits=True,   # Return router logits alongside hidden states
-    ignore_shared_experts=False,# Skip shared expert computation (e.g. DeepSeek)
-    ep_size=None,              # EP world size (consumed by TransformersModel)
+    enabled=True,              # enable expert parallel
+    router_dtype='fp32',       # router compute precision: 'fp32', 'bf16', 'fp16'
+    keep_router_logits=True,   # keep router logits in the output
+    ignore_shared_experts=False,# skip shared expert computation (e.g. DeepSeek)
+    ep_size=None,              # EP degree (used by TransformersModel)
 )
 ```
 
-## Usage with DeviceMesh
+## Use with DeviceMesh
 
-EP is activated by setting `ep_size` in `DeviceMesh.from_sizes()`. The framework automatically calls `apply_expert_parallel()` during model initialization.
+Setting `ep_size` in `DeviceMesh.from_sizes()` activates EP. The framework calls `apply_expert_parallel()` automatically at model initialization.
 
 ```python
 from twinkle.utils import DeviceMesh
@@ -40,10 +40,10 @@ device_mesh = DeviceMesh.from_sizes(
 )
 ```
 
-For combined EP + FSDP sharding on the expert parameters:
+EP + FSDP combined sharding:
 
 ```python
-# 8 GPUs: 2-way EP with FSDP within each EP group
+# 8 GPUs: 2-way EP, 2-way FSDP within each EP group
 device_mesh = DeviceMesh.from_sizes(
     world_size=8,
     dp_size=2,
@@ -52,23 +52,22 @@ device_mesh = DeviceMesh.from_sizes(
 )
 ```
 
-## Communication Pattern
+## Communication pattern
 
 The EP forward pass follows a 4-stage pipeline:
 
-1. **Preprocess** — compute per-expert token counts and split sizes
-2. **Token Pre-All2All** — permute tokens by expert assignment, then all-to-all exchange across EP ranks
-3. **Expert Compute** — each rank runs its local experts on received tokens
-4. **Token Post-All2All** — all-to-all exchange results back, unpermute and apply routing weights
+1. **Preprocess** — compute the token count and split sizes for each expert
+2. **Token Pre-All2All** — permute tokens by expert assignment, then perform the all-to-all exchange across EP ranks
+3. **Expert computation** — each rank runs its local experts on the tokens it received
+4. **Token Post-All2All** — all-to-all exchange of the results, un-permute, and apply routing weights
 
 ```
-Input tokens → Router → [preprocess] → [pre_all2all] → [local experts] → [post_all2all] → Output
+Input tokens → router → [preprocess] → [pre_all2all] → [local experts] → [post_all2all] → output
 ```
 
 ## Requirements
 
 - `num_experts` must be divisible by `ep_size`
-- `torch.distributed` must be initialized
-- MoE blocks must define a `gate`/`router` module and `experts` (either `nn.ModuleList` or tensor-style `gate_up_proj`/`down_proj`)
-- Both ModuleList-style and tensor-style (fused) experts are supported
-- Shared experts (e.g. DeepSeek MoE) are handled automatically unless `ignore_shared_experts=True`
+- `torch.distributed` must already be initialized
+- The MoE block must define a `gate`/`router` module and `experts` (`nn.ModuleList` or the tensor forms `gate_up_proj`/`down_proj` are supported)
+- Shared experts (e.g. DeepSeek MoE) are handled automatically unless `ignore_shared_experts=True` is set

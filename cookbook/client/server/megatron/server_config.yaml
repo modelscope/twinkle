@@ -7,16 +7,16 @@
 # proxy_location: determines where the HTTP proxy runs.
 # "EveryNode" means each Ray node runs its own proxy (good for multi-node).
 proxy_location: EveryNode
+trust_remote_code: false
 
 # HTTP listener settings
 http_options:
   host: 0.0.0.0        # Listen on all network interfaces
   port: 9000            # Port number for the server
 
-# Telemetry: push traces/metrics/logs to LGTM's OTel Collector via OTLP
+# Set otlp_endpoint in deployment config to the Collector reachable from Runtime.
 telemetry:
-  enabled: true
-  otlp_endpoint: http://localhost:4317
+  enabled: false
 
 # Persistence configuration for ServerState (sessions, models, futures, ...).
 # Top-level placement makes the launcher propagate this to every Ray worker
@@ -62,7 +62,6 @@ applications:
           num_cpus: 0.1                  # CPU resources allocated to this actor
           runtime_env:
             env_vars:
-              TWINKLE_TRUST_REMOTE_CODE: "0"
               TWINKLE_LONG_POLL_TIMEOUT: "120"
 
   # 3. Sampler Service - Runs inference / sampling using vLLM engine
@@ -108,7 +107,6 @@ applications:
           num_cpus: 0.1
           runtime_env:
             env_vars:
-              TWINKLE_TRUST_REMOTE_CODE: "0"
               TWINKLE_LONG_POLL_TIMEOUT: "120"
 
   # 2. Model Service - LoRA-only, independently queued two-GPU instances.
@@ -153,5 +151,4 @@ applications:
           num_cpus: 0.1
           runtime_env:
             env_vars:
-              TWINKLE_TRUST_REMOTE_CODE: "0"
               TWINKLE_LONG_POLL_TIMEOUT: "120"

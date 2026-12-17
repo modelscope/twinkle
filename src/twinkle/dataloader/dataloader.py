@@ -1,18 +1,38 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-import copy
-import os
-import warnings
 from functools import partial
-from typing import Callable, Optional, Type, Union
+from typing import Any, Callable, NamedTuple, Optional, Sequence, Type, Union
 
 import twinkle.processor
-from twinkle import DeviceMesh, framework_util, remote_class, remote_function
+from twinkle import DeviceMesh, remote_class, remote_function
 from twinkle.dataset import Dataset
 from twinkle.processor import InputProcessor
-from twinkle.utils import construct_class
-from .device_mesh_fetcher import DeviceMeshIterableFetcher
-from .device_mesh_sampler import DeviceMeshSampler
-from .retry_sampler import RetrySampler
+from twinkle.utils import construct_class, get_logger
+from .epoch_sampler import EpochSampler
+from .map_retry_dataset import MapRetryDataset
+from .random_state import derive_seed, seed_process_rng
+from .sharded_batch_sampler import ShardedBatchSampler
+from .skip_sampler import SkipSampler
+from .stream_shard_dataset import StreamShardDataset
+
+logger = get_logger()
+
+
+class _IterableBatch(NamedTuple):
+    value: Any
+    source_size: int
+
+
+class _IterableCollator:
+
+    def __init__(self, collate_fn: Callable):
+        self.collate_fn = collate_fn
+
+    def __call__(self, samples: list) -> _IterableBatch:
+        source_sizes = {sample.source_size for sample in samples}
+        if len(source_sizes) != 1:
+            raise RuntimeError('An iterable batch crossed source-group boundaries; its resume offset is ambiguous.')
+        batch = self.collate_fn([sample.value for sample in samples])
+        return _IterableBatch(batch, source_sizes.pop())
 
 
 @remote_class(execute='first')
@@ -20,8 +40,7 @@ class DataLoader:
     """A DataLoader wrapper, will retry failed samples and return the data belongs to the current dp rank.
 
     Notes:
-        If it is necessary to sample different in each epoch, re-create this dataloader is a better way,
-            because the inner sampler does not implement a different seed in different epoches.
+        Call :meth:`set_epoch` before each pass that should use a different deterministic order.
 
     Args:
         dataset: A dataset instance, or a callable to create a dataset.
@@ -29,7 +48,16 @@ class DataLoader:
         device_mesh: The device_mesh of this dataloader.
         batch_size: How many samples per batch.
         min_batch_size: At least how many samples should be returned.
-        max_retries: Number of times to retry at one time if data fetch fails.
+        data_seed: Seeds the read order, so a run is reproducible and a resumed epoch replays the order
+            it is continuing. See :class:`EpochSampler`.
+        group_by_length: Batch samples of similar length together to cut padding. Needs ``lengths``.
+        lengths: One length per sample, for ``group_by_length``.
+        max_retries: How many replacements to try for a sample that cannot be read. 0 substitutes
+            nothing and lets the original failure through -- the strict mode, for a caller that would
+            rather stop on a bad row than train on a different one. See :class:`MapRetryDataset`.
+        retry_seed: Seeds the replacement draw, so a given failing index resolves to the same
+            replacement on every rank and on every run. Defaults to the process-wide torch seed
+            (see :meth:`_resolve_retry_seed`); pass the caller's own data seed to tie the two together.
         kwargs: The dataloader creation parameters.
     """
 
@@ -39,6 +67,11 @@ class DataLoader:
                  batch_size: int,
                  min_batch_size: Optional[int] = None,
                  device_mesh: Optional[DeviceMesh] = None,
+                 data_seed: Optional[int] = None,
+                 group_by_length: bool = False,
+                 lengths: Optional[Sequence] = None,
+                 data_sharding: bool = False,
+                 retry_seed: Optional[int] = None,
                  **kwargs):
         if isinstance(dataset, Callable):
             self.dataset: Dataset = dataset()
@@ -47,37 +80,62 @@ class DataLoader:
         self.dataloader = None
         self.max_retries = kwargs.pop('max_retries', 20)
         self.min_batch_size = min_batch_size
+        if self.min_batch_size is None and device_mesh is not None:
+            # A batch the sampler may shard must never come back narrower than the data world
+            # it feeds (the same rule ShardedBatchSampler itself falls back to).
+            self.min_batch_size = device_mesh.data_world_size
         if device_mesh is not None:
             assert batch_size >= device_mesh.data_world_size and batch_size % device_mesh.data_world_size == 0
         self.batch_size = batch_size
         self.dataloader_params = kwargs
         self.dataloader_params['batch_size'] = batch_size
         self.device_mesh = device_mesh
+        self.data_seed = int(data_seed or 0)
+        self.group_by_length = group_by_length
+        self.lengths = lengths
+        self.data_sharding = data_sharding
+        self._epoch = 0
+        self._epoch_sampler: Optional[EpochSampler] = None
+        # Checked at construction, not at first iteration: a misconfigured dataloader should
+        # say so when it is configured, not once a run has started.
+        if group_by_length and self.lengths is None:
+            raise ValueError('group_by_length needs `lengths`, one per sample.')
         self.processor: Optional[InputProcessor] = None
         self._skip_samples = 0
+        self._stream_fast_forward = 0
+        # Where an interrupted run left off, split into which epoch and how far into it. Pending until
+        # the next pass reads it, because nothing here counts epochs -- see `skip_consumed_samples`.
+        self._resume_epoch = 0
+        self._resume_offset = 0
+        self._resume_pending = False
+        self._consumed_in_pass = 0
         self._consumed_train_samples = 0
+        # The pass a next_batch() draw is part-way through; None until the first draw.
+        self._demand_iter = None
         self._base_batch_sampler = None
         self._base_sampler = None
-        self._retry_sampler_seed = self._resolve_retry_sampler_seed()
-        self._set_work_init_fn()
+        self._data_generator = None
+        # The iterable wrapper, kept because a stream carries its resume offset there rather than in a
+        # sampler (see `_begin_pass`). None for a map-style dataset.
+        self._stream_dataset: Optional[StreamShardDataset] = None
+        self._map_retry_dataset: Optional[MapRetryDataset] = None
+        self._retry_seed = self._resolve_retry_seed() if retry_seed is None else int(retry_seed)
+        self._set_worker_init_fn()
 
-    def _set_work_init_fn(self):
-        num_workers = self.dataloader_params.get('num_workers', 2)
+    def _set_worker_init_fn(self):
         self.dataloader_params['worker_init_fn'] = partial(
             DataLoader._seed_worker,
-            num_workers=num_workers,
-            rank=self.device_mesh.data_rank if self.device_mesh else 0)
+            base_seed=self.data_seed,
+            rank=(self.device_mesh.data_rank or 0) if self.device_mesh else 0)
 
     @staticmethod
-    def _resolve_retry_sampler_seed() -> int:
-        env_seed = os.environ.get('TWINKLE_SEED')
-        if env_seed is not None:
-            return int(env_seed)
-        try:
-            from twinkle.infra import _seed
-            return int(_seed)
-        except Exception:
-            return 42
+    def _resolve_retry_seed() -> int:
+        """The seed :class:`MapRetryDataset` draws replacements with, so they match across ranks.
+
+        Reads the process-wide torch seed (which Ray workers inherit); an explicit ``retry_seed`` wins.
+        """
+        from twinkle.utils import seed_from_env
+        return seed_from_env()
 
     @remote_function()
     def __len__(self):
@@ -85,11 +143,9 @@ class DataLoader:
         return len(self.dataloader)
 
     @staticmethod
-    def _seed_worker(worker_id: int, num_workers: int, rank: int):
-        import torch
-        init_seed = torch.initial_seed() % 2**32
-        worker_seed = num_workers * rank + init_seed + worker_id
-        framework_util.seed_everything(worker_seed)
+    def _seed_worker(worker_id: int, base_seed: int, rank: int):
+        worker_seed = derive_seed(base_seed, rank, worker_id)
+        seed_process_rng(worker_seed)
 
     @remote_function()
     def set_processor(self, processor_cls: Union[Type[InputProcessor], str, InputProcessor, Callable], **kwargs):
@@ -112,7 +168,7 @@ class DataLoader:
                     self.dataloader_params['collate_fn'] = self.processor
                 else:
                     self.dataloader_params['collate_fn'] = lambda x: x
-            self.dataloader = TorchDataLoader(self.dataset, **self.dataloader_params)
+            self.dataloader = TorchDataLoader(self._read_through(self.dataset), **self._resolved_params())
 
             if not isinstance(self.dataset, IterableDataset):
                 self.dataloader.__initialized = False
@@ -121,73 +177,295 @@ class DataLoader:
                 self._rebuild_sampler_stack()
                 self.dataloader.__initialized = True
 
-    @remote_function()
-    def __iter__(self):
+    def _resolved_params(self) -> dict:
+        """The torch DataLoader parameters, with the read order taken over by :class:`EpochSampler`.
+
+        ``shuffle`` is translated rather than passed on: torch's RandomSampler is neither
+        reproducible nor replayable on resume. A caller-supplied sampler is kept; a
+        ``batch_sampler`` also drops ``batch_size`` and ``drop_last``, which torch refuses
+        alongside one. An iterable dataset has no order to decide.
+        """
+        params = dict(self.dataloader_params)
+        shuffle = params.pop('shuffle', False)
+        if params.get('generator') is None:
+            import torch
+            self._data_generator = torch.Generator()
+            self._data_generator.manual_seed(self.data_seed)
+            params['generator'] = self._data_generator
         from torch.utils.data import IterableDataset
-        self._lazy_init_dataloader()
-        _iter = self.dataloader.__iter__()
         if isinstance(self.dataset, IterableDataset):
-            _iter._dataset_fetcher = DeviceMeshIterableFetcher(
-                _iter._dataset_fetcher.dataset,
-                _iter._dataset_fetcher.auto_collation,
-                _iter._dataset_fetcher.collate_fn,
-                _iter._dataset_fetcher.drop_last,
+            # StreamShardDataset already sliced this rank's share out of each global batch;
+            # batching at the global width again would make every batch data_world_size times too wide.
+            if self.device_mesh is not None:
+                params['batch_size'] = self.batch_size // self.device_mesh.data_world_size
+            params['collate_fn'] = _IterableCollator(params['collate_fn'])
+            return params
+        if params.get('batch_sampler') is not None:
+            params.pop('batch_size', None)
+            params.pop('drop_last', None)
+            return params
+        if params.get('sampler') is not None:
+            return params
+        self._epoch_sampler = EpochSampler(
+            len(self.dataset),
+            shuffle=shuffle,
+            data_seed=self.data_seed,
+            group_by_length=self.group_by_length,
+            lengths=self.lengths,
+            batch_size=self.batch_size)
+        params['sampler'] = self._epoch_sampler
+        return params
+
+    @remote_function()
+    def set_epoch(self, epoch: int) -> None:
+        """Read the next pass in epoch ``epoch``'s order. Call once per epoch, before iterating.
+
+        Without this every epoch repeats the same seed-derived order; the loader does not count
+        epochs itself. Announcing an epoch other than the interrupted one cancels a pending resume skip.
+        """
+        self._lazy_init_dataloader()
+        if self._epoch_sampler is not None:
+            self._epoch_sampler.set_epoch(epoch)
+        if epoch != self._epoch:
+            self._consumed_in_pass = 0
+        self._epoch = epoch
+        # data_sharding derives its per-bucket permutation from the epoch on the batch sampler itself
+        # (there is no global EpochSampler order in that mode); a no-op on the default sampler.
+        batch_sampler = getattr(self.dataloader, 'batch_sampler', None)
+        if batch_sampler is not None and hasattr(batch_sampler, 'set_epoch'):
+            batch_sampler.set_epoch(epoch)
+        if self._resume_pending and epoch != self._resume_epoch:
+            self._resume_pending = False
+            self._resume_offset = 0
+
+    def _read_through(self, dataset):
+        """The dataset as the torch DataLoader should see it, with the per-rank work already applied.
+
+        Both wrappers do their job inside the worker, at the point the data is actually read.
+        """
+        from torch.utils.data import IterableDataset
+        if isinstance(dataset, IterableDataset):
+            self._stream_dataset = StreamShardDataset(
+                dataset,
                 self.batch_size,
                 self.device_mesh,
                 min_batch_size=self.min_batch_size,
-                max_retries=self.max_retries)
-        return self._tracking_iter(_iter)
+                max_retries=self.max_retries,
+                track_source_size=True,
+                data_seed=self.data_seed)
+            return self._stream_dataset
+        self._map_retry_dataset = MapRetryDataset(dataset, max_retries=self.max_retries, seed=self._retry_seed)
+        return self._map_retry_dataset
+
+    @remote_function()
+    def __iter__(self):
+        self._lazy_init_dataloader()
+        self._begin_pass()
+        return self._tracking_iter(self.dataloader.__iter__())
 
     def _tracking_iter(self, inner):
-        for batch in inner:
-            self._consumed_train_samples += self.batch_size
+        """Yield batches while recording only samples handed to the training loop."""
+        widths = getattr(self.dataloader.batch_sampler, 'emitted_batch_sizes', None)
+        remaining_fast_forward = self._stream_fast_forward
+        for raw_batch in inner:
+            if isinstance(raw_batch, _IterableBatch):
+                batch = raw_batch.value
+                width = raw_batch.source_size
+            else:
+                batch = raw_batch
+                width = widths.popleft() if widths else self.batch_size
+            if remaining_fast_forward:
+                if width > remaining_fast_forward:
+                    raise RuntimeError('The iterable resume offset does not align with a previously yielded batch.')
+                remaining_fast_forward -= width
+                continue
+            self._consumed_in_pass += width
+            self._consumed_train_samples += width
             yield batch
+        if remaining_fast_forward:
+            raise RuntimeError(f'The iterable dataset ended {remaining_fast_forward} samples before its resume offset.')
+        self._stream_fast_forward = 0
+        self._epoch += 1
+        self._consumed_in_pass = 0
 
     @remote_function()
     def skip_consumed_samples(self, consumed_train_samples: int) -> None:
+        """Restore an old checkpoint that only stored the cumulative consumed-sample count."""
         from torch.utils.data import IterableDataset
 
-        if isinstance(self.dataset, IterableDataset) or consumed_train_samples is None or consumed_train_samples <= 0:
-            warnings.warn('IterableDataset does not support consumed-data skipping; continuing without skipping.')
-            self._skip_samples = 0
-            return
+        consumed = max(0, int(consumed_train_samples or 0))
+        if isinstance(self.dataset, IterableDataset):
+            epoch, offset = 0, consumed
+        else:
+            epoch, offset = divmod(consumed, max(len(self.dataset), 1))
+        self.load_state({
+            'version': 1,
+            'epoch': epoch,
+            'offset': offset,
+            'consumed_train_samples': consumed,
+        })
 
-        self._skip_samples = max(int(consumed_train_samples), 0)
-        self._consumed_train_samples = self._skip_samples
-        if self.dataloader is not None:
-            self.dataloader.__initialized = False
-            self._rebuild_sampler_stack()
-            self.dataloader.__initialized = True
+    @remote_function()
+    def load_state(self, state: dict) -> None:
+        """Restore the pass and offset that the next iteration should continue from."""
+        if not isinstance(state, dict):
+            raise TypeError(f'DataLoader state must be a dict, got {type(state).__name__}.')
+        version = int(state.get('version', 1))
+        if version not in (1, 2):
+            raise ValueError(f'Unsupported DataLoader state version: {version}.')
+        if version >= 2:
+            self.data_seed = int(state.get('data_seed', self.data_seed))
+            self._retry_seed = int(state.get('retry_seed', self._retry_seed))
+            set_data_seed = getattr(self.dataset, 'set_data_seed', None)
+            if set_data_seed is not None:
+                set_data_seed(self.data_seed)
+            self._set_worker_init_fn()
+            if self._data_generator is not None:
+                self._data_generator.manual_seed(self.data_seed)
+            if self.dataloader is not None:
+                self.dataloader.worker_init_fn = self.dataloader_params['worker_init_fn']
+            if self._epoch_sampler is not None:
+                self._epoch_sampler.base_seed = self.data_seed
+            if self._map_retry_dataset is not None:
+                self._map_retry_dataset.seed = self._retry_seed
+            if self._stream_dataset is not None:
+                self._stream_dataset.set_data_seed(self.data_seed)
+            batch_sampler = getattr(self.dataloader, 'batch_sampler', None)
+            if batch_sampler is not None and hasattr(batch_sampler, 'data_seed'):
+                batch_sampler.data_seed = self.data_seed
+        epoch = int(state.get('epoch', 0))
+        offset = int(state.get('offset', 0))
+        consumed = int(state.get('consumed_train_samples', offset))
+        if epoch < 0 or offset < 0 or consumed < offset:
+            raise ValueError('DataLoader state requires non-negative epoch/offset and consumed >= offset.')
+        # A map-style pass interrupted exactly at its end records (epoch, len(dataset)); normalize
+        # to the next pass here so the resume does not skip a whole epoch and yield nothing.
+        from torch.utils.data import IterableDataset
+        if offset and not isinstance(self.dataset, IterableDataset):
+            length = max(len(self.dataset), 1)
+            if offset >= length:
+                epoch, offset = epoch + offset // length, offset % length
+
+        self._epoch = epoch
+        if self._epoch_sampler is not None:
+            self._epoch_sampler.set_epoch(epoch)
+        batch_sampler = getattr(self.dataloader, 'batch_sampler', None)
+        if batch_sampler is not None and hasattr(batch_sampler, 'set_epoch'):
+            batch_sampler.set_epoch(epoch)
+        self._consumed_in_pass = offset
+        self._consumed_train_samples = consumed
+        self._resume_epoch = epoch
+        self._resume_offset = offset
+        self._resume_pending = True
+        # A draw in progress re-enters the pass, which skips what the state already covered.
+        self._demand_iter = None
+        from torch.utils.data import IterableDataset
+        if offset and isinstance(self.dataset, IterableDataset):
+            logger.info(f'Resuming iterable dataset pass {epoch}: fast-forwarding past {offset} output rows; '
+                        'they are read and encoded again before training continues.')
 
     @remote_function()
     def resume_from_checkpoint(self, consumed_train_samples, **kwargs):
         self.skip_consumed_samples(consumed_train_samples)
 
-    @remote_function()
+    @remote_function(lazy_collect=False)
     def get_state(self) -> dict:
-        """The dataloader state for saving."""
-        return {'consumed_train_samples': self._consumed_train_samples}
+        """Return the next position and cumulative sample count as JSON-compatible state."""
+        return {
+            'version': 2,
+            'epoch': self._epoch,
+            'offset': self._consumed_in_pass,
+            'consumed_train_samples': self._consumed_train_samples,
+            'data_seed': self.data_seed,
+            'retry_seed': self._retry_seed,
+        }
+
+    def next_batch(self, batch_size: int) -> list:
+        """The next ``batch_size`` samples, drawn whenever the caller asks for them.
+
+        A block reaching the end of a pass continues into the next one. Requires a loader built
+        with ``batch_size=1`` so the resume position carried by ``get_state`` is exact to the sample.
+        """
+        if batch_size <= 0:
+            raise ValueError(f'next_batch needs batch_size > 0, got {batch_size}.')
+        if self.batch_size != 1:
+            raise ValueError(f'next_batch needs a loader built with batch_size=1, got {self.batch_size}.')
+        rows: list = []
+        while len(rows) < batch_size:
+            batch = self._next_on_demand()
+            if batch is None:
+                if not rows:
+                    raise RuntimeError('next_batch: the dataset holds no samples.')
+                return rows
+            rows.extend(batch)
+        return rows
+
+    def _next_on_demand(self):
+        if self._demand_iter is None:
+            self._demand_iter = iter(self)
+        try:
+            return next(self._demand_iter)
+        except StopIteration:
+            pass
+        # The pass ended: the next one reads in the following epoch's order.
+        self._demand_iter = None
+        self.set_epoch(int(self.get_state()['epoch']))
+        self._demand_iter = iter(self)
+        try:
+            return next(self._demand_iter)
+        except StopIteration:
+            return None
+
+    def _begin_pass(self) -> None:
+        """Set up the pass about to start, and spend the resume position so the next one starts clean."""
+        skip = 0
+        if self._resume_pending:
+            if self._epoch_sampler is not None:
+                self._epoch_sampler.set_epoch(self._resume_epoch)
+            self._epoch = self._resume_epoch
+            skip = self._resume_offset
+            self._resume_pending = False
+            self._resume_offset = 0
+        if self._data_generator is not None:
+            self._data_generator.manual_seed(derive_seed(self.data_seed, self._epoch))
+        if self._stream_dataset is not None:
+            self._stream_dataset.set_epoch(self._epoch)
+            self._skip_samples = skip
+            num_workers = int(self.dataloader_params.get('num_workers', 0) or 0)
+            if num_workers == 0:
+                self._stream_dataset.skip_samples = skip
+                self._stream_fast_forward = 0
+            else:
+                # Worker dataset replicas cannot observe a main-process attribute update, especially with
+                # persistent workers. Replaying and discarding collated source groups preserves their order.
+                self._stream_dataset.skip_samples = 0
+                self._stream_fast_forward = skip
+            return
+        if skip == self._skip_samples:
+            return
+        self._skip_samples = skip
+        self.dataloader.__initialized = False
+        self._rebuild_sampler_stack()
+        self.dataloader.__initialized = True
 
     def _rebuild_sampler_stack(self):
-        if self._base_batch_sampler is not None and hasattr(self._base_batch_sampler, 'sampler'):
-            batch_sampler = copy.copy(self._base_batch_sampler)
-            batch_sampler.sampler = RetrySampler(
-                self._base_sampler,
-                self.dataset,
-                max_retries=self.max_retries,
-                seed=self._retry_sampler_seed,
-            )
-            self.dataloader.batch_sampler = DeviceMeshSampler(
-                batch_sampler,
+        """Put the resume offset and the device-mesh slice back on top of the untouched base samplers.
+
+        Called again after :meth:`skip_consumed_samples`, so the bases are kept aside rather than
+        rewrapped in place; reading samples is :class:`MapRetryDataset`'s job.
+        """
+        if self._base_batch_sampler is not None:
+            batch_sampler = ShardedBatchSampler(
+                self._base_batch_sampler,
                 self.device_mesh,
                 self.min_batch_size,
                 skip_samples=self._skip_samples,
+                data_sharding=self.data_sharding,
+                dataset_length=len(self.dataset),
+                batch_size=self.batch_size,
+                data_seed=self.data_seed,
             )
+            batch_sampler.set_epoch(self._epoch)
+            self.dataloader.batch_sampler = batch_sampler
         elif self._base_sampler is not None:
-            self.dataloader.sampler = RetrySampler(
-                self._base_sampler,
-                self.dataset,
-                max_retries=self.max_retries,
-                skip_samples=self._skip_samples,
-                seed=self._retry_sampler_seed,
-            )
+            self.dataloader.sampler = SkipSampler(self._base_sampler, skip_samples=self._skip_samples)

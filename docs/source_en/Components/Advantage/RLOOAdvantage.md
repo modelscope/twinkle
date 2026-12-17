@@ -1,36 +1,32 @@
 # RLOOAdvantage
 
-RLOO (Reinforcement Learning with Leave-One-Out) advantage function uses leave-one-out method to calculate baselines.
+The advantage of RLOO (Reinforcement Learning Leave-One-Out): the baseline of each sample is the mean reward of the other `K-1` samples in the group, `advantage_i = reward_i - (sum(group) - reward_i) / (K - 1)`. The sample's own reward does not enter the baseline, so the baseline is less biased than the GRPO group mean, and the effect is more visible with more samples.
 
-## Usage Example
+## Usage
 
 ```python
 from twinkle.advantage import RLOOAdvantage
 
-advantage_fn = RLOOAdvantage()
-
-rewards = [0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0]
-advantages = advantage_fn(rewards, num_generations=4, scale='none')
-
-# For each sample, the baseline is the mean of all other samples
-# First sample in first group: 0.0 - mean([1.0, 0.0, 1.0]) = 0.0 - 0.667 = -0.667
-# ...
+advantage = RLOOAdvantage(num_generations=4, scale_rewards='none')
+targets, summary = advantage(trajs, scores=scores, ref_out=ref)
 ```
 
-## How It Works
+To compute on scalar rewards only, use `compute_advantages`:
 
-For each sample, RLOO:
-1. Calculates the mean reward of all other samples in the group (leave-one-out baseline)
-2. Advantage = sample reward - leave-one-out baseline
-3. Optionally normalizes the values
+```python
+from twinkle.advantage import compute_advantages
 
-RLOO advantages:
-- Avoids using the sample's own information as baseline, reducing bias
-- More accurate counterfactual baseline estimation
-- Better performance when there are more samples
+rewards = [0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0]  # 2 prompts × 4 samples
+advantages = compute_advantages(rewards, num_generations=4, advantage_estimator='rloo', scale_rewards='none')
+# First sample of group 1: 0.0 - mean([1.0, 0.0, 1.0]) = -0.667
+```
 
-## Training Integration
+The values of `scale_rewards` are the same as in `GRPOAdvantage`: `group`, `batch`, `none`, `gdpo`.
 
-Set `SamplingParams(num_samples=N, logprobs=1)` and read completions from each response's `sequences`. Training also requires aligned labels and old policy logprobs; advantages alone are insufficient.
+## Notes
 
-See the maintained [GRPO training example](https://github.com/modelscope/twinkle/blob/main/cookbook/rl/grpo/short_math_grpo.py) for the complete sampling, reward, and optimizer loop. To use RLOO, replace the advantage function with `RLOOAdvantage` and generate at least two samples per prompt.
+- When `num_generations <= 1` or the number of rewards is not divisible by `num_generations`, a `ValueError` is raised directly; sample at least two samples per prompt.
+- A sample whose reward is NaN enters no baseline and has an advantage of 0. When only one valid sample is left in a group, there are no "other samples" to average, so the baseline is NaN and is set to zero.
+- `kl_in_reward` and `reward_weights` behave the same as in `GRPOAdvantage`.
+
+On the training side, call `advantage(rows, ref_out=..., scores=...)`. The number of generations per prompt is decided by `SamplingParams(num_samples=N)`, and each generated result is read from `sequences` of the response. Training also needs aligned labels and old-policy logprobs; passing advantages alone is not enough for correct training. See the [GRPO training example](https://github.com/modelscope/twinkle/blob/main/cookbook/rl/grpo/short_math_grpo.py) for the complete flow, replacing the advantage estimator with `RLOOAdvantage` and generating at least two samples per prompt.

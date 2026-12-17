@@ -1,70 +1,61 @@
 # DPO Loss
 
-Direct Preference Optimization (DPO) and its variants are used for aligning models with human preferences without requiring a separate reward model.
+Preference optimization losses align the policy directly with preference data, without training an explicit reward model. `DPOLoss`, `SimPOLoss`, `CPOLoss` and `ORPOLoss` require the batch to be interleaved as `[chosen_1, rejected_1, chosen_2, rejected_2, ...]`; `KTOLoss` handles unpaired single-piece feedback. They share the sequence-level logp computation and the chosen/rejected split of `PreferenceLossBase`.
+
+```python
+model.set_loss('DPOLoss', beta=0.1, loss_type='sigmoid')
+# Run the reference model first (LoRA disabled) and pass the result into the training forward
+ref_outputs = model.forward_only(inputs=dpo_batch, disable_lora=True)
+model.forward_backward(inputs=dpo_batch, ref_outputs=ref_outputs.result)
+model.clip_grad_and_step()
+```
 
 ## DPOLoss
 
-The standard DPO loss supports multiple loss types and optional reference-free mode.
+Bradley-Terry preference objective: `-log σ(β · (log π(y_w|x) - log π_ref(y_w|x) - log π(y_l|x) + log π_ref(y_l|x)))`.
 
-```python
-from twinkle.loss import DPOLoss
+| Argument | Meaning |
+|---|---|
+| `beta` | temperature; controls how far the policy may deviate from the reference policy, default 0.1 |
+| `loss_type` | a single variant or a list of variants (weighted sum for MPO): `'sigmoid'` (default), `'hinge'`, `'ipo'`, `'kto_pair'`, `'discopop'` |
+| `loss_weights` | per-variant weights when `loss_type` is a list; the length must match, and when not passed each is 1.0 |
+| `label_smoothing` | soft labels; only available for the `'sigmoid'` variant |
+| `reference_free` | no reference model; the log ratio uses the policy side only |
+| `sft_weight` | weight of the SFT term added on the chosen response, to prevent likelihood displacement, default 0 |
+| `ld_alpha` | length de-sensitivity coefficient: the shared prefix of chosen/rejected keeps full weight, while the length-dependent suffix is down-weighted by `ld_alpha` (policy side only) |
+| `discopop_tau` | temperature of the DiscoPOP log-ratio modulation gate, default 0.05 |
+| `f_divergence_type` | shape the preference difference with an f-divergence first: `'reverse_kl'` (default), `'forward_kl'`, `'js_divergence'`, `'alpha_divergence'`; the first two degenerate to the original Bradley-Terry difference |
+| `f_alpha_divergence_coef` | coefficient of the `alpha_divergence` branch, default 0.5 |
+| `ignore_index` | labels that are not scored, default -100 |
 
-loss_fn = DPOLoss(
-    loss_type='sigmoid',  # 'sigmoid', 'hinge', 'ipo', 'kto'
-    beta=0.1,
-    sft_weight=0.0,       # optional SFT regularization weight
-    reference_free=False,
-)
+forward keywords: `outputs['logps']` (or `logits`) provides the policy side; the reference side can be given as `ref_outputs['logps']`, `ref_logps`, or directly as the sequence-level `ref_chosen_logps` / `ref_rejected_logps`. With `reference_free=True` no reference input is needed.
 
-model.set_loss(loss_fn)
-```
+## KTOLoss
 
-**Parameters:**
-- `loss_type`: DPO variant — `sigmoid` (default), `hinge`, `ipo`, or `kto`
-- `beta`: Temperature parameter controlling preference strength
-- `sft_weight`: Weight for an additional SFT loss term on chosen responses
-- `reference_free`: If `True`, skips reference model log-probabilities
+Unpaired preferences: each completion carries a single binary label (desirable / undesirable), and the score is taken against the reference point `z_KL` rather than against a paired sample.
 
-The loss expects interleaved chosen/rejected pairs in the batch. It computes sequence-level log-probabilities and optimizes the policy to prefer chosen over rejected responses.
+| Argument | Meaning |
+|---|---|
+| `beta` | temperature of the implicit reward, default 0.1 |
+| `desirable_weight` / `undesirable_weight` | weights of the desirable / undesirable sample terms, used to offset the count imbalance between the two kinds of samples; both default to 1.0 |
+
+forward keywords: `label` (boolean label of each sample), `ref_outputs` / `ref_logps`, `z_kl`. `z_kl` is a detached, clamped KL estimate computed by the training loop from mismatched prompt-completion pairs (the KL batch), reduced to a scalar by the caller before being passed in; when `None`, it is anchored at 0.
 
 ## SimPOLoss
 
-Simplified Preference Optimization that removes the need for a reference model by using length-normalized log-probabilities.
+No reference model; the length-normalized sequence logp difference serves as the reward: `-log σ(β · (avg_logp_chosen - avg_logp_rejected) - γ)`.
 
-```python
-from twinkle.loss import SimPOLoss
-
-loss_fn = SimPOLoss(beta=2.0, gamma=1.0)
-```
-
-**Parameters:**
-- `beta`: Scaling factor for the logit difference
-- `gamma`: Margin term added to preference gap
+| Argument | Meaning |
+|---|---|
+| `beta` | temperature, default 2.5 |
+| `gamma` | target reward margin, default 0.5 |
 
 ## CPOLoss
 
-Contrastive Preference Optimization combines preference learning with behavior cloning.
-
-```python
-from twinkle.loss import CPOLoss
-
-loss_fn = CPOLoss(beta=0.1, cpo_alpha=1.0)
-```
-
-**Parameters:**
-- `beta`: Temperature for the preference loss
-- `cpo_alpha`: Weight of the behavior cloning (NLL) loss on chosen responses
+The preference objective plus a behavior cloning term: the NLL on chosen, multiplied by `bc_coef` (default 1.0), is added to the preference loss; `beta` defaults to 0.1. No reference model is needed.
 
 ## ORPOLoss
 
-Odds Ratio Preference Optimization unifies SFT and preference alignment in a single loss.
+SFT and preference alignment in one: the NLL on chosen plus a log-odds ratio term weighted by `lambda_orpo` (default 0.1). No reference model is needed.
 
-```python
-from twinkle.loss import ORPOLoss
-
-loss_fn = ORPOLoss(beta=0.1)
-```
-
-The loss combines a standard NLL term on chosen responses with a log-odds-ratio penalty that pushes the model away from rejected responses.
-
-> All preference losses inherit shared utilities from `PreferenceLossBase`, including log-probability computation, chosen/rejected splitting, and sequence-level aggregation.
+> The companion metric is `DPOMetric`, see [DPOMetric](../Metrics/DPOMetric.md); it reads the same `ref_outputs` / `ref_logps`.

@@ -1,5 +1,5 @@
 Data Loading
-===============
+============
 .. toctree::
    :maxdepth: 1
 

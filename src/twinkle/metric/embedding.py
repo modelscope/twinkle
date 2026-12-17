@@ -2,7 +2,7 @@
 from typing import List, Union
 
 from twinkle.data_format import InputFeature, ModelOutput
-from .base import Metric
+from .base import Metric, format_grad_norm
 
 
 class EmbeddingMetric(Metric):
@@ -26,7 +26,9 @@ class EmbeddingMetric(Metric):
         self.neg_count = 0
         self.total_loss = 0.0
         self.total_count = 0
-        self.grad_norm = 0.0
+        # ``None`` = no norm reached this metric; ``0.0`` is a measured value that must still be
+        # reported. See ``LossMetric`` for why the two may not collapse into one rendering.
+        self.grad_norm = None
 
     def accumulate(self, inputs: Union[InputFeature, List[InputFeature]], outputs: ModelOutput, **kwargs):
         import torch
@@ -44,10 +46,8 @@ class EmbeddingMetric(Metric):
             inputs = [inputs]
         labels = torch.cat([inp['labels'].view(-1) for inp in inputs], dim=0)
 
-        # Gather embeddings and labels across DP for in-batch stats.
-        # NCCL ``all_gather`` requires every rank to send the same tensor size,
-        # but ``slice_dp`` dispatch (``divmod`` split) can leave per-rank dim-0
-        # uneven. Pad to the global max along dim-0, gather, then strip padding.
+        # Gather embeddings/labels across DP: NCCL all_gather needs equal sizes, but slice_dp can
+        # leave dim-0 uneven — pad to the global max along dim-0, gather, then strip padding.
         if dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1:
             world_size = dist.get_world_size()
             assert sentences.shape[0] == labels.shape[0], (
@@ -113,7 +113,7 @@ class EmbeddingMetric(Metric):
             results['neg_sim'] = f'{self.neg_sim_sum / self.neg_count:.4f}'
         if self.total_count > 0:
             results['loss'] = f'{self.total_loss / self.total_count:.4f}'
-        if self.grad_norm > 0:
-            results['grad_norm'] = f'{self.grad_norm:.6f}'
+        if self.grad_norm is not None:
+            results['grad_norm'] = format_grad_norm(self.grad_norm)
         self.reset()
         return results

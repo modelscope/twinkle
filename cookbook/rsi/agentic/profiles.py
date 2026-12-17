@@ -5,15 +5,21 @@ Compose ProfiledEnvMixin before WorldToolsMixin and the base environment.
 Aliases such as glob -> run_command grant the full command tool; they are
 not fine-grained shell permissions. Setup templates use literal replacement
 of {workspace!r} so dictionaries and comprehensions remain valid Python.
+
+Workspaces are per-episode session state in the session-based Env contract:
+the setup manifest runs in ``_open``, seeding the episode's own workspace
+before its first tool call, the way E2BBlackjackEnv plants its game file.
 """
 from __future__ import annotations
 
 import hashlib
 import json
 import re
+import threading
 from dataclasses import dataclass
 from typing import Any, Iterable, Sequence
 
+from twinkle.data_format import user_data_get
 from twinkle_agentic.envs.base import StepResult
 from .seeds import CLEAR_WORKSPACE, LIBRARY_CANARIES, SEED_PROGRAMS
 
@@ -356,7 +362,15 @@ def env_names_for(profile: SandboxProfile) -> frozenset:
 
 
 class ProfiledEnvMixin:
-    """Filter tools and dispatch by profile; clear() prepares its workspace fixtures."""
+    """Filter tools and dispatch by profile; _open() seeds each episode's workspace.
+
+    The session-based Env gives every episode its own ephemeral workspace, so
+    there is no persistent directory to prepare ahead of time: ``switch_profile``
+    selects the profile (and the world's database flag), and the setup manifest
+    runs when an episode opens, before its first tool call. An episode whose
+    trajectory carries ``user_data.profile_id`` is routed to that profile at
+    open, so one env can serve groups of different profiles.
+    """
 
     def __init__(self,
                  *args: Any,
@@ -367,6 +381,7 @@ class ProfiledEnvMixin:
         self._profiles = profiles if profiles is not None else default_profile_registry()
         self._profile = profile
         self._manifest_results: list[tuple[str, int, str]] = []
+        self._manifest_lock = threading.Lock()
 
     @property
     def profile(self) -> SandboxProfile | None:
@@ -380,17 +395,24 @@ class ProfiledEnvMixin:
     @property
     def manifest_results(self) -> list[tuple[str, int, str]]:
         """``(step, exit_code, output)`` for the last manifest that ran."""
-        return list(self._manifest_results)
+        with self._manifest_lock:
+            return list(self._manifest_results)
 
     def switch_profile(self, profile_id: str) -> SandboxProfile:
-        """Select an available profile and run its setup; reject retired or unknown profiles."""
+        """Select an available profile; reject retired or unknown profiles.
+
+        Selection only: the profile's setup manifest runs per episode, in
+        :meth:`_open`, when the episode's workspace exists to seed into.
+        """
         profile = self._profiles.get(profile_id)
         if not profile.available:
             raise ValueError(f'profile {profile_id!r} is not available: {profile.unavailable_reason}')
         if not profile.enabled_for_new_tasks:
             raise ValueError(f'profile {profile_id!r} is retired and cannot take new tasks')
         self._profile = profile
-        self.clear()
+        world = getattr(self, 'world', None)
+        if world is not None:
+            world.db_enabled = bool(set(profile.allowed_tools) & {'db_query', 'db_schema'})
         return profile
 
     def _allowed(self) -> frozenset | None:
@@ -415,16 +437,16 @@ class ProfiledEnvMixin:
             return declared
         return [t for t in declared if (t.get('function') or {}).get('name') in allowed]
 
-    def step(self, tool_name: str, arguments: dict[str, Any] = None) -> StepResult:
+    def step(self, episode_id: str, tool_name: str, arguments: dict[str, Any] = None) -> StepResult:
         refusal = self._refusal(tool_name)
         if refusal is not None:
             return StepResult(observation=refusal, reward=0.0, done=False)
-        return super().step(tool_name, arguments)
+        return super().step(episode_id, tool_name, arguments)
 
-    def step_batch(self, calls: Sequence[tuple[str, dict[str, Any]]]) -> list[StepResult]:
+    def step_batch(self, episode_id: str, calls: Sequence[tuple[str, dict[str, Any]]]) -> list[StepResult]:
         allowed = self._allowed()
         if allowed is None:
-            return super().step_batch(calls)
+            return super().step_batch(episode_id, calls)
         # Refusals are answered here and only the permitted calls are forwarded,
         # positionally reassembled, so one bad call in a turn does not cost the
         # whole batch a round trip.
@@ -437,7 +459,7 @@ class ProfiledEnvMixin:
             else:
                 out[index] = StepResult(observation=refusal, reward=0.0, done=False)
         if kept_at:
-            forwarded = super().step_batch([calls[i] for i in kept_at])
+            forwarded = super().step_batch(episode_id, [calls[i] for i in kept_at])
             if len(forwarded) != len(kept_at):
                 raise RuntimeError(f'step_batch returned {len(forwarded)} results for '
                                    f'{len(kept_at)} forwarded call(s)')
@@ -445,16 +467,34 @@ class ProfiledEnvMixin:
                 out[index] = result
         return [r if r is not None else StepResult(observation='Error: no result') for r in out]
 
-    def clear(self) -> None:
-        """Clear the workspace before running the active profile's setup manifest."""
-        super().clear()
-        world = getattr(self, 'world', None)
-        if world is not None and self._profile is not None:
-            world.db_enabled = bool(set(self._profile.allowed_tools) & {'db_query', 'db_schema'})
-        self._manifest_results = []
+    def _open(self, trajectory):
+        """Open the episode, then seed its workspace with the active profile's manifest.
+
+        Mirrors the session contract's per-episode setup hook (as E2BBlackjackEnv
+        plants its game file in _open): the workspace only exists once the base
+        env has opened the session, so seeding belongs here rather than in a
+        persistent directory. A trajectory may route this episode to a profile
+        via ``user_data.profile_id``.
+        """
+        profile_id = user_data_get((trajectory or {}).get('user_data'), 'profile_id', '')
+        if profile_id and profile_id != self.profile_id:
+            self.switch_profile(profile_id)
+        state, result = super()._open(trajectory)
+        try:
+            self._seed_workspace(state)
+        except BaseException:
+            self._close(state)
+            raise
+        return state, result
+
+    def _seed_workspace(self, state: Any) -> None:
+        """Run the active profile's setup manifest in the episode's own workspace."""
+        results: list[tuple[str, int, str]] = []
+        with self._manifest_lock:
+            self._manifest_results = results
         if self._profile is None or not self._profile.setup_manifest:
             return
-        workspace = self.workspace
+        workspace = self._workspace(state)
         if not workspace:
             raise RuntimeError(f'profile {self._profile.profile_id} has a setup manifest but this '
                                'environment has no workspace to seed into')
@@ -464,8 +504,9 @@ class ProfiledEnvMixin:
                 raise RuntimeError(f'profile {self._profile.profile_id} names an unknown setup '
                                    f'step {step!r}; known steps are clear_workspace, '
                                    f'{sorted(SEED_PROGRAMS)} and {sorted(LIBRARY_CANARIES)}')
-            exit_code, output = self.run_script(source.replace(_WORKSPACE_PLACEHOLDER, repr(workspace)), 'python')
-            self._manifest_results.append((step, exit_code, output))
+            exit_code, output = self._run_script(state, source.replace(_WORKSPACE_PLACEHOLDER, repr(workspace)),
+                                                 'python')
+            results.append((step, exit_code, output))
             if exit_code != 0:
                 raise RuntimeError(f'profile {self._profile.profile_id} setup step {step!r} '
                                    f'failed with exit {exit_code}: {output[-300:]}')

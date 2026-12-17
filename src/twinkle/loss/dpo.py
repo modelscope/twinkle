@@ -1,16 +1,10 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""
-DPO (Direct Preference Optimization) Loss Implementation.
-
-Reference:
-    "Direct Preference Optimization: Your Language Model is Secretly a Reward Model"
-    (https://arxiv.org/abs/2305.18290)
-"""
 import math
 from typing import TYPE_CHECKING, Dict, List, Optional, Union
 
 from twinkle.data_format import LossOutput
 from twinkle.loss.base import Loss
+from twinkle.loss.utils import require_whole_pairs
 from twinkle.utils.rl_tensor_utils import align_per_token_values
 from twinkle.utils.torch_utils import selective_log_softmax
 
@@ -18,11 +12,29 @@ if TYPE_CHECKING:
     import torch
 
 
+def _get_exp_cap(value: 'torch.Tensor', decimal: int = 4) -> 'torch.Tensor':
+    """dtype-aware exponent cap: ``floor(log(finfo(dtype).max) * 10**decimal) / 10**decimal``."""
+    import torch
+    vdtype_max = torch.zeros([1]).to(value.dtype) + torch.finfo(value.dtype).max
+    vdtype_log_max = torch.log(vdtype_max).to(value.device)
+    return torch.floor(vdtype_log_max * 10**decimal) / 10**decimal if decimal > 0 else vdtype_log_max
+
+
+def _cap_exp(value: 'torch.Tensor', cap: float = -1) -> 'torch.Tensor':
+    """``exp(clamp(value, max=cap))``; ``cap < 0`` derives the dtype-aware cap from ``_get_exp_cap``."""
+    import torch
+    cap = _get_exp_cap(value) if cap < 0 else cap
+    return torch.exp(torch.clamp(value, max=cap))
+
+
 class PreferenceLossBase(Loss):
     """Base class for preference optimization losses with shared utilities."""
 
     def __init__(self, ignore_index: int = -100):
         self.ignore_index = ignore_index
+
+    def micro_batch_scale(self, inputs, indices):
+        return len(indices) / len(inputs)
 
     def _compute_logps_from_logits(
         self,
@@ -116,34 +128,68 @@ class DPOLoss(PreferenceLossBase):
 
     Args:
         beta: Temperature parameter controlling how much to deviate from ref policy (default: 0.1).
-        label_smoothing: Label smoothing parameter for soft labels (default: 0.0).
+        label_smoothing: Label smoothing parameter for soft labels (default: 0.0). Only applied on the
+            'sigmoid' variant; rejected unless 'sigmoid' is among ``loss_type``.
         ignore_index: Index to ignore in labels (default: -100).
-        loss_type: Type of DPO loss variant ('sigmoid', 'hinge', 'ipo', 'kto_pair') (default: 'sigmoid').
+        loss_type: One DPO variant or a list of variants combined as a weighted sum (MPO). Each item is
+            one of 'sigmoid', 'hinge', 'ipo', 'kto_pair', 'discopop' (default: 'sigmoid').
         reference_free: Whether to use reference-free DPO (default: False).
         sft_weight: Weight for SFT loss on chosen responses to prevent likelihood displacement (default: 0.0).
+        ld_alpha: Length-desensitization coefficient. When set, the policy sequence logps keep the shared
+            prefix of each chosen/rejected pair at full weight and down-weight the length-dependent suffix
+            by ``ld_alpha`` (applied to the policy only, never the reference) (default: None).
+        discopop_tau: Temperature of the DiscoPOP log-ratio modulation gate (default: 0.05).
+        f_divergence_type: f-divergence reshaping the preference margin before the per-variant transform;
+            one of 'reverse_kl', 'forward_kl', 'js_divergence', 'alpha_divergence' (default: 'reverse_kl').
+            'reverse_kl' and 'forward_kl' both reduce to the plain Bradley-Terry margin.
+        f_alpha_divergence_coef: Coefficient of the 'alpha_divergence' branch (default: 0.5).
+        loss_weights: Per-variant weights aligned with ``loss_type`` when it is a list (MPO). If given, its
+            length must equal the number of variants; otherwise every variant weighs 1.0 (default: None).
     """
+
+    _DPO_VARIANTS = ('sigmoid', 'hinge', 'ipo', 'kto_pair', 'discopop')
+    _F_DIVERGENCE_TYPES = ('reverse_kl', 'forward_kl', 'js_divergence', 'alpha_divergence')
 
     def __init__(
         self,
         beta: float = 0.1,
         label_smoothing: float = 0.0,
         ignore_index: int = -100,
-        loss_type: str = 'sigmoid',
+        loss_type: Union[str, List[str]] = 'sigmoid',
         reference_free: bool = False,
         sft_weight: float = 0.0,
+        ld_alpha: Optional[float] = None,
+        discopop_tau: float = 0.05,
+        f_divergence_type: str = 'reverse_kl',
+        f_alpha_divergence_coef: float = 0.5,
+        loss_weights: Optional[List[float]] = None,
         **kwargs,
     ):
         super().__init__(ignore_index=ignore_index)
-        if loss_type not in ('sigmoid', 'hinge', 'ipo', 'kto_pair'):
-            raise ValueError(f'Unknown loss_type: {loss_type}')
-        if label_smoothing > 0 and loss_type != 'sigmoid':
-            raise ValueError(f'label_smoothing > 0 is only defined for loss_type="sigmoid", '
-                             f'got loss_type="{loss_type}". Set label_smoothing=0.0 or switch to sigmoid.')
+        loss_types = [loss_type] if isinstance(loss_type, str) else list(loss_type)
+        if not loss_types:
+            raise ValueError('loss_type must name at least one DPO variant.')
+        for variant in loss_types:
+            if variant not in self._DPO_VARIANTS:
+                raise ValueError(f'Unknown loss_type: {variant}')
+        if loss_weights is not None and len(loss_weights) != len(loss_types):
+            raise ValueError(f'loss_weights must align with loss_type '
+                             f'({len(loss_weights)} weights for {len(loss_types)} variants).')
+        if label_smoothing > 0 and 'sigmoid' not in loss_types:
+            raise ValueError('label_smoothing > 0 is only defined for loss_type="sigmoid", '
+                             f'got loss_type={loss_types}. Set label_smoothing=0.0 or include sigmoid.')
+        if f_divergence_type not in self._F_DIVERGENCE_TYPES:
+            raise ValueError(f'Unknown f_divergence_type: {f_divergence_type}')
         self.beta = beta
         self.label_smoothing = label_smoothing
-        self.loss_type = loss_type
+        self.loss_types = loss_types
         self.reference_free = reference_free
         self.sft_weight = sft_weight
+        self.ld_alpha = ld_alpha
+        self.discopop_tau = discopop_tau
+        self.f_divergence_type = f_divergence_type
+        self.f_alpha_divergence_coef = f_alpha_divergence_coef
+        self.loss_weights = loss_weights
 
     def _compute_dpo_loss(
         self,
@@ -151,14 +197,19 @@ class DPOLoss(PreferenceLossBase):
         policy_rejected_logps: 'torch.Tensor',
         reference_chosen_logps: 'torch.Tensor',
         reference_rejected_logps: 'torch.Tensor',
+        chosen_token_counts: Optional['torch.Tensor'] = None,
+        rejected_token_counts: Optional['torch.Tensor'] = None,
     ) -> 'torch.Tensor':
-        """Compute the DPO loss.
+        """Compute the DPO loss, summing every configured variant weighted by ``loss_weights`` (MPO).
 
         Args:
             policy_chosen_logps: [batch/2] log probs of chosen under current policy
             policy_rejected_logps: [batch/2] log probs of rejected under current policy
             reference_chosen_logps: [batch/2] log probs of chosen under reference policy
             reference_rejected_logps: [batch/2] log probs of rejected under reference policy
+            chosen_token_counts: [batch/2] supervised token counts of the chosen rows; only read by ``ipo``,
+                which is defined on the length-normalized (average) log probs.
+            rejected_token_counts: [batch/2] supervised token counts of the rejected rows.
 
         Returns:
             loss: Scalar DPO loss
@@ -175,35 +226,119 @@ class DPOLoss(PreferenceLossBase):
             chosen_logratios = policy_chosen_logps - reference_chosen_logps
             rejected_logratios = policy_rejected_logps - reference_rejected_logps
 
-        # Compute preference margin
-        logits = self.beta * (chosen_logratios - rejected_logratios)
+        # Plain Bradley-Terry margin h = (chosen - rejected). beta is applied per variant rather than folded
+        # in here, because ipo operates on h itself (its target 1/(2*beta) lives in h-space), not on beta*h.
+        plain_margin = chosen_logratios - rejected_logratios
 
-        if self.loss_type == 'sigmoid':
-            # Standard DPO loss: -log(sigmoid(beta * margin))
+        # f-divergence reshapes h before the per-variant transform: reverse/forward_kl keep the
+        # plain margin, js_divergence subtracts the softplus difference, alpha uses capped exps.
+        if self.f_divergence_type == 'alpha_divergence':
+            coef = self.f_alpha_divergence_coef
+            divergence_margin = (_cap_exp(rejected_logratios * -coef) - _cap_exp(chosen_logratios * -coef)) / coef
+        else:
+            divergence_margin = plain_margin
+            if self.f_divergence_type == 'js_divergence':
+                divergence_margin = divergence_margin - (F.softplus(chosen_logratios) - F.softplus(rejected_logratios))
+
+        # ipo is the one variant defined on the LENGTH-NORMALIZED sequence log probs, so it needs its own
+        # margin built from the per-token averages of the policy AND the reference sums (same token counts).
+        ipo_margin = None
+        if 'ipo' in self.loss_types and chosen_token_counts is not None and rejected_token_counts is not None:
+            chosen_counts = chosen_token_counts.to(policy_chosen_logps).clamp_min(1)
+            rejected_counts = rejected_token_counts.to(policy_rejected_logps).clamp_min(1)
+
+            def _avg(logps, counts):
+                return logps / counts
+
+            ipo_margin = (_avg(policy_chosen_logps, chosen_counts) - _avg(policy_rejected_logps, rejected_counts)) - (
+                _avg(reference_chosen_logps, chosen_counts) - _avg(reference_rejected_logps, rejected_counts))
+
+        # Sum the per-variant, per-sample losses weighted by loss_weights (each 1.0 when unset), then mean.
+        # The margin / divergence terms are computed once and shared by every variant.
+        weights = self.loss_weights
+        total = None
+        for idx, loss_type in enumerate(self.loss_types):
+            variant = self._variant_losses(loss_type, divergence_margin, plain_margin, chosen_logratios,
+                                           rejected_logratios, ipo_margin)
+            weight = weights[idx] if weights is not None else 1.0
+            total = variant * weight if total is None else total + variant * weight
+        return total.mean()
+
+    def _variant_losses(
+        self,
+        loss_type: str,
+        divergence_margin: 'torch.Tensor',
+        plain_margin: 'torch.Tensor',
+        chosen_logratios: 'torch.Tensor',
+        rejected_logratios: 'torch.Tensor',
+        ipo_margin: Optional['torch.Tensor'] = None,
+    ) -> 'torch.Tensor':
+        """Per-sample losses for a single DPO variant.
+
+        sigmoid/hinge consume the divergence-aware margin; kto_pair uses the raw log-ratios;
+        discopop recomputes from the plain margin (f_divergence not applied); ipo uses the
+        length-normalized margin when the token counts are available.
+        """
+        import torch
+        import torch.nn.functional as F
+
+        if loss_type == 'sigmoid':
+            # Standard DPO loss: -log(sigmoid(beta * h))
+            logits = self.beta * divergence_margin
             losses = -F.logsigmoid(logits)
             # Apply label smoothing (only meaningful here: Bradley-Terry soft labels).
             if self.label_smoothing > 0:
                 # Soft labels: (1 - eps) * loss_chosen + eps * loss_rejected
                 smooth_losses = -F.logsigmoid(-logits)  # Loss for flipped preference
                 losses = (1 - self.label_smoothing) * losses + self.label_smoothing * smooth_losses
-        elif self.loss_type == 'hinge':
+            return losses
+        if loss_type == 'hinge':
             # Hinge loss variant
-            losses = torch.relu(1 - logits)
-        elif self.loss_type == 'ipo':
-            # IPO (Identity Preference Optimization) loss
-            # Reference: "A General Theoretical Paradigm to Understand Learning from Human Feedback"
-            losses = (logits - 1 / (2 * self.beta))**2
-        elif self.loss_type == 'kto_pair':
-            # KTO pair loss (simplified version)
-            chosen_logratios_scaled = self.beta * chosen_logratios
-            rejected_logratios_scaled = self.beta * rejected_logratios
-            chosen_losses = 1 - F.sigmoid(chosen_logratios_scaled)
-            rejected_losses = F.sigmoid(rejected_logratios_scaled)
-            losses = chosen_losses + rejected_losses
-        else:
-            raise ValueError(f'Unknown loss_type: {self.loss_type}')
+            return torch.relu(1 - self.beta * divergence_margin)
+        if loss_type == 'ipo':
+            # IPO eq 17: (h - 1/(2*beta))**2 on the raw margin h (NOT beta-scaled), built from
+            # length-normalized log probs so a short and a long pair weigh the same.
+            margin = divergence_margin if ipo_margin is None else ipo_margin
+            return (margin - 1 / (2 * self.beta))**2
+        if loss_type == 'kto_pair':
+            chosen_losses = 1 - F.sigmoid(self.beta * chosen_logratios)
+            rejected_losses = F.sigmoid(self.beta * rejected_logratios)
+            return chosen_losses + rejected_losses
+        if loss_type == 'discopop':
+            # DiscoPOP: legacy recomputes the plain margin here (f_divergence is NOT applied) and scales by beta.
+            logits = self.beta * plain_margin
+            log_ratio_modulation = torch.sigmoid(logits / self.discopop_tau)
+            logistic_component = -F.logsigmoid(logits)
+            # Fold the modulation into the exponent: exp(-logits) overflows for large negative margins while
+            # its modulation factor goes to 0, and inf * 0 poisons the loss with NaN.
+            modulated_exp_component = torch.exp(F.logsigmoid(logits / self.discopop_tau) - logits)
+            return logistic_component * (1 - log_ratio_modulation) + modulated_exp_component
+        raise ValueError(f'Unknown loss_type: {loss_type}')
 
-        return losses.mean()
+    def _compute_sequence_logps_ld(
+        self,
+        per_token_logps: 'torch.Tensor',
+        labels: 'torch.Tensor',
+        ld_alpha: float,
+    ) -> 'torch.Tensor':
+        """Length-desensitization sequence logps over the INTERLEAVED layout [c1, r1, c2, r2, ...].
+
+        Pair k = (row 2k, row 2k+1): the shared prefix of length min(len_c, len_r) keeps full
+        weight; the length-dependent suffix is down-weighted by ``ld_alpha``.
+        """
+        import torch
+        loss_mask = (labels != self.ignore_index)
+        completion_lengths = loss_mask.sum(dim=1)
+        public_lengths = torch.minimum(completion_lengths[0::2], completion_lengths[1::2])
+        public_row = public_lengths.repeat_interleave(2)
+        # cumsum over the float mask gives the 1-indexed position within the completion; shift to 0-indexed.
+        position_ids = (loss_mask.float().cumsum(dim=1) - 1) * loss_mask.float()
+        ld_mask = position_ids < public_row.unsqueeze(1)
+        front_mask = (ld_mask & loss_mask).float()
+        rear_mask = (~ld_mask & loss_mask).float()
+        front_logps = (per_token_logps * front_mask).sum(dim=1)
+        rear_logps = (per_token_logps * rear_mask).sum(dim=1)
+        return front_logps + ld_alpha * rear_logps
 
     def __call__(
         self,
@@ -217,10 +352,6 @@ class DPOLoss(PreferenceLossBase):
         **kwargs,
     ) -> LossOutput:
         """Compute DPO loss.
-
-        The inputs should contain concatenated chosen and rejected examples:
-        - First half of batch: chosen responses
-        - Second half of batch: rejected responses
 
         Args:
             inputs: Dict containing 'input_ids' and 'labels' [batch, seq_len].
@@ -251,7 +382,7 @@ class DPOLoss(PreferenceLossBase):
             labels = labels.unsqueeze(0)
 
         batch_size = labels.shape[0]
-        assert batch_size % 2 == 0, 'Batch size must be even (chosen + rejected pairs)'
+        require_whole_pairs(batch_size)
 
         # Get log probabilities from outputs
         logps = self._get_logps_from_outputs(outputs, labels)
@@ -262,9 +393,14 @@ class DPOLoss(PreferenceLossBase):
         chosen_labels, rejected_labels = self._split_chosen_rejected(labels)
         chosen_logps, rejected_logps = self._split_chosen_rejected(logps)
 
-        # Compute sequence-level log probs for policy
-        policy_chosen_logps = self._compute_sequence_logps(chosen_logps, chosen_labels)
-        policy_rejected_logps = self._compute_sequence_logps(rejected_logps, rejected_labels)
+        # With ld_alpha the front/rear split must be paired across the interleaved layout, so it
+        # runs on the full [B, T] tensor before splitting; the reference logps keep the plain sum.
+        if self.ld_alpha is not None:
+            policy_logps = self._compute_sequence_logps_ld(logps, labels, self.ld_alpha)
+            policy_chosen_logps, policy_rejected_logps = self._split_chosen_rejected(policy_logps)
+        else:
+            policy_chosen_logps = self._compute_sequence_logps(chosen_logps, chosen_labels)
+            policy_rejected_logps = self._compute_sequence_logps(rejected_logps, rejected_labels)
 
         # Handle reference log probs
         if ref_chosen_logps is not None and ref_rejected_logps is not None:
@@ -289,15 +425,20 @@ class DPOLoss(PreferenceLossBase):
             reference_chosen_logps = torch.zeros_like(policy_chosen_logps)
             reference_rejected_logps = torch.zeros_like(policy_rejected_logps)
         else:
-            zero = (policy_chosen_logps.sum() + policy_rejected_logps.sum()) * 0.0
-            return LossOutput(loss=zero, num_tokens=0)
+            # Neither a reference nor reference-free: silently returning a zero loss would let the
+            # whole training run no-op with nothing but a suspiciously constant 0 in the logs.
+            raise ValueError('DPO requires ref_logps unless reference_free=True')
 
         # Compute DPO loss
+        chosen_token_counts = (chosen_labels != self.ignore_index).sum(dim=-1)
+        rejected_token_counts = (rejected_labels != self.ignore_index).sum(dim=-1)
         dpo_loss = self._compute_dpo_loss(
             policy_chosen_logps,
             policy_rejected_logps,
             reference_chosen_logps,
             reference_rejected_logps,
+            chosen_token_counts=chosen_token_counts,
+            rejected_token_counts=rejected_token_counts,
         )
 
         # Add SFT loss on chosen responses to prevent likelihood displacement
@@ -307,10 +448,115 @@ class DPOLoss(PreferenceLossBase):
         else:
             loss = dpo_loss
 
-        # Return 0 to skip gradient normalization by num_tokens
-        # DPO loss is already per-sample mean, unlike SFT which sums per-token loss
-        # When num_tokens=0, normalize_and_clip_grad_norm defaults to 1 (no division)
+        # num_tokens=0 skips gradient normalization: DPO loss is already a per-sample mean
+        # (normalize_and_clip_grad_norm defaults to 1 when num_tokens=0).
         return LossOutput(loss=loss, num_tokens=0)
+
+
+class KTOLoss(PreferenceLossBase):
+    """KTO (Kahneman-Tversky Optimization) Loss -- the UNPAIRED preference objective.
+
+    Each example carries a binary label and is scored against a reference point ``z_KL``:
+
+        desirable   (label=True):   L = desirable_weight   * (1 - sigmoid(beta * (logratio - z_KL)))
+        undesirable (label=False):  L = undesirable_weight * (1 - sigmoid(beta * (z_KL - logratio)))
+
+    ``logratio = log pi(y|x) - log pi_ref(y|x)``; ``z_KL`` is a DETACHED, clamped estimate of
+    ``KL(pi || pi_ref)`` over a mismatched KL batch, supplied by the caller (the training loop
+    owns the extra KL-batch forwards). ``z_kl=None`` anchors at 0, the degenerate no-KL form.
+
+    Reference:
+        "KTO: Model Alignment as Prospect Theoretic Optimization" (https://arxiv.org/abs/2402.01306)
+
+    Args:
+        beta: Temperature on the implicit reward (default: 0.1).
+        desirable_weight: Weight on the desirable (label=True) term (default: 1.0).
+        undesirable_weight: Weight on the undesirable (label=False) term (default: 1.0).
+        ignore_index: Index to ignore in labels (default: -100).
+    """
+
+    def __init__(
+        self,
+        beta: float = 0.1,
+        desirable_weight: float = 1.0,
+        undesirable_weight: float = 1.0,
+        ignore_index: int = -100,
+        **kwargs,
+    ):
+        super().__init__(ignore_index=ignore_index)
+        self.beta = beta
+        self.desirable_weight = desirable_weight
+        self.undesirable_weight = undesirable_weight
+
+    def __call__(
+        self,
+        inputs: Dict,
+        outputs: Dict,
+        *,
+        label: Optional[Union['torch.Tensor', List[bool]]] = None,
+        z_kl: Optional[float] = None,
+        ref_outputs: Optional[Dict] = None,
+        ref_logps: Optional[Union['torch.Tensor', List[List[float]]]] = None,
+        **kwargs,
+    ) -> LossOutput:
+        """Compute the KTO loss over an UNPAIRED completion batch.
+
+        Args:
+            inputs: Dict with 'labels' [batch, seq_len]; one completion per row. The batch is split by
+                ``label``, NOT by position -- there is no chosen/rejected interleaving as in DPO.
+            outputs: Dict with 'logps' [batch, seq_len] (or 'logits' to compute them from).
+            label: Per-row binary label; True marks a desirable example, False an undesirable one.
+            z_kl: The detached KL(pi||pi_ref) reference point estimated over the mismatched KL batch,
+                or None to anchor at 0 (calculate_KL off).
+            ref_outputs / ref_logps: Reference-model per-token logps for the completion batch.
+        """
+        import torch
+
+        if ref_outputs is not None and ref_logps is None:
+            ref_logps = ref_outputs.get('logps')
+        labels = inputs.get('labels')
+        assert labels is not None, "inputs must contain 'labels'"
+        if not torch.is_tensor(labels):
+            labels = torch.as_tensor(labels)
+        if labels.dim() == 1:
+            labels = labels.unsqueeze(0)
+        if label is None:
+            raise ValueError("KTO needs a per-example binary 'label' (desirable/undesirable); the loop "
+                             'must forward it through forward_backward.')
+        if ref_logps is None:
+            # KTO's implicit reward IS the reference log-ratio and z_KL is a KL against the reference, so
+            # there is no reference-free form -- fail loudly rather than anchor on a silent zero.
+            raise ValueError('KTO requires reference logps (log pi(y|x) - log pi_ref(y|x)); build a '
+                             'reference model or use the LoRA adapter-disabled base as the reference.')
+
+        logps = self._get_logps_from_outputs(outputs, labels)
+        device, dtype = logps.device, logps.dtype
+        policy_logps = self._compute_sequence_logps(logps, labels)
+        ref_logps_aligned = align_per_token_values(
+            ref_logps,
+            tuple(labels.shape),
+            device=device,
+            dtype=dtype,
+            name='ref_logps',
+            valid_mask=labels != self.ignore_index,
+        )
+        reference_logps = self._compute_sequence_logps(ref_logps_aligned, labels)
+
+        label_mask = torch.as_tensor(label, device=device).bool().reshape(-1)
+        if label_mask.shape[0] != policy_logps.shape[0]:
+            raise ValueError(f'KTO label count ({label_mask.shape[0]}) does not match the completion '
+                             f'batch size ({policy_logps.shape[0]}).')
+
+        z_kl_value = (
+            torch.as_tensor(z_kl, device=device, dtype=dtype).reshape(()) if z_kl is not None else torch.zeros(
+                (), device=device, dtype=dtype))
+        logratios = policy_logps - reference_logps
+        chosen_losses = 1 - torch.sigmoid(self.beta * (logratios[label_mask] - z_kl_value))
+        rejected_losses = 1 - torch.sigmoid(self.beta * (z_kl_value - logratios[~label_mask]))
+        # Either side may be empty (an all-desirable or all-undesirable batch); cat + mean handles that,
+        # each side scaled by its imbalance-correcting weight.
+        losses = torch.cat((self.desirable_weight * chosen_losses, self.undesirable_weight * rejected_losses), 0)
+        return LossOutput(loss=losses.mean(), num_tokens=0)
 
 
 class SimPOLoss(PreferenceLossBase):
@@ -357,7 +603,7 @@ class SimPOLoss(PreferenceLossBase):
         if labels.dim() == 1:
             labels = labels.unsqueeze(0)
 
-        assert labels.shape[0] % 2 == 0, 'Batch size must be even (chosen + rejected pairs)'
+        require_whole_pairs(labels.shape[0])
 
         # Get log probabilities
         logps = self._get_logps_from_outputs(outputs, labels)
@@ -420,7 +666,7 @@ class CPOLoss(PreferenceLossBase):
         if labels.dim() == 1:
             labels = labels.unsqueeze(0)
 
-        assert labels.shape[0] % 2 == 0, 'Batch size must be even'
+        require_whole_pairs(labels.shape[0])
 
         # Get log probabilities
         logps = self._get_logps_from_outputs(outputs, labels)
@@ -486,7 +732,7 @@ class ORPOLoss(PreferenceLossBase):
         if labels.dim() == 1:
             labels = labels.unsqueeze(0)
 
-        assert labels.shape[0] % 2 == 0, 'Batch size must be even'
+        require_whole_pairs(labels.shape[0])
 
         # Get log probabilities
         logps = self._get_logps_from_outputs(outputs, labels)
@@ -502,12 +748,8 @@ class ORPOLoss(PreferenceLossBase):
         chosen_avg_logps = self._compute_avg_logps(chosen_logps, chosen_labels)
         rejected_avg_logps = self._compute_avg_logps(rejected_logps, rejected_labels)
 
-        # Odds ratio: log(odds_chosen / odds_rejected)
-        # log_odds = log(p/(1-p)) = log(p) - log(1-p)
-        # Compute log(1-p) = log(1 - exp(avg_logp)) numerically stably:
-        #   - For x > -log(2):  log(-expm1(x))  (avoids log(0) when p → 1)
-        #   - For x ≤ -log(2): log1p(-exp(x))  (avoids cancellation when p → 0)
-        # ``avg_logp ∈ (-∞, 0]`` so the threshold partitions the safe regime.
+        # log(1-p) = log(1 - exp(avg_logp)) computed stably: log(-expm1(x)) for x > -log(2),
+        # log1p(-exp(x)) otherwise; avg_logp <= 0 so the threshold partitions the safe regime.
         log_two = math.log(2.0)
 
         def _log1mexp(x: 'torch.Tensor') -> 'torch.Tensor':

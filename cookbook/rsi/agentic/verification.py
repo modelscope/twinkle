@@ -38,8 +38,12 @@ def declared_derived_paths(check_script: str) -> List[str]:
     return paths
 
 
-def verify_check(env, check_script: str) -> Tuple[Optional[Dict[str, Any]], str]:
-    """Require a verifier to reject an empty and at least one mutated workspace."""
+def verify_check(env, check_script: str, episode_id: str) -> Tuple[Optional[Dict[str, Any]], str]:
+    """Require a verifier to reject an empty and at least one mutated workspace.
+
+    Runs in the episode's own session: the author workspace it backs up, empties
+    and mutates is the one the proposing episode actually wrote to.
+    """
     try:
         derived_paths = declared_derived_paths(check_script)
     except ValueError as error:
@@ -181,8 +185,8 @@ print('__RSI_VERIFY__' + json.dumps(result, ensure_ascii=False, sort_keys=True))
 if not result['passed']:
     raise SystemExit(1)
 '''.replace('__DERIVED__', repr(derived_paths)).replace('__ROOT__',
-                                                        repr(env.workspace)).replace('__CHECK__', repr(check_script))
-    code, payload = env.run_script(program, 'python', timeout=120 * (len(derived_paths) + 2) + 30)
+                                                        repr(env.workspace(episode_id))).replace('__CHECK__', repr(check_script))
+    code, payload = env.run_script(episode_id, program, 'python', timeout=120 * (len(derived_paths) + 2) + 30)
     marker = '__RSI_VERIFY__'
     position = payload.rfind(marker)
     if position < 0:

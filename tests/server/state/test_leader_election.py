@@ -1,25 +1,41 @@
-"""Tests for the cleanup-leader election loop and metrics gauge in ``ServerState``.
-
-Covers:
-- exactly one ``ServerState`` instance over the same backend becomes leader;
-- the cleanup task is gated on leadership (non-leaders never call cleanup);
-- when the leader stops, another instance can take over;
-- the ObservableGauge resource counters publish correct values without
-  inflation across multiple instances.
-"""
+# Copyright (c) ModelScope Contributors. All rights reserved.
 from __future__ import annotations
 
 import asyncio
+from contextvars import ContextVar
 import pytest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 from tests.server.state.fake_backend import FakeBackend
 
-from twinkle.server.state import ServerState
-from twinkle.server.state.backend.memory_backend import RayActorBackend
-from twinkle.server.state.cleanup_coordinator import LEADER_KEY, LEASE_RENEW, ResourceCleanupCoordinator
-from twinkle.server.telemetry import MetricsRegistry
+from twinkle_server.state import ServerState
+from twinkle_server.state.backend.memory_backend import RayActorBackend
+from twinkle_server.state.cleanup_coordinator import LEADER_KEY, LEASE_RENEW, ResourceCleanupCoordinator
+from twinkle_server.telemetry import metrics
+
+
+@pytest.fixture
+def active_session_counts(monkeypatch, isolated_metrics_registry):
+    from opentelemetry.sdk.metrics import MeterProvider
+    from opentelemetry.sdk.metrics.export import InMemoryMetricReader
+
+    reader = InMemoryMetricReader()
+    provider = MeterProvider(metric_readers=[reader])
+    monkeypatch.setattr(metrics, 'get_meter', provider.get_meter)
+
+    def read():
+        return [
+            point.value
+            for resource in reader.get_metrics_data().resource_metrics
+            for scope in resource.scope_metrics
+            for metric in scope.metrics
+            if metric.name == 'twinkle.sessions.active'
+            for point in metric.data.data_points
+        ]
+
+    yield read
+    provider.shutdown()
 
 
 @pytest.mark.asyncio
@@ -39,10 +55,7 @@ async def test_only_one_of_many_instances_becomes_leader() -> None:
 
 
 @pytest.mark.asyncio
-async def test_leader_publishes_resource_counts() -> None:
-    from twinkle.server.telemetry import MetricsRegistry
-
-    MetricsRegistry.reset()
+async def test_leader_publishes_resource_counts(active_session_counts) -> None:
     backend = RayActorBackend()
     state = ServerState(
         backend=backend,
@@ -55,11 +68,9 @@ async def test_leader_publishes_resource_counts() -> None:
         await state.create_session({})
         await asyncio.sleep(1.5)
         assert state._is_leader
-        registry = MetricsRegistry.get()
-        assert registry.get_resource_count('active_sessions') == 1
+        assert active_session_counts() == [1]
     finally:
         await state.stop_cleanup_task()
-        MetricsRegistry.reset()
 
 
 @pytest.mark.asyncio
@@ -74,11 +85,8 @@ async def test_leader_handover_after_stop() -> None:
         leader, other = (a, b) if a._is_leader else (b, a)
         assert leader._is_leader is True
         await leader.stop_cleanup_task()
-        # stop_cleanup_task can't atomically release the lease (update_atomic
-        # has no "delete" form), so the key would normally linger for LEASE_TTL
-        # (30s). Skip that wait by clearing the key directly — the in-flight
-        # _leader_loop on the other instance picks it up on its next renew tick,
-        # but we drive the path manually so the test doesn't have to wait.
+        # stop_cleanup_task cannot atomically release the lease (update_atomic has no
+        # delete form); clear the key directly to skip the LEASE_TTL wait.
         await backend.delete(LEADER_KEY)
         await other._try_acquire_or_renew()
         assert other._is_leader is True
@@ -160,8 +168,7 @@ async def test_renewal_failure_does_not_steal_other_leader_lease() -> None:
 
 
 def coordinator(backend=None):
-    models = SimpleNamespace(rebuild_indexes=AsyncMock())
-    return ResourceCleanupCoordinator(backend or FakeBackend(), {'models': models},
+    return ResourceCleanupCoordinator(backend or FakeBackend(), {},
                                       cleanup_interval=600, expiration_timeout=300,
                                       sweep_processor_quotas=AsyncMock())
 
@@ -184,41 +191,18 @@ async def test_stale_leader_renewal_failure_preserves_successor(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_cleanup_concurrent_start_rebuilds_once_and_stop_joins():
+async def test_cleanup_concurrent_start_spawns_one_pair_and_stop_joins():
     cleanup = coordinator()
-    entered, proceed = asyncio.Event(), asyncio.Event()
-
-    async def rebuild():
-        entered.set()
-        await proceed.wait()
-
-    cleanup._managers['models'].rebuild_indexes.side_effect = rebuild
-    first = asyncio.create_task(cleanup.start())
-    await entered.wait()
-    second = asyncio.create_task(cleanup.start())
-    proceed.set()
-    assert await asyncio.gather(first, second) == [True, False]
+    assert await asyncio.gather(cleanup.start(), cleanup.start()) == [True, False]
     tasks = (cleanup._cleanup_task, cleanup._leader_task)
     assert await cleanup.stop()
     assert all(task.done() for task in tasks)
     assert not await cleanup.stop()
-    cleanup._managers['models'].rebuild_indexes.assert_awaited_once()
-
-
-@pytest.mark.asyncio
-async def test_failed_cleanup_start_can_retry():
-    cleanup = coordinator()
-    cleanup._managers['models'].rebuild_indexes.side_effect = [RuntimeError('offline'), None]
-    with pytest.raises(RuntimeError, match='offline'):
-        await cleanup.start()
-    assert cleanup._cleanup_task is None and cleanup._leader_task is None
-    assert await cleanup.start()
-    await cleanup.stop()
 
 
 @pytest.mark.asyncio
 async def test_lazy_cleanup_retries_after_failed_start():
-    from twinkle.server.deployment import LazyCleanupMixin
+    from twinkle_server.deployment import LazyCleanupMixin
     client = LazyCleanupMixin()
     client.state = SimpleNamespace(start_cleanup_task=AsyncMock(side_effect=[RuntimeError('offline'), True]))
     await client._ensure_state_cleanup_started()
@@ -228,16 +212,65 @@ async def test_lazy_cleanup_retries_after_failed_start():
     assert client.state.start_cleanup_task.await_count == 2
 
 
-# ============================================================
-# Metrics ObservableGauge (merged from test_metrics_observable_gauge)
-# ============================================================
+@pytest.mark.asyncio
+async def test_cleanup_jobs_do_not_inherit_first_request_context(monkeypatch):
+    from twinkle_server.deployment import LazyCleanupMixin
+
+    cleanup = coordinator()
+    identity = ContextVar('request_identity', default=None)
+    observed = asyncio.get_running_loop().create_future()
+
+    async def leader():
+        observed.set_result(identity.get())
+
+    monkeypatch.setattr(cleanup, '_leader_loop', leader)
+    client = LazyCleanupMixin()
+    client.state = SimpleNamespace(start_cleanup_task=cleanup.start)
+    token = identity.set('first-http-probe')
+    try:
+        await client._ensure_state_cleanup_started()
+        assert client._state_cleanup_started
+        assert await asyncio.wait_for(observed, 1) is None
+    finally:
+        identity.reset(token)
+        await cleanup.stop()
 
 
 @pytest.mark.asyncio
-async def test_four_instances_no_4x_gauge_inflation() -> None:
+async def test_cleanup_start_does_not_rebuild_live_training_quota():
+    from twinkle_server.exceptions import ResourceQuotaExceededError
+    from twinkle_server.state.training_records import TrainingRecord
+
+    class Backend(FakeBackend):
+        async def keys(self, pattern):
+            assert pattern != 'token_count::*'
+            return await super().keys(pattern)
+
+    backend = Backend()
+    owner = ServerState(backend=backend, per_token_model_limit=2)
+    probe_worker = ServerState(backend=backend, per_token_model_limit=2)
+    store = owner.create_training_store('default')
+
+    def row(name):
+        return TrainingRecord(training_id=name, controller_epoch='active', instance_id='instance', mode='lora',
+                              token='owner', create_request_id=name, creation_deadline=10, last_activity_at=0)
+
+    await store.reserve(row('first'))
+    try:
+        await asyncio.gather(probe_worker.start_cleanup_task(), store.reserve(row('second')))
+        with pytest.raises(ResourceQuotaExceededError):
+            await store.reserve(row('third'))
+    finally:
+        await probe_worker.stop_cleanup_task()
+
+
+# Metrics ObservableGauge
+
+
+@pytest.mark.asyncio
+async def test_four_instances_no_4x_gauge_inflation(active_session_counts) -> None:
     """Four ServerState instances sharing one backend: only the leader publishes
     gauge counts, so the cache reads 5 (not 20)."""
-    MetricsRegistry.reset()
     backend = RayActorBackend()
     instances = [ServerState(backend=backend, cleanup_interval=600.0, metrics_update_interval=0.5) for _ in range(4)]
     try:
@@ -248,18 +281,15 @@ async def test_four_instances_no_4x_gauge_inflation() -> None:
         await asyncio.sleep(1.5)
         leaders = [s for s in instances if s._is_leader]
         assert len(leaders) == 1
-        registry = MetricsRegistry.get()
-        assert registry.get_resource_count('active_sessions') == 5
+        assert active_session_counts() == [5]
     finally:
         for s in instances:
             await s.stop_cleanup_task()
-        MetricsRegistry.reset()
 
 
 @pytest.mark.asyncio
-async def test_gauge_cache_zeroed_on_leadership_handover() -> None:
+async def test_gauge_cache_zeroed_on_leadership_handover(active_session_counts) -> None:
     """When a leader loses leadership its gauge cache is zeroed."""
-    MetricsRegistry.reset()
     backend = RayActorBackend()
     a = ServerState(backend=backend, cleanup_interval=600.0, metrics_update_interval=0.3)
     b = ServerState(backend=backend, cleanup_interval=600.0, metrics_update_interval=0.3)
@@ -271,15 +301,13 @@ async def test_gauge_cache_zeroed_on_leadership_handover() -> None:
         await asyncio.sleep(1.0)
 
         leader = a if a._is_leader else b
-        registry = MetricsRegistry.get()
-        assert registry.get_resource_count('active_sessions') == 3
+        assert active_session_counts() == [3]
 
         # Force handover
         await backend.set(LEADER_KEY, 'someone-else')
         await leader._try_acquire_or_renew()
         assert leader._is_leader is False
-        assert registry.get_resource_count('active_sessions') == 0
+        assert active_session_counts() == [0]
     finally:
         await a.stop_cleanup_task()
         await b.stop_cleanup_task()
-        MetricsRegistry.reset()

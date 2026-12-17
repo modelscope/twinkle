@@ -1,42 +1,26 @@
 # EmbeddingMetric
 
-The `EmbeddingMetric` tracks embedding quality during contrastive (InfoNCE) training. It reports anchor-positive cosine similarity statistics and in-batch negative similarity.
-
-## Usage
+`EmbeddingMetric` measures embedding quality during contrastive learning (`InfonceLoss`) training: the cosine similarity between anchors and their positive samples, and the similarity between anchors and the positive samples of other items in the batch.
 
 ```python
 from twinkle.metric import EmbeddingMetric
 
-metric = EmbeddingMetric(device_mesh=device_mesh, process_group=process_group)
-
-# During training
-metric.accumulate(inputs, outputs)
-
-# At log interval
-results = metric.calculate()
-# results: {
-#   'pos_sim': '0.8523',     # Mean anchor-positive cosine similarity
-#   'pos_sim_min': '0.7102', # Min across batch
-#   'pos_sim_max': '0.9451', # Max across batch
-#   'neg_sim': '0.2134',     # Mean anchor-negative similarity
-#   'loss': '0.3412',        # Average InfoNCE loss
-#   'grad_norm': '1.234567', # Gradient norm
-# }
+model.set_loss('InfonceLoss')
+model.add_metric(EmbeddingMetric, is_training=True)
 ```
 
-## Reported Metrics
+## Data layout
 
-| Metric | Description |
-|:-------|:------------|
-| `pos_sim` | Mean cosine similarity between anchors and their positives |
-| `pos_sim_min` | Minimum anchor-positive similarity in the batch |
-| `pos_sim_max` | Maximum anchor-positive similarity in the batch |
-| `neg_sim` | Mean similarity between anchors and other positives (in-batch negatives) |
-| `loss` | Average contrastive loss value |
-| `grad_norm` | Gradient norm (passed via kwargs) |
+It reuses the sample layout of `InfonceLoss`: rows in the batch with non-zero `labels` are anchors, and the row immediately after each anchor is its positive sample. `outputs['embeddings']` (or `outputs['logits']` if absent) holds the sentence vectors; for a three-dimensional tensor the first position is taken.
 
-## Cross-Rank Gathering
+On multiple GPUs, the vectors and `labels` of each rank are first `all_gather`'ed on the `process_group` (padded to the maximum row count and then trimmed back), so that anchors can be compared against the positive samples of the entire global batch, matching the global negative-sample scope of the loss.
 
-`EmbeddingMetric` performs an `all_gather` to compute similarity statistics across all DP ranks, providing a global view of embedding quality even under data-parallel training.
+## Output
 
-> This metric pairs with `InfonceLoss` for embedding/retrieval training tasks.
+| Key | Meaning |
+|---|---|
+| `pos_sim` | mean cosine similarity between anchors and positive samples |
+| `pos_sim_min` / `pos_sim_max` | minimum / maximum within the accumulation window |
+| `neg_sim` | mean dot-product similarity between anchors and the positive samples of other samples; not output when the global batch has only one pair |
+| `loss` | `outputs['loss']` averaged over microbatches |
+| `grad_norm` | most recent gradient norm passed through by the training loop |

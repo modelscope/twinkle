@@ -1,0 +1,45 @@
+# Paths excluded from the regular CI run on a legacy GPU (V100 / sm70, 2 cards).
+# Read by .github/ci_pytest.sh; one repo-relative path per line, '#' starts a comment.
+# A modern box ignores this file entirely. Extend it from the first red run on the V100 box.
+
+# --- Megatron: not run at all on the regular CI (user decision 2026-12-03) -------------
+# Transformer Engine does not support sm70; these import megatron/mcore at module level
+# or build a MegatronModel, so they die at import or at model construction.
+tests/model/test_megatron_offload.py
+tests/model/test_megatron_reduce_loss.py
+tests/model/test_megatron_generative_reranker.py
+tests/model/test_multi_lora_tensor_parallel.py
+tests/patch/test_megatron_emb.py
+tests/sampler/test_megatron_weight_sync.py
+tests/transformers/test_megatron_resume_response.py
+tests/transformers/test_megatron_weight_only_resume.py
+tests/utils/test_cp_split_gather_order.py
+
+# --- GPU cases: bf16 matmul / flash-attention / more than 2 cards ----------------------
+tests/checkpoint_engine/test_hccl_checkpoint_engine.py      # accel(2), real collectives
+tests/checkpoint_engine/test_nccl_checkpoint_engine.py      # accel(3)
+tests/checkpoint_engine/test_xccl_checkpoint_engine.py      # accel(3)
+tests/kernel/ops/test_fused_linear_selective_log_softmax.py # CUDA kernel, bf16
+tests/model/test_value_model.py                             # real forward_backward on device
+tests/optimizer/test_f16_flash_entries_gpu.py               # accel(1), flash entries
+tests/sampler/test_30b_weight_sync.py                       # accel(3), 30B weights
+tests/sampler/test_direct_weight_transfer.py                # accel(2)
+tests/sampler/test_ipc_checkpoint_engine.py                 # bf16 tensors on cuda
+tests/sampler/test_sglang_sampler.py                        # accel(1), engine on device
+tests/sampler/test_vllm_sampler_e2e.py                      # accel(1), engine on device
+tests/transformers/test_f16_cp_max_logits.py                # accel(2)
+tests/transformers/test_native_fsdp_offload.py              # cuda:0 / cuda:1
+tests/transformers/test_offloaded_lora_export.py            # accel(2)
+tests/transformers/test_qwen35_fla_bwd_precision.py         # real backward on device
+tests/transformers/test_qwen35_linear_attention_sp.py       # accel(2)
+tests/transformers/test_sequence_parallel_and_cp.py         # accel(2)
+tests/utils/test_utils.py                                   # bf16 randn on cuda
+
+# --- server end-to-end: starts a real model app on the device --------------------------
+tests/server/integration
+
+# --- single cases inside otherwise-CPU files -------------------------------------------
+# This file is CPU/fp32 except these two, which import twinkle's megatron model (and so
+# megatron.core / Transformer Engine) inside the test body.
+deselect:tests/transformers/test_attached_head_checkpoint.py::test_megatron_optimizer_context_keeps_the_bound_head
+deselect:tests/transformers/test_attached_head_checkpoint.py::test_head_checkpoint_writer_is_the_last_pp_stage

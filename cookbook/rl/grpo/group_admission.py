@@ -29,7 +29,6 @@ from twinkle.advantage.group_admission import (
     group_admission_metrics,
 )
 from twinkle.checkpoint_engine import CheckpointEngineManager
-from twinkle.cli import CLI
 from twinkle.data_format import SamplingParams
 from twinkle.dataloader import DataLoader
 from twinkle.dataset import Dataset, DatasetMeta
@@ -42,27 +41,26 @@ from twinkle.reward.base import Reward
 from twinkle.sampler import vLLMSampler
 
 logger = get_logger()
-args = CLI.from_args()
 
 # ========== Configuration ==========
-MODEL_ID = args.model.model_id or 'ms://Qwen/Qwen3.5-4B'
-USE_MEGATRON = args.model.strategy != 'native_fsdp'
+MODEL_ID = 'ms://Qwen/Qwen3.5-4B'
+USE_MEGATRON = False
 
-MODEL_GPUS = args.infra.model_gpus or 4
-SAMPLER_GPUS = args.infra.sampler_gpus or 4
+MODEL_GPUS = 4
+SAMPLER_GPUS = 4
 NUM_GPUS = MODEL_GPUS + SAMPLER_GPUS
 
-NUM_GENERATIONS = args.rl.num_generations or 8
-MAX_NEW_TOKENS = args.sampling.max_tokens or 4096
-LEARNING_RATE = args.optimizer.learning_rate or 1e-5
-MAX_STEPS = args.training.max_steps or 1000
-BATCH_SIZE = args.training.batch_size or 8
-MINI_BATCH_SIZE = args.training.mini_batch_size or 8
-MICRO_BATCH_SIZE = args.training.micro_batch_size or 2
-GRADIENT_ACCUMULATION_STEPS = args.training.gradient_accumulation_steps or 1
-ADAPTER_NAME = args.lora.adapter_name or 'default'
-SAVE_STEPS = args.training.save_steps or 1000
-LORA_RANK = args.lora.lora_r or 16
+NUM_GENERATIONS = 8
+MAX_NEW_TOKENS = 4096
+LEARNING_RATE = 1e-05
+MAX_STEPS = 1000
+BATCH_SIZE = 8
+MINI_BATCH_SIZE = 8
+MICRO_BATCH_SIZE = 2
+GRADIENT_ACCUMULATION_STEPS = 1
+ADAPTER_NAME = 'default'
+SAVE_STEPS = 1000
+LORA_RANK = 16
 
 if MINI_BATCH_SIZE % NUM_GENERATIONS != 0:
     raise ValueError(

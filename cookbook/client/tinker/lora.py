@@ -4,7 +4,7 @@
 # compatible client API (an alternative client protocol for the Twinkle server).
 # It covers: connecting to the server, preparing data manually with tokenizers,
 # running a training loop, saving checkpoints, and publishing to ModelScope.
-# The server must be running first (see server.py and server_config.yaml).
+# Start the server with `twinkle-server launch -c cookbook/client/server/transformer/server_config.yaml`.
 
 # Step 1: Load environment variables from a .env file (e.g., API tokens)
 import dotenv
@@ -13,7 +13,7 @@ dotenv.load_dotenv('.env')
 import os
 
 # Step 2: Initialize Tinker client before importing ServiceClient
-from twinkle import init_tinker_client
+from twinkle_client import init_tinker_client
 
 init_tinker_client()
 

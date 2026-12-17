@@ -1,37 +1,25 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""End-to-end mock-mode startup + determinism integration test.
-
-Launches the all-mock cookbook config inside the test process via Ray Serve,
-then asserts:
-- Managed training and sampler routes become ready within the 120-second startup budget.
-- Repeated calls to the mock model and mock sampler over HTTP return
-  byte-identical responses for identical input.
-- The actual launcher normalizes the original applications YAML and deploys
-  CPU routes and managed mock instances without loading real model weights.
-
-This test is heavier than the property suite (boots a full Ray Serve
-cluster) and is gated behind ``TWINKLE_TEST_INTEGRATION=1`` so plain
-``pytest`` runs stay fast. CI / local runs that opt-in pick it up.
-"""
+"""Opt-in via TWINKLE_TEST_INTEGRATION=1; boots an in-process Ray Serve cluster."""
 from __future__ import annotations
 
 import httpx
 import os
 import pytest
+import tempfile
 import time
+from contextlib import closing
+from pathlib import Path
 
 from tests.server.fixtures import MOCK_SERVER_CONFIG, MOCK_SERVER_CONFIG_REDIS
-from twinkle.server.config import ServerConfig
+from twinkle_server.config import ServerConfig
 
 pytestmark = pytest.mark.skipif(
     os.environ.get('TWINKLE_TEST_INTEGRATION', '0') != '1',
     reason='Set TWINKLE_TEST_INTEGRATION=1 to run the in-process Ray Serve smoke',
 )
 
-# Default to file-backed persistence (no external deps). Set
-# ``TWINKLE_TEST_REDIS_PERSISTENCE=1`` to exercise the redis backend instead;
-# requires a redis on ``redis://127.0.0.1:6379`` (e.g. ``docker run -d --rm
-# -p 6379:6379 redis:7-alpine``).
+# File-backed persistence by default; TWINKLE_TEST_REDIS_PERSISTENCE=1 selects
+# the redis backend and requires a redis on redis://127.0.0.1:6379.
 SELECTED_CONFIG = (
     MOCK_SERVER_CONFIG_REDIS if os.environ.get('TWINKLE_TEST_REDIS_PERSISTENCE', '0') == '1' else MOCK_SERVER_CONFIG)
 
@@ -43,16 +31,14 @@ RAY_NODE_CPUS = 8
 def ray_cluster():
     """Start a fresh local Ray head node for the duration of the module.
 
-    Bypasses ``twinkle.server.launcher`` (which would normally inject
-    ``TWINKLE_PERSISTENCE_*`` into the cluster), so we mirror that injection
-    by hand into both ``os.environ`` and ``ray.init(runtime_env=...)``.
-    Without it, each replica defaults to ``RayActorBackend`` and the tinker
-    future flow can't resolve across replicas.
+    Bypasses the launcher, so mirror its TWINKLE_PERSISTENCE_* injection into
+    os.environ and ray.init(runtime_env); otherwise replicas default to
+    RayActorBackend and tinker futures can't resolve across replicas.
     """
     import ray
     from ray import serve
 
-    from twinkle.server.config import ServerConfig
+    from twinkle_server.config import ServerConfig
     cfg = ServerConfig.from_yaml(SELECTED_CONFIG)
 
     persistence_env: dict[str, str] = {}
@@ -98,7 +84,7 @@ def _http(url: str, method: str = 'GET', json: dict | None = None) -> httpx.Resp
 def test_mock_mode_reaches_ready_and_is_deterministic(ray_cluster, monkeypatch) -> None:
     import ray
     from ray import serve
-    from twinkle.server.launcher.server_launcher import ServerLauncher
+    from twinkle_server.launcher.server_launcher import ServerLauncher
 
     cfg = ServerConfig.from_yaml(SELECTED_CONFIG)
 
@@ -134,17 +120,15 @@ def test_mock_mode_reaches_ready_and_is_deterministic(ray_cluster, monkeypatch) 
     assert r1.status_code == 200 and r2.status_code == 200
     assert r1.text == r2.text, 'twinkle healthz responses differ'
 
-    # The Model + Sampler primary endpoints don't expose a healthz, but Ray
-    # Serve only marks a deployment RUNNING after its FastAPI app finishes
-    # startup — so the RUNNING assertion above already covers readiness.
+    # Model/Sampler endpoints have no healthz; Ray Serve marks a deployment RUNNING
+    # only after FastAPI startup finishes, so the RUNNING assertion covers readiness.
 
     # Smoke the /twinkle/* surface end-to-end (routing, dispatch, queueing,
     # serialization, pydantic shapes). Numerical correctness is out of scope.
     _exercise_twinkle_clients(base)
 
-    # Same surface via the upstream Tinker SDK at /api/v1/tinker/*. Gated
-    # separately because tinker's polling can stall the test budget on flaky
-    # cross-replica state.
+    # Tinker SDK surface at /api/v1/tinker/*, gated separately: its polling can
+    # stall the test budget on flaky cross-replica state.
     if os.environ.get('TWINKLE_TEST_TINKER', '0') == '1':
         # The native patch dirties the resident instance; release replaces it.
         # A create during that replacement is correctly rejected, not queued.
@@ -160,19 +144,21 @@ def test_mock_mode_reaches_ready_and_is_deterministic(ray_cluster, monkeypatch) 
 
 
 def _exercise_twinkle_clients(base: str) -> None:
-    from twinkle import init_twinkle_client
-    from twinkle_client.model import MultiLoraTransformersModel
+    from twinkle_client import init_twinkle_client
+    from twinkle_client.resources import RolloutResources
+
+    with RolloutResources(init_twinkle_client, base_url=base, api_key='EMPTY_TOKEN') as resources:
+        client = resources.client
+        model = client.model('mock-model')
+        _exercise_twinkle_session(client, model)
+    assert client.transport.closed and not model._training_ids
+
+
+def _exercise_twinkle_session(client, model) -> None:
     from twinkle_client.sampler import vLLMSampler
 
-    # Creates a server-side session so adapter endpoints get
-    # ``X-Twinkle-Session-Id``; also wires base_url + api_key for the SDK.
-    twinkle = init_twinkle_client(base_url=base, api_key='EMPTY_TOKEN')  # noqa: F841
-
-    # --- model service ---
-    model = MultiLoraTransformersModel(model_id='mock-model')
-    # Pass an actual ``LoraConfig`` (not a dict): the client auto-serializes
-    # objects with ``__dict__`` to JSON, which the server's ``config: str``
-    # field accepts; plain dicts fail pydantic validation.
+    # Pass a real LoraConfig, not a dict: the client serializes __dict__ objects to
+    # JSON for the server's config: str field; plain dicts fail pydantic validation.
     from peft import LoraConfig
     lora_cfg = LoraConfig(r=4, target_modules='all-linear')
     model.add_adapter_to_model(adapter_name='a', config=lora_cfg)
@@ -207,8 +193,12 @@ def _exercise_twinkle_clients(base: str) -> None:
     save_resp = model.save(name='step-1')
     assert save_resp.twinkle_path and save_resp.twinkle_path.startswith('twinkle://')
     # Mock save creates an empty directory; identify it as the LoRA checkpoint
-    # expected by the sampler's checkpoint classification introduced on main.
+    # expected by the sampler's checkpoint classification.
     assert save_resp.checkpoint_dir
+    metadata_path = next(
+        parent / 'twinkle_metadata.json' for parent in Path(save_resp.checkpoint_dir).parents
+        if (parent / 'twinkle_metadata.json').is_file())
+    assert 'EMPTY_TOKEN' not in metadata_path.read_text()
     lora_cfg.save_pretrained(save_resp.checkpoint_dir)
     model.load(name=save_resp.twinkle_path)
     model.resume_from_checkpoint(name=save_resp.twinkle_path)
@@ -219,13 +209,11 @@ def _exercise_twinkle_clients(base: str) -> None:
 
     # --- sampler service ---
     from twinkle_client.http import ClientTransport
-    from twinkle_client.http.context import capture_transport
     # Cold PEFT imports on NAS can exceed the default 90-second HTTP timeout.
-    sampler_transport = ClientTransport(capture_transport().context, timeout=600)
+    sampler_transport = ClientTransport(client.transport.context, timeout=600)
     sampler = vLLMSampler(model_id='mock-model', transport=sampler_transport)
-    # Sampler /add_adapter_to_sampler reuses the model-side ``AddAdapterRequest``
-    # shape (``config: str``), so send JSON. Skip a real ``LoraConfig`` here
-    # because its ``runtime_config`` member isn't JSON-serializable.
+    # /add_adapter_to_sampler reuses the model-side config: str shape, so send JSON;
+    # a real LoraConfig's runtime_config member isn't JSON-serializable.
     import json
     sampler.add_adapter_to_sampler('a', config=json.dumps({'r': 4, 'target_modules': ['all-linear']}))
     sampler.set_template('Template')
@@ -250,27 +238,39 @@ def _exercise_twinkle_clients(base: str) -> None:
     )
 
     sampler.apply_patch('NoopPatch')
+    with tempfile.TemporaryDirectory() as checkpoint_dir:
+        full_checkpoint = Path(checkpoint_dir)
+        (full_checkpoint / 'model.safetensors').touch()
+        with pytest.raises(Exception, match='400 Error'):
+            sampler.sample(
+                inputs=[{'input_ids': [1, 2, 3]}],
+                sampling_params={'max_tokens': 1},
+                adapter_name='a',
+                adapter_uri=str(full_checkpoint),
+            )
     sampler_transport.close()
-    model.remove_adapter()
-    twinkle.close()
 
 
 def _exercise_tinker_client(base: str) -> None:
     """Drive the upstream Tinker SDK against the mock server."""
     pytest.importorskip('tinker')
 
-    import os
-    from tinker import ServiceClient, types
+    from tinker import ServiceClient
 
-    from twinkle import init_tinker_client
+    from twinkle_client import init_tinker_client
 
-    # patch_tinker injects Twinkle's auth + Ray Serve multiplex headers and
+    # patch_tinker injects Twinkle's authentication and request ID headers and
     # lifts tinker's ``tml-`` api-key prefix check so EMPTY_TOKEN passes.
-    os.environ['TINKER_BASE_URL'] = base
-    os.environ['TWINKLE_SERVER_TOKEN'] = 'EMPTY_TOKEN'
     init_tinker_client()
 
-    client = ServiceClient()
+    client = ServiceClient(base_url=base, api_key='EMPTY_TOKEN')
+    with closing(client.holder):
+        _exercise_tinker_session(client)
+
+
+def _exercise_tinker_session(client) -> None:
+    from tinker import types
+
     training = client.create_lora_training_client(base_model='mock-model', rank=4)
 
     datum = types.Datum(
@@ -295,13 +295,12 @@ def _exercise_tinker_client(base: str) -> None:
     assert sampler_ckpt.path is not None
     from pathlib import Path
     from peft import LoraConfig
-    from twinkle.server.checkpoint import create_checkpoint_manager
-    checkpoint_manager = create_checkpoint_manager('EMPTY_TOKEN', client_type='tinker')
+    from twinkle_server.checkpoint import create_checkpoint_manager
+    checkpoint_manager = create_checkpoint_manager('EMPTY_TOKEN')
     sampler_dir = Path(checkpoint_manager.resolve_checkpoint_dir(sampler_ckpt.path)).resolve()
     LoraConfig(r=4, target_modules='all-linear').save_pretrained(sampler_dir)
-    # Gateway's /asample resolves ``base_model`` from ``body.base_model`` or
-    # ``sampling_session_id``; pass it explicitly because the SDK only sets
-    # ``model_path`` and the gateway doesn't parse ``twinkle://`` URIs.
+    # /asample resolves base_model from body.base_model or sampling_session_id; pass it
+    # explicitly since the SDK only sets model_path and twinkle:// URIs aren't parsed.
     sampling = client.create_sampling_client(base_model='mock-model', model_path=sampler_ckpt.path)
     sampling.sample(
         prompt=types.ModelInput.from_ints([1, 2, 3]),

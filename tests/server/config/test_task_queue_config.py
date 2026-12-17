@@ -1,11 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Property + unit tests for the Pydantic ``TaskQueueConfig``.
-
-Pins constraint enforcement, default-value defaulting, and ``extra='forbid'``
-behavior. The class is constructed directly from validated YAML by
-``ApplicationSpec`` (typed end-to-end), so there is no
-``from_dict`` revival path to exercise.
-"""
+"""Property + unit tests for the Pydantic TaskQueueConfig: constraints, defaults, extra='forbid'."""
 from __future__ import annotations
 
 import pytest
@@ -13,7 +7,7 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 from pydantic import ValidationError
 
-from twinkle.server.config.task_queue import TaskQueueConfig
+from twinkle_server.config.task_queue import TaskQueueConfig
 
 # ---------- defaults snapshot used by the default-value test -------------- #
 

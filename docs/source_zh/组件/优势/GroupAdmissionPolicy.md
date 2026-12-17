@@ -110,13 +110,14 @@ sh cookbook/rl/grpo/group_admission.sh --max-steps 2
 
 ## Challenger 接入
 
-`twinkle_agentic.challenger.Challenger` 已会在已完成单元没有产生可训练组时持续补充新单元。
-将策略传给 `AgenticChallenger`，即可在现有的 group-atomic 边界执行分辨率感知的准入：
+`twinkle_agentic.challenger.Challenger` 在已完成单元没有产生可训练组时持续补充新单元，
+并默认丢弃奖励完全相同的组。将策略传给 `AgenticChallenger`，即可在现有的 group-atomic 边界
+执行分辨率感知的准入（见 [Challenger](../Challenger/Challenger.md)）：
 
 ```python
 challenger = AgenticChallenger(
     backend,
-    envs=envs,
+    env=env,
     group_admission_policy=policy,
 )
 ```

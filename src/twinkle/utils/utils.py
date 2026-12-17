@@ -110,7 +110,7 @@ def get_runtime_meta() -> str:
     ip = 'unknown'
     try:
         hostname = socket.gethostname()
-    except Exception:  # noqa: BLE001
+    except Exception:
         pass
     try:
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -120,10 +120,10 @@ def get_runtime_meta() -> str:
             ip = s.getsockname()[0]
         finally:
             s.close()
-    except Exception:  # noqa: BLE001
+    except Exception:
         try:
             ip = socket.gethostbyname(hostname)
-        except Exception:  # noqa: BLE001
+        except Exception:
             pass
     rank = os.environ.get('RANK', '?')
     world_size = os.environ.get('WORLD_SIZE', '?')
@@ -152,3 +152,38 @@ def run_sync(async_fn: Callable[..., Any], *args, **kwargs):
         return _go()
     with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
         return pool.submit(_go).result()
+
+
+#: Env var carrying the JSON-encoded torch-init knobs (seed / determinism / tf32) across the process
+#: boundary; ``twinkle.initialize`` publishes it and every Ray worker inherits it.
+EXTRA_TORCH_KWARGS_ENV = 'EXTRA_TORCH_KWARGS'
+
+
+def seed_from_env(default: int = 42) -> int:
+    """The configured RNG seed from ``EXTRA_TORCH_KWARGS``, or *default* when it is absent or None."""
+    import json
+    raw = os.environ.get(EXTRA_TORCH_KWARGS_ENV)
+    seed = json.loads(raw).get('seed') if raw else None
+    return default if seed is None else int(seed)
+
+
+def collect(value: Any) -> Any:
+    """Resolve a maybe-lazy remote result and any stashed references to their values.
+
+    A method declared ``lazy_collect=True`` returns a pending handle under ray (``.result()``
+    materialises it, raising the worker's exception here) and the plain value when it ran in this
+    process. Containers are rebuilt recursively, including references inside a stashed result;
+    anything else comes back as is. Callers that consume the VALUE route through here.
+    """
+    if hasattr(value, 'result'):
+        return collect(value.result())
+    if isinstance(value, list):
+        return [collect(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(collect(item) for item in value)
+    if isinstance(value, dict):
+        return {key: collect(item) for key, item in value.items()}
+    if type(value).__module__ == 'ray' and type(value).__name__ == 'ObjectRef':
+        import ray
+        return ray.get(value)
+    return value

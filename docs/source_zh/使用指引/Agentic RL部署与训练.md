@@ -17,7 +17,7 @@ Agentic RL 需要两个部分：供模型执行动作的执行环境，以及消
 | 执行器 | 看环境包 | smolagents AST 解释器 | 真 CPython |
 | 单环境内存 | KB | KB | **~1GB** |
 | 文件 / pip / 子进程 | 看环境包 | 不支持 | 支持，销毁即清零 |
-| 部署成本 | 零 | 一条 `uvicorn` | 需部署控制面 + `/dev/kvm` |
+| 部署成本 | 零 | 一条 `uvicorn` | 需部署服务端 + `/dev/kvm` |
 
 选择依据：
 
@@ -27,7 +27,7 @@ Agentic RL 需要两个部分：供模型执行动作的执行环境，以及消
 
 **需要 `unittest` + `@patch`，或模型需要写文件、装包、开子进程**——只能用 AgentENV。此处有一个容易被忽略的失败模式：OpenEnv 的 `coding_env` 底层是 smolagents 的 `LocalPythonExecutor`，**一个 AST 解释器，而非操作系统级沙箱**。它对 `decorator_list` 没有任何处理，**装饰器会被静默忽略**——`@patch` 不生效、测试不报错，reward 产出一个形式正常的错误数值。这类隐形错误比崩溃难以定位。它适用于约束「仅允许 import 白名单」，不适用于执行对抗性代码。
 
-后端能力的完整对比见[执行环境](../组件/Agentic/Envs.md)。
+后端能力的完整对比见 [执行环境](../组件/环境/Envs.md)。
 
 ---
 
@@ -43,15 +43,16 @@ Agentic RL 需要两个部分：供模型执行动作的执行环境，以及消
 cd cookbook/rl/multi_turn && python multi_turn_grpo.py
 ```
 
-环境实例较多、CPU 成为瓶颈时，用 `EnvPool` 将其迁移到独立的 CPU `DeviceGroup`，不占用 GPU 进程的内存与 GIL：
+环境实例较多、CPU 成为瓶颈时，把环境放到独立的 CPU `DeviceGroup` 上，不占 GPU 进程的内存与 GIL：
 
 ```bash
-ENV_REMOTE=1 ENV_NUM_WORKERS=8 ENV_POOL_SIZE=64 python multi_turn_grpo.py
+swift rl --tools sandbox --sandbox_kind openenv --sandbox_env_name coding_env \
+    --sandbox_num_workers 8 --sandbox_num_envs 64 ...
 ```
 
-`ENV_REMOTE=1` 才会真正分片，不设则在 driver 本地运行（零 RPC）。`ENV_POOL_SIZE=0` 表示自动取轨迹数。
+`sandbox_num_envs` 是全部副本的 session 总上限，每个副本分到 `ceil(sandbox_num_envs / sandbox_num_workers)` 个；`sandbox_num_workers=1` 时环境在 driver 本地运行，没有 RPC。
 
-`EnvPool` 仅对嵌入式 OpenEnv 有意义。**不要将 `OpenEnvClient` 或 `AgentEnv` 放入 `EnvPool`**——它们的 session / sandbox 生命周期在服务端，Ray 再分片一次不带来收益，只增加一跳 RPC。
+`OpenEnvClient` 与 `AgentEnv` 的 session / sandbox 生命周期在服务端，增加副本只是多一跳 RPC，保持单副本即可。
 
 ### server 模式
 
@@ -69,7 +70,7 @@ sh openenv_server/serve.sh      # 4 workers x 64 sessions = 256 并发
 
 ### 不使用上游 server 的原因
 
-`serve.sh` 启动的是[本目录下的 `server_app.py`](https://github.com/modelscope/twinkle/blob/main/cookbook/rl/envs/openenv_server/server_app.py)，而非上游的 `coding_env.server.app`。直接沿用 upstream 会遇到三个问题：
+`serve.sh` 启动的是 [本目录下的 `server_app.py`](https://github.com/modelscope/twinkle/blob/main/cookbook/rl/envs/openenv_server/server_app.py)，而非上游的 `coding_env.server.app`。直接沿用 upstream 会遇到三个问题：
 
 ```python
 class ConcurrentCodeEnv(PythonCodeActEnv):
@@ -103,7 +104,7 @@ class ConcurrentCodeEnv(PythonCodeActEnv):
 必须 ≥ BATCH_SIZE x NUM_GENERATIONS                 # 默认 4 x 8 = 32
 ```
 
-超出容量的连接会被服务端拒绝，表现为一批 rollout 中部分轨迹的观测全部为 `Error:`。调大 `--batch-size` / `--num-generations` 时须同步扩大 `WORKERS` 或 `MAX_CONCURRENT_ENVS`。
+超出容量的连接会被服务端拒绝，表现为一批 rollout 中部分轨迹的观测全部为 `Error:`。调大 `BATCH_SIZE` / `NUM_GENERATIONS` 时须同步扩大 `WORKERS` 或 `MAX_CONCURRENT_ENVS`。
 
 ## AgentENV
 
@@ -325,15 +326,15 @@ always_denied_cidrs = [
 第二个工具值得单独说明，它**不发送给服务端**：
 
 ```python
-def _submit_solution(env, arguments: Dict[str, Any]) -> str:
+def _submit_solution(sandbox, arguments: Dict[str, Any]) -> str:
     code = (arguments.get('code') or '').strip()
     if not code:
         return "Error: 'code' argument is required."
-    env.submitted_code = code
+    sandbox.submitted_code = code
     return 'Solution submitted.'
 ```
 
-该工具用 `register_tool` 在客户端本地处理，仅将源码记录在 env 上供训练循环打分。这是一个通用模式：**模型的动作与训练所需的记账属于两个层面**，后者应置于本地 handler，不应污染环境协议。
+该工具用 `register_tool` 注册为本地 handler，不在沙箱内执行任何命令，仅将源码记录在该 episode 的 sandbox 对象上供打分使用。这是一个通用模式：**模型的动作与训练所需的记账属于两个层面**，后者应置于本地 handler，不应污染环境协议。
 
 System prompt 必须准确描述后端语义，否则模型会基于错误的心智模型编写代码。两个后端在这一点上正好**相反**：
 
@@ -355,47 +356,33 @@ env.register_command_tool(
     'cd /workspace && pytest {test_file} -x -q')     # 用工具参数格式化
 ```
 
-handler 的签名为 `handler(env, arguments) -> str`，返回值即 observation。内部可使用 `env.run_command(...)` 与 `env.sandbox`（原始 E2B 句柄，可访问 PTY、文件 watch 等能力）。同名注册会覆盖内置工具。
+handler 的签名为 `handler(sandbox, arguments) -> str`，返回值即 observation。`sandbox` 是该 episode 的 `AgentSandbox`，内部可使用 `sandbox.run_command(...)` 与 `sandbox.sandbox`（原始 E2B 句柄，可访问 PTY、文件 watch 等能力）。同名注册会覆盖内置工具。
 
-## 轨迹与 env 的一一对应
+## 轨迹与 env session 的一一对应
 
-```python
-def prepare_trajectories(samples, pool):
-    envs = [backend.make_env() for _ in samples]
-    # reset() 阻塞在网络上（WebSocket 握手，或启动一个沙箱），必须并发，
-    # 否则一个 batch 32 条会串行等
-    list(pool.map(lambda env: env.reset(), envs))
-
-    trajectories, tool_managers = [], []
-    for sample, env in zip(samples, envs):
-        tool_managers.append(ToolManager(EnvTool.from_env(env)))
-        trajectories.append({
-            'messages': [
-                {'role': 'system', 'content': backend.SYSTEM_PROMPT},
-                {'role': 'user', 'content': sample['prompt']},
-            ],
-            'tools': backend.TOOL_SCHEMA,
-        })
-    return trajectories, tool_managers, envs
-```
-
-**每条轨迹对应一个 `ToolManager`。** 它持有具体的 env 实例，共享将导致所有轨迹的工具调用打到同一个 session。
-
-**`envs` 必须在 `finally` 中关闭。** 它们占用服务端容量，泄漏会使后续 step 因容量不足而失败：
+env 实例经 `env=` 交给 rollout，`Env` 基类按 `episode_id` 为每条轨迹开独立 session：`OpenEnvClient` 在服务端为每个 episode 建一条 WebSocket session，`AgentEnv` 为每个 episode 起一个沙箱。rollout 内部用 `EnvTool.from_env(env, episode_id, tool_infos)` 把环境工具绑定到该 session，与共享的 `tool_manager` 一起构成 episode 的工具集：
 
 ```python
-try:
-    all_trajectories = rollout(expand_prompts, tool_manager=tool_managers)
-    total_rewards, pass_rates = extract_rewards(envs, expanded, env_pool)
-finally:
-    close_envs(envs, env_pool)
+env = backend.make_env()          # 一个客户端实例即可，session 按 episode 隔离
+rollout = MultiTurnRollout(
+    sampler=sampler,
+    template=rollout_template,
+    sampling_params=sampling_params,
+    max_turns=MAX_TURNS,
+    env=env,
+    on_episode_end=score_episode,  # session 关闭前打分，见下一节
+)
+
+all_trajectories = rollout(expand_prompts)
 ```
+
+session 在 episode 开始时打开、结束时关闭，driver 不需要手动管理 env 列表。需要读取环境工作区的打分逻辑放在 `on_episode_end(trajectory, env, episode_id)` 里——它在 session 关闭前执行，返回的 dict 并入 `RolloutStatus.extra`，随轨迹一起返回。
 
 还有一项容易忽略的行为：`MultiTurnRollout` 的终止条件是**模型不再发出工具调用**（或达到 `MAX_TURNS` / 长度上限），它**不读取** `EnvTool.done`。因此 system prompt 中需明确要求「提交后不要再调用工具」，否则回合会一直运行至 `MAX_TURNS`。
 
 ## 奖励：基于单元测试而非裁判模型
 
-MBPP 每条样本自带若干 `assert`。rollout 结束后回放隐藏测试，两个后端的**脚本形态由后端能力决定，奖励公式完全相同**。
+MBPP 每条样本自带若干 `assert`。在 episode 的 session 关闭前（`on_episode_end` 中）回放隐藏测试，两个后端的**脚本形态由后端能力决定，奖励公式完全相同**。
 
 AgentENV 侧是真 CPython，直接生成一个普通脚本，每条断言用 `try` 包住，最后打印 `TESTS_PASSED n total`。
 
@@ -409,7 +396,7 @@ OpenEnv 侧使用 `env.execute()` 而非 `env.step()`：`execute()` 返回服务
 rate = passed / total if total else 0.0
 if total and passed == total:
     return 1.0, rate                    # 全对
-if getattr(env, 'submitted_code', None):
+if getattr(sandbox, 'submitted_code', None):
     return 0.1 + 0.4 * rate, rate       # 提交了，部分对 → 0.1 ~ 0.5
 return 0.0, rate                        # 没提交
 ```
@@ -418,7 +405,7 @@ return 0.0, rate                        # 没提交
 
 **提交动作本身给 0.1 底分**是有意设计：训练早期所有轨迹奖励均为 0，GRPO 的组内优势也全为 0，无法产生有效学习信号。该底分提供了最初的梯度信号。
 
-沙箱本身不产生 reward（`AgentEnv.evaluate` 默认返回 0），打分统一在训练循环中完成。如需在沙箱内判分，则让工具输出结构化结果，再在 driver 侧解析。
+沙箱本身不产生 reward，打分统一在 `on_episode_end` 或训练循环中完成。如需在沙箱内判分，则让工具输出结构化结果，再在 driver 侧解析。
 
 ## GRPO 的组内布局
 
@@ -433,27 +420,25 @@ advantages = advantage_fn(total_rewards, num_generations=NUM_GENERATIONS, scale=
 
 ## 启动训练
 
-建议先以小并发验证全链路，以节约时间与算力成本：
+训练超参是 `train.py` 顶部的常量（`BATCH_SIZE`、`NUM_GENERATIONS`、`MAX_STEPS`、`MODEL_GPUS` 等），两个后端共用；`run_*.sh` 只选择后端并转发连接类环境变量，不接受训练参数。建议先以小并发验证全链路，以节约时间与算力成本：把 `train.py` 中改为 `BATCH_SIZE = 2`、`NUM_GENERATIONS = 4`、`MAX_STEPS = 2`，然后：
 
 ```bash
 cd cookbook/rl/envs
 
 # OpenEnv
-sh run_openenv.sh --batch-size 2 --num-generations 4 --max-steps 2
+sh run_openenv.sh
 
 # AgentENV
-sh run_agentenv.sh --batch-size 2 --num-generations 4 --max-steps 2
+sh run_agentenv.sh
 ```
 
-但并发不宜过低：轨迹数（`batch-size x num-generations`）必须 ≥ `--model-gpus`（默认 4）。否则长度过滤后剩余不足，整批被跳过，日志仅反复输出 `skipping this batch`——这种表现形似卡住而非报错，比明确的崩溃更难定位。上述 `2 x 4 = 8` 预留了 2 倍余量。
+但并发不宜过低：轨迹数（`BATCH_SIZE x NUM_GENERATIONS`）必须 ≥ `MODEL_GPUS`（默认 4）。否则长度过滤后剩余不足，整批被跳过，日志仅反复输出 `skipping this batch`——这种表现形似卡住而非报错，比明确的崩溃更难定位。上述 `2 x 4 = 8` 预留了 2 倍余量。
 
-参数需置于脚本名**之后**才能生效（脚本内为 `python train.py $TRAIN_ARGS "$@"`，`"$@"` 在后方才能覆盖）。
-
-扩展至正式训练：
+扩展至正式训练：改 `BATCH_SIZE = 8`、`NUM_GENERATIONS = 16`、`MAX_STEPS = 500`，并用环境变量指定连接地址与并发：
 
 ```bash
 OPENENV_BASE_URL=http://10.0.0.5:8000 MAX_TURNS=8 ENV_CONCURRENCY=32 \
-sh run_openenv.sh --batch-size 8 --num-generations 16 --max-steps 500
+sh run_openenv.sh
 ```
 
 可覆盖的环境变量：
@@ -470,7 +455,7 @@ sh run_openenv.sh --batch-size 8 --num-generations 16 --max-steps 500
 | `SANDBOX_TIMEOUT` | `600` | 沙箱空闲超时（秒） |
 | `AENV_COMMAND_TIMEOUT` | `60` | 沙箱内单条命令超时（秒） |
 
-训练超参通过 CLI 参数传入，默认值定义于各自的 `run_*.sh` 中。两个后端的 `TRAIN_ARGS` 需保持一致，否则奖励的变化无法归因于执行后端而非超参差异。
+两个后端共用同一份 `train.py` 训练常量，超参天然一致，奖励的变化可归因于执行后端而非超参差异。
 
 `AENV_API_URL` 不能用 `E2B_API_URL` 替代——只设后者会静默回落到默认值。
 
@@ -525,7 +510,7 @@ sh run_openenv.sh --batch-size 8 --num-generations 16 --max-steps 500
 - [ ] 跨网络：环境侧绑 `127.0.0.1`，仅经 SSH 端口转发访问
 - [ ] 容量 ≥ `BATCH_SIZE x NUM_GENERATIONS`（AgentENV 需另核内存）
 - [ ] 环境服务已配保活（systemd），SSH 转发已配保活（autossh），而非运行在交互式 shell 上
-- [ ] 已用 `--batch-size 2 --num-generations 4 --max-steps 2` 验证过全链路
+- [ ] 已用 `BATCH_SIZE=2`、`NUM_GENERATIONS=4`、`MAX_STEPS=2` 验证过全链路
 - [ ] 未为了「让沙箱联通」而放宽 AgentENV 的 `always_denied_cidrs`
 
 ## 环境侧
@@ -559,9 +544,9 @@ sh run_openenv.sh --batch-size 8 --num-generations 16 --max-steps 500
 
 | 现象 | 原因与处理 |
 |---|---|
-| 有效轨迹数不足被跳过 | 多数轨迹超长被过滤。调小 `MAX_TURNS` / `--max-tokens`，或收敛工具输出（AgentENV 侧观测默认截断到 32K 字符）；也确认轨迹数 ≥ `--model-gpus` |
+| 有效轨迹数不足被跳过 | 多数轨迹超长被过滤。调小 `MAX_TURNS` / `MAX_NEW_TOKENS`，或收敛工具输出（AgentENV 侧观测默认截断到 32K 字符）；也确认轨迹数 ≥ `MODEL_GPUS` |
 | 奖励长期为 0 | 先单独运行 `run_tests` 给一个已知正确解打分，确认打分链路本身可用，再排查模型 |
-| env 数量与 `--batch-size` 不符 | 参数加在了 `sh run_*.sh` 之前，未进入 `"$@"` |
+| 训练常量不生效 | `BATCH_SIZE` 等是 `train.py` 顶部常量，需直接修改文件；`run_*.sh` 只转发环境变量 |
 
 ---
 
@@ -758,8 +743,8 @@ docker run -d --privileged -v /dev:/dev -p 8000:8000 ghcr.io/kvcache-ai/aenv-ser
 
 ## 相关文档
 
-- 组件参考：[执行环境](../组件/Agentic/Envs.md)（`Env` 抽象、`EnvTool`、OpenEnv 两种模式、`EnvPool`）
-- 多轮工具调用：[多轮工具调用](../组件/Agentic/Multi-Turn-Tool-Usage.md)
+- 组件参考：[执行环境](../组件/环境/Envs.md)（`Env` 抽象、`EnvTool`、OpenEnv 两种模式、`AgentEnv`）
+- 多轮工具调用：[多轮工具调用](./多轮工具调用.md)
 - 可运行示例：`cookbook/rl/envs/`（代码任务，两个后端）、`cookbook/rl/multi_turn/`（嵌入式 OpenEnv）
 - OpenEnv 上游仓库：<https://github.com/meta-pytorch/OpenEnv>
 - AgentENV 官方文档：<https://kvcache-ai.github.io/AgentENV/>

@@ -21,24 +21,25 @@ Tests live in `tests/cookbook/rsi`; run them with `PYTHONPATH=src python -m pyte
 Use a Qwen3.5 model supported by the entry point's `Qwen3_5Template`.
 The world, search corpus and knowledge-card bundle must already exist.
 
+In `rsi_grpo.py`, set `MODEL_ID` to your Qwen3.5 checkpoint, `SAVE_DIR` to
+`/data/rsi-run`, `NUM_ENVS = 32`, `NUM_KEYWORDS = 0`, `MICRO_BATCH_SIZE = 1`,
+and `MAX_LENGTH = 16384`. Adjust the device counts for your deployment.
+
 ```bash
-export SAVE_DIR=/data/rsi-run
+export SANDBOX_TEMPLATE=twinkle-rsi-msagent
+export SANDBOX_API_URL=http://sandbox:8000
 export TWINKLE_WORLD_ROOT=/data/world
 export TWINKLE_WORLD_SEARCH_ROOT=/data/search
 export TWINKLE_RSI_PROFILES=world-forensics@1,web-research@1,sql-analytics@1,docs-retrieval@1
 export TWINKLE_KNOWLEDGE_CARDS=/data/bank/knowledge_cards.jsonl
-export TWINKLE_TASK_BANK=$SAVE_DIR/tasks.jsonl
+export TWINKLE_TASK_BANK=/data/rsi-run/tasks.jsonl
 export TWINKLE_RSI_NOVELTY_SOURCE=computed
 export TWINKLE_RSI_NOVELTY_FLOOR=0.5
-python cookbook/rsi/rsi_grpo.py --model-id /data/models/qwen3.5-4b \
-    --sandbox-template twinkle-rsi-msagent --sandbox-api-url http://sandbox:8000 \
-    --save-dir "$SAVE_DIR" --num-envs 32 --num-keywords 0 \
-    --micro-batch-size 1 --max-length 16384
+python cookbook/rsi/rsi_grpo.py
 ```
 
-Use the existing GPU and training arguments for your deployment. In the tested
-4B, 16K-token configuration, micro-batch size 1 was required to fit in memory.
-Unset these environment variables for the existing unprofiled workflow.
+The tested 4B, 16K-token configuration required a micro-batch size of 1.
+Keep the sandbox variables set when changing the world or profile settings.
 
 ## Configuration
 

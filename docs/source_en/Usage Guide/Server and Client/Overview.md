@@ -1,92 +1,99 @@
 # Overview
 
-Twinkle provides a complete HTTP Server/Client architecture that supports deploying models as services and remotely calling them through clients to complete training, inference, and other tasks. This architecture decouples **model hosting (Server side)** and **training logic (Client side)**, allowing multiple users to share the same base model for training.
+Twinkle provides a complete HTTP Server/Client architecture. It deploys a model as a service and completes training, inference, and other tasks through remote calls from the client. This architecture decouples **model hosting (server)** from **training logic (client)**, so that multiple users can share the same base model for training.
 
-## Core Concepts
+## Core concepts
 
-- **Server side**: Deployed based on Ray Serve, hosts model weights and inference/training computation. The Server is responsible for managing model loading, forward/backward propagation, weight saving, sampling inference, etc. A single Server simultaneously supports both Twinkle Client and Tinker Client connections.
-- **Client side**: Runs locally, responsible for data preparation, training loop orchestration, hyperparameter configuration, etc. The Client communicates with the Server via HTTP, sending data and commands.
+- **Server**: deployed on Ray Serve, hosts the model weights and the inference/training compute. The server manages model loading, forward/backward passes, weight saving, sampling and inference, and so on. The same server supports connections from both the Twinkle Client and the Tinker Client at the same time.
+- **Client**: runs locally and handles data preparation, training loop orchestration, hyperparameter configuration, and so on. The client talks to the server over HTTP and sends data and commands.
 
-### Model Backends
+### Model backends
 
 Model loading supports three backends:
 
 | Backend | backend | Description |
-|---------|---------|-------------|
-| **Transformers** | `transformers` | Based on HuggingFace Transformers, suitable for most scenarios |
-| **Megatron** | `megatron` | Based on Megatron-LM, suitable for ultra-large-scale model training, supports more efficient parallelization strategies |
-| **Mock** | `mock` | Numpy-only mock backend for CPU-only development and testing |
+|------|---------|------|
+| **Transformers** | `transformers` | Built on HuggingFace Transformers; suited to most scenarios |
+| **Megatron** | `megatron` | Built on Megatron-LM; suited to very large-scale model training and supports more efficient parallel strategies |
+| **Mock** | `mock` | Numpy-only simulated backend, for CPU-only development and testing |
 
-### Two Client Modes
+### Two client modes
 
-| Client | Initialization Method | Description |
+| Client | Initialization | Description |
 |--------|---------|------|
-| **Twinkle Client** | `init_twinkle_client` | Native client, simply change `from twinkle import` to `from twinkle_client import` to migrate local training code to remote calls |
-| **Tinker Client** | `init_tinker_client` | Patches Tinker SDK, allowing existing Tinker training code to be directly reused |
+| **Twinkle Client** | `init_twinkle_client` | Native client. To migrate local training code to remote calls, change the component imports from `twinkle.<subpackage>` to `twinkle_client.<same subpackage>` (for example, `twinkle.model` → `twinkle_client.model`); the `twinkle_client` top level only exports the initialization entry, and the classes live in the subpackage of the same name |
+| **Tinker Client** | `init_tinker_client` | Patches the Tinker SDK so that existing Tinker training code can be reused as is |
 
-## How to Choose
+## How to choose
 
-### Client Mode Selection
+### Client mode
 
 | Scenario | Recommendation |
 |------|------|
-| Existing Twinkle local training code, want to switch to remote | Twinkle Client — only need to change import paths |
-| Existing Tinker training code, want to reuse | Tinker Client — only need to initialize patch |
-| New project | Twinkle Client — simpler API |
+| You have local Twinkle training code and want to move to remote | Twinkle Client: only the import paths change |
+| You have Tinker training code and want to reuse it | Tinker Client: only needs the initialization patch |
+| New project | Twinkle Client: simpler API |
 
-### Model Backend Selection
+### Model backend
 
 | Scenario | Recommendation |
-|----------|----------------|
-| 7B/14B and other medium-small scale models | Transformers backend (`backend: transformers`) |
-| Ultra-large-scale models requiring advanced parallelization strategies | Megatron backend (`backend: megatron`) |
-| Rapid experimentation and prototype verification | Transformers backend (`backend: transformers`) |
+|------|------|
+| Small and medium-sized models such as 7B/14B | Transformers backend (`backend: transformers`) |
+| Very large-scale models that need advanced parallel strategies | Megatron backend (`backend: megatron`) |
+| Quick experiments and prototype validation | Transformers backend (`backend: transformers`) |
 | CPU-only development/testing | Mock backend (`backend: mock`) |
 
-## Cookbook Reference
+## Cookbook reference
 
-Complete runnable examples are located in the `cookbook/` directory:
+Complete runnable examples are in the `cookbook/` directory:
 
 ```
 cookbook/
 ├── observability/                  # Observability (Grafana + OTLP)
-│   ├── docker-compose.yaml         # One-command LGTM stack
+│   ├── docker-compose.yaml         # Start the LGTM stack with one command
 │   └── README.md
 ├── client/
-│   ├── server/                     # Server startup configuration
+│   ├── server/                     # Server launch configurations
 │   │   ├── transformer/            # Transformers backend
 │   │   │   ├── run.sh
 │   │   │   ├── server_config.yaml
-│   │   │   └── server_config_e2e.yaml
-│   │   ├── megatron/               # Megatron backend
-│   │   │   ├── run.sh
-│   │   │   ├── server_config.yaml
-│   │   │   └── server_config_4b.yaml
-│   │   └── mock/                   # Mock backend (CPU-only quick start)
-│   │       └── server_config.yaml
-├── twinkle/                        # Twinkle Client examples
-│   ├── dpo.py                      # DPO training client
-│   ├── embedding.py                # Embedding training client
-│   ├── multi_modal.py              # Multi-modal training client
-│   ├── multi_turn_rollout.py       # Multi-turn rollout client
-│   ├── sample.py                   # Inference sampling client
-│   ├── self_cognition.py           # Self-cognition training client
-│   ├── short_math_grpo.py          # GRPO math training client
-│   └── upload_to_hub.py            # Checkpoint upload client
-└── tinker/                         # Tinker Client examples
-    ├── dpo.py                      # DPO training client
-    ├── lora.py                     # LoRA training client
-    ├── multi_modal.py              # Multi-modal training client
-    ├── sample.py                   # Inference sampling client
-    ├── self_cognition.py           # Self-cognition training client
-    ├── short_math_grpo.py          # GRPO math training client
-    └── upload_to_hub.py            # Checkpoint upload client
+│   │   │   ├── server_config_hybrid_lora.yaml
+│   │   │   ├── server_config_seq_cls.yaml
+│   │   │   └── distillation.yaml
+│   │   └── megatron/               # Megatron backend
+│   │       ├── run.sh
+│   │       ├── server_config.yaml
+│   │       ├── server_config_4b.yaml
+│   │       └── server_config_h20_3x8.yaml
+│   ├── twinkle/                    # Twinkle Client examples
+│   │   ├── dpo.py                  # DPO training client
+│   │   ├── embedding.py            # Embedding training client
+│   │   ├── multi_modal.py          # Multimodal training client
+│   │   ├── multi_turn_rollout.py   # Multi-turn rollout client
+│   │   ├── sample.py               # Inference sampling client
+│   │   ├── self_cognition.py       # Self-cognition training client
+│   │   ├── hybrid_self_cognition.py  # Hybrid LoRA self-cognition
+│   │   ├── short_math_grpo.py      # GRPO math training client
+│   │   ├── online_distillation.py  # Online distillation client
+│   │   ├── seq_cls.py / reranker.py / prepare_seq_cls_model.py  # Classification and ranking
+│   │   └── upload_to_hub.py        # Checkpoint upload client
+│   ├── tinker/                     # Tinker Client examples
+│   │   ├── dpo.py                  # DPO training client
+│   │   ├── lora.py                 # LoRA training client
+│   │   ├── multi_modal.py          # Multimodal training client
+│   │   ├── sample.py               # Inference sampling client
+│   │   ├── self_cognition.py       # Self-cognition training client
+│   │   ├── short_math_grpo.py      # GRPO math training client
+│   │   └── upload_to_hub.py        # Checkpoint upload client
+│   ├── async_rl/                   # Async RL client examples (streaming / E2B multi-turn GRPO, etc.)
+│   └── swift_model/                # Server example that uses the swift template loader
+└── ...                             # Local training examples such as rl / rsi / megatron / transformers
 ```
 
-Running steps:
+Steps to run:
 
 ```bash
-# 1. Start Server first
+# 1. Start the server first
 twinkle-server launch -c cookbook/client/server/transformer/server_config.yaml
 
 # 2. Configure the client in another terminal
@@ -97,11 +104,11 @@ export TWINKLE_MODEL_ID=Qwen/Qwen3.5-4B
 # 3. Run a Tinker Client example
 python cookbook/client/tinker/self_cognition.py
 
-# Or use Twinkle Client
+# Or use the Twinkle Client
 python cookbook/client/twinkle/self_cognition.py
 ```
 
-The same examples work with the ModelScope managed service by changing only the environment:
+The same set of examples also works with the ModelScope hosted service; you only need to switch the environment variables:
 
 ```bash
 export TWINKLE_SERVER_URL=https://www.modelscope.cn/twinkle

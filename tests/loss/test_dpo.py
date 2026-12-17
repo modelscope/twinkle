@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Tests for DPO family losses: DPO, SimPO, CPO, ORPO."""
 import pytest
 import torch
 import torch.nn.functional as F
@@ -8,10 +7,7 @@ from twinkle.loss import DPOLoss, SimPOLoss, CPOLoss, ORPOLoss
 
 
 def _make_preference_batch(batch_size=4, seq_len=8, vocab_size=20, with_ref=True):
-    """Create a synthetic DPO-style interleaved batch.
-
-    Layout: [chosen_0, rejected_0, chosen_1, rejected_1, ...]
-    """
+    """Synthetic DPO batch interleaved as [chosen_0, rejected_0, chosen_1, rejected_1, ...]."""
     torch.manual_seed(42)
     logits = torch.randn(batch_size, seq_len, vocab_size)
     labels = torch.randint(0, vocab_size, (batch_size, seq_len))
@@ -75,12 +71,12 @@ class TestDPOLoss:
         result = loss_fn(inputs, outputs)
         assert result['loss'].dim() == 0
 
-    def test_dpo_no_ref_returns_zero(self):
-        """Without ref_logps and not reference_free, loss should be zero."""
+    def test_dpo_no_ref_is_rejected_unless_reference_free(self):
+        """Missing references must fail before producing a misleading zero loss."""
         loss_fn = DPOLoss(beta=0.1)
         inputs, outputs, _ = _make_preference_batch(with_ref=False)
-        result = loss_fn(inputs, outputs)
-        assert result['loss'].item() == pytest.approx(0.0, abs=1e-6)
+        with pytest.raises(ValueError, match='requires ref_logps'):
+            loss_fn(inputs, outputs)
 
     def test_dpo_with_label_smoothing(self):
         loss_fn = DPOLoss(beta=0.1, label_smoothing=0.1, loss_type='sigmoid')
@@ -117,7 +113,7 @@ class TestDPOLoss:
         loss_fn = DPOLoss(beta=0.1)
         labels = torch.randint(0, 10, (3, 5))
         logps = torch.randn(3, 5)
-        with pytest.raises(AssertionError, match='even'):
+        with pytest.raises(AssertionError, match=r'only 3 rows, which cannot form whole chosen/rejected pairs'):
             loss_fn({'labels': labels}, {'logps': logps})
 
     def test_dpo_from_logits(self):

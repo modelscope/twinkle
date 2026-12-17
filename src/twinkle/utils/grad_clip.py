@@ -1,18 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Gradient normalization and clipping utilities.
-
-Architecture:
-    normalize_and_clip_grad_norm (public entry point)
-    ├── _normalize_grads           — divide all grads by num_tokens in-place
-    ├── _ep_aware_clip_grad_norm   — EP two-phase reduce + unified clip
-    │   └── _local_norm_stat       — per-rank norm statistic (foreach-accelerated)
-    │       └── _collect_local_grads
-    └── _standard_clip_grad_norm   — mixed DTensor/local tensor clip
-        ├── _detect_grad_topology  — classify grads into DTensor/local/mixed
-        ├── _resolve_reduce_device — pick device for all-reduce tensor
-        ├── _compute_total_norm    — reduce local norms across ranks
-        └── _apply_clip            — scale grads by clip coefficient
-"""
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Iterable, List, Set, Tuple
@@ -23,9 +9,7 @@ from twinkle.utils import torch_util
 if TYPE_CHECKING:
     import torch
 
-# ---------------------------------------------------------------------------
 # Public API
-# ---------------------------------------------------------------------------
 
 
 def normalize_and_clip_grad_norm(parameters: Iterable[torch.nn.Parameter],
@@ -73,9 +57,7 @@ def normalize_and_clip_grad_norm(parameters: Iterable[torch.nn.Parameter],
     return _standard_clip_grad_norm(parameters, grads, max_grad_norm, norm_type, group)
 
 
-# ---------------------------------------------------------------------------
 # Gradient normalization
-# ---------------------------------------------------------------------------
 
 
 def _normalize_grads(parameters: list[torch.nn.Parameter], num_tokens: int) -> list[torch.Tensor]:
@@ -91,9 +73,7 @@ def _normalize_grads(parameters: list[torch.nn.Parameter], num_tokens: int) -> l
     return grads
 
 
-# ---------------------------------------------------------------------------
 # Standard (non-EP) clip path
-# ---------------------------------------------------------------------------
 
 
 def _standard_clip_grad_norm(
@@ -107,7 +87,9 @@ def _standard_clip_grad_norm(
     import torch
 
     topology = _detect_grad_topology(grads)
-    can_use_builtin = (not topology.has_mixed_mesh and (topology.all_dtensor or (topology.all_local and group is None)))
+    # Plain local grads + a dp group means DDP: backward already replicated the gradients, so the
+    # local norm IS the global norm; a manual SUM-reduce would inflate it by sqrt(dp_world_size).
+    can_use_builtin = (not topology.has_mixed_mesh and (topology.all_dtensor or topology.all_local))
 
     if can_use_builtin:
         # PyTorch built-in handles DTensor reduce via mesh ops and works for
@@ -116,7 +98,7 @@ def _standard_clip_grad_norm(
         grad_norm = torch_util.to_local_tensor(grad_norm)
         return float(grad_norm.item())
 
-    # Manual path for mixed DTensor+local or explicit group reduce.
+    # Manual path for mixed DTensor+local or mixed-mesh topology.
     norm_type = float(norm_type)
     if norm_type not in (2.0, float('inf')):
         raise ValueError('Mixed DTensor/Tensor clip_grad_norm only supports norm_type=2 or inf.')
@@ -174,11 +156,13 @@ def _resolve_reduce_device(grads: list[torch.Tensor]):
 
     for grad in grads:
         local = grad.to_local() if hasattr(grad, 'to_local') else grad
-        if local.is_cuda or getattr(local, 'is_npu', False):
+        if torch_util.is_accelerator_tensor(local):
             return local.device
 
     backend = dist.get_backend() if dist.is_initialized() else None
-    if backend in ('nccl', 'hccl'):
+    # The accelerators whose collectives only run on-device (hook: the platform
+    # binds its PG to the device). Gloo-led backends reduce fine on CPU.
+    if backend and Platform.get_platform().binds_device_id_to_process_group():
         return torch.device(Platform.get_local_device())
     return torch.device('cpu')
 
@@ -229,9 +213,7 @@ def _apply_clip(grads: list[torch.Tensor], max_grad_norm: float, total_norm: flo
             grad.mul_(clip_coef)
 
 
-# ---------------------------------------------------------------------------
 # EP-aware clip path
-# ---------------------------------------------------------------------------
 
 
 def _ep_aware_clip_grad_norm(
@@ -285,9 +267,7 @@ def _reduce_norm_stat(val, norm_type: float, group) -> None:
     dist.all_reduce(val, op=op, group=group)
 
 
-# ---------------------------------------------------------------------------
 # Local norm computation (foreach-accelerated)
-# ---------------------------------------------------------------------------
 
 
 def _local_norm_stat(params, norm_type: float):
@@ -316,7 +296,7 @@ def _collect_local_grads(params) -> tuple[list, torch.device]:
         if p.grad is None:
             continue
         g = p.grad.to_local() if isinstance(p.grad, DTensor) else p.grad
-        if default_device is None and (g.is_cuda or getattr(g, 'is_npu', False)):
+        if default_device is None and torch_util.is_accelerator_tensor(g):
             default_device = g.device
         grads_local.append(g.detach().to(torch.float32))
 

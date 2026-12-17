@@ -1,5 +1,5 @@
 Auto
-===============
+====
 .. toctree::
    :maxdepth: 1
 

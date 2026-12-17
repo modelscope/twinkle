@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 import asyncio
 import pytest
 from fastapi import FastAPI
@@ -5,8 +7,9 @@ from starlette.requests import Request
 from tinker import types
 
 from twinkle.data_format import SampledSequence, SampleResponse
-from twinkle.server.sampler.tinker_handlers import _register_tinker_sampler_routes
-from twinkle.server.sampler.concurrency import SamplerConcurrency
+from twinkle_server.exceptions import RequestRejectedError
+from twinkle_server.sampler.tinker_handlers import _register_tinker_sampler_routes
+from twinkle_server.sampler.concurrency import SamplerConcurrency
 
 
 class _DummyState:
@@ -77,8 +80,10 @@ async def test_tinker_asample_allows_base_model_session_without_model_path(tempe
 
     route = next(route for route in app.routes if getattr(route, 'path', None) == '/tinker/asample')
     request = Request({'type': 'http', 'headers': []})
-    response = await route.endpoint(request, body, management)
+    result = await route.endpoint(request, body, management)
 
+    assert result.output_tokens == 2
+    response = result.response
     assert isinstance(response, types.SampleResponse)
     assert response.sequences[0].tokens == [1, 2]
     assert response.sequences[0].logprobs == [-0.1, -0.2]
@@ -107,3 +112,20 @@ async def test_tinker_encoded_prompts_do_not_set_template_or_reset_prefix_cache(
 
     assert management.sampler.calls == []
     assert len(management.sampler.adapter_paths) == 3
+
+
+@pytest.mark.asyncio
+async def test_tinker_rejects_a_base_model_that_conflicts_with_the_session():
+    management = _DummyManagement()
+    app = FastAPI()
+    _register_tinker_sampler_routes(app, lambda: management)
+    route = next(route for route in app.routes if getattr(route, 'path', None) == '/tinker/asample')
+    body = types.SampleRequest(
+        prompt=types.ModelInput.from_ints([1]),
+        sampling_params=types.SamplingParams(max_tokens=1),
+        sampling_session_id='base-session',
+        base_model='different-model',
+    )
+    with pytest.raises(RequestRejectedError, match='base_model conflicts with the sampling session'):
+        await route.endpoint(Request({'type': 'http', 'headers': []}), body, management)
+    assert not management.sampler.adapter_paths

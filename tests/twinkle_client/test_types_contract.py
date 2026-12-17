@@ -35,13 +35,13 @@ _LEGACY_PUBLIC_NAME_OVERLAP = frozenset({
     'TrainingRun',
     'TrainingRunsResponse',
     'WeightsInfoResponse',
-    'checkpoint',
 })
 
 
 
 def test_old_capabilities_response_gets_conservative_defaults():
-    response = GetServerCapabilitiesResponse.model_validate({'supported_models': []})
+    response = GetServerCapabilitiesResponse.model_validate({'supported_models': [{'model_name': 'Qwen/small'}]})
+    assert response.supported_models[0].training_backend is None
     assert response.protocol_version == 1
     assert response.features.task_envelope is True
     assert response.features.cancel is False

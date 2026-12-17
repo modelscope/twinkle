@@ -1,17 +1,13 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 """Built-in default mapping: target -> replacement (KernelChoice).
 
-Pure data file: never imports transformers / torch_npu / liger_kernel, no side effects;
-targets are uniformly dotted-path strings (class targets are resolved by default_installer into __class__ replacement,
-targets whose family is not installed are skipped at DEBUG level during install).
-
-``kernelize(model)`` ≡ ``kernelize(model, DEFAULT_KERNEL_CONFIG)``。
-User customization = copy + override: ``{**DEFAULT_KERNEL_CONFIG, <target>: <value>}`` --
-the mapping fully replaces the default config, it is not incremental. This dict must not be mutated in place at runtime.
+Pure data: no transformers / torch_npu / liger_kernel imports, no side effects; targets are
+dotted-path strings. A user mapping fully replaces this config (copy + override), it is not
+incremental; this dict must not be mutated in place at runtime.
 """
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Iterable
 
 from .registry import KernelChoice
 
@@ -21,8 +17,7 @@ _QWEN_DENSE = [
     ('transformers.models.qwen2.modeling_qwen2', 'Qwen2RMSNorm', ['Qwen2MLP'], []),
     ('transformers.models.qwen3.modeling_qwen3', 'Qwen3RMSNorm', ['Qwen3MLP'], []),
     ('transformers.models.qwen2_5_vl.modeling_qwen2_5_vl', 'Qwen2_5_VLRMSNorm', ['Qwen2MLP', 'Qwen2_5_VLMLP'], []),
-    ('transformers.models.qwen3_5.modeling_qwen3_5', 'Qwen3_5RMSNorm', ['Qwen3_5MLP',
-                                                                        'Qwen3_5VisionMLP'], ['Qwen3_5VisionRMSNorm']),
+    ('transformers.models.qwen3_5.modeling_qwen3_5', 'Qwen3_5RMSNorm', ['Qwen3_5MLP'], ['Qwen3_5VisionRMSNorm']),
 ]
 # (module, rms_cls, mlp_cls, experts_cls, block_cls)
 _QWEN_MOE = [
@@ -81,9 +76,8 @@ def _build() -> dict[Any, Any]:
             cfg[f'{mod}.{mlp}.forward'] = KernelChoice(op='swiglu', backends=('npu', 'liger'))
 
     # Qwen MoE: dense trio + moe_experts / moe_block
-    # moe_experts default chain ('npu',): liger's LigerExperts class replacement only
-    # takes effect when explicitly chosen by the user; it never blocks the npu CANN
-    # grouped-matmul fast path (absorbs the drop semantics of the old _prefer_cann_on_npu)
+    # moe_experts default chain ('npu',): liger's LigerExperts replacement only applies when
+    # explicitly chosen by the user; it never blocks the npu CANN grouped-matmul fast path.
     for mod, rms, mlp, experts, block in _QWEN_MOE:
         cfg[f'{mod}.{rms}'] = KernelChoice(op='rms_norm', backends=('npu', 'liger'))
         cfg[f'{mod}.apply_rotary_pos_emb'] = KernelChoice(op='rotary', backends=_rope_backends(mod))
@@ -121,3 +115,18 @@ def _build() -> dict[Any, Any]:
 
 
 DEFAULT_KERNEL_CONFIG = _build()
+
+
+def select_kernel_ops(ops: Iterable[str]) -> dict[Any, KernelChoice]:
+    """The ``DEFAULT_KERNEL_CONFIG`` entries whose op is in ``ops`` (e.g. ``['fla']``).
+
+    Each op's own availability check decides the platform it applies to, so an op unavailable
+    on the current device keeps the original implementation when the result is kernelized.
+    Raises ``ValueError`` for an op name no default entry uses.
+    """
+    ops = set(ops)
+    known = {choice.op for choice in DEFAULT_KERNEL_CONFIG.values()}
+    unknown = ops - known
+    if unknown:
+        raise ValueError(f'Unknown kernel ops {sorted(unknown)}; choose from {sorted(known)}.')
+    return {target: choice for target, choice in DEFAULT_KERNEL_CONFIG.items() if choice.op in ops}

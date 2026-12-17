@@ -1,56 +1,29 @@
 # DeepSeek-V4 Template
 
-The `DeepseekV4Template` provides native support for DeepSeek V4's custom chat template encoding, including its unique thinking mode, tool-call protocol, and multi-token special tokens.
-
-## Usage
+`DeepseekV4Template` provides native encoding for DeepSeek V4: it overrides `apply_chat_template` with the model's own chat template encoding protocol (`deepseek_v4_encoding`, bundled with twinkle) and supports thinking mode and DSML tool-call blocks.
 
 ```python
 from twinkle.template import DeepseekV4Template
 
 template = DeepseekV4Template(
     model_id='deepseek-ai/DeepSeek-V4',
-    enable_thinking=True,
+    enable_thinking=True,         # Enable thinking mode; off by default when not passed
+    max_length=8192,
 )
 ```
 
-## Features
+The constructor arguments are the same as the `Template` base class. `tool_call_stop` returns the closing marker of a DSML tool-call block: one reply ends at a block, not at a single call. If the model directory contains a custom `encoding/encoding_dsv4.py`, it is loaded first; otherwise the bundled version is used.
 
-- **Custom tokenizer wrapper**: Overrides `apply_chat_template` with DeepSeek V4's encoding protocol
-- **Thinking mode**: Supports `thinking` / `chat` modes with configurable reasoning effort
-- **Tool calls**: Native DSML (DeepSeek Markup Language) tool-call encoding
-- **Multi-token EOS**: Handles DeepSeek V4's multi-character special tokens
+## Template mapping
 
-## Thinking Modes
-
-```python
-# Enable deep thinking (reasoning mode)
-template = DeepseekV4Template(model_id='...', enable_thinking=True)
-
-# Control reasoning effort
-# 'max' or 'high' enables extended reasoning budget
-template.encode(messages, reasoning_effort='max')
-```
-
-## Tool Call Support
-
-DeepSeek V4 uses its own DSML protocol for structured function calling:
+| Template | Used for | Difference from the base class |
+|---|---|---|
+| `Template` | Text-only models | `tokenizer.apply_chat_template`; the inference segment is delimited by `<think>`-style markers |
+| `DeepseekV4Template` | DeepSeek V4 | Custom DSML encoding, native thinking-mode switch, multi-token EOS |
+| `Qwen3_5Template` | Qwen3.5 VL series | `media_types = {'image', 'video'}`; the constructor arguments `image_min_pixels` / `image_max_pixels` / `video_min_pixels` / `video_max_pixels` / `video_total_pixels` / `fps` / `video_min_frames` / `video_max_frames` / `nframes` are passed through to `qwen_vl_utils` to control resolution and frame sampling, and `None` takes its default value |
 
 ```python
-messages = [
-    {'role': 'user', 'content': 'What is the weather in Shanghai?'},
-]
-tools = [
-    {'type': 'function', 'function': {'name': 'get_weather', 'parameters': {...}}}
-]
+from twinkle.template import Qwen3_5Template
 
-features = template.encode(messages, tools=tools)
+template = Qwen3_5Template(model_id='Qwen/Qwen3.5-4B', max_length=4096, fps=2.0)
 ```
-
-## Key Differences from Base Template
-
-| Feature | Base Template | DeepseekV4Template |
-|:--------|:-------------|:-------------------|
-| Chat template | HuggingFace native | Custom DSML encoding |
-| Thinking | `<think>` tags | Native thinking mode toggle |
-| Tool calls | Hermes/Qwen format | DSML tool blocks |
-| EOS handling | Single token | Multi-token special markers |

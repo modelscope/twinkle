@@ -82,10 +82,6 @@ def _merge_config(config: dict[str, Any] | None) -> ExpertParallelConfig:
     return cfg
 
 
-def find_moe_blocks(model: nn.Module) -> Iterable[nn.Module]:
-    return [block for _, block in find_moe_blocks_with_names(model)]
-
-
 def find_moe_blocks_with_names(model: nn.Module) -> Iterable[tuple[str, nn.Module]]:
     blocks = []
     for name, module in model.named_modules():
@@ -173,18 +169,12 @@ def patch_forward(
     cfg: ExpertParallelConfig,
     block_name: str,
 ) -> None:
-    """Replace the MoE block forward with EP-aware communication flow.
+    """Replace the MoE block forward with the EP communication flow:
+    preprocess → token_pre_all2all → expert_compute → tokens_post_all2all.
 
-    Communication pattern:
-        preprocess → token_pre_all2all → expert_compute → tokens_post_all2all
-
-    For tensor experts (gate_up_proj/down_proj), the expert compute is delegated
-    to block.experts(...) via nn.Module.__call__ so that FSDP2 pre/post-forward
-    hooks fire correctly (automatic unshard before forward, backward hook
-    registration, and reshard after forward). No manual unshard/reshard is needed.
-
-    For ModuleList experts, each sub-expert is already called via __call__ inside
-    _run_local_experts, so the same principle applies.
+    Expert compute must go through nn.Module.__call__ (block.experts(...) for tensor
+    experts, each expert[i](...) for ModuleList experts) so FSDP2 unshard/reshard hooks
+    fire; no manual unshard/reshard is needed.
 
     Args:
         block: The MoE block to patch.
@@ -213,9 +203,8 @@ def patch_forward(
     experts_per_rank = block._ep_experts_per_rank
     is_tensor_experts = block._ep_tensor_experts
 
-    # For tensor experts, install an ep_forward on the experts module so we can
-    # call block.experts(permuted_tokens, counts, experts_per_rank) via __call__,
-    # letting FSDP2 manage unshard/reshard automatically.
+    # Install ep_forward on the experts module so block.experts(...) goes through __call__
+    # and FSDP2 manages unshard/reshard automatically.
     if is_tensor_experts:
         _install_ep_forward(block.experts, experts_per_rank)
 
@@ -235,8 +224,8 @@ def patch_forward(
             raise ValueError(f'Unsupported hidden_states ndim: {hidden_states.ndim}')
 
         # Pass block-level routing replay state.
-        from .router_replay import get_replay_state
-        replay_state = get_replay_state(block_name)
+        from .router_replay import RouterReplay
+        replay_state = RouterReplay.get_replay_state(block_name)
 
         router_logits, routing_weights, selected_experts = _run_router(
             gate=gate,
@@ -279,10 +268,8 @@ def patch_forward(
             ep_group,
         )
 
-        # 3. expert_compute: call experts via nn.Module.__call__ so FSDP2 hooks fire.
-        # For tensor experts: block.experts(permuted_tokens, counts, experts_per_rank)
-        #   → FSDP2 pre-forward unshard → ep_forward → FSDP2 post-forward reshard
-        # For ModuleList experts: _run_local_experts calls each expert[i](...) via __call__.
+        # 3. expert_compute via nn.Module.__call__ so FSDP2 hooks fire (tensor experts:
+        # block.experts(...); ModuleList: _run_local_experts calls each expert[i](...)).
         if is_tensor_experts:
             expert_outputs = block.experts(
                 global_permuted_hidden_states,
@@ -374,7 +361,7 @@ def _get_top_k(block: nn.Module) -> int | None:
 def _get_norm_topk_prob(block: nn.Module) -> bool:
     value = getattr(block, 'norm_topk_prob', None)
     if value is None:
-        # fix: Attempt to fetch from the gate if block does not exist
+        # Fall back to the gate when the block lacks the attribute.
         gate = _get_gate(block)
         value = getattr(gate, 'norm_topk_prob', None)
     # Default return True.
@@ -452,10 +439,9 @@ def _run_local_experts(
     num_global_sum_tokens_per_local_expert: torch.Tensor,
     experts_per_rank: int,
 ) -> torch.Tensor:
-    """Run ModuleList experts on permuted tokens via nn.Module.__call__.
-    Tokens are already grouped by expert (contiguous chunks), sizes given by
-    num_global_sum_tokens_per_local_expert. No routing weight is applied here;
-    that happens in unpermute.
+    """Run ModuleList experts on permuted tokens via nn.Module.__call__. Tokens are
+    contiguous per-expert chunks sized by num_global_sum_tokens_per_local_expert;
+    routing weights are applied later in unpermute.
     """
     if permuted_tokens.numel() == 0:
         # Keep the backward path through token_pre_all2all even when this EP
@@ -531,12 +517,26 @@ def _run_router(
         router_logits = gate_out
 
     # Lazy import to avoid circular dependency with router_replay.py
-    from .router_replay import RouterReplayAction
+    from .router_replay import RouterReplay, RouterReplayAction
 
-    # --- REPLAY_FORWARD: use injected selected_experts ---
+    # --- REPLAY (forward / backward): use injected selected_experts ---
     if (replay_state is not None and replay_state.action != RouterReplayAction.RECORD
             and replay_state.target_indices is not None):
         selected_experts = replay_state.target_indices
+        replay_mask = getattr(replay_state, 'target_mask', None)
+        if replay_mask is not None:
+            # Blend per token: masked-in tokens replay the reference routing, masked-out keep
+            # native routing; mirrors Megatron's MaskedRouterReplay.get_replay_topk blend.
+            if isinstance(gate_out, tuple) and len(gate_out) >= 3:
+                native_indices = gate_out[2]
+            else:
+                native_probs = torch.softmax(router_logits, dim=-1, dtype=router_dtype)
+                _, native_indices = torch.topk(native_probs, top_k, dim=-1)
+            if selected_experts.shape != native_indices.shape or replay_mask.numel() != router_logits.shape[0]:
+                raise RuntimeError('Router replay tensors are not aligned: '
+                                   f'logits={tuple(router_logits.shape)}, targets={tuple(selected_experts.shape)}, '
+                                   f'native={tuple(native_indices.shape)}, mask={tuple(replay_mask.shape)}')
+            selected_experts = torch.where(replay_mask.bool().unsqueeze(-1), selected_experts, native_indices)
         routing_weights = torch.softmax(router_logits, dim=-1, dtype=router_dtype)
         routing_weights = routing_weights.gather(-1, selected_experts)
         if norm_topk_prob:

@@ -1,22 +1,14 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Static / structural guards for the lifecycle refactor.
-
-- the deleted symbols occur zero times under ``src/twinkle/**``.
-- ``TaskEnvelope`` has exactly one construction site.
-- The client-side invariant: the client HTTP timeout is <= 120 and strictly
-  greater than the server Long_Poll_Window.
-
-These exist because the spec states most of its guarantees in prose. A prose claim that
-nothing checks decays into a false claim -- as happened with "a consistency test asserts
-the two sets are equal", which was written in a docstring while no such test existed.
+"""Static guards: deleted symbols occur zero times in the server tree, TaskEnvelope has
+exactly one construction site, and client HTTP timeout <= 120 and > server long-poll window.
 """
 from __future__ import annotations
-
-import pytest
 from pathlib import Path
 
+import pytest
+
 _REPO_ROOT = Path(__file__).resolve().parents[3]
-_SRC = _REPO_ROOT / 'src' / 'twinkle'
+_SRC = _REPO_ROOT / 'twinkle_cs' / 'server' / 'src' / 'twinkle_server'
 
 # Symbols the refactor removed. A wildcard search (not a per-file list) must find
 # each of them zero times across the whole server tree.
@@ -40,7 +32,7 @@ def test_deleted_symbol_has_zero_occurrences(symbol):
 
 
 def test_client_http_timeout_bounds():
-    from twinkle.server.lifecycle.poll_config import long_poll_window
+    from twinkle_server.lifecycle.poll_config import long_poll_window
     from twinkle_client.http.client import _HTTP_TIMEOUT
 
     assert _HTTP_TIMEOUT <= 120
@@ -48,14 +40,9 @@ def test_client_http_timeout_bounds():
 
 
 def test_task_envelope_has_exactly_one_construction_site():
-    """'s structural precondition: one mapping point, mechanically enforced.
-
-    ``envelope_from_record`` is the only place a FutureRecord becomes a TaskEnvelope, so
-    ``failed`` always lands in ``error`` and never in ``result`` regardless of which
-    endpoint answered. That was previously only a docstring claim -- a handler building a
-    ``TaskEnvelope(...)`` itself would silently reintroduce the exact defect the single
-    mapping point exists to prevent (a failure inside the Inline_Fast_Path window losing
-    its payload), and every existing test would still pass.
+    """One mapping point, mechanically enforced: envelope_from_record is the only place a
+    FutureRecord becomes a TaskEnvelope, so `failed` always lands in `error`, never `result`.
+    A handler constructing TaskEnvelope itself would silently reintroduce payload loss.
     """
     sites = []
     for path in _SRC.rglob('*.py'):
@@ -64,19 +51,15 @@ def test_task_envelope_has_exactly_one_construction_site():
             if 'TaskEnvelope(' in line and 'class TaskEnvelope' not in line:
                 sites.append(f'{path.relative_to(_REPO_ROOT)}:{lineno}')
 
-    offenders = [site for site in sites if 'server/lifecycle/envelope.py' not in site]
+    offenders = [site for site in sites if 'twinkle_server/lifecycle/envelope.py' not in site]
     assert offenders == [], ('TaskEnvelope must only be constructed in lifecycle/envelope.py '
                              f'(via envelope_from_record); found: {offenders}')
     assert sites, 'expected to find the construction sites inside envelope.py'
 
 
 def test_client_future_layer_is_not_imported_by_the_server():
-    """``_future.py`` carries an underscore because the dependency runs one way only.
-
-    The server reverse-imports ``twinkle.protocol.types`` (the shared wire contract), but the
-    client's polling layer is private to the client. An import in the other direction would
-    make the server depend on client retry policy, which its own long-poll already owns.
-    Another claim that lived only in a docstring.
+    """The server must not import the client's private polling layer (_future.py):
+    that would make the server depend on client retry policy, which its long-poll already owns.
     """
     offenders = []
     for path in _SRC.rglob('*.py'):

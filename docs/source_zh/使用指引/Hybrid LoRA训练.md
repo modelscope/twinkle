@@ -103,27 +103,20 @@ config = LoraConfig(
 model.add_adapter_to_model('default', config)
 ```
 
-`spectral_hybrid_lora.py` 使用 `--generate-allocation-only` 区分生成和训练：
+`spectral_hybrid_lora.py` 的配置集中在文件顶部的常量（`MODEL_ID`、`SPECTRAL_CONFIG`、`SPECTRAL_R`、`SPECTRAL_ALPHA`、`SPECTRAL_FFT_RATIO` 等），按需修改常量即可。`GENERATE_ALLOCATION_ONLY` 区分生成和训练：
 
-- 传入 `--generate-allocation-only`：只分析基座权重并写入 allocation，不加载数据集，也不进行训练。
-- 不传该参数：读取 `--spectral-config` 指定的已有 JSON 并开始训练；文件不存在时直接报错。
+- 设为 `True`：只分析基座权重并写入 allocation JSON，不加载数据集，也不进行训练。
+- 保持 `False`：读取 `SPECTRAL_CONFIG` 指定的已有 JSON 并开始训练；文件不存在时直接报错。
 
-首次生成 allocation 需要加载未分片的完整基座权重，因此应使用单进程：
+首次生成 allocation 需要加载未分片的完整基座权重，因此应使用单进程（脚本在 `WORLD_SIZE != 1` 时会报错）：
 
 ```bash
+# 先把脚本顶部的 GENERATE_ALLOCATION_ONLY 改为 True：
 CUDA_VISIBLE_DEVICES=0 torchrun --nproc_per_node=1 \
-  cookbook/transformers/spectral_hybrid_lora.py \
-  --model-id ms://Qwen/Qwen3.5-9B \
-  --output-dir ./output/spectral_hybrid_lora \
-  --spectral-config ./output/spectral_hybrid_lora/config.json \
-  --lora-r 64 \
-  --spectral-r 64 \
-  --spectral-alpha 128 \
-  --spectral-fft-ratio 0.1 \
-  --generate-allocation-only
+  cookbook/transformers/spectral_hybrid_lora.py
 ```
 
-allocation 生成后，去掉 `--generate-allocation-only` 并补充数据集、学习率等训练参数即可开始训练，也可以直接参考 `spectral_hybrid_lora.sh` 的多卡训练命令。
+allocation 生成后，把 `GENERATE_ALLOCATION_ONLY` 改回 `False`，调整数据集、学习率等训练常量即可开始训练，也可以直接参考 `spectral_hybrid_lora.sh` 的多卡训练命令。
 
 ### 3.2 部署多租户训练服务
 

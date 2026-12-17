@@ -1,16 +1,10 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Client-side wire shape of the async / data-plane component calls.
-
-The recorded body is the *serialized request model*, not a hand-built dict: every
-twinkle-native client method now instantiates its endpoint's model and posts one
-``model_dump_json``. Asserting on the parsed JSON therefore checks the real wire shape,
-including the fact that a caller's undeclared arguments land in the model's passthrough
-region rather than at the top level.
-"""
 from __future__ import annotations
 
 import asyncio
 import json
+
+import pytest
 
 from twinkle.protocol.types import DataRef
 
@@ -31,7 +25,7 @@ class _Response:
 
 
 def _completed(result):
-    """Wrap a business result in a completed Task_Envelope (the new wire shape)."""
+    """Wrap a business result in a completed Task_Envelope."""
     return {'request_id': 'req-test', 'status': 'completed', 'result': result}
 
 
@@ -114,6 +108,35 @@ def test_model_inline_forward_methods_keep_the_original_endpoints(monkeypatch) -
     assert calls[-1][1]['micro_batch_size'] == 1
 
 
+def test_st_model_factory_keeps_owner_transport_and_lazy_creation(monkeypatch) -> None:
+    from twinkle_client.http import ClientContext, ClientTransport
+    from twinkle_client.http.context import clear_default_transport, set_default_transport
+    from twinkle_client.manager import TwinkleClient
+
+    calls = []
+    transport = ClientTransport(ClientContext(base_url='http://st-server', api_key='owner', session_id='st-session'))
+    other = ClientTransport(ClientContext(base_url='http://other-server', api_key='other'))
+    monkeypatch.setattr(transport._session, 'post', _recorder(calls, lambda url: _completed({'result': {}})))
+    # A later default-client change must not redirect this client's model factory.
+    set_default_transport(other)
+    try:
+        with TwinkleClient(transport=transport) as client:
+            model = client.model('sentence-transformers/all-MiniLM-L6-v2')
+            assert model._transport is transport and calls == []
+            model.add_adapter_to_model('tenant', {'r': 4, 'target_modules': ['query', 'value']})
+            assert [url.rsplit('/', 1)[-1] for url, _ in calls] == ['create', 'add_adapter_to_model']
+            assert all(url.startswith(transport.context.base_url + '/model/sentence-transformers/all-MiniLM-L6-v2/')
+                       for url, _ in calls)
+            assert transport.context.api_key == 'owner' and transport.context.session_id == 'st-session'
+            assert model._training_ids == {'tenant': 'training-test'}
+            restored = client.model('sentence-transformers/all-MiniLM-L6-v2')
+            assert restored._transport is transport and restored._training_ids == {}
+            assert len(calls) == 2
+    finally:
+        clear_default_transport(other)
+        other.close()
+
+
 def test_model_add_adapter_serializes_dict_lora_config(monkeypatch) -> None:
     """Dict input remains compatible with the strict serialized LoRA wire field."""
     from twinkle_client.model import multi_lora_transformers as module
@@ -133,11 +156,8 @@ def test_model_add_adapter_serializes_dict_lora_config(monkeypatch) -> None:
 
 
 def test_undeclared_forward_arguments_are_routed_to_loss_kwargs(monkeypatch) -> None:
-    """A loss input is not a declared field, so it travels in the passthrough region.
-
-    The public signature is unchanged -- callers still pass ``advantages=...`` -- which is
-    what lets the body be strict without breaking existing scripts.
-    """
+    """A loss input is not a declared field, so it travels in the passthrough region while the
+    public signature (``advantages=...``) stays unchanged."""
     from twinkle_client.model import multi_lora_transformers as module
 
     calls: list = []
@@ -344,16 +364,16 @@ def test_expired_handle_can_be_removed_and_recreated_on_same_object(monkeypatch)
     _patch_transport(monkeypatch, calls, lambda url: _completed(None))
     model = MultiLoraTransformersModel('base')
     model.add_adapter_to_model('same', None)
-    submit = model._submit
+    submit = model._transport.post_model
 
     def expired(*args, **kwargs):
         raise TwinkleHTTPError('Training handle expired', status_code=404, error_code=404)
 
-    monkeypatch.setattr(model, '_submit', expired)
+    monkeypatch.setattr(model._transport, 'post_model', expired)
     with pytest.raises(TwinkleHTTPError) as error:
         model.remove_adapter('same')
     assert error.value.status_code == 404
-    monkeypatch.setattr(model, '_submit', submit)
+    monkeypatch.setattr(model._transport, 'post_model', submit)
     model.add_adapter_to_model('same', None)
     model.zero_grad()
     assert calls[-1][1]['training_id'] == model._training_ids['same']
@@ -371,7 +391,7 @@ def test_failed_release_keeps_handle_when_outcome_is_unknown(monkeypatch):
     for error in (TwinkleHTTPError('Unavailable', status_code=503), TimeoutError('ACK unknown')):
         def failed(*args, **kwargs):
             raise error
-        monkeypatch.setattr(model, '_submit', failed)
+        monkeypatch.setattr(model._transport, 'post_model', failed)
         with pytest.raises(type(error)):
             model.remove_adapter('same')
         assert model._training_ids['same'] == identity
@@ -393,3 +413,83 @@ def test_sequence_and_handle_selection_are_object_local(monkeypatch):
     second.step()
     assert [(body['adapter_name'], body['training_id'], body['seq_id']) for _, body in calls] == [
         ('default', 'first-default', 1), ('other', 'first-other', 2), ('default', 'second-default', 1)]
+
+
+@pytest.mark.parametrize('advertises_idempotency', [True, False])
+def test_sample_submission_retries_a_timeout_only_when_server_can_replay(monkeypatch, advertises_idempotency):
+    from requests.exceptions import ReadTimeout
+    from types import SimpleNamespace
+
+    from twinkle.protocol.headers import H_SAMPLE_IDEMPOTENCY_KEY, H_SAMPLE_IDEMPOTENCY_SUPPORTED
+    from twinkle_client.exceptions import TwinkleClientValidationError
+    from twinkle_client.http import ClientContext, ClientTransport
+    from twinkle_client.sampler import vllm_sampler as module
+
+    posts = []
+    # sample() validates one response per input and a complete new_input_feature per sequence;
+    # use the real frozen response models so assertions compare genuine wire records by value.
+    from twinkle.protocol.types import SampledSequenceModel, SampleResponseModel
+    reply = SampleResponseModel(sequences=[
+        SampledSequenceModel(stop_reason='stop', tokens=[], new_input_feature={'input_ids': [1, 2]})])
+
+    def post_model(url, body, *, headers=None):
+        posts.append((url, body, headers))
+        if len(posts) == 1:
+            raise ReadTimeout()
+        return reply
+
+    transport = ClientTransport(ClientContext(base_url='http://stub', api_key='synthetic'))
+    advertised_headers = {H_SAMPLE_IDEMPOTENCY_SUPPORTED: '1'} if advertises_idempotency else {}
+    monkeypatch.setattr(transport, 'post', lambda *args, **kwargs: SimpleNamespace(headers=advertised_headers))
+    monkeypatch.setattr(transport, 'post_model', post_model)
+    sampler = module.vLLMSampler('mock', transport=transport)
+    monkeypatch.setattr(sampler, '_await_task', lambda response, _: SimpleNamespace(samples=[response]))
+
+    if advertises_idempotency:
+        assert sampler.sample([{'input_ids': [1, 2]}]) == [reply]
+        assert len(posts) == 2 and posts[0] == posts[1]
+        assert posts[0][2][H_SAMPLE_IDEMPOTENCY_KEY]
+        assert sampler.sample([{'input_ids': [1, 2]}], idempotency_key='caller-key') == [reply]
+        assert asyncio.run(sampler.asample([{'input_ids': [1, 2]}], idempotency_key='caller-key')) == [reply]
+        assert posts[2] == posts[3] and posts[3][2][H_SAMPLE_IDEMPOTENCY_KEY] == 'caller-key'
+    else:
+        with pytest.raises(ReadTimeout):
+            sampler.sample([{'input_ids': [1, 2]}])
+        assert len(posts) == 1 and posts[0][2] is None
+        with pytest.raises(TwinkleClientValidationError, match='does not support'):
+            sampler.sample([{'input_ids': [1, 2]}], idempotency_key='caller-key')
+        assert len(posts) == 1
+
+
+def test_tracked_sample_reports_task_id_when_server_advertises_idempotency(monkeypatch):
+    from requests.exceptions import ReadTimeout
+    from types import SimpleNamespace
+
+    from twinkle.protocol.headers import H_SAMPLE_IDEMPOTENCY_SUPPORTED
+    from twinkle_client.exceptions import TwinkleClientValidationError
+    from twinkle_client.http import ClientContext, ClientTransport
+    from twinkle_client.sampler import vLLMSampler
+
+    posts = []
+    unknown = []
+
+    def post_model(url, body, *, headers=None):
+        posts.append((body, headers))
+        raise ReadTimeout()
+
+    transport = ClientTransport(ClientContext(base_url='http://stub', api_key='synthetic'))
+    monkeypatch.setattr(
+        transport, 'post', lambda *args, **kwargs: SimpleNamespace(headers={H_SAMPLE_IDEMPOTENCY_SUPPORTED: '1'}))
+    monkeypatch.setattr(transport, 'post_model', post_model)
+    sampler = vLLMSampler('mock', transport=transport)
+    rows = [{'input_ids': [1, 2]}]
+    with pytest.raises(TwinkleClientValidationError, match='own request ID'):
+        sampler.sample(rows, idempotency_key='caller-key', on_outcome_unknown=unknown.append)
+    assert not posts
+
+    with pytest.raises(ReadTimeout):
+        sampler.sample(rows, on_outcome_unknown=unknown.append)
+    (body, headers), = posts
+    assert headers is None
+    assert body.client_sample_id is not None
+    assert unknown == [body.tracked_request_id('synthetic')]

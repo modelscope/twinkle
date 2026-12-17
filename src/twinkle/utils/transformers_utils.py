@@ -1,4 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
+import importlib
 import re
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
 
@@ -17,24 +18,60 @@ def is_flash_attention_implementation(attn_implementation: Any) -> bool:
     return 'flash_attention' in normalized or 'flash_attn' in normalized
 
 
+# GatedDeltaNet classes twinkle patches; matched on exact (module, class name) so user
+# subclasses do not inherit support through the MRO.
+GATED_DELTA_NET_CLASSES = (
+    ('transformers.models.qwen3_5.modeling_qwen3_5', 'Qwen3_5GatedDeltaNet'),
+    ('transformers.models.qwen3_5_moe.modeling_qwen3_5_moe', 'Qwen3_5MoeGatedDeltaNet'),
+    ('transformers.models.qwen4_exp.modeling_qwen4_exp', 'Qwen4ExpTextGatedDeltaNet'),
+    ('transformers.models.qwen4_moe.modeling_qwen4_moe', 'Qwen4MoeTextGatedDeltaNet'),
+)
+
+
+def is_gated_delta_net(module: Any) -> bool:
+    """Whether ``module`` is exactly one of :data:`GATED_DELTA_NET_CLASSES`."""
+    cls = type(module)
+    return (cls.__module__, cls.__name__) in GATED_DELTA_NET_CLASSES
+
+
+def iter_gated_delta_net_classes():
+    """Yield the :data:`GATED_DELTA_NET_CLASSES` importable with the installed transformers."""
+    for module_name, class_name in GATED_DELTA_NET_CLASSES:
+        try:
+            yield getattr(importlib.import_module(module_name), class_name)
+        except Exception:
+            continue
+
+
+def unwrap_tokenizer(processor: Any) -> Any:
+    """The tokenizer behind ``processor``; ``processor`` itself when it already is a tokenizer.
+
+    ``.tokenizer`` is unwrapped only when the processor is not a ``PreTrainedTokenizerBase``:
+    ``MistralCommonBackend`` is one, yet its inner ``.tokenizer`` lacks the pad/eos ids.
+    """
+    from transformers import PreTrainedTokenizerBase
+
+    if not isinstance(processor, PreTrainedTokenizerBase) and hasattr(processor, 'tokenizer'):
+        return processor.tokenizer
+    return processor
+
+
 def align_logps_to_mask(
     ragged: Any,
     mask: 'torch.Tensor',
     dtype: 'torch.dtype',
+    *,
+    strict: bool = True,
+    broadcast_scalar: bool = True,
 ) -> Optional['torch.Tensor']:
     """Scatter ragged per-sample values onto the trainable positions of ``mask``.
 
-    Two per-sample forms are supported, disambiguated by length exactly like
-    ``GRPOLoss._pad_and_align_to_batch`` (the two MUST agree, otherwise the metric
-    reports ratios computed on different tokens than the loss optimises):
-      * Response-only form (``len == mask[i].sum()``): scattered directly.
-      * Full-sequence form (``len >= mask.shape[1]``, right-padded): sliced to
-        ``seq_len`` and indexed by ``mask[i]`` first.  This is what a ref/old model
-        forward returns; its padding width is the max over the WHOLE micro batch
-        before the dp split, so it is routinely LONGER than the local ``logps``
-        (which is padded only to the local rank's max).  Taking ``vals[:n_pos]``
-        instead would read prompt positions and silently misalign every ratio.
-    Anything shorter than both is unusable and returns None rather than guessing.
+    Supported forms, disambiguated by length exactly like ``GRPOLoss._pad_and_align_to_batch``
+    (the two must agree): response-only (``len == mask[i].sum()``), right-padded full-sequence
+    (``len >= seq_len``; index by the mask, never ``vals[:n_pos]``), and unpadded full-sequence
+    (``last masked position < len < seq_len``). Rows shorter than their farthest masked position
+    raise with ``strict`` (default); only the sampler-reconciliation lane passes ``strict=False``
+    and ``broadcast_scalar=False`` to report gaps instead of failing.
     """
     import torch
 
@@ -45,6 +82,11 @@ def align_logps_to_mask(
         t = ragged.to(device=device, dtype=dtype)
         if t.shape == (batch_size, seq_len):
             return t
+        if t.dim() == 2 and t.shape[0] != batch_size:
+            # Extra rows would be silently dropped and missing rows would raise a bare
+            # IndexError below -- both are caller contract errors.
+            raise ValueError(f'2D alignment input has {t.shape[0]} rows but the mask batch is '
+                             f'{batch_size}: {tuple(t.shape)} vs mask {tuple(mask.shape)}')
         # Fall through to the list path (row-wise scatter).
         ragged = [t[i] for i in range(min(batch_size, t.shape[0]))]
 
@@ -63,12 +105,31 @@ def align_logps_to_mask(
             continue
         vals = torch.as_tensor(sample, dtype=dtype, device=device).flatten()
         n = int(vals.numel())
-        if n == len(pos):
+        n_pos = len(pos)
+        last_pos = int(pos[-1].item())
+        if n == 1 and broadcast_scalar:
+            # Scalar form broadcast to every masked position (loss side: n_sample == 1).
+            result[i, pos] = vals[0]
+        elif n == n_pos:
+            # Response-only form (e.g. old_logps from vLLM).
             result[i, pos] = vals
         elif n >= seq_len:
+            # Padded full-sequence form: select the masked positions.
             result[i, pos] = vals[:seq_len][mask[i]]
-        elif n > 0:
-            result[i, pos[:n]] = vals[:n]
+        elif n > 0 and last_pos < n:
+            # Unpadded full-sequence form (same contract as GRPOLoss._pad_and_align_to_batch):
+            # select the masked positions.
+            result[i, pos] = vals[pos]
+        else:
+            # Shorter than the farthest masked position: unusable for every consumer.
+            if strict:
+                # Fail loud exactly like GRPOLoss._raise_alignment_mismatch -- silent zeros
+                # would compute ratios on tokens the loss never optimises.
+                raise AssertionError(f'data/mask length mismatch at sample {i}: '
+                                     f'n_pos={n_pos}, n_sample={n}, seq_len={seq_len} '
+                                     '(expected n_sample == n_pos for response-only form, or all masked positions '
+                                     'to exist in the per-sample full-sequence form)')
+            # Reconciliation lane: leave zeros so the coverage mask reports the gap.
     return result
 
 
@@ -187,11 +248,9 @@ def get_modules_to_not_convert(model):
 def get_llm_model(model, *, model_meta=None, inner_backbone: bool = True):
     """Best-effort extraction of the LLM module from a (possibly wrapped) model.
 
-    This mirrors the common pattern used by Swift/PEFT/Accelerate stacks:
-    - unwrap parallel wrappers (DDP/FSDP/Accelerate)
-    - unwrap PEFT/Swift wrappers (if present)
-    - use `model_meta.model_arch.language_model` to locate the LLM in multimodal models
-    - optionally return the inner backbone (e.g. `QwenModel`/`LlamaModel`) via `.model`
+    Unwraps parallel (DDP/FSDP/Accelerate) and PEFT/Swift wrappers, locates the LLM via
+    ``model_meta.model_arch.language_model``, and optionally returns the inner backbone
+    (e.g. ``QwenModel``/``LlamaModel``) via ``.model``.
     """
     # 1) Unwrap parallel wrappers (Accelerate).
     try:

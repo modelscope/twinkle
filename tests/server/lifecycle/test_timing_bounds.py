@@ -1,13 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Timing guards for the lifecycle constants.
-
-- a single Submit_Endpoint's server-side duration is bounded by the
-  Inline_Fast_Path window + 1s and is INDEPENDENT of how long the task itself runs. This
-  is the spec's core benefit claim and was previously the only property with no automated
-  guard.
-- The retrieve poll interval is a single shared declaration, is strictly
-  inside the Long_Poll_Window, and is deliberately FIXED (see the measurement recorded in
-  ``poll_config`` and in the test below).
+"""Timing guards: submit duration is bounded by the inline window + 1s and independent
+of task duration; the retrieve poll interval is one shared fixed declaration inside the window.
 """
 from __future__ import annotations
 
@@ -19,10 +12,10 @@ import pytest
 
 ray = pytest.importorskip('ray')
 
-from twinkle.server.lifecycle.poll_config import long_poll_window, retrieve_poll_interval  # noqa: E402
-from twinkle.server.state import ServerState                              # noqa: E402
-from twinkle.server.config.task_queue import TaskQueueConfig        # noqa: E402
-from twinkle.server.task_queue.mixin import TaskQueueMixin          # noqa: E402
+from twinkle_server.lifecycle.poll_config import long_poll_window, retrieve_poll_interval  # noqa: E402
+from twinkle_server.state import ServerState                              # noqa: E402
+from twinkle_server.config.task_queue import TaskQueueConfig        # noqa: E402
+from twinkle_server.task_queue.mixin import TaskQueueMixin          # noqa: E402
 
 _WINDOW = 0.05
 
@@ -48,10 +41,8 @@ async def test_submit_duration_is_bounded_and_task_duration_independent():
         return {'loss': 1.0}
 
     try:
-        # Warm up first: the very first submit pays for creating the detached state actor
-        # and starting the ComputeWorker (~10s on a cold Ray). That cost is not part of the
-        # submit path this test is about, and timing it made the test pass or fail depending
-        # on whether an earlier test in the directory had already warmed the backend.
+        # Warm up first: the first submit pays ~10s of cold-Ray state-actor/ComputeWorker
+        # startup, which is not part of the submit path under test.
         await h.submit_and_peek(lambda: fast(), task_type='warmup')
 
         started = time.monotonic()
@@ -75,19 +66,14 @@ def test_poll_interval_satisfies_the_constant_chain():
 
 
 def test_both_retrieve_endpoints_share_one_interval_declaration():
-    """One declaration point, and no endpoint reading os.environ on its own.
+    """One declaration point, no endpoint reading os.environ on its own; the interval is FIXED.
 
-    Also pins the measured decision: a FIXED interval, not exponential backoff. The
-    backoff variant was implemented, measured on real PPU hardware, and reverted --
-    control-plane ops (0.00-0.09s) never reach retrieve because the 50ms inline window
-    absorbs them, while ``forward_backward`` lands at 0.52-0.65s where a 0.05->1.0s
-    doubling schedule checks at 0.80 instead of the fixed schedule's 0.55, costing ~22%
-    per step. If backoff is ever reintroduced, it needs a ceiling around 0.2s and an
-    explicit decision to pay 2.5x the poll rate.
+    Backoff costs ~22% per step on forward_backward (measured on PPU); if reintroduced it
+    needs a ceiling around 0.2s and an explicit decision to pay 2.5x the poll rate.
     """
-    import twinkle.server.gateway.tinker_handlers as tinker_h
-    import twinkle.server.gateway.twinkle_handlers as twinkle_h
-    from twinkle.server.lifecycle import poll_config
+    import twinkle_server.gateway.tinker_handlers as tinker_h
+    import twinkle_server.gateway.twinkle_handlers as twinkle_h
+    from twinkle_server.lifecycle import poll_config
 
     assert not hasattr(poll_config, 'initial_poll_interval'), 'backoff was reverted by measurement'
     assert not hasattr(poll_config, 'max_poll_interval'), 'backoff was reverted by measurement'
@@ -99,17 +85,11 @@ def test_both_retrieve_endpoints_share_one_interval_declaration():
 
 
 def test_gateway_guard_warns_once_per_value_not_once_per_request(monkeypatch):
-    """The poll-window guard must be audible but not spam.
+    """The poll-window guard warns once per offending value, not per request (hot path).
 
-    ``long_poll_window()`` runs on the hot path of both retrieve endpoints, not only at
-    startup, so an unguarded warning would repeat on every retrieve request (~2/s during
-    training). It must fire for a misconfigured value, stay silent on repeats of that same
-    value, and speak up again when the value changes to a different offending one.
-
-    Counts calls on a stub logger rather than using ``caplog``: ``get_logger()`` sets
-    ``propagate = False``, so records never reach the root handler caplog installs.
+    Count on a stub logger: get_logger() sets propagate=False, so caplog never sees records.
     """
-    from twinkle.server.lifecycle import poll_config
+    from twinkle_server.lifecycle import poll_config
 
     class _Counter:
         def __init__(self):

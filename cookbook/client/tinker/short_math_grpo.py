@@ -15,7 +15,7 @@
 #      d. Train on sampled data weighted by advantages
 #      e. Optimizer step
 #
-# The server must be running first (see server.py and server_config.yaml).
+# Start the server with `twinkle-server launch -c cookbook/client/server/transformer/server_config.yaml`.
 # Requires both model and sampler services to be configured.
 import gc
 import numpy as np
@@ -24,7 +24,7 @@ import re
 from tinker import types
 from typing import List, Tuple, Dict, Any
 
-from twinkle import init_tinker_client
+from twinkle_client import init_tinker_client
 from twinkle import get_logger
 from twinkle.advantage import GRPOAdvantage
 from twinkle.dataloader import DataLoader

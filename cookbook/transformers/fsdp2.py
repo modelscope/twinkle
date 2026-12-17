@@ -7,7 +7,6 @@ from torch.optim import Muon  # PyTorch 2.9+; matrix-orthogonalized momentum opt
 
 import twinkle
 from twinkle import DeviceMesh, get_device_placement, get_logger
-from twinkle.cli import CLI
 from twinkle.dataloader import DataLoader
 from twinkle.dataset import Dataset, DatasetMeta
 from twinkle.model import TransformersModel
@@ -16,20 +15,48 @@ from twinkle.utils.framework import Torch
 from twinkle.kernel import kernelize
 
 logger = get_logger()
-args = CLI.from_args()
 
-device_mesh = DeviceMesh.from_sizes(fsdp_size=args.infra.fsdp_size, dp_size=args.infra.dp_size)
-twinkle.initialize(mode=args.infra.mode, global_device_mesh=device_mesh)
+# Cookbook configuration.
+FSDP_SIZE = 2
+DP_SIZE = 4
+MODE = 'local'
+DATASET_ID = 'ms://swift/self-cognition'
+TEMPLATE_CLS = 'Qwen3_5Template'
+MODEL_ID = 'ms://Qwen/Qwen3.5-4B'
+MAX_LENGTH = 8192
+TRUNCATION_STRATEGY = 'raise'
+MODEL_NAME = 'twinkle大模型'
+MODEL_AUTHOR = 'ModelScope社区'
+OUTPUT_DIR = './output/fsdp2'
+ADAPTER_NAME = 'default'
+EVAL_SAMPLES = 100
+BATCH_SIZE = 8
+TRAIN_SAMPLES = 1000
+ENABLE_LIGER = False
+ENABLE_FUSED_CE = True
+LORA_CONFIG = {'target_modules': 'all-linear', 'r': 8, 'lora_alpha': 32, 'lora_dropout': 0.05}
+GRADIENT_ACCUMULATION_STEPS = 2
+LEARNING_RATE = 0.0001
+SCHEDULER_CLS = 'CosineWarmupScheduler'
+NUM_WARMUP_STEPS = 5
+RESUME_FROM_CHECKPOINT = None
+RESUME_ONLY_MODEL = False
+IGNORE_DATA_SKIP = False
+EVAL_INTERVAL = 40
+LOG_INTERVAL = 20
+
+device_mesh = DeviceMesh.from_sizes(fsdp_size=FSDP_SIZE, dp_size=DP_SIZE)
+twinkle.initialize(mode=MODE, global_device_mesh=device_mesh)
 
 
 def build_dataset(num_samples: int) -> Dataset:
-    dataset = Dataset(dataset_meta=DatasetMeta(args.dataset.dataset_id, data_slice=range(num_samples)))
-    dataset.set_template(args.template.template_cls, model_id=args.model.model_id,
-                        max_length=args.template.max_length,
-                        truncation_strategy=args.template.truncation_strategy)
+    dataset = Dataset(dataset_meta=DatasetMeta(DATASET_ID, data_slice=range(num_samples)))
+    dataset.set_template(TEMPLATE_CLS, model_id=MODEL_ID,
+                        max_length=MAX_LENGTH,
+                        truncation_strategy=TRUNCATION_STRATEGY)
     dataset.map(SelfCognitionProcessor(
-        args.extra.get('model_name', 'twinkle大模型'),
-        args.extra.get('model_author', 'ModelScope社区'),
+        MODEL_NAME,
+        MODEL_AUTHOR,
     ))
     dataset.encode()
     return dataset
@@ -38,16 +65,16 @@ def build_dataset(num_samples: int) -> Dataset:
 def save_checkpoint(model: TransformersModel, checkpoint_name: str, dataloader: DataLoader):
     model.save(
         checkpoint_name,
-        output_dir=args.training.output_dir,
-        adapter_name=args.lora.adapter_name,
+        output_dir=OUTPUT_DIR,
+        adapter_name=ADAPTER_NAME,
         save_optimizer=True,
         consumed_train_samples=dataloader.get_state()['consumed_train_samples'],
     )
 
 
 def evaluate(model):
-    eval_samples = args.training.eval_samples or 100
-    dataloader = DataLoader(dataset=build_dataset(eval_samples), batch_size=args.training.batch_size)
+    eval_samples = EVAL_SAMPLES or 100
+    dataloader = DataLoader(dataset=build_dataset(eval_samples), batch_size=BATCH_SIZE)
     for batch in tqdm(dataloader):
         model.forward_only(inputs=batch)
         model.calculate_loss()
@@ -55,10 +82,10 @@ def evaluate(model):
 
 
 def train():
-    train_samples = args.training.train_samples or 1000
+    train_samples = TRAIN_SAMPLES or 1000
     dataset = build_dataset(train_samples)
-    dataloader = DataLoader(dataset=dataset, batch_size=args.training.batch_size)
-    model = TransformersModel(model_id=args.model.model_id)
+    dataloader = DataLoader(dataset=dataset, batch_size=BATCH_SIZE)
+    model = TransformersModel(model_id=MODEL_ID)
     # Discover the actual decoder-layer class name(s) from the live model — the
     # ``model_type.title() + 'DecoderLayer'`` heuristic misnames MoE models
     # (e.g. ``qwen3_5_moe`` -> ``Qwen3_5_MoeDecoderLayer`` vs the real
@@ -67,7 +94,7 @@ def train():
                   if type(m).__name__.endswith('DecoderLayer')}
     model.model._no_split_modules = list(discovered) or [model.model.config.model_type.title() + 'DecoderLayer']
     # Kernel mode: torch (TWINKLE_TORCH_BASELINE=1, no fusion) | npu (default,
-    # CANN + FLA via DEFAULT_KERNEL_CONFIG). `--enable-liger` gates the fused-CE
+    # CANN + FLA via DEFAULT_KERNEL_CONFIG). `ENABLE_LIGER` gates the fused-CE
     # loss below; per-layer kernels stay on CANN on NPU (the default config's
     # npu-first chains), matching the old npu+liger mode after CANN preference.
     # To force Liger per-layer kernels, pass a custom mapping with liger-first
@@ -76,22 +103,21 @@ def train():
     if not _torch_baseline:
         model = kernelize(model)
 
-    # `--enable-liger` gates ONLY the fused-CE loss here — per-layer kernels
+    # `ENABLE_LIGER` gates ONLY the fused-CE loss here — per-layer kernels
     # above come from kernelize(model)'s default config regardless of the flag.
     # With `enable_fused_ce=True` (default) it enables the
-    # LigerFusedLinearCrossEntropyLoss, which skips the lm_head GEMM so the
-    # (B,T,V) logits tensor is never materialised; the forward then runs under
-    # task='fused_lm_ce' (TransformersFusedCEPatch). Pass `--no-fused-ce` to
+    # LigerFusedLinearCrossEntropyLoss, whose ``fused_lm_head`` flag makes every forward
+    # skip the lm_head GEMM (TransformersFusedCEPatch), so the (B,T,V) logits tensor is
+    # never materialised; no task switch is involved. Pass `ENABLE_FUSED_CE = False` to
     # keep the standard CE loss. The loss is device-agnostic: on NPU/CUDA it
     # auto-falls-back to materialised CE if the fused kernel raises for a
     # given shape (defensive).
-    _use_fused_ce = args.model.enable_liger and args.model.enable_fused_ce
-    _task = 'fused_lm_ce' if _use_fused_ce else 'causal_lm'
+    _use_fused_ce = ENABLE_LIGER and ENABLE_FUSED_CE
 
-    lora_config = LoraConfig(**args.get_lora_args())
+    lora_config = LoraConfig(**LORA_CONFIG)
     model.add_adapter_to_model(
-        args.lora.adapter_name, lora_config,
-        gradient_accumulation_steps=args.training.gradient_accumulation_steps)
+        ADAPTER_NAME, lora_config,
+        gradient_accumulation_steps=GRADIENT_ACCUMULATION_STEPS)
     # Muon optimizes 2D hidden-layer weight matrices via Newton-Schulz orthogonalization.
     # In LoRA training the trainable params are exclusively lora_A / lora_B (both 2D),
     # so Muon applies cleanly without an AdamW fallback for 1D params.
@@ -99,34 +125,34 @@ def train():
     # lr / weight_decay tuned for AdamW can be reused directly (Moonshot Muon recipe).
     model.set_optimizer(
         optimizer_cls=Muon,
-        lr=args.optimizer.learning_rate,
+        lr=LEARNING_RATE,
         adjust_lr_fn='match_rms_adamw',
     )
 
     # Add LRScheduler for lora `default`
     model.set_lr_scheduler(
-        scheduler_cls=args.scheduler.scheduler_cls,
-        num_warmup_steps=args.scheduler.num_warmup_steps,
+        scheduler_cls=SCHEDULER_CLS,
+        num_warmup_steps=NUM_WARMUP_STEPS,
         num_training_steps=len(dataloader))
     if _use_fused_ce:
-        model.set_loss('LigerFusedLinearCrossEntropyLoss', adapter_name=args.lora.adapter_name,
+        model.set_loss('LigerFusedLinearCrossEntropyLoss', adapter_name=ADAPTER_NAME,
                        reduction='sum')
 
-    if args.training.resume_from_checkpoint:
-        checkpoint_path = Path(args.training.resume_from_checkpoint).expanduser().resolve()
+    if RESUME_FROM_CHECKPOINT:
+        checkpoint_path = Path(RESUME_FROM_CHECKPOINT).expanduser().resolve()
         progress = model.resume_from_checkpoint(
             str(checkpoint_path),
-            resume_only_model=args.training.resume_only_model,
-            adapter_name=args.lora.adapter_name)
-        if not args.training.ignore_data_skip:
+            resume_only_model=RESUME_ONLY_MODEL,
+            adapter_name=ADAPTER_NAME)
+        if not IGNORE_DATA_SKIP:
             dataloader.resume_from_checkpoint(progress['consumed_train_samples'])
 
     logger.info(get_device_placement())
     logger.info(model.get_train_configs())
     logger.info(f'Total steps: {len(dataloader)}')
-    optimizer_group = model.optimizer_group[args.lora.adapter_name]
+    optimizer_group = model.optimizer_group[ADAPTER_NAME]
     best_loss = float('inf')
-    eval_interval = args.training.eval_interval or 40
+    eval_interval = EVAL_INTERVAL or 40
     if _use_fused_ce:
         # One-time cross-rank + device drain before the first fused-CE step.
         # Under accelerate-FSDP2 the first forward lazily runs fully_shard init
@@ -150,10 +176,10 @@ def train():
             torch.cuda.synchronize()
         logger.info('[fsdp2] fused-CE: pre-loop barrier+device-sync drain applied')
     for batch in dataloader:
-        model.forward_backward(inputs=batch, task=_task)
+        model.forward_backward(inputs=batch)
         model.clip_grad_and_step()
         cur_step = optimizer_group.cur_step
-        if cur_step % args.training.log_interval == 0:
+        if cur_step % LOG_INTERVAL == 0:
             metric = model.calculate_metric(is_training=True)
             logger.info(f'Current is step {cur_step} of {len(dataloader)}, metric: {metric}')
         if cur_step > 0 and cur_step % eval_interval == 0:

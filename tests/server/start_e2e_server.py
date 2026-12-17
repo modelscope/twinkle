@@ -1,19 +1,6 @@
-"""Manual PPU E2E helper; it is not a pytest test or CI entry point.
-
-One-click: restart Ray cluster + launch Twinkle server + wait until ready.
-
-Usage:
-    python start_e2e_server.py                         # default config (transformers LoRA)
-    python start_e2e_server.py --variant megatron-full-tp2pp2
-    python start_e2e_server.py --variant full --set device_mesh.fsdp_size=2 --set device_mesh.dp_size=null
-    python start_e2e_server.py --config my_config.yaml # fully custom config
-    python start_e2e_server.py --kill-only             # just kill everything
-
-Variants are generated from the two base configs by patching the model
-application's ``args`` (see VARIANTS); ``--set key.path=value`` adds ad-hoc
-overrides on top (value parsed as YAML; ``null`` deletes the key). The
-generated file is written to tests/server/config/_generated_e2e.yaml.
-"""
+# Copyright (c) ModelScope Contributors. All rights reserved.
+"""Manual PPU E2E helper (not a pytest test or CI entry point): restart Ray, launch the
+Twinkle server, wait until ready; --variant/--set write tests/server/config/_generated_e2e.yaml."""
 import argparse
 import os
 import signal
@@ -32,8 +19,7 @@ RAY_TEMP_DIR = "/mnt/nas2/yunlin.myl/ray_logs"
 SERVER_LOG = os.path.join(WORKDIR, "server_e2e.log")
 
 # ── Config variants ──
-# Each variant = (base config, {dotted path in model app args: value}).
-# A value of None deletes the key (e.g. to swap device_mesh dimensions).
+# Each variant = (base config, {dotted args path: value}); None deletes the key.
 TRANSFORMERS_BASE = "tests/server/config/server_config_4b_e2e.yaml"
 MEGATRON_BASE = "tests/server/config/server_config_4b_e2e_megatron.yaml"
 _FULL = {
@@ -114,10 +100,10 @@ def run(cmd, env=None, check=True):
 
 
 def kill_server():
-    """Kill any existing twinkle.server processes."""
+    """Kill any existing twinkle_server processes."""
     print("[1/4] Killing existing Twinkle server processes...")
     result = subprocess.run(
-        "ps aux | grep 'twinkle.server' | grep -v grep | awk '{print $2}'",
+        "ps aux | grep 'twinkle_server' | grep -v grep | awk '{print $2}'",
         shell=True, capture_output=True, text=True
     )
     pids = result.stdout.strip().split()
@@ -162,7 +148,7 @@ def launch_server(config: str):
         print(f"    ERROR: config not found: {config_path}", file=sys.stderr)
         sys.exit(1)
 
-    cmd = f"{PYTHON} -m twinkle.server launch --config {config_path}"
+    cmd = f"{PYTHON} -m twinkle_server launch --config {config_path}"
     log_fd = open(SERVER_LOG, "w")
     subprocess.Popen(
         cmd, shell=True, cwd=WORKDIR, stdout=log_fd, stderr=log_fd,

@@ -1,19 +1,8 @@
 #!/usr/bin/env python
-"""Test weight sync with Qwen3-30B-A3B-Base (MoE ~30B params).
+# Copyright (c) ModelScope Contributors. All rights reserved.
 
-Verifies:
-  1. Streaming weight sync does NOT OOM on rollout GPUs.
-  2. vllm_tp > 1 does NOT hang during sync.
-
-Usage:
-    # Test: 2 model GPUs + 2 sampler GPUs, TP=2
-    CUDA_VISIBLE_DEVICES=0,1,2,3 python tests/sampler/test_30b_weight_sync.py \
-        --model-gpus 2 --sampler-gpus 2 --vllm-tp 2
-
-    # Test: 4 model GPUs + 4 sampler GPUs, TP=1
-    python tests/sampler/test_30b_weight_sync.py \
-        --model-gpus 4 --sampler-gpus 4 --vllm-tp 1
-"""
+"""Streaming weight sync on a ~30B MoE must not OOM or hang; the model weights must already
+be cached locally (override via TEST_MODEL_ID)."""
 import argparse
 import datetime
 import os
@@ -26,6 +15,36 @@ os.environ['VLLM_LOGGING_LEVEL'] = 'WARNING'
 os.environ['NCCL_CUMEM_ENABLE'] = '0'
 
 MODEL_ID = os.environ.get('TEST_MODEL_ID', 'Qwen/Qwen3-30B-A3B-Base')
+
+# Needs 3 GPUs at the pytest defaults (2 model + 1 sampler); the 30B MoE weights must
+# already be cached -- this suite does not download 60GB in CI.
+SKIP_MODEL_DOWNLOAD = os.getenv('SKIP_MODEL_DOWNLOAD', 'false').lower() == 'true'
+
+
+def _model_cached():
+    try:
+        from modelscope.hub.snapshot_download import snapshot_download
+        return bool(snapshot_download(MODEL_ID, local_files_only=True))
+    except Exception:
+        return False
+
+
+pytestmark = [
+    pytest.mark.slow,
+    pytest.mark.accel(3),
+    pytest.mark.skipif(SKIP_MODEL_DOWNLOAD or not _model_cached(),
+                       reason='30B MoE weights not cached (or SKIP_MODEL_DOWNLOAD set)'),
+]
+
+
+@pytest.fixture(autouse=True)
+def _twinkle_ray_isolation():
+    # twinkle.initialize is once-per-process (first-write-wins groups/placements); release
+    # everything after each test so the next initialize builds its own topology.
+    yield
+    import twinkle
+    twinkle.shutdown()
+
 
 # For MoE models, vLLM does not support LoRA on expert layers.
 # Only target attention QKV + output projection.
@@ -48,7 +67,6 @@ def get_model_path():
     return MODEL_ID
 
 
-@pytest.mark.skip(reason='Requires 4+ GPUs and 30B model, run manually: python tests/sampler/test_30b_weight_sync.py')
 def test_weight_sync(model_gpus: int = 2, sampler_gpus: int = 1, vllm_tp: int = 1):
     from peft import LoraConfig
 
@@ -145,9 +163,11 @@ def test_weight_sync(model_gpus: int = 2, sampler_gpus: int = 1, vllm_tp: int = 
 
     # Base model sync
     sync_start = time.time()
-    manager.sync_weights()
-    # lora
-    manager.sync_weights()
+    # An enable_lora receiver takes merge_and_sync=False: the first call syncs the base, later
+    # calls sync only the LoRA delta; merged canonical names are not exposed by the receiver.
+    manager.sync_weights(merge_and_sync=False)
+    # lora-only incremental
+    manager.sync_weights(merge_and_sync=False)
     base_time = time.time() - sync_start
     log(f'  Base weight sync completed in {base_time:.2f}s')
 
@@ -164,6 +184,7 @@ def test_weight_sync(model_gpus: int = 2, sampler_gpus: int = 1, vllm_tp: int = 
     responses = sampler.sample(traj, SamplingParams(max_tokens=32, temperature=0.0))
     if callable(responses):
         responses = responses()
+    texts = []
     for response in responses:
         if response and response.sequences:
             tokens = response.sequences[0].tokens
@@ -172,12 +193,15 @@ def test_weight_sync(model_gpus: int = 2, sampler_gpus: int = 1, vllm_tp: int = 
             from modelscope import AutoTokenizer
             tok = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
             text = tok.decode(tokens, skip_special_tokens=True)
+            texts.append(text)
             log(f"  Output: '{text[:200]}'")
 
     log('\n--- PASS: Weight sync completed without OOM or hang ---')
     log(f'  Base sync: {base_time:.2f}s, LoRA sync: {lora_time:.2f}s')
     sampler.shutdown()
-    return True
+    assert base_time > 0, base_time  # a real sync was timed; reaching here IS the rest of the check
+    # Require decoded text: a sync that left the engine mute must not pass.
+    assert any(t.strip() for t in texts), 'no decoded text after sync — the sampler produced nothing'
 
 
 def main():

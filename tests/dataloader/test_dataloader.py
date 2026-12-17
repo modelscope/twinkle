@@ -26,6 +26,15 @@ def _disable_process_pool(monkeypatch):
     monkeypatch.setattr(_hub_module, '_executor', mock_executor)
 
 
+@pytest.fixture(autouse=True)
+def _pin_cpu_local_device(monkeypatch):
+    # Pin Platform.get_local_device to CPU: on a GPU host it resolves to cuda even under
+    # CUDA_VISIBLE_DEVICES=''; collation/padding/sampler ordering is device-agnostic.
+    import torch
+    from twinkle.utils.platforms import Platform
+    monkeypatch.setattr(Platform, 'get_local_device', lambda *args, **kwargs: torch.device('cpu'))
+
+
 TEST_DATA_DIR = Path(__file__).parent.parent / 'dataset' / 'test_data'
 SKIP_MODEL_DOWNLOAD = os.getenv('SKIP_MODEL_DOWNLOAD', 'false').lower() == 'true'
 
@@ -155,9 +164,9 @@ class TestDataCollator:
         assert 'attention_mask' in batch_right
 
 
-class TestDeviceMeshSampler:
+class TestShardedBatchSampler:
 
-    def test_device_mesh_sampler_basic(self):
+    def test_sharded_batch_sampler_basic(self):
         csv_path = str(TEST_DATA_DIR / 'test.csv')
         dataset = Dataset(dataset_meta=DatasetMeta(dataset_id=csv_path))
 
@@ -169,7 +178,7 @@ class TestDeviceMeshSampler:
         assert len(batches) > 0
 
     @pytest.mark.skipif(SKIP_MODEL_DOWNLOAD, reason='Skipping tests that require model download')
-    def test_device_mesh_sampler_with_encode(self):
+    def test_sharded_batch_sampler_with_encode(self):
         csv_path = str(TEST_DATA_DIR / 'test.csv')
         dataset = Dataset(dataset_meta=DatasetMeta(dataset_id=csv_path))
         dataset.map(convert_to_messages)
@@ -225,11 +234,12 @@ class TestResumeSkip:
         texts = [item['text'] for batch in batches for item in batch]
         assert texts[0] == 'Another example'
 
-    def test_dataloader_warns_when_skip_requested_for_iterable_dataset(self, recwarn):
+    def test_dataloader_fast_forwards_when_skip_requested_for_iterable_dataset(self):
         dataset = _InMemoryIterableDataset(_build_resume_rows())
         dataloader = DataLoader(dataset=dataset, batch_size=2, num_workers=0)
 
         dataloader.skip_consumed_samples(2)
-        next(iter(dataloader))
+        batches = list(dataloader)
 
-        assert 'does not support consumed-data skipping' in str(recwarn.pop(UserWarning).message)
+        texts = [item['text'] for batch in batches for item in batch]
+        assert texts[0] == 'Another example'

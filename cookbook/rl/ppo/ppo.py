@@ -13,7 +13,6 @@ import twinkle
 from twinkle import DeviceGroup, DeviceMesh, get_device_placement, get_logger
 from twinkle.advantage import GAEAdvantage
 from twinkle.checkpoint_engine import CheckpointEngineManager
-from twinkle.cli import CLI
 from twinkle.data_format import SamplingParams
 from twinkle.dataloader import DataLoader
 from twinkle.dataset import Dataset, DatasetMeta
@@ -21,30 +20,38 @@ from twinkle.metric import CompletionRewardMetric, PPOMetric, PPOValueMetric
 from twinkle.model import TransformersModel, TransformersValueModel
 from twinkle.processor import InputProcessor
 from twinkle.preprocessor.llm import GSM8KProcessor
-from twinkle.reward import GSM8KAccuracyReward, GSM8KFormatReward
+from twinkle.reward import GSM8KAccuracyReward, GSM8KFormatReward, RewardShape
 from twinkle.sampler import vLLMSampler
+from twinkle.utils import KLEstimator
 
 logger = get_logger()
-args = CLI.from_args()
 
-MODEL_ID = args.model.model_id or 'ms://Qwen/Qwen3.5-4B'
-POLICY_GPUS = args.infra.model_gpus or 4
-CRITIC_GPUS = args.infra.critic_model_gpus or 4
-SAMPLER_GPUS = args.infra.sampler_gpus or 4
+# Cookbook configuration.
+EPSILON = 0.2
+ENTROPY_COEF = 0.0
+VALUE_CLIP = 0.2
+GAMMA = 1.0
+GAE_LAMBDA = 0.95
+NORMALIZE_ADVANTAGES = True
+KL_COEF = 0.01
+
+MODEL_ID = 'ms://Qwen/Qwen3.5-4B'
+POLICY_GPUS = 4
+CRITIC_GPUS = 4
+SAMPLER_GPUS = 4
 NUM_GPUS = POLICY_GPUS + CRITIC_GPUS + SAMPLER_GPUS
-NUM_GENERATIONS = args.rl.num_generations or 4
-MAX_NEW_TOKENS = args.sampling.max_tokens or 1024
-POLICY_LR = args.optimizer.learning_rate or 1e-5
-CRITIC_LR = args.rl.critic_learning_rate
-MAX_STEPS = args.training.max_steps or 200
-BATCH_SIZE = args.training.batch_size or 4
-MINI_BATCH_SIZE = args.training.mini_batch_size or 4
-MICRO_BATCH_SIZE = args.training.micro_batch_size or 1
-# Number of policy/value updates over each rollout batch.  Reuse the common
-# training argument whaohile preserving PPO's historical default.
-PPO_EPOCHS = args.training.num_train_epochs if args.training.num_train_epochs is not None else 4
-SAVE_STEPS = args.training.save_steps or 50
-ADAPTER_NAME = args.lora.adapter_name or 'default'
+NUM_GENERATIONS = 2
+MAX_NEW_TOKENS = 1024
+POLICY_LR = 1e-05
+CRITIC_LR = 1e-05
+MAX_STEPS = 200
+BATCH_SIZE = 4
+MINI_BATCH_SIZE = 4
+MICRO_BATCH_SIZE = 1
+# Number of passes over each rollout batch.
+PPO_EPOCHS = 4
+SAVE_STEPS = 50
+ADAPTER_NAME = 'default'
 
 
 def create_gsm8k_dataset():
@@ -59,29 +66,6 @@ def compute_rewards(trajectories: List[Dict[str, Any]]) -> Tuple[List[float], Li
     accuracy = GSM8KAccuracyReward()(trajectories)
     formatting = GSM8KFormatReward()(trajectories)
     return [a + f for a, f in zip(accuracy, formatting)], formatting, accuracy
-
-
-def response_rows(full_values, trajectories) -> List[List[float]]:
-    """Extract response-token rows from collected model outputs."""
-    import torch
-
-    value_rows = []
-    tensors = full_values if isinstance(full_values, list) else [full_values]
-    for tensor in tensors:
-        if tensor is None:
-            continue
-        tensor = torch.as_tensor(tensor)
-        if tensor.dim() == 1:
-            tensor = tensor.unsqueeze(0)
-        value_rows.extend(tensor)
-    if len(value_rows) != len(trajectories):
-        raise ValueError(f'model output batch mismatch: {len(value_rows)} rows for {len(trajectories)} trajectories')
-
-    rows = []
-    for value_row, trajectory in zip(value_rows, trajectories):
-        mask = torch.as_tensor(trajectory['labels'], device=value_row.device) != -100
-        rows.append(value_row[:mask.numel()][mask].detach().float().cpu().tolist())
-    return rows
 
 
 def main():
@@ -110,11 +94,11 @@ def main():
     policy.set_lr_scheduler('CosineAnnealingLR', T_max=MAX_STEPS, eta_min=0)
     policy.set_loss(
         'PPOLoss',
-        epsilon=args.loss.epsilon,
-        entropy_coef=args.loss.entropy_coef,
+        epsilon=EPSILON,
+        entropy_coef=ENTROPY_COEF,
         loss_agg_mode='token-mean',
     )
-    policy.add_metric(PPOMetric, epsilon=args.loss.epsilon)
+    policy.add_metric(PPOMetric, epsilon=EPSILON)
     policy.set_processor(InputProcessor)
     policy.set_template('Qwen3_5Template', model_id=MODEL_ID)
 
@@ -122,8 +106,8 @@ def main():
         model_id=MODEL_ID, device_mesh=critic_mesh, remote_group='critic')
     critic.set_optimizer('AdamW', lr=CRITIC_LR)
     critic.set_lr_scheduler('CosineAnnealingLR', T_max=MAX_STEPS, eta_min=0)
-    critic.set_loss('PPOValueLoss', epsilon=args.loss.value_clip)
-    critic.add_metric(PPOValueMetric, epsilon=args.loss.value_clip)
+    critic.set_loss('PPOValueLoss', epsilon=VALUE_CLIP)
+    critic.add_metric(PPOValueMetric, epsilon=VALUE_CLIP)
     critic.set_processor(InputProcessor)
     critic.set_template('Qwen3_5Template', model_id=MODEL_ID)
 
@@ -148,7 +132,8 @@ def main():
         device_mesh=policy_mesh,
         remote_group='policy',
     )
-    gae = GAEAdvantage(args.rl.gamma, args.rl.gae_lambda, args.rl.normalize_advantages)
+    gae = GAEAdvantage(gamma=GAMMA, gae_lambda=GAE_LAMBDA, normalize=NORMALIZE_ADVANTAGES)
+    kl, reward_shape = KLEstimator(), RewardShape()
     reward_metric = CompletionRewardMetric()
     sampling_params = SamplingParams(max_tokens=MAX_NEW_TOKENS, num_samples=1, logprobs=1)
 
@@ -178,19 +163,16 @@ def main():
                 rewards={'total': rewards, 'format': format_rewards, 'accuracy': accuracy_rewards},
             )
 
-            reference = policy.forward_only(inputs=trajectories, disable_lora=True)
-            ref_logps = response_rows(reference['logps'], trajectories)
-            critic_outputs = critic.forward_only(inputs=trajectories)
-            old_values = response_rows(critic_outputs['values'], trajectories)
-            token_rewards = gae.build_token_rewards(
-                rewards, lengths, old_logps=old_logps, ref_logps=ref_logps, kl_coef=args.rl.kl_coef)
-            max_len = max(lengths)
-            padded_rewards = [row + [0.0] * (max_len - len(row)) for row in token_rewards]
-            padded_values = [row + [0.0] * (max_len - len(row)) for row in old_values]
-            masks = [[True] * length + [False] * (max_len - length) for length in lengths]
-            advantages, returns = gae(padded_rewards, padded_values, masks=masks)
-            advantages = [advantages[i, :length].tolist() for i, length in enumerate(lengths)]
-            returns = [returns[i, :length].tolist() for i, length in enumerate(lengths)]
+            reference = policy.forward_only(
+                inputs=trajectories, disable_lora=True, output_frame='response', output_fields=('logps',))
+            ref_logps = reference['logps']
+            critic_outputs = critic.forward_only(
+                inputs=trajectories, output_frame='response', output_fields=('values',))
+            old_values = critic_outputs['values']
+            # r_t = -kl_coef * (old_logp_t - ref_logp_t), plus the sequence reward on the last token
+            token_kl = kl(old_logps, ref_logps, kind='k1', reduce='none')
+            token_rewards = reward_shape(rewards, token_kl, beta=KL_COEF, profile='token')
+            advantages, returns = gae.token_advantages(token_rewards, old_values)
 
             indices = list(range(len(trajectories)))
             for _ in range(PPO_EPOCHS):
@@ -227,8 +209,8 @@ def main():
                     break
 
             logs = reward_metric.calculate()
-            logs.update(policy.calculate_metric(is_training=True))
-            logs.update(critic.calculate_metric(is_training=True))
+            logs.update({f'policy/{key}': value for key, value in policy.calculate_metric(is_training=True).items()})
+            logs.update({f'critic/{key}': value for key, value in critic.calculate_metric(is_training=True).items()})
             rollout_step += 1
             logger.info(f'[Rollout {rollout_step}, optim step {optim_step}/{MAX_STEPS}] {logs}')
 
