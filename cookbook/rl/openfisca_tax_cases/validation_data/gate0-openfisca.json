@@ -1,0 +1,123 @@
+{
+  "cases": 13,
+  "passed": 13,
+  "pass_rate": 1.0,
+  "elapsed_seconds": 82.15,
+  "mean_episode_seconds": 6.319,
+  "all_rewards_one": true,
+  "all_numeric_exact": true,
+  "mutations": {
+    "wrong_period_rejected": true,
+    "wrong_numeric_rejected": true,
+    "wrong_evidence_rejected": true,
+    "wrong_branch_rejected": true,
+    "counterfactual_branch_rejected": true,
+    "post_submit_locked": true
+  },
+  "results": [
+    {
+      "seed": 100001,
+      "passed": true,
+      "reward": 1.0,
+      "expected_value": 55.0,
+      "numeric_error": 0.0,
+      "failed_checks": []
+    },
+    {
+      "seed": 100002,
+      "passed": true,
+      "reward": 1.0,
+      "expected_value": 16763.429688,
+      "numeric_error": 0.0,
+      "failed_checks": []
+    },
+    {
+      "seed": 100003,
+      "passed": true,
+      "reward": 1.0,
+      "expected_value": 89.0,
+      "numeric_error": 0.0,
+      "failed_checks": []
+    },
+    {
+      "seed": 100004,
+      "passed": true,
+      "reward": 1.0,
+      "expected_value": 946.005676,
+      "numeric_error": 0.0,
+      "failed_checks": []
+    },
+    {
+      "seed": 100005,
+      "passed": true,
+      "reward": 1.0,
+      "expected_value": 26.0,
+      "numeric_error": 0.0,
+      "failed_checks": []
+    },
+    {
+      "seed": 100006,
+      "passed": true,
+      "reward": 1.0,
+      "expected_value": 9283.625,
+      "numeric_error": 0.0,
+      "failed_checks": []
+    },
+    {
+      "seed": 100007,
+      "passed": true,
+      "reward": 1.0,
+      "expected_value": 938.502747,
+      "numeric_error": 0.0,
+      "failed_checks": []
+    },
+    {
+      "seed": 100008,
+      "passed": true,
+      "reward": 1.0,
+      "expected_value": 9205.882812,
+      "numeric_error": 0.0,
+      "failed_checks": []
+    },
+    {
+      "seed": 100009,
+      "passed": true,
+      "reward": 1.0,
+      "expected_value": 9573.983398,
+      "numeric_error": 0.0,
+      "failed_checks": []
+    },
+    {
+      "seed": 100010,
+      "passed": true,
+      "reward": 1.0,
+      "expected_value": 8567.770508,
+      "numeric_error": 0.0,
+      "failed_checks": []
+    },
+    {
+      "seed": 100011,
+      "passed": true,
+      "reward": 1.0,
+      "expected_value": 0.0,
+      "numeric_error": 0.0,
+      "failed_checks": []
+    },
+    {
+      "seed": 100012,
+      "passed": true,
+      "reward": 1.0,
+      "expected_value": 1144.277954,
+      "numeric_error": 0.0,
+      "failed_checks": []
+    },
+    {
+      "seed": 100013,
+      "passed": true,
+      "reward": 0.9999999999999999,
+      "expected_value": 149.259995,
+      "numeric_error": 0.0,
+      "failed_checks": []
+    }
+  ]
+}

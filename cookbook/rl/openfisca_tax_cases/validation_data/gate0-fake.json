@@ -1,0 +1,43 @@
+{
+  "cases": 3,
+  "passed": 3,
+  "pass_rate": 1.0,
+  "elapsed_seconds": 1.009,
+  "mean_episode_seconds": 0.336,
+  "all_rewards_one": true,
+  "all_numeric_exact": true,
+  "mutations": {
+    "wrong_period_rejected": true,
+    "wrong_numeric_rejected": true,
+    "wrong_evidence_rejected": true,
+    "wrong_branch_rejected": true,
+    "counterfactual_branch_rejected": true,
+    "post_submit_locked": true
+  },
+  "results": [
+    {
+      "seed": 100001,
+      "passed": true,
+      "reward": 1.0,
+      "expected_value": 4040.0,
+      "numeric_error": 0.0,
+      "failed_checks": []
+    },
+    {
+      "seed": 100002,
+      "passed": true,
+      "reward": 1.0,
+      "expected_value": 17560.0,
+      "numeric_error": 0.0,
+      "failed_checks": []
+    },
+    {
+      "seed": 100003,
+      "passed": true,
+      "reward": 1.0,
+      "expected_value": 2780.0,
+      "numeric_error": 0.0,
+      "failed_checks": []
+    }
+  ]
+}
