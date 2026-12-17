@@ -239,6 +239,66 @@ async def test_concurrent_session_touch_monotonic_heartbeat(make_state) -> None:
 
 
 @pytest.mark.asyncio
+async def test_redis_notification_fanout_and_cancel_cleanup(shared_backend, make_state, monkeypatch):
+    from twinkle_server.gateway import use_cases
+
+    monkeypatch.setattr(use_cases, 'retrieve_poll_interval', lambda: 10)
+    state = ServerState(backend=shared_backend)
+    writer = make_state()
+    await writer.store_future_status('task', 'running', None)
+    readers = [asyncio.create_task(use_cases.poll_future(state, 'task')) for _ in range(3)]
+    try:
+        async with asyncio.timeout(3):
+            while not (await shared_backend._client.pubsub_numsub(shared_backend._channel))[0][1]:
+                await asyncio.sleep(0.01)
+        readers[0].cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await readers[0]
+        assert (await shared_backend._client.pubsub_numsub(shared_backend._channel))[0][1] == 1
+        await writer.store_future_status('task', 'completed', None, result={'loss': 0.5})
+        results = await asyncio.wait_for(asyncio.gather(*readers[1:]), 2)
+        assert [r.record['result'] for r in results] == [{'loss': 0.5}] * 2
+        assert not shared_backend._waiters
+    finally:
+        for task in readers:
+            task.cancel()
+        await asyncio.gather(*readers, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('failure', ['publish', 'subscribe'])
+async def test_notification_failure_preserves_polling_with_one_connection(shared_backend, monkeypatch, failure):
+    from unittest.mock import AsyncMock
+    from redis.asyncio import Redis
+    from twinkle_server.gateway.use_cases import poll_future
+
+    shared_backend._client.connection_pool.max_connections = 1
+    state = ServerState(backend=shared_backend)
+    await state.store_future_status('task', 'running', None)
+    if failure == 'subscribe':
+        from redis.asyncio.client import PubSub
+        target, method = PubSub, 'subscribe'
+    else:
+        target, method = Redis, 'publish'
+    unavailable = AsyncMock(side_effect=ConnectionError('unavailable'))
+    monkeypatch.setattr(target, method, unavailable)
+
+    # Commit just after GET. A subscription must leave the sole state connection usable.
+    get = state.get_future
+
+    async def read_then_finish(request_id):
+        record = await get(request_id)
+        if record['status'] == 'running':
+            assert await state.store_future_status(request_id, 'completed', None, result={'loss': 0.5})
+        return record
+
+    monkeypatch.setattr(state, 'get_future', read_then_finish)
+    outcome = await asyncio.wait_for(poll_future(state, 'task'), 2)
+    unavailable.assert_awaited_once()
+    assert outcome.record['result'] == {'loss': 0.5}
+
+
+@pytest.mark.asyncio
 async def test_concurrent_future_update_no_state_regression(make_state) -> None:
     """A concurrent 'pending' write must not regress a 'completed' future;
     store_status rides update_atomic, which drops terminal-to-non-terminal writes."""
