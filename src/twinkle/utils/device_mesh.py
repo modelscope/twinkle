@@ -292,6 +292,18 @@ class DeviceMesh:
         # TODO hard coded for now
         return 'tp-cp-ep-dp-pp'
 
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, DeviceMesh):
+            return False
+        if self.mesh.shape != other.mesh.shape or self.mesh_dim_names != other.mesh_dim_names:
+            return False
+        if not np.array_equal(self.mesh, other.mesh):
+            return False
+        return (self.ep_size, self.etp_size, self.ep_fsdp_size, self.vpp_size, self.ulysses_size,
+                self.sequence_parallel, self.device_type) == (other.ep_size, other.etp_size, other.ep_fsdp_size,
+                                                              other.vpp_size, other.ulysses_size,
+                                                              other.sequence_parallel, other.device_type)
+
     def to_torch_device_mesh(self):
         import torch
         return torch.distributed.DeviceMesh(self.device_type, self.mesh, mesh_dim_names=self.mesh_dim_names)
