@@ -1218,6 +1218,15 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         def _readout(module, args, kwargs, output):
             hidden_states = output.last_hidden_state if head.encoder_backbone else output.hidden_states[-1]
             lm_logits = output.logits if head.needs_lm_logits else None
+            # The backbone's output dtype need not match its parameter dtype: under autocast the
+            # final norm runs in fp32, so a bf16 head would read fp32 hidden states. keep_fp32 heads
+            # carry fp32 parameters and upcast themselves, so aligning to the head covers both.
+            head_dtype = next((p.dtype for p in head.parameters()), None)
+            if head_dtype is not None:
+                if hidden_states.dtype != head_dtype:
+                    hidden_states = hidden_states.to(head_dtype)
+                if lm_logits is not None and lm_logits.dtype != head_dtype:
+                    lm_logits = lm_logits.to(head_dtype)
             out = head(hidden_states, lm_logits, meta)
             # Decision heads return their own ModelOutput; the seq_cls standard head returns a plain
             # tensor -- surface it as the logits dict the legacy per-token patch path produces.
@@ -3596,13 +3605,15 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                     weight = layer.weight
                     if isinstance(weight, DTensor) and not all(isinstance(p, Replicate) for p in weight.placements):
                         saved.append((layer, weight))
-                        layer.weight.data = weight.redistribute(
+                        # FSDP2 stores the DTensor AS the parameter: assigning .data would leave the
+                        # outer DTensor's placements untouched, so replace the parameter itself.
+                        layer._parameters['weight'] = weight.redistribute(
                             placements=[Replicate()] * weight.device_mesh.ndim)
         try:
             yield
         finally:
             for layer, weight in saved:
-                layer.weight.data = weight
+                layer._parameters['weight'] = weight
 
     def _get_weight_generator(
         self,
