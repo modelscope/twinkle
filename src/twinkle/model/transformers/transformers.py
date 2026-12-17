@@ -3576,6 +3576,34 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             model.unmerge_adapter()
             self._lent_merged_model = None
 
+    @contextlib.contextmanager
+    def _replicated_lora_factors(self, model):
+        """Gather sharded LoRA factors to Replicate for a merge/unmerge pair, then restore them.
+
+        peft folds an adapter in place (``base += B @ A``). Under FSDP2/EP the factors are sharded,
+        so the delta comes out Partial and DTensor refuses the in-place add onto a sharded base
+        ("no valid strategy preserves this placement"). A Replicate delta shards to the base's
+        own placement, which the in-place op supports.
+        """
+        from torch.distributed.tensor import DTensor, Replicate
+        saved = []
+        for module in model.modules():
+            for attr in ('lora_A', 'lora_B', 'lora_embedding_A', 'lora_embedding_B'):
+                bank = getattr(module, attr, None)
+                if bank is None:
+                    continue
+                for layer in bank.values():
+                    weight = layer.weight
+                    if isinstance(weight, DTensor) and not all(isinstance(p, Replicate) for p in weight.placements):
+                        saved.append((layer, weight))
+                        layer.weight.data = weight.redistribute(
+                            placements=[Replicate()] * weight.device_mesh.ndim)
+        try:
+            yield
+        finally:
+            for layer, weight in saved:
+                layer.weight.data = weight
+
     def _get_weight_generator(
         self,
         adapter_name: str = None,
@@ -3624,23 +3652,24 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                         def buckets():
                             merge_here = isinstance(model, PeftModel) and getattr(self, '_lent_merged_model',
                                                                                   None) is not model
-                            try:
-                                if merge_here:
-                                    model.merge_adapter()
-                                names = []
-                                for name, tensor in model.state_dict().items():
-                                    if is_lora_key(name) or is_trainable_tokens_key(name) or name in _tied_duplicates:
-                                        continue
-                                    tensor = _checkpoint_tensor(tensor)
-                                    name = normalize_param_name(name, keep_base_layer=False)
-                                    names.append(name)
-                                    yield name, tensor
-                                print_weight_example(names)
-                            finally:
-                                # A borrowed-device publication stays merged on CPU until reclaim.
-                                # Ordinary exports still own their temporary merge/unmerge pair.
-                                if merge_here:
-                                    model.unmerge_adapter()
+                            with self._replicated_lora_factors(model) if merge_here else contextlib.nullcontext():
+                                try:
+                                    if merge_here:
+                                        model.merge_adapter()
+                                    names = []
+                                    for name, tensor in model.state_dict().items():
+                                        if is_lora_key(name) or is_trainable_tokens_key(name) or name in _tied_duplicates:
+                                            continue
+                                        tensor = _checkpoint_tensor(tensor)
+                                        name = normalize_param_name(name, keep_base_layer=False)
+                                        names.append(name)
+                                        yield name, tensor
+                                    print_weight_example(names)
+                                finally:
+                                    # A borrowed-device publication stays merged on CPU until reclaim.
+                                    # Ordinary exports still own their temporary merge/unmerge pair.
+                                    if merge_here:
+                                        model.unmerge_adapter()
 
                         yield from buckets()
                     else:
