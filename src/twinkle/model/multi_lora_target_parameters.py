@@ -260,18 +260,12 @@ class TargetParameterLoraWrapper(nn.Module):
             f'{self.peft_key_prefix}.lora_B.weight': lora_B,
         }
 
-    def checkpoint_keys(self, state_dict: dict[str, torch.Tensor]) -> tuple[str, str]:
+    def checkpoint_keys(self) -> tuple[str, str]:
         prefix = self.peft_key_prefix
-        keys = (f'{prefix}.lora_A.weight', f'{prefix}.lora_B.weight')
-        if not any(key in state_dict for key in keys):
-            # Older multi-LoRA hosts prefixed the already wrapped PEFT module name again.
-            legacy = (f'base_model.model.{keys[0]}', f'base_model.model.{keys[1]}')
-            if any(key in state_dict for key in legacy):
-                return legacy
-        return keys
+        return f'{prefix}.lora_A.weight', f'{prefix}.lora_B.weight'
 
     def set_state_dict(self, slot_name: str, state_dict: dict[str, torch.Tensor]) -> set[str]:
-        key_a, key_b = self.checkpoint_keys(state_dict)
+        key_a, key_b = self.checkpoint_keys()
         if key_a not in state_dict and key_b not in state_dict:
             return set()
         if key_a not in state_dict or key_b not in state_dict:
@@ -423,7 +417,7 @@ class TargetParameterLoraManager:
             return
         for wrapper in self.wrappers:
             total = getattr(wrapper.record.module, '_ep_num_experts', wrapper.num_experts)
-            for key in wrapper.checkpoint_keys(state_dict):
+            for key in wrapper.checkpoint_keys():
                 if key not in state_dict:
                     raise KeyError(f'Missing expert LoRA weight in checkpoint: {key}')
                 value = state_dict[key]
