@@ -966,9 +966,14 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                 optimizer_group._build_metrics()
 
     def _construct_default_optimizer_group(self):
+        # Reuse the processor the family loader resolved: a checkpoint may keep its tokenizer in a
+        # subfolder (laya) or ship only a stub root config, so re-reading tokenizer_id can fail.
+        processor = self._default_tokenizer
+        if processor is not None and getattr(processor, 'config', None) is None:
+            processor.config = self.hf_config
         return OptimizerGroup(
             loss_instance=CrossEntropyLoss(reduction='sum'),
-            template=Template(self.tokenizer_id),
+            template=Template(self.tokenizer_id, processor=processor),
             processor=InputProcessor(self.device_mesh),
             _device_mesh=self.device_mesh,
             acc_strategy=self._acc_strategy,
