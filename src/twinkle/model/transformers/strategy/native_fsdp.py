@@ -301,6 +301,66 @@ class NativeFSDPStrategy(TransformerStrategyBase):
     def needs_wrapped_optimizer_state(self) -> bool:
         return self.device_mesh is not None
 
+    def _ep_optimizer_parameters(self, model, optimizer):
+        if self.ep_fsdp_device_mesh is None:
+            return {}
+        owned = {p for group in optimizer.param_groups for p in group['params']}
+        experts = _detect_ep_expert_names(model)
+        return {name: p for name, p in model.named_parameters() if name in experts and p in owned}
+
+    def _gather_ep_optimizer_state(self, optim_state, experts):
+        """Materialize one FSDP tensor at a time. Only the first FSDP replica gathers across EP."""
+        group, size = self._ep_gather_context()
+        state = optim_state['state']
+        # All EP ranks must issue the same collectives. A single packed parameter also
+        # has just one Adam step, so never silently discard a divergent counter.
+        def describe(value):
+            if not torch.is_tensor(value):
+                return value
+            return (tuple(value.shape), value.dtype) if value.ndim else value.item()
+
+        signature = {
+            name: {key: describe(value) for key, value in state.get(name, {}).items()}
+            for name in experts
+        }
+        signatures = [None] * size
+        dist.all_gather_object(signatures, signature, group=group)
+        if any(other != signature for other in signatures):
+            raise ValueError('EP optimizer states disagree on initialized fields, shapes, dtypes or step')
+
+        leader = self.ep_fsdp_device_mesh['ep_fsdp'].get_local_rank() == 0
+        master = Platform.is_master()
+        for name in sorted(state):
+            # DCP may return references to the live optimizer's inner dictionaries.
+            entry = state[name]
+            saved = {}
+            for key in sorted(entry):
+                value = entry[key]
+                if torch.is_tensor(value):
+                    value = torch_util.to_local_tensor(value)
+                    if leader and name in experts and value.ndim:
+                        value = self._gather_ep_state_tensor(name, value, group, size)
+                    elif master:
+                        value = value.cpu()
+                if master:
+                    saved[key] = value
+            state[name] = saved
+
+    def _slice_ep_optimizer_state(self, optim_state, experts):
+        ep = self.ep_fsdp_device_mesh['ep']
+        for name, param in experts.items():
+            entry = optim_state['state'].get(name, {})
+            for key, value in entry.items():
+                if not torch.is_tensor(value) or not value.ndim:
+                    continue
+                dim = _ep_expert_state_dict_gather_dim(name, param.shape)
+                # Check before LoRA rank padding. Older checkpoints contain only EP rank 0.
+                width = param.shape[dim]
+                if value.size(dim) != width * ep.size():
+                    raise ValueError(f'Incomplete EP optimizer state for {name}.{key}: '
+                                     f'expected size {width * ep.size()} on axis {dim}, got {value.size(dim)}')
+                entry[key] = value.narrow(dim, ep.get_local_rank() * width, width)
+
     def save_optimizer_checkpoint(self,
                                   model,
                                   optimizer,
@@ -322,11 +382,15 @@ class NativeFSDPStrategy(TransformerStrategyBase):
 
         from torch.distributed.checkpoint.state_dict import get_optimizer_state_dict
 
-        optim_state = get_optimizer_state_dict(
-            model,
-            optimizer,
-            options=self._prepare_optimizer_state_dict_options(for_load=False),
-        )
+        experts = self._ep_optimizer_parameters(model, optimizer)
+        options = self._prepare_optimizer_state_dict_options(for_load=False)
+        if experts:
+            # DCP full + CPU offload would discard every EP partition except rank 0.
+            options.full_state_dict = False
+            options.cpu_offload = False
+        optim_state = get_optimizer_state_dict(model, optimizer, options=options)
+        if experts:
+            self._gather_ep_optimizer_state(optim_state, experts)
         if Platform.is_master():
             # DCP requires an entry for every optimizer parameter; Adam leaves unused parameters uninitialized.
             for group in optim_state['param_groups']:
@@ -361,15 +425,24 @@ class NativeFSDPStrategy(TransformerStrategyBase):
 
         optim_state = {}
         empty_states = set()
-        if Platform.is_master():
-            optim_state = torch.load(input_path, map_location='cpu', weights_only=True)
+        experts = self._ep_optimizer_parameters(model, optimizer)
+        options = self._prepare_optimizer_state_dict_options(for_load=True)
+        if experts:
+            # Each EP partition reads its own slice from the shared checkpoint. DCP
+            # still distributes within the FSDP mesh of each parameter.
+            options.broadcast_from_rank0 = False
+        if experts or Platform.is_master():
+            load_kwargs = {'mmap': True} if experts else {}
+            optim_state = torch.load(input_path, map_location='cpu', weights_only=True, **load_kwargs)
             remap_optimizer_state_names(optim_state, param_name_mapping or {})
+            if experts:
+                self._slice_ep_optimizer_state(optim_state, experts)
             if param_state_transform is not None:
                 transform_optimizer_state_tensors(optim_state, param_state_transform)
             # The save side writes an empty snapshot for every uninitialized Adam slot; collect
             # them here so the load side can keep those slots lazy.
             empty_states = {name for name, value in optim_state['state'].items() if not value}
-        if dist.is_initialized():
+        if not experts and dist.is_initialized():
             payload = [empty_states]
             dist.broadcast_object_list(payload, src=0)
             empty_states = payload[0]
@@ -377,7 +450,7 @@ class NativeFSDPStrategy(TransformerStrategyBase):
             model,
             optimizer,
             optim_state,
-            options=self._prepare_optimizer_state_dict_options(for_load=True),
+            options=options,
         )
         # DCP initializes every Adam slot before loading; explicitly empty snapshots remain lazy.
         parameters = dict(model.named_parameters())

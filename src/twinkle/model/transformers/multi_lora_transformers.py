@@ -459,13 +459,16 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
         ``default`` name, its head slot leaf to ``task_head.`` (a re-add after remove() may bind a
         different physical slot)."""
         tenant = self.multi_adapter.find_lora_by_tenant(adapter_name)
-        physical_token = f'.{tenant.adapter_name}.'
-        checkpoint_token = f'.{CHECKPOINT_ADAPTER_NAME}.'
+        physical_token = f'.{tenant.adapter_name}'
+        checkpoint_token = f'.{CHECKPOINT_ADAPTER_NAME}'
         head_prefix = self.task_head_slots.leaf_prefix(adapter_name) if self.task_head_slots is not None else None
         mapping = {}
         for group in optimizer.param_groups:
             for name in group.get('param_names', []):
-                checkpoint_name = name.replace(physical_token, checkpoint_token)
+                # ParameterDict slots end at the adapter name, Linear slots continue with .weight.
+                checkpoint_name = name.replace(physical_token + '.', checkpoint_token + '.')
+                if name.endswith(physical_token):
+                    checkpoint_name = name.removesuffix(physical_token) + checkpoint_token
                 if head_prefix is not None and name.startswith(head_prefix):
                     checkpoint_name = f'task_head.{name[len(head_prefix):]}'
                 if checkpoint_name != name:

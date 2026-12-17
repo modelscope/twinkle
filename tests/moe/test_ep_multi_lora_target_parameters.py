@@ -85,7 +85,8 @@ def _train_and_save_tenants(directory, mesh):
 
     saved = {}
     for name in tenants:
-        path = model.save(name, output_dir=str(directory / 'adapters'), adapter_name=name, save_optimizer=False)
+        path = model.save(name, output_dir=str(directory / 'adapters'), adapter_name=name,
+                          save_optimizer=name == 'tenant_a')
         saved[name] = load_file(Path(path) / 'adapter_model.safetensors')
         # Training the other tenant must leave this tenant's completed update intact.
         torch.testing.assert_close(saved[name], trained[name], rtol=0, atol=0)
@@ -103,6 +104,14 @@ def _train_and_save_tenants(directory, mesh):
     model.clip_grad_and_step(adapter_name='replacement')
     actual = {k: v.detach().cpu() for k, v in model.get_state_dict(adapter_name='replacement').items()}
     torch.testing.assert_close(actual, saved['tenant_b'])
+
+    # The replacement occupies B's slot. Resume A there and compare the next update.
+    model.load('tenant_a', output_dir=str(directory / 'adapters'), adapter_name='replacement', load_optimizer=True)
+    for name in ('tenant_a', 'replacement'):
+        backward(name, tenants['tenant_a'])
+        model.clip_grad_and_step(adapter_name=name)
+    torch.testing.assert_close(model.get_state_dict(adapter_name='replacement'),
+                               model.get_state_dict(adapter_name='tenant_a'))
 
 
 def test_dsv4_multi_lora_saves_separate_tenant_weights(dsv4_checkpoint, monkeypatch):
