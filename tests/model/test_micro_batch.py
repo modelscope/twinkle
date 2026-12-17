@@ -7,6 +7,7 @@ from twinkle.loss import CrossEntropyLoss, GRPOLoss
 from twinkle.loss.base import Loss
 from twinkle.model.micro_batch import MicroBatchConfig, plan_micro_batches, select_batch, sequence_length
 from twinkle.model.optimizer_group import BaseOptimizerGroup
+from twinkle.model.reference import ReferenceLogpsMixin
 from twinkle.model.transformers.transformers import TransformersModel
 from twinkle.processor import InputProcessor
 
@@ -134,7 +135,7 @@ def test_loss_without_micro_batch_semantics_fails_when_split():
 
 
 def test_transformers_forward_backward_keeps_original_default_path():
-    class ModelHarness:
+    class ModelHarness(ReferenceLogpsMixin):
         # Borrowed collaborators are ``staticmethod``s on ``TrainableModel``; re-wrap them or a
         # bare assignment binds ``self`` into the first parameter.
         _rollout_features = staticmethod(TransformersModel._rollout_features)
@@ -200,7 +201,7 @@ def test_transformers_forward_backward_executes_real_micro_batches(
         def _ensure_dp_group(self):
             pass
 
-    class ModelHarness:
+    class ModelHarness(ReferenceLogpsMixin):
         # Borrowed collaborators are ``staticmethod``s on ``TrainableModel``; re-wrap them or a
         # bare assignment binds ``self`` into the first parameter.
         _rollout_features = staticmethod(TransformersModel._rollout_features)
@@ -448,7 +449,7 @@ def test_dp_micro_batch_planning_rejects_common_count_on_all_ranks(monkeypatch, 
 def test_forward_only_micro_batches_restore_order_and_slice_masks(algorithm, micro_batch_size, expected_fixed_batches):
     import torch
 
-    class ModelHarness:
+    class ModelHarness(ReferenceLogpsMixin):
         # Borrowed collaborators are ``staticmethod``s on ``TrainableModel``; re-wrap them or a
         # bare assignment binds ``self`` into the first parameter.
         _rollout_features = staticmethod(TransformersModel._rollout_features)
@@ -505,7 +506,7 @@ def test_forward_only_micro_batches_restore_order_and_slice_masks(algorithm, mic
 
 
 def test_forward_only_without_micro_batches_prepares_inputs_once():
-    class ModelHarness:
+    class ModelHarness(ReferenceLogpsMixin):
         # Borrowed collaborators are ``staticmethod``s on ``TrainableModel``; re-wrap them or a
         # bare assignment binds ``self`` into the first parameter.
         _rollout_features = staticmethod(TransformersModel._rollout_features)
@@ -681,7 +682,7 @@ def test_forward_only_accumulates_aux_loss_using_training_micro_batch_scale(redu
 
     loss = CrossEntropyLoss(reduction=reduction)
 
-    class ModelHarness:
+    class ModelHarness(ReferenceLogpsMixin):
         # Borrowed collaborators are ``staticmethod``s on ``TrainableModel``; re-wrap them or a
         # bare assignment binds ``self`` into the first parameter.
         _rollout_features = staticmethod(TransformersModel._rollout_features)
@@ -789,7 +790,7 @@ def test_forward_only_encodes_trajectories_once(micro_batch_size):
     template = SimpleNamespace(batch_encode=Mock(return_value=encoded))
     optimizer_config = SimpleNamespace(template=template)
 
-    class ModelHarness:
+    class ModelHarness(ReferenceLogpsMixin):
         # Borrowed collaborators are ``staticmethod``s on ``TrainableModel``; re-wrap them or a
         # bare assignment binds ``self`` into the first parameter.
         _rollout_features = staticmethod(TransformersModel._rollout_features)
@@ -964,6 +965,7 @@ def test_calculate_loss_reads_the_status_of_the_adapters_own_last_forward():
 
     harness = SimpleNamespace(optimizer_group={'a': group(), 'b': group()}, device_mesh=None, sp_strategy=None,
                               model=SimpleNamespace(training=False), _get_default_group=lambda: 'a')
+    harness._restore_cached_reference_logps = ReferenceLogpsMixin._restore_cached_reference_logps
     finalize(harness.optimizer_group['a'], False, torch.tensor([[1, 2, -100]]))
     harness.model.training = True  # tenant b trained in between
     harness.optimizer_group['a'].train_status.inputs = None  # a's own train status was cleared by its metric call

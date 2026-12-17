@@ -36,8 +36,7 @@ from twinkle.model.base import ModelLoaderProtocol, TrainableModel, rotate_check
 from twinkle.model.micro_batch import (MicroBatchConfig, equalize_packed_micro_batch_plan, global_loss_normalizer,
                                        plan_contiguous_micro_batches, prepare_sample_mean_loss, slice_loss_kwargs)
 from twinkle.model.optimizer_group import BaseOptimizerGroup, TrainStatus
-from twinkle.model.reference import (ReferenceLogpsMixin, append_reference_logps, can_use_native_loss,
-                                     resolve_reference_merge, token_logps_from_logits)
+from twinkle.model.reference import ReferenceLogpsMixin
 from twinkle.model.tasks import _generative_reranker_score, get_task_spec_obj
 from twinkle.patch import Patch, apply_context, apply_patch
 from twinkle.perf import timed
@@ -763,8 +762,8 @@ class MegatronModel(
         transactional = not forward_only and (not finalize_gradients or completing_pending)
         if transactional and precollated and loss_instance.sample_mean_micro_batches:
             raise NotImplementedError('precollated preference batches require single-RPC forward_backward')
-        single_schedule_reference = resolve_reference_merge(
-            self, inputs, kwargs, forward_only=forward_only, adapter_name=adapter_name, task=task, loss_key=loss_key)
+        single_schedule_reference = self._resolve_reference_merge(
+            inputs, kwargs, forward_only=forward_only, adapter_name=adapter_name, task=task, loss_key=loss_key)
         if not forward_only:
             optimizer_config.prepare_backward_transaction(finalize_gradients, loss_weight)
         local_batch_size = len(inputs)
@@ -988,20 +987,19 @@ class MegatronModel(
             unwrapped_model = self.strategy.unwrap_model([model])[0]
             model_kwargs = _project_backbone_kwargs(unwrapped_model, model_kwargs)
             # The bridge returns per-token CE for labels, avoiding a full-vocab logits materialization.
-            native_loss = can_use_native_loss(forward_only, compute_loss, return_logits, task, labels, temperature,
-                                              output_fields, unwrapped_model)
+            native_loss = self._can_use_native_loss(forward_only, compute_loss, return_logits, task, labels,
+                                                    temperature, output_fields, unwrapped_model)
             if native_loss:
                 model_kwargs['labels'] = labels
             if single_schedule_reference:
-                append_reference_logps(
-                    reference_logps_per_mb,
-                    model,
-                    unwrapped_model,
-                    model_kwargs,
-                    labels=labels,
-                    batch=batch,
-                    processor=processor,
-                    temperature=temperature)
+                reference_logps_per_mb.append(
+                    self._run_reference_forward(
+                        unwrapped_model,
+                        model_kwargs,
+                        labels=labels,
+                        batch=batch,
+                        processor=processor,
+                        temperature=temperature))
             rr.pre_mb(unwrapped_model, batch, routed_experts_mb, replay_mask_mb)
             if disable_lora and isinstance(unwrapped_model, PeftModel):
                 with unwrapped_model.disable_adapter():
@@ -1136,7 +1134,7 @@ class MegatronModel(
                                                  f'{tuple(output_tensor.shape)} vs {tuple(labels.shape)}')
                             logps = (-output_tensor).masked_fill(labels == -100, 0)
                         else:
-                            logps, entropies = token_logps_from_logits(
+                            logps, entropies = self._token_logps_from_logits(
                                 output_tensor, labels, temperature, return_entropy=_loss_require_entropy)
                         # Reconstruct full-length tensors from CP-split shards
                         logps = processor.postprocess_tensor_cp(logps, cu_seqlens=cu_seqlens_q)

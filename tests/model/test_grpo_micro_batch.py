@@ -8,11 +8,12 @@ import torch
 from twinkle.loss import CrossEntropyLoss, GRPOLoss
 from twinkle.loss.grpo import BNPOLoss, CISPOLoss
 from twinkle.model.optimizer_group import BaseOptimizerGroup, TrainStatus
+from twinkle.model.reference import ReferenceLogpsMixin
 from twinkle.model.transformers.transformers import TransformersModel
 from twinkle.processor import InputProcessor
 
 
-class TrainingHarness:
+class TrainingHarness(ReferenceLogpsMixin):
     _forward_backward_single = TransformersModel._forward_backward_single
     _forward_backward_micro_batch = TransformersModel._forward_backward_micro_batch
     _forward_backward_micro_batches = TransformersModel._forward_backward_micro_batches

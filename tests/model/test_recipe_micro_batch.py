@@ -17,6 +17,7 @@ from twinkle.loss.liger_fused_linear_cross_entropy import (
 from twinkle.loss.reward import RewardLoss
 from twinkle.loss.seq_cls import SeqClsLoss
 from twinkle.model.megatron.megatron import MegatronModel
+from twinkle.model.reference import ReferenceLogpsMixin
 from twinkle.model.transformers.transformers import TransformersModel
 from twinkle.processor import PrecollatedBatch, is_precollated_batch
 
@@ -254,6 +255,11 @@ def test_native_megatron_mean_losses_keep_existing_micro_batch_reduction(
     )
     runtime._before_backward_schedule = MethodType(MegatronModel._before_backward_schedule, runtime)
     runtime._distributed_training_scope = MethodType(MegatronModel._distributed_training_scope, runtime)
+    for name in ('_merge_reference_logps', '_compute_reference_logps', '_resolve_reference_merge',
+                 '_run_reference_forward'):
+        setattr(runtime, name, MethodType(getattr(ReferenceLogpsMixin, name), runtime))
+    runtime._can_use_native_loss = ReferenceLogpsMixin._can_use_native_loss
+    runtime._token_logps_from_logits = ReferenceLogpsMixin._token_logps_from_logits
     kwargs = {}
     if precollated:
         kwargs['ref_logps'] = [torch.zeros(len(group), 1) for group in micro_groups]

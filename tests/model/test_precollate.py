@@ -8,6 +8,7 @@ from twinkle.loss import CrossEntropyLoss
 from twinkle.loss.dpo import DPOLoss
 from twinkle.model.megatron.megatron import MegatronModel
 from twinkle.model.optimizer_group import BaseOptimizerGroup
+from twinkle.model.reference import ReferenceLogpsMixin
 from twinkle.model.transformers.transformers import OptimizerGroup, TransformersModel
 from twinkle.processor import InputProcessor, PrecollatedBatch
 
@@ -31,7 +32,7 @@ def _dp_sample_scale_worker(rank, init_file, output_dir):
 
 
 def test_transformers_forward_backward_runs_shared_reference_before_policy():
-    class ModelHarness:
+    class ModelHarness(ReferenceLogpsMixin):
         # Borrowed collaborators are ``staticmethod``s on ``TrainableModel``; re-wrap them or a
         # bare assignment binds ``self`` into the first parameter.
         _rollout_features = staticmethod(TransformersModel._rollout_features)

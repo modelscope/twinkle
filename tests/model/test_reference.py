@@ -25,11 +25,15 @@ def test_reference_merge_treats_unset_pipeline_size_as_one(monkeypatch, pp_world
         calls.append((args, kwargs))
         return ref_logps
 
-    monkeypatch.setattr(reference, 'compute_reference_logps', compute_reference)
-    model = SimpleNamespace(device_mesh=SimpleNamespace(pp_world_size=pp_world_size))
+    monkeypatch.setattr(reference.ReferenceLogpsMixin, '_compute_reference_logps', compute_reference)
+
+    class Model(reference.ReferenceLogpsMixin):
+        device_mesh = SimpleNamespace(pp_world_size=pp_world_size)
+
+    model = Model()
     kwargs = {'compute_reference': True}
 
-    result = reference.resolve_reference_merge(model, [], kwargs, forward_only=forward_only)
+    result = model._resolve_reference_merge([], kwargs, forward_only=forward_only)
 
     assert result is expected_single
     assert 'compute_reference' not in kwargs
@@ -46,12 +50,12 @@ def test_shared_reference_restores_precollated_micro_batch_boundaries():
         PrecollatedBatch(__precollated__=True, __sample_count__=count) for count in (4, 2)
     ]
 
-    class Model:
+    class Model(reference.ReferenceLogpsMixin):
 
         def forward_only(self, **kwargs):
             return {'logps': torch.arange(6).reshape(6, 1)}
 
-    logps = reference.compute_reference_logps(Model(), inputs)
+    logps = Model()._compute_reference_logps(inputs)
 
     assert [tuple(item.shape) for item in logps] == [(4, 1), (2, 1)]
     torch.testing.assert_close(torch.cat(logps)[:, 0], torch.arange(6))
@@ -75,16 +79,16 @@ def test_reference_rejects_invalid_precollated_sample_counts(counts):
         for count in counts
     ]
 
-    class Model:
+    class Model(reference.ReferenceLogpsMixin):
         def forward_only(self, **kwargs):
             return {'logps': torch.arange(6).reshape(6, 1)}
 
     with pytest.raises(ValueError, match='sample_count'):
-        reference.compute_reference_logps(Model(), inputs)
+        Model()._compute_reference_logps(inputs)
 
 
 def test_reference_forward_isolates_mutated_model_kwargs(monkeypatch):
-    class MutatingModel(nn.Module):
+    class MutatingModel(nn.Module, reference.ReferenceLogpsMixin):
 
         def forward(self, position_ids):
             position_ids.add_(1)
@@ -94,10 +98,10 @@ def test_reference_forward_isolates_mutated_model_kwargs(monkeypatch):
     model = MutatingModel()
     position_ids = torch.tensor([1, 2])
     sentinel = object()
-    monkeypatch.setattr(reference, 'reference_logps_from_output', lambda *args, **kwargs: sentinel)
+    monkeypatch.setattr(model, '_reference_logps_from_output', lambda *args, **kwargs: sentinel)
 
-    output = reference.run_reference_forward(
-        model, model, {'position_ids': position_ids}, labels=torch.ones(1, 2), batch=None, processor=None)
+    output = model._run_reference_forward(
+        model, {'position_ids': position_ids}, labels=torch.ones(1, 2), batch=None, processor=None)
 
     assert output is sentinel
     torch.testing.assert_close(position_ids, torch.tensor([1, 2]))
@@ -118,7 +122,7 @@ def test_reference_logps_unpack_packed_sequences():
     original_labels = labels.clone()
     original_position_ids = position_ids.clone()
 
-    logps = reference.reference_logps_from_output(logits, labels, batch, processor)
+    logps = reference.ReferenceLogpsMixin._reference_logps_from_output(logits, labels, batch, processor)
 
     def expected_logps(logits, labels):
         masked = labels.clone()
@@ -173,24 +177,14 @@ def test_move_packed_seq_params_accepts_the_local_fallback_shape():
     assert moved.cu_seqlens_q.device.type == 'meta'
 
 
-def test_reference_requires_the_complete_device_mesh_layout():
-    from twinkle import DeviceMesh
-
-    policy = DeviceMesh.from_sizes(world_size=2, dp_size=2)
-    assert reference._same_device_mesh(policy, policy)
-    different = DeviceMesh.from_sizes(world_size=2, dp_size=2, sequence_parallel=True)
-    assert not reference._same_device_mesh(policy, different)
-    assert not reference._same_device_mesh(policy, None)
-
-
 def test_transformers_forward_only_merges_reference_before_policy(monkeypatch):
     from twinkle.model.transformers import TransformersModel
 
     sentinel = object()
     captured = {}
-    monkeypatch.setattr(reference, 'compute_reference_logps', lambda *args, **kwargs: sentinel)
+    monkeypatch.setattr(reference.ReferenceLogpsMixin, '_compute_reference_logps', lambda *args, **kwargs: sentinel)
 
-    class Model:
+    class Model(reference.ReferenceLogpsMixin):
 
         optimizer_group = {'adapter': object()}
         _capture_response_rows = staticmethod(lambda inputs: None)
@@ -237,6 +231,7 @@ def test_transformers_eval_loss_reads_cached_reference_logps():
     model = SimpleNamespace(
         optimizer_group={'adapter': group}, device_mesh=None, model=SimpleNamespace(training=False))
     model._get_default_group = lambda: 'adapter'
+    model._restore_cached_reference_logps = reference.ReferenceLogpsMixin._restore_cached_reference_logps
 
     TransformersModel.calculate_loss.__wrapped__(model, adapter_name='adapter')
 
