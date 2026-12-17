@@ -35,6 +35,34 @@ async def test_stale_read_is_retried_but_write_is_not():
 
 
 @pytest.mark.asyncio
+async def test_subscription_retry_is_shared_and_demand_driven(monkeypatch):
+    from redis.asyncio.client import PubSub
+    from twinkle_server.state.backend import redis_backend
+
+    now = 100.0
+    monkeypatch.setattr(redis_backend, 'monotonic', lambda: now)
+    subscribe = AsyncMock(side_effect=ConnectionError('subscription unavailable'))
+    monkeypatch.setattr(PubSub, 'subscribe', subscribe)
+    backend = RedisBackend('redis://127.0.0.1:1/0')
+    try:
+        with backend.watch_changes('first'):
+            await backend._listener
+        for key in ('first', 'second'):
+            with backend.watch_changes(key) as event:
+                assert event is None  # Use the gateway's polling path.
+        subscribe.assert_awaited_once()
+
+        now += redis_backend._SUBSCRIBE_RETRY_SECONDS
+        with backend.watch_changes('third'), backend.watch_changes('fourth'):
+            await backend._listener
+        assert subscribe.await_count == 2
+        with backend.watch_changes('fifth') as event:
+            assert event is None
+    finally:
+        await backend.close()
+
+
+@pytest.mark.asyncio
 async def test_persistent_outage_does_not_look_like_missing_state():
     backend = RedisBackend('redis://127.0.0.1:1/0')
     try:

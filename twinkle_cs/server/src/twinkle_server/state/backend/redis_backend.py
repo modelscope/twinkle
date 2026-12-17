@@ -8,6 +8,7 @@ import json
 import random
 from collections.abc import Callable
 from contextlib import contextmanager
+from time import monotonic
 from twinkle_server.telemetry.metrics import MetricsRegistry
 from typing import Any
 
@@ -32,6 +33,7 @@ _UPDATE_ATOMIC_MAX_RETRIES = 16
 # Jittered exponential backoff cap; first retry sleeps ~5 ms, last around 80 ms.
 _UPDATE_ATOMIC_BASE_BACKOFF_SECONDS = 0.005
 _UPDATE_ATOMIC_MAX_BACKOFF_SECONDS = 0.080
+_SUBSCRIBE_RETRY_SECONDS = 5.0
 
 
 class RedisBackend(StateBackend):
@@ -47,6 +49,7 @@ class RedisBackend(StateBackend):
         self._metrics = MetricsRegistry.get()
         self._channel = self._make_key('future_updates')
         self._listener: asyncio.Task | None = None
+        self._subscribe_retry_at = 0.0
         self._waiters: dict[str, set[asyncio.Event]] = {}
 
     async def notify_change(self, key: str) -> None:
@@ -74,11 +77,16 @@ class RedisBackend(StateBackend):
                         for event in self._waiters.get(message['data'], ()):
                             event.set()
         except Exception as exc:
+            # A persistent ACL denial must not open a new connection on every retrieve.
+            self._subscribe_retry_at = monotonic() + _SUBSCRIBE_RETRY_SECONDS
             logger.warning_once('Redis subscription failed (%s). Falling back to polling.', type(exc).__name__)
 
     @contextmanager
     def watch_changes(self, key: str):
         if self._listener is None or self._listener.done():
+            if monotonic() < self._subscribe_retry_at:
+                yield None
+                return
             self._listener = asyncio.create_task(self._listen(), context=contextvars.Context())
         event = asyncio.Event()
         group = self._waiters.setdefault(key, set())
