@@ -5,11 +5,15 @@ per-context overrides are invisible to other threads/contexts. No GPU needed.
 """
 
 import contextvars
+import inspect
+import sys
 import threading
+from types import ModuleType
 
+import torch
 import torch._dynamo as dynamo
 
-from twinkle.model.megatron.multi_lora_megatron import _pin_dynamo_static_defaults
+from twinkle.model.megatron.multi_lora_megatron import _compile_moe_swiglu_dynamic, _pin_dynamo_static_defaults
 
 
 def _defaults():
@@ -121,3 +125,54 @@ def test_pin_plain_attribute_branch_never_lowers_existing(monkeypatch):
     assert fake.cache_size_limit == 512  # max(), never lowered
     assert fake.accumulated_cache_size_limit == 4096
     assert fake.automatic_dynamic_shapes is False
+
+
+def test_moe_swiglu_dynamic_patch_is_scoped_idempotent_and_preserves_plain_functions(monkeypatch):
+    module = ModuleType('megatron.core.fusions.fused_bias_swiglu')
+    names = ('swiglu', 'weighted_swiglu', 'swiglu_back', 'weighted_swiglu_back')
+    originals = {}
+    for name in names:
+
+        def original(x, _name=name):
+            return x
+
+        original.__name__ = name
+        originals[name] = original
+        setattr(module, name, torch.compile(original))
+    unrelated = torch.compile(lambda x: x)
+    module.unrelated = unrelated
+
+    megatron = ModuleType('megatron')
+    core = ModuleType('megatron.core')
+    fusions = ModuleType('megatron.core.fusions')
+    megatron.core = core
+    core.fusions = fusions
+    fusions.fused_bias_swiglu = module
+    for item in (megatron, core, fusions, module):
+        monkeypatch.setitem(sys.modules, item.__name__, item)
+
+    compile_calls = []
+    real_compile = torch.compile
+
+    def record_compile(fn, **kwargs):
+        compile_calls.append((fn, kwargs))
+        return real_compile(fn, **kwargs)
+
+    monkeypatch.setattr(torch, 'compile', record_compile)
+    _compile_moe_swiglu_dynamic()
+    assert [fn for fn, _ in compile_calls] == [originals[name] for name in names]
+    assert all(kwargs == {'dynamic': True} for _, kwargs in compile_calls)
+    assert module.unrelated is unrelated
+    for name in names:
+        assert inspect.unwrap(getattr(module, name)) is originals[name]
+
+    patched = {name: getattr(module, name) for name in names}
+    _compile_moe_swiglu_dynamic()
+    assert len(compile_calls) == len(names)
+    assert all(getattr(module, name) is patched[name] for name in names)
+
+    for name in names:
+        setattr(module, name, originals[name])
+    _compile_moe_swiglu_dynamic()
+    assert len(compile_calls) == len(names)
+    assert all(getattr(module, name) is originals[name] for name in names)
