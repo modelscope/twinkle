@@ -331,6 +331,9 @@ class ModelManagement(TrainingRuntime, TaskQueueMixin):
             await asyncio.to_thread(_validate_model_task, ctor_kwargs)
         self.model = MODEL_SELECTOR.construct(backend, ctor_kwargs)
         await self.wait_for_training_workers()
+        if self.train_mode == 'lora' and not callable(getattr(self.model, 'remove_adapter', None)):
+            self.max_loras = 1
+            await self._training_controller.mark_single_adapter.remote(self.replica_id, self.training_context.epoch)
 
         self.state: ServerState = get_server_state()
         from twinkle_server.data_plane import DataPlaneProxy
