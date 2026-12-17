@@ -98,6 +98,16 @@ class TestPaddingFreeMode:
         assert b['input_ids'].shape == (1, 12)
         assert b['labels'].shape == (1, 12)
 
+    def test_megatron_packed_batch_drops_dense_attention_mask(self):
+        proc = InputProcessor(framework='megatron', padding_free=True)
+        batch = proc.collate_fn(_make_text_batch(2, seq_len=3))[0]
+        batch['attention_mask'] = torch.ones(2, 3, dtype=torch.bool)
+
+        proc.add_extra_padding_free_args([batch])
+
+        assert batch['packed_seq_params'] is not None
+        assert 'attention_mask' not in batch
+
     def test_megatron_packed_text_positions_restart_per_row(self, monkeypatch):
         monkeypatch.setattr(Platform, 'get_local_device', staticmethod(lambda: 'cpu'))
         proc = InputProcessor(framework='megatron', padding_free=True)

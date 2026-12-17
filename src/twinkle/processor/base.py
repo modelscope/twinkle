@@ -660,6 +660,7 @@ class InputProcessor(PrecollateMixin):
             padding_free = bool(self.padding_free or self._any_packing([_inp]))
             if padding_free and self.framework == 'megatron':
                 _inp['packed_seq_params'] = self._get_packed_seq_params(_inp['position_ids'])
+                _inp.pop('attention_mask', None)
         return inputs
 
     def prepare_gdn_padding_free_args(self, inputs: list[InputFeature], **kwargs) -> list[InputFeature]:

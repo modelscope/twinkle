@@ -206,24 +206,18 @@ class MegatronStrategy:
 
     def _check_reused_model_parallel(self, mpu, parallel_kwargs, order):
 
-        def size(getter):
-            return getter() or 1
-
-        def vpp(value):
-            return value if value and value > 1 else None
+        def size(value):
+            return value or 1
 
         current = {
-            'tensor_model_parallel_size': size(mpu.get_tensor_model_parallel_world_size),
-            'pipeline_model_parallel_size': size(mpu.get_pipeline_model_parallel_world_size),
-            'context_parallel_size': size(mpu.get_context_parallel_world_size),
-            'expert_model_parallel_size': size(mpu.get_expert_model_parallel_world_size),
-            'expert_tensor_parallel_size': size(mpu.get_expert_tensor_parallel_world_size),
-            'virtual_pipeline_model_parallel_size': vpp(mpu.get_virtual_pipeline_model_parallel_world_size()),
+            'tensor_model_parallel_size': size(mpu.get_tensor_model_parallel_world_size()),
+            'pipeline_model_parallel_size': size(mpu.get_pipeline_model_parallel_world_size()),
+            'context_parallel_size': size(mpu.get_context_parallel_world_size()),
+            'expert_model_parallel_size': size(mpu.get_expert_model_parallel_world_size()),
+            'expert_tensor_parallel_size': size(mpu.get_expert_tensor_parallel_world_size()),
+            'virtual_pipeline_model_parallel_size': size(mpu.get_virtual_pipeline_model_parallel_world_size()),
         }
-        requested = {
-            **parallel_kwargs, 'virtual_pipeline_model_parallel_size':
-            vpp(parallel_kwargs.get('virtual_pipeline_model_parallel_size'))
-        }
+        requested = {key: size(value) for key, value in parallel_kwargs.items()}
         if current != requested:
             raise ValueError('Cannot reuse initialized Megatron model-parallel groups with a different layout: '
                              f'requested={requested}; active={current}.')

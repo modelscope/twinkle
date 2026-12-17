@@ -10,41 +10,6 @@ from twinkle.processor import InputProcessor, PrecollatedBatch
 from twinkle.processor.precollate import _move_packed_seq_params
 
 
-@pytest.mark.parametrize(('pp_world_size', 'forward_only', 'expected_single'), [
-    (0, False, True),
-    (1, False, True),
-    (2, False, False),
-    (0, True, False),
-])
-def test_reference_merge_treats_unset_pipeline_size_as_one(monkeypatch, pp_world_size, forward_only,
-                                                           expected_single):
-    ref_logps = object()
-    calls = []
-
-    def compute_reference(*args, **kwargs):
-        calls.append((args, kwargs))
-        return ref_logps
-
-    monkeypatch.setattr(reference.ReferenceLogpsMixin, '_compute_reference_logps', compute_reference)
-
-    class Model(reference.ReferenceLogpsMixin):
-        device_mesh = SimpleNamespace(pp_world_size=pp_world_size)
-
-    model = Model()
-    kwargs = {'compute_reference': True}
-
-    result = model._resolve_reference_merge([], kwargs, forward_only=forward_only)
-
-    assert result is expected_single
-    assert 'compute_reference' not in kwargs
-    if expected_single:
-        assert calls == []
-        assert 'ref_logps' not in kwargs
-    else:
-        assert len(calls) == 1
-        assert kwargs['ref_logps'] is ref_logps
-
-
 def test_shared_reference_restores_precollated_micro_batch_boundaries():
     inputs = [
         PrecollatedBatch(__precollated__=True, __sample_count__=count) for count in (4, 2)
@@ -52,11 +17,18 @@ def test_shared_reference_restores_precollated_micro_batch_boundaries():
 
     class Model(reference.ReferenceLogpsMixin):
 
+        def _get_default_group(self):
+            return 'adapter'
+
         def forward_only(self, **kwargs):
+            assert kwargs['disable_lora'] is True and kwargs['compute_loss'] is False
             return {'logps': torch.arange(6).reshape(6, 1)}
 
-    logps = Model()._compute_reference_logps(inputs)
+    kwargs = {'compute_reference': True}
+    Model()._merge_reference_logps(inputs, kwargs)
+    logps = kwargs['ref_logps']
 
+    assert 'compute_reference' not in kwargs
     assert [tuple(item.shape) for item in logps] == [(4, 1), (2, 1)]
     torch.testing.assert_close(torch.cat(logps)[:, 0], torch.arange(6))
 
@@ -80,15 +52,20 @@ def test_reference_rejects_invalid_precollated_sample_counts(counts):
     ]
 
     class Model(reference.ReferenceLogpsMixin):
+        def _get_default_group(self):
+            return 'adapter'
+
         def forward_only(self, **kwargs):
             return {'logps': torch.arange(6).reshape(6, 1)}
 
     with pytest.raises(ValueError, match='sample_count'):
-        Model()._compute_reference_logps(inputs)
+        Model()._merge_reference_logps(inputs, {'compute_reference': True})
 
 
 def test_reference_forward_isolates_mutated_model_kwargs(monkeypatch):
-    class MutatingModel(nn.Module, reference.ReferenceLogpsMixin):
+    from twinkle.model.megatron import reference as megatron_reference
+
+    class MutatingModel(nn.Module):
 
         def forward(self, position_ids):
             position_ids.add_(1)
@@ -98,10 +75,10 @@ def test_reference_forward_isolates_mutated_model_kwargs(monkeypatch):
     model = MutatingModel()
     position_ids = torch.tensor([1, 2])
     sentinel = object()
-    monkeypatch.setattr(model, '_reference_logps_from_output', lambda *args, **kwargs: sentinel)
+    monkeypatch.setattr(megatron_reference, 'reference_logps_from_output', lambda *args, **kwargs: sentinel)
 
-    output = model._run_reference_forward(
-        model, {'position_ids': position_ids}, labels=torch.ones(1, 2), batch=None, processor=None)
+    output = megatron_reference.run_reference_forward(
+        model, model, {'position_ids': position_ids}, labels=torch.ones(1, 2), batch=None, processor=None)
 
     assert output is sentinel
     torch.testing.assert_close(position_ids, torch.tensor([1, 2]))
@@ -109,6 +86,9 @@ def test_reference_forward_isolates_mutated_model_kwargs(monkeypatch):
 
 
 def test_reference_logps_unpack_packed_sequences():
+    from twinkle.model.megatron import reference as megatron_reference
+    from twinkle.utils import selective_log_softmax
+
     processor = InputProcessor.__new__(InputProcessor)
     processor.device_mesh = SimpleNamespace(cp_world_size=1)
     labels = torch.tensor([[1, 2, -100, 3, -100]])
@@ -122,12 +102,12 @@ def test_reference_logps_unpack_packed_sequences():
     original_labels = labels.clone()
     original_position_ids = position_ids.clone()
 
-    logps = reference.ReferenceLogpsMixin._reference_logps_from_output(logits, labels, batch, processor)
+    logps = megatron_reference.reference_logps_from_output(logits, labels, batch, processor)
 
     def expected_logps(logits, labels):
         masked = labels.clone()
         masked[masked == -100] = 0
-        return reference.selective_log_softmax(logits, masked).squeeze(0)
+        return selective_log_softmax(logits, masked).squeeze(0)
 
     expected = torch.stack([
         expected_logps(logits[:, :3], labels[:, :3]),
@@ -177,12 +157,10 @@ def test_move_packed_seq_params_accepts_the_local_fallback_shape():
     assert moved.cu_seqlens_q.device.type == 'meta'
 
 
-def test_transformers_forward_only_merges_reference_before_policy(monkeypatch):
+def test_transformers_forward_only_merges_reference_before_policy():
     from twinkle.model.transformers import TransformersModel
 
-    sentinel = object()
     captured = {}
-    monkeypatch.setattr(reference.ReferenceLogpsMixin, '_compute_reference_logps', lambda *args, **kwargs: sentinel)
 
     class Model(reference.ReferenceLogpsMixin):
 
@@ -192,6 +170,11 @@ def test_transformers_forward_only_merges_reference_before_policy(monkeypatch):
         resolve_output_frame_request = staticmethod(lambda kwargs: (None, None, None))
         _get_default_group = staticmethod(lambda: 'adapter')
         _prepare_forward_only_inputs = staticmethod(lambda inputs, optimizer_config: inputs)
+        ref_logps = torch.ones(1, 1)
+
+        def forward_only(self, *, inputs, disable_lora=False, **kwargs):
+            assert disable_lora is True
+            return {'logps': self.ref_logps}
 
         @staticmethod
         def _forward_only_single(*, inputs, optimizer_config, **kwargs):
@@ -201,7 +184,7 @@ def test_transformers_forward_only_merges_reference_before_policy(monkeypatch):
     model = Model()
     TransformersModel.forward_only.__wrapped__(model, inputs=[{'input_ids': torch.ones(1)}], compute_reference=True)
 
-    assert captured['ref_logps'] is sentinel
+    assert captured['ref_logps'] is model.ref_logps
     assert 'compute_reference' not in captured
 
 
@@ -231,7 +214,6 @@ def test_transformers_eval_loss_reads_cached_reference_logps():
     model = SimpleNamespace(
         optimizer_group={'adapter': group}, device_mesh=None, model=SimpleNamespace(training=False))
     model._get_default_group = lambda: 'adapter'
-    model._restore_cached_reference_logps = reference.ReferenceLogpsMixin._restore_cached_reference_logps
 
     TransformersModel.calculate_loss.__wrapped__(model, adapter_name='adapter')
 

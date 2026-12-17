@@ -965,7 +965,6 @@ def test_calculate_loss_reads_the_status_of_the_adapters_own_last_forward():
 
     harness = SimpleNamespace(optimizer_group={'a': group(), 'b': group()}, device_mesh=None, sp_strategy=None,
                               model=SimpleNamespace(training=False), _get_default_group=lambda: 'a')
-    harness._restore_cached_reference_logps = ReferenceLogpsMixin._restore_cached_reference_logps
     finalize(harness.optimizer_group['a'], False, torch.tensor([[1, 2, -100]]))
     harness.model.training = True  # tenant b trained in between
     harness.optimizer_group['a'].train_status.inputs = None  # a's own train status was cleared by its metric call

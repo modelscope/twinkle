@@ -1417,7 +1417,7 @@ class TransformersModel(
             kwargs['output_fields'] = tuple(output_fields)
         response_rows = self._capture_response_rows(inputs)
         inputs, kwargs = self._rollout_features(inputs, kwargs, lift=False)
-        self._merge_actor_reference(inputs, kwargs)
+        self._merge_reference_logps(inputs, kwargs)
         if response_rows is not None:
             # Row identity for the response projection, captured before the feature split.
             kwargs['_response_rows'] = response_rows
@@ -1782,7 +1782,10 @@ class TransformersModel(
         inputs = status.inputs
         outputs = status.outputs
         assert inputs is not None and outputs is not None, 'Cannot calculate loss of empty inputs and outputs'
-        self._restore_cached_reference_logps(status, kwargs, is_training=is_training)
+        if not is_training and kwargs.get('ref_logps') is None:
+            stored = (status.forward_kwargs or {}).get('ref_logps')
+            if stored is not None:
+                kwargs['ref_logps'] = stored
         result = loss_instance(inputs, outputs, **kwargs)
         main_loss = result['loss']
         raw_counts = result['num_tokens']
@@ -2024,7 +2027,7 @@ class TransformersModel(
         if transactional and optimizer_config.get_loss(loss_key).sample_mean_micro_batches \
                 and precollated_sample_counts(precollated_inputs) is not None:
             raise NotImplementedError('precollated preference batches require single-RPC forward_backward')
-        self._merge_actor_reference(inputs, kwargs, adapter_name=adapter_name, loss_key=loss_key)
+        self._merge_reference_logps(inputs, kwargs, adapter_name=adapter_name, loss_key=loss_key)
         optimizer_config.prepare_backward_transaction(finalize_gradients, loss_weight)
         requested_sync = kwargs.pop('sync_gradients', None)
         outputs = self._forward_backward_single(
