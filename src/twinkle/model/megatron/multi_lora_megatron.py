@@ -1,4 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
+import inspect
 import numpy as np
 import os
 import random
@@ -89,6 +90,21 @@ def _pin_dynamo_static_defaults():
     entries[arl].default = max(entries[arl].default, 1024)
 
 
+def _compile_moe_swiglu_dynamic():
+    """Use dynamic graphs for SwiGLU because MoE routing changes its first dimension."""
+    from megatron.core.fusions import fused_bias_swiglu
+    for name in ('swiglu', 'weighted_swiglu', 'swiglu_back', 'weighted_swiglu_back'):
+        fn = getattr(fused_bias_swiglu, name)
+        if getattr(fn, '_twinkle_dynamic', False):
+            continue
+        original = inspect.unwrap(fn)
+        if original is fn:
+            continue
+        compiled = torch.compile(original, dynamic=True)
+        compiled._twinkle_dynamic = True
+        setattr(fused_bias_swiglu, name, compiled)
+
+
 @remote_class(execute='all')
 class MultiLoraMegatronModel(MegatronModel):
     # Class-level defaults (_head_task / task_head_slots) are inherited from TrainableModel
@@ -151,8 +167,7 @@ class MultiLoraMegatronModel(MegatronModel):
         # Same twinkle-side MTP intent the parent reads: non-destructive (get, not pop) so mtp_freeze
         # forwards to the bridge ModelConfig, which freezes the heads at build time (single owner).
         self._mtp_freeze_intent = bool(kwargs.get('mtp_freeze', False))
-        # Multi-tenant compile determinism: every shape gets its own STATIC specialization and a large
-        # recompile cache, pinned as process-global dynamo defaults (see _pin_dynamo_static_defaults).
+        # Pin multi-tenant static defaults process-wide; routed MoE activations opt out below.
         _pin_dynamo_static_defaults()
         torch_util.set_device()
         # mcore requires an initialised process group even at world_size==1.
@@ -161,6 +176,7 @@ class MultiLoraMegatronModel(MegatronModel):
         requires('mcore_bridge')
         import mcore_bridge  # noqa: F401
         finalize_megatron_npu_patches()
+        _compile_moe_swiglu_dynamic()
 
         kwargs.update({
             'recompute_granularity': recompute_granularity,
