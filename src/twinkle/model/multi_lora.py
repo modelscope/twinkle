@@ -849,10 +849,38 @@ class MultiLora:
             base_layer.forward = MethodType(_megatron_forward, base_layer)
             base_layer.layer_name = name
 
+    @staticmethod
+    def resolve_target_modules(target_modules, lora_config):
+        """The target_modules a patch call will use: lora_config wins when present."""
+        if lora_config is None:
+            return target_modules
+        if isinstance(lora_config, dict):
+            return lora_config.get('target_modules', target_modules)
+        return getattr(lora_config, 'target_modules', target_modules)
+
+    @staticmethod
+    def _extend_exclude_modules(config, names):
+        """Append exact module names to a LoraConfig's ``exclude_modules``."""
+        if not names:
+            return
+        if isinstance(config, dict):
+            existing = config.get('exclude_modules') or []
+            if isinstance(existing, str):
+                config['exclude_modules'] = (f'(?:{existing})|(?:^(?:{"|".join(re.escape(name) for name in names)})$)')
+            else:
+                config['exclude_modules'] = list(dict.fromkeys([*existing, *names]))
+            return
+        existing = getattr(config, 'exclude_modules', None) or []
+        if isinstance(existing, str):
+            config.exclude_modules = (f'(?:{existing})|(?:^(?:{"|".join(re.escape(name) for name in names)})$)')
+        else:
+            config.exclude_modules = list(dict.fromkeys([*existing, *names]))
+
     def patch(self,
               module: Union[torch.nn.Module, List[torch.nn.Module]],
               target_modules='all-linear',
               *args,
+              exclude_modules=None,
               **kwargs):
         # ``module`` may be a list of model chunks (Megatron); probe the first
         # chunk for the device in that case.
@@ -861,11 +889,12 @@ class MultiLora:
         if module_device is None:
             module_device = next(first_module.parameters()).device
         low_cpu_mem_usage = module_device.type == 'meta'
+        exclude_modules = list(dict.fromkeys(exclude_modules or ()))
 
         base_config = kwargs.get('lora_config', None)
         megatron_targets = None
         if isinstance(module, list):
-            requested = base_config.target_modules if base_config is not None else target_modules
+            requested = self.resolve_target_modules(target_modules, base_config)
             if requested:
                 from .megatron import MegatronModel
                 requested = [requested] if isinstance(requested, str) else list(requested)
@@ -878,8 +907,10 @@ class MultiLora:
                     r=self.max_r,
                     target_modules=target_modules,
                     lora_alpha=32,
-                    exclude_modules=['o_a_proj'],
+                    exclude_modules=['o_a_proj', *exclude_modules],
                 )
+            else:
+                self._extend_exclude_modules(config, exclude_modules)
             lora_tenant = LoraTenant(index=i, adapter_name=f'lora_{i}', config=config)
             self.loras.append(lora_tenant)
 
