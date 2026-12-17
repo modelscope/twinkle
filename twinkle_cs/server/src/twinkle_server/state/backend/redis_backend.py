@@ -83,10 +83,7 @@ class RedisBackend(StateBackend):
 
     @contextmanager
     def watch_changes(self, key: str):
-        if self._listener is None or self._listener.done():
-            if monotonic() < self._subscribe_retry_at:
-                yield None
-                return
+        if (self._listener is None or self._listener.done()) and monotonic() >= self._subscribe_retry_at:
             self._listener = asyncio.create_task(self._listen(), context=contextvars.Context())
         event = asyncio.Event()
         group = self._waiters.setdefault(key, set())

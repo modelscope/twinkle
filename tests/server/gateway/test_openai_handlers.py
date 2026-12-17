@@ -12,6 +12,7 @@ from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
 
+from tests.server.state.fake_backend import future_state
 from twinkle_server.gateway.openai_bridge import translate_response
 
 # ---------- Fixtures ------------------------------------------------------- #
@@ -23,7 +24,7 @@ def mock_gateway():
     import twinkle.protocol.types as types
     from twinkle_server.gateway.openai_handlers import _register_openai_routes
 
-    mock_state = AsyncMock(watch_future=None)
+    mock_state = future_state()
     mock_state.get_model_metadata = AsyncMock(return_value=None)
 
     mock_proxy = MagicMock()

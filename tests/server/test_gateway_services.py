@@ -8,31 +8,16 @@ from pathlib import Path
 
 import pytest
 
+from tests.server.state.fake_backend import future_state
 from twinkle_server.exceptions import ResourceNotFoundError
 from twinkle_server.gateway import use_cases as services
-
-
-class _State:
-
-    async def assert_future_owner(self, request_id, token):
-        return None
-
-    def __init__(self, records):
-        self.records = list(records)
-
-    async def get_future(self, request_id):
-        return self.records.pop(0)
-
-
-async def _no_sleep(_seconds):
-    return None
 
 
 def test_poll_future_returns_canonical_terminal_record(monkeypatch):
     monkeypatch.setattr(services, 'long_poll_window', lambda: 10)
     monkeypatch.setattr(services, 'retrieve_poll_interval', lambda: 0)
-    monkeypatch.setattr(services.asyncio, 'sleep', _no_sleep)
-    state = _State([None, {'status': 'running'}, {'status': 'completed', 'result': None}])
+    state = future_state()
+    state.get_future.side_effect = [None, {'status': 'running'}, {'status': 'completed', 'result': None}]
 
     outcome = asyncio.run(services.poll_future(state, 'request-1'))
 
@@ -41,8 +26,11 @@ def test_poll_future_returns_canonical_terminal_record(monkeypatch):
 
 
 def test_poll_future_checks_ownership_even_if_task_appears_during_wait(monkeypatch):
-    monkeypatch.setattr(services.asyncio, 'sleep', _no_sleep)
-    state = _State([None, {'status': 'completed', 'owner_token': 'owner', 'result': {'revision': 'private'}}])
+    monkeypatch.setattr(services, 'retrieve_poll_interval', lambda: 0)
+    state = future_state()
+    state.get_future.side_effect = [
+        None, {'status': 'completed', 'owner_token': 'owner', 'result': {'revision': 'private'}}
+    ]
     with pytest.raises(ResourceNotFoundError):
         asyncio.run(services.poll_future(state, 'upload', owner_token='other'))
 
@@ -53,18 +41,16 @@ async def test_completion_during_read_rechecks_owner_even_if_notification_is_los
     monkeypatch.setattr(services, 'retrieve_poll_interval', lambda: 10 if notify else 0.01)
     changed = asyncio.Event()
 
-    class State(_State):
-        def watch_future(self, request_id):
-            return nullcontext(changed)
+    records = iter([{'status': 'running', 'owner_token': 'me'}, {'status': 'completed', 'owner_token': 'other'}])
 
-        async def get_future(self, request_id):
-            record = await super().get_future(request_id)
-            if notify:
-                changed.set()
-            return record
+    def read(request_id):
+        if notify:
+            changed.set()
+        return next(records)
 
-    state = State([{'status': 'running', 'owner_token': 'me'},
-                   {'status': 'completed', 'owner_token': 'other'}])
+    state = future_state()
+    state.watch_future = lambda request_id: nullcontext(changed)
+    state.get_future.side_effect = read
     with pytest.raises(ResourceNotFoundError):
         await asyncio.wait_for(services.poll_future(state, 'task', owner_token='me'), 1)
 
@@ -79,7 +65,7 @@ def test_gateway_services_do_not_import_protocol_models():
 class _FakeGateway:
     """Minimal ``GatewayServer`` stand-in; ``poll_future`` is patched so state is unused."""
 
-    state = _State([])
+    state = None
 
 
 def _parity_client(monkeypatch, canonical_record):

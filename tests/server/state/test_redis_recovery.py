@@ -45,19 +45,13 @@ async def test_subscription_retry_is_shared_and_demand_driven(monkeypatch):
     monkeypatch.setattr(PubSub, 'subscribe', subscribe)
     backend = RedisBackend('redis://127.0.0.1:1/0')
     try:
-        with backend.watch_changes('first'):
-            await backend._listener
-        for key in ('first', 'second'):
-            with backend.watch_changes(key) as event:
-                assert event is None  # Use the gateway's polling path.
-        subscribe.assert_awaited_once()
-
-        now += redis_backend._SUBSCRIBE_RETRY_SECONDS
-        with backend.watch_changes('third'), backend.watch_changes('fourth'):
-            await backend._listener
-        assert subscribe.await_count == 2
-        with backend.watch_changes('fifth') as event:
-            assert event is None
+        for attempt in (1, 2):
+            with backend.watch_changes('first'), backend.watch_changes('second'):
+                await backend._listener
+            with backend.watch_changes('third'):
+                await backend._listener
+            assert subscribe.await_count == attempt
+            now += redis_backend._SUBSCRIBE_RETRY_SECONDS
     finally:
         await backend.close()
 

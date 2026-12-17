@@ -37,9 +37,9 @@ class StateBackend(ABC):
     ``health_check()`` always returns a strict bool and absorbs transport errors.
     """
 
-    def watch_changes(self, key: str) -> AbstractContextManager[asyncio.Event | None]:
-        """Optional wake-up hint. Always re-read the record, including on timeout."""
-        return nullcontext()
+    def watch_changes(self, key: str) -> AbstractContextManager[asyncio.Event]:
+        """Backends without notifications leave the event unset so readers poll on timeout."""
+        return nullcontext(asyncio.Event())
 
     async def notify_change(self, key: str) -> None:
         """Wake interested readers after a committed write, if supported."""
