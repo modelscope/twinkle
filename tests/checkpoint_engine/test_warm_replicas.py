@@ -193,6 +193,7 @@ def test_warm_publishes_learned_lora_weights(monkeypatch):
         model=model,
         strategy=NS(unwrap_model=lambda module: module, params_for_read=lambda *_: nullcontext()),
         hf_config=NS(tie_word_embeddings=False),
+        _rollout_weight_converter=None,
         _get_default_group=lambda: "default",
         _prepare_model_for_training=lambda: None,
     )

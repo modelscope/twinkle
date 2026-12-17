@@ -966,13 +966,14 @@ class TrainableModel(ABC):
             else:
                 release_caching_allocator(min_free_fraction=gc_min_free_fraction)
             return
-        optimizer = self._colocation_optimizer() if offload_optimizer else None
         if offload_model:
-            # Keep the historical positional call so strategies and tests that only accept
-            # (model, optimizer) keep working when both pieces move.
-            self.strategy.offload_to_cpu(self.model, optimizer)
+            self._offload_model_to_cpu(offload_optimizer=offload_optimizer)
         else:
-            self.strategy.offload_to_cpu(self.model, optimizer, offload_model=False)
+            self.strategy.offload_to_cpu(self.model, self._colocation_optimizer(), offload_model=False)
+
+    def _offload_model_to_cpu(self, *, offload_optimizer: bool) -> None:
+        optimizer = self._colocation_optimizer() if offload_optimizer else None
+        self.strategy.offload_to_cpu(self.model, optimizer)
 
     @remote_function(dispatch='all', collect='none', lazy_collect=False)
     @timed

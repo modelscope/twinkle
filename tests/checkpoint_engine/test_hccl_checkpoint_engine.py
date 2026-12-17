@@ -221,7 +221,9 @@ def test_cpu_loopback_rebuild_group_builds_a_fresh_group_each_round():
 
 
 def test_cpu_loopback_single_bucket_three_receivers():
-    rounds = [make_state(4)]
+    # Mixed DSV4 storage: the router table can start at an unaligned byte offset.
+    rounds = [{'small_projection': torch.ones(3, dtype=torch.bfloat16),
+               'gate.tid2eid': torch.arange(7, dtype=torch.int64), **make_state(4)}]
     out = run(dict(n_recv=3, bucket_size=1 << 20, rebuild_group=False, rounds=rounds))
     _assert_rounds(out, rounds, 3)
 
