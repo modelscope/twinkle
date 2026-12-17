@@ -4,6 +4,14 @@ import torch
 from typing import Optional, Sequence, Union
 
 
+def constant_reward_groups(grouped: torch.Tensor) -> torch.Tensor:
+    """Identify exactly equal scored rewards before reduction roundoff can mimic a signal."""
+    missing = grouped.isnan()
+    low = grouped.masked_fill(missing, float('inf')).amin(dim=1, keepdim=True)
+    high = grouped.masked_fill(missing, -float('inf')).amax(dim=1, keepdim=True)
+    return low == high
+
+
 def nanstd(tensor: torch.Tensor, dim: Optional[int] = None, keepdim: bool = False) -> torch.Tensor:
     """Standard deviation ignoring NaNs, Bessel-corrected (NaN where fewer than 2 valid entries)."""
     mean = torch.nanmean(tensor, dim=dim, keepdim=True)
@@ -69,7 +77,8 @@ def compute_gdpo_advantages(
         r_i = rewards_per_func[:, i].view(-1, K)
         g_mean = torch.nanmean(r_i, dim=1, keepdim=True)
         g_std = nanstd(r_i, dim=1, keepdim=True) + 1e-8
-        norm_i = torch.nan_to_num((r_i - g_mean) / g_std, nan=0.0)
+        centered = (r_i - g_mean).masked_fill(constant_reward_groups(r_i), 0.0)
+        norm_i = torch.nan_to_num(centered / g_std, nan=0.0)
         normalized.append(weights[i] * norm_i.view(-1))
     summed = sum(normalized)
     return (summed - summed.mean()) / (summed.std() + 1e-8)
