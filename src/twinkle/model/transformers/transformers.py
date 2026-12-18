@@ -3586,29 +3586,50 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             self._lent_merged_model = None
 
     @contextlib.contextmanager
-    def _replicated_lora_factors(self, model):
-        """Gather sharded LoRA factors to Replicate for a merge/unmerge pair, then restore them.
+    def _lora_merge_placements(self, model):
+        """Make peft's in-place ``base += B @ A`` placement-legal under FSDP2, then restore.
 
-        peft folds an adapter in place (``base += B @ A``). Under FSDP2/EP the factors are sharded,
-        so the delta comes out Partial and DTensor refuses the in-place add onto a sharded base
-        ("no valid strategy preserves this placement"). A Replicate delta shards to the base's
-        own placement, which the in-place op supports.
+        DTensor rejects an in-place add unless the delta carries the base's own placement, so
+        replicating both factors is not enough (it yields a Replicate delta onto a Shard(0) base).
+        A is replicated to keep the contracted rank dim whole and B takes the base's dim-0
+        sharding, which makes the product come out sharded exactly like the base. A base dim
+        shorter than the mesh cannot shard at all, so that module's base is replicated instead.
         """
-        from torch.distributed.tensor import DTensor, Replicate
+        from torch.distributed.tensor import DTensor, Replicate, Shard
         saved = []
+
+        def _place(layer, placements):
+            weight = layer.weight
+            if isinstance(weight, DTensor) and list(weight.placements) != list(placements):
+                saved.append((layer, weight))
+                # FSDP2 stores the DTensor AS the parameter: assigning .data would leave the
+                # outer DTensor's placements untouched, so replace the parameter itself.
+                layer._parameters['weight'] = weight.redistribute(placements=placements)
+
         for module in model.modules():
-            for attr in ('lora_A', 'lora_B', 'lora_embedding_A', 'lora_embedding_B'):
+            base_layer = getattr(module, 'base_layer', None)
+            base_weight = getattr(base_layer, 'weight', None)
+            if not isinstance(base_weight, DTensor) or base_weight.ndim != 2:
+                continue
+            if not all(isinstance(p, Replicate) or (isinstance(p, Shard) and p.dim == 0)
+                       for p in base_weight.placements):
+                continue
+            mesh = base_weight.device_mesh
+            # A dim shorter than the mesh cannot carry a real shard: the product collapses to
+            # Replicate (e.g. the MoE shared_expert_gate [1, hidden]), so the base has to follow.
+            degenerate = any(isinstance(p, Shard) and base_weight.shape[p.dim] < mesh.size(p.dim)
+                             for p in base_weight.placements)
+            if degenerate:
+                _place(base_layer, [Replicate()] * mesh.ndim)
+                factor_placements = [Replicate()] * mesh.ndim
+            else:
+                factor_placements = list(base_weight.placements)
+            for attr, placements in (('lora_A', [Replicate()] * mesh.ndim), ('lora_B', factor_placements)):
                 bank = getattr(module, attr, None)
                 if bank is None:
                     continue
                 for layer in bank.values():
-                    weight = layer.weight
-                    if isinstance(weight, DTensor) and not all(isinstance(p, Replicate) for p in weight.placements):
-                        saved.append((layer, weight))
-                        # FSDP2 stores the DTensor AS the parameter: assigning .data would leave the
-                        # outer DTensor's placements untouched, so replace the parameter itself.
-                        layer._parameters['weight'] = weight.redistribute(
-                            placements=[Replicate()] * weight.device_mesh.ndim)
+                    _place(layer, placements)
         try:
             yield
         finally:
@@ -3663,7 +3684,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                         def buckets():
                             merge_here = isinstance(model, PeftModel) and getattr(self, '_lent_merged_model',
                                                                                   None) is not model
-                            with self._replicated_lora_factors(model) if merge_here else contextlib.nullcontext():
+                            with self._lora_merge_placements(model) if merge_here else contextlib.nullcontext():
                                 try:
                                     if merge_here:
                                         model.merge_adapter()
