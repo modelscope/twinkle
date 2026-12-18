@@ -5,6 +5,8 @@ import pytest
 
 from twinkle.loss import CrossEntropyLoss, GRPOLoss
 from twinkle.loss.base import Loss
+from twinkle.loss.reward import RewardLoss
+from twinkle.loss.seq_cls import SeqClsLoss
 from twinkle.model.micro_batch import MicroBatchConfig, plan_micro_batches, select_batch, sequence_length
 from twinkle.model.optimizer_group import BaseOptimizerGroup
 from twinkle.model.transformers.transformers import TransformersModel
@@ -126,6 +128,24 @@ def test_sample_mean_and_token_sum_micro_batch_scales():
 
     assert GRPOLoss().micro_batch_scale(inputs, [0]) == .25
     assert CrossEntropyLoss(reduction='sum').micro_batch_scale(inputs, [0]) == 1.0
+
+
+def test_precollated_sample_mean_losses_weight_by_package_samples():
+    from twinkle.processor import PrecollatedBatch
+
+    inputs = [
+        PrecollatedBatch(__precollated__=True, __sample_count__=4),
+        PrecollatedBatch(__precollated__=True, __sample_count__=2),
+    ]
+    losses = [
+        RewardLoss(),
+        SeqClsLoss(problem_type='single_label_classification', num_labels=2),
+    ]
+
+    for loss in losses:
+        assert loss.sample_mean_micro_batches is True
+        assert [loss.micro_batch_scale(inputs, [index]) for index in range(len(inputs))] == pytest.approx(
+            [2 / 3, 1 / 3])
 
 
 def test_loss_without_micro_batch_semantics_fails_when_split():
@@ -816,9 +836,31 @@ class TestMicroBatchConfigFromKwargs:
         assert MicroBatchConfig.from_kwargs({}) is None
         assert MicroBatchConfig.from_kwargs({'learning_rate': 0.1}) is None
 
+    def test_none_micro_batch_size_disables_micro_batching(self):
+        kwargs = {
+            'micro_batch_size': None,
+            'dynamic_batching': False,
+            'max_tokens_per_micro_batch': None,
+            'packing_algorithm': 'ffd',
+            'learning_rate': 0.1,
+        }
+
+        assert MicroBatchConfig.from_kwargs(kwargs) is None
+        assert kwargs == {'learning_rate': 0.1}
+
+    def test_none_micro_batch_size_rejects_dynamic_batching(self):
+        with pytest.raises(ValueError, match='micro_batch_size is required'):
+            MicroBatchConfig.from_kwargs({
+                'micro_batch_size': None,
+                'dynamic_batching': True,
+                'max_tokens_per_micro_batch': 64,
+            })
+
     def test_partial_configuration_requires_micro_batch_size(self):
         with pytest.raises(ValueError, match='micro_batch_size is required'):
             MicroBatchConfig.from_kwargs({'dynamic_batching': True})
+        with pytest.raises(ValueError, match='micro_batch_size is required'):
+            MicroBatchConfig.from_kwargs({'dynamic_batching': False})
 
     def test_full_configuration_pops_every_option(self):
         kwargs = {

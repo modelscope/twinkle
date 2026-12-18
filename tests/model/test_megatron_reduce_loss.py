@@ -54,3 +54,37 @@ def test_cp_one_leaves_everything_unchanged(cp_size):
     assert backward_loss is loss
     assert int(count) == 7
     assert effective_scale(cp_size or 1, 7) == pytest.approx(old_effective_scale(1, 7))
+
+
+def _parallel_mpu(vpp=None):
+    values = {
+        'get_tensor_model_parallel_world_size': 2,
+        'get_pipeline_model_parallel_world_size': 1,
+        'get_context_parallel_world_size': 1,
+        'get_expert_model_parallel_world_size': 1,
+        'get_expert_tensor_parallel_world_size': 1,
+        'get_virtual_pipeline_model_parallel_world_size': vpp,
+    }
+    return SimpleNamespace(**{name: (lambda value=value: value) for name, value in values.items()})
+
+
+def test_reused_model_parallel_accepts_equivalent_layout(monkeypatch):
+    from twinkle.model.megatron.strategy import megatron as strategy_mod
+
+    strategy = object.__new__(strategy_mod.MegatronStrategy)
+    kwargs = {
+        'tensor_model_parallel_size': 2,
+        'pipeline_model_parallel_size': 1,
+        'context_parallel_size': 1,
+        'expert_model_parallel_size': 1,
+        'expert_tensor_parallel_size': 1,
+        'virtual_pipeline_model_parallel_size': None,
+    }
+    monkeypatch.setattr(strategy_mod, '_INITIALIZED_PARALLEL_ORDER', 'tp-cp-ep-dp-pp')
+    strategy._check_reused_model_parallel(_parallel_mpu(vpp=1), kwargs, 'tp-cp-ep-dp-pp')
+
+    bad = {**kwargs, 'tensor_model_parallel_size': 1}
+    with pytest.raises(ValueError, match='different layout'):
+        strategy._check_reused_model_parallel(_parallel_mpu(), bad, 'tp-cp-ep-dp-pp')
+    with pytest.raises(ValueError, match='different order'):
+        strategy._check_reused_model_parallel(_parallel_mpu(), kwargs, 'dp-tp-cp-ep-pp')

@@ -30,11 +30,13 @@ def _cap_exp(value: 'torch.Tensor', cap: float = -1) -> 'torch.Tensor':
 class PreferenceLossBase(Loss):
     """Base class for preference optimization losses with shared utilities."""
 
+    sample_mean_micro_batches = True
+
     def __init__(self, ignore_index: int = -100):
         self.ignore_index = ignore_index
 
     def micro_batch_scale(self, inputs, indices):
-        return len(indices) / len(inputs)
+        return self.sample_mean_micro_batch_scale(inputs, indices)
 
     def _compute_logps_from_logits(
         self,

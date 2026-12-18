@@ -98,6 +98,16 @@ class TestPaddingFreeMode:
         assert b['input_ids'].shape == (1, 12)
         assert b['labels'].shape == (1, 12)
 
+    def test_megatron_packed_batch_drops_dense_attention_mask(self):
+        proc = InputProcessor(framework='megatron', padding_free=True)
+        batch = proc.collate_fn(_make_text_batch(2, seq_len=3))[0]
+        batch['attention_mask'] = torch.ones(2, 3, dtype=torch.bool)
+
+        proc.add_extra_padding_free_args([batch])
+
+        assert batch['packed_seq_params'] is not None
+        assert 'attention_mask' not in batch
+
     def test_megatron_packed_text_positions_restart_per_row(self, monkeypatch):
         monkeypatch.setattr(Platform, 'get_local_device', staticmethod(lambda: 'cpu'))
         proc = InputProcessor(framework='megatron', padding_free=True)
@@ -170,10 +180,32 @@ class TestContextParallelMode:
         assert row['position_ids'].tolist() == [[0, 1, 2, 3, 4, 5, 0, 1]]
         assert row['loss_scale'].tolist() == [[1.0] * 6 + [0.0, 0.0]]
         assert row['reward'].shape == (1, 3) and row['labels_scalar'] == 1
+        left_padded = proc.pad_cp_batch([{
+            'input_ids': torch.arange(1, 7).unsqueeze(0),
+            'position_ids': torch.tensor([[-1, -1, 0, 1, 2, 3]]),
+        }])[0]
+        assert left_padded['input_ids'].tolist() == [[1, 2, 3, 4, 5, 6, 0, 0]]
         # Without CP on the mesh there is no zigzag divisor, so nothing is padded.
         untouched = [{'input_ids': torch.arange(6)}]
         assert InputProcessor(framework='megatron').pad_cp_batch(untouched) is untouched
         assert untouched[0]['input_ids'].shape == (6, )
+
+    def test_packed_single_token_segment_is_padded_per_segment_under_cp(self):
+        mesh = SimpleNamespace(cp_world_size=2, cp_rank=0, tp_world_size=1, sequence_parallel=False)
+        proc = InputProcessor(framework='megatron', padding_free=True, device_mesh=mesh)
+        proc.device_mesh = mesh
+        row = {
+            'input_ids': torch.tensor([[1, 2, 3, 4]]),
+            'labels': torch.tensor([[1, 2, 3, 4]]),
+            'position_ids': torch.tensor([[0, 0, 1, 2]]),
+        }
+
+        out = proc([row])[0]
+
+        assert out['packed_seq_params'].cu_seqlens_q.tolist() == [0, 4, 8]
+        assert out['input_ids'].shape == (1, 4)
+        assert out['input_ids'].tolist() == [[1, 0, 2, 0]]
+        assert out['labels'].tolist() == [[1, -100, 2, -100]]
 
 
 class TestMicroBatchMode:
