@@ -3617,8 +3617,9 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             mesh = base_weight.device_mesh
             # A dim shorter than the mesh cannot carry a real shard: the product collapses to
             # Replicate (e.g. the MoE shared_expert_gate [1, hidden]), so the base has to follow.
-            degenerate = any(isinstance(p, Shard) and base_weight.shape[p.dim] < mesh.size(p.dim)
-                             for p in base_weight.placements)
+            # The mesh axis is the placement's position, not the tensor dim it shards.
+            degenerate = any(isinstance(p, Shard) and base_weight.shape[p.dim] < mesh.size(i)
+                             for i, p in enumerate(base_weight.placements))
             if degenerate:
                 _place(base_layer, [Replicate()] * mesh.ndim)
                 factor_placements = [Replicate()] * mesh.ndim
