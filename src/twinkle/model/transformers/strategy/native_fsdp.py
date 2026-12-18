@@ -264,7 +264,10 @@ class NativeFSDPStrategy(TransformerStrategyBase):
                     }
                     if tower_sd:
                         tower.load_state_dict(tower_sd, strict=False, assign=True)
-                tower.to(local_device)
+                # Ignored params escape FSDP's mixed-precision cast, but cast_forward_inputs still feeds
+                # the tower bf16 activations; match its weights to the compute dtype or conv/linear raise
+                # a fp32-weight vs bf16-input mismatch (M38 minicpmo4_5 frozen vpm). None leaves fp32.
+                tower.to(device=local_device, dtype=mp_policy.param_dtype)
 
             if ep_enabled:
                 _rebuild_ep_param_groups(model)
