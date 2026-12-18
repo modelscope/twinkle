@@ -13,6 +13,7 @@ def test_selects_every_target_of_an_op():
     assert expected and set(select_kernel_ops(['rms_norm'])) == expected
 
 
-def test_rejects_unknown_ops():
+@pytest.mark.parametrize('unknown', ['no_such_op', 'gated_rms_norm'])
+def test_rejects_unknown_ops(unknown):
     with pytest.raises(ValueError, match='Unknown kernel ops'):
-        select_kernel_ops(['fla', 'no_such_op'])
+        select_kernel_ops(['fla', unknown])

@@ -26,11 +26,6 @@ _QWEN_MOE = [
     ('transformers.models.qwen3_5_moe.modeling_qwen3_5_moe', 'Qwen3_5MoeRMSNorm', 'Qwen3_5MoeMLP', 'Qwen3_5MoeExperts',
      'Qwen3_5MoeSparseMoeBlock'),
 ]
-# qwen3_5 Gated RMSNorm (forward-level replacement, no liger impl)
-_QWEN_GATED_RMS = {
-    'transformers.models.qwen3_5.modeling_qwen3_5': 'Qwen3_5GatedRMSNorm',
-    'transformers.models.qwen3_5_moe.modeling_qwen3_5_moe': 'Qwen3_5MoeGatedRMSNorm',
-}
 # Qwen3.5 uses partial_rotary_factor=0.25 + mrope_interleaved; liger's full-rotation
 # rotate_half impl is incompatible -> rotary chains for these two families are ('npu',) only
 _QWEN35_ROPE_NPU_ONLY = (
@@ -84,10 +79,6 @@ def _build() -> dict[Any, Any]:
         cfg[f'{mod}.{mlp}.forward'] = KernelChoice(op='swiglu', backends=('npu', 'liger'))
         cfg[f'{mod}.{experts}.forward'] = KernelChoice(op='moe_experts', backends=('npu', ))
         cfg[f'{mod}.{block}.forward'] = KernelChoice(op='moe_block', backends=('npu', ))
-
-    # Qwen gated rms_norm (npu only)
-    for mod, gated in _QWEN_GATED_RMS.items():
-        cfg[f'{mod}.{gated}.forward'] = KernelChoice(op='gated_rms_norm', backends=('npu', ))
 
     # Qwen2.5-VL multimodal rope (npu only)
     cfg['transformers.models.qwen2_5_vl.modeling_qwen2_5_vl.apply_multimodal_rotary_pos_emb'] = KernelChoice(

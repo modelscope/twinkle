@@ -1,5 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""rms_norm / gated_rms_norm op registration.
+"""rms_norm op registration.
 
 Liger's RMSNorm is parameterized per family (casting_mode / offset, see the
 adapter classes in liger.py), so the liger load factory dispatches variants
@@ -37,18 +37,6 @@ register_op(
         'liger': KernelImpl(
             load=_liger_rms_norm_load,
             available=is_liger_available,
-        ),
-    },
-)
-
-# Gated RMSNorm (qwen3_5 family, forward-level replacement); no liger impl
-register_op(
-    'gated_rms_norm',
-    implementations={
-        'npu':
-        KernelImpl(
-            load=lazy_import('twinkle.kernel.ops.rms_norm.npu:npu_gated_rms_norm_forward'),
-            available=is_npu_available,
         ),
     },
 )

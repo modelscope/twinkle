@@ -167,14 +167,16 @@ The default config refers to such ops through a logical target (`'sdpa': KernelC
 | `from twinkle.kernel.npu_impls.x import ...` | `from twinkle.kernel.ops.<op>.npu import ...` |
 | `from twinkle.kernel.liger_impls.x import ...` | `from twinkle.kernel.ops.<op>.liger import ...` |
 
-`npu_builtin()` / `liger_builtin()` / the device-conditional dict (`{'npu': impl}`) have been removed with no compatibility layer; platform checks are folded into `KernelImpl.available()`. On NPU, the default replacement result of `kernelize(model)` matches the old version; on CUDA it changed from no-op to applying the default config (takes effect when liger is available, ≈ no-op when not installed).
+`npu_builtin()` / `liger_builtin()` / the device-conditional dict (`{'npu': impl}`) have been removed with no compatibility layer; platform checks are folded into `KernelImpl.available()`. On CUDA, `kernelize(model)` changed from no-op to applying the default config (takes effect when liger is available, ≈ no-op when not installed).
+
+Twinkle leaves Qwen3.5 and Qwen3.5-MoE Gated RMSNorm to Transformers. Remove `gated_rms_norm` from any explicit `kernels` list. The `rms_norm` option still applies to ordinary RMSNorm.
 
 ## Environment variables
 
 Only two are kept:
 
 - `TWINKLE_NPU_FLA`: Qwen3.5 FLA switch (on by default; set to `0`/`false` to turn off)
-- `TWINKLE_NPU_GATED_RMSNorm_FP32`: force Gated RMSNorm to compute in FP32 (off by default)
+- `TWINKLE_NPU_GATED_RMSNorm_FP32`: force the NPU `rms_norm` kernel to compute in FP32 (off by default)
 
 `TransformersModel` and `MultiLoraTransformersModel` take a `kernels` argument
 listing `DEFAULT_KERNEL_CONFIG` op names to install, e.g. `kernels=['fla']`

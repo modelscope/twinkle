@@ -194,7 +194,7 @@ Twinkle 在 NPU 环境下默认启用模型层补丁，可通过以下环境变�
 | 环境变量 | 说明 | 默认值 |
 | --- | --- | --- |
 | `TWINKLE_NPU_FLA` | 启用 Qwen3.5 Flash Linear Attention；设为 `0` 强制回退到 torch 实现 | `1`（启用） |
-| `TWINKLE_NPU_GATED_RMSNorm_FP32` | 将 Gated RMSNorm 强制升到 FP32 计算 | `0`（关闭） |
+| `TWINKLE_NPU_GATED_RMSNorm_FP32` | 强制 NPU 的 `rms_norm` 算子使用 FP32 计算 | `0`（关闭） |
 
 **使用示例**：
 
@@ -202,7 +202,7 @@ Twinkle 在 NPU 环境下默认启用模型层补丁，可通过以下环境变�
 # 仅关闭 FLA，保留其他融合算子
 export TWINKLE_NPU_FLA=0
 
-# 将 Gated RMSNorm 强制升到 FP32
+# 强制 NPU 的 rms_norm 算子使用 FP32 计算
 export TWINKLE_NPU_GATED_RMSNorm_FP32=1
 ```
 
