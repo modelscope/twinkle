@@ -312,6 +312,7 @@ class NativeFSDPStrategy(TransformerStrategyBase):
         """Materialize one FSDP tensor at a time. Only the first FSDP replica gathers across EP."""
         group, size = self._ep_gather_context()
         state = optim_state['state']
+
         # All EP ranks must issue the same collectives. A single packed parameter also
         # has just one Adam step, so never silently discard a divergent counter.
         def describe(value):
@@ -319,10 +320,7 @@ class NativeFSDPStrategy(TransformerStrategyBase):
                 return value
             return (tuple(value.shape), value.dtype) if value.ndim else value.item()
 
-        signature = {
-            name: {key: describe(value) for key, value in state.get(name, {}).items()}
-            for name in experts
-        }
+        signature = {name: {key: describe(value) for key, value in state.get(name, {}).items()} for name in experts}
         signatures = [None] * size
         dist.all_gather_object(signatures, signature, group=group)
         if any(other != signature for other in signatures):
