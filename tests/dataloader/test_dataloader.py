@@ -234,6 +234,29 @@ class TestResumeSkip:
         texts = [item['text'] for batch in batches for item in batch]
         assert texts[0] == 'Another example'
 
+    def test_persistent_workers_only_skip_consumed_samples_on_resumed_pass(self):
+        rows = _build_resume_rows() + [{'text': 'Last row'}]
+        dataset = _InMemoryDataset(rows)
+        source = DataLoader(dataset=dataset, batch_size=2)
+        first = next(iter(source))
+        state = source.get_state()
+
+        loader = DataLoader(dataset=dataset, batch_size=2, num_workers=1, persistent_workers=True, collate_fn=list)
+        loader.load_state(state)
+        assert list(loader) == [rows[2:4], rows[4:]]
+        loader.set_epoch(1)
+        assert list(loader) == [first, rows[2:4], rows[4:]]
+        assert loader.get_state()['consumed_train_samples'] == 2 * len(rows)
+
+    def test_resume_after_persistent_workers_have_started(self):
+        rows = _build_resume_rows()
+        loader = DataLoader(
+            dataset=_InMemoryDataset(rows), batch_size=2, num_workers=1, persistent_workers=True, collate_fn=list)
+        # Interrupt a pass while the worker still has prefetched data.
+        assert next(iter(loader)) == rows[:2]
+        loader.skip_consumed_samples(2)
+        assert list(loader) == [rows[2:]]
+
     def test_dataloader_fast_forwards_when_skip_requested_for_iterable_dataset(self):
         dataset = _InMemoryIterableDataset(_build_resume_rows())
         dataloader = DataLoader(dataset=dataset, batch_size=2, num_workers=0)
