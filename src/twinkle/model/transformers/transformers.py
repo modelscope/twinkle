@@ -2518,6 +2518,10 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             optimizer_config.optimizer = optimizer_cls
             return
 
+        from twinkle.model.host_embedding import HostEmbedding
+
+        HostEmbedding.freeze_offloaded_ple_embeddings(self.strategy.unwrap_model(self.model))
+
         params = kwargs.pop('params', None)
         if params is None:
             lr = kwargs.get('lr', DEFAULT_LEARNING_RATE)
@@ -3570,11 +3574,23 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         def _local_tied_names() -> set:
             return _tied_duplicate_names(getattr(self, 'hf_config', None), model)
 
+        ep_group, ep_world_size = (
+            self.strategy._ep_gather_context() if isinstance(self.strategy, NativeFSDPStrategy) else (None, 1))
+
         # ZeRO-3 shards would read empty: params_for_read gathers for the whole generator stream.
         # Pass the PREPARED model (the strategy resolves the engine by walking .module).
         def weight_generator():
+            from .strategy.native_fsdp import _detect_ep_expert_names
+
             with self.strategy.params_for_read(self.model, list(model.parameters())):
                 _tied_duplicates = _local_tied_names()
+                ep_expert_names = (
+                    _detect_ep_expert_names(model) if ep_group is not None and ep_world_size > 1 else set())
+
+                def _gather_ep_if_needed(raw_name, tensor, ep_names=ep_expert_names):
+                    if ep_group is not None and raw_name in ep_names:
+                        return self.strategy._gather_ep_state_tensor(raw_name, tensor, ep_group, ep_world_size)
+                    return tensor
 
                 # A merged publication must fold the adapter in on EVERY call; base_sync_done only
                 # distinguishes base from adapter in the LoRA-only protocol.
@@ -3594,6 +3610,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                                     if is_lora_key(name) or is_trainable_tokens_key(name) or name in _tied_duplicates:
                                         continue
                                     tensor = _checkpoint_tensor(tensor)
+                                    tensor = _gather_ep_if_needed(name, tensor)
                                     name = normalize_param_name(name, keep_base_layer=False)
                                     names.append(name)
                                     yield name, tensor
@@ -3610,11 +3627,15 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                         # Use PEFT's get_peft_model_state_dict for clean LoRA extraction
                         from peft.utils import get_peft_model_state_dict
                         lora_state_dict = get_peft_model_state_dict(model, adapter_name=adapter_name)
+                        ep_lora_names = (
+                            set(normalize_adapter_keys(dict.fromkeys(ep_expert_names), adapter_name))
+                            if ep_expert_names else set())
 
                         def buckets():
                             names = []
                             for name, tensor in lora_state_dict.items():
                                 tensor = _checkpoint_tensor(tensor)
+                                tensor = _gather_ep_if_needed(name, tensor, ep_names=ep_lora_names)
                                 name = normalize_param_name(name, keep_base_layer=True)
                                 names.append(name)
                                 yield name, tensor
@@ -3629,6 +3650,8 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
 
                     add_base_layer = not merge_and_sync
                     state_dict = convert_weight_keys(model.state_dict(), model)
+                    ep_base_names = (
+                        set(convert_weight_keys(dict.fromkeys(ep_expert_names), model)) if ep_expert_names else set())
 
                     def buckets():
                         names = []
@@ -3636,6 +3659,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                             if is_lora_key(name) or is_trainable_tokens_key(name) or name in _tied_duplicates:
                                 continue
                             tensor = _checkpoint_tensor(tensor)
+                            tensor = _gather_ep_if_needed(name, tensor, ep_names=ep_base_names)
                             name = normalize_param_name(name, keep_base_layer=False)
                             if add_base_layer:
                                 name = add_base_layer_suffix(name, model_keys)
