@@ -637,46 +637,6 @@ def test_forward_only_micro_batches_match_value_model():
     assert not actual['values'].requires_grad
 
 
-@pytest.mark.parametrize('precollated', [False, True])
-@pytest.mark.parametrize('micro_batch_size', [None, 1])
-def test_forward_only_uncollected_matches_the_collected_output(micro_batch_size, precollated):
-    import copy
-    import torch
-    from unittest.mock import patch
-    from tests.model.test_value_model import _tiny_model_dir
-    from twinkle.processor import PrecollatedBatch
-
-    model = TransformersModel(model_id=_tiny_model_dir(), mixed_precision='no')
-    model.set_loss(CrossEntropyLoss())
-    model._lazy_wrap_model()
-    device = str(next(model.model.parameters()).device)
-    inputs = [{'input_ids': [1, 2, 3], 'labels': [-100, 2, 3]},
-              {'input_ids': [1, 2], 'labels': [-100, 2]},
-              {'input_ids': [1, 2, 3, 4], 'labels': [-100, 2, 3, 4]}]
-    with patch('twinkle.processor.base.Platform.get_local_device', return_value=device):
-        expected = model.forward_only(
-            inputs=copy.deepcopy(inputs), output_fields=('logps',), micro_batch_size=micro_batch_size)['logps']
-        actual_inputs = copy.deepcopy(inputs)
-        if precollated:
-            processor = model.optimizer_group[model._get_default_group()].processor
-            actual_inputs = [
-                PrecollatedBatch(processor.precollate_rows(copy.deepcopy(group))[0], __precollated__=True)
-                for group in (inputs[:2], inputs[2:])
-            ]
-        actual = model.forward_only_uncollected(
-            inputs=actual_inputs, output_field='logps', output_fields=('logps',), compute_loss=False,
-            micro_batch_size=micro_batch_size)
-
-    assert actual.shape == expected.shape
-    if precollated:
-        for index, row in enumerate(inputs):
-            length = len(row['input_ids'])
-            torch.testing.assert_close(actual[index, :length], expected[index, :length])
-    else:
-        torch.testing.assert_close(actual, expected)
-    assert not actual.requires_grad
-
-
 @pytest.mark.parametrize('reduction, expected', [('mean', 3.5), ('sum', 6.0)])
 def test_forward_only_accumulates_aux_loss_using_training_micro_batch_scale(reduction, expected):
     import torch

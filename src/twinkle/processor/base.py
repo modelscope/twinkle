@@ -147,7 +147,8 @@ class InputProcessor(PrecollateMixin):
         'mm_token_type_ids',
         'second_per_grid_ts',
     } | VLM_CONCAT_FIELDS)
-    # ``pad_cp`` aligns these token columns with loss-neutral values from ``padding_map``.
+    # Token columns ``pad_cp`` right-pads to the sequence alignment; pad values from
+    # ``padding_map`` are loss-neutral (labels -100, loss_scale 0, position_ids -1).
     _SEQ_ALIGN_FIELDS = (
         'input_ids',
         'position_ids',
@@ -167,8 +168,11 @@ class InputProcessor(PrecollateMixin):
         **kwargs,
     ):
         self.device_mesh = device_mesh
-        #: Required token alignment for megatron fp8/fp4 GEMMs; None or 1 disables it.
+        #: Kernel alignment every sequence's token count must reach (megatron fp8/fp4 GEMMs: 16
+        #: delayed/tensorwise, 32 mxfp8, 128 blockwise);
+        #: ``pad_cp`` combines it with CP / SP. None or 1 disables it.
         self.seq_align_to = int(seq_align_to) if seq_align_to and seq_align_to > 1 else None
+        # right is always used in training, and is fit for megatron
         self.padding_side = kwargs.get('padding_side', 'right')
         self.padding_free = padding_free
         self.framework = framework
@@ -229,7 +233,8 @@ class InputProcessor(PrecollateMixin):
                 if key == 'routed_experts' and not isinstance(value, (np.ndarray, torch.Tensor, list)):
                     # A sampler on the wire hands the compact envelope; widen it here.
                     value = decode_routed_experts(value)
-                # Normalize numpy/list scalars so tensor operations work.
+                # Ray/pyarrow/datasets.map can yield numpy or list scalars; normalize to tensors
+                # so tensor ops like labels != ignore_index or .to(device) work.
                 if has_image_positions and key in self._IMAGE_PATCH_FIELDS:
                     if value is None:
                         continue
@@ -243,7 +248,8 @@ class InputProcessor(PrecollateMixin):
                     value = torch.tensor(value)
                 elif (key == 'labels' and isinstance(value, (int, float, np.number))
                       and not isinstance(value, (bool, np.bool_))):
-                    # Scalar sequence labels become one-element tensors; bool is excluded.
+                    # seq_cls/regression/reranker emit ONE scalar label per sequence; wrap it as a
+                    # 1-element tensor so it rides the tensor path (bool excluded: subclasses int).
                     value = torch.tensor([value])
                 elif key == 'position_ids' and not isinstance(value, torch.Tensor):
                     if value is None:

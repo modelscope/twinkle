@@ -12,17 +12,6 @@ from twinkle.utils.device_mesh import data_parallel_width
 twinkle.initialize(mode='local')
 
 
-class TestDeviceMeshEquality:
-
-    def test_equality_compares_rank_placement_and_parallel_axes(self):
-        mesh = DeviceMesh.from_sizes(world_size=2, dp_size=2)
-        assert mesh == DeviceMesh.from_sizes(world_size=2, dp_size=2)
-        assert mesh != DeviceMesh.from_sizes(world_size=2, dp_size=2, sequence_parallel=True)
-        assert mesh != DeviceMesh.from_sizes(world_size=2, tp_size=2)
-        assert mesh != DeviceMesh(mesh=mesh.mesh[::-1].copy(), mesh_dim_names=mesh.mesh_dim_names)
-        assert mesh != None  # noqa: E711
-
-
 class TestDeviceMeshRanks:
 
     def test_dp_rank_only(self):

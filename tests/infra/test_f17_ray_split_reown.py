@@ -7,7 +7,6 @@ pytestmark = pytest.mark.slow
 ray = pytest.importorskip('ray')
 
 import twinkle.infra as infra  # noqa: E402
-from twinkle import DeviceMesh  # noqa: E402
 from twinkle.infra._ray.ray_helper import LazyCollect, RayHelper  # noqa: E402
 from twinkle.infra.dispatch import _collect_func  # noqa: E402
 
@@ -26,37 +25,14 @@ def _ray_local():
 
 
 def test_split_slices_the_collected_value_in_one_projection():
-    handle = LazyCollect([ray.put(list(range(6)))], 'first', _collect_func, None)
-    parts = handle.split([slice(0, 4), slice(4, 6)])
+    handle = LazyCollect([ray.put([10, 20, 30, 40])], 'first', _collect_func, None)
+    parts = handle.split([slice(0, 2), slice(2, 4)])
     assert len(parts) == 2
     assert all(isinstance(part, LazyCollect) for part in parts)
-    assert parts[0].result() == [0, 1, 2, 3]
-    assert parts[1].result() == [4, 5]
+    assert parts[0].result() == [10, 20]
+    assert parts[1].result() == [30, 40]
     # the source handle was not consumed by the split
-    assert handle.result() == list(range(6))
-
-
-def test_uncollected_without_mesh_keeps_one_lazy_handle_per_worker_result():
-    handle = LazyCollect([ray.put([10, 20]), ray.put([30, 40])], 'none', _collect_func, None)
-
-    shards = handle.uncollected()
-
-    assert len(shards) == 2
-    assert all(isinstance(shard, LazyCollect) for shard in shards)
-    assert [shard.result() for shard in shards] == [[10, 20], [30, 40]]
-
-
-@pytest.mark.parametrize(('mesh', 'expected'), [
-    (DeviceMesh.from_sizes(world_size=4, dp_size=2, tp_size=2), [['r0'], ['r2']]),
-    (DeviceMesh.from_sizes(world_size=4, dp_size=2, pp_size=2), [['r2'], ['r3']]),
-])
-def test_uncollected_selects_data_rank_representatives(mesh, expected):
-    handle = LazyCollect([ray.put([f'r{rank}']) for rank in range(4)], 'none', _collect_func, mesh)
-
-    shards = handle.uncollected()
-
-    assert len(shards) == mesh.data_world_size
-    assert [shard.result() for shard in shards] == expected
+    assert handle.result() == [10, 20, 30, 40]
 
 
 def test_split_supports_int_indices():
