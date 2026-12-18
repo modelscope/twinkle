@@ -33,6 +33,14 @@ class Loss:
         raise NotImplementedError(
             f'{self.__class__.__name__} does not support micro-batching, including dynamic batching')
 
+    def sample_mean_micro_batch_scale(self, inputs: list[InputFeature], indices: list[int]) -> float:
+        """Sample-weighted micro-batch fraction, using precollated package counts when present."""
+        from twinkle.processor.precollate import precollated_sample_counts
+        counts = precollated_sample_counts(inputs)
+        if counts is not None:
+            return sum(counts[index] for index in indices) / sum(counts)
+        return len(indices) / len(inputs)
+
     def micro_batch_kwargs(self, kwargs, indices, batch_size):
         """Keep sample-aligned loss inputs in the same order as the selected model inputs."""
         from twinkle.model.micro_batch import select_batch

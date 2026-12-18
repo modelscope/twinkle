@@ -72,6 +72,56 @@ def test_precollated_batches_remain_indivisible_micro_batches():
     assert outputs['loss'] == 1.0
 
 
+def test_single_precollated_batch_uses_dp_sample_mean_scale(monkeypatch):
+    from twinkle.model import micro_batch
+
+    optimizer_config = OptimizerGroup(loss_instance=DPOLoss(reference_free=True), processor=InputProcessor())
+    optimizer_config._ensure_dp_group = lambda: None
+    optimizer_config._dp_group = object()
+    monkeypatch.setattr(micro_batch.dist, 'get_world_size', lambda group: 2)
+    monkeypatch.setattr(
+        micro_batch.dist, 'all_gather_object', lambda output, value, group: output.__setitem__(slice(None), [4, 2]))
+    seen = []
+
+    class Harness:
+        _forward_backward_single = TransformersModel._forward_backward_single
+        _build_micro_batch_plan = TransformersModel._build_micro_batch_plan
+        _forward_backward_micro_batches = TransformersModel._forward_backward_micro_batches
+        _not_encoded = staticmethod(lambda inputs: False)
+
+        def __init__(self):
+            self.optimizer_group = {None: optimizer_config}
+
+        def _get_default_group(self):
+            return None
+
+        def _forward_backward_micro_batch(self, *, inputs, **kwargs):
+            seen.append(inputs)
+            return {'loss': kwargs['loss_scale']}
+
+    inputs = [PrecollatedBatch(input_ids=[1], labels=[1], __sample_count__=4)]
+
+    outputs = Harness()._forward_backward_single(
+        inputs=inputs,
+        loss_key=None,
+        loss_weight=1.0,
+        normalize_globally=False,
+        sync_gradients=True,
+        increment_step=True,
+        micro_batch_size=None,
+    )
+
+    assert seen == [inputs]
+    assert outputs['loss'] == pytest.approx(4 / 3)
+
+
+def test_precollate_rows_rejects_worker_micro_batching():
+    processor = InputProcessor()
+
+    with pytest.raises(ValueError, match='one batch per call'):
+        processor.precollate_rows([{'input_ids': [1]}, {'input_ids': [2]}], micro_batch_size=1)
+
+
 @pytest.mark.parametrize('model_cls', [TransformersModel, MegatronModel])
 @pytest.mark.parametrize('pending', [False, True])
 def test_precollated_preference_rejection_preserves_transaction_state(model_cls, pending):

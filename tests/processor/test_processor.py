@@ -190,6 +190,23 @@ class TestContextParallelMode:
         assert InputProcessor(framework='megatron').pad_cp_batch(untouched) is untouched
         assert untouched[0]['input_ids'].shape == (6, )
 
+    def test_packed_single_token_segment_is_padded_per_segment_under_cp(self):
+        mesh = SimpleNamespace(cp_world_size=2, cp_rank=0, tp_world_size=1, sequence_parallel=False)
+        proc = InputProcessor(framework='megatron', padding_free=True, device_mesh=mesh)
+        proc.device_mesh = mesh
+        row = {
+            'input_ids': torch.tensor([[1, 2, 3, 4]]),
+            'labels': torch.tensor([[1, 2, 3, 4]]),
+            'position_ids': torch.tensor([[0, 0, 1, 2]]),
+        }
+
+        out = proc([row])[0]
+
+        assert out['packed_seq_params'].cu_seqlens_q.tolist() == [0, 4, 8]
+        assert out['input_ids'].shape == (1, 4)
+        assert out['input_ids'].tolist() == [[1, 0, 2, 0]]
+        assert out['labels'].tolist() == [[1, -100, 2, -100]]
+
 
 class TestMicroBatchMode:
     """micro_batch split."""

@@ -5,6 +5,8 @@ import pytest
 
 from twinkle.loss import CrossEntropyLoss, GRPOLoss
 from twinkle.loss.base import Loss
+from twinkle.loss.reward import RewardLoss
+from twinkle.loss.seq_cls import SeqClsLoss
 from twinkle.model.micro_batch import MicroBatchConfig, plan_micro_batches, select_batch, sequence_length
 from twinkle.model.optimizer_group import BaseOptimizerGroup
 from twinkle.model.transformers.transformers import TransformersModel
@@ -126,6 +128,24 @@ def test_sample_mean_and_token_sum_micro_batch_scales():
 
     assert GRPOLoss().micro_batch_scale(inputs, [0]) == .25
     assert CrossEntropyLoss(reduction='sum').micro_batch_scale(inputs, [0]) == 1.0
+
+
+def test_precollated_sample_mean_losses_weight_by_package_samples():
+    from twinkle.processor import PrecollatedBatch
+
+    inputs = [
+        PrecollatedBatch(__precollated__=True, __sample_count__=4),
+        PrecollatedBatch(__precollated__=True, __sample_count__=2),
+    ]
+    losses = [
+        RewardLoss(),
+        SeqClsLoss(problem_type='single_label_classification', num_labels=2),
+    ]
+
+    for loss in losses:
+        assert loss.sample_mean_micro_batches is True
+        assert [loss.micro_batch_scale(inputs, [index]) for index in range(len(inputs))] == pytest.approx(
+            [2 / 3, 1 / 3])
 
 
 def test_loss_without_micro_batch_semantics_fails_when_split():

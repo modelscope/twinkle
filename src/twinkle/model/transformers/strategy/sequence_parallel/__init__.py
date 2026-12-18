@@ -1097,9 +1097,9 @@ class SequenceParallel:
 
     @staticmethod
     def _is_packed_position_ids(position_ids: torch.Tensor | None) -> bool:
-        """Heuristic: detect packed samples by multiple (0,1,...) resets in position_ids.
+        """Detect packed samples by multiple zero starts in position_ids.
 
-        PackingDataset packs multiple sequences into one row by resetting position_ids to 0/1/... at each boundary.
+        PackingDataset packs multiple sequences into one row by resetting position_ids to 0 at each boundary.
         """
         if position_ids is None or not torch.is_tensor(position_ids):
             return False
@@ -1110,9 +1110,7 @@ class SequenceParallel:
         # A batch may contain multiple packed samples; consider it "packed" if any row is packed.
         for i in range(position_ids.size(0)):
             row = position_ids[i]
-            zero_count = int((row == 0).sum().item())
-            one_count = int((row == 1).sum().item())
-            if zero_count > 1 and one_count > 1:
+            if int((row == 0).sum().item()) > 1:
                 return True
         return False
 

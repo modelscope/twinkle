@@ -774,7 +774,7 @@ class InputProcessor(PrecollateMixin):
 
     @staticmethod
     def _is_packed_position_ids(position_ids: 'torch.Tensor') -> bool:
-        """Detect packed sequences by multiple (0, 1, ...) resets in position_ids."""
+        """Detect packed sequences by multiple zero starts in position_ids."""
         if position_ids is None or not isinstance(position_ids, torch.Tensor):
             return False
         pos = position_ids
@@ -786,7 +786,7 @@ class InputProcessor(PrecollateMixin):
             return False
         for i in range(pos.shape[0]):
             row = pos[i]
-            if int((row == 0).sum()) > 1 and int((row == 1).sum()) > 1:
+            if int((row == 0).sum()) > 1:
                 return True
         return False
 

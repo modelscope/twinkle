@@ -901,7 +901,7 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
                 for start in range(0, len(precollated_inputs), micro_batch_size)
             ]
         micro_batch_scales = None
-        if not forward_only and loss_instance.sample_mean_micro_batches:
+        if compute_loss and loss_instance.sample_mean_micro_batches:
             micro_batch_scales = sample_mean_micro_batch_scales(precollated_inputs, loss_instance, loss_plan,
                                                                 dp_cp_group)
         loss_extra_kwargs_per_mb = slice_loss_kwargs(
@@ -958,7 +958,8 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
             if micro_batch_scales is not None:
                 scale = micro_batch_scales[mb_idx]
                 reported_loss = losses * scale
-                losses = losses * (num_microbatches * scale)
+                if not forward_only:
+                    losses = losses * (num_microbatches * scale)
             reporting_num_tokens = counts
             if compute_loss and not counts:
                 # Later gathered: SUM loss -> global_num_tokens; PER-TOKEN-MEAN loss ->

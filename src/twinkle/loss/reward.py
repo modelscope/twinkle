@@ -23,13 +23,14 @@ class RewardLoss(Loss):
     # Reads outputs['logits'] (the [B, 1] score head), not per-token logps.
     require_logits = True
     require_logps = False
+    sample_mean_micro_batches = True
 
     def __init__(self, center_rewards_coefficient: float = 0.0, **kwargs):
         super().__init__()
         self.center_rewards_coefficient = center_rewards_coefficient or 0.0
 
     def micro_batch_scale(self, inputs, indices):
-        return len(indices) / len(inputs)
+        return self.sample_mean_micro_batch_scale(inputs, indices)
 
     def __call__(self, inputs, outputs, **kwargs) -> LossOutput:
         import torch  # noqa: F811 - runtime import; the module-level one is TYPE_CHECKING only

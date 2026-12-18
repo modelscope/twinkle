@@ -75,12 +75,17 @@ class PrecollateMixin:
 
     def precollate_rows(self, inputs: list[dict], **kwargs) -> list[PrecollatedBatch]:
         """Stop after CPU collation; the actor owns rank- and model-dependent processing."""
-        sample_count = len(inputs)
+        if kwargs.get('micro_batch_size') is not None or kwargs.get('micro_batch_plan') is not None:
+            raise ValueError('precollate_rows collates one batch per call; micro-batching belongs to the actor')
+        rows = list(inputs)
+        sample_count = len(rows)
         kwargs = {**kwargs, 'to_device': False}
         for pipe in self.worker_pipeline:
-            inputs = pipe(inputs, **kwargs)
-        outputs = [inputs] if isinstance(inputs, dict) else inputs
-        return [make_precollated_batch(item, sample_count) for item in outputs]
+            rows = pipe(rows, **kwargs)
+        outputs = [rows] if isinstance(rows, dict) else list(rows)
+        if len(outputs) != 1:
+            raise ValueError(f'precollate_rows expects one collated batch, got {len(outputs)}')
+        return [make_precollated_batch(outputs[0], sample_count)]
 
     def _finish_precollated(self, inputs: list[dict], **kwargs):
         """Run the rank-local pipeline tail and move the batch to the actor's device."""

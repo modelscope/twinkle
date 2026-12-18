@@ -1414,7 +1414,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         # CALL's adapter, not the default group.
         optimizer_config = self.optimizer_group[kwargs.get('adapter_name', self._get_default_group())]
         inputs = self._prepare_forward_only_inputs(inputs, optimizer_config)
-        if config is None and len(inputs) > 1 and all(is_precollated_batch(item) for item in inputs):
+        if config is None and inputs and all(is_precollated_batch(item) for item in inputs):
             config = MicroBatchConfig(micro_batch_size=1)
         if config is None:
             return self._forward_only_single(inputs=inputs, optimizer_config=optimizer_config, **kwargs)
@@ -1992,7 +1992,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         global_normalizer = (
             self._global_loss_normalizer(inputs, loss_instance, optimizer_config) if normalize_globally else None)
         micro_batch_config = MicroBatchConfig.from_kwargs(kwargs)
-        if micro_batch_config is None and len(inputs) > 1 and all(is_precollated_batch(item) for item in inputs):
+        if micro_batch_config is None and inputs and all(is_precollated_batch(item) for item in inputs):
             micro_batch_config = MicroBatchConfig(micro_batch_size=1)
         if micro_batch_config is not None:
             return self._forward_backward_micro_batches(
