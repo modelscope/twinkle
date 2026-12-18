@@ -252,8 +252,11 @@ class NativeFSDPStrategy(TransformerStrategyBase):
             # FSDP2 neither shards nor device-places ignored_params; place frozen towers on the local
             # device explicitly, restoring their weights from the captured source under meta broadcast.
             local_device = torch.device(Platform.get_local_device())
+            # Tower paths are base-model-relative (see ignored_params above); resolve against the base
+            # model so a PEFT wrapper's base_model.model. prefix does not break get_submodule (X43).
+            base = model.get_base_model() if hasattr(model, 'get_base_model') else model
             for path in self.fsdp_config.get('ignored_modules') or ():
-                tower = model.get_submodule(path)
+                tower = base.get_submodule(path)
                 if use_meta:
                     tower_sd = {
                         k[len(path) + 1:]: v
