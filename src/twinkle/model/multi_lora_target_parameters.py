@@ -196,20 +196,7 @@ class TargetParameterLoraWrapper(nn.Module):
 
     @contextmanager
     def activate(self, slot_name: str | None, disable_lora: bool = False):
-        if getattr(self.record.module, '_ep_forward_installed', False):
-            previous = self.active_adapter
-            self.active_adapter = None if disable_lora else slot_name
-            try:
-                yield
-            finally:
-                self.active_adapter = previous
-            return
-        with self.parametrize_slot(None if disable_lora else slot_name):
-            yield
-
-    @contextmanager
-    def parametrize_slot(self, slot_name: str | None):
-        if slot_name is None or slot_name not in self.lora_A:
+        if disable_lora or slot_name is None or slot_name not in self.lora_A:
             yield
             return
 
@@ -224,8 +211,6 @@ class TargetParameterLoraWrapper(nn.Module):
                 self.record.module,
                 self.record.parameter_name,
                 LoraParameterProxy(self, slot_name),
-                # Defer B @ A until the expert's forward, after FSDP unshards its parameters.
-                unsafe=True,
             )
             module.parametrizations[param_name].original.requires_grad_(requires_grad_before)
         try:
@@ -276,26 +261,42 @@ class TargetParameterLoraWrapper(nn.Module):
 
         from twinkle import torch_util
 
-        # Check both factors before overwriting either one. Slice on the checkpoint
-        # device first: every EP worker only needs its own range of experts.
-        updates = []
-        for key, param, rank_axis in ((key_a, self.lora_A[slot_name], 1), (key_b, self.lora_B[slot_name], 2)):
-            value = state_dict[key]
-            if hasattr(self.record.module, '_ep_local_start') and value.ndim == 3 and value.shape[0] != num_experts:
-                total = self.record.module._ep_num_experts
-                if value.shape[0] != total:
-                    raise ValueError(f'{key} has {value.shape[0]} experts; expected {num_experts} or {total}')
-                value = value[self.record.module._ep_local_start:self.record.module._ep_local_end]
-            expected = list(param.shape)
-            expected[rank_axis] = r
-            if tuple(value.shape) != tuple(expected):
-                raise ValueError(f'Expected {key} shape {tuple(expected)}, got {value.shape}')
-            updates.append((param, value, rank_axis))
+        with torch.no_grad():
+            # Directly use 3D tensor: [num_experts, r, in_features]
+            lora_A_3d = state_dict[key_a].to(
+                device=self.lora_A[slot_name].device,
+                dtype=self.lora_A[slot_name].dtype,
+            )
+            if hasattr(self.record.module, '_ep_local_start') and hasattr(self.record.module, '_ep_local_end'):
+                start = self.record.module._ep_local_start
+                end = self.record.module._ep_local_end
+                if lora_A_3d.shape[0] > num_experts:
+                    lora_A_3d = lora_A_3d[start:end]
+            # Validate shape
+            expected_shape_a = (num_experts, r, self.lora_A[slot_name].shape[-1])
+            if lora_A_3d.shape != expected_shape_a:
+                raise ValueError(f'Expected lora_A shape {expected_shape_a}, got {lora_A_3d.shape}')
+            padded = lora_A_3d.new_zeros(self.lora_A[slot_name].shape)
+            padded[:, :r, :].copy_(lora_A_3d)
+            torch_util.copy_tensor_(self.lora_A[slot_name], padded)
 
-        for param, value, rank_axis in updates:
-            padded = value.new_zeros(param.shape)
-            padded.narrow(rank_axis, 0, r).copy_(value)
-            torch_util.copy_tensor_(param, padded)
+            # Directly use 3D tensor: [num_experts, out_features, r]
+            lora_B_3d = state_dict[key_b].to(
+                device=self.lora_B[slot_name].device,
+                dtype=self.lora_B[slot_name].dtype,
+            )
+            if hasattr(self.record.module, '_ep_local_start') and hasattr(self.record.module, '_ep_local_end'):
+                start = self.record.module._ep_local_start
+                end = self.record.module._ep_local_end
+                if lora_B_3d.shape[0] > num_experts:
+                    lora_B_3d = lora_B_3d[start:end]
+            # Validate shape
+            expected_shape_b = (num_experts, self.lora_B[slot_name].shape[1], r)
+            if lora_B_3d.shape != expected_shape_b:
+                raise ValueError(f'Expected lora_B shape {expected_shape_b}, got {lora_B_3d.shape}')
+            padded = lora_B_3d.new_zeros(self.lora_B[slot_name].shape)
+            padded[:, :, :r].copy_(lora_B_3d)
+            torch_util.copy_tensor_(self.lora_B[slot_name], padded)
 
         return {key_a, key_b}
 
@@ -311,14 +312,19 @@ class TargetParameterLoraManager:
         self.tenant_configs: dict[str, LoraConfig] = {}
         self._target_parameters: tuple[str, ...] | None = None
 
+    def _validate_targets(self, target_parameters: Iterable[str]) -> None:
+        if self._target_parameters is None:
+            raise ValueError('Configure target_parameters when constructing MultiLoraTransformersModel '
+                             'before registering an expert LoRA adapter')
+        if set(self._target_parameters) != set(target_parameters):
+            raise ValueError(f'target_parameters must match {self._target_parameters}, got {target_parameters}')
+
     def patch(self, model: nn.Module, target_parameters: Iterable[str]) -> None:
         target_parameters = tuple(target_parameters)
         if not target_parameters:
             return
         if self._target_parameters is not None:
-            if set(self._target_parameters) != set(target_parameters):
-                raise ValueError(
-                    f'target_parameters already patched as {self._target_parameters}, got {target_parameters}')
+            self._validate_targets(target_parameters)
             return
 
         records = []
@@ -364,8 +370,8 @@ class TargetParameterLoraManager:
     def acquire(self, tenant_adapter_name: str, slot_name: str, config: LoraConfig) -> None:
         if tenant_adapter_name in self.tenant_to_slot:
             raise ValueError(f'Lora {tenant_adapter_name} already exists')
-        if getattr(config, 'target_parameters', None) and not self.wrappers:
-            raise ValueError('target_parameters LoRA slots must be patched before acquire')
+        if getattr(config, 'target_parameters', None):
+            self._validate_targets(config.target_parameters)
 
         for wrapper in self.wrappers:
             wrapper.configure_slot(slot_name, config)

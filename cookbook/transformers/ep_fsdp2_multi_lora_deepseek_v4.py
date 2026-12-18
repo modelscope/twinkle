@@ -107,6 +107,7 @@ def train():
             # 'mixed_precision': {'param_dtype': 'bf16', 'reduce_dtype': 'fp32'},
         },
         lora_config=lora_cfg,
+        target_parameters=ep_lora_cfg.target_parameters,
     )
 
     for adapter_name in ADAPTER_NAMES:

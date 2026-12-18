@@ -27,6 +27,11 @@ logger = get_logger()
 
 @remote_class()
 class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
+    """Preallocate LoRA slots, including any expert weights selected by target_parameters.
+
+    Tenants may omit target_parameters or request the same set configured at construction.
+    """
+
     # Class-level defaults so a subclass overriding __init__ wholesale (no super()) still reads
     # as a slot-less host instead of hitting AttributeError on the head-slot machinery.
 
@@ -242,15 +247,6 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
         if self.task_head_slots is not None:
             self.task_head_slots.release(adapter_name, self._task_head_host(), self.multi_adapter._write_param_tensor)
 
-    def _ensure_target_parameter_lora_installed(self, config: LoraConfig) -> None:
-        target_parameters = getattr(config, 'target_parameters', None)
-        if not target_parameters:
-            return
-        if self._model_wrapped and not self.multi_adapter.target_parameter_manager.wrappers:
-            raise RuntimeError('target_parameters LoRA must be installed before FSDP/DDP wrapping')
-        # The first call installs slots. Later calls validate the requested targets for reuse.
-        self.multi_adapter.patch_target_parameters(self.model, target_parameters)
-
     @contextmanager
     def _adapter_context(self, adapter_name: str, disable_lora: bool = False):
         """Activate a tenant while keeping FSDP2's trainable parameter set stable; the mask is
@@ -402,7 +398,6 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
             _gas_default = kwargs.get('gradient_accumulation_steps', 1)
             self.optimizer_group[adapter_name].gradient_accumulation_steps = _gas_default
             self._default_tokenizer = self.optimizer_group[adapter_name].template.processor
-            self._ensure_target_parameter_lora_installed(config)
             self.multi_adapter.acquire_lora(tenant_adapter_name=adapter_name, config=config)
         except Exception:
             self.optimizer_group.pop(adapter_name, None)

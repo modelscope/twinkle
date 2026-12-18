@@ -323,23 +323,7 @@ def _install_ep_forward(experts_mod: nn.Module, experts_per_rank: int) -> None:
         return
 
     import types
-    from contextlib import ExitStack
-
-    from twinkle.model.multi_lora_target_parameters import TargetParameterLoraWrapper
-
-    wrappers = [child for child in experts_mod.children() if isinstance(child, TargetParameterLoraWrapper)]
-    if wrappers:
-        # FSDP swaps the original parameters before/after forward. Keep their
-        # registered names intact until its pre-forward hook has unsharded them.
-        def forward_with_lora(module, *args, **kwargs):
-            with ExitStack() as stack:
-                for wrapper in wrappers:
-                    stack.enter_context(wrapper.parametrize_slot(wrapper.active_adapter))
-                return ep_forward(module, *args, **kwargs)
-
-        experts_mod.forward = types.MethodType(forward_with_lora, experts_mod)
-    else:
-        experts_mod.forward = types.MethodType(ep_forward, experts_mod)
+    experts_mod.forward = types.MethodType(ep_forward, experts_mod)
     experts_mod._ep_forward_installed = True
 
 
