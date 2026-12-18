@@ -170,8 +170,14 @@ class NativeFSDPStrategy(TransformerStrategyBase):
             # Caller-declared frozen towers (swift passes the module paths) stay out of sharding, so a
             # text-only batch does not have to run them and no dummy media is injected for them.
             frozen_tower_params = set()
-            for path in self.fsdp_config.get('ignored_modules') or ():
-                frozen_tower_params.update(model.get_submodule(path).parameters())
+            ignored_paths = self.fsdp_config.get('ignored_modules') or ()
+            if ignored_paths:
+                # Tower paths are base-model-relative; a PEFT wrapper prefixes base_model.model., so
+                # get_submodule on the wrapper mis-traverses 'model' (X43 gemma4_unified LoRA). Resolve
+                # against the base model — its tower params are the same objects FSDP must ignore.
+                base = model.get_base_model() if hasattr(model, 'get_base_model') else model
+                for path in ignored_paths:
+                    frozen_tower_params.update(base.get_submodule(path).parameters())
             ignored = (expert_params or set()) | frozen_tower_params or None
 
             layers = _get_decoder_layers(model)
