@@ -4,11 +4,9 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from twinkle.loss import CrossEntropyLoss
 from twinkle.loss.dpo import DPOLoss
 from twinkle.model.megatron.megatron import MegatronModel
 from twinkle.model.optimizer_group import BaseOptimizerGroup
-from twinkle.model.reference import ReferenceLogpsMixin
 from twinkle.model.transformers.transformers import OptimizerGroup, TransformersModel
 from twinkle.processor import InputProcessor, PrecollatedBatch
 
@@ -29,70 +27,6 @@ def _dp_sample_scale_worker(rank, init_file, output_dir):
             json.dump([float(scale) for scale in scales], handle)
     finally:
         dist.destroy_process_group()
-
-
-def test_transformers_forward_backward_runs_shared_reference_before_policy():
-    class ModelHarness(ReferenceLogpsMixin):
-        # Borrowed collaborators are ``staticmethod``s on ``TrainableModel``; re-wrap them or a
-        # bare assignment binds ``self`` into the first parameter.
-        _rollout_features = staticmethod(TransformersModel._rollout_features)
-        resolve_output_frame_request = staticmethod(TransformersModel.resolve_output_frame_request)
-        _detach_outputs = staticmethod(TransformersModel._detach_outputs)
-        _capture_response_rows = staticmethod(TransformersModel._capture_response_rows)
-        # The loop drives the update here rather than an engine, which is the path under test.
-        strategy = SimpleNamespace(owns_update_step=lambda: False)
-
-        _forward_backward_single = TransformersModel._forward_backward_single
-        _forward_backward_micro_batch = TransformersModel._forward_backward_micro_batch
-        _not_encoded = staticmethod(lambda inputs: False)
-
-        def _get_default_group(self):
-            return 'adapter'
-
-        def __init__(self):
-            self.calls = []
-            self.loss_kwargs = {}
-            self.ref_logps = object()
-            self.reference_kwargs = {}
-            self.optimizer_group = {'adapter': BaseOptimizerGroup(
-                loss_registry={'score': CrossEntropyLoss()},
-                train_status=SimpleNamespace(loss_value=None, num_tokens=0.0),
-            )}
-
-        def forward_only(self, *, inputs, disable_lora, **kwargs):
-            self.calls.append(('reference', disable_lora))
-            self.reference_kwargs = kwargs
-            return {'logps': self.ref_logps}
-
-        def forward(self, *, inputs, **_kwargs):
-            self.calls.append(('forward', inputs))
-            return {}
-
-        def calculate_loss(self, **kwargs):
-            self.calls.append(('loss', None))
-            self.loss_kwargs = kwargs
-            self.optimizer_group['adapter'].train_status.loss_value = 2.0
-            self.optimizer_group['adapter'].train_status.num_tokens += 1.0
-            return 2.0
-
-        def backward(self, **_kwargs):
-            self.calls.append(('backward', None))
-
-    model = ModelHarness()
-    outputs = TransformersModel.forward_backward.__wrapped__(
-        model,
-        inputs=[{'input_ids': [1, 2]}],
-        compute_reference=True,
-        task='seq_cls',
-        loss_key='score',
-    )
-
-    assert [name for name, _ in model.calls] == ['reference', 'forward', 'loss', 'backward']
-    assert outputs['loss'] == 2.0
-    assert model.calls[0][1] is True
-    assert model.loss_kwargs['ref_logps'] is model.ref_logps
-    assert model.reference_kwargs['task'] == 'seq_cls'
-    assert model.reference_kwargs['loss_key'] == 'score'
 
 
 def test_precollated_batches_remain_indivisible_micro_batches():

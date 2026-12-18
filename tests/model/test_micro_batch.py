@@ -7,7 +7,6 @@ from twinkle.loss import CrossEntropyLoss, GRPOLoss
 from twinkle.loss.base import Loss
 from twinkle.model.micro_batch import MicroBatchConfig, plan_micro_batches, select_batch, sequence_length
 from twinkle.model.optimizer_group import BaseOptimizerGroup
-from twinkle.model.reference import ReferenceLogpsMixin
 from twinkle.model.transformers.transformers import TransformersModel
 from twinkle.processor import InputProcessor
 
@@ -135,7 +134,7 @@ def test_loss_without_micro_batch_semantics_fails_when_split():
 
 
 def test_transformers_forward_backward_keeps_original_default_path():
-    class ModelHarness(ReferenceLogpsMixin):
+    class ModelHarness:
         # Borrowed collaborators are ``staticmethod``s on ``TrainableModel``; re-wrap them or a
         # bare assignment binds ``self`` into the first parameter.
         _rollout_features = staticmethod(TransformersModel._rollout_features)
@@ -201,7 +200,7 @@ def test_transformers_forward_backward_executes_real_micro_batches(
         def _ensure_dp_group(self):
             pass
 
-    class ModelHarness(ReferenceLogpsMixin):
+    class ModelHarness:
         # Borrowed collaborators are ``staticmethod``s on ``TrainableModel``; re-wrap them or a
         # bare assignment binds ``self`` into the first parameter.
         _rollout_features = staticmethod(TransformersModel._rollout_features)
@@ -449,7 +448,7 @@ def test_dp_micro_batch_planning_rejects_common_count_on_all_ranks(monkeypatch, 
 def test_forward_only_micro_batches_restore_order_and_slice_masks(algorithm, micro_batch_size, expected_fixed_batches):
     import torch
 
-    class ModelHarness(ReferenceLogpsMixin):
+    class ModelHarness:
         # Borrowed collaborators are ``staticmethod``s on ``TrainableModel``; re-wrap them or a
         # bare assignment binds ``self`` into the first parameter.
         _rollout_features = staticmethod(TransformersModel._rollout_features)
@@ -506,7 +505,7 @@ def test_forward_only_micro_batches_restore_order_and_slice_masks(algorithm, mic
 
 
 def test_forward_only_without_micro_batches_prepares_inputs_once():
-    class ModelHarness(ReferenceLogpsMixin):
+    class ModelHarness:
         # Borrowed collaborators are ``staticmethod``s on ``TrainableModel``; re-wrap them or a
         # bare assignment binds ``self`` into the first parameter.
         _rollout_features = staticmethod(TransformersModel._rollout_features)
@@ -640,7 +639,7 @@ def test_forward_only_micro_batches_match_value_model():
 
 @pytest.mark.parametrize('precollated', [False, True])
 @pytest.mark.parametrize('micro_batch_size', [None, 1])
-def test_forward_only_logps_matches_the_collected_output(micro_batch_size, precollated):
+def test_forward_only_uncollected_matches_the_collected_output(micro_batch_size, precollated):
     import copy
     import torch
     from unittest.mock import patch
@@ -664,7 +663,9 @@ def test_forward_only_logps_matches_the_collected_output(micro_batch_size, preco
                 PrecollatedBatch(processor.precollate_rows(copy.deepcopy(group))[0], __precollated__=True)
                 for group in (inputs[:2], inputs[2:])
             ]
-        actual = model.forward_only_logps(inputs=actual_inputs, micro_batch_size=micro_batch_size)
+        actual = model.forward_only_uncollected(
+            inputs=actual_inputs, output_field='logps', output_fields=('logps',), compute_loss=False,
+            micro_batch_size=micro_batch_size)
 
     assert actual.shape == expected.shape
     if precollated:
@@ -682,7 +683,7 @@ def test_forward_only_accumulates_aux_loss_using_training_micro_batch_scale(redu
 
     loss = CrossEntropyLoss(reduction=reduction)
 
-    class ModelHarness(ReferenceLogpsMixin):
+    class ModelHarness:
         # Borrowed collaborators are ``staticmethod``s on ``TrainableModel``; re-wrap them or a
         # bare assignment binds ``self`` into the first parameter.
         _rollout_features = staticmethod(TransformersModel._rollout_features)
@@ -790,7 +791,7 @@ def test_forward_only_encodes_trajectories_once(micro_batch_size):
     template = SimpleNamespace(batch_encode=Mock(return_value=encoded))
     optimizer_config = SimpleNamespace(template=template)
 
-    class ModelHarness(ReferenceLogpsMixin):
+    class ModelHarness:
         # Borrowed collaborators are ``staticmethod``s on ``TrainableModel``; re-wrap them or a
         # bare assignment binds ``self`` into the first parameter.
         _rollout_features = staticmethod(TransformersModel._rollout_features)

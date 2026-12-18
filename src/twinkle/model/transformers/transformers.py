@@ -42,7 +42,6 @@ from twinkle.model.micro_batch import (MicroBatchConfig, auxiliary_micro_batch_s
                                        normalized_global_loss, plan_transformers_micro_batches,
                                        sample_mean_micro_batch_scales, select_batch, slice_loss_kwargs)
 from twinkle.model.optimizer_group import BaseOptimizerGroup, TrainStatus
-from twinkle.model.reference import ReferenceLogpsMixin
 from twinkle.model.state_dict_utils import (convert_checkpoint_keys_to_runtime, is_trainable_tokens_key,
                                             normalize_adapter_keys, verify_saved_checkpoint_keys)
 from twinkle.model.tasks import HEAD_MODULE_NAMES, get_task_spec_obj
@@ -337,7 +336,6 @@ def _read_hf_state_dict(checkpoint_dir: str) -> Dict[str, torch.Tensor]:
 
 @remote_class()
 class TransformersModel(
-        ReferenceLogpsMixin,
         TrainableModel,
         PreTrainedModel,
         CheckpointEngineMixin,
@@ -1417,7 +1415,6 @@ class TransformersModel(
             kwargs['output_fields'] = tuple(output_fields)
         response_rows = self._capture_response_rows(inputs)
         inputs, kwargs = self._rollout_features(inputs, kwargs, lift=False)
-        self._merge_reference_logps(inputs, kwargs)
         if response_rows is not None:
             # Row identity for the response projection, captured before the feature split.
             kwargs['_response_rows'] = response_rows
@@ -1782,10 +1779,6 @@ class TransformersModel(
         inputs = status.inputs
         outputs = status.outputs
         assert inputs is not None and outputs is not None, 'Cannot calculate loss of empty inputs and outputs'
-        if not is_training and kwargs.get('ref_logps') is None:
-            stored = (status.forward_kwargs or {}).get('ref_logps')
-            if stored is not None:
-                kwargs['ref_logps'] = stored
         result = loss_instance(inputs, outputs, **kwargs)
         main_loss = result['loss']
         raw_counts = result['num_tokens']
@@ -2027,7 +2020,6 @@ class TransformersModel(
         if transactional and optimizer_config.get_loss(loss_key).sample_mean_micro_batches \
                 and precollated_sample_counts(precollated_inputs) is not None:
             raise NotImplementedError('precollated preference batches require single-RPC forward_backward')
-        self._merge_reference_logps(inputs, kwargs, adapter_name=adapter_name, loss_key=loss_key)
         optimizer_config.prepare_backward_transaction(finalize_gradients, loss_weight)
         requested_sync = kwargs.pop('sync_gradients', None)
         outputs = self._forward_backward_single(

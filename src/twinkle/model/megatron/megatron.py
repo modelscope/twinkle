@@ -36,7 +36,6 @@ from twinkle.model.base import ModelLoaderProtocol, TrainableModel, rotate_check
 from twinkle.model.micro_batch import (MicroBatchConfig, equalize_packed_micro_batch_plan, global_loss_normalizer,
                                        plan_contiguous_micro_batches, prepare_sample_mean_loss, slice_loss_kwargs)
 from twinkle.model.optimizer_group import BaseOptimizerGroup, TrainStatus
-from twinkle.model.reference import ReferenceLogpsMixin
 from twinkle.model.tasks import _generative_reranker_score, get_task_spec_obj
 from twinkle.patch import Patch, apply_context, apply_patch
 from twinkle.perf import timed
@@ -50,7 +49,6 @@ from twinkle.utils.trainer_state import dump_trainer_state, load_trainer_state
 from twinkle.utils.transformers_utils import unwrap_tokenizer
 from .moe.router_replay import RouterReplay
 from .mtp.mtp import MtpTrainingState
-from .reference import can_use_native_loss, run_reference_forward, token_logps_from_logits
 from .strategy import MegatronStrategy
 from .utils._mindspeed_runtime import ensure_mindspeed_adaptor_patched, finalize_megatron_npu_patches
 from .utils.utils import _find_embedding, _find_layers
@@ -219,7 +217,6 @@ _default_adapter_name = ''
 
 @remote_class(execute='all')
 class MegatronModel(
-        ReferenceLogpsMixin,
         TrainableModel,
         nn.Module,
         CheckpointEngineMixin,
@@ -763,13 +760,6 @@ class MegatronModel(
         transactional = not forward_only and (not finalize_gradients or completing_pending)
         if transactional and precollated and loss_instance.sample_mean_micro_batches:
             raise NotImplementedError('precollated preference batches require single-RPC forward_backward')
-        requested_reference = kwargs.get('compute_reference', False)
-        single_schedule_reference = (
-            requested_reference and not forward_only and (self.device_mesh.pp_world_size or 1) == 1)
-        if requested_reference and not single_schedule_reference:
-            self._merge_reference_logps(inputs, kwargs, adapter_name=adapter_name, loss_key=loss_key, task=task)
-        else:
-            kwargs.pop('compute_reference', None)
         if not forward_only:
             optimizer_config.prepare_backward_transaction(finalize_gradients, loss_weight)
         local_batch_size = len(inputs)
@@ -879,25 +869,17 @@ class MegatronModel(
                                                                  micro_batch_size, forward_only, dp_cp_group)
         loss_extra_kwargs_per_mb = slice_loss_kwargs(
             loss_instance, precollated_inputs, kwargs, loss_plan, batch_size=plan_batch_size)
-        _mb_counter, reference_logps_per_mb = [0], []
+        _mb_counter = [0]
         feed_mtp = self._mtp_training_enabled(forward_only=forward_only, task=task, disable_lora=disable_lora)
         if feed_mtp:
             # megatron logs its MTP loss only when the chunk is in training mode.
             for chunk in self.model:
                 chunk.train()
 
-        def post_loss_function(output_tensor,
-                               inputs,
-                               logps,
-                               unpacked_logits=None,
-                               entropies=None,
-                               embeddings=None,
-                               native_loss=False):
+        def post_loss_function(output_tensor, inputs, logps, unpacked_logits=None, entropies=None, embeddings=None):
             mb_idx = _mb_counter[0]
             _mb_counter[0] += 1
             current_kwargs = loss_extra_kwargs_per_mb[mb_idx % len(loss_extra_kwargs_per_mb)]
-            if single_schedule_reference:
-                current_kwargs['ref_logps'] = reference_logps_per_mb[mb_idx]
             decision_outputs = inputs.pop('decision_outputs', None)
             if decision_outputs is not None:
                 # The decision readout replaced the whole output: per-question logits plus the
@@ -907,7 +889,7 @@ class MegatronModel(
             elif embeddings is not None:
                 outputs = ModelOutput(embeddings=embeddings)
             else:
-                logits = unpacked_logits if unpacked_logits is not None else (None if native_loss else output_tensor)
+                logits = unpacked_logits if unpacked_logits is not None else output_tensor
                 if compute_loss and unpacked_logits is None and getattr(loss_instance, 'requires_full_vocab_logits',
                                                                         False):
                     logits = _gather_vocab_parallel(logits)
@@ -992,21 +974,6 @@ class MegatronModel(
                     self._mtp.fed = True
             unwrapped_model = self.strategy.unwrap_model([model])[0]
             model_kwargs = _project_backbone_kwargs(unwrapped_model, model_kwargs)
-            # The bridge returns per-token CE for labels, avoiding a full-vocab logits materialization.
-            native_loss = can_use_native_loss(forward_only, compute_loss, return_logits, task, labels, temperature,
-                                              output_fields, unwrapped_model)
-            if native_loss:
-                model_kwargs['labels'] = labels
-            if single_schedule_reference:
-                reference_logps_per_mb.append(
-                    run_reference_forward(
-                        self,
-                        unwrapped_model,
-                        model_kwargs,
-                        labels=labels,
-                        batch=batch,
-                        processor=processor,
-                        temperature=temperature))
             rr.pre_mb(unwrapped_model, batch, routed_experts_mb, replay_mask_mb)
             if disable_lora and isinstance(unwrapped_model, PeftModel):
                 with unwrapped_model.disable_adapter():
@@ -1135,14 +1102,8 @@ class MegatronModel(
                     _packed = batch.get('packed_seq_params')
                     cu_seqlens_q = (getattr(_packed, 'cu_seqlens_q', None) if _packed is not None else None)
                     if _loss_require_logps:
-                        if native_loss:
-                            if output_tensor.shape != labels.shape:
-                                raise ValueError('native reference loss must match labels shape; got '
-                                                 f'{tuple(output_tensor.shape)} vs {tuple(labels.shape)}')
-                            logps = (-output_tensor).masked_fill(labels == -100, 0)
-                        else:
-                            logps, entropies = token_logps_from_logits(
-                                output_tensor, labels, temperature, return_entropy=_loss_require_entropy)
+                        logps, entropies = processor.token_logps_from_logits(
+                            output_tensor, labels, temperature, return_entropy=_loss_require_entropy)
                         # Reconstruct full-length tensors from CP-split shards
                         logps = processor.postprocess_tensor_cp(logps, cu_seqlens=cu_seqlens_q)
                         if entropies is not None:
@@ -1190,7 +1151,6 @@ class MegatronModel(
                 unpacked_logits=unpacked_logits,
                 entropies=entropies,
                 embeddings=embeddings,
-                native_loss=native_loss,
             )
 
         # Megatron's forward-backward function selects the schedule by PP config:

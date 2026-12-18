@@ -262,7 +262,7 @@ def test_native_megatron_mean_losses_keep_existing_micro_batch_reduction(
         task='causal_lm' if task.startswith('causal_lm_') else task, forward_only=forward_only,
         compute_loss=not forward_only, **kwargs)
     if forward_only:
-        torch.testing.assert_close(internal.seen_labels, torch.tensor([[1]]))
+        assert internal.seen_labels is None
         expected_logps = torch.log_softmax(torch.tensor([0.12, -0.12], dtype=torch.float64), dim=-1)[1]
         torch.testing.assert_close(result["logps"], expected_logps.reshape(1, 1))
         assert result["logits"] is None

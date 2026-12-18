@@ -404,6 +404,19 @@ class TrainableModel(ABC):
     def forward_only(self, *, inputs: Dict[str, Any], **kwargs) -> ModelOutput:
         ...
 
+    @remote_function(dispatch='slice_dp', collect='none')
+    @timed
+    def forward_only_uncollected(self, *, inputs: Dict[str, Any], output_field: Optional[str] = None, **kwargs) -> Any:
+        """Run ``forward_only`` while keeping each data rank's result uncollected for lazy slicing."""
+        output = self.forward_only(inputs=inputs, **kwargs)
+        if output_field is None:
+            return output
+        value = output[output_field]
+        if isinstance(value, list) and value:
+            from twinkle.utils import pad_and_stack_tensors
+            value = pad_and_stack_tensors(value)
+        return value
+
     @abstractmethod
     def calculate_loss(self, **kwargs) -> float:
         ...
