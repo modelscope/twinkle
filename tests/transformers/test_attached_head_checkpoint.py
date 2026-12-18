@@ -251,10 +251,14 @@ def test_megatron_stashed_gradients_survive_another_tenants_request():
         model=[module],
         task_head_slots=None,
         _tenant_grads={},
+        optimizer_group={'tenant_a': SimpleNamespace(pending_failed=False)},
         multi_adapter=SimpleNamespace(find_lora_by_tenant=lambda tenant: SimpleNamespace(adapter_name='lora_0')),
     )
     # The real optimizer view: the tenant is lora_0 only, so the stash must leave lora_1 alone.
     wrapper.optimizer_context = lambda tenant: MultiLoraMegatronModel.optimizer_context(wrapper, tenant)
+    # _stashed_gradients wraps every buffer write in the real gradient-io guards.
+    for name in ('_tenant_gradient_io', '_distributed_training_scope'):
+        setattr(wrapper, name, getattr(MultiLoraMegatronModel, name).__get__(wrapper))
 
     with MultiLoraMegatronModel._stashed_gradients(wrapper, 'tenant_a'):
         mine.main_grad.add_(1)

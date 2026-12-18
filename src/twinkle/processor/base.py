@@ -711,13 +711,15 @@ class InputProcessor(PrecollateMixin):
                 sequences, pad_value=padding_value, concat=concat if concat is not None else (sequences[0].dim() >= 2))
         else:
             # left padding
-            max_len = max([s.shape[0] for s in sequences])
+            # Sequences may be [axes, seq] (mRoPE position_ids) as well as [seq]: measure the
+            # LAST dim and let F.pad's spec, read from the last dim backwards, (pad, 0) target
+            # the sequence dim on any rank.
+            max_len = max([s.shape[-1] for s in sequences])
 
             padded_sequences = []
             for seq in sequences:
-                pad_length = max_len - seq.shape[0]
-                pad_tuple = [0] * ((seq.dim() - 1) * 2) + [pad_length, 0]
-                padded_seq = torch.nn.functional.pad(seq, tuple(pad_tuple), 'constant', padding_value)
+                pad_length = max_len - seq.shape[-1]
+                padded_seq = torch.nn.functional.pad(seq, (pad_length, 0), 'constant', padding_value)
                 padded_sequences.append(padded_seq)
             return torch.stack(padded_sequences)
 

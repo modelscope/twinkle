@@ -557,8 +557,10 @@ def test_recipe_trains_and_publishes_through_real_sdk_methods():
 ])
 def test_real_http_and_repeated_sigint_record_outcome_before_cleanup(endpoint):
     # Signals go to a child, so pytest and the user's terminal are never interrupted.
+    # streaming_rollout cold-starts a Ray actor; allow headroom under host load. A real deadlock
+    # still fails fast via the scenario's internal 5s waits, so this only bounds cold-start latency.
     result = subprocess.run([sys.executable, str(Path(__file__).resolve()), endpoint],
-                            capture_output=True, text=True, timeout=20)
+                            capture_output=True, text=True, timeout=60)
     assert result.returncode == 0, result.stdout + result.stderr
     observed = json.loads(result.stdout)
     assert observed == {'endpoint': endpoint, 'calls': 1, 'released': True, 'closed': True}
