@@ -145,6 +145,13 @@ class TrainingRouter(TaskQueueMixin, LazyCleanupMixin):
                 if (not isinstance(config, dict) or config.get('_TWINKLE_TYPE_') != 'LoraConfig'
                         or type(rank) is not int or not 0 < rank <= spec.config.max_r):
                     raise RequestRejectedError('LoRA config/rank is not supported by this training specification')
+                targets = config.get('target_parameters')
+                if self.backend == 'transformers' and targets is not None:
+                    if not isinstance(targets, list) or not all(isinstance(name, str) for name in targets):
+                        raise RequestRejectedError('target_parameters must be a list of parameter names')
+                    if targets and set(targets) != set(spec.config.target_parameters or ()):
+                        raise RequestRejectedError('target_parameters must match the expert LoRA parameters '
+                                                   'configured on the server')
             payload = body.model_dump(mode='json')
             if body.save_dir:
                 try:

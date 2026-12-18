@@ -6,6 +6,7 @@ from pydantic import BaseModel, Field
 from typing import Any, Literal
 from typing_extensions import TypedDict
 
+from twinkle.infra._ray.resource_manager import NodeAllocation
 from .models import ModelRecord, RuntimeContext
 
 TrainingState = Literal['PENDING', 'ACTIVE', 'CLOSING', 'RELEASED', 'EXPIRED', 'FAILED', 'CANCELLED']
@@ -59,6 +60,7 @@ class InstanceRecord(BaseModel):
     node_id: str | None = None
     node_name: str | None = None
     devices: list[str] = Field(default_factory=list)
+    nodes: tuple[NodeAllocation, ...] = ()
     incarnation: str | None = None
     dirty: bool = False
     failure: str | None = None

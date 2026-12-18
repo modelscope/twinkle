@@ -20,7 +20,8 @@ def normalize_and_clip_grad_norm(parameters: Iterable[torch.nn.Parameter],
                                  group=None,
                                  ep_param_groups=None,
                                  ep_group=None,
-                                 ep_fsdp_group=None) -> float:
+                                 ep_fsdp_group=None,
+                                 ep_grad_divisor: int = 1) -> float:
     """Normalize gradients by *num_tokens*, then clip to *max_grad_norm*.
 
     Args:
@@ -33,19 +34,24 @@ def normalize_and_clip_grad_norm(parameters: Iterable[torch.nn.Parameter],
             EP-aware two-phase reduction.
         ep_group: Process group spanning EP ranks.
         ep_fsdp_group: Process group for FSDP shards within an EP partition.
+        ep_grad_divisor: Extra divisor for expert gradients summed across ranks during backward.
 
     Returns:
         The total gradient norm (after normalization, before clipping).
     """
-    parameters = list(parameters)
-    grads = _normalize_grads(parameters, num_tokens)
-    if not grads:
-        return 0.0
+    if num_tokens <= 0:
+        num_tokens = 1
 
-    # EP-aware path: separate reduce for expert / non-expert params.
     if ep_param_groups is not None:
+        # The model-wide groups may include other optimizers' pending gradients.
+        selected = {id(p) for p in parameters if p.requires_grad and p.grad is not None}
+        ep_params = [p for p in ep_param_groups.get('ep', []) if id(p) in selected]
+        non_ep_params = [p for p in ep_param_groups.get('non_ep', []) if id(p) in selected]
+        _normalize_grads(ep_params, num_tokens * ep_grad_divisor)
+        _normalize_grads(non_ep_params, num_tokens)
         return _ep_aware_clip_grad_norm(
-            ep_param_groups=ep_param_groups,
+            ep_params=ep_params,
+            non_ep_params=non_ep_params,
             max_grad_norm=max_grad_norm,
             norm_type=norm_type,
             fsdp_group=group,
@@ -54,6 +60,10 @@ def normalize_and_clip_grad_norm(parameters: Iterable[torch.nn.Parameter],
         )
 
     # Standard path: handles pure DTensor, pure local, and mixed cases.
+    parameters = list(parameters)
+    grads = _normalize_grads(parameters, num_tokens)
+    if not grads:
+        return 0.0
     return _standard_clip_grad_norm(parameters, grads, max_grad_norm, norm_type, group)
 
 
@@ -62,8 +72,6 @@ def normalize_and_clip_grad_norm(parameters: Iterable[torch.nn.Parameter],
 
 def _normalize_grads(parameters: list[torch.nn.Parameter], num_tokens: int) -> list[torch.Tensor]:
     """Divide every non-None gradient by *num_tokens* in-place and return the grad list."""
-    if num_tokens <= 0:
-        num_tokens = 1
     grads = []
     for param in parameters:
         if param.grad is None:
@@ -218,7 +226,8 @@ def _apply_clip(grads: list[torch.Tensor], max_grad_norm: float, total_norm: flo
 
 def _ep_aware_clip_grad_norm(
     *,
-    ep_param_groups,
+    ep_params,
+    non_ep_params,
     max_grad_norm: float,
     norm_type: float,
     fsdp_group=None,
@@ -235,8 +244,6 @@ def _ep_aware_clip_grad_norm(
     import math
     import torch
 
-    ep_params = [p for p in ep_param_groups.get('ep', []) if p.grad is not None and p.requires_grad]
-    non_ep_params = [p for p in ep_param_groups.get('non_ep', []) if p.grad is not None and p.requires_grad]
     norm_type = float(norm_type)
 
     with torch.no_grad():

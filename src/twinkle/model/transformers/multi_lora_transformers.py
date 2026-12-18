@@ -27,6 +27,11 @@ logger = get_logger()
 
 @remote_class()
 class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
+    """Preallocate LoRA slots, including any expert weights selected by target_parameters.
+
+    Tenants may omit target_parameters or request the same set configured at construction.
+    """
+
     # Class-level defaults so a subclass overriding __init__ wholesale (no super()) still reads
     # as a slot-less host instead of hitting AttributeError on the head-slot machinery.
 
@@ -57,6 +62,7 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
             acc_strategy: str = 'token',
             model_arch: Optional[Dict[str, Any]] = None,
             kernels: Optional[List[str]] = None,
+            target_parameters: Optional[List[str]] = None,
             **kwargs):
         new_special_tokens = kwargs.pop('new_special_tokens', None)
         if new_special_tokens:
@@ -112,14 +118,19 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
         if model_loader is not None and model_id is not None:
             processor = model_loader.process_tokenizer(model_loader.build_processor(model_id, self.hf_config))
             self._default_tokenizer = processor
-            load_kwargs = {**kwargs, **self.strategy.init_kwargs()}
-            with self.strategy.pretrained_load_context():
-                model = model_loader.build_model(model_id, config=self.hf_config, processor=processor, **load_kwargs)
+            if self._should_init_empty_pretrained_model_on_this_rank():
+                model = self._init_empty_model_from_config(
+                    model_cls, model_loader=model_loader, processor=processor, **kwargs)
+            else:
+                load_kwargs = {**kwargs, **self.strategy.init_kwargs()}
+                with self.strategy.pretrained_load_context():
+                    model = model_loader.build_model(
+                        model_id, config=self.hf_config, processor=processor, **load_kwargs)
             self.model = model_loader.process_model(model)
-        elif model_id is None:
-            self.model = model_cls.from_config(self.hf_config, **kwargs)
         elif self._should_init_empty_pretrained_model_on_this_rank():
             self.model = self._init_empty_model_from_config(model_cls, **kwargs)
+        elif model_id is None:
+            self.model = model_cls.from_config(self.hf_config, **kwargs)
         else:
             # Trigger transformers' FSDP-aware loading: meta-device init + rank-0-only weight load.
             with self.strategy.pretrained_load_context():
@@ -137,7 +148,8 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
         self.sp_strategy = None
         # Initialize expert parallel attributes (required by set_optimizer in TransformersModel)
         self.optimizer_group: Dict[str, OptimizerGroup] = {}
-        self.multi_adapter = MultiLora(max_loras=max_loras, max_r=max_r, max_length=max_length)
+        self.multi_adapter = MultiLora(
+            max_loras=max_loras, max_r=max_r, max_length=max_length, defer_initial_weights=memory_efficient_init)
         if kernels:
             from twinkle.kernel import kernelize, select_kernel_ops
             kernelize(self.model, select_kernel_ops(kernels))
@@ -147,6 +159,8 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
                 **(gradient_checkpointing_kwargs or {})
             })
         self.model = self.multi_adapter.patch(self.model, target_modules=target_modules, lora_config=self.lora_config)
+        if target_parameters:
+            self.multi_adapter.patch_target_parameters(self.model, target_parameters)
         # PEFT creates LoRA parameters in FP32; align the preallocated slots before FSDP2
         # records their parameter and gradient dtypes.
         self._ensure_lora_dtype(self.model)
@@ -158,7 +172,8 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
         self.task_head_slots = MultiLoraTaskHeadSlots(
             max_loras, max_num_labels=max_num_labels, decision_loader=task_head_loader)
         self._build_task_head_slots()
-        self.multi_adapter.save_initial_weights()
+        if not memory_efficient_init:
+            self.multi_adapter.save_initial_weights()
         # Active group for compatibility with single adapter
         self.active_group = None
         self.handler = self.register_global_mm_forward_hook()
@@ -199,6 +214,8 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
             # Reset must restore the synchronized (and possibly sharded) basis,
             # not the rank-local initialization captured before model wrapping.
             self.multi_adapter.save_initial_weights()
+            for wrapper in self.multi_adapter.target_parameter_manager.wrappers:
+                wrapper.save_initial_weights()
             if head_slots is not None:
                 head_slots.refresh_initial_weights(self._task_head_host(), self.multi_adapter._read_param_tensor)
 
@@ -216,7 +233,7 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
             decision = get_task_spec_obj(MultiLoraTaskHeadSlots.DECISION_HEAD)
             builders[MultiLoraTaskHeadSlots.DECISION_HEAD] = lambda: decision.align_head(
                 self._task_head_host(), self._build_task_head('decision', loader, None))
-        self.task_head_slots.build(self._task_head_host(), builders)
+        self.task_head_slots.build(self._task_head_host(), builders, defer_initial_weights=self._memory_efficient_init)
 
     def _bind_task_head_slot(self, adapter_name: str, task: str, num_labels: Optional[int],
                              task_head_loader: Optional[tuple]) -> None:
@@ -230,27 +247,14 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
         if self.task_head_slots is not None:
             self.task_head_slots.release(adapter_name, self._task_head_host(), self.multi_adapter._write_param_tensor)
 
-    def _maybe_apply_expert_parallel(self):
-        if self._memory_efficient_init:
-            raise NotImplementedError('Expert parallel is not supported with memory_efficient_init')
-        return super()._maybe_apply_expert_parallel()
-
-    def _ensure_target_parameter_lora_installed(self, config: LoraConfig) -> None:
-        target_parameters = getattr(config, 'target_parameters', None)
-        if not target_parameters:
-            return
-        if self._model_wrapped:
-            raise RuntimeError('target_parameters LoRA must be installed before FSDP/DDP wrapping')
-        if getattr(self, '_enable_expert_parallel', False):
-            self.strategy.capture_pre_ep_state_if_needed(self.model, enable_ep=True)
-            # Do not shard the MoE layers here: sharding must wait until the rank0 weight broadcast
-            # during wrap_model -- ranks without materialized weights cannot be sharded yet.
-        self.multi_adapter.patch_target_parameters(self.model, target_parameters)
-
     @contextmanager
     def _adapter_context(self, adapter_name: str, disable_lora: bool = False):
         """Activate a tenant while keeping FSDP2's trainable parameter set stable; the mask is
         restored inside ``MultiLora`` right after the PEFT calls that rewrite requires_grad."""
+        # EP replaces expert Parameters. Wrap the original module before temporary
+        # parametrizations are installed or an optimizer captures the old objects.
+        if getattr(self, '_enable_expert_parallel', False) or getattr(self, '_memory_efficient_init', False):
+            self._lazy_wrap_model()
         with self.multi_adapter.adapter(adapter_name, disable_lora=disable_lora) as slot_name:
             yield slot_name
 
@@ -394,7 +398,6 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
             _gas_default = kwargs.get('gradient_accumulation_steps', 1)
             self.optimizer_group[adapter_name].gradient_accumulation_steps = _gas_default
             self._default_tokenizer = self.optimizer_group[adapter_name].template.processor
-            self._ensure_target_parameter_lora_installed(config)
             self.multi_adapter.acquire_lora(tenant_adapter_name=adapter_name, config=config)
         except Exception:
             self.optimizer_group.pop(adapter_name, None)
@@ -419,10 +422,27 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
     @remote_function(collect='first')
     def get_state_dict(self, **kwargs):
         self._check_adapter_valid(kwargs.get('adapter_name'))
-        return self.multi_adapter.get_state_dict(kwargs.get('adapter_name'))
+        if getattr(self, '_enable_expert_parallel', False) or getattr(self, '_memory_efficient_init', False):
+            self._lazy_wrap_model()
+        return self._tenant_state_dict(kwargs['adapter_name'])
+
+    def _tenant_state_dict(self, adapter_name: str) -> dict:
+        state = self.multi_adapter.get_state_dict(adapter_name)
+        mesh = getattr(self.strategy, 'ep_fsdp_device_mesh', None)
+        if mesh is not None:
+            for wrapper in self.multi_adapter.target_parameter_manager.wrappers:
+                if not hasattr(wrapper.record.module, '_ep_local_start'):
+                    continue
+                for factor in ('lora_A', 'lora_B'):
+                    key = f'{wrapper.peft_key_prefix}.{factor}.weight'
+                    if key in state:
+                        local = torch_util.to_local_tensor(state[key])
+                        state[key] = self.strategy._gather_ep_state_tensor(key, local, mesh['ep'].get_group(),
+                                                                           mesh['ep'].size())
+        return state
 
     def _get_adapter_state_dict_for_save(self, adapter_name: str) -> dict:
-        adapter_state = self.multi_adapter.get_state_dict(adapter_name)
+        adapter_state = self._tenant_state_dict(adapter_name)
         # CPU weights may still share storage with the live slot while an async save is pending.
         return {
             key: torch_util.to_local_tensor(value).detach().to('cpu', copy=True)
@@ -434,13 +454,16 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
         ``default`` name, its head slot leaf to ``task_head.`` (a re-add after remove() may bind a
         different physical slot)."""
         tenant = self.multi_adapter.find_lora_by_tenant(adapter_name)
-        physical_token = f'.{tenant.adapter_name}.'
-        checkpoint_token = f'.{CHECKPOINT_ADAPTER_NAME}.'
+        physical_token = f'.{tenant.adapter_name}'
+        checkpoint_token = f'.{CHECKPOINT_ADAPTER_NAME}'
         head_prefix = self.task_head_slots.leaf_prefix(adapter_name) if self.task_head_slots is not None else None
         mapping = {}
         for group in optimizer.param_groups:
             for name in group.get('param_names', []):
-                checkpoint_name = name.replace(physical_token, checkpoint_token)
+                # ParameterDict slots end at the adapter name, Linear slots continue with .weight.
+                checkpoint_name = name.replace(physical_token + '.', checkpoint_token + '.')
+                if name.endswith(physical_token):
+                    checkpoint_name = name.removesuffix(physical_token) + checkpoint_token
                 if head_prefix is not None and name.startswith(head_prefix):
                     checkpoint_name = f'task_head.{name[len(head_prefix):]}'
                 if checkpoint_name != name:
@@ -510,6 +533,7 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
             if isinstance(model, PeftModel):
                 # Load to CPU to avoid safetensors device issues in Ray environment
                 adapter_weights = load_peft_weights(checkpoint_dir, device='cpu')
+                self.multi_adapter.target_parameter_manager.validate_checkpoint(adapter_name, adapter_weights)
                 self.multi_adapter.set_state_dict(adapter_name, adapter_weights)
             self._load_task_head_checkpoint(checkpoint_dir, adapter_name)
 
@@ -535,9 +559,10 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
 
     @remote_function()
     def remove_adapter(self, adapter_name: str):
-        if adapter_name in self.optimizer_group:
-            self.optimizer_group.pop(adapter_name)
+        if getattr(self, '_memory_efficient_init', False) and self.multi_adapter.has_lora(adapter_name):
+            self._lazy_wrap_model()
         self.multi_adapter.release_lora(adapter_name)
+        self.optimizer_group.pop(adapter_name, None)
         self._release_task_head_slot(adapter_name)
 
     def _get_nb_trainable_parameters(self, adapter_name, model):
@@ -551,6 +576,12 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
     def _get_trainable_parameters(self, adapter_name):
         with self.multi_adapter.adapter(adapter_name) as real_adapter_name:
             params = super()._get_trainable_parameters(real_adapter_name)
+        targets = self.multi_adapter.target_parameter_manager
+        if targets.wrappers and adapter_name not in targets.tenant_to_slot:
+            params = {
+                name: param
+                for name, param in params.items() if not self.multi_adapter._is_target_parameter_lora_name(name)
+            }
         # The base pattern only matches ``.lora_<x>.<adapter>.`` names; add the bound head slot's
         # trainable params explicitly or its gradients would never update.
         if self.task_head_slots is None:

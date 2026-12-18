@@ -2,6 +2,7 @@
 
 import math
 import os
+from dataclasses import dataclass
 from typing import Dict, List, Optional
 
 from twinkle import DeviceGroup, Platform
@@ -37,10 +38,26 @@ def _cpu_placement_group_cap(node_cpu: int) -> int:
     return max(node_cpu // 4, 1)
 
 
+@dataclass(frozen=True)
+class NodeAllocation:
+    """Local device IDs are meaningful only within their Ray bundle."""
+
+    bundle_index: int
+    node_id: str
+    node_ip: str
+    node_name: str
+    devices: tuple[str, ...]
+
+
 class ResourceManager:
 
     @classmethod
-    def from_allocation(cls, group: DeviceGroup, placement_group, devices: list[str]):
+    def from_allocation(cls,
+                        group: DeviceGroup,
+                        placement_group,
+                        devices: list[str],
+                        *,
+                        nodes: tuple[NodeAllocation, ...] = ()):
         """Use an allocation owned by a lifecycle controller, without reserving again.
 
         Ranks are local to this allocation; devices are the actual Ray-selected IDs.
@@ -49,29 +66,33 @@ class ResourceManager:
         import ray
         manager = cls.__new__(cls)
         width = group.gpus_per_worker
-        if len(devices) % width:
-            raise ValueError('Allocation device count must be divisible by gpus_per_worker')
-        chunks = [devices[index:index + width] for index in range(0, len(devices), width)]
-        ranks = list(range(len(chunks)))
-        group.ranks = ranks
+        is_cpu = (group.device_type or '').upper() == 'CPU'
+        if is_cpu:
+            width = 1
+        if nodes and [device for node in nodes for device in node.devices] != devices:
+            raise ValueError('Allocated devices must match the devices in bundle order')
+        placements = []
+        ray_address = str(ray.get_runtime_context().gcs_address)
+        for node in nodes or (None, ):
+            local_devices = list(node.devices) if node else devices
+            if len(local_devices) % width:
+                raise ValueError('Each node must have a device count divisible by gpus_per_worker')
+            for index in range(0, len(local_devices), width):
+                placement = {'placement_group': placement_group, 'ray_address': ray_address}
+                if not is_cpu:
+                    placement['gpu_rank'] = local_devices[index:index + width]
+                if node:
+                    placement.update(bundle_index=node.bundle_index, node_ip=node.node_ip)
+                placements.append(placement)
+        group.ranks = list(range(len(placements)))
         manager.group_configs = [group]
         manager.placement_groups = [placement_group]
         manager.cpu_placement_groups = []
         manager.rank_placements = {}
         manager._external_allocation = True
-        manager.device_groups = {
-            group.name: [{
-                'gpu_rank': chunk,
-                'placement_group': placement_group,
-                'ray_address': str(ray.get_runtime_context().gcs_address)
-            } for chunk in chunks]
-        }
-        if (group.device_type or '').upper() == 'CPU':
-            manager.device_groups[group.name] = [{
-                'placement_group': placement_group,
-                'ray_address': str(ray.get_runtime_context().gcs_address)
-            } for _ in devices]
-        manager._publish_addresses()
+        manager.device_groups = {group.name: placements}
+        if not nodes:
+            manager._publish_addresses()
         return manager
 
     @staticmethod
