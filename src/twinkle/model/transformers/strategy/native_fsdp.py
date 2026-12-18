@@ -268,6 +268,20 @@ class NativeFSDPStrategy(TransformerStrategyBase):
                 # the tower bf16 activations; match its weights to the compute dtype or conv/linear raise
                 # a fp32-weight vs bf16-input mismatch (M38 minicpmo4_5 frozen vpm). None leaves fp32.
                 tower.to(device=local_device, dtype=mp_policy.param_dtype)
+                if mp_policy.param_dtype is not None:
+                    # The tower also escapes cast_forward_inputs on its OWN inputs: an upstream tower may
+                    # hand it fp32 activations (minicpmo vpm output -> resampler), so cast floating inputs
+                    # to the same compute dtype to keep weight/input aligned (M38 resampler kv_proj).
+                    def _cast_tower_inputs(module, args, kwargs, _dt=mp_policy.param_dtype):
+                        args = tuple(
+                            a.to(_dt) if isinstance(a, torch.Tensor) and a.is_floating_point() else a for a in args)
+                        kwargs = {
+                            k: v.to(_dt) if isinstance(v, torch.Tensor) and v.is_floating_point() else v
+                            for k, v in kwargs.items()
+                        }
+                        return args, kwargs
+
+                    tower.register_forward_pre_hook(_cast_tower_inputs, with_kwargs=True)
 
             if ep_enabled:
                 _rebuild_ep_param_groups(model)
