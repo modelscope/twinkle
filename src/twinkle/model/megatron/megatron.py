@@ -44,7 +44,7 @@ from twinkle.processor import InputProcessor, is_precollated_batch
 from twinkle.processor.tasks import get_task_spec
 from twinkle.template import Template
 from twinkle.template.utils import construct_template
-from twinkle.utils import construct_class, get_logger, pad_and_stack_tensors, seed_from_env
+from twinkle.utils import construct_class, get_logger, pad_and_stack_tensors, seed_from_env, token_logps_from_logits
 from twinkle.utils.storage import Storage, is_remote_url, to_local
 from twinkle.utils.trainer_state import dump_trainer_state, load_trainer_state
 from twinkle.utils.transformers_utils import unwrap_tokenizer
@@ -1141,7 +1141,7 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
                     _packed = batch.get('packed_seq_params')
                     cu_seqlens_q = getattr(_packed, 'cu_seqlens_q', None) if _packed is not None else None
                     if _loss_require_logps:
-                        logps, entropies = processor.token_logps_from_logits(
+                        logps, entropies = token_logps_from_logits(
                             output_tensor, labels, temperature, return_entropy=_loss_require_entropy)
                         # Reconstruct full-length tensors from CP-split shards
                         logps = processor.postprocess_tensor_cp(logps, cu_seqlens=cu_seqlens_q)

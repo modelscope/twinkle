@@ -1157,22 +1157,6 @@ class InputProcessor(PrecollateMixin):
         return gather_cp_load_balanced(tensor, mpu.get_context_parallel_group(), seq_dim=1, cu_seqlens=cu_seqlens)
 
     @staticmethod
-    def token_logps_from_logits(logits, labels, temperature=1.0, *, return_entropy=False):
-        """Masked per-token logps from vocabulary logits with shared temperature/entropy semantics."""
-        from twinkle.utils.torch_utils import selective_log_softmax
-
-        if logits.shape[:-1] != labels.shape:
-            raise ValueError('logits and labels must agree on the batch/sequence shape; got '
-                             f'logits={tuple(logits.shape)} labels={tuple(labels.shape)}')
-        masked_labels = labels.clone()
-        masked_labels[labels == -100] = 0
-        if temperature != 1.0:
-            logits = logits / temperature
-        if return_entropy:
-            return selective_log_softmax(logits, masked_labels, return_entropy=True)
-        return selective_log_softmax(logits, masked_labels), None
-
-    @staticmethod
     def _last_valid_indices(attention_mask: torch.Tensor) -> torch.Tensor:
         """Last valid (non-pad) index per row, direction-agnostic: flip + argmax finds the first 1
         from the right, so left/right/no padding all resolve correctly within one batch.

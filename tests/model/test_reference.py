@@ -4,7 +4,7 @@ import torch
 
 from twinkle.processor import InputProcessor, PrecollatedBatch
 from twinkle.processor.precollate import _move_packed_seq_params
-from twinkle.utils import selective_log_softmax
+from twinkle.utils import selective_log_softmax, token_logps_from_logits
 
 
 def test_token_logps_from_logits_masks_labels_and_applies_temperature():
@@ -14,7 +14,7 @@ def test_token_logps_from_logits_masks_labels_and_applies_temperature():
     expected_labels[labels == -100] = 0
     expected = selective_log_softmax(logits / 2.0, expected_labels)
 
-    logps, entropies = InputProcessor.token_logps_from_logits(logits, labels, temperature=2.0)
+    logps, entropies = token_logps_from_logits(logits, labels, temperature=2.0)
 
     torch.testing.assert_close(logps, expected)
     assert entropies is None
