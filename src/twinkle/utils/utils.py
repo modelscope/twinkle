@@ -167,6 +167,12 @@ def seed_from_env(default: int = 42) -> int:
     return default if seed is None else int(seed)
 
 
+def uncollected(value: Any) -> Any:
+    """Fan out a collect-none remote result into one lazy handle per worker; local values pass through."""
+    method = getattr(value, 'uncollected', None)
+    return method() if callable(method) else value
+
+
 def collect(value: Any) -> Any:
     """Resolve a maybe-lazy remote result and any stashed references to their values.
 
