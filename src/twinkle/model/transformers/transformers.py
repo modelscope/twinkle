@@ -3862,7 +3862,16 @@ def ensure_input_embedding_vocab(model, tokenizer) -> None:
             # New rows take the mean of the existing embeddings (matching resize_token_embeddings);
             # a fresh N(0,1) row on tokens present in every input overflows the forward to NaN.
             new_emb.weight[old_vocab:] = emb.weight.mean(dim=0, keepdim=True)
-    model.set_input_embeddings(new_emb)
+    try:
+        model.set_input_embeddings(new_emb)
+    except NotImplementedError:
+        # Some remote-code models (e.g. Qwen3-TTS) expose get_input_embeddings but decline
+        # set_input_embeddings, managing their embedding internally. Leave the checkpoint embedding
+        # untouched rather than crash the build; widening the head/vocab_size without the input
+        # embedding would desynchronize them.
+        logger.info_once(
+            f'{type(model).__name__} does not implement set_input_embeddings; skipping vocab widening.')
+        return
     if head_tied:
         model.tie_weights()
         # tie_weights follows config.tie_word_embeddings; a head that shares the embedding through
