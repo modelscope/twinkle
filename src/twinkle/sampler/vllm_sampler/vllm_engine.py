@@ -2,9 +2,11 @@
 import asyncio
 import contextlib
 import inspect
+import json
 import os
 import torch
 import uuid
+from collections.abc import Mapping
 from typing import Any, Dict, List, Optional, Union
 
 from twinkle import get_logger
@@ -210,6 +212,82 @@ def get_vllm_max_lora_rank(lora_rank: int) -> int:
         return lora_rank
 
 
+def _lora_request_accepts_is_3d(lora_request_cls) -> bool:
+    """Return whether *lora_request_cls* accepts the ``is_3d_lora_weight`` field."""
+    struct_fields = getattr(lora_request_cls, '__struct_fields__', None)
+    if struct_fields is not None:
+        return 'is_3d_lora_weight' in struct_fields
+    try:
+        params = inspect.signature(lora_request_cls).parameters
+    except (TypeError, ValueError):
+        return False
+    return 'is_3d_lora_weight' in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+def _check_ascend_lora_engine_config(
+    engine_config: dict[str, Any],
+    *,
+    is_npu: bool | None = None,
+    env: Mapping[str, str] | None = None,
+    strict: bool = False,
+) -> list[str]:
+    """Warn (or raise when ``strict=True``) on Ascend NPU vLLM settings that conflict with MoE/graph LoRA."""
+    if not engine_config.get('enable_lora', False):
+        return []
+    if is_npu is None:
+        try:
+            is_npu = Platform.device_prefix() == 'npu'
+        except Exception:
+            is_npu = False
+    if not is_npu:
+        return []
+
+    environ = os.environ if env is None else env
+    warnings: list[str] = []
+
+    if engine_config.get('enable_expert_parallel', False):
+        additional_config = engine_config.get('additional_config')
+        if isinstance(additional_config, str):
+            try:
+                additional_config = json.loads(additional_config)
+            except ValueError:
+                additional_config = {}
+        fused_mc2 = (
+            additional_config.get('enable_fused_mc2') if isinstance(additional_config, dict) else getattr(
+                additional_config, 'enable_fused_mc2', None))
+        if fused_mc2 != 0:
+            warnings.append('Ascend NPU LoRA with enable_expert_parallel=True requires '
+                            "additional_config={'enable_fused_mc2': 0}; Fused MC2 is not supported with LoRA.")
+
+    if not engine_config.get('enforce_eager', False):
+        compilation_config = engine_config.get('compilation_config')
+        if isinstance(compilation_config, str):
+            try:
+                compilation_config = json.loads(compilation_config)
+            except ValueError:
+                compilation_config = None
+        cudagraph_mode = (
+            compilation_config.get('cudagraph_mode') if isinstance(compilation_config, dict) else getattr(
+                compilation_config, 'cudagraph_mode', None))
+        if cudagraph_mode is not None:
+            mode_str = getattr(cudagraph_mode, 'name', None) or str(cudagraph_mode)
+            if 'FULL_DECODE_ONLY' in mode_str.upper() and environ.get('VLLM_USE_BREAKABLE_CUDAGRAPH') != '1':
+                warnings.append('Ascend NPU LoRA with cudagraph_mode=FULL_DECODE_ONLY and enforce_eager=False '
+                                'requires VLLM_USE_BREAKABLE_CUDAGRAPH=1.')
+
+    dp_size = engine_config.get('data_parallel_size', 1)
+    if isinstance(dp_size, int) and not isinstance(dp_size, bool) and dp_size > 1:
+        warnings.append(f'Ascend NPU LoRA with data_parallel_size={dp_size} does not support routed-expert MoE LoRA '
+                        '(requires data_parallel_size=1); attention and shared-expert adapters remain allowed.')
+
+    for message in warnings:
+        logger.warning('VLLMEngine: %s', message)
+    if strict and warnings:
+        bullet_list = '\n- '.join(warnings)
+        raise ValueError(f'Invalid Ascend NPU LoRA engine configuration:\n- {bullet_list}')
+    return warnings
+
+
 class VLLMEngine(BaseSamplerEngine):
     """A vLLM v1 AsyncLLM inference engine: sample() with logprobs, multi-tenant LoRA adapters,
     weight sync via load_weights or device IPC, and sleep/wake_up for colocated training."""
@@ -348,6 +426,7 @@ class VLLMEngine(BaseSamplerEngine):
             'twinkle.sampler.vllm_sampler.vllm_worker_extension.TwinkleWorkerExtension')
 
         engine_config.update(self.engine_kwargs)
+        _check_ascend_lora_engine_config(engine_config)
         weight_transfer = engine_config.get('weight_transfer_config')
         backend = (
             weight_transfer.get('backend') if isinstance(weight_transfer, dict) else getattr(
@@ -820,6 +899,8 @@ class VLLMEngine(BaseSamplerEngine):
     async def _load_lora(self, lora_path: str):
         from vllm.lora.request import LoRARequest
 
+        from twinkle.patch.vllm_lora_weights import infer_is_3d_lora_weight
+
         # Fail loudly, matching the sglang side: a silent None here means the sampler keeps serving
         # BASE weights -- an RL policy rollout would train on a different model than it samples.
         if not os.path.exists(lora_path):
@@ -832,11 +913,22 @@ class VLLMEngine(BaseSamplerEngine):
         lora_int_id = self._generate_lora_id()
         lora_name = str(lora_int_id)
 
-        lora_request = LoRARequest(
-            lora_name=lora_name,
-            lora_int_id=lora_int_id,
-            lora_path=lora_path,
-        )
+        is_3d_lora_weight = infer_is_3d_lora_weight(lora_path=lora_path)
+        lora_kwargs: dict[str, Any] = {
+            'lora_name': lora_name,
+            'lora_int_id': lora_int_id,
+            'lora_path': lora_path,
+        }
+        if _lora_request_accepts_is_3d(LoRARequest):
+            lora_kwargs['is_3d_lora_weight'] = is_3d_lora_weight
+        elif is_3d_lora_weight:
+            logger.warning(
+                'Adapter at %s requires is_3d_lora_weight=True, '
+                'but installed vLLM LoRARequest does not accept is_3d_lora_weight',
+                lora_path,
+            )
+
+        lora_request = LoRARequest(**lora_kwargs)
 
         logger.info(f'Loading LoRA from {lora_path}')
         try:

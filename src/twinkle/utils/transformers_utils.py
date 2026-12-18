@@ -154,6 +154,7 @@ def filter_from_config_kwargs(kwargs: Dict[str, Any]) -> Dict[str, Any]:
         'token',
         'tokenizer_id',
         'trust_remote_code',
+        'use_kernels',
         'use_safetensors',
         'weights_only',
     }
