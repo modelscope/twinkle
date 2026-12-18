@@ -105,10 +105,12 @@ def run(e, eng):
     return asyncio.run(e.send_weights(eng))
 
 
-def test_import_without_npu_modules():
+def test_import_without_npu_modules(tmp_path):
+    # Isolate both PyTorch backend autoload and Twinkle's npu-smi platform probe.
+    env = dict(os.environ, TORCH_DEVICE_BACKEND_AUTOLOAD='0', PATH=str(tmp_path))
     code = ("import sys, twinkle.checkpoint_engine.delta.transport.hccl_engine as m;"
             "print('torch_npu' in sys.modules, 'vllm_ascend' in sys.modules)")
-    out = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, check=True).stdout
+    out = subprocess.run([sys.executable, '-c', code], env=env, capture_output=True, text=True, check=True).stdout
     assert out.split() == ['False', 'False']
 
 

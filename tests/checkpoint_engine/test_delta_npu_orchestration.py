@@ -22,11 +22,13 @@ def fake_npu_platform(monkeypatch):
     classes = {
         'NPU': type(
             'NPU', (), {
+                'device_prefix': staticmethod(lambda: 'npu'),
                 'checkpoint_engine': staticmethod(lambda: (HCCLCheckpointEngine, {})),
                 'ensure_vllm_patch': staticmethod(lambda: None),
             }),
         'GPU': type(
             'GPU', (), {
+                'device_prefix': staticmethod(lambda: 'cuda'),
                 'checkpoint_engine': staticmethod(lambda: (NCCLCheckpointEngine, {})),
                 'ensure_vllm_patch': staticmethod(lambda: None),
             }),

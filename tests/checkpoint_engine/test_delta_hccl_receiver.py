@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import os
 import pickle
 import subprocess
 import sys
@@ -566,17 +567,22 @@ def test_update_twinkle_delta_weights_rejects_short_list(worker_cls):
 
 
 # --------------------------------------------------------------------------- (e) import hygiene
-def test_import_without_npu_modules():
+def test_import_without_npu_modules(tmp_path):
+    # Isolate both PyTorch backend autoload and Twinkle's npu-smi platform probe.
+    env = dict(os.environ, TORCH_DEVICE_BACKEND_AUTOLOAD='0', PATH=str(tmp_path))
     code = ("import sys, twinkle.checkpoint_engine.delta.rollout.hccl_receiver, twinkle.checkpoint_engine.delta.protocol.decode;"
             "print('torch_npu' in sys.modules, 'vllm_ascend' in sys.modules)")
-    out = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, check=True).stdout
+    out = subprocess.run([sys.executable, '-c', code], env=env, capture_output=True, text=True, check=True).stdout
     assert out.split() == ['False', 'False']
 
 
-def test_engine_pieces_do_not_import_npu_modules(adapter):
+def test_engine_pieces_do_not_import_npu_modules(request, monkeypatch):
+    # Block imports even if torch already loaded the backend before the adapter fixture runs.
+    for name in ('torch_npu', 'vllm_ascend'):
+        monkeypatch.setitem(sys.modules, name, None)
+    adapter = request.getfixturevalue('adapter')
     engine = hccl_engine(adapter)
     engine.init_transfer_engine(init_info(adapter))
-    assert 'torch_npu' not in sys.modules and 'vllm_ascend' not in sys.modules
     assert checksum  # keep import used
 
 
