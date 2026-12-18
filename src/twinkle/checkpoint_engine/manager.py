@@ -384,6 +384,11 @@ class CheckpointEngineManager:
         # Backward's freed blocks are still reserved by the trainer's allocator. The
         # sampler is another process: return those blocks before it restores its weights.
         _wait(self.model.empty_cache())
+        # Export reads live param views, but the policy may be offloaded: assembly offloads it so
+        # vLLM can init, and each sync offloads it below. Reload before streaming (no-op when resident,
+        # e.g. the steady-state sync right after a training step); a distributed-optimizer param buffer
+        # freed to storage 0 would otherwise crash the export.
+        self.model.reload_to_gpu()
         self._wake_sampler(['weights'])
         if not self._sync_weights_direct_vllm(merge_and_sync):
             self._sync_channel(merge_and_sync)
