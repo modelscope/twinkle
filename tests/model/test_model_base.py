@@ -85,6 +85,17 @@ class TestRotateCheckpoints:
         assert os.path.isfile(stray_file)
 
 
+    def test_rotates_word_step_names_by_mtime(self, tmp_path):
+        # e.g. the sentence-transformer recipes save checkpoint-step-<n>: managed too, and ordered by time.
+        names = ['checkpoint-step-30', 'checkpoint-step-100', 'checkpoint-step-20']  # oldest first by mtime
+        paths = _mkdirs(tmp_path, names)
+        for i, name in enumerate(names):
+            _set_mtime_ns(paths[name], (i + 1) * 1_000_000_000)
+        rotate_checkpoints(str(tmp_path), paths['checkpoint-step-20'], 2)
+        assert not os.path.exists(paths['checkpoint-step-30'])
+        assert os.path.isdir(paths['checkpoint-step-100']) and os.path.isdir(paths['checkpoint-step-20'])
+
+
 # ── stage_checkpoint_args ───────────────────────────────────────────────────
 
 class TestStageCheckpointArgs:

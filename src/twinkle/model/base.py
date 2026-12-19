@@ -80,15 +80,9 @@ _ROTATION_MARKERS = (
     'latest_checkpointed_iteration.txt',
 )
 
-
-def _rotation_order(name: str) -> float:
-    """Numeric fallback ordering for media whose directory listings carry no mtime.
-
-    Object stores have no directory objects: a prefix lists with mtime 0, so the
-    checkpoint name's step number orders retention there instead (``checkpoint-final``
-    highest, mirroring the local convention that the final save is the last one)."""
-    match = re.fullmatch(r'checkpoint-(\d+)', name)
-    return int(match.group(1)) if match else float('inf')
+#: Directories rotation may manage: ``checkpoint-<step>``, ``checkpoint-<word>-<step>`` (e.g. ``checkpoint-step-300``)
+#: and ``checkpoint-final``. The name only scopes what rotation may touch; it never decides order.
+_CHECKPOINT_NAME = re.compile(r'checkpoint-(?:[A-Za-z]+-)?\d+|checkpoint-final')
 
 
 def write_task_head_checkpoint(checkpoint_dir: str, state: Dict[str, Any]) -> None:
@@ -103,7 +97,14 @@ def write_task_head_checkpoint(checkpoint_dir: str, state: Dict[str, Any]) -> No
 
 
 def rotate_checkpoints(output_dir: str, current_checkpoint_dir: str, save_total_limit: Optional[int]) -> None:
-    """Retain the newest completed checkpoint directories, always protecting the current save."""
+    """Retain the newest completed checkpoint directories, always protecting the current save.
+
+    Order comes from modification times, never from directory names. Remotely a directory counts only once its
+    completion markers landed, and its time is that of its newest object (server-side, one clock for every
+    writer). A marker-less directory whose newest object is older than the current checkpoint's oldest one is a
+    crashed upload and is removed; a newer one may be another rank's in-flight upload of the next save
+    (background upload / async_save: ranks move on as soon as they leave this seal's collective) and is kept.
+    """
     if save_total_limit is None:
         return
     if save_total_limit < 1:
@@ -113,19 +114,26 @@ def rotate_checkpoints(output_dir: str, current_checkpoint_dir: str, save_total_
     storage = Storage.from_url(output_dir)
     if not storage.is_dir(output_dir):
         return
+    current_started = None
+    if storage.remote:
+        current_files = storage.list_files(current_checkpoint_dir)
+        current_started = min(current_files.values()) if current_files else None
     checkpoints = []
     for entry in storage.iterdir(output_dir):
-        if not entry.is_dir or re.fullmatch(r'checkpoint-(?:\d+|final)', entry.name) is None:
+        if not entry.is_dir or _CHECKPOINT_NAME.fullmatch(entry.name) is None:
             continue
+        is_current = storage.same_dir(entry.path, current_checkpoint_dir)
+        mtime = entry.mtime_ns
         if storage.remote:
-            # Only a marker-complete directory counts remotely: a marker-less partial
-            # is a crashed upload, cleaned here instead of occupying a retention slot.
-            if not any(storage.exists(f'{entry.path}/{marker}') for marker in _ROTATION_MARKERS):
-                if not storage.same_dir(entry.path, current_checkpoint_dir):
+            files = storage.list_files(entry.path)
+            if not files:
+                continue
+            mtime = max(files.values())
+            if not any(marker in files for marker in _ROTATION_MARKERS):
+                if not is_current and current_started is not None and mtime < current_started:
                     storage.delete_tree(entry.path)
                 continue
-        checkpoints.append((storage.same_dir(entry.path, current_checkpoint_dir), entry.mtime_ns
-                            or _rotation_order(entry.name), entry.name, entry.path))
+        checkpoints.append((is_current, mtime, entry.name, entry.path))
     checkpoints.sort()
     for _, _, _, checkpoint_path in checkpoints[:-save_total_limit]:
         storage.delete_tree(checkpoint_path)
@@ -368,6 +376,12 @@ class TrainableModel(ABC):
                 lease.seal(error)
             except BaseException as e:
                 error = error or e
+        # The storage layer's own background uploads (upload_mode='background') seal at the same
+        # all-rank points, so the last one is not left unsealed when training ends.
+        try:
+            Storage.seal_uploads()
+        except BaseException as e:
+            error = error or e
         if error is not None:
             raise error
 
