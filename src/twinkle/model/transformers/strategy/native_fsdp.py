@@ -177,7 +177,13 @@ class NativeFSDPStrategy(TransformerStrategyBase):
                 # against the base model — its tower params are the same objects FSDP must ignore.
                 base = model.get_base_model() if hasattr(model, 'get_base_model') else model
                 for path in ignored_paths:
-                    frozen_tower_params.update(base.get_submodule(path).parameters())
+                    # A family-declared tower can be absent on a specific checkpoint (gemma-4-31B
+                    # leaves audio_tower=None); skip paths that do not resolve to a real module.
+                    try:
+                        tower = base.get_submodule(path)
+                    except AttributeError:
+                        continue
+                    frozen_tower_params.update(tower.parameters())
             ignored = (expert_params or set()) | frozen_tower_params or None
 
             layers = _get_decoder_layers(model)
@@ -227,6 +233,13 @@ class NativeFSDPStrategy(TransformerStrategyBase):
                 ignored_params=ignored,
             )
 
+            # MoE conditional routing leaves different trainable params (e.g. expert LoRA)
+            # unused per dp rank; include zero grads so reduce-scatter collectives match.
+            if isinstance(model, FSDPModule) and hasattr(model, 'set_reduce_scatter_unused_params'):
+                from ..moe.expert_parallel import find_moe_blocks_with_names
+                if find_moe_blocks_with_names(model):
+                    model.set_reduce_scatter_unused_params(True)
+
             if use_meta:
                 device_type = self.device_mesh.device_type or 'cuda'
                 expert_shard_specs = _collect_ep_expert_shard_specs(model) if ep_enabled else {}
@@ -256,19 +269,32 @@ class NativeFSDPStrategy(TransformerStrategyBase):
             # model so a PEFT wrapper's base_model.model. prefix does not break get_submodule (X43).
             base = model.get_base_model() if hasattr(model, 'get_base_model') else model
             for path in self.fsdp_config.get('ignored_modules') or ():
-                tower = base.get_submodule(path)
+                try:
+                    tower = base.get_submodule(path)
+                except AttributeError:
+                    # Family-declared tower absent on this checkpoint (gemma-4-31B audio_tower=None).
+                    continue
                 if use_meta:
-                    tower_sd = {
-                        k[len(path) + 1:]: v
-                        for k, v in (original_sd or {}).items() if k.startswith(path + '.')
-                    }
+                    # original_sd is keyed like the wrapper's state dict (a PEFT wrapper prefixes
+                    # base_model.model.), so resolve every tower key through the shared candidates
+                    # instead of slicing by the base-model-relative path.
+                    tower_sd = {}
+                    for name in tower.state_dict():
+                        source_key = next(
+                            (c for c in _source_key_candidates(f'{path}.{name}') if c in (original_sd or {})), None)
+                        if source_key is not None:
+                            tower_sd[name] = original_sd[source_key]
                     if tower_sd:
                         tower.load_state_dict(tower_sd, strict=False, assign=True)
                 # Ignored params escape FSDP's mixed-precision cast, but cast_forward_inputs still feeds
                 # the tower bf16 activations; match its weights to the compute dtype or conv/linear raise
                 # a fp32-weight vs bf16-input mismatch (M38 minicpmo4_5 frozen vpm). None leaves fp32.
-                tower.to(device=local_device, dtype=mp_policy.param_dtype)
+                tower.to(device=local_device)
                 if mp_policy.param_dtype is not None:
+                    # Parameters only: a Module.to(dtype) would also round float buffers such as the
+                    # rotary inv_freq to bf16, and the large rotation angles lose all precision there.
+                    for param in tower.parameters():
+                        param.data = param.data.to(mp_policy.param_dtype)
                     # The tower also escapes cast_forward_inputs on its OWN inputs: an upstream tower may
                     # hand it fp32 activations (minicpmo vpm output -> resampler), so cast floating inputs
                     # to the same compute dtype to keep weight/input aligned (M38 resampler kv_proj).
@@ -282,6 +308,17 @@ class NativeFSDPStrategy(TransformerStrategyBase):
                         return args, kwargs
 
                     tower.register_forward_pre_hook(_cast_tower_inputs, with_kwargs=True)
+
+                    # The tower escapes FSDP's output cast too: under the surrounding bf16 autocast its
+                    # LayerNorm runs in fp32 (Step3-VL ln_pre) and the fp32 residual stream reaches the
+                    # output, mismatching the downstream bf16 conv (vit_downsampler). Cast a floating
+                    # tensor output back to the compute dtype to keep the tower boundary aligned (M63).
+                    def _cast_tower_output(module, args, output, _dt=mp_policy.param_dtype):
+                        if isinstance(output, torch.Tensor) and output.is_floating_point():
+                            return output.to(_dt)
+                        return output
+
+                    tower.register_forward_hook(_cast_tower_output)
 
             if ep_enabled:
                 _rebuild_ep_param_groups(model)

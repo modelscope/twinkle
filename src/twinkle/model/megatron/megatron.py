@@ -252,6 +252,11 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
             os.environ['CUDA_DEVICE_MAX_CONNECTIONS'] = '32'
         else:
             os.environ.setdefault('CUDA_DEVICE_MAX_CONNECTIONS', '1')
+        # Before the first CUDA allocation: shape-varying packed batches fragment the default
+        # allocator (see enable_expandable_segments_by_default).
+        from twinkle.utils.torch_utils import enable_expandable_segments_by_default
+
+        enable_expandable_segments_by_default()
         requires('megatron_core')
         nn.Module.__init__(self)
         from twinkle.patch.megatron_peft import MegatronPeft
@@ -2513,7 +2518,43 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
                 if original_modules_to_save:
                     config.modules_to_save = self.get_modules_to_save(_model, original_modules_to_save)
 
-                _model = get_peft_model(_model, config, adapter_name=adapter_name)  # noqa
+                # peft's asdict snapshot recurses the config tree reading per-layer attrs globally and
+                # raises on heterogeneous configs; weights are per-layer correct, so scope reads here.
+                import dataclasses
+                from transformers import PretrainedConfig
+                _touched, _seen = [], set()
+
+                def _scope_cfg(o):
+                    if id(o) in _seen:
+                        return
+                    _seen.add(id(o))
+                    if isinstance(o, PretrainedConfig) and hasattr(o, 'allow_global_per_layer_attribute_access'):
+                        _touched.append((o, o.allow_global_per_layer_attribute_access))
+                        o.allow_global_per_layer_attribute_access = True
+                    if isinstance(o, (list, tuple)):
+                        for v in o:
+                            _scope_cfg(v)
+                    elif isinstance(o, dict):
+                        for v in o.values():
+                            _scope_cfg(v)
+                    elif isinstance(o, PretrainedConfig) or dataclasses.is_dataclass(o):
+                        for v in vars(o).values():
+                            _scope_cfg(v)
+                        if isinstance(o, PretrainedConfig):
+                            for _n in ('per_layer_config', 'text_config', 'vision_config', 'audio_config'):
+                                try:
+                                    _v = getattr(o, _n)
+                                except Exception:
+                                    continue
+                                if isinstance(_v, (PretrainedConfig, list, tuple, dict)):
+                                    _scope_cfg(_v)
+
+                _scope_cfg(getattr(_model, 'config', None))
+                try:
+                    _model = get_peft_model(_model, config, adapter_name=adapter_name)  # noqa
+                finally:
+                    for _o, _prev in _touched:
+                        _o.allow_global_per_layer_attribute_access = _prev
             _models.append(_model)
         self.model = _models
 

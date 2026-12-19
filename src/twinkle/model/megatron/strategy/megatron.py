@@ -8,6 +8,7 @@ from typing import Any, Dict, List, Literal, Optional
 
 from twinkle import DeviceMesh, Platform, torch_util
 from twinkle.utils import get_logger
+from twinkle.utils.transformers_utils import routed_expert_count
 
 logger = get_logger()
 
@@ -78,39 +79,6 @@ def _apply_flash_version_pin(attn_impl: Optional[str]) -> Optional[int]:
     return version
 
 
-def _moe_expert_count(cfg) -> Optional[int]:
-    """The routed-expert count anywhere in a (possibly nested) HF config, else ``None``.
-
-    VL/omni models keep experts in a text sub-config (``text_config`` /
-    ``thinker_config.text_config``), not at the top level, so a flat ``getattr`` misses them
-    and MoE+TP would skip sequence_parallel. Covers the three expert-count spellings.
-    """
-    keys = ('num_experts', 'num_local_experts', 'n_routed_experts')
-    seen = set()
-
-    def walk(c):
-        if id(c) in seen:
-            return None
-        seen.add(id(c))
-        if isinstance(c, PretrainedConfig):
-            items = list(vars(c).items())
-        elif isinstance(c, dict):
-            items = list(c.items())
-        else:
-            return None
-        for k, v in items:
-            if k in keys and isinstance(v, int) and v > 1:
-                return v
-        for _, v in items:
-            if isinstance(v, (PretrainedConfig, dict)):
-                got = walk(v)
-                if got:
-                    return got
-        return None
-
-    return walk(cfg)
-
-
 class MegatronStrategy:
 
     #: ddp_config keys that select Megatron-FSDP; ``use_custom_fsdp`` is megatron's own
@@ -166,7 +134,7 @@ class MegatronStrategy:
             self.hf_config = AutoConfig.from_pretrained(self.model_dir, trust_remote_code=True)
         else:
             self.hf_config = config
-        num_experts = _moe_expert_count(self.hf_config)
+        num_experts = routed_expert_count(self.hf_config)
         if (num_experts not in (None, 0, 1) and (self.device_mesh.tp_world_size or 1) > 1
                 and not getattr(self.device_mesh, 'sequence_parallel', False)):
             # Megatron 0.15.3 requires sequence parallelism for MoE training when tensor

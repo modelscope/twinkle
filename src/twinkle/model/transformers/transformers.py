@@ -386,6 +386,11 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             kernels: Optional[List[str]] = None,
             **kwargs):
         os.environ['TOKENIZERS_PARALLELISM'] = 'true'
+        # Before the first CUDA allocation: shape-varying packed batches fragment the default
+        # allocator (see enable_expandable_segments_by_default).
+        from twinkle.utils.torch_utils import enable_expandable_segments_by_default
+
+        enable_expandable_segments_by_default()
         # Opt-out of the cuDNN SDPA backend (numerically equivalent fallback): sporadic
         # `mha_graph.execute` RuntimeError on Blackwell + CUDA 13. Env-gated to keep default behavior.
         if os.environ.get('TWINKLE_DISABLE_CUDNN_SDP', '0') == '1':
@@ -406,6 +411,12 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         self._memory_efficient_init = memory_efficient_init
         self._router_replay_enabled = bool(kwargs.pop('enable_router_replay', False))
         self._router_replay_applied = False
+        # pop: a readout-head attach request is not a from_pretrained argument. The full-tuner path
+        # has no add_adapter_to_model(task=) call, so a seq_cls/reranker generation-class fallback
+        # threads its head here to attach before the optimizer group / wrap see the parameters.
+        attach_task = kwargs.pop('task', None)
+        attach_num_labels = kwargs.pop('num_labels', None)
+        attach_task_head_loader = kwargs.pop('task_head_loader', None)
         self._decide_strategy(strategy, deepspeed_config=deepspeed_config)
         self.grad_scaler_config = grad_scaler_config
         if model_id is not None:
@@ -504,6 +515,12 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         self.sp_strategy = None
         self._model_wrapped = False
         self._model_prepared = False
+        if attach_task is not None or attach_task_head_loader is not None:
+            # Attach before the optimizer group / strategy wrap discover parameters, so the head
+            # rides gradient sync exactly like the adapter path's add_adapter_to_model(task=).
+            self._add_task_head(_default_adapter_name, attach_task or 'decision', attach_task_head_loader,
+                                attach_num_labels)
+            get_task_spec_obj(attach_task or 'decision').reactivate(self.model)
         self.optimizer_group: Dict[str, OptimizerGroup] = {
             _default_adapter_name: self._construct_default_optimizer_group()
         }
@@ -2820,6 +2837,15 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                 if prefixed:
                     logger.warning(f'{checkpoint_dir} has {len(prefixed)} prefixed key(s) '
                                    f'(e.g. {sorted(prefixed)[:3]}); native transformers / vLLM may fail to load it.')
+            # transformers 4.x ProcessorMixin.save_pretrained reads self.audio_tokenizer even when the
+            # remote processor (e.g. Molmo2Processor) never defines it; default to None there (M64).
+            # transformers 5.x to_dict serializes audio_tokenizer only when present and reads
+            # .name_or_path on it, so a None sentinel would crash; text-only processors save fine
+            # without the attribute, so leave it absent on 5.x (M44).
+            if not hasattr(tokenizer, 'audio_tokenizer'):
+                import transformers
+                if transformers.__version__.split('.')[0] == '4':
+                    tokenizer.audio_tokenizer = None
             tokenizer.save_pretrained(checkpoint_dir)
             write_task_head_checkpoint(checkpoint_dir, head_state)
             stage_checkpoint_args(output_dir, lease)
@@ -3575,14 +3601,17 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             # Record ownership before merging so a partially failed merge can be undone
             # on every rank by the lending controller's rollback.
             self._lent_merged_model = model
-            model.merge_adapter()
+            # Same placement rule as the export path: the merged delta must carry the base's placement.
+            with self._lora_merge_placements(model):
+                model.merge_adapter()
 
     @remote_function(dispatch='all', collect='none', lazy_collect=False)
     def restore_after_lending(self) -> None:
         """Unmerge only after the trainer's shards are back on their original device."""
         model = getattr(self, '_lent_merged_model', None)
         if model is not None:
-            model.unmerge_adapter()
+            with self._lora_merge_placements(model):
+                model.unmerge_adapter()
             self._lent_merged_model = None
 
     @contextlib.contextmanager
@@ -3844,6 +3873,12 @@ def ensure_input_embedding_vocab(model, tokenizer) -> None:
     """
     emb = model.get_input_embeddings()
     if emb is None:
+        return
+    if getattr(emb, 'weight', None) is None:
+        # Custom embeddings (e.g. Molmo2Embedding stores ``embedding``/``new_embedding``, not
+        # ``weight``) need model-specific widening; leave the checkpoint embedding untouched rather
+        # than crash the build (M64).
+        logger.info_once(f'{type(emb).__name__} exposes no .weight; skipping vocab widening.')
         return
     old_vocab = emb.weight.shape[0]
     new_vocab = len(tokenizer)

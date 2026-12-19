@@ -5,6 +5,7 @@ import re
 import torch
 
 from twinkle import Platform
+from twinkle.utils.transformers_utils import routed_expert_count
 from ..spec import ShardSpec, derive_dtensor_placement
 from .base import DeltaTrainerBackend, TensorShards, TensorWeights
 
@@ -66,9 +67,7 @@ def validate_fsdp2(owner) -> None:
     if getattr(model, 'peft_config', None) or getattr(model.config, 'quantization_config', None):
         raise ValueError('delta_sharded does not support adapters or quantization')
     config = model.config.get_text_config() if hasattr(model.config, 'get_text_config') else model.config
-    if any(
-            getattr(config, name, 0)
-            for name in ('num_experts', 'moe_num_experts', 'n_routed_experts', 'num_local_experts')):
+    if routed_expert_count(config):
         raise ValueError('Twinkle FSDP delta export does not yet implement backend-specific MoE HF conversion')
     if any(
         (getattr(owner.device_mesh, dim, 1) or 1) != 1 for dim in ('tp_world_size', 'pp_world_size', 'ep_world_size')):
