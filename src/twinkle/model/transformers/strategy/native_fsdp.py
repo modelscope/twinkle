@@ -298,6 +298,7 @@ class NativeFSDPStrategy(TransformerStrategyBase):
                     # The tower also escapes cast_forward_inputs on its OWN inputs: an upstream tower may
                     # hand it fp32 activations (minicpmo vpm output -> resampler), so cast floating inputs
                     # to the same compute dtype to keep weight/input aligned (M38 resampler kv_proj).
+
                     def _cast_tower_inputs(module, args, kwargs, _dt=mp_policy.param_dtype):
                         args = tuple(
                             a.to(_dt) if isinstance(a, torch.Tensor) and a.is_floating_point() else a for a in args)

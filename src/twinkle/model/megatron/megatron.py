@@ -314,6 +314,12 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         num_labels = kwargs.get('num_labels', None)
         if config is not None:
             self.hf_config = config
+            # The driver ships a pickled config and skips build_config here, so a model_type that
+            # swift registers dynamically (e.g. deepseek_v41) is absent from this worker's AutoConfig
+            # registry. Re-register the received type so downstream AutoConfig.from_pretrained (the
+            # optimizer-group Template) recognizes it; exist_ok keeps standard model_types untouched.
+            from transformers import AutoConfig
+            AutoConfig.register(config.model_type, type(config), exist_ok=True)
         elif model_loader is not None:
             self.hf_config = model_loader.process_config(model_loader.build_config(self._model_path))
         else:

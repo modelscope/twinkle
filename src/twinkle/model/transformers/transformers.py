@@ -3640,15 +3640,16 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             base_weight = getattr(base_layer, 'weight', None)
             if not isinstance(base_weight, DTensor) or base_weight.ndim != 2:
                 continue
-            if not all(isinstance(p, Replicate) or (isinstance(p, Shard) and p.dim == 0)
-                       for p in base_weight.placements):
+            if not all(
+                    isinstance(p, Replicate) or (isinstance(p, Shard) and p.dim == 0) for p in base_weight.placements):
                 continue
             mesh = base_weight.device_mesh
             # A dim shorter than the mesh cannot carry a real shard: the product collapses to
             # Replicate (e.g. the MoE shared_expert_gate [1, hidden]), so the base has to follow.
             # The mesh axis is the placement's position, not the tensor dim it shards.
-            degenerate = any(isinstance(p, Shard) and base_weight.shape[p.dim] < mesh.size(i)
-                             for i, p in enumerate(base_weight.placements))
+            degenerate = any(
+                isinstance(p, Shard) and base_weight.shape[p.dim] < mesh.size(i)
+                for i, p in enumerate(base_weight.placements))
             if degenerate:
                 _place(base_layer, [Replicate()] * mesh.ndim)
                 factor_placements = [Replicate()] * mesh.ndim
@@ -3720,7 +3721,8 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                                         model.merge_adapter()
                                     names = []
                                     for name, tensor in model.state_dict().items():
-                                        if is_lora_key(name) or is_trainable_tokens_key(name) or name in _tied_duplicates:
+                                        if is_lora_key(name) or is_trainable_tokens_key(
+                                                name) or name in _tied_duplicates:
                                             continue
                                         tensor = _checkpoint_tensor(tensor)
                                         name = normalize_param_name(name, keep_base_layer=False)
@@ -3904,8 +3906,7 @@ def ensure_input_embedding_vocab(model, tokenizer) -> None:
         # set_input_embeddings, managing their embedding internally. Leave the checkpoint embedding
         # untouched rather than crash the build; widening the head/vocab_size without the input
         # embedding would desynchronize them.
-        logger.info_once(
-            f'{type(model).__name__} does not implement set_input_embeddings; skipping vocab widening.')
+        logger.info_once(f'{type(model).__name__} does not implement set_input_embeddings; skipping vocab widening.')
         return
     if head_tied:
         model.tie_weights()

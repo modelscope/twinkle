@@ -1,16 +1,14 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 import importlib
 import re
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
-
 from transformers import PretrainedConfig
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
 
 from .utils import deep_getattr
 
 if TYPE_CHECKING:
     import torch
     import torch.nn as nn
-
 
 #: The spellings model authors use for the routed-expert count on an HF config.
 EXPERT_COUNT_NAMES = ('num_experts', 'moe_num_experts', 'n_routed_experts', 'num_local_experts')

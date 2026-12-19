@@ -3,6 +3,7 @@
 import torch
 from functools import wraps
 from inspect import unwrap
+
 try:
     from transformers.utils.import_utils import is_flash_linear_attention_available
 except ImportError:
@@ -10,6 +11,8 @@ except ImportError:
     # there, so the gate at the call site correctly takes the unavailable branch.
     def is_flash_linear_attention_available():
         return False
+
+
 from typing import Optional
 
 from twinkle import Platform

@@ -27,8 +27,10 @@ def convert_weight_keys(state_dict: dict[str, torch.Tensor], model):
             # callers strip base_layer anyway (normalize_param_name) and the delta export refuses
             # adapters outright, so no caller needs them restored.
             prefix = 'base_model.model.'
-            base = {k[len(prefix):].replace('.base_layer.', '.'): v
-                    for k, v in state_dict.items() if k.startswith(prefix)}
+            base = {
+                k[len(prefix):].replace('.base_layer.', '.'): v
+                for k, v in state_dict.items() if k.startswith(prefix)
+            }
             rest = {k: v for k, v in state_dict.items() if not k.startswith(prefix)}
             reverted = revert_weight_conversion(model.get_base_model(), base)
             return {**{prefix + k: v for k, v in reverted.items()}, **rest}
