@@ -131,6 +131,35 @@ def _get_chunked_jsd_func():
     return _CHUNKED_JSD_FUNC
 
 
+def _can_index_topk_rows(logits, labels) -> bool:
+    """Whether the response-framed top-k gather may index the [batch, seq, vocab] rows directly."""
+    import torch
+
+    # Plain tensors only: sharded (DTensor) logits keep the masked gather, whose backward is known to work there.
+    if type(logits) is not torch.Tensor:
+        return False
+    if labels.ndim != 2 or labels.shape != logits.shape[:-1]:
+        return False
+    # CPU index_put accumulates repeated IDs in lower precision for half and bfloat16.
+    return logits.is_cuda or logits.dtype in (torch.float32, torch.float64)
+
+
+def _gather_topk_rows(logits, rows, indices) -> 'torch.Tensor':
+    """Gather [N, K] directly from [batch, seq, vocab] without saving [N, vocab] for backward."""
+    import torch
+
+    batch, token = rows // logits.size(1), rows % logits.size(1)
+    # Keep K below 1/64 of the vocabulary. For wider top-k, the index buffers and backward
+    # temporaries can exceed the memory saved by avoiding the full rows.
+    # Keep gather's validation. Advanced indexing can silently broadcast malformed indices.
+    if (rows.ndim != 1 or indices.ndim != 2 or indices.size(0) != rows.numel() or indices.dtype != torch.long
+            or indices.device != logits.device or 64 * indices.size(-1) >= logits.size(-1)):
+        return torch.gather(logits[batch, token], dim=-1, index=indices)
+    # Advanced indexing wraps negative IDs. Keep them out of bounds as in gather.
+    indices = indices.masked_fill(indices < 0, logits.size(-1))
+    return logits[batch[:, None], token[:, None], indices]
+
+
 def _align_vocab(student_logits, teacher_logits):
     import torch
 
@@ -381,10 +410,21 @@ class GKDLoss(Loss):
         mask = labels != ignore_index
         if completion_mask is not None:
             mask &= completion_mask != 0
-        student = student_logits[mask]
         num_valid = mask.sum()
         if num_valid == 0:
-            return student.sum()
+            return student_logits[mask].sum()
+
+        # Row numbers of the response tokens. The top-k paths gather [N, K] straight from the
+        # [batch, seq, vocab] logits when that is safe: the masked [N, vocab] rows would otherwise
+        # stay saved for gather's backward until the step ends.
+        row_ids = None
+        if _can_index_topk_rows(student_logits, labels):
+            row_ids = torch.arange(labels.numel(), device=student_logits.device).view_as(labels)[mask]
+
+        def _gather(indices):
+            if row_ids is not None:
+                return _gather_topk_rows(student_logits, row_ids, indices)
+            return torch.gather(student_logits[mask], dim=-1, index=indices)
 
         def _rows(values, name, dtype=None):
             if len(values) != labels.shape[0]:
@@ -394,7 +434,7 @@ class GKDLoss(Loss):
                 row = row if isinstance(row, torch.Tensor) else torch.as_tensor(row)
                 if row.ndim == 1:
                     row = row.unsqueeze(-1)
-                rows.append(row.to(device=student.device, dtype=dtype or student.dtype))
+                rows.append(row.to(device=student_logits.device, dtype=dtype or student_logits.dtype))
             return rows
 
         if teacher_topk_logprobs is not None and teacher_topk_indices is not None:
@@ -404,7 +444,7 @@ class GKDLoss(Loss):
                 raise ValueError('teacher_topk_logprobs and teacher_topk_indices must have identical shapes.')
             if teacher.shape[0] != num_valid:
                 raise ValueError('teacher top-k rows do not cover exactly the student response tokens.')
-            student = torch.gather(student, dim=-1, index=indices)
+            student = _gather(indices)
             student.div_(temperature)
             teacher = teacher / temperature
             temperature = 1.0
@@ -414,9 +454,9 @@ class GKDLoss(Loss):
                 raise ValueError('teacher logits rows do not cover exactly the student response tokens.')
             if topk is not None:
                 teacher, indices = torch.topk(teacher, k=topk, dim=-1)
-                student = torch.gather(student, dim=-1, index=indices)
+                student = _gather(indices)
             else:
-                student, teacher = _align_vocab(student, teacher)
+                student, teacher = _align_vocab(student_logits[mask], teacher)
             student.div_(temperature)
             teacher.div_(temperature)
             temperature = 1.0

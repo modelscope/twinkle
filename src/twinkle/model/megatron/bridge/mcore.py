@@ -24,7 +24,7 @@ class MCoreBridgeBackend:
 
         # Internal provenance used by MegatronBridgeBackend to distinguish an explicit user option
         # from a compatibility default. mcore's ModelConfig consumes the actual values, not this marker.
-        kwargs.pop('_strict_model_kwargs', None)
+        strict = set(kwargs.pop('_strict_model_kwargs', ()) or ())
         config_kwargs = hf_to_mcore_config(hf_config)
         # Preserve a checkpoint's classification head instead of constructing a
         # vocabulary-sized language-model output layer and skipping score weights.
@@ -51,6 +51,19 @@ class MCoreBridgeBackend:
         # This backend builds on CPU and moves shards to GPU in create_model, so it owns
         # use_cpu_initialization=True; drop any forwarded copy to avoid a duplicate keyword.
         config_kwargs.pop('use_cpu_initialization', None)
+        # The driver filters bridge kwargs against its own megatron version, but this worker may run a
+        # different one (e.g. the mamba env lacks the dev-only DSA knobs). Re-filter against the local
+        # ModelConfig so an unsupported bare default drops here while an explicit request still raises.
+        import inspect
+        _params = inspect.signature(ModelConfig.__init__).parameters
+        if not any(p.kind is inspect.Parameter.VAR_KEYWORD for p in _params.values()):
+            _unsupported = [k for k in config_kwargs if k not in _params]
+            _requested = sorted(strict.intersection(_unsupported))
+            if _requested:
+                raise ValueError(f'{_requested} are not accepted by the installed bridge ModelConfig: the installed '
+                                 'mcore-bridge/megatron-core is too old. Upgrade them, or drop these options.')
+            for k in _unsupported:
+                config_kwargs.pop(k)
         model_config = ModelConfig(
             use_cpu_initialization=True,
             params_dtype=strategy.params_type,

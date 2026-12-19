@@ -386,6 +386,11 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             kernels: Optional[List[str]] = None,
             **kwargs):
         os.environ['TOKENIZERS_PARALLELISM'] = 'true'
+        # Before the first CUDA allocation: shape-varying packed batches fragment the default
+        # allocator (see enable_expandable_segments_by_default).
+        from twinkle.utils.torch_utils import enable_expandable_segments_by_default
+
+        enable_expandable_segments_by_default()
         # Opt-out of the cuDNN SDPA backend (numerically equivalent fallback): sporadic
         # `mha_graph.execute` RuntimeError on Blackwell + CUDA 13. Env-gated to keep default behavior.
         if os.environ.get('TWINKLE_DISABLE_CUDNN_SDP', '0') == '1':
@@ -406,6 +411,12 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         self._memory_efficient_init = memory_efficient_init
         self._router_replay_enabled = bool(kwargs.pop('enable_router_replay', False))
         self._router_replay_applied = False
+        # pop: a readout-head attach request is not a from_pretrained argument. The full-tuner path
+        # has no add_adapter_to_model(task=) call, so a seq_cls/reranker generation-class fallback
+        # threads its head here to attach before the optimizer group / wrap see the parameters.
+        attach_task = kwargs.pop('task', None)
+        attach_num_labels = kwargs.pop('num_labels', None)
+        attach_task_head_loader = kwargs.pop('task_head_loader', None)
         self._decide_strategy(strategy, deepspeed_config=deepspeed_config)
         self.grad_scaler_config = grad_scaler_config
         if model_id is not None:
@@ -504,6 +515,12 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         self.sp_strategy = None
         self._model_wrapped = False
         self._model_prepared = False
+        if attach_task is not None or attach_task_head_loader is not None:
+            # Attach before the optimizer group / strategy wrap discover parameters, so the head
+            # rides gradient sync exactly like the adapter path's add_adapter_to_model(task=).
+            self._add_task_head(_default_adapter_name, attach_task or 'decision', attach_task_head_loader,
+                                attach_num_labels)
+            get_task_spec_obj(attach_task or 'decision').reactivate(self.model)
         self.optimizer_group: Dict[str, OptimizerGroup] = {
             _default_adapter_name: self._construct_default_optimizer_group()
         }
@@ -966,9 +983,14 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                 optimizer_group._build_metrics()
 
     def _construct_default_optimizer_group(self):
+        # Reuse the processor the family loader resolved: a checkpoint may keep its tokenizer in a
+        # subfolder (laya) or ship only a stub root config, so re-reading tokenizer_id can fail.
+        processor = self._default_tokenizer
+        if processor is not None and getattr(processor, 'config', None) is None:
+            processor.config = self.hf_config
         return OptimizerGroup(
             loss_instance=CrossEntropyLoss(reduction='sum'),
-            template=Template(self.tokenizer_id),
+            template=Template(self.tokenizer_id, processor=processor),
             processor=InputProcessor(self.device_mesh),
             _device_mesh=self.device_mesh,
             acc_strategy=self._acc_strategy,
@@ -1213,6 +1235,15 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         def _readout(module, args, kwargs, output):
             hidden_states = output.last_hidden_state if head.encoder_backbone else output.hidden_states[-1]
             lm_logits = output.logits if head.needs_lm_logits else None
+            # The backbone's output dtype need not match its parameter dtype: under autocast the
+            # final norm runs in fp32, so a bf16 head would read fp32 hidden states. keep_fp32 heads
+            # carry fp32 parameters and upcast themselves, so aligning to the head covers both.
+            head_dtype = next((p.dtype for p in head.parameters()), None)
+            if head_dtype is not None:
+                if hidden_states.dtype != head_dtype:
+                    hidden_states = hidden_states.to(head_dtype)
+                if lm_logits is not None and lm_logits.dtype != head_dtype:
+                    lm_logits = lm_logits.to(head_dtype)
             out = head(hidden_states, lm_logits, meta)
             # Decision heads return their own ModelOutput; the seq_cls standard head returns a plain
             # tensor -- surface it as the logits dict the legacy per-token patch path produces.
@@ -2806,6 +2837,15 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                 if prefixed:
                     logger.warning(f'{checkpoint_dir} has {len(prefixed)} prefixed key(s) '
                                    f'(e.g. {sorted(prefixed)[:3]}); native transformers / vLLM may fail to load it.')
+            # transformers 4.x ProcessorMixin.save_pretrained reads self.audio_tokenizer even when the
+            # remote processor (e.g. Molmo2Processor) never defines it; default to None there (M64).
+            # transformers 5.x to_dict serializes audio_tokenizer only when present and reads
+            # .name_or_path on it, so a None sentinel would crash; text-only processors save fine
+            # without the attribute, so leave it absent on 5.x (M44).
+            if not hasattr(tokenizer, 'audio_tokenizer'):
+                import transformers
+                if transformers.__version__.split('.')[0] == '4':
+                    tokenizer.audio_tokenizer = None
             tokenizer.save_pretrained(checkpoint_dir)
             write_task_head_checkpoint(checkpoint_dir, head_state)
             stage_checkpoint_args(output_dir, lease)
@@ -3561,15 +3601,71 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             # Record ownership before merging so a partially failed merge can be undone
             # on every rank by the lending controller's rollback.
             self._lent_merged_model = model
-            model.merge_adapter()
+            # Same placement rule as the export path: the merged delta must carry the base's placement.
+            with self._lora_merge_placements(model):
+                model.merge_adapter()
 
     @remote_function(dispatch='all', collect='none', lazy_collect=False)
     def restore_after_lending(self) -> None:
         """Unmerge only after the trainer's shards are back on their original device."""
         model = getattr(self, '_lent_merged_model', None)
         if model is not None:
-            model.unmerge_adapter()
+            with self._lora_merge_placements(model):
+                model.unmerge_adapter()
             self._lent_merged_model = None
+
+    @contextlib.contextmanager
+    def _lora_merge_placements(self, model):
+        """Make peft's in-place ``base += B @ A`` placement-legal under FSDP2, then restore.
+
+        DTensor rejects an in-place add unless the delta carries the base's own placement, so
+        replicating both factors is not enough (it yields a Replicate delta onto a Shard(0) base).
+        A is replicated to keep the contracted rank dim whole and B takes the base's dim-0
+        sharding, which makes the product come out sharded exactly like the base. A base dim
+        shorter than the mesh cannot shard at all, so that module's base is replicated instead.
+        """
+        from torch.distributed.tensor import DTensor, Replicate, Shard
+        saved = []
+
+        def _place(layer, placements):
+            weight = layer.weight
+            if isinstance(weight, DTensor) and list(weight.placements) != list(placements):
+                saved.append((layer, weight))
+                # FSDP2 stores the DTensor AS the parameter: assigning .data would leave the
+                # outer DTensor's placements untouched, so replace the parameter itself.
+                layer._parameters['weight'] = weight.redistribute(placements=placements)
+
+        for module in model.modules():
+            base_layer = getattr(module, 'base_layer', None)
+            base_weight = getattr(base_layer, 'weight', None)
+            if not isinstance(base_weight, DTensor) or base_weight.ndim != 2:
+                continue
+            if not all(
+                    isinstance(p, Replicate) or (isinstance(p, Shard) and p.dim == 0) for p in base_weight.placements):
+                continue
+            mesh = base_weight.device_mesh
+            # A dim shorter than the mesh cannot carry a real shard: the product collapses to
+            # Replicate (e.g. the MoE shared_expert_gate [1, hidden]), so the base has to follow.
+            # The mesh axis is the placement's position, not the tensor dim it shards.
+            degenerate = any(
+                isinstance(p, Shard) and base_weight.shape[p.dim] < mesh.size(i)
+                for i, p in enumerate(base_weight.placements))
+            if degenerate:
+                _place(base_layer, [Replicate()] * mesh.ndim)
+                factor_placements = [Replicate()] * mesh.ndim
+            else:
+                factor_placements = list(base_weight.placements)
+            for attr, placements in (('lora_A', [Replicate()] * mesh.ndim), ('lora_B', factor_placements)):
+                bank = getattr(module, attr, None)
+                if bank is None:
+                    continue
+                for layer in bank.values():
+                    _place(layer, placements)
+        try:
+            yield
+        finally:
+            for layer, weight in saved:
+                layer._parameters['weight'] = weight
 
     def _get_weight_generator(
         self,
@@ -3619,23 +3715,25 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                         def buckets():
                             merge_here = isinstance(model, PeftModel) and getattr(self, '_lent_merged_model',
                                                                                   None) is not model
-                            try:
-                                if merge_here:
-                                    model.merge_adapter()
-                                names = []
-                                for name, tensor in model.state_dict().items():
-                                    if is_lora_key(name) or is_trainable_tokens_key(name) or name in _tied_duplicates:
-                                        continue
-                                    tensor = _checkpoint_tensor(tensor)
-                                    name = normalize_param_name(name, keep_base_layer=False)
-                                    names.append(name)
-                                    yield name, tensor
-                                print_weight_example(names)
-                            finally:
-                                # A borrowed-device publication stays merged on CPU until reclaim.
-                                # Ordinary exports still own their temporary merge/unmerge pair.
-                                if merge_here:
-                                    model.unmerge_adapter()
+                            with self._lora_merge_placements(model) if merge_here else contextlib.nullcontext():
+                                try:
+                                    if merge_here:
+                                        model.merge_adapter()
+                                    names = []
+                                    for name, tensor in model.state_dict().items():
+                                        if is_lora_key(name) or is_trainable_tokens_key(
+                                                name) or name in _tied_duplicates:
+                                            continue
+                                        tensor = _checkpoint_tensor(tensor)
+                                        name = normalize_param_name(name, keep_base_layer=False)
+                                        names.append(name)
+                                        yield name, tensor
+                                    print_weight_example(names)
+                                finally:
+                                    # A borrowed-device publication stays merged on CPU until reclaim.
+                                    # Ordinary exports still own their temporary merge/unmerge pair.
+                                    if merge_here:
+                                        model.unmerge_adapter()
 
                         yield from buckets()
                     else:
@@ -3778,6 +3876,12 @@ def ensure_input_embedding_vocab(model, tokenizer) -> None:
     emb = model.get_input_embeddings()
     if emb is None:
         return
+    if getattr(emb, 'weight', None) is None:
+        # Custom embeddings (e.g. Molmo2Embedding stores ``embedding``/``new_embedding``, not
+        # ``weight``) need model-specific widening; leave the checkpoint embedding untouched rather
+        # than crash the build (M64).
+        logger.info_once(f'{type(emb).__name__} exposes no .weight; skipping vocab widening.')
+        return
     old_vocab = emb.weight.shape[0]
     new_vocab = len(tokenizer)
     if new_vocab <= old_vocab:
@@ -3795,7 +3899,15 @@ def ensure_input_embedding_vocab(model, tokenizer) -> None:
             # New rows take the mean of the existing embeddings (matching resize_token_embeddings);
             # a fresh N(0,1) row on tokens present in every input overflows the forward to NaN.
             new_emb.weight[old_vocab:] = emb.weight.mean(dim=0, keepdim=True)
-    model.set_input_embeddings(new_emb)
+    try:
+        model.set_input_embeddings(new_emb)
+    except NotImplementedError:
+        # Some remote-code models (e.g. Qwen3-TTS) expose get_input_embeddings but decline
+        # set_input_embeddings, managing their embedding internally. Leave the checkpoint embedding
+        # untouched rather than crash the build; widening the head/vocab_size without the input
+        # embedding would desynchronize them.
+        logger.info_once(f'{type(model).__name__} does not implement set_input_embeddings; skipping vocab widening.')
+        return
     if head_tied:
         model.tie_weights()
         # tie_weights follows config.tie_word_embeddings; a head that shares the embedding through

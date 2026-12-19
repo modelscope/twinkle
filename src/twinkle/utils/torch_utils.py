@@ -29,6 +29,39 @@ def to_device(data: Any, device: Union[str, 'torch.device', int], non_blocking: 
         return data
 
 
+def set_expandable_segments(enable: bool) -> bool:
+    """Switch THIS process's PyTorch CUDA caching allocator to expandable segments.
+
+    Only the allocator setting is touched, never ``PYTORCH_CUDA_ALLOC_CONF``: vLLM refuses that
+    env var when a KV connector is configured, and ray actors inherit the driver's environment.
+    Returns False when the running torch has no switch (no GPU, or no private setting API).
+    """
+    import torch
+
+    if not Torch.is_gpu_available() or not hasattr(torch.cuda, 'memory') or \
+            not hasattr(torch.cuda.memory, '_set_allocator_settings'):
+        return False
+    torch.cuda.memory._set_allocator_settings(f'expandable_segments:{bool(enable)}')
+    return True
+
+
+def enable_expandable_segments_by_default() -> None:
+    """Default the training process to expandable segments; a user-set PYTORCH_CUDA_ALLOC_CONF wins.
+
+    Packing / padding-free runs allocate a differently shaped activation set per micro-batch; the
+    default allocator caches one block per shape and only releases them at ``empty_cache``, so the
+    peaks of a whole GA window stack up. Expandable segments remap pages inside one virtual range
+    and reuse them across shapes. Numerics are untouched.
+    """
+    if os.environ.get('PYTORCH_CUDA_ALLOC_CONF'):
+        return
+    from twinkle import get_logger
+
+    if set_expandable_segments(True):
+        get_logger().info('CUDA caching allocator: expandable_segments enabled '
+                          '(set PYTORCH_CUDA_ALLOC_CONF to override).')
+
+
 def clone_state_dict_to_cpu(state_dict: Mapping[str, Any]) -> dict:
     cloned = {}
     for key, value in state_dict.items():

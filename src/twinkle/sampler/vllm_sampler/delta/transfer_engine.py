@@ -10,6 +10,8 @@ from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from twinkle.utils.transformers_utils import routed_expert_count
+
 try:
     from vllm.config.weight_transfer import WeightTransferConfig
     from vllm.distributed.weight_transfer.base import (WeightTransferEngine, WeightTransferInitInfo,
@@ -67,13 +69,7 @@ def is_moe_model(hf_config) -> bool:
         return int(convertor_cls(hf_config, get_hf_text_config(hf_config)).get_num_experts()) > 0
     except Exception:
         text_config = hf_config.get_text_config() if hasattr(hf_config, 'get_text_config') else hf_config
-        for name in ('num_experts', 'moe_num_experts', 'n_routed_experts', 'num_local_experts'):
-            num_experts = getattr(text_config, name, 0)
-            if isinstance(num_experts, list):
-                num_experts = num_experts[0] if num_experts else 0
-            if num_experts and int(num_experts) > 0:
-                return True
-        return False
+        return bool(routed_expert_count(text_config))
 
 
 @dataclass

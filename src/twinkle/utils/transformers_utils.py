@@ -1,6 +1,7 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 import importlib
 import re
+from transformers import PretrainedConfig
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
 
 from .utils import deep_getattr
@@ -8,6 +9,43 @@ from .utils import deep_getattr
 if TYPE_CHECKING:
     import torch
     import torch.nn as nn
+
+#: The spellings model authors use for the routed-expert count on an HF config.
+EXPERT_COUNT_NAMES = ('num_experts', 'moe_num_experts', 'n_routed_experts', 'num_local_experts')
+
+
+def routed_expert_count(config) -> Optional[int]:
+    """The routed-expert count declared anywhere in a (possibly nested) HF config, else ``None``.
+
+    The count lives under several spellings, and VL/omni models keep it on a nested text sub-config
+    (``text_config`` / ``thinker_config.text_config``) rather than at the top level. A list value
+    counts its first entry.
+    """
+    seen = set()
+
+    def walk(cfg) -> Optional[int]:
+        if id(cfg) in seen:
+            return None
+        seen.add(id(cfg))
+        if isinstance(cfg, PretrainedConfig):
+            items = list(vars(cfg).items())
+        elif isinstance(cfg, dict):
+            items = list(cfg.items())
+        else:
+            return None
+        for key, value in items:
+            if key in EXPERT_COUNT_NAMES:
+                if isinstance(value, list):
+                    value = value[0] if value else 0
+                if isinstance(value, int) and value > 0:
+                    return value
+        for _, value in items:
+            found = walk(value)
+            if found:
+                return found
+        return None
+
+    return walk(config)
 
 
 def is_flash_attention_implementation(attn_implementation: Any) -> bool:

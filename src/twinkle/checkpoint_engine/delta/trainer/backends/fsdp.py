@@ -5,12 +5,36 @@ import re
 import torch
 
 from twinkle import Platform
+from twinkle.utils.transformers_utils import routed_expert_count
 from ..spec import ShardSpec, derive_dtensor_placement
 from .base import DeltaTrainerBackend, TensorShards, TensorWeights
 
 
 def convert_weight_keys(state_dict: dict[str, torch.Tensor], model):
     # convert state dict keys: https://github.com/huggingface/transformers/pull/38385
+    try:
+        from transformers.core_model_loading import revert_weight_conversion
+    except ImportError:
+        revert_weight_conversion = None
+    if revert_weight_conversion is not None:
+        # transformers 5.x keeps MoE experts fused in memory (experts.gate_up_proj) and only
+        # splits them into per-expert checkpoint keys on save. A sampler's load_weights reads
+        # checkpoint keys, so the sender owes it the same reversal save_pretrained applies.
+        from peft import PeftModel
+        if isinstance(model, PeftModel):
+            # The conversions are anchored on base-model keys; peft's wrapper prefix and its
+            # .base_layer. segment would hide the anchored patterns. Both are dropped here: the
+            # callers strip base_layer anyway (normalize_param_name) and the delta export refuses
+            # adapters outright, so no caller needs them restored.
+            prefix = 'base_model.model.'
+            base = {
+                k[len(prefix):].replace('.base_layer.', '.'): v
+                for k, v in state_dict.items() if k.startswith(prefix)
+            }
+            rest = {k: v for k, v in state_dict.items() if not k.startswith(prefix)}
+            reverted = revert_weight_conversion(model.get_base_model(), base)
+            return {**{prefix + k: v for k, v in reverted.items()}, **rest}
+        return revert_weight_conversion(model, state_dict)
     if not hasattr(model, '_checkpoint_conversion_mapping'):
         return state_dict
 
@@ -45,9 +69,7 @@ def validate_fsdp2(owner) -> None:
     if getattr(model, 'peft_config', None) or getattr(model.config, 'quantization_config', None):
         raise ValueError('delta_sharded does not support adapters or quantization')
     config = model.config.get_text_config() if hasattr(model.config, 'get_text_config') else model.config
-    if any(
-            getattr(config, name, 0)
-            for name in ('num_experts', 'moe_num_experts', 'n_routed_experts', 'num_local_experts')):
+    if routed_expert_count(config):
         raise ValueError('Twinkle FSDP delta export does not yet implement backend-specific MoE HF conversion')
     if any(
         (getattr(owner.device_mesh, dim, 1) or 1) != 1 for dim in ('tp_world_size', 'pp_world_size', 'ep_world_size')):

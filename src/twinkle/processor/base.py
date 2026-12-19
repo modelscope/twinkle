@@ -1003,7 +1003,11 @@ class InputProcessor:
                     # mrope needs to cat the sequence and unsequeeze the middle dim
                     value = torch.cat(values, dim=-1).unsqueeze(1)
                 elif isinstance(values[0], torch.Tensor):
-                    value = torch.cat(values, dim=0).unsqueeze(0)
+                    if values[0].dim() == 0:
+                        # Per-row scalars (InfoNCE's anchor marker) form a batch vector, not a longer sequence.
+                        value = torch.stack(values)
+                    else:
+                        value = torch.cat(values, dim=0).unsqueeze(0)
                 else:
                     value = values
                 result[key] = value

@@ -76,6 +76,20 @@ def _normalize_grads(parameters: list[torch.nn.Parameter], num_tokens: int) -> l
 # Standard (non-EP) clip path
 
 
+def _all_sharded(grads: list[torch.Tensor]) -> bool:
+    """True when every DTensor grad is purely Shard-placed (disjoint local shards).
+
+    Replicate/Partial placements would be double-counted by a SUM-reduce of local norms, so those
+    topologies keep the built-in mesh-aware reduce.
+    """
+    from torch.distributed.tensor import Shard
+    for grad in grads:
+        placements = getattr(grad, 'placements', None)
+        if placements is None or not all(isinstance(p, Shard) for p in placements):
+            return False
+    return True
+
+
 def _standard_clip_grad_norm(
     parameters: list[torch.nn.Parameter],
     grads: list[torch.Tensor],
@@ -94,9 +108,22 @@ def _standard_clip_grad_norm(
     if can_use_builtin:
         # PyTorch built-in handles DTensor reduce via mesh ops and works for
         # single-rank / DDP (grads pre-synced in backward).
-        grad_norm = torch.nn.utils.clip_grad_norm_(parameters, max_grad_norm, norm_type=norm_type)
-        grad_norm = torch_util.to_local_tensor(grad_norm)
-        return float(grad_norm.item())
+        if topology.all_local or not _all_sharded(grads):
+            grad_norm = torch.nn.utils.clip_grad_norm_(parameters, max_grad_norm, norm_type=norm_type)
+            grad_norm = torch_util.to_local_tensor(grad_norm)
+            return float(grad_norm.item())
+        # Pure sharded DTensor grads: the built-in routes _foreach_norm through a TupleStrategy and
+        # re-propagates sharding per child, which scales superlinearly — Ling-mini-2.0 (20 layers x
+        # 256 experts, ~16k trainable tensors) spent 24min+ in one clip while GPU sat idle. Disjoint
+        # FSDP shards make local foreach norm + one all-reduce the same global norm, and it stays linear.
+        stat = _local_norm_stat(parameters, norm_type)
+        _reduce_norm_stat(stat, norm_type, group)
+        total_norm = stat if norm_type == float('inf') else stat**(1.0 / float(norm_type))
+        # The clip itself is a scalar mul, which preserves sharding; apply it to local shards so it does
+        # not re-enter the per-child DTensor dispatch slow path (clip_grads_with_norm_ foreach stays
+        # superlinear on ~16k expert grads even after the norm is computed locally).
+        _apply_clip(grads, max_grad_norm, total_norm)
+        return float(total_norm.item())
 
     # Manual path for mixed DTensor+local or mixed-mesh topology.
     norm_type = float(norm_type)
@@ -210,7 +237,10 @@ def _apply_clip(grads: list[torch.Tensor], max_grad_norm: float, total_norm: flo
     clip_coef = max_grad_norm / (total_norm + 1e-6)
     if clip_coef < 1.0:
         for grad in grads:
-            grad.mul_(clip_coef)
+            # A scalar mul preserves any sharding, so scale the local shard directly: mul_ on the DTensor
+            # itself re-enters the per-child sharding-propagation dispatch (superlinear on many experts).
+            local = grad.to_local() if hasattr(grad, 'to_local') else grad
+            local.mul_(clip_coef)
 
 
 # EP-aware clip path
