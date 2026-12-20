@@ -10,6 +10,7 @@ from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from twinkle.checkpoint_engine.base import BUCKET_METADATA_TOPIC
 from twinkle.utils.transformers_utils import routed_expert_count
 
 try:
@@ -280,7 +281,7 @@ class TwinkleDeltaHCCLInitInfo(WeightTransferInitInfo):
     dist_port: int
     zmq_ip: str
     zmq_port: int
-    topic: str = 'bucket_metadata'
+    topic: str = BUCKET_METADATA_TOPIC
     world_size: int = 1
     # Trainer rank 0's HCCL socket env (HCCL_IF_BASE_PORT etc.); applied before joining the group.
     hccl_env: dict[str, str] = field(default_factory=dict)

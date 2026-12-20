@@ -12,7 +12,8 @@ from concurrent.futures import Future
 from typing import Any, Callable, Dict, List, Literal, Optional, Sequence, TypeVar, Union
 
 from twinkle.notifier import notify_exception
-from twinkle.utils import DeviceGroup, DeviceMesh, Platform, append_probe, check_unsafe, get_logger
+from twinkle.utils import DeviceGroup, DeviceMesh, Platform, check_unsafe, get_logger
+from twinkle.utils.probe import append_probe
 from .continuous_work import (_WORKER_ASYNC_PREFIX, WorkerDraining, _ContinuousCall, _cw_batch_len, _get_workers,
                               _local_executor, _make_worker_async_companion, _pool_view, _resolve_sticky_key,
                               worker_id_of)

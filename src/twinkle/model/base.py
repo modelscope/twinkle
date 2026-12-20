@@ -14,7 +14,7 @@ from twinkle.hub import HubOperation
 from twinkle.loss.base import Loss
 from twinkle.metric import Metric
 from twinkle.model.tasks import get_task_spec_obj
-from twinkle.patch import Patch
+from twinkle.patch import Patch, apply_patch
 from twinkle.perf import timed
 from twinkle.processor import InputProcessor
 from twinkle.processor.tasks import get_task_spec
@@ -69,6 +69,28 @@ def stage_checkpoint_args(output_dir: str, lease: WriteLease) -> None:
     if not Platform.is_master():
         return
     lease.storage.copy_into_local(os.path.join(output_dir, 'args.json'), os.path.join(lease.path, 'args.json'))
+
+
+def set_vision_tower_checkpointing(tower: Any, tower_name: str, enabled: bool, gc_kwargs: Optional[Dict[str, Any]],
+                                   *, input_require_grads: bool = False) -> None:
+    """Turn gradient checkpointing on or off on one HF vision tower; warn and skip if it does not support it.
+
+    ``input_require_grads`` (the megatron backend) also calls ``tower.enable_input_require_grads()`` after
+    enabling, which keeps gradients flowing through the tower when the input embedding is frozen.
+    """
+    from twinkle.utils import get_logger
+    try:
+        if enabled:
+            if gc_kwargs:
+                tower.gradient_checkpointing_enable(gradient_checkpointing_kwargs=gc_kwargs)
+            else:
+                tower.gradient_checkpointing_enable()
+            if input_require_grads:
+                tower.enable_input_require_grads()
+        else:
+            tower.gradient_checkpointing_disable()
+    except (NotImplementedError, AttributeError, ValueError) as exc:
+        get_logger().warning(f'vision-tower gradient checkpointing skipped for {tower_name}: {exc}')
 
 
 #: A checkpoint is resumable when any of these markers lands (trainer_state.json, the HF-format
@@ -469,9 +491,10 @@ class TrainableModel(ABC):
                                **kwargs) -> Dict[str, Any]:
         ...
 
-    @abstractmethod
+    @remote_function()
     def apply_patch(self, patch_cls: Union[Patch, Type[Patch], str], **kwargs) -> None:
-        ...
+        """Apply a :class:`Patch` to the wrapped module (worker-side; both backends share this)."""
+        apply_patch(self.model, patch_cls, **kwargs)
 
     @abstractmethod
     def add_metric(self, metric_cls: Union[Metric, str], is_training: Optional[bool] = None, **kwargs) -> None:

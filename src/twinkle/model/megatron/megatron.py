@@ -32,12 +32,13 @@ from twinkle.data_format import InputFeature, ModelOutput, Trajectory, is_encode
 from twinkle.hub import HubOperation
 from twinkle.loss import CrossEntropyLoss, Loss
 from twinkle.metric import LossMetric, Metric, TrainMetric
-from twinkle.model.base import ModelLoaderProtocol, TrainableModel, rotate_checkpoints, stage_checkpoint_args
+from twinkle.model.base import (ModelLoaderProtocol, TrainableModel, rotate_checkpoints, set_vision_tower_checkpointing,
+                                stage_checkpoint_args)
 from twinkle.model.micro_batch import (MicroBatchConfig, agree_micro_batch_count, equalize_packed_micro_batch_plan,
                                        plan_micro_batches_contiguous, sequence_length)
 from twinkle.model.optimizer_group import BaseOptimizerGroup, TrainStatus
 from twinkle.model.tasks import _generative_reranker_score, get_task_spec_obj
-from twinkle.patch import Patch, apply_context, apply_patch
+from twinkle.patch import apply_patch
 from twinkle.patch.megatron_peft import peft_config_snapshot
 from twinkle.perf import timed
 from twinkle.processor import InputProcessor
@@ -434,19 +435,8 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
             visual_cls = getattr(getattr(core, 'model_meta', None), 'visual_cls', None)
             for tower_name in (getattr(visual_cls, '_vision_tower', None) or []):
                 tower = deep_getattr(visual, tower_name)
-                if tower is None:
-                    continue
-                try:
-                    if enabled:
-                        if gc_kwargs:
-                            tower.gradient_checkpointing_enable(gradient_checkpointing_kwargs=gc_kwargs)
-                        else:
-                            tower.gradient_checkpointing_enable()
-                        tower.enable_input_require_grads()
-                    else:
-                        tower.gradient_checkpointing_disable()
-                except (NotImplementedError, AttributeError, ValueError) as exc:
-                    logger.warning(f'vision-tower gradient checkpointing skipped for {tower_name}: {exc}')
+                if tower is not None:
+                    set_vision_tower_checkpointing(tower, tower_name, enabled, gc_kwargs, input_require_grads=True)
 
     def _extend_vocab_for_new_special_tokens(self, new_special_tokens: List[str]) -> None:
         """Grow the tokenizer vocab and raise ``hf_config.vocab_size`` to match.
@@ -2556,10 +2546,6 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
             **kwargs: Additional arguments.
         """
         self._patch_adapter(adapter_name, config_or_dir, **kwargs)
-
-    @remote_function()
-    def apply_patch(self, patch_cls: Union[Patch, Type[Patch], str], **kwargs):
-        apply_patch(self.model, patch_cls, **kwargs)
 
     @remote_function(dispatch='all')
     def set_template(self, template_cls: Union[Template, Type[Template], str], **kwargs):

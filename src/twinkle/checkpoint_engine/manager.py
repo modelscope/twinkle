@@ -3,15 +3,14 @@
 import os
 import threading
 import uuid
-from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from dataclasses import replace as _replace
-from time import perf_counter
 from typing import Any, Dict, List, Literal, Optional
 
 from twinkle import Platform, get_logger, remote_class, remote_function
 from .base import CheckpointEngine
 from .delta import DeltaSyncConfig, resolve_delta_engine_cls
+from .manager_delta import DeltaSessionMixin, _together, _wait
 from .mixin import CheckpointEngineMixin
 from .zmq_auth import generate_auth_key
 
@@ -40,31 +39,13 @@ def _close_timeout() -> float:
     return 120.0
 
 
-def _wait(result: Any) -> Any:
-    """The value of a lazily collected call (its handle is called), or the value itself."""
-    return result() if callable(result) else result
-
-
-def _together(*calls) -> List[Any]:
-    """Run the calls side by side and wait for all of them; raise as soon as one fails.
-
-    Rendezvous pairs (process-group init, send/receive) must not run one after the other. A
-    blocked sibling is left behind deliberately -- its actor is torn down by the caller.
-    """
-    pool = ThreadPoolExecutor(len(calls))
-    futures = [pool.submit(lambda call=call: _wait(call())) for call in calls]
-    done, _not_done = wait(futures, return_when=FIRST_EXCEPTION)
-    for future in done:
-        exception = future.exception()
-        if exception is not None:
-            pool.shutdown(wait=False, cancel_futures=True)
-            raise exception
-    pool.shutdown(wait=False)
-    return [future.result() for future in futures]
+def _replica_targets(replicas: Any) -> List[Any]:
+    """Every TP-worker target of ``replicas``; a replica is one target or the list of its workers."""
+    return [target for replica in replicas for target in (replica if isinstance(replica, list) else [replica])]
 
 
 @remote_class(execute='first', max_concurrency=3)
-class CheckpointEngineManager:
+class CheckpointEngineManager(DeltaSessionMixin):
     """Weight synchronization manager for local and Ray deployments; one per model/sampler pair.
 
     ``transport`` names how the weights travel: ``local`` streams a local model's weight generator
@@ -405,10 +386,29 @@ class CheckpointEngineManager:
             # reaches the driver and the next attempt rebuilds instead of reusing it.
             self._abandon_channel()
             raise
+        self._mark_base_synced(merge_and_sync)
+
+    def _mark_base_synced(self, merge_and_sync: bool) -> None:
+        """Record that the base weights have been published once; later syncs carry adapters only."""
         if not self.base_sync_done:
             self.base_sync_done = True
             if not merge_and_sync:
                 logger.info('Base model sync completed, subsequent syncs will be LoRA-only')
+
+    def _sync_direct(self, receiver: Any, targets: List[Any], channel: str, base_sync_done: bool,
+                     merge_and_sync: bool) -> None:
+        """One trainer-to-worker IPC publication; ``base_sync_done`` selects the adapter state to send."""
+        peft_config = self._adapter_config(base_sync_done, merge_and_sync)
+        _together(
+            lambda: self.model.send_weights_to_vllm(
+                targets,
+                channel=channel,
+                auth_key=self._auth_key,
+                base_sync_done=base_sync_done,
+                merge_and_sync=merge_and_sync,
+                peft_config=peft_config,
+                model_keys=self._model_keys), lambda: receiver.receive_weights_direct(
+                    targets, auth_key=self._auth_key, base_sync_done=base_sync_done, peft_config=peft_config))
 
     def _transfer(self, receiver, receiver_count: int, merge_and_sync: bool, base_sync_done: bool) -> None:
         """One checkpoint-engine round from the model to ``receiver``'s ``receiver_count`` replicas."""
@@ -449,7 +449,7 @@ class CheckpointEngineManager:
         replicas = self.sampler.direct_weight_sync_metadata()
         if not isinstance(replicas, list) or not replicas or any(target is None for target in replicas):
             return False
-        targets = [target for replica in replicas for target in (replica if isinstance(replica, list) else [replica])]
+        targets = _replica_targets(replicas)
         devices = self.model.direct_weight_sync_device()
         receiver_devices = [target['device_uuid'] for target in targets]
         if len(set(receiver_devices)) != len(receiver_devices):
@@ -459,22 +459,9 @@ class CheckpointEngineManager:
             return False
         if any(devices.count(device) != 1 for device in receiver_devices):
             raise ValueError('Each direct vLLM receiver must share exactly one trainer device.')
-        peft_config = self._adapter_config(self.base_sync_done, merge_and_sync)
         self._ensure_model_keys()
-        _together(
-            lambda: self.model.send_weights_to_vllm(
-                targets,
-                channel=self.channel,
-                auth_key=self._auth_key,
-                base_sync_done=self.base_sync_done,
-                merge_and_sync=merge_and_sync,
-                peft_config=peft_config,
-                model_keys=self._model_keys), lambda: self.sampler.receive_weights_direct(
-                    targets, auth_key=self._auth_key, base_sync_done=self.base_sync_done, peft_config=peft_config))
-        if not self.base_sync_done:
-            self.base_sync_done = True
-            if not merge_and_sync:
-                logger.info('Base model sync completed, subsequent syncs will be LoRA-only')
+        self._sync_direct(self.sampler, targets, self.channel, self.base_sync_done, merge_and_sync)
+        self._mark_base_synced(merge_and_sync)
         logger.info('Direct colocated weight sync completed: %s vLLM workers (per-device trainer -> worker IPC).',
                     len(targets))
         return True
@@ -489,7 +476,7 @@ class CheckpointEngineManager:
         """
         if not isinstance(replicas, list) or not replicas or any(t is None for t in replicas):
             return False
-        targets = [t for r in replicas for t in (r if isinstance(r, list) else [r])]
+        targets = _replica_targets(replicas)
         if not devices:
             return False
         receiver_devices = [t['device_uuid'] for t in targets]
@@ -510,9 +497,7 @@ class CheckpointEngineManager:
         if not self._is_colocated(replicas, devices):
             # A partly colocated replica set cannot go through NCCL either ("Duplicate GPU
             # detected"); refuse here with the reason instead of letting the actor die there.
-            targets = [
-                t for r in (replicas if isinstance(replicas, list) else []) for t in (r if isinstance(r, list) else [r])
-            ]
+            targets = _replica_targets(replicas if isinstance(replicas, list) else [])
             shared = sorted({t['device_uuid'] for t in targets if t is not None and t['device_uuid'] in devices})
             if shared:
                 raise ValueError(
@@ -521,7 +506,7 @@ class CheckpointEngineManager:
                     'the trainer rank, and direct IPC needs every worker on a trainer GPU. Grow the sampler '
                     'through colocated (lend) GPUs or through distinct (flex) GPUs in separate steps.')
             return False
-        targets = [t for r in replicas for t in (r if isinstance(r, list) else [r])]
+        targets = _replica_targets(replicas)
         self._ensure_model_keys()
         if not self._merge_and_sync and self.base_sync_done:
             steps = (False, True)
@@ -529,19 +514,8 @@ class CheckpointEngineManager:
             # A merged publication after training must include the learned adapters.
             steps = (self.base_sync_done and self._merge_and_sync, )
         for base_sync_done in steps:
-            peft_config = self._adapter_config(base_sync_done, self._merge_and_sync)
-            _together(
-                lambda b=base_sync_done, p=peft_config: self.model.send_weights_to_vllm(
-                    targets,
-                    channel=channel,
-                    auth_key=self._auth_key,
-                    base_sync_done=b,
-                    merge_and_sync=self._merge_and_sync,
-                    peft_config=p,
-                    model_keys=self._model_keys),
-                lambda b=base_sync_done, p=peft_config: sub.receive_weights_direct(
-                    targets, auth_key=self._auth_key, base_sync_done=b, peft_config=p))
-        logger.info('Warm via direct colocated IPC: %s new vLLM workers (defect118).', len(targets))
+            self._sync_direct(sub, targets, channel, base_sync_done, self._merge_and_sync)
+        logger.info('Warm via direct colocated IPC: %s new vLLM workers.', len(targets))
         return True
 
     # ── New replicas ─────────────────────────────────────────────────────────
@@ -594,104 +568,6 @@ class CheckpointEngineManager:
 
     # ── Delta ────────────────────────────────────────────────────────────────
 
-    def _prepare_delta_transport(self):
-        if getattr(self, '_delta_collect', False):
-            capabilities = self.sampler.validate_delta_sampler(self.delta_config)
-            replicas = capabilities if isinstance(capabilities, list) else [capabilities]
-            # No wire endpoint: the flush stream travels through the manager itself, so the only
-            # trainer-side preparation is the collect engine (built inside prepare_delta_sync).
-            self.model.prepare_delta_sync(self.delta_config)
-            return None, len(replicas)
-        capabilities = self.sampler.validate_delta_sampler(self.delta_config)
-        replicas = capabilities if isinstance(capabilities, list) else [capabilities]
-        if self._delta_platform == 'NPU':
-            return self._prepare_delta_transport_npu(replicas)
-        workers = self.sampler.delta_sampler_metadata()
-        if len(workers) != sum(replica['tp'] for replica in replicas):
-            raise ValueError('delta topology does not include every rollout TP worker')
-        devices = {(worker['node_ip'], worker['device_uuid']) for worker in workers}
-        if len(devices) != len(workers):
-            raise ValueError('delta checkpoint receivers must occupy distinct rollout GPUs')
-        metadata = self.model.prepare_delta_sync(self.delta_config)
-        return dict(metadata, world_size=len(workers) + 1, rollout_workers=workers), len(replicas)
-
-    def _prepare_delta_transport_npu(self, replicas):
-        """NPU rendezvous: workers join the trainer's HCCL group themselves, so there is no worker list.
-
-        Group rank 0 is the trainer; rollout workers follow replica-major, TP-minor, so the world size is
-        every replica's TP size plus the trainer.
-        """
-        metadata = self.model.prepare_delta_sync(self.delta_config)
-        for replica in replicas:
-            if replica['device'] != metadata['device']:
-                raise ValueError(f"delta device mismatch: trainer is {metadata['device']!r}, "
-                                 f"rollout worker is {replica['device']!r}")
-        ranks = [replica.get('replica_rank') for replica in replicas]
-        if sorted(ranks, key=lambda rank: (rank is None, rank)) != list(range(len(replicas))):
-            raise ValueError(f'delta replica ranks {ranks} must be exactly 0..{len(replicas) - 1} without duplicates')
-        world_size = sum(replica['tp'] for replica in replicas) + 1
-        return dict(metadata, world_size=world_size), len(replicas)
-
-    def _sync_delta_weights(self, merge_and_sync):
-        if not merge_and_sync:
-            raise ValueError('delta_sharded does not support LoRA synchronization')
-        if self._delta_failed:
-            raise RuntimeError('delta session failed; restart the entire training/rollout job before full seed')
-        started = perf_counter()
-        seed = self._delta_replica_count is None
-        if seed:
-            endpoint, replica_count = self._prepare_delta_transport()
-        try:
-            self.sampler.begin_delta_sync()
-            if getattr(self, '_delta_collect', False):
-                # Collect-then-forward, strictly ordered: the trainer gathers the flush stream
-                # on rank 0; the sampler forwards it into its TP workers via sglang's channel.
-                if seed:
-                    self._delta_replica_count = replica_count
-                sends = _wait(self.model.send_delta_weights())
-                sends = [send for send in (sends if isinstance(sends, list) else [sends]) if isinstance(send, dict)]
-                # Rank 0's engine is the only collector, but every rank's result carries the
-                # key (an empty stream is a legitimate zero-change round, not a failure).
-                flushes = next((send['flushes'] for send in sends if 'flushes' in send), None)
-                if flushes is None:
-                    raise RuntimeError('the delta collect engine returned no flush stream: the '
-                                       "trainer side did not gather rank 0's flushes")
-                metrics = [{k: v for k, v in send.items() if k != 'flushes'} for send in sends]
-                worker_metrics = _wait(self.sampler.receive_delta_flushes(flushes))
-            else:
-                if seed:
-                    _together(lambda: self.model.init_delta_transport(endpoint),
-                              lambda: self.sampler.init_delta_sampler_transport(endpoint))
-                    self._delta_replica_count = replica_count
-                metrics, worker_metrics = _together(self.model.send_delta_weights, self.sampler.receive_delta_weights)
-            results = worker_metrics if isinstance(worker_metrics, list) else [worker_metrics]
-            if len(results) != self._delta_replica_count or any(result['changed'] != results[0]['changed']
-                                                                for result in results):
-                raise ValueError('delta rollout replicas disagree about update completion')
-            self.sampler.publish_delta_sampler()
-            self._delta_round += 1
-            self.base_sync_done = True
-            self.last_delta_metrics = {
-                'trainers': metrics,
-                'workers': worker_metrics,
-                'total_seconds': perf_counter() - started,
-                'seed': seed
-            }
-        except Exception:
-            self._delta_failed = True
-            try:
-                self.sampler.fail_delta_sampler()
-            except Exception:
-                logger.exception('Could not pause failed delta sampler; restart rollout actors before serving')
-            raise
-
-    @remote_function(collect='first', lazy_collect=False)
-    def close_sync_session(self):
-        """Release delta snapshots and communicators; keep rollout paused until a new full seed."""
-        with self._sync_lock, self._rpc_timeouts():
-            if self.sync_backend == 'delta_sharded':
-                self._close_delta_session()
-
     @contextmanager
     def _rpc_timeouts(self, *others: Any):
         """Bound every ``ray.get`` of a sync entry on both proxies (and ``others``) for its duration.
@@ -716,22 +592,6 @@ class CheckpointEngineManager:
                     object.__delattr__(actor, '_ray_get_timeout')
                 else:
                     actor._ray_get_timeout = timeout
-
-    def _close_delta_session(self):
-        errors = []
-        close_methods = (self.sampler.close_delta_sampler, self.model.close_delta_trainer)
-        for close in close_methods:
-            try:
-                close()
-            except Exception as error:
-                errors.append(error)
-        if errors:
-            self._delta_failed = True
-            raise RuntimeError('delta cleanup failed; restart the affected actors') from errors[0]
-        self._delta_replica_count = None
-        self._delta_round = 0
-        # Cleanup cannot make an unknown partially updated model safe for a new session.
-        self.base_sync_done = False
 
     # ── Shared helpers ───────────────────────────────────────────────────────
 
@@ -797,11 +657,7 @@ class CheckpointEngineManager:
             base_sync_done=self.base_sync_done,
             peft_config=peft_config,
         )
-
-        if not self.base_sync_done:
-            self.base_sync_done = True
-            if not merge_and_sync:
-                logger.info('Base model sync completed, subsequent syncs will be LoRA-only')
+        self._mark_base_synced(merge_and_sync)
 
     # ── Paired EMA sync (policy → reference) ────────────────────────────────
 

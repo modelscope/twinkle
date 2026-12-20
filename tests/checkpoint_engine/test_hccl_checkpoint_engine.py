@@ -3,12 +3,11 @@ from __future__ import annotations
 
 import asyncio
 import os
-
+import pytest
 import torch
 
-import pytest
-
 from twinkle.checkpoint_engine import hccl_checkpoint_engine as hccl
+from twinkle.checkpoint_engine import reqrep_checkpoint_engine as reqrep
 from twinkle.checkpoint_engine.hccl_checkpoint_engine import MasterMetadata
 from ._hccl_cpu_harness import make_state, run
 
@@ -67,11 +66,12 @@ def comms(monkeypatch):
         return comm
 
     # prepare() really binds its ZMQ server, so the node IP and ports must be bindable here.
-    free = [hccl.find_free_port() for _ in range(4)]
+    free = [reqrep.find_free_port() for _ in range(4)]
     ports = iter(free)
     monkeypatch.setattr(hccl, 'create_communicator', fake_create)
-    monkeypatch.setattr(hccl, 'find_node_ip', lambda: '127.0.0.1')
-    monkeypatch.setattr(hccl, 'find_free_port', lambda: next(ports))
+    # The node IP and ports are resolved in the shared REQ/REP base.
+    monkeypatch.setattr(reqrep, 'find_node_ip', lambda: '127.0.0.1')
+    monkeypatch.setattr(reqrep, 'find_free_port', lambda: next(ports))
     return type('Comms', (), {'made': made, 'calls': calls, 'queued': queued, 'ports': free})
 
 

@@ -8,26 +8,20 @@ and ``_release_after_round(phase)``.
 
 from __future__ import annotations
 
-import logging
 import time
 import torch
 import zmq
 from collections.abc import Generator
 from dataclasses import dataclass
 
+from twinkle import get_logger
 from ...zmq_auth import send_auth_pyobj
 from ..protocol.wire import DeltaFlush, DeltaParam
 from ..protocol.wire import checksum as _checksum
+from ..trainer.spec import _prod
 from .gather import gather_slot_entries_to_rank0
 
-logger = logging.getLogger(__name__)
-
-
-def _prodshape(shape) -> int:
-    n = 1
-    for x in shape:
-        n *= int(x)
-    return n
+logger = get_logger()
 
 
 @dataclass(slots=True)
@@ -137,7 +131,7 @@ class _GatherQueue:
                 for slots, dtype_str, counts, idx, val in batch:
                     off = 0
                     for (name, shape), c in zip(slots, counts.tolist(), strict=True):
-                        self._consume(name, dtype_str, tuple(shape), _prodshape(shape), idx[off:off + c],
+                        self._consume(name, dtype_str, tuple(shape), _prod(shape), idx[off:off + c],
                                       val[off:off + c])
                         off += c
             return
@@ -153,7 +147,7 @@ class _GatherQueue:
                 for name, shape in slots:
                     aidx, aval = gathered[slot_i]
                     slot_i += 1
-                    self._consume(name, dtype_str, tuple(shape), _prodshape(shape), aidx, aval)
+                    self._consume(name, dtype_str, tuple(shape), _prod(shape), aidx, aval)
 
 
 class DeltaSyncMixin:
@@ -271,8 +265,8 @@ class DeltaSyncMixin:
             nnz = int(piece.idx.numel())
             # Positions ride the wire as int32 (pos_width=4); a parameter >= 2^31 elements would
             # silently wrap, so fail loud. pos_width allows a future 8-byte escalation.
-            assert _prodshape(piece.shape) < (1 << 31), (
-                f'{piece.name}: {_prodshape(piece.shape)} elements exceeds the int32 position encoding')
+            assert _prod(piece.shape) < (1 << 31), (
+                f'{piece.name}: {_prod(piece.shape)} elements exceeds the int32 position encoding')
             idx_pieces.append(piece.idx.to(torch.int32))
             val_pieces.append(piece.val)
             params.append(

@@ -225,8 +225,7 @@ class Communicator(ABC):
 
     def synchronize(self) -> None:
         """Block the host until work queued on this communicator's device has finished."""
-        if self._destroyed:
-            self._check_alive()
+        self._check_alive()
         if self.device.type == 'cpu':
             return
         from twinkle.utils.framework import Torch

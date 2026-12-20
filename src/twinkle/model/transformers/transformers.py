@@ -35,8 +35,8 @@ from twinkle.data_format import InputFeature, ModelOutput, SampleResponse, Sampl
 from twinkle.hub import HubOperation
 from twinkle.loss import CrossEntropyLoss, Loss
 from twinkle.metric import Accuracy, LossMetric, Metric, TrainMetric
-from twinkle.model.base import (ModelLoaderProtocol, TrainableModel, rotate_checkpoints, stage_checkpoint_args,
-                                write_task_head_checkpoint)
+from twinkle.model.base import (ModelLoaderProtocol, TrainableModel, rotate_checkpoints, set_vision_tower_checkpointing,
+                                stage_checkpoint_args, write_task_head_checkpoint)
 from twinkle.model.micro_batch import (MicroBatchConfig, agree_micro_batch_count, merge_micro_batch_outputs,
                                        plan_micro_batches, select_batch)
 from twinkle.model.optimizer_group import BaseOptimizerGroup, TrainStatus
@@ -48,7 +48,7 @@ from twinkle.model.transformers.strategy import AccelerateStrategy, DeepSpeedStr
 from twinkle.model.transformers.strategy.base import lora_merge_placements
 from twinkle.module.optimizer import (GaLoreConfig, MuonConfig, apply_param_groups_spec, create_galore_param_groups,
                                       create_muon_param_groups, resolve_tower_prefixes)
-from twinkle.patch import Patch, apply_context, apply_patch
+from twinkle.patch import apply_context, apply_patch
 from twinkle.perf import timed
 from twinkle.processor import InputProcessor
 from twinkle.processor.tasks import get_task_spec
@@ -486,19 +486,9 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             from twinkle.utils import deep_getattr
             for tower_name in vision_tower_names:
                 tower = deep_getattr(self.model, tower_name)
-                if tower is None:
-                    continue
-                try:
-                    if vit_gradient_checkpointing:
-                        if vit_gradient_checkpointing_kwargs:
-                            tower.gradient_checkpointing_enable(
-                                gradient_checkpointing_kwargs=vit_gradient_checkpointing_kwargs)
-                        else:
-                            tower.gradient_checkpointing_enable()
-                    else:
-                        tower.gradient_checkpointing_disable()
-                except (NotImplementedError, AttributeError, ValueError) as exc:
-                    logger.warning(f'vision-tower gradient checkpointing skipped for {tower_name}: {exc}')
+                if tower is not None:
+                    set_vision_tower_checkpointing(tower, tower_name, vit_gradient_checkpointing,
+                                                   vit_gradient_checkpointing_kwargs)
 
         if neftune_noise_alpha:
             self._activate_neftune(neftune_noise_alpha)
@@ -2642,10 +2632,6 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             key: value
             for key, value in kwargs.items() if key != 'optimizer'
         })
-
-    @remote_function()
-    def apply_patch(self, patch_cls: Union[Patch, Type[Patch], str], **kwargs):
-        apply_patch(self.model, patch_cls, **kwargs)
 
     @remote_function(dispatch='all')
     def empty_cache(self, **kwargs):
