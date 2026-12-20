@@ -29,8 +29,8 @@ from twinkle.checkpoint_engine import CheckpointEngine
 from twinkle.checkpoint_engine.delta.trainer.backends import FSDP2DeltaBackend
 from twinkle.checkpoint_engine.delta.trainer.mixin import DeltaTrainerMixin
 from twinkle.checkpoint_engine.mixin import CheckpointEngineMixin
-from twinkle.checkpoint_engine.weight_keys import (add_base_layer_suffix, is_lora_key, normalize_param_name,
-                                                   print_weight_example)
+from twinkle.checkpoint_engine.weight_keys import (add_base_layer_suffix, convert_weight_keys, is_lora_key,
+                                                   normalize_param_name, print_weight_example)
 from twinkle.data_format import InputFeature, ModelOutput, SampleResponse, SamplingParams, Trajectory
 from twinkle.hub import HubOperation
 from twinkle.loss import CrossEntropyLoss, Loss
@@ -3705,13 +3705,30 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             with self.strategy.params_for_read(self.model, list(model.parameters())):
                 _tied_duplicates = _local_tied_names()
 
+                def _publish(state_dict):
+                    # The one key-shaping exit for every full-model publication, merged LoRA or plain
+                    # base: runtime names go back to checkpoint keys, adapter tensors and duplicate
+                    # tied tensors are dropped, PEFT segments are stripped.
+                    names = []
+                    for name, tensor in convert_weight_keys(state_dict, model).items():
+                        if is_lora_key(name) or is_trainable_tokens_key(name) or name in _tied_duplicates:
+                            continue
+                        tensor = _checkpoint_tensor(tensor)
+                        name = normalize_param_name(name, keep_base_layer=False)
+                        if not merge_and_sync:
+                            # With enable_lora, name the frozen original of a LoRA-wrapped module the
+                            # way vLLM addresses it; a merged or plain base gets canonical names.
+                            name = add_base_layer_suffix(name, model_keys)
+                        names.append(name)
+                        yield name, tensor
+                    print_weight_example(names)
+
                 # A merged publication must fold the adapter in on EVERY call; base_sync_done only
                 # distinguishes base from adapter in the LoRA-only protocol.
                 merged_peft = merge_and_sync and isinstance(model, PeftModel)
                 if adapter_name and (base_sync_done or merged_peft):
                     if merge_and_sync:
-                        # LoRA training + full-model sync: merge, skip lora weights (already merged),
-                        # trim prefix(base_model.model.) and suffix(.base_layer)
+                        # LoRA training + full-model sync: merge, then publish the merged base.
                         def buckets():
                             merge_here = isinstance(model, PeftModel) and getattr(self, '_lent_merged_model',
                                                                                   None) is not model
@@ -3719,16 +3736,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                                 try:
                                     if merge_here:
                                         model.merge_adapter()
-                                    names = []
-                                    for name, tensor in model.state_dict().items():
-                                        if is_lora_key(name) or is_trainable_tokens_key(
-                                                name) or name in _tied_duplicates:
-                                            continue
-                                        tensor = _checkpoint_tensor(tensor)
-                                        name = normalize_param_name(name, keep_base_layer=False)
-                                        names.append(name)
-                                        yield name, tensor
-                                    print_weight_example(names)
+                                    yield from _publish(model.state_dict())
                                 finally:
                                     # A borrowed-device publication stays merged on CPU until reclaim.
                                     # Ordinary exports still own their temporary merge/unmerge pair.
@@ -3754,27 +3762,9 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                         yield from buckets()
 
                 else:
-                    # First full base sync: with enable_lora (merge_and_sync=False), rename base weights
-                    # to the .base_layer. form for modules vLLM has LoRA-wrapped; else canonical names.
-                    from twinkle.checkpoint_engine.delta.trainer.backends.fsdp import convert_weight_keys
-
-                    add_base_layer = not merge_and_sync
-                    state_dict = convert_weight_keys(model.state_dict(), model)
-
-                    def buckets():
-                        names = []
-                        for name, tensor in state_dict.items():
-                            if is_lora_key(name) or is_trainable_tokens_key(name) or name in _tied_duplicates:
-                                continue
-                            tensor = _checkpoint_tensor(tensor)
-                            name = normalize_param_name(name, keep_base_layer=False)
-                            if add_base_layer:
-                                name = add_base_layer_suffix(name, model_keys)
-                            names.append(name)
-                            yield name, tensor
-                        print_weight_example(names)
-
-                    yield from buckets()
+                    # Base sync of a model without a merged adapter (full-parameter training, or
+                    # enable_lora): the bare base goes through the same publication as a merged one.
+                    yield from _publish(model.state_dict())
 
         return weight_generator()
 

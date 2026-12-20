@@ -17,8 +17,8 @@ from .zmq_auth import generate_auth_key
 
 logger = get_logger()
 
-CheckpointEngineMode = Literal['auto', 'naive', 'colocate', 'standalone']
-_VALID_MODES = {'auto', 'naive', 'colocate', 'standalone'}
+CheckpointEngineTransport = Literal['auto', 'local', 'ipc', 'channel']
+_VALID_TRANSPORTS = {'auto', 'local', 'ipc', 'channel'}
 
 #: Default ``rpc_timeout`` of the ``full`` backend: one hour covers a multi-terabyte weight set
 #: over a slow link, while a peer stuck inside the sync collective still fails the driver's call.
@@ -67,21 +67,22 @@ def _together(*calls) -> List[Any]:
 class CheckpointEngineManager:
     """Weight synchronization manager for local and Ray deployments; one per model/sampler pair.
 
-    ``mode`` selects the synchronization path: ``naive`` streams a local model's weight generator
-    directly into a local sampler; ``colocate`` connects Ray model and sampler actors sharing GPUs
-    through CUDA IPC; ``standalone`` connects Ray actors that hold separate devices through NCCL/HCCL. ``auto``
-    uses ``naive`` only when both endpoints share the caller's direct-stream execution context,
-    otherwise ``standalone``; ``colocate`` remains an explicit allocation choice.
+    ``transport`` names how the weights travel: ``local`` streams a local model's weight generator
+    directly into a local sampler in the same process; ``ipc`` hands weights to a sampler that shares
+    the trainer's GPUs through CUDA IPC (a device-direct hand-off when the sampler offers one, else
+    the IPC channel); ``channel`` sends them over the platform's channel engine (NCCL on GPU, HCCL
+    on NPU, XCCL on XPU) to actors on separate devices. ``auto`` picks ``local`` when both endpoints
+    share the caller's direct-stream execution context, otherwise ``channel``.
 
     Every completed :meth:`sync_weights` advances the policy version; :meth:`version` reads it
-    without waiting for a sync in progress. Syncs and :meth:`warm` run one at a time. A standalone
-    sync pauses sampler generation for the transfer and rebuilds the transport when the replica
+    without waiting for a sync in progress. Syncs and :meth:`warm` run one at a time. A sync over a
+    channel pauses sampler generation for the transfer and rebuilds the transport when the replica
     set changed; new replicas get the current weights from :meth:`warm` before they serve.
 
-    With colocated Ray actors the sync also wakes the sampler's weights (``sleep_level`` > 0),
-    writes them, offloads the trainer (``offload_kwargs`` go to ``model.offload_to_cpu``), then
-    wakes the sampler's KV cache. The training loop does the other half after taking a batch:
-    ``sampler.sleep(level)`` and ``model.reload_to_gpu()``.
+    The manager only moves weights. Whether the trainer is offloaded between syncs, and whether
+    the sampler sleeps, belong to the training loop that calls :meth:`sync_weights`: it wakes the
+    sampler's weights and reloads the trainer before the call, and offloads the trainer and wakes
+    the sampler's KV cache after it.
     """
 
     def __init__(
@@ -89,26 +90,21 @@ class CheckpointEngineManager:
         model: 'CheckpointEngineMixin',
         sampler: 'CheckpointEngineMixin',
         platform: Optional[str] = None,
-        mode: CheckpointEngineMode = 'auto',
+        transport: CheckpointEngineTransport = 'auto',
         sync_backend: Literal['full', 'delta_sharded'] = 'full',
         delta_config: Optional[DeltaSyncConfig] = None,
         channel: str = 'default',
-        sleep_level: int = 0,
-        offload_kwargs: Optional[Dict[str, Any]] = None,
         rpc_timeout: Optional[float] = None,
     ) -> None:
         """
         Args:
             model: The weight sender (a training model).
             sampler: The weight receiver (a sampler, or a reference model for :meth:`sync_ema`).
-            platform: The device platform; picks the transport.
-            mode: ``auto`` / ``naive`` / ``colocate`` / ``standalone``, see the class docstring.
+            platform: The device platform; picks the channel engine.
+            transport: ``auto`` / ``local`` / ``ipc`` / ``channel``, see the class docstring.
             sync_backend: ``full`` sends every weight; ``delta_sharded`` sends only changed ones.
             delta_config: Settings of ``delta_sharded``.
             channel: Name of this manager's transport channel, separating managers that share actors.
-            sleep_level: Colocate only: the level the training loop sleeps the sampler at; 0 means it
-                never sleeps, so the sync wakes nothing.
-            offload_kwargs: Colocate only: keyword arguments of ``model.offload_to_cpu`` after a sync.
             rpc_timeout: Bound in seconds on every RPC of a sync entry (:meth:`sync_weights`,
                 :meth:`warm`, :meth:`sync_ema`, :meth:`close`), so a peer stuck inside a collective
                 raises here instead of blocking the driver forever. ``None`` takes the backend's
@@ -117,11 +113,11 @@ class CheckpointEngineManager:
         """
         self.model = model
         self.sampler = sampler
-        self.requested_mode = mode
+        self.requested_transport = transport
         model_capabilities = model.checkpoint_transfer_capabilities()
         sampler_capabilities = sampler.checkpoint_transfer_capabilities()
-        self.mode = self._resolve_mode(mode, model_capabilities, sampler_capabilities)
-        if platform is None and self.mode != 'naive':
+        self.transport = self._resolve_transport(transport, model_capabilities, sampler_capabilities)
+        if platform is None and self.transport != 'local':
             endpoints = (model_capabilities, sampler_capabilities)
             capabilities = [
                 _wait(item) for endpoint in endpoints
@@ -131,13 +127,14 @@ class CheckpointEngineManager:
             if len(devices) != 1:
                 raise ValueError(f'Checkpoint endpoints require one compatible device platform, got {sorted(devices)}.')
             platform = devices.pop()
-        self.backend_cls = self.decide_backend_engine(platform, self.mode)
+        self.backend_cls = self.decide_backend_engine(platform, self.transport)
         if sync_backend not in ('full', 'delta_sharded'):
             raise ValueError(f'Unknown weight sync backend: {sync_backend}')
         if rpc_timeout is not None and not 0 < rpc_timeout < float('inf'):
             raise ValueError(f'checkpoint rpc_timeout must be finite and positive, got {rpc_timeout!r}')
-        if sync_backend == 'delta_sharded' and self.mode != 'standalone':
-            raise ValueError('delta_sharded requires standalone trainer and rollout actors')
+        if sync_backend == 'delta_sharded' and self.transport != 'channel':
+            raise ValueError('delta_sharded needs the channel transport (actors on separate devices), got transport=%r'
+                             % self.transport)
         self.sync_backend = sync_backend
         self.delta_config = delta_config or DeltaSyncConfig()
         self.rpc_timeout = rpc_timeout
@@ -170,16 +167,14 @@ class CheckpointEngineManager:
         if not isinstance(channel, str) or not channel:
             raise ValueError(f'checkpoint channel must be a non-empty string, got {channel!r}.')
         self.channel = channel
-        self.sleep_level = int(sleep_level)
-        self.offload_kwargs = dict(offload_kwargs or {})
-        self.backend = None if self.mode == 'naive' else self.backend_cls.backend_name
+        self.backend = None if self.transport == 'local' else self.backend_cls.backend_name
         # Signs the engine's control frames. Generated here and delivered to both sides through the
         # Ray control path, so a peer that guessed the endpoint path still cannot inject frames.
         self._auth_key = generate_auth_key()
         # The receiver replicas the open channel was built for; None when no channel is open.
         self._members = None
 
-        if self.mode != 'naive':
+        if self.transport != 'local':
             try:
                 with self._rpc_timeouts():
                     self._members = self._activate_checkpoint_channel()
@@ -203,14 +198,14 @@ class CheckpointEngineManager:
         self._model_keys: Optional[List[str]] = None
 
     @staticmethod
-    def _resolve_mode(
-        mode: CheckpointEngineMode,
+    def _resolve_transport(
+        transport: CheckpointEngineTransport,
         model_capabilities: Any,
         sampler_capabilities: Any,
-    ) -> Literal['naive', 'colocate', 'standalone']:
-        if mode not in _VALID_MODES:
-            valid = ', '.join(sorted(_VALID_MODES))
-            raise ValueError(f'Unknown checkpoint engine mode {mode!r}; expected one of: {valid}.')
+    ) -> Literal['local', 'ipc', 'channel']:
+        if transport not in _VALID_TRANSPORTS:
+            valid = ', '.join(sorted(_VALID_TRANSPORTS))
+            raise ValueError(f'Unknown checkpoint engine transport {transport!r}; expected one of: {valid}.')
 
         senders = model_capabilities if isinstance(model_capabilities, list) else [model_capabilities]
         receivers = sampler_capabilities if isinstance(sampler_capabilities, list) else [sampler_capabilities]
@@ -221,25 +216,25 @@ class CheckpointEngineManager:
         direct = (
             len(senders) == len(receivers) == 1 and isinstance(senders[0], dict) and isinstance(receivers[0], dict)
             and bool(senders[0].get('direct_stream')) and bool(receivers[0].get('direct_stream')))
-        if mode == 'auto':
-            return 'naive' if direct else 'standalone'
-        if mode == 'naive' and not direct:
-            raise ValueError("mode='naive' requires a shared direct-stream execution context.")
-        return mode
+        if transport == 'auto':
+            return 'local' if direct else 'channel'
+        if transport == 'local' and not direct:
+            raise ValueError("transport='local' requires a shared direct-stream execution context.")
+        return transport
 
     @staticmethod
     def decide_backend_engine(
         platform: Optional[str] = None,
-        mode: Literal['naive', 'colocate', 'standalone'] = 'standalone',
+        transport: Literal['local', 'ipc', 'channel'] = 'channel',
     ) -> Optional['CheckpointEngine']:
-        if mode == 'naive':
+        if transport == 'local':
             return None
 
-        if mode == 'colocate':
+        if transport == 'ipc':
             from twinkle.checkpoint_engine import IPCCheckpointEngine
             return IPCCheckpointEngine
-        if mode != 'standalone':
-            raise ValueError(f'Cannot select a backend for unresolved mode {mode!r}.')
+        if transport != 'channel':
+            raise ValueError(f'Cannot select a backend for unresolved transport {transport!r}.')
         # Let the platform pick its own engine: a literal 'GPU' always resolves to NVIDIA and
         # would mask NPU/XPU, mismatching the driver's topology and the workers' engine.
         return Platform.get_platform(platform).checkpoint_engine()[0]
@@ -306,7 +301,7 @@ class CheckpointEngineManager:
     def close(self) -> None:
         """Tear down this manager's channel; the next sync rebuilds it."""
         with self._sync_lock, self._rpc_timeouts():
-            if self.mode == 'naive' or self._members is None:
+            if self.transport == 'local' or self._members is None:
                 return
             try:
                 self._close_checkpoint_channel()
@@ -362,38 +357,16 @@ class CheckpointEngineManager:
             if self.sync_backend == 'delta_sharded':
                 # The delta session holds and releases generation itself (begin/publish).
                 self._sync_delta_weights(merge_and_sync)
-            elif self.mode == 'colocate':
-                self._sync_colocate(merge_and_sync)
+            elif self.transport == 'local':
+                self._sync_weights_naive(merge_and_sync)
             else:
                 self.sampler.pause_generation()
                 try:
-                    if self.mode == 'naive':
-                        self._sync_weights_naive(merge_and_sync)
-                    else:
+                    if not self._sync_weights_direct_vllm(merge_and_sync):
                         self._sync_channel(merge_and_sync)
                 finally:
                     self.sampler.resume_generation()
             self._version += 1
-
-    def _wake_sampler(self, tags: List[str]) -> None:
-        if self.sleep_level > 0:
-            self.sampler.wake_up(tags=tags)
-
-    def _sync_colocate(self, merge_and_sync):
-        """Weights in, trainer out, KV cache in: the sampler is ready to generate when this returns."""
-        # Backward's freed blocks are still reserved by the trainer's allocator. The
-        # sampler is another process: return those blocks before it restores its weights.
-        _wait(self.model.empty_cache())
-        # Export reads live param views, but the policy may be offloaded: assembly offloads it so
-        # vLLM can init, and each sync offloads it below. Reload before streaming (no-op when resident,
-        # e.g. the steady-state sync right after a training step); a distributed-optimizer param buffer
-        # freed to storage 0 would otherwise crash the export.
-        self.model.reload_to_gpu()
-        self._wake_sampler(['weights'])
-        if not self._sync_weights_direct_vllm(merge_and_sync):
-            self._sync_channel(merge_and_sync)
-        self.model.offload_to_cpu(**self.offload_kwargs)
-        self._wake_sampler(['kv_cache'])
 
     def _abandon_channel(self) -> None:
         """Mark the channel unusable and reset the peers on a daemon thread, without waiting.
@@ -481,6 +454,9 @@ class CheckpointEngineManager:
         receiver_devices = [target['device_uuid'] for target in targets]
         if len(set(receiver_devices)) != len(receiver_devices):
             raise ValueError('Direct vLLM receivers must have unique physical device UUIDs.')
+        if not any(device in devices for device in receiver_devices):
+            # Disjoint devices: nothing to hand over device-to-device, the channel carries it.
+            return False
         if any(devices.count(device) != 1 for device in receiver_devices):
             raise ValueError('Each direct vLLM receiver must share exactly one trainer device.')
         peft_config = self._adapter_config(self.base_sync_done, merge_and_sync)
@@ -596,11 +572,11 @@ class CheckpointEngineManager:
         replicas take the direct IPC path (NCCL cannot share a CUDA device with the trainer);
         flex growth on distinct GPUs keeps NCCL.
         """
-        if self.mode != 'standalone' or self.sync_backend != 'full':
+        if self.transport != 'channel' or self.sync_backend != 'full':
             raise NotImplementedError(
-                f'warm needs mode="standalone" with sync_backend="full" (got mode={self.mode!r}, '
-                f'sync_backend={self.sync_backend!r}): colocated replicas share the trainer\'s devices '
-                'and the delta session has a fixed replica set.')
+                f'warm needs the channel transport with sync_backend="full" (got transport={self.transport!r}, '
+                f'sync_backend={self.sync_backend!r}): replicas sharing the trainer\'s devices are '
+                'warmed through ipc, and the delta session has a fixed replica set.')
         with self._sync_lock, self._rpc_timeouts(sub):
             channel = f'{self.channel}-warm-{uuid.uuid4().hex[:8]}'
             if self._warm_colocated_ipc(sub, channel):
@@ -724,7 +700,7 @@ class CheckpointEngineManager:
         The bound is written on the proxies' RPC attribute only, so actor creation is unaffected;
         the entry holds ``_sync_lock``, so no other sync runs under the narrowed bound.
         """
-        if self.rpc_timeout is None or self.mode == 'naive':
+        if self.rpc_timeout is None or self.transport == 'local':
             yield
             return
         missing = object()
@@ -844,7 +820,7 @@ class CheckpointEngineManager:
                    Closer to 1 means slower tracking.
         """
         with self._sync_lock, self._rpc_timeouts():
-            if self.mode == 'naive':
+            if self.transport == 'local':
                 self._sync_ema_naive(alpha)
                 return
 
