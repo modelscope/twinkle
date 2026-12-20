@@ -51,27 +51,24 @@ class ResourceManager:
         width = group.gpus_per_worker
         if len(devices) % width:
             raise ValueError('Allocation device count must be divisible by gpus_per_worker')
+        manager._external_allocation = True
+        ray_address = str(ray.get_runtime_context().gcs_address)
         chunks = [devices[index:index + width] for index in range(0, len(devices), width)]
         ranks = list(range(len(chunks)))
         group.ranks = ranks
-        manager.group_configs = [group]
-        manager.placement_groups = [placement_group]
-        manager.cpu_placement_groups = []
-        manager.rank_placements = {}
-        manager._external_allocation = True
-        manager.device_groups = {
+        device_groups = {
             group.name: [{
                 'gpu_rank': chunk,
                 'placement_group': placement_group,
-                'ray_address': str(ray.get_runtime_context().gcs_address)
+                'ray_address': ray_address
             } for chunk in chunks]
         }
         if (group.device_type or '').upper() == 'CPU':
-            manager.device_groups[group.name] = [{
+            device_groups[group.name] = [{
                 'placement_group': placement_group,
-                'ray_address': str(ray.get_runtime_context().gcs_address)
+                'ray_address': ray_address
             } for _ in devices]
-        manager._publish_addresses()
+        manager._set_views([group], [placement_group], [], {}, device_groups)
         return manager
 
     @staticmethod
@@ -167,6 +164,7 @@ class ResourceManager:
             self.nnodes = math.ceil(cpu_proc_count / ncpu_proc_per_node)
 
         cpu_workers_per_bundle = min(cpu_proc_count, ncpu_proc_per_node)
+        # The alive nodes able to host the device bundles and the CPU bundles.
         alive_nodes = [node for node in ray.nodes() if node.get('Alive', True)]
         self.nodes = []
         self.cpu_nodes = []
@@ -192,6 +190,8 @@ class ResourceManager:
                 'Give the run more devices, or shrink the group widths -- auxiliary models (reference/teacher/'
                 'reward) plan disjoint devices on top of the trainer and sampler.')
 
+        # One placement group per node for the devices, plus the CPU placement groups, then a probe of
+        # which devices each group actually owns.
         bundles = []
         cpu_bundles = []
 
@@ -261,7 +261,7 @@ class ResourceManager:
         if self.node_ranks.count(0) > 1:
             self.node_ranks = list(range(len(self.placement_groups)))
 
-        self.visible_devices = []
+        visible = []
 
         @ray.remote
         def get_visible_devices():
@@ -278,17 +278,17 @@ class ResourceManager:
                 else:
                     probe_options['resources'] = {device_type: nproc_per_node}
                 visible_device_futures.append(get_visible_devices.options(**probe_options).remote())
-            self.visible_devices = ray.get(visible_device_futures)
+            visible = ray.get(visible_device_futures)
 
-        visible_devices = []
-        for visible_device in self.visible_devices:
+        self.visible_devices = []
+        for visible_device in visible:
             if visible_device:
                 visible_device = [int(device) for device in visible_device.split(',')]
             else:
                 visible_device = list(range(nproc_per_node))
-            visible_devices.append(visible_device)
-        self.visible_devices = visible_devices
+            self.visible_devices.append(visible_device)
 
+        # The views the rest of infra reads: node -> placement group, physical rank -> placement, group -> replicas.
         self.node2pg: Dict[int, PlacementGroup] = {}
         # Map actual node indices to placement groups
         # For GPU/NPU groups, node indices start from self.min_node_idx
@@ -305,11 +305,15 @@ class ResourceManager:
         # (a sampler borrowing idle trainer devices).
         self.rank_placements = {}
         if device_type != 'CPU':
+            # The device of every allocated physical rank; the views below all read this one table.
+            rank_device = {
+                rank: self.visible_devices[rank // nproc_per_node - self.min_node_idx][rank % nproc_per_node]
+                for rank in all_ranks
+            }
             for rank in all_ranks:
-                node_rank = rank // nproc_per_node
                 self.rank_placements[rank] = {
-                    'gpu_rank': self.visible_devices[node_rank - self.min_node_idx][rank % nproc_per_node],
-                    'placement_group': self.node2pg[node_rank],
+                    'gpu_rank': rank_device[rank],
+                    'placement_group': self.node2pg[rank // nproc_per_node],
                 }
 
         self.device_groups = {}
@@ -333,35 +337,23 @@ class ResourceManager:
                     for worker_idx in range(num_workers):
                         start_idx = worker_idx * gpus_per_worker
                         worker_ranks = normalized_ranks[start_idx:start_idx + gpus_per_worker]
-
                         # All GPUs for a worker should be on the same node
-                        gpu_ranks_local = []
-                        node_ranks = []
-                        for r in worker_ranks:
-                            node_rank = r // nproc_per_node
-                            node_ranks.append(node_rank)
-                            gpu_ranks = self.visible_devices[node_rank - self.min_node_idx][r % nproc_per_node]
-                            gpu_ranks_local.append(gpu_ranks)
-
+                        node_ranks = [r // nproc_per_node for r in worker_ranks]
                         if len(set(node_ranks)) > 1:
                             raise ValueError(f"DeviceGroup '{group.name}': GPUs {worker_ranks} span multiple nodes. "
                                              f"Each worker's GPUs must be on the same node.")
-
-                        node_rank = node_ranks[0]
                         local_device_groups.append(
                             dict(
-                                gpu_rank=gpu_ranks_local,
-                                placement_group=self.node2pg[node_rank],
+                                gpu_rank=[rank_device[r] for r in worker_ranks],
+                                placement_group=self.node2pg[node_ranks[0]],
                                 ray_address=ray_address,
                                 ranks=list(worker_ranks)))
                 else:
                     for alloc_rank in normalized_ranks:
-                        node_rank = alloc_rank // nproc_per_node
-                        gpu_rank = self.visible_devices[node_rank - self.min_node_idx][alloc_rank % nproc_per_node]
                         local_device_groups.append(
                             dict(
-                                gpu_rank=[gpu_rank],
-                                placement_group=self.node2pg[node_rank],
+                                gpu_rank=[rank_device[alloc_rank]],
+                                placement_group=self.node2pg[alloc_rank // nproc_per_node],
                                 ray_address=ray_address,
                                 ranks=[alloc_rank]))
 
@@ -383,11 +375,21 @@ class ResourceManager:
                     global_cpu_proc_idx += 1
                 self.device_groups[group.name] = local_device_groups
 
-        self.group_configs = groups
-        self._publish_addresses()
+        self._set_views(groups, self.placement_groups, self.cpu_placement_groups, self.rank_placements,
+                        self.device_groups)
         logger.info(f"nodes: {[n['NodeID'][:8] for n in self.nodes]}")
         logger.info(f'node_ranks: {self.node_ranks}')
         logger.info(f'node2pg keys: {list(self.node2pg.keys())}')
+
+    def _set_views(self, group_configs: List[DeviceGroup], placement_groups: list, cpu_placement_groups: list,
+                   rank_placements: Dict[int, dict], device_groups: Dict[str, List[dict]]) -> None:
+        """The views every ``ResourceManager`` answers from; ``__init__`` and ``from_allocation`` both end here."""
+        self.group_configs = group_configs
+        self.placement_groups = placement_groups
+        self.cpu_placement_groups = cpu_placement_groups
+        self.rank_placements = rank_placements
+        self.device_groups = device_groups
+        self._publish_addresses()
 
     def _publish_addresses(self) -> None:
         """Attach actual node addresses to every reusable allocation, including physical rank views."""
@@ -425,11 +427,12 @@ class ResourceManager:
         for config in self.group_configs:
             if config.name == group:
                 return config
-        assert False, f'No group {group} found in group list: {[group.name for group in self.group_configs]}'
+        raise KeyError(f'No group {group} found in group list: {[group.name for group in self.group_configs]}')
 
     def get_group(self, group: str):
-        assert group in self.device_groups, (f'No group {group} found in group '
-                                             f'list: {[group.name for group in self.group_configs]}')
+        if group not in self.device_groups:
+            raise KeyError(f'No group {group} found in group list: '
+                          f'{[group.name for group in self.group_configs]}')
         return self.device_groups[group]
 
     def destroy_placement_group(self):

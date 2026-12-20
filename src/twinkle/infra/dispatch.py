@@ -5,13 +5,14 @@ import numpy as np
 import os
 import sys
 import threading
+import time
 import types
 import uuid
 from concurrent.futures import Future
 from typing import Any, Callable, Dict, List, Literal, Optional, Sequence, TypeVar, Union
 
 from twinkle.notifier import notify_exception
-from twinkle.utils import DeviceGroup, DeviceMesh, Platform, check_unsafe, get_logger
+from twinkle.utils import DeviceGroup, DeviceMesh, Platform, append_probe, check_unsafe, get_logger
 from .continuous_work import (_WORKER_ASYNC_PREFIX, WorkerDraining, _ContinuousCall, _cw_batch_len, _get_workers,
                               _local_executor, _make_worker_async_companion, _pool_view, _resolve_sticky_key,
                               worker_id_of)
@@ -362,6 +363,129 @@ def remote_class(execute: Literal['first', 'peer', 'all'] = 'all', max_concurren
         if inspect.isfunction(init_method):
             new_init = functools.wraps(init_method)(new_init)
 
+        def _init_local(self, concurrency, *args, **kwargs):
+            infra = _infra()
+            # Local mode never dispatches: drop remote_group so the component constructor
+            # does not receive an unknown keyword.
+            kwargs.pop('remote_group', None)
+            # instance_id is infra bookkeeping for ray actor names; local mode drops it so
+            # the component constructor does not receive it.
+            kwargs.pop('instance_id', None)
+            self._max_concurrency = concurrency
+            # Get the actual device_mesh
+            device_mesh = _get_device_mesh_param(args, kwargs)
+            if device_mesh_name and infra._device_group is not None:
+                if device_mesh is None:
+                    # Local mode can safely assign the default device mesh
+                    device_mesh = infra._device_mesh
+                    kwargs[device_mesh_name] = infra._device_mesh
+                assert len(infra._device_group) == 1  # only one device group is allowed
+                infra._device_group[0]._device_mesh[self.__class__.__name__] = device_mesh
+                init_method(self, *args, **kwargs)
+            else:
+                if device_mesh is not None:
+                    logger.warning(f'{cls.__name__} was given a device_mesh but it is being DROPPED: twinkle '
+                                   'holds no device group, so call twinkle.initialize(...) before '
+                                   'constructing it. Training will otherwise run with device_mesh=None '
+                                   '(single-rank loss normalisation and no metric aggregation).')
+                args = [arg for arg in args if not isinstance(arg, DeviceMesh)]
+                kwargs = {key: value for key, value in kwargs.items() if not isinstance(value, DeviceMesh)}
+                init_method(self, *args, **kwargs)
+
+        def _init_remote(self, concurrency, _caller, *args, **kwargs):
+            infra = _infra()
+            from ._ray import RayHelper
+
+            # Disambiguate the same class created twice in one device group; the caller line
+            # is resolved in new_init so it points at user code, not the wrapper.
+            _cf, _, _cl = (_caller or f'{__file__}:0').rpartition(':')
+            caller_file = _cf.replace(os.sep, '_').replace('.', '_')
+            caller_line = _cl
+            # Pass an instance_id is recommended
+            instance_id = kwargs.pop('instance_id', '') + f'{caller_file}_{caller_line}'
+            remote_group = kwargs.get('remote_group')
+            if os.environ.get('WORKER_NAME') is None and remote_group is None:
+                logger.info(f'⚠️ Using local initialization of class: {cls}, please make sure the class '
+                            'does not need remote execution.')
+            # If cannot trust_remote_code, no callable and type can be used.
+            check_unsafe(*args, **kwargs)
+
+            device_mesh = _get_device_mesh_param(args, kwargs)
+            if device_mesh_name:
+                if execute == 'first':
+                    # Manually create a device_mesh because there is only one worker
+                    device_mesh = DeviceMesh.from_sizes(dp_size=1)
+                    kwargs[device_mesh_name] = device_mesh
+
+                if remote_group:
+                    if device_mesh is None:
+                        if infra._device_mesh is not None:
+                            device_mesh = infra._device_mesh
+                            kwargs[device_mesh_name] = device_mesh
+                        else:
+                            raise ValueError('Set device_mesh=DeviceMesh(...) to enable ray.')
+
+                if infra._device_group and remote_group:
+                    # usually this happens in driver because worker does not has a valid _device_group
+                    # this is used to print the device_group info, so pass the worker is ok
+                    group_name = remote_group if isinstance(remote_group, str) else remote_group.name
+                    device_group = next((dg for dg in infra._device_group if dg.name == group_name), None)
+                    if device_group is not None:
+                        device_group._device_mesh[self.__class__.__name__] = device_mesh
+
+            if (not remote_group) or os.environ.get('CLUSTER_NAME') == remote_group:
+                # not remote_group: Ray mode with a local component; CLUSTER_NAME match: a
+                # normal worker's init. Per-process torch setup is isolated in _torch_setup.
+                from . import _torch_setup
+                _torch_setup.apply_in_worker(infra._extra_torch_kwargs)
+                if not device_mesh_name:
+                    # pop the device_mesh
+                    args = [arg for arg in args if not isinstance(arg, DeviceMesh)]
+                    kwargs = {key: value for key, value in kwargs.items() if not isinstance(value, DeviceMesh)}
+                kwargs.pop('remote_group', None)  # component does not need this
+                self._max_concurrency = concurrency
+                init_method(self, *args, **kwargs)
+            else:
+                if hasattr(cls, '__iter__'):
+                    # Only the driver pair ever sits on the class, which every live handle shares:
+                    # swapping it while workers start breaks other handles mid-iteration. On a
+                    # replica the same wrapper runs the actor body, and Ray reads num_returns off it.
+                    cls.__iter__, cls.__next__ = _remote_iterator(cls)[2:]
+
+                # Create remote workers
+                # Remove potential duplicate keys from kwargs before passing
+                kwargs_for_workers = kwargs.copy()
+                kwargs_for_workers.pop('instance_id', None)
+                kwargs_for_workers.pop('remote_group', None)
+                # create_workers takes extra_torch_kwargs explicitly, so strip it from the forwarded
+                # component kwargs to avoid a duplicate-keyword collision.
+                kwargs_for_workers.pop('extra_torch_kwargs', None)
+
+                _actors = RayHelper.create_workers(
+                    cls,
+                    remote_group,
+                    execute,
+                    instance_id=instance_id,
+                    extra_torch_kwargs=infra._extra_torch_kwargs,
+                    max_concurrency=concurrency,
+                    creation_timeout=self._creation_timeout,
+                    *args,
+                    **kwargs_for_workers)
+                self._actors = _actors
+                self._actor_owner = _owner_identity()
+                self._max_concurrency = concurrency
+                if pool_class:
+                    _register_pool(self, cls, remote_group, execute, instance_id, args, kwargs_for_workers,
+                                   infra._extra_torch_kwargs, device_mesh_name)
+                for arg in (list(args) + list(kwargs.values())):
+                    # keeps the device_mesh in the handler
+                    if isinstance(arg, DeviceMesh):
+                        self.device_mesh = arg
+                        break
+
+            self.remote_group = remote_group
+            self._instance_id = instance_id
+
         def _new_init_body(self, _caller, *args, **kwargs):
             infra = _infra()
             concurrency = kwargs.pop('max_concurrency', None) or max_concurrency
@@ -370,124 +494,9 @@ def remote_class(execute: Literal['first', 'peer', 'all'] = 'all', max_concurren
             # may narrow ``_ray_get_timeout`` for its duration without touching actor creation.
             self._creation_timeout = self._ray_get_timeout
             if infra._mode == 'local':
-                # Local mode never dispatches: drop remote_group so the component constructor
-                # does not receive an unknown keyword.
-                kwargs.pop('remote_group', None)
-                # instance_id is infra bookkeeping for ray actor names; local mode drops it so
-                # the component constructor does not receive it.
-                kwargs.pop('instance_id', None)
-                self._max_concurrency = concurrency
-                # Get the actual device_mesh
-                device_mesh = _get_device_mesh_param(args, kwargs)
-                if device_mesh_name and infra._device_group is not None:
-                    if device_mesh is None:
-                        # Local mode can safely assign the default device mesh
-                        device_mesh = infra._device_mesh
-                        kwargs[device_mesh_name] = infra._device_mesh
-                    assert len(infra._device_group) == 1  # only one device group is allowed
-                    infra._device_group[0]._device_mesh[self.__class__.__name__] = device_mesh
-                    init_method(self, *args, **kwargs)
-                else:
-                    if device_mesh is not None:
-                        logger.warning(f'{cls.__name__} was given a device_mesh but it is being DROPPED: twinkle '
-                                       'holds no device group, so call twinkle.initialize(...) before '
-                                       'constructing it. Training will otherwise run with device_mesh=None '
-                                       '(single-rank loss normalisation and no metric aggregation).')
-                    args = [arg for arg in args if not isinstance(arg, DeviceMesh)]
-                    kwargs = {key: value for key, value in kwargs.items() if not isinstance(value, DeviceMesh)}
-                    init_method(self, *args, **kwargs)
+                _init_local(self, concurrency, *args, **kwargs)
             elif infra._mode == 'ray':
-                from ._ray import RayHelper
-
-                # Disambiguate the same class created twice in one device group; the caller line
-                # is resolved in new_init so it points at user code, not the wrapper.
-                _cf, _, _cl = (_caller or f'{__file__}:0').rpartition(':')
-                caller_file = _cf.replace(os.sep, '_').replace('.', '_')
-                caller_line = _cl
-                # Pass an instance_id is recommended
-                instance_id = kwargs.pop('instance_id', '') + f'{caller_file}_{caller_line}'
-                remote_group = kwargs.get('remote_group')
-                if os.environ.get('WORKER_NAME') is None and remote_group is None:
-                    logger.info(f'⚠️ Using local initialization of class: {cls}, please make sure the class '
-                                'does not need remote execution.')
-                # If cannot trust_remote_code, no callable and type can be used.
-                check_unsafe(*args, **kwargs)
-
-                device_mesh = _get_device_mesh_param(args, kwargs)
-                if device_mesh_name:
-                    if execute == 'first':
-                        # Manually create a device_mesh because there is only one worker
-                        device_mesh = DeviceMesh.from_sizes(dp_size=1)
-                        kwargs[device_mesh_name] = device_mesh
-
-                    if remote_group:
-                        if device_mesh is None:
-                            if infra._device_mesh is not None:
-                                device_mesh = infra._device_mesh
-                                kwargs[device_mesh_name] = device_mesh
-                            else:
-                                raise ValueError('Set device_mesh=DeviceMesh(...) to enable ray.')
-
-                    if infra._device_group and remote_group:
-                        # usually this happens in driver because worker does not has a valid _device_group
-                        # this is used to print the device_group info, so pass the worker is ok
-                        group_name = remote_group if isinstance(remote_group, str) else remote_group.name
-                        device_group = next((dg for dg in infra._device_group if dg.name == group_name), None)
-                        if device_group is not None:
-                            device_group._device_mesh[self.__class__.__name__] = device_mesh
-
-                if (not remote_group) or os.environ.get('CLUSTER_NAME') == remote_group:
-                    # not remote_group: Ray mode with a local component; CLUSTER_NAME match: a
-                    # normal worker's init. Per-process torch setup is isolated in _torch_setup.
-                    from . import _torch_setup
-                    _torch_setup.apply_in_worker(infra._extra_torch_kwargs)
-                    if not device_mesh_name:
-                        # pop the device_mesh
-                        args = [arg for arg in args if not isinstance(arg, DeviceMesh)]
-                        kwargs = {key: value for key, value in kwargs.items() if not isinstance(value, DeviceMesh)}
-                    kwargs.pop('remote_group', None)  # component does not need this
-                    self._max_concurrency = concurrency
-                    init_method(self, *args, **kwargs)
-                else:
-                    if hasattr(cls, '__iter__'):
-                        # Only the driver pair ever sits on the class, which every live handle shares:
-                        # swapping it while workers start breaks other handles mid-iteration. On a
-                        # replica the same wrapper runs the actor body, and Ray reads num_returns off it.
-                        cls.__iter__, cls.__next__ = _remote_iterator(cls)[2:]
-
-                    # Create remote workers
-                    # Remove potential duplicate keys from kwargs before passing
-                    kwargs_for_workers = kwargs.copy()
-                    kwargs_for_workers.pop('instance_id', None)
-                    kwargs_for_workers.pop('remote_group', None)
-                    # create_workers takes extra_torch_kwargs explicitly, so strip it from the forwarded
-                    # component kwargs to avoid a duplicate-keyword collision.
-                    kwargs_for_workers.pop('extra_torch_kwargs', None)
-
-                    _actors = RayHelper.create_workers(
-                        cls,
-                        remote_group,
-                        execute,
-                        instance_id=instance_id,
-                        extra_torch_kwargs=infra._extra_torch_kwargs,
-                        max_concurrency=concurrency,
-                        creation_timeout=self._creation_timeout,
-                        *args,
-                        **kwargs_for_workers)
-                    self._actors = _actors
-                    self._actor_owner = _owner_identity()
-                    self._max_concurrency = concurrency
-                    if pool_class:
-                        _register_pool(self, cls, remote_group, execute, instance_id, args, kwargs_for_workers,
-                                       infra._extra_torch_kwargs, device_mesh_name)
-                    for arg in (list(args) + list(kwargs.values())):
-                        # keeps the device_mesh in the handler
-                        if isinstance(arg, DeviceMesh):
-                            self.device_mesh = arg
-                            break
-
-                self.remote_group = remote_group
-                self._instance_id = instance_id
+                _init_remote(self, concurrency, _caller, *args, **kwargs)
             else:
                 raise ValueError(f'Unsupported mode: {infra._mode}')
 
@@ -774,23 +783,13 @@ def _record_return_probe(func_name: str, call_id=None) -> None:
     Recording here separates an actor that never finished returning from a finished return
     whose future the caller never saw resolve.
     """
-    import os
-    root = os.environ.get('TWINKLE_DISPATCH_PROBE')
-    if not root:
-        return
-    import json
-    import time
-    os.makedirs(root, exist_ok=True)
-    path = os.path.join(root, f'dispatch.{os.getpid()}.jsonl')
-    with open(path, 'a', encoding='utf-8') as handle:
-        handle.write(
-            json.dumps({
-                't': time.monotonic(),
-                'event': 'worker_returned',
-                'func': func_name,
-                'call_id': call_id or uuid.uuid4().hex,
-                'instance': os.environ.get('WORKER_NAME')
-            }) + '\n')
+    append_probe('TWINKLE_DISPATCH_PROBE', f'dispatch.{os.getpid()}.jsonl', {
+        't': time.monotonic(),
+        'event': 'worker_returned',
+        'func': func_name,
+        'call_id': call_id or uuid.uuid4().hex,
+        'instance': os.environ.get('WORKER_NAME'),
+    })
 
 
 def remote_function(dispatch: Union[Literal['slice', 'all', 'slice_dp'], Callable] = 'slice',

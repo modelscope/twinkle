@@ -81,6 +81,15 @@ class _TrajectoryLedger:
         })
         sampled['messages'] = previous[:-1] + [last]
 
+    def decode_tokens(self, seq: SampledSequence) -> str:
+        """Text of a generation decoded from its tokens without special tokens; falls back to ``seq.decoded`` when there
+        is no template, no tokenizer or no tokens.
+        """
+        tokenizer = getattr(self.template, 'tokenizer', None)
+        if tokenizer is None or not seq.tokens:
+            return seq.decoded or ''
+        return tokenizer.decode(seq.tokens, skip_special_tokens=True)
+
 
 class TurnLedger(_TrajectoryLedger):
     """Token ids, labels and logprobs for one episode; not thread-safe (one episode steps at a time).
@@ -173,15 +182,6 @@ class TurnLedger(_TrajectoryLedger):
     def tool_call_errors(self, decoded: str) -> list[str]:
         """Malformed tool-call markup errors in ``decoded`` (template-specific)."""
         return self.template.tool_call_errors(decoded)
-
-    def decode_tokens(self, seq: SampledSequence) -> str:
-        """Text of a generation decoded from its tokens without special tokens; falls back to ``seq.decoded`` when there
-        is no tokenizer or no tokens.
-        """
-        tokenizer = getattr(self.template, 'tokenizer', None)
-        if tokenizer is None or not seq.tokens:
-            return seq.decoded or ''
-        return tokenizer.decode(seq.tokens, skip_special_tokens=True)
 
     # ---------------------------------------------------------------- writing
 
@@ -375,7 +375,7 @@ class MessageLedger(_TrajectoryLedger):
         self.max_tokens = max_tokens
         # Optional template used ONLY for text operations (parse_tool_call / tool_call_errors /
         # decode_tokens); accounting stays message-level and never encodes.
-        self._template = template
+        self.template = template
         # One live dict handed out by ``input_feature`` and annotated in place by the loop;
         # ``messages`` is the very list the writer methods append to.
         self._trajectory: dict[str, Any] = {'messages': [], 'tools': []}
@@ -405,22 +405,15 @@ class MessageLedger(_TrajectoryLedger):
 
     def parse_tool_call(self, decoded: str) -> list[dict[str, Any]]:
         """Tool calls in ``decoded``: parsed via the template when present, else structural-only (empty)."""
-        if self._template is not None:
-            return self._template.parse_tool_call(decoded)
+        if self.template is not None:
+            return self.template.parse_tool_call(decoded)
         return []
 
     def tool_call_errors(self, decoded: str) -> list[str]:
         """Malformed tool-call markup errors in ``decoded`` (template-specific); empty without a template."""
-        if self._template is not None:
-            return self._template.tool_call_errors(decoded)
+        if self.template is not None:
+            return self.template.tool_call_errors(decoded)
         return []
-
-    def decode_tokens(self, seq: SampledSequence) -> str:
-        """Text of a reply: decoded from its tokens when a template/tokenizer is present, else ``seq.decoded``."""
-        tokenizer = getattr(self._template, 'tokenizer', None) if self._template is not None else None
-        if tokenizer is None or not seq.tokens:
-            return seq.decoded or ''
-        return tokenizer.decode(seq.tokens, skip_special_tokens=True)
 
     # ---------------------------------------------------------------- writing
 

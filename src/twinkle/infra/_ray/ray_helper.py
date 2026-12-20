@@ -3,7 +3,7 @@ import os
 import sys
 import threading
 import uuid
-from typing import Any, Callable, Dict, List, Literal, Optional, Tuple, Type, TypeVar, Union
+from typing import Any, Callable, Dict, Iterator, List, Literal, Optional, Tuple, Type, TypeVar, Union
 
 from twinkle import Platform, find_free_port, find_node_ip, get_logger, requires
 from .. import _torch_setup
@@ -314,7 +314,7 @@ class RayHelper:
             def add_config(self, key: str, value: Any):
                 self.config[key] = value
 
-            def add_or_get(self, key: str, value: Any) -> Tuple[bool, Any]:
+            def add_or_get(self, key: str, value: Any) -> Any:
                 """Add or get config, because ray is single threaded."""
                 if key in self.config:
                     return self.config[key]
@@ -748,28 +748,35 @@ class RayHelper:
         return value
 
     @staticmethod
-    def _collect_arg_refs(value: Any, refs: List[Any]) -> None:
-        """Append every ObjectRef nested in ``value``; a LazyCollect contributes its own refs."""
-        import ray
+    def _iter_nodes(value: Any) -> Iterator[Any]:
+        """Yield ``value`` and, depth first, everything nested in it: items of a list or tuple, values of a dict,
+        fields of a dataclass instance.
+        """
         from dataclasses import fields, is_dataclass
-        if isinstance(value, ray.ObjectRef):
-            refs.append(value)
-        elif isinstance(value, LazyCollect):
-            # Fetched with the rest; its collect then reads them from ``resolved``.
-            refs.extend(ref for ref in value._futures if isinstance(ref, ray.ObjectRef))
-        elif isinstance(value, (list, tuple)):
+        yield value
+        if isinstance(value, (list, tuple)):
             for item in value:
-                RayHelper._collect_arg_refs(item, refs)
+                yield from RayHelper._iter_nodes(item)
         elif isinstance(value, dict):
             for item in value.values():
-                RayHelper._collect_arg_refs(item, refs)
+                yield from RayHelper._iter_nodes(item)
         elif is_dataclass(value) and not isinstance(value, type):
             for field in fields(value):
                 try:
-                    fv = getattr(value, field.name)
+                    yield from RayHelper._iter_nodes(getattr(value, field.name))
                 except _FIELD_UNAVAILABLE:
                     continue
-                RayHelper._collect_arg_refs(fv, refs)
+
+    @staticmethod
+    def _collect_arg_refs(value: Any, refs: List[Any]) -> None:
+        """Append every ObjectRef nested in ``value``; a LazyCollect contributes its own refs."""
+        import ray
+        for node in RayHelper._iter_nodes(value):
+            if isinstance(node, ray.ObjectRef):
+                refs.append(node)
+            elif isinstance(node, LazyCollect):
+                # Fetched with the rest; its collect then reads them from ``resolved``.
+                refs.extend(ref for ref in node._futures if isinstance(ref, ray.ObjectRef))
 
     @staticmethod
     def anchor_refs(value: Any):

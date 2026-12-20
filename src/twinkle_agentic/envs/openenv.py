@@ -13,7 +13,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple, Type, Union
 from twinkle import remote_class, remote_function
 from twinkle.data_format.message import Tool as ToolInfo
 from twinkle.utils import get_logger
-from .base import ENV_MAX_CONCURRENCY, Env, StepResult
+from .base import ENV_MAX_CONCURRENCY, Env, StepResult, _upsert_tool
 
 logger = get_logger()
 
@@ -431,12 +431,7 @@ class OpenEnvClient(Env):
 
         Replicas added later are built from constructor args only; declare tools in a subclass for growing deployments.
         """
-        name = tool_info.get('function', {}).get('name')
-        if not name:
-            raise ValueError(f'tool_info must contain function.name, got: {tool_info!r}')
-        self._custom_tools = [t for t in self._custom_tools if t['function']['name'] != name]
-        self._custom_tools.append(tool_info)
-        self._custom_handlers[name] = handler
+        _upsert_tool(self._custom_tools, self._custom_handlers, tool_info, handler)
 
     # Env interface
 
