@@ -38,6 +38,7 @@ from twinkle.model.micro_batch import (MicroBatchConfig, agree_micro_batch_count
 from twinkle.model.optimizer_group import BaseOptimizerGroup, TrainStatus
 from twinkle.model.tasks import _generative_reranker_score, get_task_spec_obj
 from twinkle.patch import Patch, apply_context, apply_patch
+from twinkle.patch.megatron_peft import peft_config_snapshot
 from twinkle.perf import timed
 from twinkle.processor import InputProcessor
 from twinkle.processor.tasks import get_task_spec
@@ -314,12 +315,6 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         num_labels = kwargs.get('num_labels', None)
         if config is not None:
             self.hf_config = config
-            # The driver ships a pickled config and skips build_config here, so a model_type that
-            # swift registers dynamically (e.g. deepseek_v41) is absent from this worker's AutoConfig
-            # registry. Re-register the received type so downstream AutoConfig.from_pretrained (the
-            # optimizer-group Template) recognizes it; exist_ok keeps standard model_types untouched.
-            from transformers import AutoConfig
-            AutoConfig.register(config.model_type, type(config), exist_ok=True)
         elif model_loader is not None:
             self.hf_config = model_loader.process_config(model_loader.build_config(self._model_path))
         else:
@@ -2524,43 +2519,10 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
                 if original_modules_to_save:
                     config.modules_to_save = self.get_modules_to_save(_model, original_modules_to_save)
 
-                # peft's asdict snapshot recurses the config tree reading per-layer attrs globally and
-                # raises on heterogeneous configs; weights are per-layer correct, so scope reads here.
-                import dataclasses
-                from transformers import PretrainedConfig
-                _touched, _seen = [], set()
-
-                def _scope_cfg(o):
-                    if id(o) in _seen:
-                        return
-                    _seen.add(id(o))
-                    if isinstance(o, PretrainedConfig) and hasattr(o, 'allow_global_per_layer_attribute_access'):
-                        _touched.append((o, o.allow_global_per_layer_attribute_access))
-                        o.allow_global_per_layer_attribute_access = True
-                    if isinstance(o, (list, tuple)):
-                        for v in o:
-                            _scope_cfg(v)
-                    elif isinstance(o, dict):
-                        for v in o.values():
-                            _scope_cfg(v)
-                    elif isinstance(o, PretrainedConfig) or dataclasses.is_dataclass(o):
-                        for v in vars(o).values():
-                            _scope_cfg(v)
-                        if isinstance(o, PretrainedConfig):
-                            for _n in ('per_layer_config', 'text_config', 'vision_config', 'audio_config'):
-                                try:
-                                    _v = getattr(o, _n)
-                                except Exception:
-                                    continue
-                                if isinstance(_v, (PretrainedConfig, list, tuple, dict)):
-                                    _scope_cfg(_v)
-
-                _scope_cfg(getattr(_model, 'config', None))
-                try:
+                # peft's config snapshot reads per-layer attributes globally; weights are per-layer
+                # correct, so the read is scoped to the get_peft_model call.
+                with peft_config_snapshot(getattr(_model, 'config', None)):
                     _model = get_peft_model(_model, config, adapter_name=adapter_name)  # noqa
-                finally:
-                    for _o, _prev in _touched:
-                        _o.allow_global_per_layer_attribute_access = _prev
             _models.append(_model)
         self.model = _models
 
