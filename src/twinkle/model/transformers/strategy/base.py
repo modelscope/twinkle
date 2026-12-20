@@ -9,7 +9,7 @@ from __future__ import annotations
 import os
 from abc import ABC, abstractmethod
 from contextlib import contextmanager, nullcontext
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Optional
 
 from twinkle.utils import get_logger
 
@@ -99,6 +99,65 @@ def enable_moe_unused_param_sync(model) -> None:
     from ..moe.expert_parallel import find_moe_blocks_with_names
     if find_moe_blocks_with_names(model):
         model.set_reduce_scatter_unused_params(True)
+
+
+@contextmanager
+def lora_merge_placements(model):
+    """Make peft's in-place ``base += B @ A`` placement-legal under FSDP2, then restore.
+
+    DTensor rejects an in-place add unless the delta carries the base's own placement, so
+    replicating both factors is not enough (it yields a Replicate delta onto a Shard(0) base).
+    A is replicated to keep the contracted rank dim whole and B takes the base's dim-0
+    sharding, which makes the product come out sharded exactly like the base. A base dim
+    shorter than the mesh cannot shard at all, so that module's base is replicated instead;
+    its merged value is redistributed back onto the original placement on exit, since the
+    in-place add lands on the replicated copy.
+    """
+    from torch.distributed.tensor import DTensor, Replicate, Shard
+    saved = []
+
+    def _place(layer, placements, keep_result):
+        weight = layer.weight
+        if isinstance(weight, DTensor) and list(weight.placements) != list(placements):
+            saved.append((layer, weight, keep_result))
+            # FSDP2 stores the DTensor AS the parameter: assigning .data would leave the
+            # outer DTensor's placements untouched, so replace the parameter itself.
+            layer._parameters['weight'] = weight.redistribute(placements=placements)
+
+    for module in model.modules():
+        base_layer = getattr(module, 'base_layer', None)
+        base_weight = getattr(base_layer, 'weight', None)
+        if not isinstance(base_weight, DTensor) or base_weight.ndim != 2:
+            continue
+        if not all(isinstance(p, Replicate) or (isinstance(p, Shard) and p.dim == 0) for p in base_weight.placements):
+            continue
+        mesh = base_weight.device_mesh
+        # A dim shorter than the mesh cannot carry a real shard: the product collapses to
+        # Replicate (e.g. the MoE shared_expert_gate [1, hidden]), so the base has to follow.
+        # The mesh axis is the placement's position, not the tensor dim it shards.
+        degenerate = any(
+            isinstance(p, Shard) and base_weight.shape[p.dim] < mesh.size(i)
+            for i, p in enumerate(base_weight.placements))
+        if degenerate:
+            _place(base_layer, [Replicate()] * mesh.ndim, keep_result=True)
+            factor_placements = [Replicate()] * mesh.ndim
+        else:
+            factor_placements = list(base_weight.placements)
+        for attr, placements in (('lora_A', [Replicate()] * mesh.ndim), ('lora_B', factor_placements)):
+            bank = getattr(module, attr, None)
+            if bank is None:
+                continue
+            for layer in bank.values():
+                _place(layer, placements, keep_result=False)
+    try:
+        yield
+    finally:
+        for layer, weight, keep_result in reversed(saved):
+            if keep_result:
+                layer._parameters['weight'] = layer._parameters['weight'].redistribute(
+                    placements=list(weight.placements))
+            else:
+                layer._parameters['weight'] = weight
 
 
 @contextmanager

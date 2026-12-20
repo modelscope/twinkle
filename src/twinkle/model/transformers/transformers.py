@@ -45,6 +45,7 @@ from twinkle.model.state_dict_utils import (convert_checkpoint_keys_to_runtime, 
 from twinkle.model.tasks import HEAD_MODULE_NAMES, get_task_spec_obj
 from twinkle.model.transformers.moe import apply_expert_parallel
 from twinkle.model.transformers.strategy import AccelerateStrategy, DeepSpeedStrategy, NativeFSDPStrategy
+from twinkle.model.transformers.strategy.base import lora_merge_placements
 from twinkle.module.optimizer import (GaLoreConfig, MuonConfig, apply_param_groups_spec, create_galore_param_groups,
                                       create_muon_param_groups, resolve_tower_prefixes)
 from twinkle.patch import Patch, apply_context, apply_patch
@@ -59,7 +60,8 @@ from twinkle.utils.framework import Torch
 from twinkle.utils.grad_clip import normalize_and_clip_grad_norm
 from twinkle.utils.storage import Storage, is_remote_url, to_local, write_dir
 from twinkle.utils.trainer_state import dump_trainer_state, load_trainer_state
-from twinkle.utils.transformers_utils import convert_weight_keys, filter_from_config_kwargs, unwrap_tokenizer
+from twinkle.utils.transformers_utils import (convert_weight_keys, ensure_input_embedding_vocab,
+                                              filter_from_config_kwargs, unwrap_tokenizer)
 
 logger = get_logger()
 
@@ -2837,15 +2839,6 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                 if prefixed:
                     logger.warning(f'{checkpoint_dir} has {len(prefixed)} prefixed key(s) '
                                    f'(e.g. {sorted(prefixed)[:3]}); native transformers / vLLM may fail to load it.')
-            # transformers 4.x ProcessorMixin.save_pretrained reads self.audio_tokenizer even when the
-            # remote processor (e.g. Molmo2Processor) never defines it; default to None there (M64).
-            # transformers 5.x to_dict serializes audio_tokenizer only when present and reads
-            # .name_or_path on it, so a None sentinel would crash; text-only processors save fine
-            # without the attribute, so leave it absent on 5.x (M44).
-            if not hasattr(tokenizer, 'audio_tokenizer'):
-                import transformers
-                if transformers.__version__.split('.')[0] == '4':
-                    tokenizer.audio_tokenizer = None
             tokenizer.save_pretrained(checkpoint_dir)
             write_task_head_checkpoint(checkpoint_dir, head_state)
             stage_checkpoint_args(output_dir, lease)
@@ -3602,7 +3595,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             # on every rank by the lending controller's rollback.
             self._lent_merged_model = model
             # Same placement rule as the export path: the merged delta must carry the base's placement.
-            with self._lora_merge_placements(model):
+            with lora_merge_placements(model):
                 model.merge_adapter()
 
     @remote_function(dispatch='all', collect='none', lazy_collect=False)
@@ -3610,62 +3603,9 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         """Unmerge only after the trainer's shards are back on their original device."""
         model = getattr(self, '_lent_merged_model', None)
         if model is not None:
-            with self._lora_merge_placements(model):
+            with lora_merge_placements(model):
                 model.unmerge_adapter()
             self._lent_merged_model = None
-
-    @contextlib.contextmanager
-    def _lora_merge_placements(self, model):
-        """Make peft's in-place ``base += B @ A`` placement-legal under FSDP2, then restore.
-
-        DTensor rejects an in-place add unless the delta carries the base's own placement, so
-        replicating both factors is not enough (it yields a Replicate delta onto a Shard(0) base).
-        A is replicated to keep the contracted rank dim whole and B takes the base's dim-0
-        sharding, which makes the product come out sharded exactly like the base. A base dim
-        shorter than the mesh cannot shard at all, so that module's base is replicated instead.
-        """
-        from torch.distributed.tensor import DTensor, Replicate, Shard
-        saved = []
-
-        def _place(layer, placements):
-            weight = layer.weight
-            if isinstance(weight, DTensor) and list(weight.placements) != list(placements):
-                saved.append((layer, weight))
-                # FSDP2 stores the DTensor AS the parameter: assigning .data would leave the
-                # outer DTensor's placements untouched, so replace the parameter itself.
-                layer._parameters['weight'] = weight.redistribute(placements=placements)
-
-        for module in model.modules():
-            base_layer = getattr(module, 'base_layer', None)
-            base_weight = getattr(base_layer, 'weight', None)
-            if not isinstance(base_weight, DTensor) or base_weight.ndim != 2:
-                continue
-            if not all(
-                    isinstance(p, Replicate) or (isinstance(p, Shard) and p.dim == 0) for p in base_weight.placements):
-                continue
-            mesh = base_weight.device_mesh
-            # A dim shorter than the mesh cannot carry a real shard: the product collapses to
-            # Replicate (e.g. the MoE shared_expert_gate [1, hidden]), so the base has to follow.
-            # The mesh axis is the placement's position, not the tensor dim it shards.
-            degenerate = any(
-                isinstance(p, Shard) and base_weight.shape[p.dim] < mesh.size(i)
-                for i, p in enumerate(base_weight.placements))
-            if degenerate:
-                _place(base_layer, [Replicate()] * mesh.ndim)
-                factor_placements = [Replicate()] * mesh.ndim
-            else:
-                factor_placements = list(base_weight.placements)
-            for attr, placements in (('lora_A', [Replicate()] * mesh.ndim), ('lora_B', factor_placements)):
-                bank = getattr(module, attr, None)
-                if bank is None:
-                    continue
-                for layer in bank.values():
-                    _place(layer, placements)
-        try:
-            yield
-        finally:
-            for layer, weight in saved:
-                layer._parameters['weight'] = weight
 
     def _get_weight_generator(
         self,
@@ -3732,7 +3672,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                         def buckets():
                             merge_here = isinstance(model, PeftModel) and getattr(self, '_lent_merged_model',
                                                                                   None) is not model
-                            with self._lora_merge_placements(model) if merge_here else contextlib.nullcontext():
+                            with lora_merge_placements(model) if merge_here else contextlib.nullcontext():
                                 try:
                                     if merge_here:
                                         model.merge_adapter()
@@ -3855,88 +3795,3 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         if isinstance(model, PeftModel):
             return dict(self._local_adapter_merged_generator(model))
         return dict(self._local_bare_generator(model))
-
-
-def ensure_input_embedding_vocab(model, tokenizer) -> None:
-    """Widen a checkpoint's embedding to the tokenizer vocab, input plus vocab head.
-
-    Shared by the training model and the sampler engine: both must cover the tokenizer,
-    or special tokens the template emits index past the embedding rows.
-    """
-    emb = model.get_input_embeddings()
-    if emb is None:
-        return
-    if getattr(emb, 'weight', None) is None:
-        # Custom embeddings (e.g. Molmo2Embedding stores ``embedding``/``new_embedding``, not
-        # ``weight``) need model-specific widening; leave the checkpoint embedding untouched rather
-        # than crash the build (M64).
-        logger.info_once(f'{type(emb).__name__} exposes no .weight; skipping vocab widening.')
-        return
-    old_vocab = emb.weight.shape[0]
-    new_vocab = len(tokenizer)
-    if new_vocab <= old_vocab:
-        return
-    from torch import nn
-    head = model.get_output_embeddings()
-    head_weight = getattr(head, 'weight', None)
-    # A vocab head has one row per id; a score head (reward v_head / seq_cls) has num_labels.
-    head_is_vocab = head_weight is not None and head_weight.shape[0] == old_vocab
-    head_tied = head_is_vocab and head_weight is emb.weight
-    new_emb = nn.Embedding(new_vocab, emb.weight.shape[1], dtype=emb.weight.dtype, device=emb.weight.device)
-    if emb.weight.device.type != 'meta':
-        with torch.no_grad():
-            new_emb.weight[:old_vocab] = emb.weight
-            # New rows take the mean of the existing embeddings (matching resize_token_embeddings);
-            # a fresh N(0,1) row on tokens present in every input overflows the forward to NaN.
-            new_emb.weight[old_vocab:] = emb.weight.mean(dim=0, keepdim=True)
-    try:
-        model.set_input_embeddings(new_emb)
-    except NotImplementedError:
-        # Some remote-code models (e.g. Qwen3-TTS) expose get_input_embeddings but decline
-        # set_input_embeddings, managing their embedding internally. Leave the checkpoint embedding
-        # untouched rather than crash the build; widening the head/vocab_size without the input
-        # embedding would desynchronize them.
-        logger.info_once(f'{type(model).__name__} does not implement set_input_embeddings; skipping vocab widening.')
-        return
-    if head_tied:
-        model.tie_weights()
-        # tie_weights follows config.tie_word_embeddings; a head that shares the embedding through
-        # the checkpoint's own code is rebound here so it follows the widened embedding either way.
-        if getattr(head, 'weight', None) is not new_emb.weight:
-            head.weight = new_emb.weight
-    elif head_is_vocab:
-        # Leaving the head narrow makes the template's own special tokens unrepresentable:
-        # internlm2 declares vocab_size=92544 while its tokenizer adds <|im_start|>/<|im_end|>
-        # at 92548/92549, so assistant labels index past the logits. The fused triton CE does
-        # not bounds-check and yields a silent NaN loss; the portable gather asserts instead.
-        # Only the head's parameters are widened: the module stays, so remote code subclassing
-        # nn.Linear with extra behaviour keeps it.
-        new_weight = nn.Parameter(
-            torch.empty(new_vocab, head_weight.shape[1], dtype=head_weight.dtype, device=head_weight.device),
-            requires_grad=head_weight.requires_grad)
-        if head_weight.device.type != 'meta':
-            with torch.no_grad():
-                new_weight[:old_vocab] = head_weight
-                new_weight[old_vocab:] = head_weight.mean(dim=0, keepdim=True)
-        head.weight = new_weight
-    if head_is_vocab and getattr(head, 'bias', None) is not None and head.bias.shape[0] == old_vocab:
-        # A vocab head's bias has one row per id, like its weight.
-        new_bias = nn.Parameter(
-            torch.zeros(new_vocab, dtype=head.bias.dtype, device=head.bias.device),
-            requires_grad=head.bias.requires_grad)
-        if head.bias.device.type != 'meta':
-            with torch.no_grad():
-                new_bias[:old_vocab] = head.bias
-        head.bias = new_bias
-    if head_is_vocab:
-        # Remote code reshapes logits by model.vocab_size and save/reload sizes the head from
-        # config.vocab_size, so both must follow the widened head or the checkpoint round-trips
-        # into a shape mismatch.
-        model.vocab_size = new_vocab
-        config = getattr(model, 'config', None)
-        if config is not None:
-            config.vocab_size = new_vocab
-    logger.info_once(
-        '[TransformersModel] widened input embedding %d -> %d to cover the tokenizer vocab '
-        '(output head: %s).', old_vocab, new_vocab, 'tied' if head_tied else
-        ('widened' if head_is_vocab else 'score head, keeps its width'))

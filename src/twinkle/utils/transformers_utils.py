@@ -4,11 +4,14 @@ import re
 from transformers import PretrainedConfig
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
 
+from .logger import get_logger
 from .utils import deep_getattr
 
 if TYPE_CHECKING:
     import torch
     import torch.nn as nn
+
+logger = get_logger()
 
 #: The spellings model authors use for the routed-expert count on an HF config.
 EXPERT_COUNT_NAMES = ('num_experts', 'moe_num_experts', 'n_routed_experts', 'num_local_experts')
@@ -348,3 +351,91 @@ def get_llm_model(model, *, model_meta=None, inner_backbone: bool = True):
         elif hasattr(llm_model, 'model'):
             llm_model = llm_model.model
     return llm_model
+
+
+def ensure_input_embedding_vocab(model, tokenizer) -> None:
+    """Widen a checkpoint's embedding to the tokenizer vocab, input plus vocab head.
+
+    Shared by the training model and the sampler engine: both must cover the tokenizer,
+    or special tokens the template emits index past the embedding rows.
+    """
+    emb = model.get_input_embeddings()
+    if emb is None:
+        return
+    if getattr(emb, 'weight', None) is None:
+        # Custom embeddings (e.g. Molmo2Embedding stores ``embedding``/``new_embedding``, not
+        # ``weight``) need model-specific widening; leave the checkpoint embedding untouched rather
+        # than crash the build (M64).
+        logger.warning(f'{type(emb).__name__} exposes no .weight; cannot widen it to the tokenizer vocab '
+                       f'{len(tokenizer)}. A token id past the embedding rows fails at the first forward.')
+        return
+    old_vocab = emb.weight.shape[0]
+    new_vocab = len(tokenizer)
+    if new_vocab <= old_vocab:
+        return
+    from torch import nn
+    head = model.get_output_embeddings()
+    head_weight = getattr(head, 'weight', None)
+    # A vocab head has one row per id; a score head (reward v_head / seq_cls) has num_labels.
+    head_is_vocab = head_weight is not None and head_weight.shape[0] == old_vocab
+    head_tied = head_is_vocab and head_weight is emb.weight
+    new_emb = nn.Embedding(new_vocab, emb.weight.shape[1], dtype=emb.weight.dtype, device=emb.weight.device)
+    if emb.weight.device.type != 'meta':
+        with torch.no_grad():
+            new_emb.weight[:old_vocab] = emb.weight
+            # New rows take the mean of the existing embeddings (matching resize_token_embeddings);
+            # a fresh N(0,1) row on tokens present in every input overflows the forward to NaN.
+            new_emb.weight[old_vocab:] = emb.weight.mean(dim=0, keepdim=True)
+    try:
+        model.set_input_embeddings(new_emb)
+    except NotImplementedError:
+        # Some remote-code models (e.g. Qwen3-TTS) expose get_input_embeddings but decline
+        # set_input_embeddings, managing their embedding internally. Leave the checkpoint embedding
+        # untouched rather than crash the build; widening the head/vocab_size without the input
+        # embedding would desynchronize them.
+        logger.warning(f'{type(model).__name__} does not implement set_input_embeddings; cannot widen the '
+                       f'embedding from {old_vocab} to the tokenizer vocab {new_vocab}. Special tokens the '
+                       'template emits past the embedding rows fail at the first forward.')
+        return
+    if head_tied:
+        model.tie_weights()
+        # tie_weights follows config.tie_word_embeddings; a head that shares the embedding through
+        # the checkpoint's own code is rebound here so it follows the widened embedding either way.
+        if getattr(head, 'weight', None) is not new_emb.weight:
+            head.weight = new_emb.weight
+    elif head_is_vocab:
+        # Leaving the head narrow makes the template's own special tokens unrepresentable:
+        # internlm2 declares vocab_size=92544 while its tokenizer adds <|im_start|>/<|im_end|>
+        # at 92548/92549, so assistant labels index past the logits. The fused triton CE does
+        # not bounds-check and yields a silent NaN loss; the portable gather asserts instead.
+        # Only the head's parameters are widened: the module stays, so remote code subclassing
+        # nn.Linear with extra behaviour keeps it.
+        new_weight = nn.Parameter(
+            torch.empty(new_vocab, head_weight.shape[1], dtype=head_weight.dtype, device=head_weight.device),
+            requires_grad=head_weight.requires_grad)
+        if head_weight.device.type != 'meta':
+            with torch.no_grad():
+                new_weight[:old_vocab] = head_weight
+                new_weight[old_vocab:] = head_weight.mean(dim=0, keepdim=True)
+        head.weight = new_weight
+    if head_is_vocab and getattr(head, 'bias', None) is not None and head.bias.shape[0] == old_vocab:
+        # A vocab head's bias has one row per id, like its weight.
+        new_bias = nn.Parameter(
+            torch.zeros(new_vocab, dtype=head.bias.dtype, device=head.bias.device),
+            requires_grad=head.bias.requires_grad)
+        if head.bias.device.type != 'meta':
+            with torch.no_grad():
+                new_bias[:old_vocab] = head.bias
+        head.bias = new_bias
+    if head_is_vocab:
+        # Remote code reshapes logits by model.vocab_size and save/reload sizes the head from
+        # config.vocab_size, so both must follow the widened head or the checkpoint round-trips
+        # into a shape mismatch.
+        model.vocab_size = new_vocab
+        config = getattr(model, 'config', None)
+        if config is not None:
+            config.vocab_size = new_vocab
+    logger.info_once(
+        '[TransformersModel] widened input embedding %d -> %d to cover the tokenizer vocab '
+        '(output head: %s).', old_vocab, new_vocab, 'tied' if head_tied else
+        ('widened' if head_is_vocab else 'score head, keeps its width'))
