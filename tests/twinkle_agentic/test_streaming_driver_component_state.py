@@ -127,6 +127,7 @@ def test_component_state_persists_raw_query_and_replays_it():
         {
             "key": "0",
             "row": query,
+            "epoch": 0,
         }
     ]
     assert "traj" not in state["queries"][0]
@@ -267,7 +268,8 @@ class _ResumeLoader:
 
 
 def _contents(rows):
-    return [row["messages"][0]["content"] for row in rows]
+    # _iter_rows yields ``(epoch, row)``; the epoch is not part of the comparison here.
+    return [row[1]["messages"][0]["content"] for row in rows]
 
 
 def test_component_state_replays_partial_batch_once_across_snapshots():
@@ -278,13 +280,13 @@ def test_component_state_replays_partial_batch_once_across_snapshots():
 
     state = source.state_dict()
     assert state["loader_state"]["offset"] == 2
-    assert state["pending_rows"] == [rows[1]]
+    assert state["pending_rows"] == [[0, rows[1]]]
 
     restored_rollout = _Rollout()
     restored = StreamingDriver(_ResumeLoader([rows]), restored_rollout, batch_size=1, num_generations=1)
     restored.load_state_dict(state)
     consecutive_state = restored.state_dict()
-    assert consecutive_state["pending_rows"] == [rows[1]]
+    assert consecutive_state["pending_rows"] == [[0, rows[1]]]
 
     second_rollout = _Rollout()
     second = StreamingDriver(_ResumeLoader([rows]), second_rollout, batch_size=1, num_generations=1)
@@ -313,6 +315,82 @@ def test_epoch_end_replays_pending_before_the_restored_epoch():
     assert _contents(restored._iter_rows()) == ["old-1", "new-0", "new-1"]
     assert restored_loader.set_epoch_calls == []
     _finish(source, source_rollout)
+    _finish(restored, restored_rollout)
+
+
+def _deliver(driver, rollout, key):
+    """Finish the in-flight group ``key`` and hand out the delivery it completes (under the caller's lock)."""
+    text = driver._groups[key].row["messages"][0]["content"]
+    _finish_groups(driver, rollout, [driver._groups[key]])
+    rows, facts = driver._next_batch()
+    assert [row["messages"][0]["content"] for row in rows] == [text]
+    return facts
+
+
+def _epoch_driver(epochs, rollout):
+    """A driver whose admission window holds three groups of one row: one admission crosses an epoch end."""
+    return StreamingDriver(
+        _ResumeLoader(epochs), rollout, batch_size=1, num_generations=1, num_epochs=2, max_staleness=2)
+
+
+def test_epoch_end_is_reported_once_when_the_last_group_of_the_epoch_is_delivered():
+    epochs = [[_query("e0-0"), _query("e0-1")], [_query("e1-0"), _query("e1-1"), _query("e1-2")]]
+    rollout = _Rollout()
+    driver = _epoch_driver(epochs, rollout)
+    with driver._lock:
+        # The window draws the first epoch in full and crosses into the second one: drawing the
+        # row after the epoch's last one closes the cursor on the epoch.
+        driver._admit()
+        assert [group.epoch for group in driver._groups.values()] == [0, 0, 1]
+        assert driver._epoch_closed == 0
+        # A group of the closed epoch still in flight holds the epoch end back.
+        assert _deliver(driver, rollout, "0").get("epoch_end") is None
+        assert _deliver(driver, rollout, "2").get("epoch_end") is None
+        # The epoch's last group hands out the epoch end, once.
+        assert _deliver(driver, rollout, "1")["epoch_end"] == 0
+        # The next group does not report it again; the last epoch's last group reports that epoch once.
+        driver._admit()
+        assert _deliver(driver, rollout, "3").get("epoch_end") is None
+        driver._admit()
+        assert _deliver(driver, rollout, "4")["epoch_end"] == 1
+        assert driver._exhausted
+        assert driver.state_dict()["epoch_closed"] is None
+    _finish(driver, rollout)
+
+
+def test_epoch_end_is_reported_once_when_the_last_group_of_the_epoch_is_dropped():
+    epochs = [[_query("e0-0"), _query("e0-1")], [_query("e1-0")]]
+    rollout = _Rollout()
+    driver = _epoch_driver(epochs, rollout)
+    with driver._lock:
+        driver._admit()
+        driver._drop_group(driver._groups["1"])
+        # The next epoch's group goes out first and does not report anything.
+        assert _deliver(driver, rollout, "2").get("epoch_end") is None
+        # A dropped group is gone: it does not hold the epoch end back.
+        assert _deliver(driver, rollout, "0")["epoch_end"] == 0
+    _finish(driver, rollout)
+
+
+def test_epoch_end_survives_a_resume_with_the_epoch_of_every_query(tmp_path):
+    epochs = [[_query("e0-0"), _query("e0-1")], [_query("e1-0")]]
+    rollout = _Rollout()
+    driver = _epoch_driver(epochs, rollout)
+    with driver._lock:
+        driver._admit()
+        state = _through_checkpoint(driver.state_dict(), tmp_path)
+        assert state["epoch_closed"] == 0
+        assert [query["epoch"] for query in state["queries"]] == [0, 0, 1]
+    _finish(driver, rollout)
+
+    restored_rollout = _Rollout()
+    restored = _epoch_driver(epochs, restored_rollout)
+    restored.load_state_dict(state)
+    with restored._lock:
+        assert [group.epoch for group in restored._groups.values()] == [0, 0, 1]
+        assert _deliver(restored, restored_rollout, "0").get("epoch_end") is None
+        assert _deliver(restored, restored_rollout, "2").get("epoch_end") is None
+        assert _deliver(restored, restored_rollout, "1")["epoch_end"] == 0
     _finish(restored, restored_rollout)
 
 
