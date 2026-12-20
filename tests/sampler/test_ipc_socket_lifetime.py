@@ -47,7 +47,7 @@ def test_receive_timeout_closes_the_rep_socket(monkeypatch):
         with pytest.raises(RuntimeError, match='timeout'):
             worker._receive_weights_from_ipc(
                 peft_config=None, base_sync_done=False, use_shm=True,
-                zmq_handle='inproc://h02b-no-peer', auth_key='h02b-key', independent=True)
+                zmq_handle='inproc://ipc-no-peer', auth_key='ipc-key', independent=True)
         reps = _rep_sockets(ctx)
         assert len(reps) == 1
         assert reps[0].closed, 'the REP socket leaked on the timeout exit'
@@ -58,8 +58,8 @@ def test_receive_timeout_closes_the_rep_socket(monkeypatch):
 def test_empty_sync_return_closes_the_rep_socket(monkeypatch):
     monkeypatch.setenv('TWINKLE_VLLM_IPC_TIMEOUT_S', '5')
     ctx = _RecordingContext()
-    endpoint = 'inproc://h02b-empty-sync'
-    key = 'h02b-key'
+    endpoint = 'inproc://ipc-empty-sync'
+    key = 'ipc-key'
     peer_errors = []
 
     def peer():
