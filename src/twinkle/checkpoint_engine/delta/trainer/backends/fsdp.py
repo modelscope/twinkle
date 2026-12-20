@@ -4,8 +4,7 @@ from __future__ import annotations
 import torch
 
 from twinkle import Platform
-from twinkle.checkpoint_engine.weight_keys import convert_weight_keys
-from twinkle.utils.transformers_utils import routed_expert_count
+from twinkle.utils.transformers_utils import convert_weight_keys, routed_expert_count
 from ..spec import ShardSpec, derive_dtensor_placement
 from .base import DeltaTrainerBackend, TensorShards, TensorWeights
 

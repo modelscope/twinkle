@@ -48,6 +48,28 @@ def routed_expert_count(config) -> Optional[int]:
     return walk(config)
 
 
+def convert_weight_keys(state_dict: 'Dict[str, torch.Tensor]', model) -> 'Dict[str, torch.Tensor]':
+    """Map transformers 5 runtime parameter names back to checkpoint keys.
+
+    transformers 5.x keeps some weights in memory under names and layouts that differ from
+    the checkpoint (MoE experts are fused into ``experts.gate_up_proj``, some modules are
+    renamed) and only undoes that in ``save_pretrained``. A sampler's ``load_weights`` reads
+    checkpoint keys, so every sender of a full model has to apply the same reversion.
+    Models without conversion rules get their input back unchanged.
+
+    A PEFT wrapper keeps its ``base_model.model.`` prefix (transformers scopes the conversion
+    rules by that prefix, so the names still match) but inserts a ``.base_layer.`` segment
+    into every LoRA-wrapped module; that segment is dropped so key-anchored rules still match.
+    Callers strip the wrapper prefix afterwards with ``normalize_param_name``.
+    """
+    from peft import PeftModel
+    from transformers.core_model_loading import revert_weight_conversion
+
+    if isinstance(model, PeftModel):
+        state_dict = {name.replace('.base_layer.', '.'): tensor for name, tensor in state_dict.items()}
+    return revert_weight_conversion(model, state_dict)
+
+
 def is_flash_attention_implementation(attn_implementation: Any) -> bool:
     """Return whether an attention backend belongs to the FlashAttention family."""
     if not isinstance(attn_implementation, str):

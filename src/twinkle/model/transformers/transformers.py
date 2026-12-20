@@ -29,8 +29,8 @@ from twinkle.checkpoint_engine import CheckpointEngine
 from twinkle.checkpoint_engine.delta.trainer.backends import FSDP2DeltaBackend
 from twinkle.checkpoint_engine.delta.trainer.mixin import DeltaTrainerMixin
 from twinkle.checkpoint_engine.mixin import CheckpointEngineMixin
-from twinkle.checkpoint_engine.weight_keys import (add_base_layer_suffix, convert_weight_keys, is_lora_key,
-                                                   normalize_param_name, print_weight_example)
+from twinkle.checkpoint_engine.weight_keys import (add_base_layer_suffix, is_lora_key, normalize_param_name,
+                                                   print_weight_example)
 from twinkle.data_format import InputFeature, ModelOutput, SampleResponse, SamplingParams, Trajectory
 from twinkle.hub import HubOperation
 from twinkle.loss import CrossEntropyLoss, Loss
@@ -59,7 +59,7 @@ from twinkle.utils.framework import Torch
 from twinkle.utils.grad_clip import normalize_and_clip_grad_norm
 from twinkle.utils.storage import Storage, is_remote_url, to_local, write_dir
 from twinkle.utils.trainer_state import dump_trainer_state, load_trainer_state
-from twinkle.utils.transformers_utils import filter_from_config_kwargs, unwrap_tokenizer
+from twinkle.utils.transformers_utils import convert_weight_keys, filter_from_config_kwargs, unwrap_tokenizer
 
 logger = get_logger()
 
