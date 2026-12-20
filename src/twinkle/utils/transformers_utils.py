@@ -373,6 +373,7 @@ def ensure_input_embedding_vocab(model, tokenizer) -> None:
     new_vocab = len(tokenizer)
     if new_vocab <= old_vocab:
         return
+    import torch
     from torch import nn
     head = model.get_output_embeddings()
     head_weight = getattr(head, 'weight', None)
