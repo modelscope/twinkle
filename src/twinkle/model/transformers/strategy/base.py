@@ -9,7 +9,7 @@ from __future__ import annotations
 import os
 from abc import ABC, abstractmethod
 from contextlib import contextmanager, nullcontext
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from twinkle.utils import get_logger
 
@@ -21,6 +21,84 @@ _FSDP_EFFICIENT_LOADING_ENV = {
     'ACCELERATE_USE_FSDP': 'true',
     'FSDP_CPU_RAM_EFFICIENT_LOADING': 'true',
 }
+
+
+def resolve_frozen_towers(model, paths) -> list[tuple[str, Any]]:
+    """``(path, module)`` for every tower ``path`` the model actually has.
+
+    ``paths`` are the ``fsdp_config['ignored_modules']`` entries. A model family declares them
+    against the base model, while a PEFT wrapper prefixes ``base_model.model.`` and would
+    mis-traverse ``model`` (X43 gemma4_unified LoRA), so resolve against the base model; its tower
+    parameters are the same objects FSDP must ignore. A family-declared tower can be absent on a
+    specific checkpoint (gemma-4-31B leaves audio_tower=None): such paths are skipped.
+    """
+    base = model.get_base_model() if hasattr(model, 'get_base_model') else model
+    towers = []
+    for path in paths or ():
+        try:
+            towers.append((path, base.get_submodule(path)))
+        except AttributeError:
+            continue
+    return towers
+
+
+def settle_frozen_tower(tower, *, device, param_dtype) -> None:
+    """Place an FSDP-ignored (unsharded) tower and align it with the compute dtype.
+
+    FSDP2 neither shards nor device-places ``ignored_params``, and they escape its mixed-precision
+    cast, while ``cast_forward_inputs`` still hands the tower bf16 activations. ``param_dtype``
+    is the ``MixedPrecisionPolicy.param_dtype`` the sharded modules run with (``None`` leaves the
+    tower weights as loaded).
+    """
+    import torch
+
+    tower.to(device=device)
+    if param_dtype is None:
+        return
+    # Parameters only: a Module.to(dtype) would also round float buffers such as the rotary
+    # inv_freq to bf16, and the large rotation angles lose all precision there.
+    for param in tower.parameters():
+        param.data = param.data.to(param_dtype)
+    # The tower escapes cast_forward_inputs on its OWN inputs too: an upstream tower may hand it
+    # fp32 activations (minicpmo vpm output -> resampler), so cast floating inputs to the same
+    # compute dtype to keep weight/input aligned (M38 resampler kv_proj).
+
+    def _cast_tower_inputs(module, args, kwargs, _dt=param_dtype):
+        args = tuple(a.to(_dt) if isinstance(a, torch.Tensor) and a.is_floating_point() else a for a in args)
+        kwargs = {
+            k: v.to(_dt) if isinstance(v, torch.Tensor) and v.is_floating_point() else v
+            for k, v in kwargs.items()
+        }
+        return args, kwargs
+
+    tower.register_forward_pre_hook(_cast_tower_inputs, with_kwargs=True)
+
+    # The tower escapes FSDP's output cast too: under the surrounding bf16 autocast its LayerNorm
+    # runs in fp32 (Step3-VL ln_pre) and the fp32 residual stream reaches the output, mismatching
+    # the downstream bf16 conv (vit_downsampler). Cast a floating tensor output back to the compute
+    # dtype to keep the tower boundary aligned (M63).
+
+    def _cast_tower_output(module, args, output, _dt=param_dtype):
+        if isinstance(output, torch.Tensor) and output.is_floating_point():
+            return output.to(_dt)
+        return output
+
+    tower.register_forward_hook(_cast_tower_output)
+
+
+def enable_moe_unused_param_sync(model) -> None:
+    """Let FSDP2 reduce-scatter zero gradients for the parameters MoE routing left unused.
+
+    Conditional routing uses different trainable parameters (e.g. expert LoRA) on each data
+    parallel rank; without the zero gradients the ranks' reduce-scatter collectives mismatch.
+    """
+    from torch.distributed.fsdp import FSDPModule
+
+    if not isinstance(model, FSDPModule) or not hasattr(model, 'set_reduce_scatter_unused_params'):
+        return
+    from ..moe.expert_parallel import find_moe_blocks_with_names
+    if find_moe_blocks_with_names(model):
+        model.set_reduce_scatter_unused_params(True)
 
 
 @contextmanager
