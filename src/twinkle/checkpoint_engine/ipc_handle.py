@@ -19,6 +19,9 @@ def rebuild_ipc(handle, device_id: Optional[int] = None) -> torch.Tensor:
 def ipc_handle_signature(handle) -> Optional[tuple]:
     """Identify the memory a handle refers to: two handles map the same device memory when their inner
     fields match. ``None`` when a field cannot be compared."""
+    if isinstance(handle, dict):
+        # Host shared memory: the name identifies the segment, the size the mapped range.
+        return tuple(handle.items())
     try:
         _, args = handle
     except Exception:
