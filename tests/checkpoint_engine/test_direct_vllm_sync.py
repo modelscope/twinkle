@@ -182,6 +182,7 @@ def test_sync_weights_picks_the_transport_and_holds_generation_for_it(direct):
     events = []
     state._sync_lock = threading.RLock()
     state.sync_backend = 'full'
+    state.transport = 'channel'
     state._version = 0
     state.sampler.pause_generation = lambda: events.append('pause')
     state.sampler.resume_generation = lambda: events.append('resume')
@@ -194,7 +195,7 @@ def test_sync_weights_picks_the_transport_and_holds_generation_for_it(direct):
     state._sync_channel = lambda merge: events.append('channel')
     state.sync_weights(True)
     assert events == ['pause', 'direct' if direct else 'fallback', *([] if direct else ['channel']), 'resume']
-    assert state.version == 1
+    assert state.version() == 1
 
 
 # ── warm(): colocated replicas must use IPC, not NCCL ──
