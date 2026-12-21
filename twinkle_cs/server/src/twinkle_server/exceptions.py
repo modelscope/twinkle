@@ -90,6 +90,17 @@ class EndpointUnavailableError(TwinkleServerError):
     category = ErrorCategory.Server
 
 
+class MissingGradientsError(TwinkleServerError):
+    """An optimizer step reached the worker without accumulated gradients."""
+
+    error_code = 400
+    category = ErrorCategory.User
+
+    def __init__(self, message: str, *, seq_id: int | None = None) -> None:
+        super().__init__(message)
+        self.seq_id = seq_id
+
+
 class RequestRejectedError(TwinkleServerError):
     """Rejectable from the request body, deployment config and loaded schema alone:
     returned with a real HTTP status and writes NO future record. Default 400/User;
