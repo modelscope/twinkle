@@ -65,8 +65,9 @@ def test_metax_reports_gpu_ray_resource():
     assert metax.Metax.ray_device_type() == 'GPU'
 
 
-def test_ensure_vllm_metax_patch_noop_without_package():
+def test_ensure_vllm_metax_patch_noop_without_package(monkeypatch):
     # vllm_metax is not installed on generic hosts: the call must not raise.
+    monkeypatch.setattr(metax, '_vllm_metax_patch_applied', False)
     metax.ensure_vllm_metax_patch()
     assert 'vllm_metax.patch' not in sys.modules
 
@@ -93,7 +94,23 @@ def test_apply_vllm_patch_dispatches_to_platform(monkeypatch, fresh_platform_pro
     assert GPU.ensure_vllm_patch is Platform.ensure_vllm_patch
 
 
+def test_ensure_vllm_metax_patch_prefers_register_out_of_tree(monkeypatch):
+    monkeypatch.setattr(metax, '_vllm_metax_patch_applied', False)
+    calls = []
+    fake_pkg = ModuleType('vllm_metax')
+    fake_pkg.__spec__ = ModuleSpec('vllm_metax', None)
+    fake_pkg.register_out_of_tree = lambda: calls.append('register')
+    monkeypatch.setitem(sys.modules, 'vllm_metax', fake_pkg)
+    monkeypatch.setattr(importlib, 'import_module', lambda name: fake_pkg)
+
+    metax.ensure_vllm_metax_patch()
+    metax.ensure_vllm_metax_patch()
+    assert calls == ['register']
+    assert 'vllm_metax.patch' not in sys.modules
+
+
 def test_ensure_vllm_metax_patch_applies_once(monkeypatch):
+    monkeypatch.setattr(metax, '_vllm_metax_patch_applied', False)
     fake_pkg = ModuleType('vllm_metax')
     fake_pkg.__spec__ = ModuleSpec('vllm_metax', None)
     monkeypatch.setitem(sys.modules, 'vllm_metax', fake_pkg)
@@ -101,6 +118,8 @@ def test_ensure_vllm_metax_patch_applies_once(monkeypatch):
     calls = []
 
     def fake_import_module(name):
+        if name == 'vllm_metax':
+            return fake_pkg
         assert name == 'vllm_metax.patch'
         calls.append(name)
         module = ModuleType(name)
