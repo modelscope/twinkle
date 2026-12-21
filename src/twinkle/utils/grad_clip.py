@@ -90,6 +90,26 @@ def _all_sharded(grads: list[torch.Tensor]) -> bool:
     return True
 
 
+def _shards_span_exactly(grads: list[torch.Tensor], group) -> bool:
+    """True when ``group`` holds every rank whose shard the DTensor grads span.
+
+    The fast path sums local norms over ``group``; that is the global norm only when the shards
+    cover no rank outside it. FSDP shards over the flattened mesh (every axis), while the dp
+    group is only the dp/fsdp axes, so a tp/cp axis leaves shards the reduce would miss.
+    """
+    import torch.distributed as dist
+
+    try:
+        group_ranks = set(dist.get_process_group_ranks(group))
+    except (RuntimeError, ValueError):
+        return False
+    for grad in grads:
+        mesh = getattr(getattr(grad, 'device_mesh', None), 'mesh', None)
+        if mesh is None or {int(rank) for rank in mesh.flatten().tolist()} != group_ranks:
+            return False
+    return True
+
+
 def _standard_clip_grad_norm(
     parameters: list[torch.nn.Parameter],
     grads: list[torch.Tensor],
@@ -108,7 +128,7 @@ def _standard_clip_grad_norm(
     if can_use_builtin:
         # PyTorch built-in handles DTensor reduce via mesh ops and works for
         # single-rank / DDP (grads pre-synced in backward).
-        if topology.all_local or not _all_sharded(grads):
+        if topology.all_local or not _all_sharded(grads) or not _shards_span_exactly(grads, group):
             grad_norm = torch.nn.utils.clip_grad_norm_(parameters, max_grad_norm, norm_type=norm_type)
             grad_norm = torch_util.to_local_tensor(grad_norm)
             return float(grad_norm.item())

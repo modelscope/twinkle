@@ -16,10 +16,13 @@ def peft_config_snapshot(root: Any) -> Iterator[None]:
     ``to_dict``; Megatron's dataclass config carries the HF config as a field. transformers 5
     raises ``AmbiguousGlobalPerLayerAttributeError`` when a per-layer attribute is read off the
     global config. The snapshot only copies values, which are per-layer correct, so the flag is
-    turned on for every ``PretrainedConfig`` reachable from ``root`` and restored afterwards.
+    turned on for every ``PretrainedConfig`` reachable from ``root`` that has it and restored
+    afterwards; ``allow_global_per_layer_attribute_access`` is a transformers >= 5.14 property
+    and an older transformers has no per-layer guard to relax.
     """
     from transformers import PretrainedConfig
 
+    flag = 'allow_global_per_layer_attribute_access'
     touched = []
     seen = set()
 
@@ -27,9 +30,9 @@ def peft_config_snapshot(root: Any) -> Iterator[None]:
         if id(obj) in seen:
             return
         seen.add(id(obj))
-        if isinstance(obj, PretrainedConfig):
-            touched.append((obj, obj.allow_global_per_layer_attribute_access))
-            obj.allow_global_per_layer_attribute_access = True
+        if isinstance(obj, PretrainedConfig) and hasattr(type(obj), flag):
+            touched.append((obj, getattr(obj, flag)))
+            setattr(obj, flag, True)
         if isinstance(obj, (list, tuple)):
             children = obj
         elif isinstance(obj, dict):
@@ -47,7 +50,7 @@ def peft_config_snapshot(root: Any) -> Iterator[None]:
         yield
     finally:
         for config, previous in reversed(touched):
-            config.allow_global_per_layer_attribute_access = previous
+            setattr(config, flag, previous)
 
 
 class MegatronPeft(Patch):
