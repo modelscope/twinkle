@@ -432,7 +432,7 @@ class ResourceManager:
     def get_group(self, group: str):
         if group not in self.device_groups:
             raise KeyError(f'No group {group} found in group list: '
-                          f'{[group.name for group in self.group_configs]}')
+                           f'{[group.name for group in self.group_configs]}')
         return self.device_groups[group]
 
     def destroy_placement_group(self):

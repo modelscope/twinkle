@@ -131,8 +131,7 @@ class _GatherQueue:
                 for slots, dtype_str, counts, idx, val in batch:
                     off = 0
                     for (name, shape), c in zip(slots, counts.tolist(), strict=True):
-                        self._consume(name, dtype_str, tuple(shape), _prod(shape), idx[off:off + c],
-                                      val[off:off + c])
+                        self._consume(name, dtype_str, tuple(shape), _prod(shape), idx[off:off + c], val[off:off + c])
                         off += c
             return
         dev = batch[0][3].device

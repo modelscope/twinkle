@@ -3,10 +3,9 @@
 from __future__ import annotations
 
 import torch
-from typing import Optional
 
 
-def rebuild_ipc(handle, device_id: Optional[int] = None) -> torch.Tensor:
+def rebuild_ipc(handle, device_id: int | None = None) -> torch.Tensor:
     """Rebuild an accelerator tensor from the handle ``reduce_tensor`` produced, mapping it onto ``device_id``
     when given."""
     func, args = handle
@@ -16,7 +15,7 @@ def rebuild_ipc(handle, device_id: Optional[int] = None) -> torch.Tensor:
     return func(*args)
 
 
-def ipc_handle_signature(handle) -> Optional[tuple]:
+def ipc_handle_signature(handle) -> tuple | None:
     """Identify the memory a handle refers to: two handles map the same device memory when their inner
     fields match. ``None`` when a field cannot be compared."""
     if isinstance(handle, dict):

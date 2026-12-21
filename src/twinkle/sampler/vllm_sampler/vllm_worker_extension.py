@@ -230,8 +230,8 @@ class TwinkleWorkerExtension:
         socket.connect(endpoint)
         return socket
 
-    def _open_ipc_buffer(self, socket, is_driver: bool, tp_size: int, broadcast_obj, use_shm: bool,
-                         zmq_timeout_s: int, auth_key: str):
+    def _open_ipc_buffer(self, socket, is_driver: bool, tp_size: int, broadcast_obj, use_shm: bool, zmq_timeout_s: int,
+                         auth_key: str):
         """Receive the IPC / shared-memory handle (driver only), share it over TP and map it.
 
         Returns ``(buffer, shm)`` (``shm`` is None for device IPC), or None when the sender announced an
@@ -389,8 +389,8 @@ class TwinkleWorkerExtension:
 
         # Detect TP rank: vLLM sets self.rank and the parallel config on each worker.
         tp_rank = getattr(self, 'rank', 0)
-        tp_size = getattr(getattr(getattr(self, 'model_runner', None), 'parallel_config', None),
-                          'tensor_parallel_size', 1)
+        tp_size = getattr(
+            getattr(getattr(self, 'model_runner', None), 'parallel_config', None), 'tensor_parallel_size', 1)
 
         # Per-worker direct senders use local IPC and need no TP control collectives.
         if independent:
@@ -442,8 +442,8 @@ class TwinkleWorkerExtension:
             while True:
                 # Only the driver receives bucket metadata from VLLMEngine.
                 if is_driver:
-                    metadata = recv_auth_pyobj(socket, auth_key, where=f'waiting for bucket metadata on {endpoint}',
-                                               timeout_s=zmq_timeout_s)
+                    metadata = recv_auth_pyobj(
+                        socket, auth_key, where=f'waiting for bucket metadata on {endpoint}', timeout_s=zmq_timeout_s)
                 else:
                     metadata = None
 

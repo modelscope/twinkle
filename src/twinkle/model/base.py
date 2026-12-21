@@ -71,8 +71,12 @@ def stage_checkpoint_args(output_dir: str, lease: WriteLease) -> None:
     lease.storage.copy_into_local(os.path.join(output_dir, 'args.json'), os.path.join(lease.path, 'args.json'))
 
 
-def set_vision_tower_checkpointing(tower: Any, tower_name: str, enabled: bool, gc_kwargs: Optional[Dict[str, Any]],
-                                   *, input_require_grads: bool = False) -> None:
+def set_vision_tower_checkpointing(tower: Any,
+                                   tower_name: str,
+                                   enabled: bool,
+                                   gc_kwargs: Optional[Dict[str, Any]],
+                                   *,
+                                   input_require_grads: bool = False) -> None:
     """Turn gradient checkpointing on or off on one HF vision tower; warn and skip if it does not support it.
 
     ``input_require_grads`` (the megatron backend) also calls ``tower.enable_input_require_grads()`` after

@@ -435,8 +435,8 @@ class _EngineSampler(Sampler):
         """The engine's media argument for one encoded input; ``None`` without media."""
         raise NotImplementedError
 
-    async def _resolve_loras(self, adapter_path: Optional[str], adapter_name: str,
-                             adapter_paths: Optional[List], use_base_model: bool, count: int) -> list:
+    async def _resolve_loras(self, adapter_path: Optional[str], adapter_name: str, adapter_paths: Optional[List],
+                             use_base_model: bool, count: int) -> list:
         """One LoRA argument per input, in the shape :meth:`_engine_sample` and :meth:`_encode_single`
         read it. Resolved on the event loop: the blocking per-adapter wrapper would re-enter
         ``_run_in_loop`` from inside the loop and deadlock."""
@@ -495,8 +495,14 @@ class _EngineSampler(Sampler):
             return SamplingParams.from_dict(sampling_params)
         return sampling_params
 
-    async def _sample_single(self, feat: dict[str, Any], sampling_params: SamplingParams, media, lora, *,
-                             logprobs_only: bool = False, token_only: bool = False,
+    async def _sample_single(self,
+                             feat: dict[str, Any],
+                             sampling_params: SamplingParams,
+                             media,
+                             lora,
+                             *,
+                             logprobs_only: bool = False,
+                             token_only: bool = False,
                              request_id: Optional[str] = None) -> SampleResponse:
         """Sample a single input asynchronously.
 
@@ -616,8 +622,9 @@ class _EngineSampler(Sampler):
             if self.template is None:
                 raise ValueError('Pass template= to the sampler to input an unencoded Trajectory')
             encoded_inputs = [
-                self.template.encode_prompt(traj, backend=self.template_backend,
-                                            add_generation_prompt=not logprobs_only) for traj in inputs_list
+                self.template.encode_prompt(
+                    traj, backend=self.template_backend, add_generation_prompt=not logprobs_only)
+                for traj in inputs_list
             ]
         else:
             encoded_inputs = inputs_list

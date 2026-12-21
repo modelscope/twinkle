@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
 from time import perf_counter
-from typing import Any, List
+from typing import Any
 
 from twinkle import get_logger, remote_function
 
@@ -20,7 +20,7 @@ def _wait(result: Any) -> Any:
     return result() if callable(result) else result
 
 
-def _together(*calls) -> List[Any]:
+def _together(*calls) -> list[Any]:
     """Run the calls side by side and wait for all of them; raise as soon as one fails.
 
     Rendezvous pairs (process-group init, send/receive) must not run one after the other. A

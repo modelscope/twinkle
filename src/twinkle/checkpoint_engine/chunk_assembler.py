@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import torch
-from typing import Any, Optional
+from typing import Any
 
 from twinkle import get_logger
 
@@ -20,7 +20,7 @@ class ChunkAssembler:
         self.parts: dict[str, dict[str, Any]] = {}
 
     def add(self, name: str, dtype, shape, nbytes: int, chunk_offset: int, total_nbytes: int, buf,
-            offset: int) -> Optional[torch.Tensor]:
+            offset: int) -> torch.Tensor | None:
         """Copy the chunk ``buf[offset:offset + nbytes]`` into ``name``'s buffer; return the reassembled tensor
         once the last chunk has arrived, else ``None``."""
         part = self.parts.get(name)

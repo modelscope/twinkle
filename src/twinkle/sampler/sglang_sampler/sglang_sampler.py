@@ -193,9 +193,8 @@ class SGLangSampler(_EngineSampler, CheckpointEngineMixin, SGLangDeltaSamplerMix
         if pooling_params.task != 'decision':
             return None
         if any(lora_name for lora_name in lora_names):
-            raise ValueError(
-                "task 'decision' takes no adapter: sglang scores the checkpoint weights it "
-                'loaded and serves no per-request LoRA on this route. Merge the adapter first.')
+            raise ValueError("task 'decision' takes no adapter: sglang scores the checkpoint weights it "
+                             'loaded and serves no per-request LoRA on this route. Merge the adapter first.')
         records = []
         for feat in encoded_inputs:
             meta = feat.get('decision_meta') if isinstance(feat, dict) else None
