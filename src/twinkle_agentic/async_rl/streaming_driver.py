@@ -71,6 +71,18 @@ def _is_episode_error(exc: BaseException) -> bool:
     return isinstance(exc, EpisodeError) or isinstance(getattr(exc, 'cause', None), EpisodeError)
 
 
+class _InterruptSafeCondition(threading.Condition):
+    """Do not leak the lock when an interrupt lands during acquisition."""
+
+    def __enter__(self):
+        try:
+            return super().__enter__()
+        except BaseException:
+            if self._is_owned():
+                self.release()
+            raise
+
+
 def _role_of(traj: Any) -> str:
     """A trajectory's role: the top-level field first, the legacy ``user_data`` spelling second."""
     role = traj.get('role')
@@ -292,7 +304,7 @@ class StreamingDriver:
         #: scheduling delay never spends max_group_regenerations or increments group_attempt.
         self.max_no_slot_wait = max_no_slot_wait
 
-        self._lock = threading.Condition()
+        self._lock = _InterruptSafeCondition()
         self._close_lock = threading.Lock()
         self._close_future: Future | None = None
         self._close_waiting_on = ''
