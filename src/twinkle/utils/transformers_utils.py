@@ -363,9 +363,8 @@ def ensure_input_embedding_vocab(model, tokenizer) -> None:
     if emb is None:
         return
     if getattr(emb, 'weight', None) is None:
-        # Custom embeddings (e.g. Molmo2Embedding stores ``embedding``/``new_embedding``, not
-        # ``weight``) need model-specific widening; leave the checkpoint embedding untouched rather
-        # than crash the build (M64).
+        # Custom embeddings (e.g. Molmo2Embedding stores ``embedding``/``new_embedding``, not ``weight``) need
+        # model-specific widening; leave the checkpoint embedding untouched rather than crash the build.
         logger.warning(f'{type(emb).__name__} exposes no .weight; cannot widen it to the tokenizer vocab '
                        f'{len(tokenizer)}. A token id past the embedding rows fails at the first forward.')
         return
@@ -390,10 +389,8 @@ def ensure_input_embedding_vocab(model, tokenizer) -> None:
     try:
         model.set_input_embeddings(new_emb)
     except NotImplementedError:
-        # Some remote-code models (e.g. Qwen3-TTS) expose get_input_embeddings but decline
-        # set_input_embeddings, managing their embedding internally. Leave the checkpoint embedding
-        # untouched rather than crash the build; widening the head/vocab_size without the input
-        # embedding would desynchronize them.
+        # Some remote-code models (e.g. Qwen3-TTS) expose get_input_embeddings but decline set_input_embeddings;
+        # leave the embedding untouched, since widening only the head would desynchronize them.
         logger.warning(f'{type(model).__name__} does not implement set_input_embeddings; cannot widen the '
                        f'embedding from {old_vocab} to the tokenizer vocab {new_vocab}. Special tokens the '
                        'template emits past the embedding rows fail at the first forward.')
@@ -405,12 +402,8 @@ def ensure_input_embedding_vocab(model, tokenizer) -> None:
         if getattr(head, 'weight', None) is not new_emb.weight:
             head.weight = new_emb.weight
     elif head_is_vocab:
-        # Leaving the head narrow makes the template's own special tokens unrepresentable:
-        # internlm2 declares vocab_size=92544 while its tokenizer adds <|im_start|>/<|im_end|>
-        # at 92548/92549, so assistant labels index past the logits. The fused triton CE does
-        # not bounds-check and yields a silent NaN loss; the portable gather asserts instead.
-        # Only the head's parameters are widened: the module stays, so remote code subclassing
-        # nn.Linear with extra behaviour keeps it.
+        # A narrow head cannot represent the template's special tokens (internlm2's tokenizer adds ids past
+        # vocab_size), which the fused triton CE turns into a silent NaN loss. Only the parameters are widened.
         new_weight = nn.Parameter(
             torch.empty(new_vocab, head_weight.shape[1], dtype=head_weight.dtype, device=head_weight.device),
             requires_grad=head_weight.requires_grad)
@@ -429,9 +422,8 @@ def ensure_input_embedding_vocab(model, tokenizer) -> None:
                 new_bias[:old_vocab] = head.bias
         head.bias = new_bias
     if head_is_vocab:
-        # Remote code reshapes logits by model.vocab_size and save/reload sizes the head from
-        # config.vocab_size, so both must follow the widened head or the checkpoint round-trips
-        # into a shape mismatch.
+        # Remote code reshapes logits by model.vocab_size and reload sizes the head from config.vocab_size, so
+        # both must follow the widened head or the checkpoint round-trips into a shape mismatch.
         model.vocab_size = new_vocab
         config = getattr(model, 'config', None)
         if config is not None:

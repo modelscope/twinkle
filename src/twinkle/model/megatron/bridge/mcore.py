@@ -51,9 +51,8 @@ class MCoreBridgeBackend:
         # This backend builds on CPU and moves shards to GPU in create_model, so it owns
         # use_cpu_initialization=True; drop any forwarded copy to avoid a duplicate keyword.
         config_kwargs.pop('use_cpu_initialization', None)
-        # The driver filters bridge kwargs against its own megatron version, but this worker may run a
-        # different one (e.g. the mamba env lacks the dev-only DSA knobs). Re-filter against the local
-        # ModelConfig so an unsupported bare default drops here while an explicit request still raises.
+        # The driver filters bridge kwargs against its own megatron version; this worker may run another, so
+        # re-filter locally: an unsupported bare default drops here while an explicit request still raises.
         import inspect
         _params = inspect.signature(ModelConfig.__init__).parameters
         if not any(p.kind is inspect.Parameter.VAR_KEYWORD for p in _params.values()):

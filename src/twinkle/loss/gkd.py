@@ -149,9 +149,8 @@ def _gather_topk_rows(logits, rows, indices) -> 'torch.Tensor':
     import torch
 
     batch, token = rows // logits.size(1), rows % logits.size(1)
-    # Keep K below 1/64 of the vocabulary. For wider top-k, the index buffers and backward
-    # temporaries can exceed the memory saved by avoiding the full rows.
-    # Keep gather's validation. Advanced indexing can silently broadcast malformed indices.
+    # Keep K below 1/64 of the vocabulary: wider top-k buffers and backward temporaries can exceed the memory
+    # saved by avoiding full rows. Keep gather's validation: advanced indexing silently broadcasts bad indices.
     if (rows.ndim != 1 or indices.ndim != 2 or indices.size(0) != rows.numel() or indices.dtype != torch.long
             or indices.device != logits.device or 64 * indices.size(-1) >= logits.size(-1)):
         return torch.gather(logits[batch, token], dim=-1, index=indices)
@@ -414,9 +413,8 @@ class GKDLoss(Loss):
         if num_valid == 0:
             return student_logits[mask].sum()
 
-        # Row numbers of the response tokens. The top-k paths gather [N, K] straight from the
-        # [batch, seq, vocab] logits when that is safe: the masked [N, vocab] rows would otherwise
-        # stay saved for gather's backward until the step ends.
+        # Row numbers of the response tokens: the top-k paths gather [N, K] straight from the [batch, seq,
+        # vocab] logits when safe, so the masked [N, vocab] rows need not stay saved for gather's backward.
         row_ids = None
         if _can_index_topk_rows(student_logits, labels):
             row_ids = torch.arange(labels.numel(), device=student_logits.device).view_as(labels)[mask]

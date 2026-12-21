@@ -251,8 +251,7 @@ class NativeFSDPStrategy(TransformerStrategyBase):
             for path, tower in frozen_towers:
                 if use_meta:
                     # original_sd is keyed like the wrapper's state dict (a PEFT wrapper prefixes
-                    # base_model.model.), so resolve every tower key through the shared candidates
-                    # instead of slicing by the base-model-relative path.
+                    # base_model.model.), so resolve tower keys through the shared candidates, not by path.
                     tower_sd = {}
                     for name in tower.state_dict():
                         source_key = next(
@@ -262,7 +261,7 @@ class NativeFSDPStrategy(TransformerStrategyBase):
                     if tower_sd:
                         tower.load_state_dict(tower_sd, strict=False, assign=True)
                 # Ignored params escape FSDP's mixed-precision cast; settle_frozen_tower aligns the
-                # tower with the compute dtype (M38 minicpmo4_5 frozen vpm, M63 Step3-VL).
+                # tower with the compute dtype (minicpmo4_5 frozen vpm, Step3-VL).
                 settle_frozen_tower(tower, device=local_device, param_dtype=mp_policy.param_dtype)
 
             if ep_enabled:

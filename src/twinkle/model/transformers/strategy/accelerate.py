@@ -248,10 +248,8 @@ class AccelerateStrategy(TransformerStrategyBase):
         frozen_towers = []
         if fsdp2 and isinstance(plugin.ignored_modules,
                                 (list, tuple)) and any(isinstance(path, str) for path in plugin.ignored_modules):
-            # The caller passes base-model-relative tower paths (the same list native FSDP takes as
-            # ignored_params). accelerate resolves ignored_modules itself and only accepts modules or a
-            # regex over the WRAPPER's module names, which a PEFT prefix shifts (X43); resolve the
-            # paths to modules here so both FSDP strategies share one resolution.
+            # accelerate resolves ignored_modules itself and only accepts modules or a regex over the wrapper's
+            # names, which a PEFT prefix shifts; resolve the base-relative paths to modules here.
             frozen_towers = [tower for _, tower in resolve_frozen_towers(model, plugin.ignored_modules)]
             plugin.ignored_modules = frozen_towers
         if fsdp2 and self.accelerator.is_fsdp2 and not any(isinstance(obj, torch.optim.Optimizer) for obj in args):

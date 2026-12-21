@@ -28,7 +28,7 @@ def resolve_frozen_towers(model, paths) -> list[tuple[str, Any]]:
 
     ``paths`` are the ``fsdp_config['ignored_modules']`` entries. A model family declares them
     against the base model, while a PEFT wrapper prefixes ``base_model.model.`` and would
-    mis-traverse ``model`` (X43 gemma4_unified LoRA), so resolve against the base model; its tower
+    mis-traverse ``model`` (gemma4_unified LoRA), so resolve against the base model; its tower
     parameters are the same objects FSDP must ignore. A family-declared tower can be absent on a
     specific checkpoint (gemma-4-31B leaves audio_tower=None): such paths are skipped.
     """
@@ -59,9 +59,8 @@ def settle_frozen_tower(tower, *, device, param_dtype) -> None:
     # inv_freq to bf16, and the large rotation angles lose all precision there.
     for param in tower.parameters():
         param.data = param.data.to(param_dtype)
-    # The tower escapes cast_forward_inputs on its OWN inputs too: an upstream tower may hand it
-    # fp32 activations (minicpmo vpm output -> resampler), so cast floating inputs to the same
-    # compute dtype to keep weight/input aligned (M38 resampler kv_proj).
+    # The tower escapes cast_forward_inputs on its own inputs too: an upstream tower may hand it fp32
+    # activations, so cast floating inputs to the compute dtype to keep weight and input aligned.
 
     def _cast_tower_inputs(module, args, kwargs, _dt=param_dtype):
         args = tuple(a.to(_dt) if isinstance(a, torch.Tensor) and a.is_floating_point() else a for a in args)
@@ -73,10 +72,8 @@ def settle_frozen_tower(tower, *, device, param_dtype) -> None:
 
     tower.register_forward_pre_hook(_cast_tower_inputs, with_kwargs=True)
 
-    # The tower escapes FSDP's output cast too: under the surrounding bf16 autocast its LayerNorm
-    # runs in fp32 (Step3-VL ln_pre) and the fp32 residual stream reaches the output, mismatching
-    # the downstream bf16 conv (vit_downsampler). Cast a floating tensor output back to the compute
-    # dtype to keep the tower boundary aligned (M63).
+    # The tower escapes FSDP's output cast too: under bf16 autocast its LayerNorm runs in fp32 and the fp32
+    # residual reaches the output, so cast a floating tensor output back to the compute dtype.
 
     def _cast_tower_output(module, args, output, _dt=param_dtype):
         if isinstance(output, torch.Tensor) and output.is_floating_point():
@@ -132,9 +129,8 @@ def lora_merge_placements(model):
         if not all(isinstance(p, Replicate) or (isinstance(p, Shard) and p.dim == 0) for p in base_weight.placements):
             continue
         mesh = base_weight.device_mesh
-        # A dim shorter than the mesh cannot carry a real shard: the product collapses to
-        # Replicate (e.g. the MoE shared_expert_gate [1, hidden]), so the base has to follow.
-        # The mesh axis is the placement's position, not the tensor dim it shards.
+        # A dim shorter than the mesh cannot carry a real shard: the product collapses to Replicate, so the
+        # base must follow. The mesh axis is the placement's position, not the tensor dim it shards.
         degenerate = any(
             isinstance(p, Shard) and base_weight.shape[p.dim] < mesh.size(i)
             for i, p in enumerate(base_weight.placements))

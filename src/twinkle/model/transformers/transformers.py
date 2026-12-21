@@ -413,9 +413,8 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         self._memory_efficient_init = memory_efficient_init
         self._router_replay_enabled = bool(kwargs.pop('enable_router_replay', False))
         self._router_replay_applied = False
-        # pop: a readout-head attach request is not a from_pretrained argument. The full-tuner path
-        # has no add_adapter_to_model(task=) call, so a seq_cls/reranker generation-class fallback
-        # threads its head here to attach before the optimizer group / wrap see the parameters.
+        # pop: a readout-head attach request is not a from_pretrained argument. The full-tuner path has no
+        # add_adapter_to_model(task=), so a seq_cls/reranker fallback threads its head here to attach before wrap.
         attach_task = kwargs.pop('task', None)
         attach_num_labels = kwargs.pop('num_labels', None)
         attach_task_head_loader = kwargs.pop('task_head_loader', None)
@@ -1227,9 +1226,8 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         def _readout(module, args, kwargs, output):
             hidden_states = output.last_hidden_state if head.encoder_backbone else output.hidden_states[-1]
             lm_logits = output.logits if head.needs_lm_logits else None
-            # The backbone's output dtype need not match its parameter dtype: under autocast the
-            # final norm runs in fp32, so a bf16 head would read fp32 hidden states. keep_fp32 heads
-            # carry fp32 parameters and upcast themselves, so aligning to the head covers both.
+            # The backbone's output dtype need not match its parameter dtype (autocast runs the final norm in
+            # fp32); keep_fp32 heads carry fp32 parameters and upcast themselves, so align to the head dtype.
             head_dtype = next((p.dtype for p in head.parameters()), None)
             if head_dtype is not None:
                 if hidden_states.dtype != head_dtype:
@@ -3632,9 +3630,8 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                 _tied_duplicates = _local_tied_names()
 
                 def _publish(state_dict):
-                    # The one key-shaping exit for every full-model publication, merged LoRA or plain
-                    # base: runtime names go back to checkpoint keys, adapter tensors and duplicate
-                    # tied tensors are dropped, PEFT segments are stripped.
+                    # The one key-shaping exit for every full-model publication: runtime names go back to
+                    # checkpoint keys, adapter and duplicate tied tensors are dropped, PEFT segments stripped.
                     names = []
                     for name, tensor in convert_weight_keys(state_dict, model).items():
                         if is_lora_key(name) or is_trainable_tokens_key(name) or name in _tied_duplicates:

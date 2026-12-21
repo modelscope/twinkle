@@ -448,9 +448,8 @@ def remote_class(execute: Literal['first', 'peer', 'all'] = 'all', max_concurren
                 init_method(self, *args, **kwargs)
             else:
                 if hasattr(cls, '__iter__'):
-                    # Only the driver pair ever sits on the class, which every live handle shares:
-                    # swapping it while workers start breaks other handles mid-iteration. On a
-                    # replica the same wrapper runs the actor body, and Ray reads num_returns off it.
+                    # Only the driver pair sits on the class, shared by every live handle: swapping it while
+                    # workers start breaks other handles. On a replica Ray reads num_returns off the wrapper.
                     cls.__iter__, cls.__next__ = _remote_iterator(cls)[2:]
 
                 # Create remote workers
@@ -784,13 +783,14 @@ def _record_return_probe(func_name: str, call_id=None) -> None:
     Recording here separates an actor that never finished returning from a finished return
     whose future the caller never saw resolve.
     """
-    append_probe('TWINKLE_DISPATCH_PROBE', f'dispatch.{os.getpid()}.jsonl', {
-        't': time.monotonic(),
-        'event': 'worker_returned',
-        'func': func_name,
-        'call_id': call_id or uuid.uuid4().hex,
-        'instance': os.environ.get('WORKER_NAME'),
-    })
+    append_probe(
+        'TWINKLE_DISPATCH_PROBE', f'dispatch.{os.getpid()}.jsonl', {
+            't': time.monotonic(),
+            'event': 'worker_returned',
+            'func': func_name,
+            'call_id': call_id or uuid.uuid4().hex,
+            'instance': os.environ.get('WORKER_NAME'),
+        })
 
 
 def remote_function(dispatch: Union[Literal['slice', 'all', 'slice_dp'], Callable] = 'slice',

@@ -112,16 +112,13 @@ def _standard_clip_grad_norm(
             grad_norm = torch.nn.utils.clip_grad_norm_(parameters, max_grad_norm, norm_type=norm_type)
             grad_norm = torch_util.to_local_tensor(grad_norm)
             return float(grad_norm.item())
-        # Pure sharded DTensor grads: the built-in routes _foreach_norm through a TupleStrategy and
-        # re-propagates sharding per child, which scales superlinearly — Ling-mini-2.0 (20 layers x
-        # 256 experts, ~16k trainable tensors) spent 24min+ in one clip while GPU sat idle. Disjoint
-        # FSDP shards make local foreach norm + one all-reduce the same global norm, and it stays linear.
+        # The built-in _foreach_norm re-propagates sharding per child and scales superlinearly on ~16k expert
+        # tensors; disjoint FSDP shards make local foreach norm plus one all-reduce the same global norm.
         stat = _local_norm_stat(parameters, norm_type)
         _reduce_norm_stat(stat, norm_type, group)
         total_norm = stat if norm_type == float('inf') else stat**(1.0 / float(norm_type))
-        # The clip itself is a scalar mul, which preserves sharding; apply it to local shards so it does
-        # not re-enter the per-child DTensor dispatch slow path (clip_grads_with_norm_ foreach stays
-        # superlinear on ~16k expert grads even after the norm is computed locally).
+        # The clip is a scalar mul that preserves sharding; apply it to local shards so it does not re-enter
+        # the per-child DTensor dispatch, which stays superlinear even after the norm is computed locally.
         _apply_clip(grads, max_grad_norm, total_norm)
         return float(total_norm.item())
 
