@@ -339,7 +339,11 @@ class CheckpointEngineManager(DeltaSessionMixin):
                 # The delta session holds and releases generation itself (begin/publish).
                 self._sync_delta_weights(merge_and_sync)
             elif self.transport == 'local':
-                self._sync_weights_naive(merge_and_sync)
+                self.sampler.pause_generation()
+                try:
+                    self._sync_weights_naive(merge_and_sync)
+                finally:
+                    self.sampler.resume_generation()
             else:
                 self.sampler.pause_generation()
                 try:

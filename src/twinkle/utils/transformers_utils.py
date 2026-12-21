@@ -1,7 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 import importlib
 import re
-from transformers import PretrainedConfig
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
 
 from .logger import get_logger
@@ -30,10 +29,10 @@ def routed_expert_count(config) -> Optional[int]:
         if id(cfg) in seen:
             return None
         seen.add(id(cfg))
-        if isinstance(cfg, PretrainedConfig):
-            items = list(vars(cfg).items())
-        elif isinstance(cfg, dict):
+        if isinstance(cfg, dict):
             items = list(cfg.items())
+        elif hasattr(cfg, '__dict__'):
+            items = list(vars(cfg).items())
         else:
             return None
         for key, value in items:
@@ -68,6 +67,9 @@ def convert_weight_keys(state_dict: 'Dict[str, torch.Tensor]', model) -> 'Dict[s
     from peft import PeftModel
     from transformers.core_model_loading import revert_weight_conversion
 
+    # A model without modules (a test double, a plain tensor bag) has no conversion rules to revert.
+    if not hasattr(model, 'named_modules'):
+        return state_dict
     if isinstance(model, PeftModel):
         state_dict = {name.replace('.base_layer.', '.'): tensor for name, tensor in state_dict.items()}
     return revert_weight_conversion(model, state_dict)

@@ -248,11 +248,11 @@ class AccelerateStrategy(TransformerStrategyBase):
             self._untie_shared_weights(model, [obj for obj in args if isinstance(obj, torch.optim.Optimizer)],
                                        duplicates)
         frozen_towers = []
-        if fsdp2 and isinstance(plugin.ignored_modules,
-                                (list, tuple)) and any(isinstance(path, str) for path in plugin.ignored_modules):
+        ignored_modules = getattr(plugin, 'ignored_modules', None) if fsdp2 else None
+        if isinstance(ignored_modules, (list, tuple)) and any(isinstance(path, str) for path in ignored_modules):
             # accelerate resolves ignored_modules itself and only accepts modules or a regex over the wrapper's
             # names, which a PEFT prefix shifts; resolve the base-relative paths to modules here.
-            frozen_towers = [tower for _, tower in resolve_frozen_towers(model, plugin.ignored_modules)]
+            frozen_towers = [tower for _, tower in resolve_frozen_towers(model, ignored_modules)]
             plugin.ignored_modules = frozen_towers
         if fsdp2 and self.accelerator.is_fsdp2 and not any(isinstance(obj, torch.optim.Optimizer) for obj in args):
             # A frozen forward-only model never has an optimizer and Accelerator.prepare's FSDP2
@@ -272,17 +272,19 @@ class AccelerateStrategy(TransformerStrategyBase):
                                                         self.__dict__.get('_optimizer_param_names'))
                 self._remember_optimizer_params(prepared[0], optimizer)
         self._init_fsdp_dtype_bookkeeping(prepared[0])
-        if fsdp2:
+        if frozen_towers:
             # FSDP2 leaves ignored params unsharded, unplaced and outside its mixed-precision cast;
             # the same settle native FSDP applies to its frozen towers.
-            param_dtype = getattr(plugin.mixed_precision_policy, 'param_dtype', None)
+            policy = getattr(plugin, 'mixed_precision_policy', None)
             for tower in frozen_towers:
-                settle_frozen_tower(tower, device=self.accelerator.device, param_dtype=param_dtype)
+                settle_frozen_tower(
+                    tower, device=self.accelerator.device, param_dtype=getattr(policy, 'param_dtype', None))
+        if fsdp2:
             enable_moe_unused_param_sync(prepared[0])
-        elif self._frozen_tower_paths:
+        elif self.__dict__.get('_frozen_tower_paths'):
             # Outside FSDP2 nothing casts frozen (ignored) towers: they keep their loaded fp32 dtype and
             # emit fp32 activations into a bf16 downstream conv, so settle them to the compute dtype.
-            param_dtype = {'bf16': torch.bfloat16, 'fp16': torch.float16}.get(self.mixed_precision)
+            param_dtype = {'bf16': torch.bfloat16, 'fp16': torch.float16}.get(self.__dict__.get('mixed_precision'))
             for _, tower in resolve_frozen_towers(model, self._frozen_tower_paths):
                 settle_frozen_tower(tower, device=self.accelerator.device, param_dtype=param_dtype)
         return result

@@ -87,7 +87,8 @@ def test_sender_binds_its_thread_to_the_actual_accelerator(monkeypatch, prefix):
 
     monkeypatch.setattr(weight_transfer, 'VLLMWeightSender', Sender)
     actor = NS(direct_weight_sync_device=lambda: 'device-13',
-               _get_weight_generator=lambda **kwargs: iter([('weight', 'tensor')]))
+               _get_weight_generator=lambda **kwargs: iter([('weight', 'tensor')]),
+               _run_in_new_loop=CheckpointEngineMixin._run_in_new_loop)
     CheckpointEngineMixin.send_weights_to_vllm(
         actor, [{'device_uuid': 'device-13', 'endpoint': 'ipc:///paired.sock'}], auth_key='key')
 

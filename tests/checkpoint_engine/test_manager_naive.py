@@ -82,7 +82,7 @@ def test_local_sync_streams_generator_without_checkpoint_engine(requested_transp
     manager = CheckpointEngineManager(model, sampler, platform='CPU', transport=requested_transport)
     manager.sync_weights(merge_and_sync=False)
 
-    assert manager.requested_transport == requested_mode
+    assert manager.requested_transport == requested_transport
     assert manager.transport == 'local'
     assert manager.backend_cls is None
     assert manager.base_sync_done is True
@@ -295,7 +295,7 @@ def test_explicit_transport_validates_deployment_shape(transport, use_actors, ma
         sampler._actors = [object()]
 
     with pytest.raises(ValueError, match=match):
-        CheckpointEngineManager(model, sampler, platform='CPU', transport=mode)
+        CheckpointEngineManager(model, sampler, platform='CPU', transport=transport)
 
 
 @pytest.mark.parametrize('transport', ['ipc', 'channel'])
@@ -431,7 +431,7 @@ def test_auto_ray_actor_sync_keeps_standalone_checkpoint_engine_lifecycle(monkey
     sampler = _ActorSampler()
 
     def decide_backend(platform=None, transport='channel'):
-        assert mode == 'channel'
+        assert transport == 'channel'
         return _Backend
 
     monkeypatch.setattr(CheckpointEngineManager, 'decide_backend_engine', staticmethod(decide_backend))
