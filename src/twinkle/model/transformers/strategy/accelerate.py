@@ -43,6 +43,8 @@ class AccelerateStrategy(TransformerStrategyBase):
         if self._tp_enabled:
             self._validate_tp_device_mesh(device_mesh)
         parallelism_config = self._parallelism_config_from_device_mesh(device_mesh)
+        # Frozen-tower paths the caller passes for the non-FSDP2 settle in wrap_model (FSDP2 reads the plugin).
+        self._frozen_tower_paths = [p for p in (fsdp_config or {}).get('ignored_modules', []) if isinstance(p, str)]
         fsdp_plugin = self._fsdp_config_from_device_mesh(device_mesh, fsdp_config, memory_efficient_init)
 
         kwargs_handlers = [
@@ -277,6 +279,12 @@ class AccelerateStrategy(TransformerStrategyBase):
             for tower in frozen_towers:
                 settle_frozen_tower(tower, device=self.accelerator.device, param_dtype=param_dtype)
             enable_moe_unused_param_sync(prepared[0])
+        elif self._frozen_tower_paths:
+            # Outside FSDP2 nothing casts frozen (ignored) towers: they keep their loaded fp32 dtype and
+            # emit fp32 activations into a bf16 downstream conv, so settle them to the compute dtype.
+            param_dtype = {'bf16': torch.bfloat16, 'fp16': torch.float16}.get(self.mixed_precision)
+            for _, tower in resolve_frozen_towers(model, self._frozen_tower_paths):
+                settle_frozen_tower(tower, device=self.accelerator.device, param_dtype=param_dtype)
         return result
 
     def readout_forward(self, model, inputs):

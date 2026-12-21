@@ -282,6 +282,10 @@ class VLLMEngine(BaseSamplerEngine):
         # The sender owns the reusable bucket and IPC handle across updates.
         self._weight_sender = None
 
+        # cumem tags whose physical pages are asleep, so a weight-sync resume waits for wake_up to make
+        # them resident before scheduling (else generate runs against unmapped KV-cache VA).
+        self._sleeping_tags: set = set()
+
         # A parent-death pipe ties every EngineCore subprocess to this process: the kernel closes
         # the write end when this process dies (even SIGKILL) and the child exits on EOF.
         from .engine_core_reaper import install_engine_core_parent_watch
@@ -882,7 +886,13 @@ class VLLMEngine(BaseSamplerEngine):
             return
 
         await self.engine.sleep(level=level)
+        self._sleeping_tags = {'weights', 'kv_cache'}
         logger.debug(f'Engine sleeping at level {level}')
+
+    @property
+    def is_sleeping(self) -> bool:
+        """Whether any cumem tag is still asleep (physical pages not resident)."""
+        return bool(self._sleeping_tags)
 
     async def wake_up(self, tags: Optional[List[str]] = None) -> None:
         """Resume weights and/or KV cache to GPU memory (colocated mode, before inference).
@@ -898,6 +908,7 @@ class VLLMEngine(BaseSamplerEngine):
             tags = ['weights', 'kv_cache']
 
         await self.engine.wake_up(tags=tags)
+        self._sleeping_tags -= set(tags)
 
         logger.debug(f'Engine waking up with tags: {tags}')
 

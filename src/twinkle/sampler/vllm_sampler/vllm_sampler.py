@@ -222,6 +222,10 @@ class vLLMSampler(_EngineSampler, CheckpointEngineMixin, VLLMDeltaSamplerMixin):
         return True
 
     def _resume_engine(self) -> None:
+        if getattr(self.engine, 'is_sleeping', False):
+            # KV-cache/weight cumem pages still asleep: resuming now runs queued generates against
+            # unmapped VA. EngineCore.wake_up resumes the scheduler once all tags are resident.
+            return
         self._run_in_loop(self.engine.engine.resume_generation())
 
     def _pressure(self) -> float:

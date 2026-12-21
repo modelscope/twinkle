@@ -479,7 +479,15 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         # Gated worker-side so the flag is honored under Ray too, where a driver-side post-construction
         # reach into ``model.model`` only touches the proxy stub and silently no-ops.
         if gradient_checkpointing:
-            self.model.gradient_checkpointing_enable(gradient_checkpointing_kwargs=gradient_checkpointing_kwargs)
+            gc_kwargs = gradient_checkpointing_kwargs
+            if not gc_kwargs or 'use_reentrant' not in gc_kwargs:
+                # Match v4's trainer default: plain DDP needs non-reentrant checkpointing (reentrant + DDP marks
+                # a variable ready twice); FSDP, deepspeed and single-process runs keep the transformers default.
+                strategy = self.strategy
+                if (type(strategy).__name__ == 'AccelerateStrategy' and strategy._get_fsdp_plugin() is None
+                        and getattr(strategy.accelerator, 'num_processes', 1) > 1):
+                    gc_kwargs = {**(gc_kwargs or {}), 'use_reentrant': False}
+            self.model.gradient_checkpointing_enable(gradient_checkpointing_kwargs=gc_kwargs)
         vision_tower_names = self.model_arch.get('vision_tower')
         if vit_gradient_checkpointing is not None and vision_tower_names:
             from twinkle.utils import deep_getattr
@@ -585,6 +593,11 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         added = tokenizer.add_special_tokens({'additional_special_tokens': list(new_special_tokens)})
         if added:
             vocab_size = ((len(tokenizer) + 127) // 128) * 128
+            # Grow only, never shrink: a base embedding can be wider than the aligned tokenizer length
+            # (Qwen3 ships 151936 rows for 151669 tokens) and the sampler engine expects every row.
+            weight = getattr(self.model.get_input_embeddings(), 'weight', None)
+            if weight is not None:
+                vocab_size = max(vocab_size, weight.shape[0])
             self.model.resize_token_embeddings(vocab_size)
 
     def _ensure_input_embedding_vocab(self) -> None:
