@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import gc
-import torch
 from typing import Any
 
 
@@ -19,7 +18,7 @@ class MCoreBridgeBackend:
         return False
 
     def build_model_config(self, hf_config: Any, parallel_kwargs: dict[str, Any], strategy: Any, **kwargs) -> Any:
-        from mcore_bridge import ModelConfig, hf_to_mcore_config
+        from mcore_bridge import hf_to_mcore_config
         from mcore_bridge.model import get_mcore_model_type, get_model_meta  # lazy: optional mcore-bridge
 
         from twinkle import Platform
@@ -31,9 +30,8 @@ class MCoreBridgeBackend:
         config_kwargs = hf_to_mcore_config(hf_config)
         # Native MLA models (DeepSeek-V4.1) add MLATransformerConfig fields such as mscale; their
         # registered ModelMeta config class is the only dataclass that accepts the parser output.
-        hf_model_type = config_kwargs.get('hf_model_type')
-        model_meta = get_model_meta(get_mcore_model_type(hf_model_type) if hf_model_type else '')
-        config_cls = getattr(model_meta, 'config_cls', None) or ModelConfig
+        model_meta = get_model_meta(get_mcore_model_type(config_kwargs['hf_model_type']))
+        config_cls = model_meta.config_cls
         # Preserve a checkpoint's classification head instead of constructing a
         # vocabulary-sized language-model output layer and skipping score weights.
         if any(
@@ -80,6 +78,7 @@ class MCoreBridgeBackend:
     def create_model(self, config: Any, model_dir: str, *, load_weights: bool, move_to_gpu) -> list[Any]:
         import torch.distributed as dist
         from mcore_bridge import get_mcore_model
+        from twinkle.utils import torch_util
 
         mg_models = get_mcore_model(config)
         if dist.is_initialized():
@@ -91,5 +90,5 @@ class MCoreBridgeBackend:
             config.bridge.load_weights(mg_models, model_dir)
             # Release transient shard staging before the optimizer claims device memory.
             gc.collect()
-            torch.cuda.empty_cache()
+            torch_util.empty_cache()
         return models

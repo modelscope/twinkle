@@ -5,6 +5,8 @@ import os
 import threading
 import weakref
 
+from .vllm_engine_compat import apply_pre_engine_config_patches
+
 _PARENT_WRITERS = set()
 _OWNER = contextvars.ContextVar('twinkle_engine_core_owner', default=None)
 _INSTALL_LOCK = threading.Lock()
@@ -32,12 +34,7 @@ def _run_with_parent_watch(reader, target, args, kwargs):
     # The engine core builds VllmConfig in this process and validates LoRA support against the
     # registered entry class before any worker exists; the same patch the worker loads via
     # VLLMLoraWeights must be in place here first.
-    try:
-        from twinkle.patch.vllm_lora_weights import _enable_deepseek_v41_vl_lora
-
-        _enable_deepseek_v41_vl_lora()
-    except Exception:
-        pass
+    apply_pre_engine_config_patches()
     finished = threading.Event()
 
     def monitor():

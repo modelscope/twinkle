@@ -34,8 +34,7 @@ from twinkle.loss import CrossEntropyLoss, Loss
 from twinkle.metric import LossMetric, Metric, TrainMetric
 from twinkle.model.base import ModelLoaderProtocol, TrainableModel, rotate_checkpoints, stage_checkpoint_args
 from twinkle.model.lora_merge import merge_and_restore_base
-from twinkle.model.megatron.lora_export import (clear_frozen_quant_stash, hf_export_kwargs,
-                                                prune_frozen_sharded_entries)
+from twinkle.model.megatron.lora_export import hf_export_kwargs, prune_frozen_sharded_entries
 from twinkle.model.micro_batch import (MicroBatchConfig, agree_micro_batch_count, equalize_packed_micro_batch_plan,
                                        plan_micro_batches_contiguous, sequence_length)
 from twinkle.model.optimizer_group import BaseOptimizerGroup, TrainStatus
@@ -2553,7 +2552,8 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         decision_spec = get_task_spec_obj('decision')
         for chunk in self.model:
             decision_spec.reactivate(chunk)
-        clear_frozen_quant_stash(self.model)
+        from mcore_bridge.utils import clear_frozen_quant_init_stash  # lazy: MindSpeed patch ordering
+        clear_frozen_quant_init_stash(self.model, logger=logger)
 
         # Create optimizer group for adapter
         self.optimizer_group[adapter_name] = self._construct_default_optimizer_group()

@@ -58,16 +58,13 @@ def _build_model_config(monkeypatch, parsed, **kwargs):
     from twinkle import Platform
     from twinkle.model.megatron.bridge.mcore import MCoreBridgeBackend
 
-    bridge = SimpleNamespace(
-        ModelConfig=lambda **kwargs: kwargs,
-        hf_to_mcore_config=lambda config: dict(parsed),
-    )
+    bridge = SimpleNamespace(hf_to_mcore_config=lambda config: dict(parsed))
     monkeypatch.setitem(sys.modules, 'mcore_bridge', bridge)
     monkeypatch.setitem(
         sys.modules, 'mcore_bridge.model',
         SimpleNamespace(
             get_mcore_model_type=lambda model_type: model_type,
-            get_model_meta=lambda model_type: SimpleNamespace(config_cls=None)))
+            get_model_meta=lambda model_type: SimpleNamespace(config_cls=lambda **kwargs: kwargs)))
     monkeypatch.setattr(
         Platform,
         'get_platform',

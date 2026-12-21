@@ -3,31 +3,11 @@ from __future__ import annotations
 
 import inspect
 import torch
-from typing import Any, Iterable, List, Optional
+from typing import Any, List, Optional
 
 from twinkle.utils import get_logger
 
 logger = get_logger()
-
-
-def clear_frozen_quant_stash(models: Iterable[Any]) -> None:
-    """Drop the bf16 init copy TE keeps on fp8/fp4 params that end up frozen."""
-    released = 0
-    seen = set()
-    for model in models:
-        for param in model.parameters():
-            if id(param) in seen:
-                continue
-            seen.add(id(param))
-            if param.requires_grad:
-                continue
-            stash = getattr(param, '_high_precision_init_val', None)
-            if stash is None or not hasattr(param, 'clear_high_precision_init_val'):
-                continue
-            released += stash.numel() * stash.element_size()
-            param.clear_high_precision_init_val()
-    if released:
-        logger.info('Released %.1f GiB of frozen quant param init copies', released / 2**30)
 
 
 def prune_frozen_sharded_entries(value: Any) -> Any:

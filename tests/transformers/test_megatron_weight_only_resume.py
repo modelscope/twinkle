@@ -216,14 +216,15 @@ def test_mcore_persisted_classifier_config(monkeypatch):
     from twinkle.model.megatron.bridge.mcore import MCoreBridgeBackend
 
     bridge = SimpleNamespace(
-        ModelConfig=lambda **kwargs: kwargs,
-        hf_to_mcore_config=lambda config: {'untie_embeddings_and_output_weights': False},
+        hf_to_mcore_config=lambda config: {
+            'hf_model_type': 'qwen2', 'untie_embeddings_and_output_weights': False,
+        },
     )
     monkeypatch.setitem(sys.modules, 'mcore_bridge', bridge)
     monkeypatch.setitem(
         sys.modules, 'mcore_bridge.model',
         SimpleNamespace(get_mcore_model_type=lambda model_type: model_type,
-                        get_model_meta=lambda model_type: SimpleNamespace(config_cls=None)))
+                        get_model_meta=lambda model_type: SimpleNamespace(config_cls=lambda **kwargs: kwargs)))
     monkeypatch.setattr(Platform, 'get_platform', lambda: SimpleNamespace(
         configure_model_config=lambda config: None))
     strategy = SimpleNamespace(

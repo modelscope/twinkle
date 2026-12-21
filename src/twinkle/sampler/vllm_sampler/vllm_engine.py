@@ -14,6 +14,8 @@ from twinkle.sampler.base_engine import BaseSamplerEngine
 from twinkle.utils import Platform
 from twinkle.utils.framework import Torch
 
+from .vllm_engine_compat import apply_pre_engine_config_patches, normalize_engine_hf_config
+
 logger = get_logger()
 
 _FINISH_REASON_MAP: dict[str, StopReason] = {
@@ -385,32 +387,11 @@ class VLLMEngine(BaseSamplerEngine):
             logger.warning(f'VLLMEngine: Filtered out invalid arguments: {invalid_args}')
         # Create engine using vLLM v1 API
         engine_args = AsyncEngineArgs(**filtered_engine_config)
-        # VllmConfig validates LoRA support against the registered model class right here, in this
-        # process and before any EngineCore/worker exists.
-        try:
-            from twinkle.patch.vllm_lora_weights import _enable_deepseek_v41_vl_lora
-
-            _enable_deepseek_v41_vl_lora()
-        except Exception:
-            pass
+        # VllmConfig validates the registered model class in this process before any
+        # EngineCore/worker exists, so model-side patches must be installed first.
+        apply_pre_engine_config_patches()
         vllm_config = engine_args.create_engine_config(usage_context=UsageContext.OPENAI_API_SERVER)
-        # vLLM's DeepSeek-V4.1 entry tests ``candidate_source_layer_id >= 0``; a checkpoint that
-        # disables the two-level candidate filter writes None (what mcore accepts as disabled).
-        try:
-            hf_cfg = vllm_config.model_config.hf_config
-            text_cfg = getattr(hf_cfg, 'text_config', hf_cfg)
-            if getattr(text_cfg, 'candidate_source_layer_id', 0) is None:
-                text_cfg.candidate_source_layer_id = -1
-            # A model whose every layer is sliding-window carries no DSA source layers; the
-            # V4.1 model still takes max() over the list, so point it at a past-the-end layer
-            # (never a backbone layer, so no compressor/indexer is built for it).
-            num_layers = int(getattr(text_cfg, 'num_hidden_layers', 0))
-            if num_layers and not getattr(text_cfg, 'kv_source_layer_ids', None):
-                text_cfg.kv_source_layer_ids = [num_layers]
-            if num_layers and not getattr(text_cfg, 'index_source_layer_ids', None):
-                text_cfg.index_source_layer_ids = [num_layers]
-        except Exception:
-            pass
+        normalize_engine_hf_config(vllm_config)
 
         engine = AsyncLLM.from_vllm_config(
             vllm_config=vllm_config,

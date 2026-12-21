@@ -209,3 +209,40 @@ class TestTiedEmbeddingAliases:
         model = nn.Module()
         model.linear = nn.Linear(2, 2, bias=False)
         assert tied_embedding_aliases(model) == set()
+
+
+class TestNormalizeEngineHfConfig:
+
+    def _vllm_config(self, hf_cfg):
+        return SimpleNamespace(model_config=SimpleNamespace(hf_config=hf_cfg))
+
+    def test_deepseek_v41_disabled_sources_are_filled(self):
+        from twinkle.sampler.vllm_sampler.vllm_engine_compat import normalize_engine_hf_config
+
+        text = SimpleNamespace(
+            model_type='deepseek_v41_text',
+            candidate_source_layer_id=None,
+            kv_source_layer_ids=(),
+            index_source_layer_ids=[],
+            num_hidden_layers=12,
+        )
+        normalize_engine_hf_config(self._vllm_config(SimpleNamespace(model_type='deepseek_v41', text_config=text)))
+        assert text.candidate_source_layer_id == -1
+        assert text.kv_source_layer_ids == [12]
+        assert text.index_source_layer_ids == [12]
+
+    def test_other_models_and_configured_sources_are_untouched(self):
+        from twinkle.sampler.vllm_sampler.vllm_engine_compat import normalize_engine_hf_config
+
+        other = SimpleNamespace(model_type='qwen2', candidate_source_layer_id=None, num_hidden_layers=4)
+        normalize_engine_hf_config(self._vllm_config(other))
+        assert other.candidate_source_layer_id is None
+        text = SimpleNamespace(
+            model_type='deepseek_v41_text',
+            candidate_source_layer_id=3,
+            kv_source_layer_ids=[1],
+            index_source_layer_ids=[2],
+            num_hidden_layers=12,
+        )
+        normalize_engine_hf_config(self._vllm_config(SimpleNamespace(model_type='deepseek_v41', text_config=text)))
+        assert (text.candidate_source_layer_id, text.kv_source_layer_ids, text.index_source_layer_ids) == (3, [1], [2])
